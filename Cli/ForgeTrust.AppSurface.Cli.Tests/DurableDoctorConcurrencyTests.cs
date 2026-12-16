@@ -380,8 +380,10 @@ public sealed class DurableDoctorConcurrencyTests
             if (stage == DurableDoctorStage.Closed) closed.TrySetResult();
             return ValueTask.CompletedTask;
         });
+        var request = fixture.CreateRequest(timeout: TestLimit);
+        var budget = new DurableDoctorBudget(request.Timeout, clock);
         var call = service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, applicationName),
-            fixture.CreateRequest(timeout: TestLimit), testDeadline.Token).AsTask();
+            request, testDeadline.Token).AsTask();
         try
         {
             while (!call.IsCompleted && await waiting.ExecuteScalarAsync(testDeadline.Token) is not true)
@@ -389,9 +391,7 @@ public sealed class DurableDoctorConcurrencyTests
             Assert.False(call.IsCompleted, "Doctor completed before PostgreSQL reported its blocked query.");
             Assert.True(enteredTarget.Task.IsCompletedSuccessfully, $"Doctor blocked before entering {targetStage}.");
 
-            // The 20-second request reserves two seconds for cleanup.
-            var workDeadline = TestLimit - TimeSpan.FromSeconds(2);
-            clock.Advance(workDeadline);
+            clock.Advance(budget.WorkTimeout);
             var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(() => call.WaitAsync(testDeadline.Token));
             Assert.Equal(DurableDoctorFailureKind.Unavailable, failure.Kind);
             // Cancellation during a table read can leave the transaction or explicit fence

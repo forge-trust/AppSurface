@@ -143,12 +143,12 @@ internal sealed partial class LinuxRunWorkspace
             LinuxWorkspaceLayout.RequireGenerationParent(ancestors[0].Name, ancestors[1].Name);
             var slash = Add(null, "/", null, ancestors[0].Metadata, DirectoryFlags, 0, token);
             var run = Add(slash, "run", null, ancestors[1].Metadata, DirectoryFlags, ParentResolution, token);
-            var generation = AddDirectory(run, _workspace._layout.Name, LinuxCustodyNodeKind.Generation, token);
-            var control = AddDirectory(generation, "worker", LinuxCustodyNodeKind.Control, token);
-            var broker = AddDirectory(control, "broker", LinuxCustodyNodeKind.Broker, token);
-            var output = AddDirectory(generation, "output", LinuxCustodyNodeKind.Output, token);
-            var raw = AddDirectory(generation, "raw-results", LinuxCustodyNodeKind.RawResults, token);
-            _ = raw;
+            var layout = _workspace._layout;
+            var generation = AddDirectory(run, layout.GenerationDirectory, token);
+            var control = AddDirectory(generation, layout.ControlDirectory, token);
+            var broker = AddDirectory(control, layout.BrokerDirectory, token);
+            var output = AddDirectory(generation, layout.OutputDirectory, token);
+            AddDirectory(generation, layout.RawResultsDirectory, token);
             var descriptor = Add(control, LinuxWorkspaceLayout.DescriptorName, LinuxCustodyNodeKind.Descriptor,
                 _workspace._descriptorMetadata, 0x800 | 0x80000, ChildResolution, token);
             descriptor.Hash = Hash(descriptor, token);
@@ -185,12 +185,13 @@ internal sealed partial class LinuxRunWorkspace
             return Task.CompletedTask;
         }
 
-        private CustodyNode AddDirectory(CustodyNode parent, string name, LinuxCustodyNodeKind kind, CancellationToken token)
+        private CustodyNode AddDirectory(CustodyNode parent, LinuxWorkspaceDirectoryPolicy policy, CancellationToken token)
         {
-            At(LinuxCustodyOperation.NodeSelection, kind);
-            var original = _workspace._nodes.Single(node => node.Policy is not null
-                && (kind == LinuxCustodyNodeKind.Generation ? node.Policy.ParentName is null : node.Name == name));
-            return Add(parent, name, kind, original.Metadata, DirectoryFlags, ChildResolution, token);
+            At(LinuxCustodyOperation.NodeSelection, policy.Kind);
+            var original = _workspace._nodes.Single(node => ReferenceEquals(node.Policy, policy));
+            var name = policy.Kind == LinuxCustodyNodeKind.Generation ? _workspace._layout.Name : policy.Name;
+            if (original.Name != name || original.Parent?.Name != parent.Name) throw LinuxWorkspaceLayout.Invalid();
+            return Add(parent, name, policy.Kind, original.Metadata, DirectoryFlags, ChildResolution, token);
         }
 
         private CustodyNode Add(CustodyNode? parent, string name, LinuxCustodyNodeKind? kind,
@@ -228,7 +229,7 @@ internal sealed partial class LinuxRunWorkspace
                 Check(token);
                 RequireNamed(node, node.Original);
                 LinuxProtectedMetadata.From(Inspect(node.Handle, node.Kind)).RequireSameObject(node.Original, LinuxWorkspaceLayout.Invalid);
-                var permissions = IsDirectory(node.Original) ? 0x1c0u : node.Kind == LinuxCustodyNodeKind.Socket ? 0x180u : 0x100u;
+                var permissions = LinuxCustodyData.TerminalPermissions(node.Kind!.Value);
                 if (node.Kind == LinuxCustodyNodeKind.Socket)
                 {
                     LinuxWorkspaceLayout.RequireMutation(ChangeSocketOwner(node));
@@ -431,21 +432,27 @@ internal sealed partial class LinuxRunWorkspace
         {
             lock (_sync)
             {
-                return _lifetime.Inspect(_transfer, () =>
+                var expected = _lifetime.Inspect(_transfer, () =>
                 {
                     if (Volatile.Read(ref _issued) == 0 || !_transfer.SuccessfulCompleted) throw LinuxWorkspaceLayout.Invalid();
                     _server.RequireSuccessfulCompletion(token);
                     _worker.RequireSuccessfulCompletion();
                     At(LinuxCustodyOperation.FileVerification, null);
-                    var expected = EvidenceEmptyObservationPlan.FromInput(_input, token);
-                    var manifest = EvidenceEmptyObservationFiles.Verify(expected,
-                        ReadFile(LinuxCustodyNodeKind.Plan, token), ReadFile(LinuxCustodyNodeKind.Manifest, token),
-                        ReadFile(LinuxCustodyNodeKind.Summary, token), token);
+                    return EvidenceEmptyObservationPlan.FromInput(_input, token);
+                });
+                var plan = ReadFile(LinuxCustodyNodeKind.Plan, token);
+                var manifest = ReadFile(LinuxCustodyNodeKind.Manifest, token);
+                var summary = ReadFile(LinuxCustodyNodeKind.Summary, token);
+                At(LinuxCustodyOperation.FileVerification, null);
+                var result = _lifetime.VerifyEvidence(_transfer, () =>
+                    EvidenceEmptyObservationFiles.Verify(expected, plan, manifest, summary, token));
+                return _lifetime.Inspect(_transfer, () =>
+                {
                     _server.RequireSuccessfulCompletion(token);
                     _worker.RequireSuccessfulCompletion();
                     RecheckTree(terminal: true, token);
                     Check(token);
-                    return manifest;
+                    return result;
                 });
             }
         }
@@ -573,12 +580,12 @@ internal sealed partial class LinuxRunWorkspace
             internal LinuxProtectedMetadata? Terminal { get; set; }
             internal string? Hash { get; set; }
         }
-
-        [DllImport("libc", EntryPoint = "fchownat", SetLastError = true)]
-        private static extern int CustodyFchownAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-            uint uid, uint gid, int flags);
-        [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
-        private static extern long CustodyFchmodAt2(long number, int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-            uint mode, int flags);
     }
+
+    [DllImport("libc", EntryPoint = "fchownat", SetLastError = true)]
+    private static extern int CustodyFchownAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        uint uid, uint gid, int flags);
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern long CustodyFchmodAt2(long number, int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        uint mode, int flags);
 }

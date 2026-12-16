@@ -303,6 +303,40 @@ public sealed class LinuxEmptyObservationExecutionTests
         Assert.True(resourceCloser.Failed);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FatalServerFaultSurvivesWorkerJoinAndRemainingOwnerCloses(bool faultAlreadyObserved)
+    {
+        var phases = new List<EvidenceNativeObservationPhase>();
+        var errors = new List<Exception>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(phases.Add, errors.Add);
+        var fatal = new OutOfMemoryException();
+        if (faultAlreadyObserved) closer.RetainFatalServerFault(fatal);
+        var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drain = closer.DrainServerAndWorkerAsync(() =>
+        {
+            if (faultAlreadyObserved) throw new AccessViolationException();
+        }, null, Task.FromException(fatal),
+            () => worker.Task).AsTask();
+        var returnedEarly = drain.IsCompleted;
+        worker.SetException(new AccessViolationException());
+        Assert.False(returnedEarly);
+        Assert.False(await drain.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(closer.HasFatalServerFault);
+
+        var closed = new List<string>();
+        await closer.CloseWorkspaceResourcesAsync(null, () => { closed.Add("accounts"); return Task.CompletedTask; },
+            null, null, new CloseProbe(() => closed.Add("workspace")));
+        var thrown = Assert.Throws<OutOfMemoryException>(() =>
+            closer.CloseExecutionResources(new Clock(), null, null, null,
+                new CloseProbe(() => throw new AccessViolationException()),
+                new CloseProbe(() => closed.Add("input")), new CloseProbe(() => closed.Add("backend"))));
+        Assert.Same(fatal, thrown);
+        Assert.Equal(["accounts", "workspace", "input", "backend"], closed);
+        Assert.Empty(errors);
+    }
+
     [Fact]
     public async Task ServerCancellationFailureDoesNotDetachTheOriginalWorkerJoin()
     {

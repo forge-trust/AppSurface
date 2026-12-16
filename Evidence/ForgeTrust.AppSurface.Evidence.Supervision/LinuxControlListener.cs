@@ -1,5 +1,4 @@
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
@@ -26,7 +25,8 @@ internal static class LinuxControlListenerPolicy
     internal static void RequireSealed(LinuxProtectedMetadata value, uint workerGid)
     {
         if (workerGid is 0 or uint.MaxValue || value.Inode == 0 || value.Uid != 0 || value.Gid != workerGid
-            || value.Mode != 0xc1b0 || value.LinkCount != 1 || value.Length != 0) throw Invalid();
+            || value.Mode != (0xc000 | LinuxCustodyData.OriginalPermissions(LinuxCustodyNodeKind.Socket))
+            || value.LinkCount != 1 || value.Length != 0) throw Invalid();
     }
 
     /// <summary>Rejects identity, ownership, size, permission or timestamp substitution of the retained socket.</summary>
@@ -132,7 +132,6 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
 {
     private const ulong PathFlags = 0x200000 | 0x80000; // O_PATH | O_CLOEXEC.
     private const ulong ChildResolution = 0x01 | 0x02 | 0x04 | 0x08;
-    private const int EmptyPath = 0x1000;
     private readonly object _gate = new();
     private readonly LinuxOwnerActivation _owner;
     private readonly LinuxRunAccounts _accounts;
@@ -223,8 +222,8 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
             LinuxProtectedDeployment.RequirePlatform();
             parent = workspace.ClaimListenerParent(owner, accounts, token);
             var parentMetadata = LinuxProtectedMetadata.From(StatFd(parent));
-            LinuxWorkspaceLayout.RequireDirectory(parentMetadata,
-                new("broker", "worker", 0, accounts.WorkerGid, 0x1c8));
+            LinuxWorkspaceLayout.RequireDirectory(parentMetadata, workspace.Layout.BrokerDirectory);
+            if (parentMetadata.Gid != accounts.WorkerGid) throw LinuxControlListenerPolicy.Invalid();
             socket = new(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             workspace.RequireOwnedBy(owner, accounts, token);
             socket.Bind(new LinuxOwnedUnixEndPoint(workspace.ControlSocket));
@@ -232,11 +231,7 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
             var created = LinuxProtectedMetadata.From(StatFd(named));
             LinuxControlListenerPolicy.RequireCreated(created);
             RequireNamed(parent, created);
-            workspace.RequireOwnedBy(owner, accounts, token);
-            // Linux 6.5+ fchmodat2 supports the actual O_PATH inode via AT_EMPTY_PATH. No path-based fallback.
-            if (FchownAt(named, string.Empty, 0, accounts.WorkerGid, EmptyPath) != 0
-                || FchmodAt2(452, Fd(named), string.Empty, 0x1b0, EmptyPath) != 0)
-                throw LinuxControlListenerPolicy.Invalid();
+            workspace.SealListenerSocket(owner, accounts, created, token);
             var sealedSocket = LinuxProtectedMetadata.From(StatFd(named));
             LinuxControlListenerPolicy.RequireSealed(sealedSocket, accounts.WorkerGid);
             RequireNamed(parent, sealedSocket);
@@ -594,11 +589,4 @@ internal sealed partial class LinuxControlListener : IAsyncDisposable
         using var named = OpenAt2(Fd(parent), LinuxControlListenerPolicy.SocketName, PathFlags, 0, ChildResolution);
         LinuxProtectedMetadata.From(StatFd(named)).RequireSameObject(expected, LinuxControlListenerPolicy.Invalid);
     }
-
-    [DllImport("libc", EntryPoint = "fchownat", SetLastError = true)]
-    private static extern int FchownAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        uint uid, uint gid, int flags);
-    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
-    private static extern long FchmodAt2(long number, int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        uint mode, int flags);
 }

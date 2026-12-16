@@ -75,6 +75,83 @@ public sealed class LinuxAccountPreparationRollbackTests
         Assert.Null(error.InnerException);
     }
 
+    [Fact]
+    public async Task FatalPreparationBeforeReservationEscapesWithoutCallingClose()
+    {
+        var reservations = new LinuxRunAccountReservations(LinuxRunAccountNames.Create(Guid.NewGuid()));
+        var failures = new LinuxAccountFailureLatch();
+        var fatal = new OutOfMemoryException();
+        var closes = 0;
+        var quarantines = 0;
+
+        var thrown = await Assert.ThrowsAsync<OutOfMemoryException>(() =>
+            LinuxRunAccounts.RollBackFailedPreparationAsync(reservations, failures,
+                LinuxAccountPreparationStage.NamesAbsent, fatal, _ => { closes++; return Task.CompletedTask; },
+                () => quarantines++, CancellationToken.None).WaitAsync(Guard));
+
+        Assert.Same(fatal, thrown);
+        Assert.True(reservations.Failed);
+        Assert.Equal(0, closes);
+        Assert.Equal(0, quarantines);
+        Assert.Null(failures.First);
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("recoverable")]
+    [InlineData("fatal")]
+    public async Task FatalPreparationJoinsRollbackAndTakesPrecedenceOverCancellationAndClose(string closeResult)
+    {
+        var reservations = new LinuxRunAccountReservations(LinuxRunAccountNames.Create(Guid.NewGuid()));
+        _ = reservations.ReserveNext();
+        var failures = new LinuxAccountFailureLatch();
+        var fatal = new OutOfMemoryException();
+        var rollback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var quarantines = 0;
+        CancellationToken? rollbackToken = null;
+
+        var outcome = LinuxRunAccounts.RollBackFailedPreparationAsync(reservations, failures,
+            LinuxAccountPreparationStage.IdentityRead, fatal,
+            token => { rollbackToken = token; return rollback.Task; }, () => quarantines++, new CancellationToken(canceled: true));
+        try
+        {
+            Assert.False(outcome.IsCompleted);
+            Assert.Equal(CancellationToken.None, rollbackToken);
+            Assert.True(reservations.Failed);
+            Assert.Equal(0, quarantines);
+        }
+        finally
+        {
+            if (closeResult == "success") rollback.SetResult();
+            else rollback.SetException(closeResult == "fatal" ? new OutOfMemoryException() : new IOException());
+        }
+        var thrown = await Assert.ThrowsAsync<OutOfMemoryException>(() => outcome.WaitAsync(Guard));
+        Assert.Same(fatal, thrown);
+        Assert.Equal(closeResult == "success" ? 0 : 1, quarantines);
+        Assert.Null(failures.First);
+    }
+
+    [Fact]
+    public async Task FatalRollbackQuarantinesAndEscapesWithThePreparationDiagnosticIntact()
+    {
+        var reservations = new LinuxRunAccountReservations(LinuxRunAccountNames.Create(Guid.NewGuid()));
+        _ = reservations.ReserveNext();
+        var failures = new LinuxAccountFailureLatch();
+        var fatal = new OutOfMemoryException();
+        var quarantines = 0;
+
+        var thrown = await Assert.ThrowsAsync<OutOfMemoryException>(() =>
+            LinuxRunAccounts.RollBackFailedPreparationAsync(reservations, failures,
+                LinuxAccountPreparationStage.IdentityRead, new IOException("first private detail"),
+                _ => Task.FromException(fatal), () => quarantines++, CancellationToken.None).WaitAsync(Guard));
+
+        Assert.Same(fatal, thrown);
+        Assert.Equal(1, quarantines);
+        var first = Assert.IsType<LinuxAccountFailure>(failures.First);
+        Assert.Equal(LinuxAccountPreparationStage.IdentityRead, first.PreparationStage);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Io, first.ErrorKind);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -42,7 +42,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/adapter.py",
-      "ported_sha256": "b1cef5fe08c527424d431193f2327da71289ccf78c2f7ae5f410c36bb44d1bc4",
+      "ported_sha256": "6d1ed4f0a2f7b930e8f7364da601d04d6bb15f944c6d532f83a494d6dccaf87a",
       "sha256": "4210464e68a6660aa28bf74df6c2ead7bbcaeecb570ce3d2f447705c9f4801e4"
     },
     {
@@ -51,7 +51,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/staging.py",
-      "ported_sha256": "a8001bf2b3c11a29e029e6d9e7e4881369094fc3e1d25d536d6dc85c4e86ac66",
+      "ported_sha256": "82cd95e1799d07f2596830e645a80b7e71e1392f517e756254f55aa7d0aa77d9",
       "sha256": "a8001bf2b3c11a29e029e6d9e7e4881369094fc3e1d25d536d6dc85c4e86ac66"
     },
     {
@@ -78,7 +78,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/fixture_source.py",
-      "ported_sha256": "c1f1d219ff57deb00d048ccd72afcf1c3d2b00e0cf9622a6b78b37583b6960de",
+      "ported_sha256": "5ea322aa0e78bcd69aa7d265085f09ae8a18689ad388b2431fc209b986d540b4",
       "sha256": "c339930a73a7837b16ebe99484779b7f3a0ec69122af5453e0338457759d8422"
     },
     {
@@ -132,7 +132,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/parsers/check_n03_result.py",
-      "ported_sha256": "0ef87874af7714c39f68cbede3cd758f780a9511ac7ae4c8644ef85392aac1d5",
+      "ported_sha256": "b48fa27fe12ff93b76120128434e390e03a8cc9e3e8cb1d3cf7e6590fdd298f5",
       "sha256": "6ab87aed01250b0a907776d1ae50c7942329aab37b8dc957a6a718a7ca8e0419"
     },
     {
@@ -141,7 +141,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/parsers/inspect_retained_archive.py",
-      "ported_sha256": "6b6d3ef754dfdc9de764fd8f80cae58a749654e35c480152e62438f165cd98f7",
+      "ported_sha256": "6c8abcbe55acecffaf7c4cf58967fec44a19ca72ea443c644b57c3a742d50984",
       "sha256": "22e7cf547d244d00475b0daeee8b14585bbbb8f3283ad55265ea459e47495622"
     },
     {

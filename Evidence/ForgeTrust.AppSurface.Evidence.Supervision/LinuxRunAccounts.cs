@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -167,6 +168,9 @@ internal sealed class LinuxRunAccountReservations
     /// <summary>Gets the sticky failure state; successful later data operations cannot clear it.</summary>
     internal bool Failed => _failed;
 
+    /// <summary>Whether rollback owes a cleanup attempt, including a partially reserved account.</summary>
+    internal bool HasReservations => _cleanup.Count != 0;
+
     /// <summary>Requires live copied identities while the owner still holds the account lock.</summary>
     /// <remarks>The first close attempt permanently prevents use, even after successful cleanup.
     /// This check cannot replace native owner authentication before or after access.</remarks>
@@ -325,11 +329,12 @@ internal sealed class LinuxRunAccounts
         }
     }
 
-    /// <summary>Retains the actual workspace before any account-associated directory can be created.</summary>
+    /// <summary>Retains the actual root-created workspace before its first account assignment.</summary>
     /// <remarks>
-    /// Failed or partial directory creation preserves this reservation even before worker construction.
+    /// Failed or partial assignment preserves this reservation even before worker construction.
     /// Closing descriptors, cancellation or lack of a worker cannot permit reusable UID/GID deletion.
-    /// Only complete native root custody can subsequently release the accounts.
+    /// Without a worker, the close task must recover the pinned setup tree. Once a worker has been
+    /// reserved, only complete native root custody can subsequently release the accounts.
     /// </remarks>
     internal void RetainWorkspaceForCustody(LinuxRunWorkspace workspace, LinuxOwnerActivation owner)
     {
@@ -410,29 +415,34 @@ internal sealed class LinuxRunAccounts
     /// <param name="reservations">The preparation ledger retaining every previously reserved account.</param>
     /// <param name="failures">The account owner's first-failure latch.</param>
     /// <param name="stage">The preparation stage where the original failure occurred.</param>
-    /// <param name="error">The original failure, reduced to fixed diagnostic data.</param>
+    /// <param name="error">The original failure. Only recoverable errors are reduced to fixed diagnostic data.</param>
     /// <param name="close">The original retained close, independent of caller cancellation.</param>
     /// <param name="quarantine">Permanently blocks reuse if cleanup cannot be confirmed.</param>
     /// <param name="token">The original caller token, sampled after cleanup to preserve terminal precedence.</param>
     /// <returns>The fixed cleanup failure, caller cancellation or preparation failure.</returns>
     /// <remarks>The production caller supplies the original close operation and its independent cleanup allowance.
-    /// If no generated name was reserved, there is no run-owned account to reconcile and that close is skipped.</remarks>
+    /// If no generated name was reserved, there is no run-owned account to reconcile and that close is skipped.
+    /// The first process-level fault is rethrown after any rollback, even if the caller cancelled.</remarks>
     internal static async Task<Exception> RollBackFailedPreparationAsync(LinuxRunAccountReservations reservations,
         LinuxAccountFailureLatch failures, LinuxAccountPreparationStage stage, Exception error,
         Func<CancellationToken, Task> close, Action quarantine, CancellationToken token)
     {
-        failures.Capture(stage, LinuxAccountUtilityStage.Unknown, null, error);
+        var fatal = SupervisionCleanup.Recoverable(error) ? null : error;
+        if (fatal is null) failures.Capture(stage, LinuxAccountUtilityStage.Unknown, null, error);
         reservations.MarkFailed();
-        if (reservations.ReverseCleanup().IsEmpty)
-            return token.IsCancellationRequested
-                ? new LinuxRunAccountCancelledException(token, failures.First)
-                : new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed, failures.First);
-        try { await close(CancellationToken.None).ConfigureAwait(false); }
-        catch (Exception)
+        var cleanupFailed = false;
+        if (reservations.HasReservations)
         {
-            quarantine();
-            return new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, failures.First);
+            try { await close(CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception closeError)
+            {
+                quarantine();
+                cleanupFailed = true;
+                if (!SupervisionCleanup.Recoverable(closeError)) fatal ??= closeError;
+            }
         }
+        if (fatal is not null) ExceptionDispatchInfo.Throw(fatal);
+        if (cleanupFailed) return new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, failures.First);
         if (token.IsCancellationRequested) return new LinuxRunAccountCancelledException(token, failures.First);
         return new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed, failures.First);
     }
@@ -468,12 +478,16 @@ internal sealed class LinuxRunAccounts
     {
         await dispatch.ConfigureAwait(false);
         var stage = LinuxAccountPreparationStage.CleanupCheck;
-        await CompleteCleanupAsync(CleanupAsync, () => stage, _failures, Quarantine).ConfigureAwait(false);
+        // The close task is already reserved. Neither a new workspace nor a worker can register now.
+        LinuxRunWorkspace? setup;
+        lock (_gate) setup = _workerCustodyPending is null ? _workspaceCustodyPending : null;
+        await CompleteCleanupAsync(CleanupAsync, () => stage, _failures, Quarantine, setup).ConfigureAwait(false);
 
         async Task<bool> CleanupAsync()
         {
             _owner.BeginRootTeardown();
             _owner.RequireCleanup(token);
+            setup?.RecoverBeforeWorker(this, _owner, token);
             RequireCustody(custody, token);
             RequireUtilitiesSettled();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _owner.RootTeardownToken);
@@ -496,21 +510,49 @@ internal sealed class LinuxRunAccounts
         }
     }
 
-    /// <summary>Quarantines before publishing any failed cleanup, including a late owner or NSS fault.</summary>
-    /// <remarks>The original close task owns all native work. Its first diagnostic survives a subsequent failure.</remarks>
+    /// <summary>Joins account cleanup and releases any pre-worker workspace before reporting the outcome.</summary>
+    /// <param name="cleanup">The original reverse cleanup and final owner and NSS checks.</param>
+    /// <param name="stage">The active cleanup stage if those checks throw.</param>
+    /// <param name="failures">First account fault retained across cleanup and workspace release.</param>
+    /// <param name="quarantine">Blocks reuse before a failed close is published.</param>
+    /// <param name="setup">The retained setup workspace, or null when none exists or worker custody owns it.</param>
+    /// <remarks>Rethrows the first process-level fault after workspace release and quarantine.
+    /// Only recoverable faults contribute account diagnostics.</remarks>
     internal static async Task CompleteCleanupAsync(Func<Task<bool>> cleanup, Func<LinuxAccountPreparationStage> stage,
-        LinuxAccountFailureLatch failures, Action quarantine)
+        LinuxAccountFailureLatch failures, Action quarantine, IDisposable? setup)
     {
+        var succeeded = false;
+        Exception? fatal = null;
         try
         {
-            if (await cleanup().ConfigureAwait(false)) return;
+            succeeded = await cleanup().ConfigureAwait(false);
         }
         catch (Exception error)
         {
-            failures.Capture(stage(), LinuxAccountUtilityStage.Unknown, null, error);
+            RecordFailure(error, stage());
         }
+        try
+        {
+            setup?.Dispose();
+        }
+        catch (Exception error)
+        {
+            RecordFailure(error, LinuxAccountPreparationStage.CleanupCheck);
+        }
+        if (succeeded) return;
         quarantine();
+        if (fatal is not null) ExceptionDispatchInfo.Throw(fatal);
         throw new LinuxRunAccountException(LinuxRunAccountFailure.CleanupFailed, failures.First);
+
+        void RecordFailure(Exception error, LinuxAccountPreparationStage location)
+        {
+            succeeded = false;
+            if (fatal is not null) return;
+            if (SupervisionCleanup.Recoverable(error))
+                failures.Capture(location, LinuxAccountUtilityStage.Unknown, null, error);
+            else
+                fatal = error;
+        }
     }
 
     /// <summary>Joins each owned deletion in reverse reservation order before advancing to the next name.</summary>
@@ -536,7 +578,7 @@ internal sealed class LinuxRunAccounts
                     await delete(command).ConfigureAwait(false);
                 recheckCustody();
             }
-            catch (Exception error)
+            catch (Exception error) when (SupervisionCleanup.Recoverable(error))
             {
                 failures.Capture(LinuxAccountPreparationStage.CleanupNameCheck, LinuxAccountUtilityStage.Unknown,
                     command.Operation, error);
@@ -559,11 +601,21 @@ internal sealed class LinuxRunAccounts
         lock (_gate) { worker = _workerCustodyPending; workspace = _workspaceCustodyPending; }
         if (worker is null)
         {
-            if (custody is not null || workspace is not null) throw Failed();
-            return; // Account preparation alone created no consumer account-associated tree.
+            if (custody is not null) throw Failed();
+            workspace?.RequireRecoveredSetup(this, _owner, token);
+            return;
         }
         if (custody is null) throw Failed();
         custody.RequireAccountRelease(this, _owner, worker, token);
+    }
+
+    /// <summary>Requires the reserved direct close of this exact setup, before any worker was retained.</summary>
+    /// <remarks>The check grants no deletion authority. Every release also requires live root ownership.</remarks>
+    internal void RequireUnstartedClose(LinuxRunWorkspace workspace)
+    {
+        lock (_gate)
+            if (!ReferenceEquals(workspace, _workspaceCustodyPending) || _workerCustodyPending is not null
+                || _closeTask is not { IsCompleted: false } || _quarantined) throw Failed();
     }
 
     private async Task RunUtilityAsync(LinuxRunAccountCommand command, bool cleanup, CancellationToken token)
@@ -575,7 +627,7 @@ internal sealed class LinuxRunAccounts
             _utilities.Add(utility); // Retain before the execution attempt can dispatch or be accepted.
             await utility.ExecuteAsync(token).ConfigureAwait(false);
         }
-        catch (Exception error)
+        catch (Exception error) when (SupervisionCleanup.Recoverable(error))
         {
             _failures.Capture(utility is null ? LinuxAccountPreparationStage.UtilityCreate
                 : cleanup ? LinuxAccountPreparationStage.CleanupUtility : LinuxAccountPreparationStage.UtilityExecute,

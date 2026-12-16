@@ -214,6 +214,37 @@ public sealed class SupervisionPendingStartTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SharedStopJoinsLateStartAndRestopBeforeReportingFirstFatalFault(bool fatalFirstStop)
+    {
+        var owner = Create();
+        var actualStart = ReplyBarrier();
+        var start = owner.StartAsync(_ => actualStart.Task, default);
+        var firstStopError = new OutOfMemoryException();
+        var startError = new OutOfMemoryException();
+        var calls = 0;
+        var stop = owner.StopAsync(_ =>
+        {
+            if (++calls == 2) return Task.FromException(new OutOfMemoryException());
+            return fatalFirstStop ? throw firstStopError : Task.FromCanceled(new CancellationToken(true));
+        }, default);
+        var completedBeforeStart = stop.IsCompleted;
+        actualStart.SetException(startError);
+
+        Assert.Same(startError, await Assert.ThrowsAsync<OutOfMemoryException>(() => start.WaitAsync(Guard)));
+        var error = await Assert.ThrowsAsync<OutOfMemoryException>(() => stop.WaitAsync(Guard));
+        Assert.Same(fatalFirstStop ? firstStopError : startError, error);
+        Assert.Same(stop, owner.StopAsync(_ => throw new InvalidOperationException(), default));
+        Assert.False(completedBeforeStart);
+        Assert.Equal(2, calls);
+        Assert.Equal(fatalFirstStop ? SupervisionPendingStartFailure.StopFailed :
+            SupervisionPendingStartFailure.StopCancelled, owner.Snapshot.FirstFailure);
+        Assert.True(owner.Snapshot.ReservedStartAndStopJoined);
+        Assert.False(owner.Snapshot.IsSettled);
+    }
+
     [Fact]
     public async Task ConcurrentStopCallersShareTheFirstProcedureTokenAndTask()
     {

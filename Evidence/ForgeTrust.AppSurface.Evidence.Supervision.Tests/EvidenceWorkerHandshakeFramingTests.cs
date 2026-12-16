@@ -2,9 +2,65 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Checks the worker-side frame readers' data and lifetime contracts.</summary>
+/// <summary>Checks worker-side framing, broker continuity and stream lifetime without granting admission.</summary>
 public sealed class EvidenceWorkerHandshakeFramingTests
 {
+    [Theory]
+    [InlineData(123, 456)]
+    [InlineData(0, 0)]
+    public async Task ChangedOrInvalidBrokerRejectsBeforeSerializingOrWriting(int brokerPid, int peerPid)
+    {
+        using var stream = new MemoryStream();
+        var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync<object>(stream, brokerPid, peerPid, null!, default));
+
+        Assert.Equal("ASEVD402", failure.Code);
+        Assert.Contains("The protected broker identity changed.", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(0, stream.Length);
+    }
+
+    [Fact]
+    public async Task PinnedBrokerReceivesOneCanonicalControlLine()
+    {
+        using var stream = new MemoryStream();
+        await EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(stream, 123, 123, new { op = "wait" }, default);
+
+        Assert.Equal("{\"op\":\"wait\"}\n"u8.ToArray(), stream.ToArray());
+    }
+
+    [Fact]
+    public async Task ControlRequestLimitIncludesTheTerminatorAndRejectsBeforePartialWrites()
+    {
+        using var stream = new MemoryStream();
+        const int limit = 64 * 1024;
+        var payload = new string('a', limit - 3); // JSON string quotes and the final LF.
+        await EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(stream, 123, 123, payload, default);
+        Assert.Equal(limit, stream.Length);
+        Assert.Equal((byte)'\n', stream.ToArray()[^1]);
+
+        var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(stream, 123, 123, payload + "a", default));
+        Assert.Equal("ASEVD402", failure.Code);
+        Assert.Equal(limit, stream.Length);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task HandshakeLineLimitIncludesTheTerminator(int excess)
+    {
+        var frame = new byte[64 * 1024 + excess];
+        frame.AsSpan().Fill((byte)' ');
+        "{\"ok\":true}"u8.CopyTo(frame);
+        frame[^1] = (byte)'\n';
+        using var input = new MemoryStream(frame);
+        var reader = new EvidenceLinuxWorkerHandshakeFrameReader(input, () => true);
+        if (excess == 0)
+            Assert.True((await reader.ReadAsync(default)).GetProperty("ok").GetBoolean());
+        else
+            Assert.Equal("ASEVD402", (await Assert.ThrowsAsync<EvidenceAdmissionException>(() => reader.ReadAsync(default))).Code);
+    }
+
     [Fact]
     public async Task TwoPhasesWrittenTogetherAreConsumedAsSeparateFrames()
     {

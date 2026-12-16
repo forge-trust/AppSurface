@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Contracts;
 
@@ -80,11 +81,12 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
         int brokerPid;
         EvidenceLinuxWorkerDescriptor descriptor;
         TimeSpan allowance;
+        long allowanceSampledAt;
         try
         {
             await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), handshakeCancellation.Token).ConfigureAwait(false);
             brokerPid = RequireRootPeer(socket);
-            (descriptor, allowance) = await ReadAuthenticatedReadyAsync(socket, socketPath, brokerPid,
+            (descriptor, allowance, allowanceSampledAt) = await ReadAuthenticatedReadyAsync(socket, socketPath, brokerPid,
                 handshakeStarted, handshakeDeadline, handshakeCancellation.Token, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (handshakeDeadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -100,7 +102,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
             or FormatException or OverflowException)
         { throw NormalizeWorkerHandshakeFailure(error); }
 
-        return new EvidenceLinuxWorkerSupervisor(socketPath, brokerPid, descriptor, handshakeStarted, allowance);
+        return new EvidenceLinuxWorkerSupervisor(socketPath, brokerPid, descriptor, allowanceSampledAt, allowance);
     }
 
     /// <summary>Preserves a host-selected channel diagnostic and normalizes malformed handshake failures.</summary>
@@ -133,20 +135,47 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
         WorkerRequire(workerUid > 0 && workerGid > 0 && subjectUid > 0 && subjectGid > 0
             && workerUid != subjectUid && workerGid != subjectGid);
         var descriptor = new EvidenceLinuxWorkerDescriptor(
-            schema, WorkerString(facts, "run_id", 256), WorkerInt(facts, "worker_pid", 1, int.MaxValue),
-            workerUid, workerGid, subjectUid, subjectGid, WorkerString(facts, "unit", 128), WorkerString(facts, "cgroup", 256),
-            WorkerDate(facts, "job_deadline_utc"), WorkerPath(facts, "tool_root"), WorkerPath(facts, "subject_root"),
-            WorkerPath(facts, "output_parent"), WorkerString(facts, "output_slot", 96), WorkerPath(facts, "dotnet_path"),
-            WorkerPath(facts, "test_output_root"), WorkerPath(facts, "policy_file"), WorkerString(facts, "mode", 32),
-            WorkerPath(facts, "socket_path", 100), WorkerHash(facts, "entry_sha256"), WorkerString(facts, "base_revision", 256),
-            WorkerString(facts, "subject_revision", 256), WorkerString(facts, "workflow_identity", 256), WorkerString(facts, "provider", 128),
-            WorkerString(facts, "platform", 128), WorkerString(facts, "proof_digest", 64, allowEmpty: true), WorkerHash(facts, "policy_sha256"),
-            ReadParentIdentity(facts.GetProperty("output_parent_identity")), WorkerStrings(facts, "observation_profile_ids", 32, identifiers: true),
-            WorkerStrings(facts, "observation_producer_ids", 32, identifiers: true), WorkerStrings(facts, "paths", 4096, identifiers: false),
-            WorkerInt(facts, "admission_seconds", 1, 30), WorkerInt(facts, "start_seconds", 1, 120),
-            WorkerInt(facts, "collection_seconds", 1, 60), WorkerInt(facts, "cleanup_seconds", 1, 600), WorkerInt(facts, "stopping_seconds", 1, 30),
-            WorkerOptionalPath(facts, "diff_file"), WorkerOptionalPath(facts, "solution"), WorkerOptionalHash(facts, "diff_sha256"),
-            WorkerInt(facts, "broker_pid", 1, int.MaxValue), WorkerPath(facts, "descriptor_path"));
+            Schema: schema,
+            RunId: WorkerString(facts, "run_id", 256),
+            WorkerPid: WorkerInt(facts, "worker_pid", 1, int.MaxValue),
+            WorkerUid: workerUid,
+            WorkerGid: workerGid,
+            SubjectUid: subjectUid,
+            SubjectGid: subjectGid,
+            Unit: WorkerString(facts, "unit", 128),
+            Cgroup: WorkerString(facts, "cgroup", 256),
+            JobDeadlineUtc: WorkerDate(facts, "job_deadline_utc"),
+            ToolRoot: WorkerPath(facts, "tool_root"),
+            SubjectRoot: WorkerPath(facts, "subject_root"),
+            OutputParent: WorkerPath(facts, "output_parent"),
+            OutputSlot: WorkerString(facts, "output_slot", 96),
+            DotnetPath: WorkerPath(facts, "dotnet_path"),
+            TestOutputRoot: WorkerPath(facts, "test_output_root"),
+            PolicyFile: WorkerPath(facts, "policy_file"),
+            Mode: WorkerString(facts, "mode", 32),
+            SocketPath: WorkerPath(facts, "socket_path", 100),
+            EntrySha256: WorkerHash(facts, "entry_sha256"),
+            BaseRevision: WorkerString(facts, "base_revision", 256),
+            SubjectRevision: WorkerString(facts, "subject_revision", 256),
+            WorkflowIdentity: WorkerString(facts, "workflow_identity", 256),
+            Provider: WorkerString(facts, "provider", 128),
+            Platform: WorkerString(facts, "platform", 128),
+            ProofDigest: WorkerString(facts, "proof_digest", 64, allowEmpty: true),
+            PolicySha256: WorkerHash(facts, "policy_sha256"),
+            OutputParentIdentity: ReadParentIdentity(facts.GetProperty("output_parent_identity")),
+            ObservationProfileIds: WorkerStrings(facts, "observation_profile_ids", 32, identifiers: true),
+            ObservationProducerIds: WorkerStrings(facts, "observation_producer_ids", 32, identifiers: true),
+            Paths: WorkerStrings(facts, "paths", 4096, identifiers: false),
+            AdmissionSeconds: WorkerInt(facts, "admission_seconds", 1, SupervisionTimeLimits.AdmissionSeconds),
+            StartSeconds: WorkerInt(facts, "start_seconds", 1, SupervisionTimeLimits.StartSeconds),
+            CollectionSeconds: WorkerInt(facts, "collection_seconds", 1, SupervisionTimeLimits.CollectionSeconds),
+            CleanupSeconds: WorkerInt(facts, "cleanup_seconds", 1, SupervisionTimeLimits.CleanupSeconds),
+            StoppingSeconds: WorkerInt(facts, "stopping_seconds", 1, SupervisionTimeLimits.StoppingSeconds),
+            DiffFile: WorkerOptionalPath(facts, "diff_file"),
+            Solution: WorkerOptionalPath(facts, "solution"),
+            DiffSha256: WorkerOptionalHash(facts, "diff_sha256"),
+            BrokerPid: WorkerInt(facts, "broker_pid", 1, int.MaxValue),
+            DescriptorPath: WorkerPath(facts, "descriptor_path"));
         var runParts = descriptor.RunId.Split('/');
         WorkerRequire(runParts.Length == 2 && runParts.All(static item => WorkerName(item, 128))
             && WorkerName(descriptor.Unit, 128) && descriptor.Unit.EndsWith(".service", StringComparison.Ordinal)
@@ -179,7 +208,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor : IEvidenceExecution
         WorkerRequire(response.GetProperty("ok").ValueKind == JsonValueKind.True && response.GetProperty("descriptor").ValueKind == JsonValueKind.Object);
         var number = response.GetProperty("job_remaining_seconds");
         WorkerRequire(number.ValueKind == JsonValueKind.Number && number.TryGetDouble(out var seconds)
-            && double.IsFinite(seconds) && seconds is > 0 and <= 3600);
+            && double.IsFinite(seconds) && seconds is > 0 and <= SupervisionTimeLimits.JobSeconds);
         var allowance = TimeSpan.FromSeconds(number.GetDouble());
         WorkerRequire(allowance > TimeSpan.Zero);
         return allowance;

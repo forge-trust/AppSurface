@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import binding
 import observation_worker_hits as worker_hits
@@ -402,6 +402,72 @@ class WorkerHitCustodyTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Invalid custody"):
                         worker_hits.read_joined_hits(42, stream.fileno(), {**live, "uid4": "876:876:876:876"},
                                                      fixture)
+
+    def test_observer_rejects_wrong_tracker_counts_before_opening(self):
+        with (patch.object(worker_hits.sys, "platform", "linux"), patch.object(os, "geteuid", return_value=0),
+              patch.object(worker_hits, "open_observer") as opened):
+            for leaves in ((self.leaf,), (self.leaf, self.qualification_leaf, self.leaf)):
+                with self.subTest(count=len(leaves)), self.assertRaisesRegex(ValueError, "one tracker per module"):
+                    worker_hits.observe("None", "plan", "native", "workflow", *leaves)
+            opened.assert_not_called()
+
+    def test_mark_failure_remains_primary_when_observer_close_also_fails(self):
+        libc = MagicMock()
+        libc.fanotify_init.return_value = 90
+        libc.fanotify_mark.return_value = -1
+        with (patch.object(worker_hits.ctypes, "CDLL", return_value=libc),
+              patch.object(worker_hits.ctypes, "get_errno", return_value=1),
+              patch.object(os, "close", side_effect=OSError(9, "observer close")) as close):
+            with self.assertRaises(OSError) as caught:
+                worker_hits.open_observer()
+        self.assertEqual(1, caught.exception.errno)
+        self.assertEqual(9, caught.exception.__cause__.errno)
+        close.assert_called_once_with(90)
+
+    def test_event_close_failure_still_closes_the_batch_and_preserves_event_errors(self):
+        events = b"".join(worker_hits.EVENT.pack(
+            worker_hits.EVENT.size, 3, 0, worker_hits.EVENT.size,
+            worker_hits.FAN_CLOSE_WRITE, fd, 42) for fd in (81, 82, 83))
+        for name in ("/tmp/unrelated", "/tmp/" + self.leaf):
+            with (self.subTest(name=name), patch.object(os, "read", return_value=events),
+                  patch.object(os, "readlink", return_value=name),
+                  patch.object(os, "close", side_effect=[OSError("event close"), None, None]) as close):
+                expected = "unexpected nonce" if name.endswith(self.leaf) else "event close"
+                with self.assertRaisesRegex((OSError, ValueError), expected):
+                    worker_hits.retain_events(100, {}, {})
+                self.assertEqual([call(81), call(82), call(83)], close.call_args_list)
+
+    def test_observer_attempts_every_close_before_emitting_hits(self):
+        def receive(_observer, leaves, retained):
+            retained.update({module: (42, fd) for module, fd in zip(leaves, (91, 92))})
+
+        process = MagicMock(returncode=0)
+        process.__enter__.return_value = process
+        process.poll.return_value = 0
+        for validation_error, close_error in ((None, None), (None, OSError("tracker close")),
+                                              (ValueError("worker mismatch"), OSError("tracker close"))):
+            with (self.subTest(invalid=bool(validation_error), failed_close=bool(close_error)),
+                  patch.object(worker_hits.sys, "platform", "linux"), patch.object(os, "geteuid", return_value=0),
+                  patch.object(worker_hits, "open_observer", return_value=90),
+                  patch.object(worker_hits.subprocess, "Popen", return_value=process),
+                  patch.object(worker_hits.select, "select", side_effect=[([90], [], []), ([], [], [])]),
+                  patch.object(worker_hits, "retain_events", side_effect=receive),
+                  patch.object(binding, "read", side_effect=[b'{"selector":"None"}', b'{}', b'{}']),
+                  patch.object(worker_hits, "read_joined_hits", side_effect=validation_error, return_value=self.raw),
+                  patch.object(worker_hits.sys, "stdout") as output,
+                  patch.object(os, "close", side_effect=[close_error, None, None]) as close):
+                if close_error:
+                    with self.assertRaises((OSError, ValueError)) as caught:
+                        worker_hits.observe("None", "plan", "native", "workflow", self.leaf, self.qualification_leaf)
+                    self.assertIs(validation_error or close_error, caught.exception)
+                    output.buffer.write.assert_not_called()
+                else:
+                    worker_hits.observe("None", "plan", "native", "workflow", self.leaf, self.qualification_leaf)
+                    output.buffer.write.assert_called_once()
+                    payload = binding.decode(output.buffer.write.call_args.args[0])
+                    self.assertEqual({module: binding.digest(self.raw) for module in worker_hits.MODULES},
+                                     payload["hitsSha256"])
+                self.assertEqual([call(91), call(92), call(90)], close.call_args_list)
 
     def test_close_events_retain_both_exact_trackers_from_one_worker_and_ignore_backups(self):
         leaves = {coverage.MODULE: self.leaf,

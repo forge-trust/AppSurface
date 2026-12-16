@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from fixture_test_support import COMMAND_RECEIPTS, command_receipt_capture
 
@@ -72,6 +72,67 @@ class SlotArchiveOutputControls(unittest.TestCase):
                         self.assertEqual(self.output.read_bytes(), b"original sentinel")
                 finally:
                     self.output.unlink()
+
+
+class SlotSelectorControls(unittest.TestCase):
+    def test_fixed_case_order_and_unsupported_selector_reject_before_readback(self):
+        self.assertEqual(("N01", "N02", "N03"), bridge.CASES)
+        context = {"selector": "Other", "output": "/unavailable/output"}
+
+        with patch.object(bridge, "read", wraps=bridge.read) as reader:
+            with self.assertRaisesRegex(ValueError, "slot-case-selector$"):
+                bridge.verify_packet(context, deadline=time.monotonic() + 5)
+
+        reader.assert_not_called()
+
+
+class SlotPacketControls(unittest.TestCase):
+    """Exercise the retained case copies without issuing a native result."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="c1-slot-packet-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.context = {"selector": "None", "output": str(self.root), "capture_path": self.root / "source.json"}
+        self.paths = [self.root / (case + "-evidence.json") for case in bridge.CASES]
+        self.packet = {"sample": 1}
+        self.raw = bridge.canonical(self.packet)
+
+    def write_packets(self):
+        for path in self.paths:
+            path.write_bytes(self.raw)
+
+    def test_matching_packets_use_the_original_deadline_and_size_limit(self):
+        self.write_packets()
+        deadline = time.monotonic() + 5
+        with patch.object(bridge, "read", wraps=bridge.read) as reader:
+            self.assertEqual(self.packet, bridge.read_case_packet(self.root, deadline=deadline))
+        self.assertEqual([call(path, bridge.MAX_JSON, deadline=deadline) for path in self.paths], reader.call_args_list)
+
+    def test_missing_secondary_packet_rejects_at_readback(self):
+        for path in self.paths[1:]:
+            with self.subTest(case=path.name):
+                self.write_packets()
+                path.unlink()
+                with self.assertRaises(FileNotFoundError) as error:
+                    bridge.verify_packet(self.context, deadline=time.monotonic() + 5)
+                self.assertEqual(str(path), error.exception.filename)
+
+    def test_equivalent_json_with_different_bytes_rejects_at_readback(self):
+        for path in self.paths[1:]:
+            with self.subTest(case=path.name):
+                self.write_packets()
+                path.write_bytes(self.raw.rstrip(b"\n"))
+                with self.assertRaisesRegex(ValueError, "packet-copy$"):
+                    bridge.verify_packet(self.context, deadline=time.monotonic() + 5)
+
+    def test_identical_noncanonical_packets_reject_at_readback(self):
+        for raw in (self.raw.rstrip(b"\n"), b" " + self.raw):
+            with self.subTest(raw=raw):
+                for path in self.paths:
+                    path.write_bytes(raw)
+                with self.assertRaisesRegex(ValueError, "packet-canonical$"):
+                    bridge.read_case_packet(self.root, deadline=time.monotonic() + 5)
 
 
 class SlotCommandLogControls(unittest.TestCase):

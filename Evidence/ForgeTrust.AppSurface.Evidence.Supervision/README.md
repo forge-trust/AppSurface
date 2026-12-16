@@ -21,6 +21,11 @@ Solution dispatch is rejected by the empty Observation preflight.
 Parsing records data only; the protected root owner independently checks filesystem identity, hashes and the
 original deadline before execution.
 
+The [supervisor time limits](SupervisionTimeLimits.cs) cap the original job remainder at one hour.
+The request and worker descriptor independently enforce the same [stage limits](../ForgeTrust.AppSurface.Evidence.Contracts/EvidenceRunBudgets.cs).
+The preparation frame uses milliseconds, READY uses seconds, and systemd uses microseconds.
+Converting units never restarts a deadline or adds a second stopping reserve.
+
 `EvidenceProcessRoleParser` reserves the `evidence supervise --request <path>` and
 `evidence worker --control <path>` roles before ordinary CLI configuration. The dedicated
 `ForgeTrust.AppSurface.Evidence.Observation.Qualification` executable is nonpackable and has no Trusted or
@@ -33,6 +38,34 @@ starts the worker and authenticated control server, then joins the original serv
 all owned resources under root custody and returns only after terminal filesystem verification and the final
 original-deadline check. Any uncertain join, cleanup, or custody check fails the run and preserves quarantine.
 
+Before opening protected inputs, the root owner requires an open-file limit of at least **18,946**.
+This covers two 8,192-node inventories, the longest request path including its root, a transient open and
+512 reserved descriptors. The owner raises its process-wide soft limit only as needed. Its direct children
+inherit that limit. A lower hard limit or an unverifiable change rejects launch. The hard limit and the
+separate systemd worker settings stay unchanged.
+
+The [worker recipe](LinuxWorkerUnit.cs) accepts generated worker and owner names only when their roles
+and run identifiers match the expected pair. The [owner check](LinuxOwnerActivation.cs) independently
+verifies the exact service name sampled from systemd and the live process identity.
+
+If preparation fails after reserving a name, the [account owner](LinuxRunAccounts.cs) waits for rollback
+even when the caller cancels. The [account utility](LinuxAccountUtility.cs) finishes its stop, join and
+resource cleanup attempts before reporting the outcome. The first [process-level fault](SupervisionCleanup.cs)
+takes precedence over cancellation and later failures. The [systemd transport](LinuxSystemdBackend.cs)
+joins the original call even if abort fails. When a start was reserved, the
+[pending start](SupervisionPendingStart.cs) waits for the start and both stop attempts before reporting
+the first process-level fault on the shared stop task. Recoverable errors retain their first closed diagnostic.
+
+The owner creates the fixed workspace directories as root and retains them before assigning account IDs.
+Setup, listener binding and custody use the same directory roles and independently verify the native objects.
+If setup fails before a worker is reserved, cleanup checks every original handle, name and directory listing,
+restores root-only ownership and permissions, then rechecks the tree throughout account deletion. If recovery
+fails, the accounts stay quarantined. The [account close task](LinuxRunAccounts.cs) releases the setup
+handles after cleanup and preserves the first diagnostic if both operations fail. A release failure alone
+also fails the close and quarantines the accounts. A process-level fault stops further deletions. The close
+task attempts workspace release, quarantines the accounts and rethrows the first such fault. A worker
+reservation always requires the original server and worker joins and full root custody.
+
 ## Worker receipt and causality
 
 The worker connects to the root-owned Unix control socket and verifies the actual root peer. Its bounded
@@ -40,8 +73,24 @@ The worker connects to the root-owned Unix control socket and verifies the actua
 identities, generated systemd unit and cgroup, protected input bindings, and timing limits. For this empty
 Observation worker, `mode` is `observation`, `observation_producer_ids` is empty, `solution` is always null,
 `diff_file` and `diff_sha256` are both null unless a protected diff was explicitly declared, and `proof_digest`
-is empty. The READY response contains exactly `ok`, `descriptor`, and `job_remaining_seconds`; the allowance is frozen by the root
-and includes connection time. Worker admission occurs only after peer, descriptor, runtime and deadline checks.
+is empty. The READY response contains exactly `ok`, `descriptor`, and `job_remaining_seconds`. At receipt of
+the final phased response, the worker uses the smaller of the fresh broker remainder and the original
+preparation allowance less all elapsed connection time. It measures subsequent work from that sample.
+Single-response handshakes retain the original connection clock. Worker admission occurs only after peer,
+descriptor, runtime and deadline checks.
+
+The standalone descriptor is limited to 64 KiB. The READY line has a separate 64 KiB limit that includes
+its final LF byte. For each later control request the worker authenticates the new socket's root peer and
+compares its PID with the broker pinned at handshake before writing any request bytes.
+
+The [control sequence](SupervisionControlSequence.cs) joins the original STOP callback and outstanding
+work before replying. WAIT shares that join even when its own I/O deadline expires. A recoverable STOP
+failure rejects with `ASEVD410`. The [first-failure diagnostic](EvidenceNativeObservationFailure.cs) retains
+only the error family and any allowlisted code for the cause. A worker request uses the `Stop` stage.
+If final cleanup initiates the stop, the stage is `DescendantsStop` and the request operation is null.
+For a process-level fault, STOP and WAIT propagate the original exception after the workload drain.
+The [control server](LinuxEmptyObservationControlServer.cs) finishes the control joins, and the
+[root owner](LinuxEmptyObservationExecution.cs) attempts worker and resource cleanup before rethrowing.
 
 The worker re-reads and hashes the protected policy and optional diff, resolves them through the existing
 Planner, and admits only the empty targeted Observation plan. The output allocator and producer registry do
@@ -49,6 +98,10 @@ not accept a caller-selected application or producer. The root retains the actua
 joins; a successful data record cannot substitute for their completion.
 
 ## Retained files and verification
+
+The [artifact writer and verifier](Worker/EvidenceLinuxArtifactRoot.cs) borrow the retained root for direct
+children. For nested paths they open and check each directory relative to its parent, then release the
+temporary directory handles on both success and failure. The root and completed files stay open until disposal.
 
 After successful execution, the worker writes exactly these files to the protected output slot:
 
@@ -68,6 +121,11 @@ The canonical summary has exactly seven fields: `Mode`, `ClaimKind`, `Eligibilit
 joins, terminal root custody and copied-file verification does the qualifier write its separate canonical
 five-field stdout receipt: `Mode`, `ClaimKind`, `Eligibility`, `ExecutionVerdict`, and `CleanupCompleted`.
 Failure emits a fixed diagnostic and no success receipt.
+
+An output or raw-results directory fault closes work admission and prevents success. Authenticated stop and
+wait still require independent checks of the owner, accounts, control path, peer and sealed descriptor.
+If detached manifest validation fails, the run stays failed. Cleanup can still release accounts after
+independently rechecking the original root custody. A native read failure or changed tree blocks release.
 
 `EvidenceEmptyObservationFiles.Verify` checks bounded copies and exact bytes; it grants no admission, native
 custody, enrollment, or accepted consumer proof. `RootCustody.VerifyObservationFiles` first requires successful

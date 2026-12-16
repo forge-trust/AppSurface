@@ -40,7 +40,7 @@ internal enum LinuxCustodyNodeKind
 internal static class LinuxCustodyData
 {
     /// <summary>Maximum original sealed descriptor length.</summary>
-    internal const ulong MaximumDescriptorBytes = 64 * 1024;
+    internal const ulong MaximumDescriptorBytes = EvidenceWorkerDescriptorData.MaximumJsonBytes;
     /// <summary>Maximum original evidence JSON length, using the existing canonical JSON bound.</summary>
     internal const ulong MaximumEvidenceBytes = EvidenceCanonicalJson.MaximumInputBytes;
 
@@ -80,8 +80,7 @@ internal static class LinuxCustodyData
     {
         RequireShape(kind, before);
         RequireShape(kind, after);
-        var permissions = IsDirectory(kind) ? 0x1c0 : kind == LinuxCustodyNodeKind.Socket ? 0x180 : 0x100;
-        if (after.Uid != 0 || after.Gid != 0 || after.Mode != (Type(kind) | permissions)
+        if (after.Uid != 0 || after.Gid != 0 || after.Mode != (Type(kind) | TerminalPermissions(kind))
             || before.DeviceMajor != after.DeviceMajor || before.DeviceMinor != after.DeviceMinor
             || before.Inode != after.Inode || before.LinkCount != after.LinkCount || before.Length != after.Length
             || before.ModifySeconds != after.ModifySeconds || before.ModifyNanoseconds != after.ModifyNanoseconds)
@@ -98,32 +97,23 @@ internal static class LinuxCustodyData
     /// <exception cref="EvidenceAdmissionException">Fixed ASEVD402 without supplied names or an inner exception.</exception>
     internal static void RequireInventory(LinuxCustodyNodeKind kind, IReadOnlyList<string> names)
     {
-        if (!IsDirectory(kind) || names is null || names.Count is < 0 or > 3) throw Rejected();
-        var unique = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var name in names)
-            if (unique.Count >= 3 || !AllowedName(kind, name) || !unique.Add(name)) throw Rejected();
-        var valid = kind switch
+        HashSet<string> remaining = kind switch
         {
-            LinuxCustodyNodeKind.Generation => unique.SetEquals(["worker", "output", "raw-results"]),
-            LinuxCustodyNodeKind.Control => unique.SetEquals(["broker", "worker-control.json"]),
-            LinuxCustodyNodeKind.Broker => unique.SetEquals(["control.sock"]),
-            LinuxCustodyNodeKind.RawResults => unique.Count == 0,
-            LinuxCustodyNodeKind.Output => unique.Count == 0 || unique.SetEquals(["evidence"]),
-            LinuxCustodyNodeKind.Slot => true, // Every retained name was checked; failed custody may be partial.
-            _ => false,
+            LinuxCustodyNodeKind.Generation => new(StringComparer.Ordinal) { "worker", "output", "raw-results" },
+            LinuxCustodyNodeKind.Control => new(StringComparer.Ordinal) { "broker", "worker-control.json" },
+            LinuxCustodyNodeKind.Broker => new(StringComparer.Ordinal) { "control.sock" },
+            LinuxCustodyNodeKind.RawResults => new(StringComparer.Ordinal),
+            LinuxCustodyNodeKind.Output => new(StringComparer.Ordinal) { "evidence" },
+            LinuxCustodyNodeKind.Slot => new(StringComparer.Ordinal) { "evidence-plan.json", "evidence-manifest.json", "evidence-summary.json" },
+            _ => throw Rejected(),
         };
-        if (!valid) throw Rejected();
+        if (names is null || names.Count is < 0 or > 3) throw Rejected();
+        // Each allowed name can be consumed once, even if the reported count is inaccurate.
+        foreach (var name in names)
+            if (!remaining.Remove(name)) throw Rejected();
+        if (remaining.Count != 0 && kind is not (LinuxCustodyNodeKind.Output or LinuxCustodyNodeKind.Slot))
+            throw Rejected();
     }
-
-    private static bool AllowedName(LinuxCustodyNodeKind kind, string? name) => kind switch
-    {
-        LinuxCustodyNodeKind.Generation => name is "worker" or "output" or "raw-results",
-        LinuxCustodyNodeKind.Control => name is "broker" or "worker-control.json",
-        LinuxCustodyNodeKind.Broker => name == "control.sock",
-        LinuxCustodyNodeKind.Output => name == "evidence",
-        LinuxCustodyNodeKind.Slot => name is "evidence-plan.json" or "evidence-manifest.json" or "evidence-summary.json",
-        _ => false,
-    };
 
     private static void RequireAccounts(LinuxRunAccountSnapshot accounts)
     {
@@ -159,7 +149,17 @@ internal static class LinuxCustodyData
         _ => throw Rejected(),
     };
 
-    private static int OriginalPermissions(LinuxCustodyNodeKind kind) => kind switch
+    /// <summary>Gets the exact root-only mode bits for a known role after custody or setup recovery.</summary>
+    internal static ushort TerminalPermissions(LinuxCustodyNodeKind kind) => Type(kind) switch
+    {
+        0x4000 => 0x1c0, // Directory, 0700.
+        0xc000 => 0x180, // Socket, 0600.
+        0x8000 => 0x100, // Regular file, 0400.
+        _ => throw Rejected(),
+    };
+
+    /// <summary>Gets the exact assigned mode bits for a known role before root custody.</summary>
+    internal static ushort OriginalPermissions(LinuxCustodyNodeKind kind) => kind switch
     {
         LinuxCustodyNodeKind.Generation => 0x1e8, // 0750.
         LinuxCustodyNodeKind.Control or LinuxCustodyNodeKind.Broker or LinuxCustodyNodeKind.RawResults => 0x1c8, // 0710.

@@ -37,8 +37,9 @@ internal sealed record LinuxSystemdStartFailure(EvidenceNativeObservationErrorKi
     {
         try
         {
+            var classification = EvidenceNativeObservationFailure.ClassifyError(error);
             Interlocked.CompareExchange(ref first, new(
-                EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.AccountCreate, error).ErrorKind,
+                classification.ErrorKind,
                 error is DBusErrorReplyException reply ? LinuxSystemdBackend.ClassifyStartError(reply.ErrorName) : null), null);
         }
         catch (Exception) { /* Data capture never replaces the existing dispatch/cleanup failure. */ }

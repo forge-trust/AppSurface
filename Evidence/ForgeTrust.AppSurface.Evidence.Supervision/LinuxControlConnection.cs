@@ -316,7 +316,8 @@ internal sealed class SupervisionControlLineFraming : IDisposable, IAsyncDisposa
         try
         {
             if (Volatile.Read(ref _validated) != 1 || Volatile.Read(ref _readyValidated) != 1
-                || (expectedPhase == ReadyForPreparationOrResponse && (milliseconds is null or <= 0 or > 3600000))
+                || (expectedPhase == ReadyForPreparationOrResponse
+                    && milliseconds is null or <= 0 or > SupervisionTimeLimits.JobMilliseconds)
                 || Interlocked.CompareExchange(ref _writerState, expectedPhase + 1, expectedPhase) != expectedPhase)
                 throw Reject(ControlLineFailure.InvalidSequence);
             using var cancellation = token.Register(static state => ((SupervisionControlLineFraming)state!).Dispose(), this);

@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Contracts;
 
@@ -7,8 +8,8 @@ namespace ForgeTrust.AppSurface.Evidence.Contracts;
 internal sealed partial class EvidenceLinuxWorkerSupervisor
 {
     /// <summary>Completes the existing exchange after the socket has passed the root-peer check.</summary>
-    /// <remarks>The caller owns the socket, the original handshake deadline, and both cancellation tokens.</remarks>
-    private static async Task<(EvidenceLinuxWorkerDescriptor Descriptor, TimeSpan Allowance)> ReadAuthenticatedReadyAsync(
+    /// <remarks>The caller owns the socket, original handshake timestamp and deadline, and both cancellation tokens.</remarks>
+    private static async Task<(EvidenceLinuxWorkerDescriptor Descriptor, TimeSpan Allowance, long AllowanceSampledAt)> ReadAuthenticatedReadyAsync(
         Socket socket, string socketPath, int brokerPid, long handshakeStarted, CancellationTokenSource handshakeDeadline,
         CancellationToken handshakeToken, CancellationToken cancellationToken)
     {
@@ -36,27 +37,29 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
             using var admissionCancellation = CancellationTokenSource.CreateLinkedTokenSource(
                 preparationCancellation.Token, admissionDeadline.Token);
             response = await frameReader.ReadAsync(admissionCancellation.Token).ConfigureAwait(false);
+            var finalReadySampledAt = TimeProvider.System.GetTimestamp();
             return ParseAndBindReadyResponse(response, socket, socketPath, brokerPid,
-                handshakeStarted, preparationAllowance, admissionCancellation.Token);
+                handshakeStarted, finalReadySampledAt, preparationAllowance, admissionCancellation.Token);
         }
 
         return ParseAndBindReadyResponse(response, socket, socketPath, brokerPid,
-            handshakeStarted, null, handshakeToken);
+            handshakeStarted, handshakeStarted, null, handshakeToken);
     }
 
-    private static (EvidenceLinuxWorkerDescriptor Descriptor, TimeSpan Allowance) ParseAndBindReadyResponse(
-        JsonElement response, Socket socket, string socketPath, int brokerPid, long started,
+    private static (EvidenceLinuxWorkerDescriptor Descriptor, TimeSpan Allowance, long AllowanceSampledAt) ParseAndBindReadyResponse(
+        JsonElement response, Socket socket, string socketPath, int brokerPid, long handshakeStarted, long finalReadySampledAt,
         TimeSpan? originalPreparationAllowance, CancellationToken admissionToken)
     {
         admissionToken.ThrowIfCancellationRequested();
-        var allowance = ParseWorkerRemainingAllowance(response);
-        if (originalPreparationAllowance is { } original && allowance > original) allowance = original;
+        var freshAllowance = ParseWorkerRemainingAllowance(response);
+        var boundedAllowance = BoundWorkerReadyAllowance(freshAllowance, originalPreparationAllowance,
+            TimeProvider.System, handshakeStarted, finalReadySampledAt);
         var descriptor = ParseWorkerDescriptor(response.GetProperty("descriptor"));
         ValidateWorkerRuntimeBinding(descriptor, socketPath, brokerPid, Environment.ProcessId, GetUid(), GetGid(), DateTimeOffset.UtcNow);
         if (RequireRootPeer(socket) != brokerPid) throw InvalidWorkerDescriptor();
         ValidateWorkerPreparationCompletion(admissionToken, originalPreparationAllowance,
-            TimeProvider.System.GetElapsedTime(started));
-        return (descriptor, allowance);
+            TimeProvider.System.GetElapsedTime(handshakeStarted));
+        return (descriptor, boundedAllowance.Allowance, boundedAllowance.SampledAt);
     }
 
     /// <summary>Requires the live original admission token and preparation allowance after final synchronous validation.</summary>
@@ -86,7 +89,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
                 || response.GetProperty("phase").GetString() != "pre-admission") throw InvalidWorkerDescriptor();
             var number = response.GetProperty("remaining_job_ms");
             if (number.ValueKind != JsonValueKind.Number || !number.TryGetInt64(out var milliseconds)
-                || milliseconds is <= 0 or > 3600000) throw InvalidWorkerDescriptor();
+                || milliseconds is <= 0 or > SupervisionTimeLimits.JobMilliseconds) throw InvalidWorkerDescriptor();
             return TimeSpan.FromMilliseconds(milliseconds);
         }
         catch (Exception error) when (error is InvalidOperationException
@@ -118,9 +121,30 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
     /// <remarks>This arithmetic helper creates no peer, supervisor, owner or admission.</remarks>
     internal static TimeSpan WorkerPreparationRemaining(TimeSpan allowance, TimeSpan elapsed)
     {
-        if (allowance <= TimeSpan.Zero || allowance > TimeSpan.FromHours(1)
+        if (allowance <= TimeSpan.Zero || allowance > SupervisionTimeLimits.Job
             || elapsed < TimeSpan.Zero || elapsed >= allowance) throw InvalidWorkerDescriptor();
         return allowance - elapsed;
+    }
+
+    /// <summary>Caps a phased ready allowance by the original preparation remainder at the final worker sample.</summary>
+    /// <param name="freshReadyAllowance">The broker's fresh positive ready allowance, at most one hour.</param>
+    /// <param name="originalPreparationAllowance">The initial authenticated preparation allowance, or null for the legacy exchange.</param>
+    /// <param name="clock">The monotonic clock for both worker timestamps.</param>
+    /// <param name="handshakeStarted">The original sample used by the legacy exchange.</param>
+    /// <param name="finalReadySampledAt">The sample taken after the phased final response has been read.</param>
+    /// <returns>The effective allowance and the timestamp from which the supervisor charges later work.</returns>
+    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD402 for invalid bounds or an expired original preparation allowance.</exception>
+    /// <remarks>The broker samples both values from the same fixed deadline. Its first sample is
+    /// rounded down to milliseconds and taken after connection starts. Charging the full connection
+    /// interval against that first sample bounds preparation and response transit even if READY stalls.</remarks>
+    internal static (TimeSpan Allowance, long SampledAt) BoundWorkerReadyAllowance(TimeSpan freshReadyAllowance,
+        TimeSpan? originalPreparationAllowance, TimeProvider clock, long handshakeStarted, long finalReadySampledAt)
+    {
+        if (freshReadyAllowance <= TimeSpan.Zero || freshReadyAllowance > SupervisionTimeLimits.Job)
+            throw InvalidWorkerDescriptor();
+        if (originalPreparationAllowance is not { } original) return (freshReadyAllowance, handshakeStarted);
+        var originalRemaining = WorkerPreparationRemaining(original, clock.GetElapsedTime(handshakeStarted, finalReadySampledAt));
+        return (freshReadyAllowance < originalRemaining ? freshReadyAllowance : originalRemaining, finalReadySampledAt);
     }
 
     /// <summary>Compares parsed facts to independently observed runtime identity; constructs no supervisor or admission.</summary>
@@ -155,7 +179,7 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
 /// <remarks>The caller owns the stream and supplies the connected socket's live peer check. This reader grants no identity or admission.</remarks>
 internal sealed class EvidenceLinuxWorkerHandshakeFrameReader(Stream stream, Func<bool> checkTransport)
 {
-    private const int MaximumFrameBytes = 64 * 1024;
+    private const int MaximumFrameBytes = SupervisionControlLineFraming.MaximumResponseLineBytes;
     private readonly byte[] _buffer = new byte[8192];
     private int _offset;
     private int _count;

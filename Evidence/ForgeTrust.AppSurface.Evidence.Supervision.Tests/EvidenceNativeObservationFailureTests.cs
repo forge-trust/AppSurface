@@ -672,6 +672,34 @@ public sealed class EvidenceNativeObservationFailureTests
     }
 
     [Fact]
+    public void SharedErrorClassificationIsPhaseIndependentAndFiltersAdmissionCodes()
+    {
+        var accepted = new EvidenceAdmissionException("ASEVD410", "safe problem");
+        var classification = EvidenceNativeObservationFailure.ClassifyError(accepted);
+        Assert.Equal((EvidenceNativeObservationErrorKind.Admission, "ASEVD410"), classification);
+
+        foreach (var phase in Enum.GetValues<EvidenceNativeObservationPhase>())
+        {
+            var failure = EvidenceNativeObservationFailure.Capture(phase, accepted);
+            Assert.Equal(classification.ErrorKind, failure.ErrorKind);
+            Assert.Equal(classification.DiagnosticCode, failure.DiagnosticCode);
+        }
+
+        var filtered = EvidenceNativeObservationFailure.ClassifyError(
+            new EvidenceAdmissionException("ASEVD403", "safe problem"));
+        Assert.Equal(EvidenceNativeObservationErrorKind.Admission, filtered.ErrorKind);
+        Assert.Null(filtered.DiagnosticCode);
+
+        var nested = EvidenceNativeObservationFailure.ClassifyError(
+            new CanaryException("ASEVD410-canary", accepted));
+        Assert.Equal(EvidenceNativeObservationErrorKind.Unknown, nested.ErrorKind);
+        Assert.Null(nested.DiagnosticCode);
+        var missing = EvidenceNativeObservationFailure.ClassifyError(null);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Unknown, missing.ErrorKind);
+        Assert.Null(missing.DiagnosticCode);
+    }
+
+    [Fact]
     public void ActualClosedAdmissionErrorIsProjectedWithoutCreatingAnAdmissionFactory()
     {
         var attempt = new SupervisionSingleAttempt();

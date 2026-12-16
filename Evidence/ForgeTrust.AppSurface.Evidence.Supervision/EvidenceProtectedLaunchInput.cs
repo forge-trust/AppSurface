@@ -90,6 +90,9 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
         LinuxProtectedDeployment? runtime = null;
         try
         {
+            LinuxProtectedDeployment.ValidateAbsolute(requestPath);
+            token.ThrowIfCancellationRequested();
+            LinuxProtectedDeployment.EnsureOpenFileDescriptorCapacity();
             var file = LinuxProtectedNode.OpenAbsolute(requestPath, false, false,
                 EvidenceSupervisorRequest.MaximumRequestBytes, nodes, token);
             var bytes = file.ReadRequest(token);
@@ -170,7 +173,7 @@ internal sealed class EvidenceProtectedLaunchInput : IDisposable
     /// <summary>Checks the original request deadline against its bounded startup allowance.</summary>
     internal static void RequireLaunchWindow(TimeSpan allowance, TimeSpan elapsed)
     {
-        if (allowance <= TimeSpan.Zero || allowance > TimeSpan.FromHours(1) || elapsed >= allowance)
+        if (allowance <= TimeSpan.Zero || allowance > SupervisionTimeLimits.Job || elapsed >= allowance)
             throw LinuxProtectedDeployment.InvalidDeployment();
     }
 

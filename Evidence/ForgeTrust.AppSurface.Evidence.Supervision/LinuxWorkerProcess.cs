@@ -247,11 +247,22 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             _backend = await LinuxSystemdBackend.ConnectAsync(startup.Token).ConfigureAwait(false);
             RequireActive(startup.Token);
             var request = _input.Request;
-            _recipe = LinuxWorkerUnit.Create(Unit, _owner.Unit, request.RuntimeHost, request.EntryPath,
-                _accountData.WorkerUid, _accountData.WorkerGid, _workspace.ControlSocket, request.ToolRoot,
-                request.SubjectRoot, _workspace.OutputParent, _workspace.RawResultsRoot,
-                _owner.Remaining, TimeSpan.FromSeconds(request.StoppingSeconds),
-                _pipes.StandardOutput, _pipes.StandardError);
+            _recipe = LinuxWorkerUnit.Create(
+                worker: Unit,
+                owner: _owner.Unit,
+                runtimeHost: request.RuntimeHost,
+                managedEntry: request.EntryPath,
+                workerUid: _accountData.WorkerUid,
+                workerGid: _accountData.WorkerGid,
+                controlSocket: _workspace.ControlSocket,
+                toolRoot: request.ToolRoot,
+                preparedSubjectRoot: request.SubjectRoot,
+                outputParent: _workspace.OutputParent,
+                deniedSubjectResults: _workspace.RawResultsRoot,
+                remainingJobAllowance: _owner.Remaining,
+                stopping: TimeSpan.FromSeconds(request.StoppingSeconds),
+                stdout: _pipes.StandardOutput,
+                stderr: _pipes.StandardError);
             try
             {
                 await _pending.StartAsync(ct =>

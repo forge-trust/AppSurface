@@ -431,11 +431,18 @@ CLI performs the merge. This baseline input contains exactly one unlinked
 `observation-coverage-None-{runId}-{runAttempt}` directory. Its unlinked `receipt.json`, `result.json`, and
 `coverage.cobertura.xml` bind one completed N01–N03 replay. The closed schema-v2 receipt binds the selector,
 commit, tree, SDK, repository, run, attempt, source capture hash, completed result hash, and Cobertura report
-hash. The result must list N01, N02, and N03 exactly once, in order, with successful case records. The SDK is
+hash. On a [rerun](#rerunning-failed-coverage-jobs), the collector captures the current workflow identity once.
+The replay must match that attempt even when `--evidence-attempt` selects an earlier attempt for the collection
+receipt. The receipt, replay result and each case reject duplicate, missing or unexpected fields.
+The result must list N01, N02, and N03 exactly once, in order, with successful case records. The SDK is
 `10.0.402`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
+Replay input, collection output and temporary merge staging must be disjoint. A trailing directory
+separator does not change that check. Directories with a shared name prefix may be siblings.
 The bounded XML reader rejects DTDs, processing instructions, external references, source paths outside the
-checkout, and any module other than the exact Supervision and Qualification modules. Supervision classes must resolve under the Supervision
-source tree, and Qualification classes must resolve to the existing worker-execution source file. Each module
+checkout, and any module other than the exact Supervision and Qualification modules. Supervision classes
+must resolve under the Supervision source tree, and Qualification classes must resolve to the existing
+worker-execution source file. Both checks reject symbolic links or reparse points anywhere in the resolved
+source path, including the file itself. Each module
 must have positive source-line hits, and the Qualification hit must include the authenticated worker execution
 state machine.
 
@@ -450,16 +457,19 @@ source line must match the largest count reported by one input. Report totals ma
 line and branch points, and baseline covered counts must be preserved. The composed covered branch count
 at each line is bounded by the hits reported by the inputs. The patch gate also reads method rows.
 For a local function, Coverlet can report a branch under one method while ReportGenerator repeats
-the same observation under both the function and its enclosing method. The validator counts that
-observation across the baseline rows only when each method row matches its class row, branch
-denominators agree and the merged methods match the baseline names, classes and signatures.
+the same observation under multiple methods. The validator projects the replay's per-row hits onto
+the baseline class and each distinct method only when each method matches its class observation,
+the per-row branch denominators agree and the merged method names, classes and signatures match
+the baseline. A repeated class or method disqualifies the projection. All rows still contribute to raw totals.
 The class summary is still checked independently. The original aggregate remains
 at `coverage/coverage-original.cobertura.xml`, and the retained N01–N03 result, report and receipt remain under
 `coverage/observation-coverage-supplement/None/`. A source point or summary mismatch leaves the original report
 in place. The `coverage-collection-diagnostics` artifact includes
 `coverage/observation-composition-diagnostic.json` with the first failed check, expected and actual counts,
 and, where applicable, the source line number and the upper bound on branch hits. For a branch hit range,
-`expected` is the lower bound. Temporary merge staging is removed when the merge finishes or fails.
+`expected` is the lower bound. The validator removes temporary staging on success or failure and
+rejects a replacement link without following it. If both composition and cleanup fail, the cleanup
+diagnostic takes priority and the inner aggregate retains both failures, including cancellation.
 The composed report replaces `coverage/coverage.cobertura.xml`, so aggregate and patch
 gates consume the same primary report. The unchanged timings file remains intact, and the ordinary
 collection receipt is written afterward with the composed report hash. This intake adds observations only
@@ -500,40 +510,39 @@ Without history, unknown projects keep input order.
 
 ### Rerunning failed coverage jobs
 
-GitHub's [**Re-run failed jobs**](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/re-running-workflows-and-jobs)
-increases `github.run_attempt` for the whole run, but keeps successful jobs, their outputs and their
-artifacts. A job that looks for its input under the current attempt number then misses what the earlier
-job uploaded. The coverage jobs in `build.yml` therefore share an *evidence attempt*: the attempt that ran
-`coverage-evidence-plan`, published as that job's `evidence_attempt` output.
+For a transient failure in [Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml), choose a
+[GitHub rerun](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/re-running-workflows-and-jobs)
+based on which jobs must run again. If the combined report shows a coverage shortfall, check for missing
+measurements and uncovered code before retrying.
 
-| Rerun choice | Evidence attempt | What is reused |
+| What happened | Rerun choice | Why |
 | --- | --- | --- |
-| Re-run failed jobs | Unchanged, unless planning itself failed | Successful planning, candidate, native and collection jobs |
-| Re-run all jobs | The new attempt | Nothing; every job produces fresh evidence |
+| Evidence needed from a successful job is missing, expired or suspect | **Re-run all jobs** | Every producer generates fresh evidence. |
+| Observation worker qualification failed | **Re-run failed jobs** | The worker runs again and produces a replay for the new attempt. |
+| The worker passed, but solution coverage collection failed or could not start | **Re-run all jobs** | Collection needs a replay from its own attempt. Retaining the successful worker job would leave only the earlier replay. |
+| Collection passed and a downstream job failed transiently | **Re-run failed jobs** | The final gate can reuse the verified collection from the same run. |
 
-The evidence attempt names the `coverage-cli-candidate-*`, `coverage-native-*` and
-`solution-coverage-collection-*` artifacts. It is also part of the candidate CLI version, the native capture
-manifests, the collection receipt and the final fan-in checks. Reuse stays within one run, so the source
-commit cannot change, and consumers still check the commit, tree, SDK and hashes.
+**Re-run failed jobs** increments `github.run_attempt` and keeps successful jobs and their outputs.
+The [Observation worker](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/README.md) publishes
+`observation-coverage-None-{runId}-{runAttempt}` for one day. The collector always checks the current
+`github.run_attempt` for this replay, even when the planning job succeeded on an earlier attempt.
+The [Linux native capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection)
+runs inside `coverage-collection`, so retrying that capture also repeats solution collection.
+
+The *evidence attempt* is the attempt that ran `coverage-evidence-plan`. That job publishes
+`evidence_attempt` for the shared `coverage-cli-candidate-*`, `coverage-native-*` and
+`solution-coverage-collection-*` artifacts, which are retained for seven days. The evidence attempt is
+also part of the candidate CLI version, the native capture manifests, the collection receipt and the final
+fan-in checks. Reuse stays within one run, so the source commit cannot change, and consumers still check
+the commit, tree, SDK and hashes.
 
 Pass it as `--evidence-attempt <n>` to `collect-coverage`, and to `run` with `--coverage-collection`.
 Without the option, the validator uses `GITHUB_RUN_ATTEMPT`. The value must be a positive integer no greater
 than `GITHUB_RUN_ATTEMPT`, and both commands must receive the same value or import rejects the collection.
 
-Keep these limits in mind:
-
-- Use **Re-run all jobs** when the evidence itself is suspect. A failed-jobs rerun trusts jobs that passed.
-- The shared artifacts expire after 7 days. After that, only a full rerun can succeed.
-- A rerun job replaces its own earlier artifacts, including diagnostics. Download diagnostics you need before
-  rerunning. Failed native captures and packed reuse diagnostics keep the real attempt number in their names,
-  so they are not replaced.
-- The [Linux native capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection) is part of
-  `coverage-collection`. If only that capture fails, a retry repeats the whole collection.
-- In a new coverage job, use `evidence_attempt` for anything another job reads. Use `github.run_attempt` only
-  for output that no other job consumes.
-- Use `evidence_attempt` for shared coverage artifacts. The protected Observation supplement requires a replay
-  from the current attempt. If collection needs a retry and the worker job already passed, use **Re-run all jobs**
-  so the worker produces a new same-attempt supplement.
+Download diagnostics you need before rerunning. A job can replace its own earlier artifacts.
+Failed native captures and packed reuse diagnostics keep the actual attempt number in their names,
+so each attempt has a distinct artifact.
 
 This does not apply to release publication. The [release artifact transport](../../docs/tailwind-artifact-provenance.md#artifact-attempt-mismatch)
 deliberately rejects receipts from an earlier attempt and requires a full rerun.

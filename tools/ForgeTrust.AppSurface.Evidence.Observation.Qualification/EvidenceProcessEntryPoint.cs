@@ -23,7 +23,8 @@ internal static class EvidenceProcessEntryPoint
     /// <remarks>
     /// Supervisor success emits only canonical Mode, ClaimKind, Eligibility, ExecutionVerdict and
     /// CleanupCompleted fields from the actual returned manifest, after native execution and cleanup
-    /// return. Root execution/cleanup rejection emits one closed four-field diagnostic on stderr, then
+    /// return. Root execution/cleanup rejection writes the closed diagnostic from
+    /// <see cref="EvidenceNativeObservationFailure.ToJson()"/> to stderr, followed by
     /// the unchanged fixed ASEVD410 message. Unsupported/unprivileged entry and clean caller cancellation
     /// keep their original ASEVD402 behavior without this packet. Capturing this console cannot replace
     /// the protected execution or inject a positive result.

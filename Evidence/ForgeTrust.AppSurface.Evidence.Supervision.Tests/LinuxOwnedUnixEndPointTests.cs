@@ -26,8 +26,9 @@ public sealed class LinuxOwnedUnixEndPointTests
             byte[] offered = [42];
             Assert.Equal(1, await replacement.SendAsync(offered.AsMemory(), SocketFlags.None, deadline.Token));
 
+            using var stream = new NetworkStream(worker, ownsSocket: false);
             var rejection = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
-                EvidenceLinuxWorkerSupervisor.RejectChangedRootPeerAsync(worker).AsTask());
+                EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(stream, 123, 456, new { op = "stop" }, deadline.Token));
 
             Assert.Equal("ASEVD402", rejection.Code);
             Assert.Null(rejection.InnerException);

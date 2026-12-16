@@ -12,10 +12,7 @@ spec = importlib.util.spec_from_file_location("c1_fixture_test_materializer", RO
 fixture_source = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture_source)
 
-SCRIPTS = {ROOT / rel.removesuffix(".in"): case for case, rel in fixture_source.TEMPLATES.items()
-           if case not in fixture_source.INDEXED}
-SCRIPTS.update({ROOT / f"procedures/slot/checkpoint-{case.lower()}.sh": case
-                for case in fixture_source.INDEXED})
+SCRIPTS = {ROOT / rel.removesuffix(".in"): case for case, rel in fixture_source.TEMPLATES.items()}
 
 
 def fixture_inputs(case):

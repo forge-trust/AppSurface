@@ -28,6 +28,7 @@ internal sealed class SupervisionControlSequence
     private readonly object _gate = new();
     private readonly SupervisionWorkRegistry _workloads;
     private readonly Func<CancellationToken, Task<SupervisionControlJoinFacts>> _stopActual;
+    private readonly LinuxControlFailureLatch? _failures;
     private Task? _stop;
     private SupervisionControlJoinFacts? _joins;
     private Reply? _readyReply;
@@ -41,16 +42,18 @@ internal sealed class SupervisionControlSequence
     private bool _exitAcknowledged;
     private bool _failed;
 
-    /// <summary>Creates empty procedure state; neither argument dispatches during construction.</summary>
+    /// <summary>Creates empty procedure state without dispatching work.</summary>
     /// <param name="workloads">Actual descendant ledger, excluding worker-process and control-handler ownership.</param>
     /// <param name="stopActual">Original real containment/join task, returning explicit assertions only after joining.</param>
+    /// <param name="failures">Server's first-fault latch for closed diagnostics before STOP rejection. Omit for standalone use.</param>
     internal SupervisionControlSequence(SupervisionWorkRegistry workloads,
-        Func<CancellationToken, Task<SupervisionControlJoinFacts>> stopActual)
+        Func<CancellationToken, Task<SupervisionControlJoinFacts>> stopActual, LinuxControlFailureLatch? failures = null)
     {
         ArgumentNullException.ThrowIfNull(workloads);
         ArgumentNullException.ThrowIfNull(stopActual);
         _workloads = workloads;
         _stopActual = stopActual;
+        _failures = failures;
     }
 
     /// <summary>Gets irreversible workload admission closure, independently of physical settlement.</summary>
@@ -78,9 +81,12 @@ internal sealed class SupervisionControlSequence
 
     /// <summary>Closes admission immediately and registers one shared containment plus workload-drain task.</summary>
     /// <param name="token">First caller's original owner cleanup token; later callers cannot replace it.</param>
+    /// <param name="finalDrain">True when server cleanup initiates STOP without a parsed request.
+    /// Only the first caller supplies the diagnostic context. The join and rejection rules are identical.</param>
     /// <returns>The same owned task, including permanent failure. Actual callback and ledger drain always join.</returns>
-    /// <remarks>Does not join any control handler or the worker process; callback same-owner reentry rejects.</remarks>
-    internal Task StopAsync(CancellationToken token)
+    /// <remarks>Does not join any control handler or the worker process. Callback same-owner reentry rejects.
+    /// After workload drain, recoverable callback failures reject with ASEVD410 and process-level faults propagate unchanged.</remarks>
+    internal Task StopAsync(CancellationToken token, bool finalDrain = false)
     {
         RequireOutsideProcedure();
         var dispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -89,7 +95,7 @@ internal sealed class SupervisionControlSequence
         {
             if (_stop is not null) return _stop;
             var drained = _workloads.CloseAndJoinWorkloadsAsync();
-            stop = StopCoreAsync(dispatch.Task, drained, token);
+            stop = StopCoreAsync(dispatch.Task, drained, token, finalDrain);
             _stop = stop;
         }
         dispatch.SetResult();
@@ -102,7 +108,8 @@ internal sealed class SupervisionControlSequence
     /// Rejects when no stop is registered or when the stop callback attempts to join itself. The first
     /// stop caller's retained cleanup token remains in force; this operation creates no token or timer
     /// and never detaches cancellation-ignoring work. Completed stop failure stays latched but permits
-    /// a subsequent negative ClaimWait response. Call before acquiring the server's reply-order gate,
+    /// a subsequent negative ClaimWait response for recoverable failures. Process-level faults propagate
+    /// from the shared stop task. Call before acquiring the server's reply-order gate,
     /// then claim and commit the response through the existing write/close procedure. Joining creates
     /// no reply claim, acknowledgement or native exit authority.
     /// </remarks>
@@ -198,32 +205,46 @@ internal sealed class SupervisionControlSequence
         && _joins is { PendingStartsJoined: true, WorkloadsJoined: true, OutputPumpsJoined: true }
         && IsWorkAdmissionClosed && _workloads.ActiveWorkloads == 0;
 
-    private async Task StopCoreAsync(Task dispatch, Task<bool> drained, CancellationToken token)
+    private async Task StopCoreAsync(Task dispatch, Task<bool> drained, CancellationToken token, bool finalDrain)
     {
         await dispatch.ConfigureAwait(false);
-        SupervisionControlJoinFacts? joins = null;
-        var callbackFailed = false;
+        SupervisionControlJoinFacts joins;
         var previous = CurrentProcedure.Value;
         CurrentProcedure.Value = new(this, previous);
         try
         {
             var actual = _stopActual(token);
             if (actual is null) throw Rejected();
-            joins = await actual.ConfigureAwait(false);
-            if (joins is null) throw Rejected();
+            joins = await actual.ConfigureAwait(false) ?? throw Rejected();
         }
-        catch (Exception) { callbackFailed = true; lock (_gate) FailLocked(); }
-        finally { CurrentProcedure.Value = previous; }
-        // Callback failure or cancellation never detaches already registered descendant ownership.
-        await drained.ConfigureAwait(false);
+        catch (Exception error)
+        {
+            var recoverable = Recoverable(error);
+            if (recoverable) CaptureStopFailure(error);
+            lock (_gate) FailLocked();
+            if (!recoverable) throw;
+            throw Rejected();
+        }
+        finally
+        {
+            CurrentProcedure.Value = previous;
+            // Neither cancellation nor a process-level fault can detach registered work.
+            await drained.ConfigureAwait(false);
+        }
         lock (_gate)
         {
             _joins = joins;
-            if (token.IsCancellationRequested
-                || joins is not { PendingStartsJoined: true, WorkloadsJoined: true, OutputPumpsJoined: true })
-            { FailLocked(); callbackFailed = true; }
-            if (callbackFailed) throw Rejected();
+            if (token.IsCancellationRequested)
+                CaptureStopFailure(new OperationCanceledException(token));
+            else if (joins is { PendingStartsJoined: true, WorkloadsJoined: true, OutputPumpsJoined: true })
+                return;
+            FailLocked();
+            throw Rejected();
         }
+
+        void CaptureStopFailure(Exception error) => _failures?.Capture(
+            finalDrain ? LinuxControlFailureStage.DescendantsStop : LinuxControlFailureStage.Stop,
+            finalDrain ? null : EvidenceControlOperation.Stop, error);
     }
 
     private void FailLocked()

@@ -7,14 +7,16 @@ import types
 
 
 HERE = Path(__file__).resolve().parent
+MAX_CAPTURE = 8 * 1024**2
+MAX_BRIDGE = 131072
 
 
-def bridge(capture_raw):
+def bridge(capture_raw, *, read, deadline):
     """Load the fixed captured bridge after the dispatcher's source verification."""
     capture = json.loads(capture_raw)
     path = HERE / "bridge.py"
-    raw = path.read_bytes()
-    if len(raw) > 131072 or hashlib.sha256(raw).hexdigest() != capture["files"][
+    raw = read(path, MAX_BRIDGE, deadline=deadline)
+    if hashlib.sha256(raw).hexdigest() != capture["files"][
         ".github/issue779-checkpoint1/procedures/slot/bridge.py"]["sha256"]:
         raise ValueError("slot-bridge-binding")
     module = types.ModuleType("c1_fixed_slot_bridge")
@@ -23,17 +25,21 @@ def bridge(capture_raw):
     return module
 
 
-def execute(context, *, deadline):
+def capture_bytes(context, *, read, deadline):
+    """Read and bind the current capture through the dispatcher's bounded reader."""
+    raw = read(context["capture_path"], MAX_CAPTURE, deadline=deadline)
+    if hashlib.sha256(raw).hexdigest() != context["capture_sha256"]:
+        raise ValueError("slot-capture-binding")
+    return raw
+
+
+def execute(context, *, read, deadline):
     """Run the original fixed slot procedure and validate its retained bytes."""
-    raw = Path(context["capture_path"]).read_bytes()
-    if len(raw) > 8 * 1024**2 or hashlib.sha256(raw).hexdigest() != context["capture_sha256"]:
-        raise ValueError("slot-capture-binding")
-    return bridge(raw).execute_case(context, deadline=deadline)
+    raw = capture_bytes(context, read=read, deadline=deadline)
+    return bridge(raw, read=read, deadline=deadline).execute_case(context, deadline=deadline)
 
 
-def verify_retained_evidence(context, *, deadline):
+def verify_retained_evidence(context, *, read, deadline):
     """Re-read actual files and original data predicates without starting work."""
-    raw = Path(context["capture_path"]).read_bytes()
-    if len(raw) > 8 * 1024**2 or hashlib.sha256(raw).hexdigest() != context["capture_sha256"]:
-        raise ValueError("slot-capture-binding")
-    return bridge(raw).verify_packet(context, deadline=deadline)
+    raw = capture_bytes(context, read=read, deadline=deadline)
+    return bridge(raw, read=read, deadline=deadline).verify_packet(context, deadline=deadline)

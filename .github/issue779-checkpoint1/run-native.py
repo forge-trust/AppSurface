@@ -34,19 +34,18 @@ ADAPTERS = {"None": "slot/adapter.py"}
 RUN_SECONDS = 900
 WORKFLOW = re.compile(r"github-actions-[1-9][0-9]*-[1-9][0-9]*\Z")
 AUDIT_CATEGORIES = frozenset((
-    "ELF-row-bound", "OS-before-after", "OS-node-before-after", "additional-helper-count",
-    "additional-helper-overlap", "alias-before-after", "alias-changed", "alias-integer-bound",
+    "ELF-row-bound", "OS-before-after", "OS-node-before-after", "alias-before-after",
+    "alias-changed", "alias-integer-bound",
     "alias-link-bound", "alias-metadata", "alias-root-escape", "alias-row-bound", "alias-step-bound",
     "alias-target", "audit-byte-bound", "cache-format", "cache-row-bound", "cache-soname",
-    "command-deadline", "command-output-bound", "command-reserve", "deadline", "deadline-input",
+    "command-deadline", "command-group-retained", "command-output-bound", "command-reserve",
+    "deadline", "deadline-input",
     "dependency-row-bound", "dependency-shape", "dependency-unresolved-or-ambiguous",
     "deployment-before-after", "deployment-link", "directory-changed", "file-bound-or-shape",
     "file-changed", "file-growth", "file-hash-changed", "file-open-substitution", "file-row-bound",
     "identity-changed", "interpreter-shape", "metadata-command-failed", "named-file-changed",
     "node-bound", "os-file-shape", "os-metadata", "os-parent", "os-tool-not-ELF",
-    "output-ancestor", "output-metadata", "output-parent-changed", "output-parent-link",
-    "output-parent-substitution", "output-private-parent", "output-write", "path-shape",
-    "python-alternate-bootstrap", "python-stdlib-before-after", "python-stdlib-byte-bound",
+    "path-shape", "python-alternate-bootstrap", "python-stdlib-before-after", "python-stdlib-byte-bound",
     "python-stdlib-directory-changed", "python-stdlib-empty", "python-stdlib-node-bound",
     "python-stdlib-node-kind", "reap-deadline", "required-os-tool-missing", "runpath-directory",
     "runpath-directory-missing", "runpath-shape", "sealed-directory", "sealed-file", "sealed-root",
@@ -399,8 +398,7 @@ def run(args):
     execution = {"workflow_identity": args.workflow_identity, "generation": uuid.uuid4().hex}
     save(destination / "execution.json", binding.canonical(execution))
     supplied = context(destination, plan, build, execution, deadline=end)
-    actual = selected.execute(supplied, deadline=end)
-    rows = actual if type(actual) is list else [actual]
+    rows = selected.execute(supplied, read=binding.read, deadline=end)
     result = {"schema": "issue779-checkpoint1-result-v1", "source": plan["source"],
               "source_capture_sha256": plan["source_capture_sha256"], "selector": plan["selector"],
               "build_receipt_sha256": binding.digest(build_raw), "plan_sha256": binding.digest(plan_raw),
@@ -409,8 +407,8 @@ def run(args):
     for row in rows:
         evidence = binding.read(destination / (row["case"] + "-evidence.json"), deadline=end)
         binding.require(binding.digest(evidence) == row["evidence_sha256"], "native-evidence-hash")
-    verified = selected.verify_retained_evidence(supplied, deadline=end)
-    binding.require((verified if type(verified) is list else [verified]) == rows, "native-retained-evidence")
+    verified = selected.verify_retained_evidence(supplied, read=binding.read, deadline=end)
+    binding.require(type(verified) is list and verified == rows, "native-retained-evidence")
     binding.require(time.monotonic() < end, "native-run-deadline")
     save(destination / "result.json", binding.canonical(result))
     return result

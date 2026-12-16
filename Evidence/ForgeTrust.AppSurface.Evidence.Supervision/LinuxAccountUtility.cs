@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
 /// <summary>Executes fixed root account commands under the actual single-use owner's original lifetime.</summary>
@@ -142,9 +144,7 @@ internal sealed class LinuxAccountUtility
                 catch (Exception error) { outcome.Fail(error); }
             }
         }
-        outcome.Stage = LinuxAccountUtilityStage.FinalOwnerCheck;
-        RequireFinalOwner(outcome.CallerCancelled, outcome.Failed, token, outcome.Capture,
-            () => RequireOwner(owner, cleanup, token));
+        outcome.RequireFinalOwner(token, () => RequireOwner(owner, cleanup, token));
     }
 
     /// <summary>Tracks a single utility's diagnostics and joins. Only the native executor can publish settlement.</summary>
@@ -155,6 +155,8 @@ internal sealed class LinuxAccountUtility
     internal sealed class AttemptOutcome(LinuxAccountFailureLatch failures, bool cleanup,
         LinuxRunAccountOperation operation, Func<LinuxSystemdStartError?> dbusCategory)
     {
+        private Exception? _fatal;
+
         /// <summary>Gets or sets the current diagnostic stage.</summary>
         internal LinuxAccountUtilityStage Stage { get; set; } = LinuxAccountUtilityStage.OwnerCheck;
         /// <summary>Gets or sets the last selected terminal code.</summary>
@@ -167,15 +169,21 @@ internal sealed class LinuxAccountUtility
         internal bool CallerCancelled { get; private set; }
 
         /// <summary>Retains the first diagnostic without replacing it with a later cleanup error.</summary>
-        internal void Capture(Exception error) => failures.Capture(cleanup
+        private void Capture(Exception error) => failures.Capture(cleanup
             ? LinuxAccountPreparationStage.CleanupUtility : LinuxAccountPreparationStage.UtilityExecute,
             Stage, operation, error, ObservedCode, ObservedStatus, dbusCategory());
 
-        /// <summary>Records a failure. Only the execution catch supplies the caller's token.</summary>
+        /// <summary>Retains the first process-level fault through teardown. Only the execution catch supplies the caller's token.</summary>
         internal void Fail(Exception error, CancellationToken caller = default)
         {
-            Capture(error);
             Failed = true;
+            if (_fatal is not null) return;
+            if (!SupervisionCleanup.Recoverable(error))
+            {
+                _fatal = error;
+                return;
+            }
+            Capture(error);
             if (error is OperationCanceledException && caller.IsCancellationRequested) CallerCancelled = true;
         }
 
@@ -186,8 +194,9 @@ internal sealed class LinuxAccountUtility
             if (!Failed && !token.IsCancellationRequested) return;
             try
             {
-                CaptureCallerCancellationBeforeTeardown(failures, cleanup, operation, token,
-                    ObservedCode, ObservedStatus, dbusCategory());
+                if (_fatal is null)
+                    CaptureCallerCancellationBeforeTeardown(failures, cleanup, operation, token,
+                        ObservedCode, ObservedStatus, dbusCategory());
                 begin();
             }
             catch (Exception error) { Fail(error); }
@@ -230,6 +239,24 @@ internal sealed class LinuxAccountUtility
             catch (Exception error) { Fail(error); joined = false; }
             return joined;
         }
+
+        /// <summary>Publishes the terminal outcome after the original joins and physical settlement check.</summary>
+        /// <param name="token">The original caller token. Late cancellation fails the join.</param>
+        /// <param name="requireOwner">Rechecks the original owner only after a successful attempt.</param>
+        /// <remarks>The first process-level fault takes precedence over cancellation and recoverable failure.</remarks>
+        internal void RequireFinalOwner(CancellationToken token, Action requireOwner)
+        {
+            Stage = LinuxAccountUtilityStage.FinalOwnerCheck;
+            if (_fatal is not null) ExceptionDispatchInfo.Throw(_fatal);
+            if (CallerCancelled) throw new OperationCanceledException(token);
+            if (Failed || token.IsCancellationRequested)
+            {
+                if (token.IsCancellationRequested) Capture(new OperationCanceledException(token));
+                throw LinuxSystemdBackend.InvalidControl();
+            }
+            try { requireOwner(); }
+            catch (Exception error) when (SupervisionCleanup.Recoverable(error)) { Capture(error); throw; }
+        }
     }
 
     /// <summary>Rechecks the owner before every group sample, using the original stop token for each wait.</summary>
@@ -243,21 +270,6 @@ internal sealed class LinuxAccountUtility
             if (GroupEmpty(readGroup(token))) return;
             await Task.Delay(TimeSpan.FromMilliseconds(25), token).ConfigureAwait(false);
         }
-    }
-
-    /// <summary>Preserves caller cancellation observed during execution and rejects later cancellation as a failed join.</summary>
-    /// <remarks>Runs only after teardown. A final owner failure retains its original exception and diagnostic.</remarks>
-    internal static void RequireFinalOwner(bool cancelled, bool failure, CancellationToken token,
-        Action<Exception> capture, Action requireOwner)
-    {
-        if (cancelled) throw new OperationCanceledException(token);
-        if (failure || token.IsCancellationRequested)
-        {
-            if (token.IsCancellationRequested) capture(new OperationCanceledException(token));
-            throw LinuxSystemdBackend.InvalidControl();
-        }
-        try { requireOwner(); }
-        catch (Exception error) { capture(error); throw; }
     }
 
     /// <summary>Retains observed caller cancellation before any teardown operation can fail.</summary>

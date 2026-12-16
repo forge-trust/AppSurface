@@ -19,6 +19,25 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed record PathPolicyRequest(string Repository, string? Base = null, string? EventFile = null,
     string? EventName = null, string? Dotnet = null);
 
+/// <summary>Groups the repository-specific inputs needed to scan one materialized path-policy snapshot.</summary>
+/// <param name="Repository">Checkout containing the historical fixture baseline.</param>
+/// <param name="Root">Materialized root for this snapshot.</param>
+/// <param name="Paths">Repository-relative sources whose compiler contexts are requested.</param>
+/// <param name="RequiredPaths">Sources that must resolve to a compiler context before the scan can pass.</param>
+/// <param name="ExpandOwners">Project or file-based entry paths whose complete compile sets are included.</param>
+/// <param name="Scratch">Run-owned scratch directory for compiler outputs and logs.</param>
+/// <param name="Label">Progress label identifying this snapshot, such as <c>head</c> or <c>base</c>.</param>
+/// <param name="LateSourceCandidates">Paths eligible for nearest-project discovery. Null uses all requested paths.</param>
+internal sealed record PathPolicyScanSnapshot(
+    string Repository,
+    string Root,
+    IReadOnlyCollection<string> Paths,
+    IReadOnlyCollection<string> RequiredPaths,
+    IReadOnlyCollection<string> ExpandOwners,
+    string Scratch,
+    string Label,
+    IReadOnlyCollection<string>? LateSourceCandidates = null);
+
 /// <summary>Compares filesystem construction occurrences in two pinned repository snapshots.</summary>
 internal static partial class PathPolicyVerifier
 {
@@ -103,9 +122,19 @@ internal static partial class PathPolicyVerifier
                 await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
             var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
-            var (head, expandedHeadPaths) = await ScanAsync(repository, headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts,
-                "head", ReportProgress, cancellationToken,
-                lateSourceCandidates: requiredPaths);
+            var (head, expandedHeadPaths) = await ScanAsync(
+                snapshot: new PathPolicyScanSnapshot(
+                    Repository: repository,
+                    Root: headRoot,
+                    Paths: afterPaths,
+                    RequiredPaths: requiredPaths,
+                    ExpandOwners: headOwners,
+                    Scratch: headArtifacts,
+                    Label: "head",
+                    LateSourceCandidates: requiredPaths),
+                dotnet: dotnet,
+                reportProgress: ReportProgress,
+                cancellationToken: cancellationToken);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
             // Pairing only needs base contexts for files with head findings to account for.
@@ -122,8 +151,18 @@ internal static partial class PathPolicyVerifier
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
                 ReportProgress($"materializing base snapshots for {beforePaths.Length} paths");
                 await MaterializeSnapshotsAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
-                (before, _) = await ScanAsync(repository, baseRoot, beforePaths, [], [], dotnet, baseArtifacts,
-                    "base", ReportProgress, cancellationToken);
+                (before, _) = await ScanAsync(
+                    snapshot: new PathPolicyScanSnapshot(
+                        Repository: repository,
+                        Root: baseRoot,
+                        Paths: beforePaths,
+                        RequiredPaths: [],
+                        ExpandOwners: [],
+                        Scratch: baseArtifacts,
+                        Label: "base"),
+                    dotnet: dotnet,
+                    reportProgress: ReportProgress,
+                    cancellationToken: cancellationToken);
             }
 
             ReportProgress("verifying head, exceptions and occurrence matching");
@@ -404,28 +443,37 @@ internal static partial class PathPolicyVerifier
         }
     }
 
-    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(string repository, string root, IReadOnlyCollection<string> paths,
-        IReadOnlyCollection<string> requiredPaths, IReadOnlyCollection<string> expandOwners, string dotnet, string scratch,
-        string snapshot, Action<string> reportProgress, CancellationToken cancellationToken,
-        IReadOnlyCollection<string>? lateSourceCandidates = null)
+    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(
+        PathPolicyScanSnapshot snapshot, string dotnet, Action<string> reportProgress,
+        CancellationToken cancellationToken)
     {
         var result = new List<Occurrence>();
         var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
         var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
-        var configBaseline = new PathPolicyConfigFixtureBaseline(repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
+        var configBaseline = new PathPolicyConfigFixtureBaseline(
+            snapshot.Repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
         foreach (var configuration in Configurations)
         {
-            void ReportConfiguration(string message) => reportProgress($"{snapshot} {configuration}: {message}");
+            void ReportConfiguration(string message) => reportProgress($"{snapshot.Label} {configuration}: {message}");
 
-            ReportConfiguration($"loading compiler inputs for {paths.Count} paths");
-            var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(root, configuration), paths, dotnet,
-                PathUtils.PathUnder(scratch, configuration), cancellationToken, expandOwners, lateSourceCandidates, configuration,
-                configBaseline, ReportConfiguration);
+            ReportConfiguration($"loading compiler inputs for {snapshot.Paths.Count} paths");
+            var contexts = await PathPolicyCompilation.LoadAsync(
+                snapshotRoot: PathUtils.PathUnder(snapshot.Root, configuration),
+                sourcePaths: snapshot.Paths,
+                dotnet: dotnet,
+                scratch: PathUtils.PathUnder(snapshot.Scratch, configuration),
+                cancellationToken: cancellationToken,
+                options: new PathPolicyCompilationOptions(
+                    ExpandOwners: snapshot.ExpandOwners,
+                    LateSourceCandidates: snapshot.LateSourceCandidates,
+                    Configuration: configuration,
+                    ConfigBaseline: configBaseline,
+                    ReportProgress: ReportConfiguration));
             ReportConfiguration($"scanning {contexts.Count} compiler contexts");
             coveredPaths.UnionWith(contexts.Select(context => context.Path));
             foreach (var context in contexts)
             {
-                if (context.ExpandedOwner || expandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
+                if (context.ExpandedOwner || snapshot.ExpandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
                     expandedPaths.Add(context.Path);
                 // MSBuild decides whether this owner can use test helpers. The source role
                 // further limits when its diagnostics can recommend a relative fixture path.
@@ -442,7 +490,7 @@ internal static partial class PathPolicyVerifier
         }
 
         // Files may belong to a single configuration. An explicitly changed file or exception still needs an owner.
-        var missing = requiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
+        var missing = snapshot.RequiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
         if (missing is not null)
             throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
         return (result, expandedPaths);

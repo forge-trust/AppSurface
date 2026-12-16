@@ -83,7 +83,7 @@ internal sealed class LinuxAccountUnit
     {
         if (unit is null || owner is null || command is null
             || unit.Role != LinuxUnitRole.AccountUtility || owner.Role != LinuxUnitRole.Owner
-            || remaining <= stopping || remaining > TimeSpan.FromHours(1)
+            || remaining <= stopping || remaining > SupervisionTimeLimits.Job
             || stopping < TimeSpan.FromTicks(10) || stopping > TimeSpan.FromSeconds(5)
             || stdout is null || stderr is null || stdout.IsClosed || stdout.IsInvalid || stderr.IsClosed || stderr.IsInvalid)
             throw LinuxSystemdBackend.InvalidControl();

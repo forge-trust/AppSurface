@@ -12,6 +12,10 @@ from unittest.mock import patch
 import binding
 
 
+PEER_PROJECT = ".github/issue779-checkpoint1/procedures/helpers/peer/NativePeerBroker.csproj"
+PEER_ENTRY = "NativePeerBroker.dll"
+
+
 spec = importlib.util.spec_from_file_location("c1_publish_helpers", Path(__file__).with_name("publish-helpers.py"))
 helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
@@ -54,13 +58,10 @@ class HelperPublicationControls(unittest.TestCase):
         self.dotnet = self.sdk / "dotnet"
         self.dotnet.write_bytes(b"not executed")
         self.dotnet.chmod(0o755)
-        self._projects = {}
-        for helper_id, (relative, _) in helpers.HELPERS.items():
-            project = self.source / relative
-            project.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            project.write_text("fixture project")
-            project.chmod(0o644)
-            self._projects[helper_id] = project
+        project = self.source / PEER_PROJECT
+        project.parent.mkdir(mode=0o755, parents=True)
+        project.write_text("fixture project")
+        project.chmod(0o644)
         self.capture_raw = self._capture()
         self.output = self.root / "helper-output"
         self.calls = []
@@ -88,13 +89,9 @@ class HelperPublicationControls(unittest.TestCase):
         if argv[1] == "publish":
             target = Path(argv[argv.index("-o") + 1])
             target.mkdir(mode=0o755)
-            if Path(argv[2]).parts[-2] == "peer":
-                entry_name = "NativePeerBroker.dll"
-            else:
-                entry_name = "NativeRootCoordinator.dll"
-            (target / entry_name).write_bytes(b"managed image")
-            (target / entry_name.replace(".dll", ".deps.json")).write_text("{}")
-            (target / entry_name.replace(".dll", ".runtimeconfig.json")).write_text("{}")
+            (target / PEER_ENTRY).write_bytes(b"managed image")
+            (target / "NativePeerBroker.deps.json").write_text("{}")
+            (target / "NativePeerBroker.runtimeconfig.json").write_text("{}")
             for path in target.iterdir():
                 path.chmod(0o644)
         return {"phase": phase, "argv": argv, "exit": 0, "timed_out": False,
@@ -117,12 +114,32 @@ class HelperPublicationControls(unittest.TestCase):
         self.assertEqual([call[1] for call in self.calls], [
             "helper-peer-locked-restore", "helper-peer-publish"])
         self.assertEqual(verify.call_count, 2)
+        project = str(self.source / PEER_PROJECT)
+        bundle = self.output / "peer"
+        self.assertEqual(self.calls[0][0], [str(self.dotnet), "restore", project, "--locked-mode",
+                         "--disable-parallel", "-p:Configuration=Release", "-warnaserror",
+                         "-p:UseSharedCompilation=false", "--nologo"])
+        self.assertEqual(self.calls[1][0], [str(self.dotnet), "publish", project, "--no-restore",
+                         "-c", "Release", "--self-contained", "false", "-warnaserror",
+                         "-p:UseSharedCompilation=false", "--nologo", "-o", str(bundle)])
         for helper_id, row in value.items():
             self.assertEqual(len(row["commands"]), 2)
             self.assertIn("-p:Configuration=Release", row["commands"][0]["argv"])
             self.assertNotIn("-c", row["commands"][0]["argv"])
-            self.assertEqual(row["image"]["entry"], helpers.HELPERS[helper_id][1])
-            self.assertTrue(Path(row["image"]["root"]).is_dir())
+            self.assertEqual(row["image"]["entry"], PEER_ENTRY)
+            self.assertEqual(Path(row["image"]["root"]), bundle)
+            expected_files = {PEER_ENTRY: b"managed image", "NativePeerBroker.deps.json": b"{}",
+                              "NativePeerBroker.runtimeconfig.json": b"{}"}
+            self.assertEqual(set(row["image"]["files"]), set(expected_files))
+            for name, raw in expected_files.items():
+                self.assertEqual((bundle / name).read_bytes(), raw)
+                self.assertEqual(row["image"]["files"][name],
+                                 {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "mode": "0644"})
+            for command in row["commands"]:
+                raw = (command["phase"] + "\n").encode()
+                self.assertEqual(Path(command["log_path"]).read_bytes(), raw)
+                self.assertEqual(command["log_bytes"], len(raw))
+                self.assertEqual(command["log_sha256"], hashlib.sha256(raw).hexdigest())
             binding.validate_helper_commands(
                 helper_id, row["commands"], self.source, Path(row["image"]["root"]), set())
 
@@ -140,11 +157,26 @@ class HelperPublicationControls(unittest.TestCase):
                     binding.validate_helper_commands("peer", row["commands"], self.source,
                                                      Path(row["image"]["root"]), set())
 
-    def test_fixed_helper_selection_matches_current_binding_for_every_selector(self):
-        for selector in binding.SELECTORS:
-            with self.subTest(selector=selector):
-                self.assertEqual(set(helpers._helper_ids(selector)),
-                                 binding.required_helpers(selector))
+    def test_fixed_peer_contract_and_unknown_selector(self):
+        self.assertEqual(binding.SELECTORS, ("None",))
+        self.assertEqual(binding.required_helpers("None"), {"peer"})
+        self.assertEqual(binding.HELPER_PROJECTS, {"peer": (PEER_PROJECT, PEER_ENTRY)})
+        with self.assertRaisesRegex(binding.Rejected, "^helper-selector$"):
+            self.invoke("Other")
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls, [])
+
+    def test_changed_log_or_image_bytes_reject(self):
+        value, _ = self.invoke("None")
+        row = value["peer"]
+        command = row["commands"][0]
+        Path(command["log_path"]).write_bytes(b"altered log")
+        with self.assertRaisesRegex(binding.Rejected, "^helper-command-log$"):
+            helpers._verify_command(command, command["phase"], command["argv"], time.monotonic() + 5)
+        image = row["image"]
+        (Path(image["root"]) / PEER_ENTRY).write_bytes(b"altered image")
+        with self.assertRaises(binding.Rejected):
+            binding.verify_image(image, deadline=time.monotonic() + 5)
 
     def test_failed_restore_is_terminal_and_no_helper_image_is_invented(self):
         def failed(argv, phase, log, source_root, environment, deadline):

@@ -39,6 +39,52 @@ public sealed class LinuxEmptyObservationControlServerFailureTests
     }
 
     [Fact]
+    public async Task FatalStopStillDrainsControlsAndSurvivesReplyGateFailure()
+    {
+        var ledger = new SupervisionWorkRegistry();
+        var failures = new LinuxControlFailureLatch();
+        var fatal = new OutOfMemoryException();
+        var sequence = new SupervisionControlSequence(ledger, _ => throw fatal, failures);
+        var recorder = new LinuxEmptyObservationControlServer.ControlFailureRecorder(failures, sequence);
+        using var control = ledger.BeginControl();
+        var stop = sequence.StopAsync(default);
+
+        Assert.False(await recorder.JoinAsync(() => Task.WhenAll(stop, sequence.JoinStartedStopAsync()),
+            LinuxControlFailureStage.HandlersJoin).WaitAsync(Guard));
+        Assert.False(await recorder.JoinAsync(() => sequence.StopAsync(default, finalDrain: true),
+            LinuxControlFailureStage.DescendantsStop).WaitAsync(Guard));
+        var controls = recorder.JoinAsync(() => ledger.CloseAndJoinControlsAsync(), LinuxControlFailureStage.ControlsJoin);
+        Assert.False(controls.IsCompleted);
+        control.Dispose();
+        Assert.True(await controls.WaitAsync(Guard));
+        Assert.Equal(0, ledger.ActiveControls);
+        Assert.Same(fatal, Assert.Throws<OutOfMemoryException>(recorder.ThrowIfFatalJoin));
+        Assert.Same(fatal, Assert.Throws<OutOfMemoryException>(() => recorder.CloseReplyGate(new FaultingGate())));
+        Assert.Null(failures.First);
+    }
+
+    [Fact]
+    public async Task FatalConnectionCloseReturnsControlAndPreservesEarlierStopFault()
+    {
+        var ledger = new SupervisionWorkRegistry();
+        var (recorder, failures, sequence) = CreateRecorder(ledger);
+        using var control = ledger.BeginControl();
+        var fatal = new OutOfMemoryException();
+        recorder.RetainFatalJoin(fatal);
+        var drain = ledger.CloseAndJoinControlsAsync();
+        Assert.False(drain.IsCompleted);
+        await recorder.ReleaseHandlerResourcesAsync(() => throw new AccessViolationException(),
+            null, control, default, EvidenceControlOperation.Stop, _ => { });
+
+        Assert.False(await drain.WaitAsync(Guard));
+        Assert.True(sequence.Failed);
+        Assert.True(recorder.ConnectionCloseFailed);
+        Assert.Equal(0, ledger.ActiveControls);
+        Assert.Null(failures.First);
+        Assert.Same(fatal, Assert.Throws<OutOfMemoryException>(recorder.ThrowIfFatalJoin));
+    }
+
+    [Fact]
     public async Task FailedListenerJoinKeepsItsEarlierObservationAndStillRunsLaterJoins()
     {
         var (joiner, failures, sequence) = CreateRecorder();

@@ -60,6 +60,7 @@ internal sealed class SupervisionPendingStart
     private bool _closed;
     private bool _stopJoined;
     private SupervisionPendingStartFailure _firstFailure;
+    private Exception? _firstFatal;
 
     /// <summary>Creates lifetime bookkeeping for one closed, root-generated unit name.</summary>
     /// <param name="unit">Generated name data; this alone proves neither ownership nor existence.</param>
@@ -91,9 +92,10 @@ internal sealed class SupervisionPendingStart
     /// Replay and preclosed admission reject without dispatch. Fault/cancellation retains reservation,
     /// closes admission, and remains failed after cleanup. A concurrent stop can run before start I/O;
     /// its mandatory second stop follows the actual start task, not a canceled wait wrapper.
+    /// A process-level fault propagates on the start task without entering the snapshot.
     /// </remarks>
     /// <exception cref="ArgumentNullException">The procedure is missing.</exception>
-    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD410 for replay, self-join, or procedure failure.</exception>
+    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD410 for replay, self-join, or recoverable procedure failure.</exception>
     internal Task<string> StartAsync(Func<CancellationToken, Task<string>> start, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(start);
@@ -117,10 +119,11 @@ internal sealed class SupervisionPendingStart
     /// The first call selects the procedure/token. Later callers join that task without replacing either
     /// or canceling their own wait separately. Both actual stop tasks and any reserved start are joined
     /// even after a failure. A stop before any reservation forbids start and needs only one stop call.
+    /// The shared task reports the first process-level fault observed across start and stop after all joins.
     /// Calling this from the same coordinator's start/stop procedure rejects before a self-join.
     /// </remarks>
     /// <exception cref="ArgumentNullException">The procedure is missing.</exception>
-    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD410 for self-join or a failed sequence.</exception>
+    /// <exception cref="EvidenceAdmissionException">Fixed ASEVD410 for self-join or recoverable sequence failure.</exception>
     internal Task StopAsync(Func<CancellationToken, Task> stop, CancellationToken cleanupToken)
     {
         ArgumentNullException.ThrowIfNull(stop);
@@ -157,14 +160,13 @@ internal sealed class SupervisionPendingStart
         catch (OperationCanceledException)
         {
             RecordFailure(SupervisionPendingStartFailure.StartCancelled);
-            lock (_gate) _startJoined = true;
             completion.TrySetCanceled(token);
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            RecordFailure(SupervisionPendingStartFailure.StartFailed);
-            lock (_gate) _startJoined = true;
-            completion.TrySetException(Rejected());
+            var fatal = SupervisionCleanup.Recoverable(error) ? null : error;
+            RecordFailure(SupervisionPendingStartFailure.StartFailed, fatal);
+            completion.TrySetException(fatal ?? Rejected());
         }
         finally { _insideProcedure.Value = previousContext; }
     }
@@ -180,8 +182,15 @@ internal sealed class SupervisionPendingStart
             cancelled |= await AttemptStopAsync(stop, token).ConfigureAwait(false);
         }
         SupervisionPendingStartFailure failure;
-        lock (_gate) { _stopJoined = true; failure = _firstFailure; }
-        if (cancelled) completion.TrySetCanceled(token);
+        Exception? fatal;
+        lock (_gate)
+        {
+            _stopJoined = true;
+            failure = _firstFailure;
+            fatal = _firstFatal;
+        }
+        if (fatal is not null) completion.TrySetException(fatal);
+        else if (cancelled) completion.TrySetCanceled(token);
         else if (failure != SupervisionPendingStartFailure.None) completion.TrySetException(Rejected());
         else completion.TrySetResult();
     }
@@ -203,19 +212,22 @@ internal sealed class SupervisionPendingStart
             RecordFailure(SupervisionPendingStartFailure.StopCancelled);
             return true;
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            RecordFailure(SupervisionPendingStartFailure.StopFailed);
+            RecordFailure(SupervisionPendingStartFailure.StopFailed, SupervisionCleanup.Recoverable(error) ? null : error);
             return false;
         }
         finally { _insideProcedure.Value = previousContext; }
     }
 
-    private void RecordFailure(SupervisionPendingStartFailure failure)
+    private void RecordFailure(SupervisionPendingStartFailure failure, Exception? fatal = null)
     {
         lock (_gate)
         {
             if (_firstFailure == SupervisionPendingStartFailure.None) _firstFailure = failure;
+            _firstFatal ??= fatal;
+            if (failure is SupervisionPendingStartFailure.StartFailed or SupervisionPendingStartFailure.StartCancelled)
+                _startJoined = true;
             _closed = true;
         }
     }

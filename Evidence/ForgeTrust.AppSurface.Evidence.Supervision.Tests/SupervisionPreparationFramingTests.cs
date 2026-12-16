@@ -14,12 +14,15 @@ public sealed class SupervisionPreparationFramingTests
         var stream = new MemoryStream(); stream.Write(Request); stream.Position = 0; return stream;
     }
 
-    [Fact]
-    public async Task OrderedPreparationAndStartPrecedeTheSoleClosingResponse()
+    [Theory]
+    [InlineData(1L)]
+    [InlineData(120000L)]
+    [InlineData(3600000L)]
+    public async Task OrderedPreparationAndStartPrecedeTheSoleClosingResponse(long remainingMilliseconds)
     {
         var stream = Stream(); await using var framing = new SupervisionControlLineFraming(stream);
         await framing.ReadRequestAsync(default);
-        await framing.WritePreparationAsync(120000, default);
+        await framing.WritePreparationAsync(remainingMilliseconds, default);
         Assert.True(stream.CanWrite);
         await framing.WriteAdmissionStartAsync(default);
         Assert.True(stream.CanWrite);
@@ -29,7 +32,7 @@ public sealed class SupervisionPreparationFramingTests
         Assert.Equal(3, lines.Length);
         using var prepared = JsonDocument.Parse(lines[0]);
         Assert.Equal("pre-admission", prepared.RootElement.GetProperty("phase").GetString());
-        Assert.Equal(120000, prepared.RootElement.GetProperty("remaining_job_ms").GetInt64());
+        Assert.Equal(remainingMilliseconds, prepared.RootElement.GetProperty("remaining_job_ms").GetInt64());
         using var started = JsonDocument.Parse(lines[1]);
         Assert.Equal("admission-start", started.RootElement.GetProperty("phase").GetString());
         using var response = JsonDocument.Parse(lines[2]);

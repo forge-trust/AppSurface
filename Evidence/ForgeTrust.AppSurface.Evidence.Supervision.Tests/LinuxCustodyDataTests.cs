@@ -209,6 +209,8 @@ public sealed class LinuxCustodyDataTests
     [Fact]
     public void DuplicateAndOverLimitInventoriesRejectBeforeRetainingNames()
     {
+        Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Control, ["broker", "broker"]));
+        Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Output, ["evidence", "evidence"]));
         Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Slot,
             ["evidence-plan.json", "evidence-plan.json"]));
         Reject(() => LinuxCustodyData.RequireInventory(LinuxCustodyNodeKind.Slot, new OverLimitNames()));
@@ -236,6 +238,8 @@ public sealed class LinuxCustodyDataTests
             LinuxCustodyNodeKind.Plan, LinuxCustodyNodeKind.Manifest, LinuxCustodyNodeKind.Summary })
             Reject(() => LinuxCustodyData.RequireInventory(kind, []));
         var unknown = (LinuxCustodyNodeKind)999;
+        Reject(() => LinuxCustodyData.OriginalPermissions(unknown));
+        Reject(() => LinuxCustodyData.TerminalPermissions(unknown));
         Reject(() => LinuxCustodyData.RequireOriginal(unknown, Original(LinuxCustodyNodeKind.Plan), Accounts));
         Reject(() => LinuxCustodyData.RequireTerminal(unknown, Original(LinuxCustodyNodeKind.Plan),
             Terminal(LinuxCustodyNodeKind.Plan, Original(LinuxCustodyNodeKind.Plan))));

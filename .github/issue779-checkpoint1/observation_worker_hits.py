@@ -69,18 +69,18 @@ def open_observer():
     if fd < 0:
         raise OSError(ctypes.get_errno(), "Could not start the native coverage observer.")
     if libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE, -100, b"/tmp") < 0:
-        error = ctypes.get_errno()
-        os.close(fd)
-        raise OSError(error, "Could not observe the worker's temporary filesystem.")
+        with binding.closing_descriptors((fd,)):
+            raise OSError(ctypes.get_errno(), "Could not observe the worker's temporary filesystem.")
     return fd
 
 
 def retain_events(observer, leaves, retained):
+    """Retain matching duplicates and close all original event descriptors, even on rejection."""
     try:
         events = list(EVENT.iter_unpack(os.read(observer, EVENT.size * 128)))
     except BlockingIOError:
         return
-    try:
+    with binding.closing_descriptors(event[-2] for event in events if event[-2] >= 0):
         for length, version, reserved, metadata, mask, fd, pid in events:
             if (length, version, reserved, metadata, mask) != (EVENT.size, 3, 0, EVENT.size, FAN_CLOSE_WRITE):
                 raise ValueError("The native coverage observer lost closed-file events.")
@@ -101,11 +101,6 @@ def retain_events(observer, leaves, retained):
             if retained and any(existing_pid != pid for existing_pid, _ in retained.values()):
                 raise ValueError("Worker trackers were written by different processes.")
             retained[module] = (pid, os.dup(fd))
-    finally:
-        for event in events:
-            fd = event[-2]
-            if fd >= 0:
-                os.close(fd)
 
 
 def read_joined_hits(pid, fd, live, fixture):
@@ -169,13 +164,24 @@ def fixture_joined(outcome, selector):
 
 
 def observe(selector, plan, native, workflow, *leaf_names):
+    """Emit joined hit data only after every tracker and the observer have closed successfully."""
     if sys.platform != "linux" or os.geteuid() != 0 or selector != "None":
         raise ValueError("The hit observer requires the native Linux replay and a pinned hit name.")
-    leaves = dict(zip(WORKER_REPLAY_MODULES[selector], leaf_names, strict=True))
+    modules = WORKER_REPLAY_MODULES[selector]
+    if len(leaf_names) != len(modules):
+        raise ValueError("The worker observer requires exactly one tracker per module.")
+    leaves = dict(zip(modules, leaf_names))
     validate_expected_leaves(leaves, selector)
     retained = {}
+
+    def owned_descriptors():
+        # The tracker set can grow until the final event is drained.
+        for _, fd in retained.values():
+            yield fd
+        yield observer
+
     observer = open_observer()
-    try:
+    with binding.closing_descriptors(owned_descriptors()):
         command = ["/usr/bin/python3", "-B", ".github/issue779-checkpoint1/run-native.py", "run",
                    "--plan", plan, "--output", native, "--workflow-identity", workflow]
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=sys.stderr) as replay:
@@ -206,15 +212,11 @@ def observe(selector, plan, native, workflow, *leaf_names):
         fixture = binding.decode(binding.read(output / "retained" / "fixture-result.json", 4096,
                                               deadline=deadline))
         raw = {module: read_joined_hits(*retained[module], live, fixture) for module in leaves}
-        sys.stdout.buffer.write(binding.canonical({
-            "result": result,
-            "hits": {module: base64.b64encode(raw[module]).decode("ascii") for module in raw},
-            "hitsSha256": {module: binding.digest(raw[module]) for module in raw},
-        }))
-    finally:
-        for _, fd in retained.values():
-            os.close(fd)
-        os.close(observer)
+    sys.stdout.buffer.write(binding.canonical({
+        "result": result,
+        "hits": {module: base64.b64encode(raw[module]).decode("ascii") for module in raw},
+        "hitsSha256": {module: binding.digest(raw[module]) for module in raw},
+    }))
 
 
 if __name__ == "__main__":

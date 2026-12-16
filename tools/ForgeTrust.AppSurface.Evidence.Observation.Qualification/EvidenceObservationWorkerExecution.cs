@@ -250,9 +250,8 @@ internal static partial class EvidenceObservationWorkerExecution
         if (!execution.OwnWorkStopped) return;
         try
         {
-            var failure = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.Unknown,
-                execution.TerminalException ?? error);
-            await (output ?? Console.Error).WriteLineAsync(LinuxObservationWorkerFailure.Mark(phase, failure.ErrorKind))
+            var classification = EvidenceNativeObservationFailure.ClassifyError(execution.TerminalException ?? error);
+            await (output ?? Console.Error).WriteLineAsync(LinuxObservationWorkerFailure.Mark(phase, classification.ErrorKind))
                 .ConfigureAwait(false);
         }
         catch (Exception) { } // Preserve the original worker failure.

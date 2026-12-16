@@ -146,9 +146,10 @@ internal sealed record LinuxOwnerFacts(LinuxUnitProperties Unit, string Restart,
     internal void RequireDeadline(ulong nowMicroseconds, TimeSpan originalRemaining, bool allowStopping = false)
     {
         if (ActiveSinceMicroseconds == 0 || nowMicroseconds < ActiveSinceMicroseconds
-            || originalRemaining <= TimeSpan.Zero || originalRemaining > TimeSpan.FromHours(1)
-            || Unit.RuntimeMaxMicroseconds is 0 or > 3_600_000_000UL
-            || Unit.TimeoutStopMicroseconds is 0 or > 30_000_000UL) throw Invalid();
+            || originalRemaining <= TimeSpan.Zero || originalRemaining > SupervisionTimeLimits.Job
+            || Unit.RuntimeMaxMicroseconds is 0 or > SupervisionTimeLimits.JobMicroseconds
+            || Unit.TimeoutStopMicroseconds == 0 || Unit.TimeoutStopMicroseconds > SupervisionTimeLimits.StoppingMicroseconds)
+            throw Invalid();
         var elapsed = nowMicroseconds - ActiveSinceMicroseconds;
         var lifetime = Unit.RuntimeMaxMicroseconds + Unit.TimeoutStopMicroseconds;
         // The owner must still be in its running allowance, with its stop reserve fitting the original job.

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.ObjectModel;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -59,7 +60,7 @@ internal readonly record struct LinuxInputDeadline(long StartedAt, TimeSpan Allo
     {
         token.ThrowIfCancellationRequested();
         var elapsed = TimeProvider.System.GetElapsedTime(StartedAt);
-        if (Allowance <= TimeSpan.Zero || Allowance > TimeSpan.FromHours(1) || elapsed < TimeSpan.Zero || elapsed >= Allowance)
+        if (Allowance <= TimeSpan.Zero || Allowance > SupervisionTimeLimits.Job || elapsed < TimeSpan.Zero || elapsed >= Allowance)
             throw LinuxProtectedDeployment.InvalidDeployment();
     }
 }
@@ -300,9 +301,22 @@ internal sealed partial class LinuxProtectedDeployment : IDisposable
     internal const int MaximumNodes = 8192;
     internal const long MaximumFileBytes = 256L * 1024 * 1024;
     private const long MaximumTotalBytes = 1024L * 1024 * 1024;
+    private const int MaximumPathUtf8Bytes = 4096;
+    private const int LinuxResourceNoFile = 7;
+    private const ulong ReservedOpenFileDescriptors = 512;
+    /// <summary>Bound for two retained trees, the longest request path, one transient open, and startup reserve.</summary>
+    internal const ulong MinimumOpenFileSoftLimit = 2UL * MaximumNodes
+        + (MaximumPathUtf8Bytes / 2UL) + 1UL + 1UL + ReservedOpenFileDescriptors;
     private readonly List<LinuxProtectedNode> _owned;
     private readonly IReadOnlyDictionary<string, (LinuxProtectedNode Node, string Hash)> _files;
     private int _closed;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LinuxResourceLimit
+    {
+        internal ulong Current;
+        internal ulong Maximum;
+    }
 
     private LinuxProtectedDeployment(List<LinuxProtectedNode> owned,
         Dictionary<string, (LinuxProtectedNode Node, string Hash)> files)
@@ -344,6 +358,40 @@ internal sealed partial class LinuxProtectedDeployment : IDisposable
             }
         }
         catch { Close(owned); throw; }
+    }
+
+    /// <summary>Raises only the current NOFILE limit enough for the maximum retained launch inputs.</summary>
+    /// <remarks>
+    /// The limit covers two inventories of <see cref="MaximumNodes"/> nodes, the root and at most 2048
+    /// components of a 4096-byte request path, one transient descriptor, and a 512-descriptor reserve.
+    /// The existing hard limit is preserved exactly. This process-wide soft limit is inherited by child
+    /// processes. If the hard limit cannot cover the bound, launch fails closed.
+    /// </remarks>
+    internal static void EnsureOpenFileDescriptorCapacity()
+    {
+        RequirePlatform();
+        if (GetResourceLimit(LinuxResourceNoFile, out var current) != 0) throw InvalidDeployment();
+        var requiredSoftLimit = RequiredOpenFileSoftLimitIncrease(current.Current, current.Maximum);
+        if (requiredSoftLimit is not ulong required) return;
+
+        current.Current = required;
+        if (SetResourceLimit(LinuxResourceNoFile, in current) != 0
+            || GetResourceLimit(LinuxResourceNoFile, out var measured) != 0
+            || measured.Current < required || measured.Maximum != current.Maximum)
+            throw InvalidDeployment();
+    }
+
+    /// <summary>Plans the smallest supported NOFILE soft-limit increase without changing its hard limit.</summary>
+    /// <param name="currentSoftLimit">The sampled current soft limit.</param>
+    /// <param name="hardLimit">The sampled hard limit, which must already cover the launch bound.</param>
+    /// <returns>The required new soft limit, or <see langword="null"/> when the current limit is sufficient.</returns>
+    /// <exception cref="EvidenceAdmissionException">The limit sample is inconsistent or the hard limit is too small.</exception>
+    internal static ulong? RequiredOpenFileSoftLimitIncrease(ulong currentSoftLimit, ulong hardLimit)
+    {
+        if (currentSoftLimit > hardLimit) throw InvalidDeployment();
+        if (currentSoftLimit >= MinimumOpenFileSoftLimit) return null;
+        if (hardLimit < MinimumOpenFileSoftLimit) throw InvalidDeployment();
+        return MinimumOpenFileSoftLimit;
     }
 
     /// <summary>Checks node and UTF-8 path budgets before opening the next enumerated child.</summary>
@@ -423,12 +471,18 @@ internal sealed partial class LinuxProtectedDeployment : IDisposable
     {
         try
         {
-            if (string.IsNullOrEmpty(path) || path[0] != '/' || StrictUtf8.GetByteCount(path) > 4096
+            if (string.IsNullOrEmpty(path) || path[0] != '/' || StrictUtf8.GetByteCount(path) > MaximumPathUtf8Bytes
                 || path.Any(static c => char.IsControl(c) || c is '\\' or ':')
                 || path[1..].Split('/').Any(static part => part is "" or "." or ".." || StrictUtf8.GetByteCount(part) > 255))
                 throw InvalidDeployment();
         }
         catch (EncoderFallbackException) { throw InvalidDeployment(); }
     }
+
+    [DllImport("libc", EntryPoint = "getrlimit", SetLastError = true)]
+    private static extern int GetResourceLimit(int resource, out LinuxResourceLimit limit);
+
+    [DllImport("libc", EntryPoint = "setrlimit", SetLastError = true)]
+    private static extern int SetResourceLimit(int resource, in LinuxResourceLimit limit);
 
 }

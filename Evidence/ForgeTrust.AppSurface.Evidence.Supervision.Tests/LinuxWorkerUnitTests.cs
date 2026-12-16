@@ -154,10 +154,14 @@ public sealed class LinuxWorkerUnitTests
         using var output = BorrowedOutput();
         using var error = BorrowedError();
         var id = Guid.NewGuid();
-        AssertClosed(() => Create(output, error, worker: LinuxUnitName.Create(LinuxUnitRole.Producer, id)));
-        AssertClosed(() => Create(output, error, owner: LinuxUnitName.Create(LinuxUnitRole.Worker, id)));
-        AssertClosed(() => Create(output, error, owner: LinuxUnitName.Create(LinuxUnitRole.Owner, Guid.NewGuid())));
-        var recipe = Create(output, error);
+        var worker = LinuxUnitName.Create(LinuxUnitRole.Worker, id);
+        var owner = LinuxUnitName.Create(LinuxUnitRole.Owner, id);
+        AssertClosed(() => Create(output, error, worker: LinuxUnitName.Create(LinuxUnitRole.Producer, id), owner: owner));
+        AssertClosed(() => Create(output, error, worker: worker, owner: worker));
+        AssertClosed(() => Create(output, error, worker: worker, owner: LinuxUnitName.Create(LinuxUnitRole.Owner, Guid.NewGuid())));
+        var recipe = Create(output, error, worker: worker, owner: owner);
+        Assert.Same(worker, recipe.Unit);
+        Assert.Same(owner, recipe.Owner);
         Assert.StartsWith("appsurface-evidence-worker-", recipe.Unit.Value, StringComparison.Ordinal);
     }
 
@@ -854,10 +858,22 @@ public sealed class LinuxWorkerUnitTests
         string runtimeHost = "/usr/share/dotnet/dotnet")
     {
         var id = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff");
-        return LinuxWorkerUnit.Create(worker ?? LinuxUnitName.Create(LinuxUnitRole.Worker, id),
-            owner ?? LinuxUnitName.Create(LinuxUnitRole.Owner, id), runtimeHost, entry,
-            uid, gid, socket, "/run/tool", "/run/subject", outputParent, "/run/raw-results",
-            allowance ?? TimeSpan.FromSeconds(30), stopping ?? TimeSpan.FromSeconds(5), output, error);
+        return LinuxWorkerUnit.Create(
+            worker: worker ?? LinuxUnitName.Create(LinuxUnitRole.Worker, id),
+            owner: owner ?? LinuxUnitName.Create(LinuxUnitRole.Owner, id),
+            runtimeHost: runtimeHost,
+            managedEntry: entry,
+            workerUid: uid,
+            workerGid: gid,
+            controlSocket: socket,
+            toolRoot: "/run/tool",
+            preparedSubjectRoot: "/run/subject",
+            outputParent: outputParent,
+            deniedSubjectResults: "/run/raw-results",
+            remainingJobAllowance: allowance ?? TimeSpan.FromSeconds(30),
+            stopping: stopping ?? TimeSpan.FromSeconds(5),
+            stdout: output,
+            stderr: error);
     }
 
     // Borrow only process-standard descriptor numbers: no writes, OS claims, or fake protected capabilities.

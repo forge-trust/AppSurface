@@ -228,7 +228,7 @@ internal sealed class LinuxAccountFailure
         LinuxAccountUtilityStage utility, LinuxRunAccountOperation? operation, Exception? error,
         int? execCode = null, int? execStatus = null, LinuxSystemdStartError? dbus = null)
     {
-        var projected = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.AccountCreate, error);
+        var projected = EvidenceNativeObservationFailure.ClassifyError(error);
         return new(Enum.IsDefined(preparation) ? preparation : LinuxAccountPreparationStage.Unknown,
             Enum.IsDefined(utility) ? utility : LinuxAccountUtilityStage.Unknown,
             operation is { } op && Enum.IsDefined(op) ? op : null, projected.ErrorKind, projected.DiagnosticCode,
@@ -508,7 +508,7 @@ internal sealed class LinuxControlFailure
     internal static LinuxControlFailure Capture(LinuxControlFailureStage stage,
         EvidenceControlOperation? operation, Exception? error)
     {
-        var projected = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.ServerRun, error);
+        var projected = EvidenceNativeObservationFailure.ClassifyError(error);
         return new(Enum.IsDefined(stage) ? stage : LinuxControlFailureStage.Unknown,
             operation is { } value && Enum.IsDefined(value) ? value : null,
             projected.ErrorKind, projected.DiagnosticCode);
@@ -647,7 +647,7 @@ internal sealed class LinuxCustodyFailure
     internal static LinuxCustodyFailure Capture(SupervisionCustodyFailure procedure, LinuxCustodyNodeKind? node,
         LinuxCustodyOperation operation, Exception? error)
     {
-        var projected = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.Custody, error);
+        var projected = EvidenceNativeObservationFailure.ClassifyError(error);
         return new(Enum.IsDefined(procedure) ? procedure : SupervisionCustodyFailure.None,
             node is { } kind && Enum.IsDefined(kind) ? kind : null,
             Enum.IsDefined(operation) ? operation : LinuxCustodyOperation.Unknown,
@@ -766,11 +766,11 @@ internal sealed class EvidenceNativeObservationFailure
     /// <summary>Gets first actual custody-fault data only for custody, file-verification or account-close projection.</summary>
     internal LinuxCustodyFailure? CustodyFailure { get; }
 
-    /// <summary>Projects only an actual exception's family and allowlisted admission code, without retaining it.</summary>
-    internal static EvidenceNativeObservationFailure Capture(EvidenceNativeObservationPhase phase, Exception? error,
-        LinuxControlFailure? control = null, LinuxCustodyFailure? custody = null)
+    /// <summary>Classifies an exception without depending on the observation phase or retaining exception data.</summary>
+    /// <param name="error">The original exception, or null when a fault has no associated exception.</param>
+    /// <returns>The closed error family and allowlisted admission code.</returns>
+    internal static (EvidenceNativeObservationErrorKind ErrorKind, string? DiagnosticCode) ClassifyError(Exception? error)
     {
-        if (!Enum.IsDefined(phase)) phase = EvidenceNativeObservationPhase.Unknown;
         var kind = error switch
         {
             EvidenceAdmissionException => EvidenceNativeObservationErrorKind.Admission,
@@ -789,13 +789,22 @@ internal sealed class EvidenceNativeObservationFailure
             _ => EvidenceNativeObservationErrorKind.Unknown,
         };
         string? code = error is EvidenceAdmissionException admission ? admission.Code : null;
+        return (kind, FilterCode(code));
+    }
+
+    /// <summary>Projects an actual exception's family and allowlisted admission code, plus phase-authorized details.</summary>
+    internal static EvidenceNativeObservationFailure Capture(EvidenceNativeObservationPhase phase, Exception? error,
+        LinuxControlFailure? control = null, LinuxCustodyFailure? custody = null)
+    {
+        if (!Enum.IsDefined(phase)) phase = EvidenceNativeObservationPhase.Unknown;
+        var classification = ClassifyError(error);
         var accountFailure = error switch
         {
             LinuxRunAccountException account => account.FirstFailure,
             LinuxRunAccountCancelledException cancelled => cancelled.FirstFailure,
             _ => null,
         };
-        return new(phase, kind, FilterCode(code), accountFailure,
+        return new(phase, classification.ErrorKind, classification.DiagnosticCode, accountFailure,
             UsesControl(phase) ? control : null,
             UsesCustody(phase) ? custody : null);
     }

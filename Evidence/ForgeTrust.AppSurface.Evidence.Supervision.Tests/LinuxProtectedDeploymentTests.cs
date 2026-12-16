@@ -43,6 +43,21 @@ public sealed class LinuxProtectedDeploymentTests
     }
 
     [Fact]
+    public void OpenFileSoftLimitPlanFitsTwoTreesWithinTheExistingHardLimit()
+    {
+        var required = LinuxProtectedDeployment.MinimumOpenFileSoftLimit;
+
+        Assert.Equal(18_946UL, required);
+        Assert.Null(LinuxProtectedDeployment.RequiredOpenFileSoftLimitIncrease(required, required));
+        Assert.Null(LinuxProtectedDeployment.RequiredOpenFileSoftLimitIncrease(required + 1, ulong.MaxValue));
+        Assert.Equal((ulong?)required, LinuxProtectedDeployment.RequiredOpenFileSoftLimitIncrease(1024, required));
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            LinuxProtectedDeployment.RequiredOpenFileSoftLimitIncrease(1024, required - 1));
+        Assert.Throws<EvidenceAdmissionException>(() =>
+            LinuxProtectedDeployment.RequiredOpenFileSoftLimitIncrease(required + 1, required));
+    }
+
+    [Fact]
     public void TreeBudgetRejectsOverflowBeforeChargingTheNextFile()
     {
         const long limit = 1L << 30;

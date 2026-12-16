@@ -848,6 +848,8 @@ public sealed class CoverageRunWatchdogTests
         output.ReleaseFirstWrite();
 
         await Task.WhenAll(first, second);
+        await output.FirstWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.SecondWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
 
         Assert.Equal(2, output.WriteCount);
         var text = output.ReadString();
@@ -871,6 +873,7 @@ public sealed class CoverageRunWatchdogTests
         await sink.WriteOutputAsync("heartbeat-3", coalesceIfWritePending: true);
         output.ReleaseFirstWrite();
         await first;
+        await output.FirstWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
 
         Assert.Equal(1, output.WriteCount);
         var text = output.ReadString();
@@ -904,7 +907,6 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = new GatedCaptureWriteStream();
         using var error = new GatedCaptureWriteStream();
-        error.ReleaseFirstWrite();
         using var console = new FakeConsole(Stream.Null, output, error);
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
@@ -913,12 +915,16 @@ public sealed class CoverageRunWatchdogTests
 
         await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(TimeSpan.FromSeconds(1));
 
+        // The bounded fallback can return before stderr writes. Keep stdout blocked until the write completes.
+        error.ReleaseFirstWrite();
+        await error.FirstWriteCompleted.WaitAsync(TimeSpan.FromSeconds(1));
         Assert.Equal(1, error.WriteCount);
         Assert.Contains("critical-error", error.ReadString(), StringComparison.Ordinal);
 
         output.ReleaseFirstWrite();
         await blocked;
         await sink.WriteOutputAsync("queue-drained").WaitAsync(TimeSpan.FromSeconds(1));
+        await output.SecondWriteCompleted.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(1, error.WriteCount);
         Assert.Equal(1, CountOccurrences(error.ReadString(), "critical-error"));
@@ -978,6 +984,7 @@ public sealed class CoverageRunWatchdogTests
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
         await sink.WriteCriticalErrorAsync("critical");
+        await WaitForWriteCountAsync(error, 1);
 
         Assert.Equal(1, error.WriteCount);
     }
@@ -1481,11 +1488,14 @@ public sealed class CoverageRunWatchdogTests
         private readonly MemoryStream _capture = new();
         private readonly TaskCompletionSource _firstWriteStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _releaseFirstWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _firstWriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _secondWriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _sync = new();
         private int _writeCount;
 
         public Task FirstWriteStarted => _firstWriteStarted.Task;
+
+        public Task FirstWriteCompleted => _firstWriteCompleted.Task;
 
         public Task SecondWriteCompleted => _secondWriteCompleted.Task;
 
@@ -1542,7 +1552,11 @@ public sealed class CoverageRunWatchdogTests
                 _capture.Write(buffer.Span);
             }
 
-            if (ordinal == 2)
+            if (ordinal == 1)
+            {
+                _firstWriteCompleted.TrySetResult();
+            }
+            else if (ordinal == 2)
             {
                 _secondWriteCompleted.TrySetResult();
             }

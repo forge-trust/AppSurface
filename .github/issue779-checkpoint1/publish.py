@@ -168,7 +168,7 @@ def publish(args):
         output.parent / "sdk-version.log", source_root, environment,
         min(deadline, time.monotonic() + 30))
     binding.require(version["exit"] == 0 and
-        (output.parent / "sdk-version.log").read_text().strip() == "10.0.402",
+        (output.parent / "sdk-version.log").read_text().strip() == binding.SDK_VERSION,
         "publisher-sdk-version")
     project = str(source_root / binding.QUALIFICATION_PROJECT)
     selected = "-p:EvidencePrivateQualification=" + args.selector
@@ -211,7 +211,7 @@ def publish(args):
     binding.verify_source(capture, source_root, deadline=deadline)
     binding.prepare_publish_image(tool, deadline=deadline)
     value = {"schema": "issue779-checkpoint1-build-v1", "source": args.source,
-        "selector": args.selector, "configuration": "Release", "sdk_version": "10.0.402",
+        "selector": args.selector, "configuration": "Release", "sdk_version": binding.SDK_VERSION,
         "source_root": str(source_root),
         "source_capture_sha256": binding.digest(capture_raw),
         "source_after_capture_sha256": binding.digest(capture_raw), "commands": commands,

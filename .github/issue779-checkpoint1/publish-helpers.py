@@ -14,26 +14,16 @@ from pathlib import Path
 import os
 import re
 import stat
-import subprocess
 import time
 
 import binding
 
 
-HELPERS = {
-    "peer": (".github/issue779-checkpoint1/procedures/helpers/peer/NativePeerBroker.csproj",
-             "NativePeerBroker.dll"),
-}
 DIAGNOSTIC = re.compile(rb"\b(?:warning|error) [A-Z]+[0-9]+:")
 
 
 def _require(condition, category):
     binding.require(condition, category)
-
-
-def _helper_ids(selector):
-    _require(selector in binding.SELECTORS, "helper-selector")
-    return ("peer",)
 
 
 def _private_parent(path):
@@ -62,7 +52,7 @@ def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, dea
     receipt. A caller still binds and verifies the returned map in its build
     receipt and independently qualifies the compact FDD runtime.
     """
-    helper_ids = _helper_ids(selector)
+    helper_ids = sorted(binding.required_helpers(selector))
     source_root = binding.absolute(str(source_root))
     _require(source_root.resolve(strict=True) == source_root, "helper-root-alias")
     decoded_capture = binding.decode(capture_raw)
@@ -70,9 +60,6 @@ def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, dea
     end = deadline
     _require(type(end) in (int, float) and end > time.monotonic(), "helper-deadline")
     binding.verify_source(capture, source_root, deadline=end)
-    if not helper_ids:
-        return {}
-
     sdk_root = binding.absolute(str(sdk_root))
     output = binding.absolute(str(output))
     _require(sdk_root.resolve(strict=True) == sdk_root
@@ -103,7 +90,7 @@ def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, dea
     results = {}
     for helper_id in helper_ids:
         _require(time.monotonic() < end, "helper-deadline")
-        project_rel, entry = HELPERS[helper_id]
+        project_rel, entry = binding.HELPER_PROJECTS[helper_id]
         project = source_root / project_rel
         fact = project.lstat()
         _require(stat.S_ISREG(fact.st_mode) and fact.st_nlink == 1,

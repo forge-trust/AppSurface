@@ -92,15 +92,171 @@ public sealed class LinuxRunWorkspaceTests
         void Inspect() => throw interrupted;
 
         Assert.Same(interrupted, Assert.Throws<OperationCanceledException>(
-            () => state.Recheck(Inspect, source.Token, () => closed++)));
+            () => state.RecheckWork(Inspect, source.Token, () => closed++)));
         state.RequireOpen();
-        state.Recheck(() => { });
-        Reject(() => state.Recheck(Inspect));
+        state.RecheckControl(() => { });
+        Reject(() => state.RecheckControl(Inspect));
         Reject(state.RequireOpen);
         var other = new LinuxWorkspaceLifetime();
-        Reject(() => other.Recheck(Inspect, default, () => closed++));
+        Reject(() => other.RecheckWork(Inspect, default, () => closed++));
         Reject(other.RequireOpen);
         Assert.Equal(1, closed);
+    }
+
+    [Fact]
+    public void WorkRequiresAnAdmissionCloserAndUnavailableControlCannotDispatch()
+    {
+        var state = new LinuxWorkspaceLifetime();
+        var inspected = false;
+        void Inspect() => inspected = true;
+
+        Assert.Throws<ArgumentNullException>("closeAdmission", () => state.RecheckWork(Inspect, default, null!));
+        Assert.False(inspected);
+        state.RecheckWork(Inspect, default, () => Assert.Fail("Healthy work closed admission"));
+        Assert.True(inspected);
+
+        inspected = false;
+        state.Quarantine();
+        Reject(() => state.RecheckControl(Inspect));
+        var closed = new LinuxWorkspaceLifetime();
+        closed.Close(null, () => true);
+        Reject(() => closed.RecheckControl(Inspect));
+        Assert.False(inspected);
+    }
+
+    [Fact]
+    public void OutputPolicyFailureClosesWorkButControlMustStillPassFreshInspection()
+    {
+        var state = new LinuxWorkspaceLifetime();
+        var layout = LinuxWorkspaceLayout.Create(Id, Accounts);
+        var output = Directory(layout.OutputDirectory);
+        var admissionClosed = false;
+        state.InspectOutput(() => LinuxWorkspaceLayout.RequireDirectory(output, layout.OutputDirectory));
+        Reject(() => state.RecheckWork(() => state.InspectOutput(() =>
+            LinuxWorkspaceLayout.RequireDirectory(output with { Mode = 0x41ed }, layout.OutputDirectory)),
+            default, () => admissionClosed = true));
+        Assert.True(admissionClosed);
+        Reject(state.RequireOpen);
+        Reject(() => state.InspectOutput(() => Assert.Fail("Work reopened")));
+        var retried = false;
+        Reject(() => state.RecheckWork(() => retried = true, default, () => retried = true));
+        Assert.False(retried);
+
+        Assert.True(state.ControlAvailable);
+        var control = Directory(layout.BrokerDirectory);
+        state.RecheckControl(() => LinuxWorkspaceLayout.RequireDirectory(control, layout.BrokerDirectory));
+        Reject(() => state.RecheckControl(() =>
+            LinuxWorkspaceLayout.RequireDirectory(control with { Uid = 1 }, layout.BrokerDirectory)));
+        Assert.False(state.ControlAvailable);
+        Reject(state.RequireOpen);
+    }
+
+    [Fact]
+    public void DescriptorFailureAfterOutputFaultStillQuarantinesControl()
+    {
+        var state = new LinuxWorkspaceLifetime();
+        Reject(() => state.RecheckWork(() => state.InspectOutput(() => throw new IOException()), default, () => { }));
+        Assert.True(state.ControlAvailable);
+        Reject(() => state.RecheckControl(() => LinuxWorkspaceLayout.RequireDigest("changed", "sealed")));
+        Assert.False(state.ControlAvailable);
+    }
+
+    [Fact]
+    public void ControlAndDescriptorFailuresAreNeverOutputOnly()
+    {
+        var state = new LinuxWorkspaceLifetime();
+        Reject(() => state.RecheckWork(() => LinuxWorkspaceLayout.RequireDigest("changed", "sealed"),
+            default, () => Assert.Fail("Descriptor failure misclassified")));
+        Assert.False(state.ControlAvailable);
+        Reject(state.RequireOpen);
+    }
+
+    [Fact]
+    public void SetupRecoveryAcceptsOnlyThePinnedDirectoryAndItsOwnInterruptedAssignment()
+    {
+        var layout = LinuxWorkspaceLayout.Create(Id, Accounts);
+        foreach (var policy in layout.Directories)
+        {
+            var created = Metadata(0x41c0, 0, 0);
+            var assigned = created with { Uid = policy.Uid, Gid = policy.Gid };
+            var ready = Directory(policy);
+            void Check(LinuxProtectedMetadata value, bool terminal = false) =>
+                LinuxRunWorkspace.RequireSetupDirectoryMetadata(created, value, policy, layout, terminal);
+
+            Check(created);
+            Check(assigned);
+            Check(ready);
+            Reject(() => Check(assigned with { Inode = 99 }));
+            Reject(() => Check(assigned with { DeviceMajor = 1 }));
+            Reject(() => Check(assigned with { Mode = 0x41ff }));
+            Reject(() => Check(ready with { Gid = 23 }));
+            Check(created, true);
+            Reject(() => LinuxRunWorkspace.RequireSetupDirectoryMetadata(ready, ready, policy, layout, true));
+            Reject(() => Check(created with { LinkCount = 0 }));
+            Reject(() => Check(assigned, true));
+            Reject(() => Check(created with { ChangeSeconds = 99 }, true));
+        }
+    }
+
+    [Fact]
+    public void RecoveryRejectsReconstructedOrSubstitutedDirectoryRolesEvenWithMatchingMetadata()
+    {
+        var layout = LinuxWorkspaceLayout.Create(Id, Accounts);
+        var created = Metadata(0x41c0, 0, 0);
+        var output = layout.OutputDirectory;
+        foreach (var candidate in new[]
+        {
+            output with { }, output with { Kind = LinuxCustodyNodeKind.Slot },
+            output with { Kind = LinuxCustodyNodeKind.Socket }, output with { Kind = (LinuxCustodyNodeKind)999 },
+            LinuxWorkspaceLayout.Create(Id, Accounts).OutputDirectory,
+        })
+        {
+            Reject(() => LinuxRunWorkspace.RequireSetupDirectoryMetadata(created, created, candidate, layout, false));
+            Reject(() => LinuxRunWorkspace.RequireSetupDirectoryMetadata(created, created, candidate, layout, true));
+        }
+    }
+
+    [Fact]
+    public void SetupSocketMustBePinnedSingleLinkAndRootOnlyBeforeDeletion()
+    {
+        var layout = LinuxWorkspaceLayout.Create(Id, Accounts);
+        var created = Metadata(0xc1ed, 0, 0) with { LinkCount = 1, Length = 0 };
+        var assigned = created with { Gid = Accounts.WorkerGid };
+        var ready = assigned with { Mode = 0xc1b0 };
+        var recovered = created with { Mode = 0xc180 };
+        void Preflight(LinuxProtectedMetadata value) =>
+            LinuxRunWorkspace.RequireSetupSocketMetadata(created, value, layout, false);
+        void Terminal(LinuxProtectedMetadata value) =>
+            LinuxRunWorkspace.RequireSetupSocketMetadata(value, value, layout, true);
+
+        Preflight(created);
+        Preflight(assigned);
+        Preflight(ready);
+        Reject(() => Preflight(ready with { LinkCount = 2 }));
+        Reject(() => Preflight(ready with { Length = 1 }));
+        Reject(() => Preflight(ready with { Inode = 42 }));
+        Reject(() => Preflight(ready with { Uid = 1 }));
+        Reject(() => Preflight(ready with { Gid = 1 }));
+        Reject(() => Preflight(ready with { Mode = 0x41c0 }));
+        Reject(() => LinuxRunWorkspace.RequireSetupSocketMetadata(created with { Mode = 0x41c0 }, ready, layout, false));
+        Reject(() => Terminal(created));
+        Reject(() => Terminal(ready));
+        Reject(() => LinuxRunWorkspace.RequireSetupSocketMetadata(
+            recovered, recovered with { ChangeSeconds = 99 }, layout, true));
+        Terminal(recovered);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MissingDirectoryPolicyCannotSelectSocketValidation(bool terminal)
+    {
+        var layout = LinuxWorkspaceLayout.Create(Id, Accounts);
+        var socket = Metadata(terminal ? (ushort)0xc180 : (ushort)0xc1b0, 0, terminal ? 0 : Accounts.WorkerGid)
+            with { LinkCount = 1, Length = 0 };
+
+        LinuxRunWorkspace.RequireSetupSocketMetadata(socket, socket, layout, terminal);
+        Reject(() => LinuxRunWorkspace.RequireSetupDirectoryMetadata(socket, socket, null!, layout, terminal));
     }
 
     [Fact]
@@ -185,12 +341,15 @@ public sealed class LinuxRunWorkspaceTests
         Assert.Equal("evidence", LinuxWorkspaceLayout.ArtifactSlot);
         Assert.Equal(new[]
         {
-            new LinuxWorkspaceDirectoryPolicy("", null, 0, 65011, 0x1e8),
-            new LinuxWorkspaceDirectoryPolicy("worker", "", 0, 65011, 0x1c8),
-            new LinuxWorkspaceDirectoryPolicy("broker", "worker", 0, 65011, 0x1c8),
-            new LinuxWorkspaceDirectoryPolicy("output", "", 65010, 65011, 0x1c0),
-            new LinuxWorkspaceDirectoryPolicy("raw-results", "", 65012, 65014, 0x1c8),
+            new LinuxWorkspaceDirectoryPolicy(LinuxCustodyNodeKind.Generation, "", null, 0, 65011),
+            new LinuxWorkspaceDirectoryPolicy(LinuxCustodyNodeKind.Control, "worker", "", 0, 65011),
+            new LinuxWorkspaceDirectoryPolicy(LinuxCustodyNodeKind.Broker, "broker", "worker", 0, 65011),
+            new LinuxWorkspaceDirectoryPolicy(LinuxCustodyNodeKind.Output, "output", "", 65010, 65011),
+            new LinuxWorkspaceDirectoryPolicy(LinuxCustodyNodeKind.RawResults, "raw-results", "", 65012, 65014),
         }, layout.Directories);
+        Assert.Equal(new ushort[] { 0x1e8, 0x1c8, 0x1c8, 0x1c0, 0x1c8 }, layout.Directories.Select(policy => policy.Permissions));
+        foreach (var policy in layout.Directories)
+            LinuxCustodyData.RequireOriginal(policy.Kind, Directory(policy), Accounts);
         Assert.DoesNotContain(layout.Directories, row => row.Name == LinuxWorkspaceLayout.ArtifactSlot);
         Assert.Throws<NotSupportedException>(() =>
             ((IList<LinuxWorkspaceDirectoryPolicy>)layout.Directories)[0] = layout.Directories[1]);
@@ -272,7 +431,7 @@ public sealed class LinuxRunWorkspaceTests
             Reject(() => layout.RequiresControlInspection(policy with { }));
         }
         foreach (var policy in other.Directories) Reject(() => layout.RequiresControlInspection(policy));
-        Reject(() => layout.RequiresControlInspection(new("unknown", "", 0, Accounts.WorkerGid, 0x1c8)));
+        Reject(() => layout.RequiresControlInspection(new(LinuxCustodyNodeKind.Control, "unknown", "", 0, Accounts.WorkerGid)));
     }
 
     [Theory]

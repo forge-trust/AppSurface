@@ -18,7 +18,7 @@ internal sealed class EvidenceWorkerDescriptorData
     /// <summary>Maximum bytes for the complete standalone descriptor JSON.</summary>
     internal const int MaximumJsonBytes = 64 * 1024;
     /// <summary>Maximum ready JSON bytes, reserving one LF byte within the 64 KiB response-line limit.</summary>
-    internal const int MaximumReadyJsonBytes = MaximumJsonBytes - 1;
+    internal const int MaximumReadyJsonBytes = SupervisionControlLineFraming.MaximumResponseLineBytes - 1;
     private readonly byte[] _descriptor;
     private readonly byte[] _ready;
 
@@ -60,7 +60,7 @@ internal sealed class EvidenceWorkerDescriptorData
             Require(request is not null && accounts is not null && layout is not null && generation != Guid.Empty
                 && workerPid > 0 && brokerPid > 0 && workerPid != brokerPid
                 && LowerHash(entrySha256) && LowerHash(policySha256)
-                && remaining > TimeSpan.Zero && remaining <= TimeSpan.FromHours(1));
+                && remaining > TimeSpan.Zero && remaining <= SupervisionTimeLimits.Job);
             var expected = LinuxWorkspaceLayout.Create(generation, accounts);
             Require(layout.AccountData == accounts && layout.Name == expected.Name && layout.Root == expected.Root
                 && layout.ControlRoot == expected.ControlRoot && layout.ControlSocket == expected.ControlSocket
@@ -95,31 +95,6 @@ internal sealed class EvidenceWorkerDescriptorData
                                      or JsonException or KeyNotFoundException or OverflowException)
         { throw Rejected(); }
     }
-
-    /// <summary>Field-based metadata overload for portable controls that cannot construct the Contracts identity type.</summary>
-    /// <remarks>These numbers are only comparison data; this overload opens no FD and manufactures no lease.</remarks>
-    /// <param name="request">Already parsed immutable request.</param>
-    /// <param name="generation">Selected generation data.</param>
-    /// <param name="workerPid">Worker PID data.</param>
-    /// <param name="brokerPid">Distinct broker PID data.</param>
-    /// <param name="accounts">Account snapshot data.</param>
-    /// <param name="layout">Closed layout data.</param>
-    /// <param name="deviceMajor">Output-parent device major data.</param>
-    /// <param name="deviceMinor">Output-parent device minor data.</param>
-    /// <param name="inode">Nonzero output-parent inode data.</param>
-    /// <param name="uid">Exact worker UID data.</param>
-    /// <param name="gid">Exact worker GID data.</param>
-    /// <param name="entrySha256">Validated entry digest spelling.</param>
-    /// <param name="policySha256">Validated policy digest spelling.</param>
-    /// <param name="remaining">Original remaining allowance data.</param>
-    /// <returns>Structurally checked byte snapshots, never runtime authority.</returns>
-    internal static EvidenceWorkerDescriptorData Create(EvidenceSupervisorRequest request, Guid generation,
-        int workerPid, int brokerPid, LinuxRunAccountSnapshot accounts, LinuxWorkspaceLayout layout,
-        uint deviceMajor, uint deviceMinor, ulong inode, uint uid, uint gid,
-        string entrySha256, string policySha256, TimeSpan remaining) =>
-        Create(request, generation, workerPid, brokerPid, accounts, layout,
-            new EvidenceLinuxArtifactIdentity(deviceMajor, deviceMinor, inode, uid, gid),
-            entrySha256, policySha256, remaining);
 
     private static void WriteDescriptor(Utf8JsonWriter writer, EvidenceSupervisorRequest request, Guid generation,
         int workerPid, int brokerPid, LinuxRunAccountSnapshot accounts, LinuxWorkspaceLayout layout,

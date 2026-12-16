@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Tmds.DBus.Protocol;
@@ -11,10 +12,11 @@ internal enum LinuxUnitRole { Owner, Worker, Producer, Application, AccountUtili
 /// <summary>A generated unit name, not proof that the unit exists or belongs to the caller.</summary>
 internal sealed class LinuxUnitName
 {
-    private LinuxUnitName(string value, LinuxUnitRole role)
+    private LinuxUnitName(string value, LinuxUnitRole role, Guid runId)
     {
         Value = value;
         Role = role;
+        RunId = runId;
     }
 
     /// <summary>Gets the generated service name.</summary>
@@ -22,6 +24,10 @@ internal sealed class LinuxUnitName
 
     /// <summary>Gets the closed role used to generate the name.</summary>
     internal LinuxUnitRole Role { get; }
+
+    /// <summary>Gets the identifier used to generate this name. A worker shares its owner's identifier.</summary>
+    /// <remarks>Utility units use independent identifiers. Matching identifiers alone never establish native ownership.</remarks>
+    internal Guid RunId { get; }
 
     /// <summary>Creates a name from a closed role and a fresh run identifier.</summary>
     internal static LinuxUnitName Create(LinuxUnitRole role, Guid runId)
@@ -36,7 +42,7 @@ internal sealed class LinuxUnitName
             _ => throw LinuxSystemdBackend.InvalidControl(),
         };
         if (runId == Guid.Empty) throw LinuxSystemdBackend.InvalidControl();
-        return new($"appsurface-evidence-{label}-{runId:N}.service", role);
+        return new($"appsurface-evidence-{label}-{runId:N}.service", role, runId);
     }
 }
 
@@ -87,28 +93,29 @@ internal static class SupervisionOperationJoin
     /// <param name="operation">Starts and joins the call, including request construction that can fail synchronously.</param>
     /// <param name="close">Closes the original connection on failure.</param>
     /// <param name="closeOnCancellation">Close an unauthenticated connection even on cancellation.</param>
-    /// <param name="onFailure">Captures the first start diagnostic before closure or normalization.</param>
+    /// <param name="onFailure">Captures the first recoverable start diagnostic before closure or normalization.</param>
     /// <remarks>Established connections already abort through RunAsync on caller cancellation.
-    /// An operation's own cancellation must propagate without an extra abort.</remarks>
+    /// An operation's own cancellation propagates without an extra abort. A process-level fault
+    /// survives closure and is never reduced to a start diagnostic.</remarks>
     internal static async Task<T> CallAsync<T>(Func<Task<T>> operation, Action close,
         bool closeOnCancellation = false, Action<Exception>? onFailure = null)
     {
         try { return await operation().ConfigureAwait(false); }
-        catch (OperationCanceledException error)
-        {
-            onFailure?.Invoke(error);
-            if (closeOnCancellation) close();
-            throw;
-        }
         catch (Exception error)
         {
-            onFailure?.Invoke(error);
-            close();
+            var fatal = SupervisionCleanup.Recoverable(error) ? null : error;
+            if (fatal is null) onFailure?.Invoke(error);
+            if (error is OperationCanceledException && !closeOnCancellation) throw;
+
+            var closed = TryClose(close, ref fatal);
+            if (fatal is not null) ExceptionDispatchInfo.Throw(fatal);
+            if (closed && error is OperationCanceledException) throw;
             throw LinuxSystemdBackend.InvalidControl();
         }
     }
 
-    /// <summary>Aborts on caller cancellation and joins the original task before propagating it.</summary>
+    /// <summary>Aborts on caller cancellation and joins the original task before propagating the outcome.</summary>
+    /// <remarks>The first process-level fault from abort or the joined operation takes precedence.</remarks>
     internal static async Task<T> RunAsync<T>(Task<T> operation, Action abort, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(operation);
@@ -121,13 +128,26 @@ internal static class SupervisionOperationJoin
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            var abortFailed = false;
-            try { abort(); }
-            catch (Exception) { abortFailed = true; }
+            Exception? fatal = null;
+            var aborted = TryClose(abort, ref fatal);
             try { await operation.ConfigureAwait(false); }
-            catch (Exception) { /* The original caller cancellation remains the outcome after join. */ }
-            if (abortFailed) throw LinuxSystemdBackend.InvalidControl();
+            catch (Exception error)
+            {
+                if (!SupervisionCleanup.Recoverable(error)) fatal ??= error;
+            }
+            if (fatal is not null) ExceptionDispatchInfo.Throw(fatal);
+            if (!aborted) throw LinuxSystemdBackend.InvalidControl();
             throw new OperationCanceledException(token);
+        }
+    }
+
+    private static bool TryClose(Action close, ref Exception? fatal)
+    {
+        try { close(); return true; }
+        catch (Exception error)
+        {
+            if (!SupervisionCleanup.Recoverable(error)) fatal ??= error;
+            return false;
         }
     }
 }

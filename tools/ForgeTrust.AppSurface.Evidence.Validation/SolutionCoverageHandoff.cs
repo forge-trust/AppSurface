@@ -83,9 +83,7 @@ internal static class SolutionCoverageHandoff
             throw new InvalidDataException("Coverage collection does not match this source, SDK or workflow attempt.");
         var destination = Path.GetFullPath(coverage);
         // Reject case aliases conservatively even on case-sensitive hosts; artifact output never needs them.
-        if (destination.Equals(input, StringComparison.OrdinalIgnoreCase)
-            || destination.StartsWith(input + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-            || input.StartsWith(destination + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+        if (CoveragePaths.Overlap(input, destination, StringComparison.OrdinalIgnoreCase)
             || (Directory.Exists(destination) && Directory.EnumerateFileSystemEntries(destination).Any()))
             throw new InvalidDataException("Coverage collection requires disjoint fresh output.");
         CopyDirectory(input, destination, cancellationToken);

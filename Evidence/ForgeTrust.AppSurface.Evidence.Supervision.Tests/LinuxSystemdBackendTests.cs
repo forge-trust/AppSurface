@@ -18,6 +18,7 @@ public sealed class LinuxSystemdBackendTests
         var id = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff");
         var unit = LinuxUnitName.Create((LinuxUnitRole)role, id);
         Assert.Equal((LinuxUnitRole)role, unit.Role);
+        Assert.Equal(id, unit.RunId);
         Assert.Equal($"appsurface-evidence-{label}-00112233445566778899aabbccddeeff.service", unit.Value);
         Assert.Throws<EvidenceAdmissionException>(() => LinuxUnitName.Create((LinuxUnitRole)role, Guid.Empty));
     }
@@ -230,6 +231,61 @@ public sealed class LinuxSystemdBackendTests
         Assert.DoesNotContain("canary", error.Message);
         Assert.Equal(3, await SupervisionOperationJoin.CallAsync(() => Task.FromResult(3),
             () => Assert.Fail("Unexpected close")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FatalBusFaultSurvivesCloseWithoutBecomingADiagnostic(bool synchronous)
+    {
+        var original = new OutOfMemoryException();
+        var closes = 0;
+        Exception? captured = null;
+        var error = await Assert.ThrowsAsync<OutOfMemoryException>(() => SupervisionOperationJoin.CallAsync(
+            () => synchronous ? throw original : Task.FromException<int>(original),
+            () => { closes++; throw new OutOfMemoryException(); }, onFailure: failure => captured = failure));
+
+        Assert.Same(original, error);
+        Assert.Null(captured);
+        Assert.Equal(1, closes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelledConnectionReportsFatalOrSanitizedCloseFailure(bool fatal)
+    {
+        Exception failure = fatal ? new OutOfMemoryException() : new IOException("private-close-canary");
+        var call = SupervisionOperationJoin.CallAsync(
+            () => Task.FromCanceled<int>(new CancellationToken(true)), () => throw failure,
+            closeOnCancellation: true);
+
+        if (fatal) Assert.Same(failure, await Assert.ThrowsAsync<OutOfMemoryException>(() => call));
+        else
+        {
+            var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => call);
+            Assert.Equal("ASEVD410", error.Code);
+            Assert.Null(error.InnerException);
+            Assert.DoesNotContain("canary", error.Message);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationJoinsWireBeforeRethrowingFirstFatalFault(bool fatalAbort)
+    {
+        var operation = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Exception abortError = fatalAbort ? new OutOfMemoryException() : new IOException();
+        var wireError = new OutOfMemoryException();
+        var joined = SupervisionOperationJoin.RunAsync(operation.Task, () => throw abortError,
+            new CancellationToken(canceled: true));
+        var returnedEarly = joined.IsCompleted;
+        operation.SetException(wireError);
+
+        var error = await Assert.ThrowsAsync<OutOfMemoryException>(() => joined.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.False(returnedEarly);
+        Assert.Same(fatalAbort ? abortError : wireError, error);
     }
 
     [Fact]

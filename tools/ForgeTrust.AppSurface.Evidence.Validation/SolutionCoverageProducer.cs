@@ -61,14 +61,14 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (context.Artifacts is null) return Invalid("Solution coverage producer has no artifact writer.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var output = Path.GetFullPath(_settings.OutputDirectory);
-        var coverage = Path.Join(output, "coverage");
+        var coverage = PathUtils.PathUnder(output, "coverage");
         var proof = new List<CommandProof>();
         var stage = "settings";
         try
         {
             if (!Directory.Exists(root) || !File.Exists(RepositorySolution.PathIn(root))
                 || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
-                || !Path.IsPathFullyQualified(output) || !IsContained(output, coverage)
+                || !Path.IsPathFullyQualified(output) || !CoveragePaths.IsDescendant(output, coverage)
                 || (Directory.Exists(coverage) && Directory.EnumerateFileSystemEntries(coverage).Any()))
                 throw new InvalidOperationException("Invalid or non-fresh solution coverage paths.");
             var expected = RepositorySolution.ReadTestProjects(root);
@@ -94,11 +94,17 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             Directory.CreateDirectory(coverage);
 
             stage = "collection";
+            // Import and native fan-in share the same selection. Local-only gates need no runner identity.
+            IReadOnlyDictionary<string, string?>? collectionRun = null;
+            IReadOnlyDictionary<string, string?> GetCollectionRun() =>
+                collectionRun ??= CaptureWorkflowRunIdentities(_settings.EvidenceAttempt).CollectionRun;
+
             if (_settings.CoverageCollectionDirectory is { } collection)
             {
                 if (!string.IsNullOrWhiteSpace(_settings.DiffFile))
                     throw new InvalidDataException("Collected CI coverage cannot be used for a local patch.");
-                await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity, WorkflowRun(_settings.EvidenceAttempt), cancellationToken).ConfigureAwait(false);
+                await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity,
+                    GetCollectionRun(), cancellationToken).ConfigureAwait(false);
             }
             else
                 await RunCoverageCollectorAsync(root, coverage, proof, expected, ProducerCommandTimeout, cancellationToken).ConfigureAwait(false);
@@ -127,7 +133,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 var fanInOutput = Path.Join(output, "coverage-fanin");
                 var nativeDirs = Directory.GetDirectories(_settings.NativeCoverageDirectory!).Order(StringComparer.Ordinal).ToArray();
                 if (nativeDirs.Length != 3) throw new InvalidDataException("Exactly three native coverage captures are required.");
-                var run = WorkflowRun(_settings.EvidenceAttempt);
+                var run = GetCollectionRun();
                 if (run.Values.Any(string.IsNullOrWhiteSpace) || string.IsNullOrWhiteSpace(_settings.DiffBase))
                     throw new InvalidDataException("Native fan-in requires complete workflow provenance and a pinned diff base.");
                 var dogfoodArgs = new List<string>
@@ -236,8 +242,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
             throw new ArgumentException("Collection requires a solution, an absolute SDK host and fresh output.");
-        var collectionRun = WorkflowRun(_settings.EvidenceAttempt);
-        SolutionCoverageHandoff.RequireRun(collectionRun);
+        var workflow = CaptureWorkflowRunIdentities(_settings.EvidenceAttempt);
+        SolutionCoverageHandoff.RequireRun(workflow.CollectionRun);
         var proof = new List<CommandProof>();
         var identity = await ReadIdentityAsync(root, proof, cancellationToken).ConfigureAwait(false);
         identity.Validate();
@@ -252,19 +258,20 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (_settings.ObservationCoverageDirectory is { } observationCoverageDirectory)
         {
             var canonicalCoverageReports = ResolveCanonicalReports(coverage, projects);
-            var replayContext = new ObservationCoverageSupplement.ReplayContext(
-                CurrentRun: WorkflowRun(evidenceAttempt: null),
-                Workspace: Environment.GetEnvironmentVariable("GITHUB_WORKSPACE"),
-                RunnerOs: Environment.GetEnvironmentVariable("RUNNER_OS"),
-                GitHubActions: Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
-            await ObservationCoverageSupplement.ComposeAsync(observationCoverageDirectory, root, coverage,
-                canonicalCoverageReports, identity, replayContext, _settings.CoverageCliPath!,
-                (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof,
+            await ObservationCoverageSupplement.ComposeAsync(
+                inputDirectory: observationCoverageDirectory,
+                repositoryRoot: root,
+                coverageDirectory: coverage,
+                canonicalCoverageReports: canonicalCoverageReports,
+                identity: identity,
+                replayContext: workflow.CurrentReplayContext,
+                coverageCliPath: _settings.CoverageCliPath!,
+                merge: (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof,
                     token, executable, ObservationMergeTimeout(Stopwatch.GetElapsedTime(collectionStart))),
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
-        await SolutionCoverageHandoff.WriteAsync(coverage, identity, collectionRun, cancellationToken).ConfigureAwait(false);
+        await SolutionCoverageHandoff.WriteAsync(coverage, identity, workflow.CollectionRun, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<SolutionCoverageIdentity> ReadIdentityAsync(string root, List<CommandProof> proof, CancellationToken cancellationToken)
@@ -379,10 +386,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
 
     private static void RejectCoverageTimingLinks(string path, string coverageDirectory)
     {
-        var root = Path.GetFullPath(coverageDirectory);
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(coverageDirectory));
         for (var current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
         {
-            if (!string.Equals(current, root, StringComparison.Ordinal) && !IsContained(root, current))
+            if (!CoveragePaths.IsSameOrDescendant(root, current))
                 throw new InvalidDataException("Coverage timing report path escaped the collection directory.");
             if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
                 throw new InvalidDataException("Coverage timing reports cannot be linked or reparse points.");
@@ -608,32 +615,44 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     private static async Task<string> HashFileAsync(string path, CancellationToken ct)
     { await using var stream = File.OpenRead(path); return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, ct)); }
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
-    private static bool IsContained(string root, string path) => path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal);
 
     /// <summary>
-    /// Reads the workflow identity that binds collection, native captures and acceptance. A selected evidence attempt
-    /// replaces the current attempt, and is rejected unless it is this run's current attempt or an earlier one.
+    /// Captures the current workflow identity and replay context, then derives the selected collection identity.
+    /// A selected evidence attempt must be the current attempt or an earlier one. Replay retains the current attempt.
     /// </summary>
-    private static IReadOnlyDictionary<string, string?> WorkflowRun(int? evidenceAttempt)
+    private static WorkflowRunIdentities CaptureWorkflowRunIdentities(int? evidenceAttempt)
     {
-        var attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT");
-        if (evidenceAttempt is { } selectedAttempt)
-        {
-            if (!int.TryParse(attempt, NumberStyles.None, CultureInfo.InvariantCulture, out var current)
-                || selectedAttempt < 1 || selectedAttempt > current)
-                throw new InvalidDataException("The evidence attempt must be the current workflow attempt or an earlier one.");
-            attempt = selectedAttempt.ToString(CultureInfo.InvariantCulture);
-        }
-        return new Dictionary<string, string?>(StringComparer.Ordinal)
+        var currentRun = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
             ["GITHUB_REPOSITORY"] = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY"),
             ["GITHUB_RUN_ID"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
-            ["GITHUB_RUN_ATTEMPT"] = attempt,
+            ["GITHUB_RUN_ATTEMPT"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
         };
+        var currentReplayContext = new ObservationCoverageSupplement.ReplayContext(
+            CurrentRun: currentRun,
+            Workspace: Environment.GetEnvironmentVariable("GITHUB_WORKSPACE"),
+            RunnerOs: Environment.GetEnvironmentVariable("RUNNER_OS"),
+            GitHubActions: Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
+        var collectionAttempt = currentRun["GITHUB_RUN_ATTEMPT"];
+        if (evidenceAttempt is { } selectedAttempt)
+        {
+            if (!int.TryParse(collectionAttempt, NumberStyles.None, CultureInfo.InvariantCulture, out var current)
+                || selectedAttempt < 1 || selectedAttempt > current)
+                throw new InvalidDataException("The evidence attempt must be the current workflow attempt or an earlier one.");
+            var collectionRun = new Dictionary<string, string?>(currentRun, StringComparer.Ordinal)
+            {
+                ["GITHUB_RUN_ATTEMPT"] = selectedAttempt.ToString(CultureInfo.InvariantCulture),
+            };
+            return new WorkflowRunIdentities(collectionRun, currentReplayContext);
+        }
+
+        return new WorkflowRunIdentities(currentRun, currentReplayContext);
     }
 
     private static EvidenceProducerResult Failed(string message) => new(ProducerId, EvidenceProducerOutcome.Failed, [], message);
     private static EvidenceProducerResult Invalid(string message) => new(ProducerId, EvidenceProducerOutcome.Invalid, [], message);
+    private sealed record WorkflowRunIdentities(IReadOnlyDictionary<string, string?> CollectionRun,
+        ObservationCoverageSupplement.ReplayContext CurrentReplayContext);
     private sealed record NativeGateProof(string ReceiptSha256, ReadOnlyMemory<byte> Primary, ReadOnlyMemory<byte> Composed);
     private sealed record CommandProof(string Name, int ExitCode, long ElapsedMilliseconds, bool Truncated, string StandardOutputSha256, string StandardErrorSha256);
 }

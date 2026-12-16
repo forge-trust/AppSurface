@@ -4,6 +4,7 @@ import contextlib
 import io
 import importlib.util
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -11,7 +12,7 @@ import time
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import binding
 
@@ -74,6 +75,130 @@ class DriverDiagnosticTests(unittest.TestCase):
         self.assertEqual((value["category"], value["stage"]), ("audit-sealed-root", "audit-inventory"))
         self.assert_closed(value)
 
+    def test_retained_command_group_projects_fixed_diagnostic_without_command_text(self):
+        owner = audit.Audit(time.monotonic() + 5)
+
+        class Stream:
+            def fileno(self):
+                return 100
+
+            def close(self):
+                pass
+
+        class Selector:
+            def register(self, stream, events, name):
+                pass
+
+            def get_map(self):
+                return {}
+
+            def close(self):
+                pass
+
+        process = SimpleNamespace(pid=1234, stdout=Stream(), stderr=Stream(), returncode=0,
+                                  wait=lambda timeout: 0)
+        with patch.object(audit.subprocess, "Popen", return_value=process), \
+                patch.object(audit.selectors, "DefaultSelector", return_value=Selector()), \
+                patch.object(audit.os, "set_blocking"), patch.object(audit.os, "killpg"):
+            value = self.observe(lambda: owner.run(["/private-canary/command"]))
+
+        self.assertEqual((value["category"], value["error_kind"]),
+                         ("audit-command-group-retained", "audit"))
+        self.assert_closed(value)
+
+    def test_staging_closes_source_when_target_open_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = root / "input"
+            source.touch(mode=0o600)
+            row = {"mode": "0600", "bytes": 0, "sha256": binding.digest(b"")}
+            denied = PermissionError("target denied")
+            with (patch.object(os, "open", side_effect=[73, denied]),
+                  patch.object(os, "fstat", return_value=source.stat()),
+                  patch.object(os, "close") as close):
+                with self.assertRaises(PermissionError) as caught:
+                    staging._copy_file(source, root / "copy", row, binding=binding, deadline=time.monotonic() + 5)
+            self.assertIs(denied, caught.exception)
+            close.assert_called_once_with(73)
+
+    def test_staging_preserves_source_modes_and_seals_other_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = root / "input"
+            raw = b"captured input"
+            source.write_bytes(raw)
+            for original, sealed_mode in ((0o640, 0o444), (0o750, 0o555)):
+                source.chmod(original)
+                row = {"mode": format(original, "04o"), "bytes": len(raw), "sha256": binding.digest(raw)}
+                for seal in (False, True):
+                    target = root / (row["mode"] + ("-sealed" if seal else "-source"))
+                    with (self.subTest(mode=row["mode"], seal=seal), patch.object(os, "fchown")):
+                        staging._copy_file(source, target, row, binding=binding,
+                                           deadline=time.monotonic() + 5, seal=seal)
+                        self.assertEqual(raw, target.read_bytes())
+                        self.assertEqual(sealed_mode if seal else original, stat.S_IMODE(target.stat().st_mode))
+
+    def test_staging_rejects_unreadable_unlisted_source_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = root / "source"
+            source.mkdir()
+            target = root / "target"
+            extra = target / "unlisted"
+            original_scandir = os.scandir
+            original_lstat = Path.lstat
+
+            def scan(path):
+                if Path(path) == target:
+                    extra.mkdir()
+                if Path(path) == extra:
+                    raise PermissionError(13, "private-canary", str(extra))
+                return original_scandir(path)
+
+            def lstat(path):
+                metadata = original_lstat(path)
+                if path == target:
+                    return SimpleNamespace(st_mode=metadata.st_mode, st_uid=0, st_gid=0)
+                return metadata
+
+            workspace = SimpleNamespace(boottime_ms=lambda: 0)
+            with patch.object(os, "scandir", side_effect=scan), patch.object(Path, "lstat", lstat):
+                try:
+                    staging.copy_tree(source, target, {}, set(), workspace, binding=binding,
+                                      deadline=time.monotonic() + 5, seal=False)
+                except PermissionError as error:
+                    value = driver.failure_diagnostic(error)
+                else:
+                    self.fail("An unreadable unlisted directory must reject the staged source")
+            self.assertEqual((value["category"], value["stage"], value["errno"]),
+                             ("native-os-error", "input-staging", 13))
+            self.assert_closed(value)
+
+    def test_staging_attempts_both_closes_without_replacing_a_copy_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = root / "input"
+            source.touch(mode=0o600)
+            row = {"mode": "0600", "bytes": 0, "sha256": binding.digest(b"")}
+            for read_error in (None, OSError(5, "private-canary")):
+                close_error = OSError(9, "private-canary")
+                with (self.subTest(read_failed=bool(read_error)),
+                      patch.object(os, "open", side_effect=[73, 74]),
+                      patch.object(os, "fstat", return_value=source.stat()),
+                      patch.object(os, "read", side_effect=read_error, return_value=b""),
+                      patch.object(os, "fchown"), patch.object(os, "fchmod"), patch.object(os, "fsync"),
+                      patch.object(os, "close", side_effect=[close_error, OSError("source close")]) as close):
+                    try:
+                        staging._copy_file(source, root / "copy", row, binding=binding, deadline=time.monotonic() + 5)
+                    except OSError as error:
+                        self.assertIs(error, read_error or close_error)
+                        value = driver.failure_diagnostic(error)
+                    else:
+                        self.fail("A failed close must reject the copy")
+                    self.assertEqual([call(74), call(73)], close.call_args_list)
+                    self.assertEqual((value["stage"], value["errno"]), ("input-staging", 5 if read_error else 9))
+                    self.assert_closed(value)
+
     def test_staging_copy_failure_keeps_the_input_staging_stage(self):
         with tempfile.TemporaryDirectory(prefix="c1-staging-diagnostic-") as temporary:
             root = Path(temporary)
@@ -82,7 +207,7 @@ class DriverDiagnosticTests(unittest.TestCase):
             target = root / "target"
             target.mkdir()
             try:
-                staging.copy_tree(source, target, {}, set(), None,
+                staging.copy_tree(source, target, {}, set(), None, binding=binding,
                                   deadline=time.monotonic() + 5)
             except OSError as error:
                 value = driver.failure_diagnostic(error)

@@ -109,7 +109,7 @@ log=$private; result=$private/owner-death-result.json; quarantine=$private/QUARA
 printf '%s\n' 'OWNER_DEATH_MEASUREMENT_PENDING_QUARANTINE' >"$quarantine"; chmod 600 "$quarantine"
 printf '%s\n' "$G" >"$guard/armed"; chmod 600 "$guard/armed"
 [[ $(stat -Lc '%u:%g:%a:%h' "$guard/armed") == 0:0:600:1 ]] || fail armed-guard
-launched=0; measurement_done=0; signal_sent=0; success=0; launch_pid=; launch_pgid=; launch_status=; launch_ready_file=; launch_guard_pid=; launch_owner_socket=; phase_seen=0
+launched=0; measurement_done=0; signal_sent=0; success=0; launch_pid=; launch_pgid=; launch_status=; launch_ready_file=; launch_guard_pid=; launch_owner_socket=; launch_pid_file=; launch_gate=; launch_guard_unresolved=0; launch_start_interrupted=0; phase_seen=0
 owner_pid= worker_pid= owner_start= owner_uid= owner_gid= owner_cgroup= worker_start= worker_uid= worker_gid= worker_cgroup=
 mark_failure(){ printf '%s\n' 'N13_N14_MEASUREMENT_FAILED_OUTPUT_QUARANTINED' >"$quarantine" 2>/dev/null || :; }
 read -r -d '' LAUNCHER_OWNER_CODE <<'LAUNCHER_OWNER_PY' || :
@@ -121,7 +121,28 @@ def clock():
 child = None
 listener = None
 joined = False
+released = False
+cancelled = False
+gate_r = None
+gate_w = None
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+def publish_pid(path, pid):
+    # O_EXCL prevents replacing any prior record. Shell readers wait for the
+    # complete newline-terminated record before accepting the published path.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            data = (str(pid) + '\n').encode()
+            while data:
+                written = os.write(fd, data)
+                if written <= 0: raise OSError('short pid publication')
+                data = data[written:]
+        finally:
+            os.close(fd)
+    except BaseException:
+        try: os.unlink(path)
+        except OSError: pass
+        raise
 def remaining():
     value = deadline - clock()
     if value <= 0: raise TimeoutError()
@@ -167,7 +188,8 @@ def send(sig, final_cleanup=False):
 def summary(label):
     value = state()
     code = '-' if value is None else str(value.si_status if value.si_code == os.CLD_EXITED else 128 + value.si_status)
-    return ('live' if value is None else label) + ' ' + str(group_others()) + ' ' + code + '\n'
+    gate = 'released' if released else 'cancelled' if cancelled else 'pending'
+    return ('live' if value is None else label) + ' ' + str(group_others()) + ' ' + code + ' ' + gate + '\n'
 try:
     if not argv or clock() >= deadline: raise ValueError()
     listener = socket.socket(socket.AF_UNIX)
@@ -175,18 +197,24 @@ try:
     gate_r, gate_w = os.pipe()
     child = os.fork()
     if child == 0:
-        listener.close(); os.close(gate_w)
-        if os.read(gate_r, 1) != b'S': os._exit(125)
-        os.close(gate_r); os.setsid()
-        fd = os.open(ready, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.write(fd, (str(os.getpid()) + '\n').encode()); os.close(fd)
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (134217728, 134217728))
-        os.execvp(argv[0], argv)
-    os.close(gate_r)
-    fd = os.open(pidfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.write(fd, (str(child) + '\n').encode()); os.close(fd)
-    os.write(gate_w, b'S'); os.close(gate_w)
+        try:
+            listener.close(); os.close(gate_w)
+            gate = os.read(gate_r, 1)
+        except BaseException:
+            os._exit(125)
+        if gate != b'S': os._exit(125)
+        try:
+            os.close(gate_r); os.setsid()
+            publish_pid(ready, os.getpid())
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (134217728, 134217728))
+            os.execvp(argv[0], argv)
+        except BaseException:
+            # The fork child must never run the guardian parent's finally path.
+            os._exit(125)
+    os.close(gate_r); gate_r = None
+    publish_pid(pidfile, child)
+    # The registered shell releases this child only after accepting its PID.
     while not joined:
         if remaining() <= 1: raise TimeoutError()
         listener.settimeout(min(1, remaining() - .5))
@@ -204,21 +232,38 @@ try:
             if expected != str(child): raise ValueError()
             if op in ('term', 'kill'):
                 send(signal.SIGTERM if op == 'term' else signal.SIGKILL)
+            elif op == 'release':
+                if released or cancelled or gate_w is None: raise ValueError()
+                os.write(gate_w, b'S'); os.close(gate_w); gate_w = None; released = True
+            elif op == 'cancel':
+                if released: raise ValueError()
+                if not cancelled:
+                    if gate_w is not None: os.close(gate_w); gate_w = None
+                    cancelled = True
             elif op == 'join':
                 if state() is None or group_others(): raise ValueError()
                 _, status = os.waitpid(child, 0)
+                joined = True
                 code = os.waitstatus_to_exitcode(status)
                 code = code if code >= 0 else 128 - code
-                connection.sendall(('joined 0 ' + str(code) + '\n').encode())
-                joined = True
+                gate = 'released' if released else 'cancelled' if cancelled else 'pending'
+                connection.sendall(('joined 0 ' + str(code) + ' ' + gate + '\n').encode())
                 break
             elif op != 'state': raise ValueError()
             connection.sendall(summary('exited').encode())
 finally:
-    if not joined and child is not None:
-        # Even deadline/error cleanup uses the still-owned child, never a reaped PID.
-        try: send(signal.SIGKILL, final_cleanup=True)
-        except (ChildProcessError, ProcessLookupError, PermissionError): pass
+    if not joined and child:
+        # Before release, closing the gate makes the child exit without executing
+        # the launch recipe. After release, cleanup targets only this owned child.
+        if not released:
+            if gate_w is not None:
+                try: os.close(gate_w)
+                except OSError: pass
+                gate_w = None
+            cancelled = True
+        else:
+            try: send(signal.SIGKILL, final_cleanup=True)
+            except (ChildProcessError, ProcessLookupError, PermissionError): pass
         while clock() < deadline:
             try:
                 if state() is not None and group_others() == 0:
@@ -227,6 +272,12 @@ finally:
             except ChildProcessError: break
             except TimeoutError: break
             time.sleep(.01)
+    if gate_r is not None:
+        try: os.close(gate_r)
+        except OSError: pass
+    if gate_w is not None:
+        try: os.close(gate_w)
+        except OSError: pass
     if listener is not None: listener.close()
 LAUNCHER_OWNER_PY
 read -r -d '' LAUNCHER_OWNER_CLIENT <<'LAUNCHER_CLIENT_PY' || :
@@ -435,28 +486,62 @@ cleanup_wait_settled(){
   cleanup_exec sleep .05 || return 2
  done
 }
+launcher_pid_wait(){
+ if [[ ${cleanup_deadline_ms:-0} =~ ^[0-9]+$ && ${cleanup_deadline_ms:-0} != 0 ]]; then cleanup_exec sleep .01
+ else /bin/sleep .01; fi
+}
+# The writer creates the file exclusively before it finishes writing. Admit only
+# one complete PID from the same root-owned, single-link file on both reads.
+launcher_read_pid_record(){
+ local path=$1 deadline=$2 output=$3 before after value now guard_rc
+ while :; do
+  if [[ -L $path || ( -e $path && ! -f $path ) ]]; then return 1; fi
+  if [[ -f $path ]]; then
+   before=$(stat -c '%d:%i:%u:%g:%a:%h' -- "$path") || return 1
+   [[ $before == *:0:0:600:1 ]] || return 1
+   if IFS= read -r -n 11 value <"$path"; then
+    [[ $value =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+    after=$(stat -c '%d:%i:%u:%g:%a:%h:%s' -- "$path") || return 1
+    [[ $after == "$before:$((${#value}+1))" ]] || return 1
+    printf -v "$output" '%s' "$value"
+    return 0
+   fi
+  fi
+  if [[ -n ${launch_guard_pid:-} ]]; then
+   if cleanup_guard_exited; then return 1; else guard_rc=$?; fi
+   ((guard_rc==1)) || return 1
+  fi
+  now=$(mono_ms) || return 1
+  ((now<deadline)) || return 1
+  launcher_pid_wait || return 1
+ done
+}
 # The fixture-only parent keeps its launcher unreaped until final group join.
 # Numeric child/group IDs therefore cannot be recycled between query and signal.
 launcher_owner_start(){
  local pidfile=$1 control=$2 ready=$3 deadline=$4; shift 4
  [[ ! -e $pidfile && ! -L $pidfile && ! -e $control && ! -L $control ]] || return 1
- /usr/bin/python3.12 -I -S -B -c "$LAUNCHER_OWNER_CODE" "$pidfile" "$control" "$ready" "$deadline" "$@" & launch_guard_pid=$!
- launch_owner_socket=$control; launch_pid=; launch_pgid=
- local now guard_check guard_status
- while [[ ! -f $pidfile ]]; do
+ launch_owner_socket=$control; launch_pid_file=$pidfile; launch_pid=; launch_pgid=; launch_gate=; launch_start_interrupted=0
+ # Record the asynchronous PID before restoring the exit-on-signal trap. A
+ # signal in this handoff is deferred as a flag, then cleanup owns the guardian.
+ trap 'launch_start_interrupted=1' INT TERM
+ if ((launch_start_interrupted==0)); then
+  /usr/bin/python3.12 -I -S -B -c "$LAUNCHER_OWNER_CODE" "$pidfile" "$control" "$ready" "$deadline" "$@" &
+  launch_guard_pid=$!
+ fi
+ trap 'exit 1' INT TERM
+ ((launch_start_interrupted==0)) || return 1
+ if ! launcher_read_pid_record "$pidfile" "$deadline" launch_pid; then
   if cleanup_guard_exited; then
-   if [[ -f $pidfile && ! -L $pidfile ]]; then break; fi
-   guard_status=0; wait "$launch_guard_pid" || guard_status=$?; launch_guard_pid=
-   launch_status=$guard_status
-   printf 'LAUNCHER_GUARD_EXIT_BEFORE_PID:%d\n' "$guard_status" >&2
-   return 1
-  else guard_check=$?; fi
-  ((guard_check==1)) || return 1
-  now=$(mono_ms) || return 1; ((now<deadline)) || return 1
-  /bin/sleep .01
- done
- launch_pid=$(<"$pidfile")
- [[ $launch_pid =~ ^[1-9][0-9]*$ ]] || return 1
+   cleanup_reap_unregistered_guard || launch_guard_unresolved=1
+   printf 'LAUNCHER_GUARD_EXIT_BEFORE_PID:%s\n' "${launch_status:-unknown}" >&2
+  fi
+  return 1
+ fi
+ launcher_owner_call state || return 1
+ [[ $launch_gate == pending ]] || return 1
+ launcher_owner_call release || return 1
+ [[ $launch_gate == released ]] || return 1
  launcher_owner_call state || return 1
 }
 launcher_owner_call(){
@@ -464,21 +549,20 @@ launcher_owner_call(){
  [[ $until =~ ^[0-9]+$ && $until != 0 ]] || until=$hard_end_ms
  [[ -n ${launch_owner_socket:-} && $launch_pid =~ ^[1-9][0-9]*$ ]] || return 1
  answer=$(/usr/bin/python3.12 -I -S -B -c "$LAUNCHER_OWNER_CLIENT" "$launch_owner_socket" "$op" "$launch_pid" "$until") || return 1
- read -r launcher_state launcher_others launcher_exit <<<"$answer"
+ read -r launcher_state launcher_others launcher_exit launch_gate <<<"$answer"
  [[ $launcher_state == live || $launcher_state == exited || $launcher_state == joined ]] || return 1
  [[ $launcher_others == 0 || $launcher_others == 1 ]] || return 1
  [[ $launcher_exit == - || $launcher_exit =~ ^[0-9]+$ ]] || return 1
-}
-cleanup_child_zombie(){
- [[ $1 == "$launch_pid" ]] || return 2
- launcher_owner_call state || return 2
- [[ $launcher_state == exited ]]
+ [[ $launch_gate == pending || $launch_gate == released || $launch_gate == cancelled ]] || return 1
 }
 cleanup_launch_ready(){
  local ready_pid
- [[ -n ${launch_ready_file:-} && -f $launch_ready_file && ! -L $launch_ready_file ]] || return 1
- ready_pid=$(<"$launch_ready_file")
- [[ $ready_pid =~ ^[1-9][0-9]*$ && $ready_pid == "$launch_pid" ]] || return 2
+ [[ -n ${launch_ready_file:-} ]] || return 1
+ [[ -L $launch_ready_file ]] && return 2
+ [[ -e $launch_ready_file ]] || return 1
+ [[ -f $launch_ready_file ]] || return 2
+ launcher_read_pid_record "$launch_ready_file" "$cleanup_deadline_ms" ready_pid || return 2
+ [[ $ready_pid == "$launch_pid" ]] || return 2
  launch_pgid=$ready_pid
  return 0
 }
@@ -492,12 +576,9 @@ cleanup_guard_exited(){
  tail=${text##*)}; read -r state _ <<<"$tail"
  [[ $state == Z ]]
 }
-cleanup_reap_launcher(){
- launcher_owner_call join || return 1
- [[ $launcher_state == joined && $launcher_others == 0 && $launcher_exit =~ ^[0-9]+$ ]] || return 1
- local guard_status=0 observed=0
- # No signals target this queried guard PID. Absence or zombie precedes wait;
- # a reused PID can only delay/reject cleanup, never authorize a signal.
+cleanup_reap_guard(){
+ local observed guard_status=0
+ [[ $launch_guard_pid =~ ^[1-9][0-9]*$ ]] || return 1
  while :; do
   if cleanup_guard_exited; then break; else observed=$?; fi
   ((observed==1)) || return 1
@@ -505,18 +586,67 @@ cleanup_reap_launcher(){
   cleanup_exec sleep .01 || return 1
  done
  wait "$launch_guard_pid" || guard_status=$?
- ((guard_status==0)) || return 1
- launch_status=$launcher_exit; launch_pid= launch_pgid= launch_guard_pid=
+ launch_guard_pid=
+ launch_status=$guard_status
+ if ((guard_status!=0)); then launch_guard_unresolved=1; return 1; fi
 }
-cleanup_unready_launcher(){ cleanup_launch_group 1; }
+cleanup_clear_launcher_state(){
+ launch_pid= launch_pgid= launch_guard_pid= launch_gate= launch_pid_file= launch_owner_socket= launch_ready_file=
+}
+cleanup_reap_launcher(){
+ launcher_owner_call join || return 1
+ [[ $launcher_state == joined && $launcher_others == 0 && $launcher_exit =~ ^[0-9]+$ ]] || return 1
+ # The guardian is joined only after its PID is absent or a verified zombie.
+ cleanup_reap_guard || return 1
+ launch_status=$launcher_exit
+ cleanup_clear_launcher_state
+}
+cleanup_reap_unregistered_guard(){
+ cleanup_reap_guard || return 1
+ if [[ -e $launch_pid_file || -L $launch_pid_file ]]; then launch_guard_unresolved=1; return 1; fi
+ cleanup_clear_launcher_state
+}
+cleanup_register_pending_launcher(){
+ [[ -z $launch_pid && -n $launch_guard_pid && -n $launch_pid_file ]] || return 1
+ if launcher_read_pid_record "$launch_pid_file" "$cleanup_deadline_ms" launch_pid; then return 0; fi
+ cleanup_guard_exited || return 1
+ cleanup_reap_unregistered_guard
+}
+cleanup_cancel_pending_launcher(){
+ launcher_owner_call state || return 1
+ case "$launch_gate" in
+  released) return 2 ;;
+  pending) launcher_owner_call cancel || return 1; [[ $launch_gate == cancelled ]] || return 1 ;;
+  cancelled) ;;
+  *) return 1 ;;
+ esac
+ while :; do
+  launcher_owner_call state || return 1
+  [[ $launch_gate == cancelled ]] || return 1
+  if [[ $launcher_state == exited && $launcher_others == 0 ]]; then cleanup_reap_launcher; return $?; fi
+  cleanup_remaining_ms >/dev/null || return 1
+  cleanup_exec sleep .01 || return 1
+ done
+}
 cleanup_launch_group(){
  local final=${1:-0} now grace_end rc
- [[ -n $launch_pid ]] || return 0
+ if [[ -z $launch_pid ]]; then
+  [[ -n $launch_guard_pid ]] || return 0
+  cleanup_register_pending_launcher || return 1
+  [[ -n $launch_pid ]] || return 0
+ fi
  if cleanup_launch_ready; then :; else rc=$?; ((rc==1)) || return 1; fi
- launcher_owner_call state || return 1
+ if launcher_owner_call state; then :; else
+  if cleanup_reap_guard; then cleanup_clear_launcher_state; return 0; fi
+  return 1
+ fi
+ if [[ $launch_gate == pending || $launch_gate == cancelled ]]; then
+  cleanup_cancel_pending_launcher || return 1
+  return 0
+ fi
  if [[ $launcher_state == exited && $launcher_others == 0 ]]; then cleanup_reap_launcher; return $?; fi
- # A non-final pass preserves an unregistered live child until units settle.
- [[ -n $launch_pgid || $final == 1 ]] || return 1
+ # Only a released launcher without a ready marker may defer until units settle.
+ [[ -n $launch_pgid || $final == 1 ]] || return 3
  launcher_owner_call term || return 1
  local grace_ms=1000; [[ -n $launch_pgid ]] || grace_ms=250
  now=$(mono_ms) || return 1; grace_end=$((now+grace_ms)); ((grace_end<cleanup_deadline_ms)) || grace_end=$cleanup_deadline_ms
@@ -538,7 +668,7 @@ cleanup_final_unit_join(){
  local now stop_end stop_rc=0 rc kill_rc=0
  # A launcher may have submitted a start while its child/group was joining.
  # Reinspect the same generated names only after that original launcher is gone.
- [[ -z $launch_pid && -z $launch_pgid ]] || return 1
+ [[ -z $launch_pid && -z $launch_pgid && -z $launch_guard_pid ]] || return 1
  cleanup_targets || return 1
  local -a targets=("${CLEANUP_TARGET_LIST[@]+"${CLEANUP_TARGET_LIST[@]}"}")
  if ((${#targets[@]}==0)); then return 0; fi
@@ -554,32 +684,33 @@ cleanup_final_unit_join(){
  return 0
 }
 premeasurement_cleanup(){
- local now stop_rc=0 unit rc stop_end kill_rc=0 group_rc=0
+ local now stop_rc=0 rc=1 stop_end group_rc=0
  [[ $G =~ ^[0-9a-f]{32}$ && $owner == "appsurface-evidence-owner-$G.service" && $worker == "appsurface-evidence-worker-$G.service" ]] || return 1
  now=$(mono_ms) || return 1; cleanup_deadline_ms=$((now+CLEANUP_RESERVE*1000)); ((cleanup_deadline_ms<hard_end_ms)) || cleanup_deadline_ms=$hard_end_ms
+ ((launch_guard_unresolved==0)) || return 1
+ # A launch that has not completed registration/release is cancelled and joined
+ # before the first unit probe. Fully registered launches retain stop-then-join order.
+ if [[ -z $launch_pid || $launch_gate != released ]]; then cleanup_launch_group 1 || return 1; fi
  cleanup_targets || return 1; local -a targets=("${CLEANUP_TARGET_LIST[@]+"${CLEANUP_TARGET_LIST[@]}"}")
  if ((${#targets[@]})); then cleanup_exec systemctl stop --no-block "${targets[@]}" || stop_rc=$?; fi
  cleanup_launch_group || group_rc=$?
+ ((group_rc==0 || group_rc==3)) || return 1
  now=$(mono_ms) || return 1; stop_end=$((now+5000)); ((stop_end<cleanup_deadline_ms)) || stop_end=$cleanup_deadline_ms
  if ((stop_rc==0)); then
   if cleanup_wait_settled "$stop_end"; then rc=0; else rc=$?; fi
-  if ((rc==0)); then
-   if ((group_rc!=0)); then cleanup_launch_group 1 || return 1; fi
-   cleanup_final_unit_join
-   return $?
-  fi
-  ((rc==1)) || return 1
+  ((rc==0 || rc==1)) || return 1
  fi
- cleanup_targets || return 1; targets=("${CLEANUP_TARGET_LIST[@]+"${CLEANUP_TARGET_LIST[@]}"}")
- if ((${#targets[@]})); then cleanup_exec systemctl kill --kill-whom=all --signal=KILL "${targets[@]}" || kill_rc=$?; fi
- cleanup_wait_settled "$cleanup_deadline_ms" || return 1
- if ((group_rc!=0)); then cleanup_launch_group 1 || return 1; fi
+ if ((rc==1)); then
+  cleanup_targets || return 1; targets=("${CLEANUP_TARGET_LIST[@]+"${CLEANUP_TARGET_LIST[@]}"}")
+  if ((${#targets[@]})); then cleanup_exec systemctl kill --kill-whom=all --signal=KILL "${targets[@]}" || :; fi
+  cleanup_wait_settled "$cleanup_deadline_ms" || return 1
+ fi
+ if ((group_rc==3)); then cleanup_launch_group 1 || return 1; fi
  cleanup_final_unit_join
- return $?
 }
 cleanup(){
  local rc=$? wait_status=0 cleanup_status=0
- trap - EXIT INT TERM; if ((rc!=0 || success!=1)); then mark_failure; fi
+ trap ':' INT TERM; trap - EXIT; if ((rc!=0 || success!=1)); then mark_failure; fi
  if ((launched && measurement_done==0 && success==0)); then
   if premeasurement_cleanup; then :; else cleanup_status=$?; fi
   if ((cleanup_status!=0)); then mark_failure; ((rc!=0)) || rc=1; printf '%s\n' 'OWNER_DEATH_CLEANUP_UNRESOLVED_OUTPUT_QUARANTINED' >&2; fi

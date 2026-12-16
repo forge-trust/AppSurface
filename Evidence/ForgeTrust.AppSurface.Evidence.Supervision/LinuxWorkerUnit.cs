@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using Tmds.DBus.Protocol;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
@@ -23,10 +24,10 @@ internal enum LinuxWorkerStartupState
 /// <summary>Fixed worker unit data selected by the protected run owner.</summary>
 /// <remarks>
 /// This recipe issues no admission and performs no filesystem or kernel identity validation.
-/// Before starting, the owner must authenticate its own unit, pin the deployment and paths, verify both
-/// handles are retained write ends, and reserve pending workload ownership in
-/// <see cref="SupervisionWorkRegistry"/>. See the
-/// <see href="../../docs/plans/issue-779-csharp-supervision-migration.md">checkpoint plan</see>
+/// Before dispatch, the owner must authenticate its own unit, pin the deployment and paths, and verify
+/// both handles are retained write ends. <see cref="SupervisionWorkerLifetime"/> reserves the single
+/// startup attempt. <see cref="SupervisionPendingStart"/> coordinates unit dispatch with stop and join.
+/// See the <see href="../../.github/issue779-checkpoint1/README.md">Linux qualification guide</see>
 /// for native prerequisites.
 /// BindsTo can activate its dependency: the owner must have its single-use systemd activation guard armed.
 /// Fixed env -i argv clears inherited variables before dotnet executes. Environment metadata alone cannot
@@ -153,12 +154,8 @@ internal sealed class LinuxWorkerUnit
         string preparedSubjectRoot, string outputParent, string deniedSubjectResults,
         TimeSpan remainingJobAllowance, TimeSpan stopping, SafeHandle stdout, SafeHandle stderr)
     {
-        const string workerPrefix = "appsurface-evidence-worker-";
-        const string ownerPrefix = "appsurface-evidence-owner-";
-        if (worker is null || owner is null
-            || !worker.Value.StartsWith(workerPrefix, StringComparison.Ordinal)
-            || !owner.Value.StartsWith(ownerPrefix, StringComparison.Ordinal)
-            || worker.Value[workerPrefix.Length..] != owner.Value[ownerPrefix.Length..]
+        if (worker is not { Role: LinuxUnitRole.Worker } || owner is not { Role: LinuxUnitRole.Owner }
+            || worker.RunId != owner.RunId
             || workerUid is 0 or uint.MaxValue || workerGid is 0 or uint.MaxValue)
             throw LinuxSystemdBackend.InvalidControl();
 
@@ -172,7 +169,7 @@ internal sealed class LinuxWorkerUnit
                 .Any(path => Overlaps(outputParent, path)))
             throw LinuxSystemdBackend.InvalidControl();
 
-        if (remainingJobAllowance > TimeSpan.FromHours(1) || stopping > TimeSpan.FromSeconds(30))
+        if (remainingJobAllowance > SupervisionTimeLimits.Job || stopping > EvidenceRunBudgetLimits.Stopping)
             throw LinuxSystemdBackend.InvalidControl();
         var stop = Microseconds(stopping);
         if (remainingJobAllowance <= stopping) throw LinuxSystemdBackend.InvalidControl();
@@ -180,8 +177,22 @@ internal sealed class LinuxWorkerUnit
         if (stdout is null || stderr is null
             || stdout.IsClosed || stdout.IsInvalid || stderr.IsClosed || stderr.IsInvalid)
             throw LinuxSystemdBackend.InvalidControl();
-        return new(worker, owner, runtimeHost, managedEntry, workerUid, workerGid, controlSocket,
-            toolRoot, preparedSubjectRoot, outputParent, deniedSubjectResults, runtime, stop, stdout, stderr);
+        return new(
+            worker: worker,
+            owner: owner,
+            runtimeHost: runtimeHost,
+            managedEntry: managedEntry,
+            uid: workerUid,
+            gid: workerGid,
+            socket: controlSocket,
+            toolRoot: toolRoot,
+            subjectRoot: preparedSubjectRoot,
+            outputParent: outputParent,
+            deniedSubjectResults: deniedSubjectResults,
+            runtime: runtime,
+            stopping: stop,
+            stdout: stdout,
+            stderr: stderr);
     }
 
     /// <summary>Classifies validated startup data so the holder can reject recorded terminal execution.</summary>

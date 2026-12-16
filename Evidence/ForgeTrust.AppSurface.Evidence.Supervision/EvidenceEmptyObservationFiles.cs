@@ -92,8 +92,7 @@ internal static class EvidenceEmptyObservationFiles
         {
             throw Rejected();
         }
-        catch (Exception error) when (error is not OperationCanceledException
-            and not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
+        catch (Exception error) when (error is not OperationCanceledException && SupervisionCleanup.Recoverable(error))
         {
             throw Rejected();
         }

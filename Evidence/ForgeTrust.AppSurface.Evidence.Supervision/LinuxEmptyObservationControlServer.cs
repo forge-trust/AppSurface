@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
@@ -42,7 +43,7 @@ internal sealed class LinuxEmptyObservationControlServer
     {
         _input = input; _owner = owner; _listener = listener; _worker = worker;
         _accounts = accounts; _workspace = workspace;
-        _sequence = new(_ledger, StopEmptyDescendantsAsync);
+        _sequence = new(_ledger, StopEmptyDescendantsAsync, _failures);
         _failureRecorder = new(_failures, _sequence);
     }
 
@@ -71,6 +72,7 @@ internal sealed class LinuxEmptyObservationControlServer
     /// its next request immediately after receiving LF while the prior server continuation still runs.
     /// No handler calls this drain or the worker's final stop/join. Caller cancellation closes actual I/O;
     /// every original operation remains joined before return, including ignored cancellation.
+    /// A process-level STOP fault is retained across the handler and control joins and cannot authorize custody.
     /// A valid EXIT claim signals intent, forbids further accept dispatch and joins listening admission before
     /// ACK bytes. Intent grants no successful commit. Current handlers and connections remain retained through
     /// writes, release and final owner checks, then full listener disposal closes the native named handles.
@@ -233,9 +235,11 @@ internal sealed class LinuxEmptyObservationControlServer
                         previousFailure: () => _listener.FirstFailure).ConfigureAwait(false);
                 }
                 stage = LinuxControlFailureStage.DescendantsStop;
-                await _failureRecorder.JoinAsync(() => _sequence.StopAsync(CleanupToken()), stage).ConfigureAwait(false);
+                await _failureRecorder.JoinAsync(() => _sequence.StopAsync(CleanupToken(), finalDrain: true), stage)
+                    .ConfigureAwait(false);
                 stage = LinuxControlFailureStage.ControlsJoin;
                 ioJoined &= await _failureRecorder.JoinAsync(() => _ledger.CloseAndJoinControlsAsync(), stage).ConfigureAwait(false);
+                _failureRecorder.ThrowIfFatalJoin();
                 if (ioJoined && !_failureRecorder.ConnectionCloseFailed)
                     Interlocked.Exchange(ref _ioJoined, 1);
             }
@@ -321,14 +325,14 @@ internal sealed class LinuxEmptyObservationControlServer
                 if (request is EvidenceStopControlRequest)
                 {
                     stage = LinuxControlFailureStage.Stop;
-                    await PrepareStopReplyAsync(CleanupToken()).ConfigureAwait(false);
+                    await _sequence.StopAsync(CleanupToken()).ConfigureAwait(false);
                 }
                 // WAIT joins only an already owned STOP, outside response ordering. It never starts
                 // containment itself or holds the reply gate while that original procedure is pending.
                 else if (request is EvidenceWaitControlRequest)
                 {
                     stage = LinuxControlFailureStage.WaitJoin;
-                    await PrepareWaitReplyAsync(io.Token).ConfigureAwait(false);
+                    await _sequence.JoinStartedStopAsync().ConfigureAwait(false);
                 }
                 stage = LinuxControlFailureStage.ReplyGate;
                 await _replyOrder.WaitAsync(io.Token).ConfigureAwait(false);
@@ -408,6 +412,11 @@ internal sealed class LinuxEmptyObservationControlServer
                 _failureRecorder.RecordHandlerFailure(stage, operation, error, claim,
                     stage == LinuxControlFailureStage.ListenerClose ? _listener.FirstFailure : null);
             }
+            catch (Exception error)
+            {
+                _failureRecorder.RetainFatalJoin(error);
+                throw;
+            }
             finally
             {
                 await _failureRecorder.ReleaseHandlerResourcesAsync(
@@ -427,17 +436,6 @@ internal sealed class LinuxEmptyObservationControlServer
                 stage == LinuxControlFailureStage.ListenerClose ? _listener.FirstFailure : null);
             throw;
         }
-    }
-
-    private async Task PrepareStopReplyAsync(CancellationToken cleanupToken)
-    {
-        var stopTask = _sequence.StopAsync(cleanupToken);
-        await stopTask.ConfigureAwait(false);
-    }
-
-    private async Task PrepareWaitReplyAsync(CancellationToken ioToken)
-    {
-        await _sequence.JoinStartedStopAsync().ConfigureAwait(false);
     }
 
     private Task<SupervisionControlJoinFacts> StopEmptyDescendantsAsync(CancellationToken token)
@@ -470,6 +468,7 @@ internal sealed class LinuxEmptyObservationControlServer
         private readonly LinuxControlFailureLatch _failures;
         private readonly SupervisionControlSequence _sequence;
         private int _connectionCloseFailed;
+        private Exception? _fatalJoin;
 
         /// <summary>Uses the server's original first-failure latch and control sequence.</summary>
         internal ControlFailureRecorder(LinuxControlFailureLatch failures, SupervisionControlSequence sequence)
@@ -504,10 +503,11 @@ internal sealed class LinuxEmptyObservationControlServer
             }
         }
 
-        /// <summary>Fails the final server close if the reply gate cannot be disposed.</summary>
+        /// <summary>Fails the final server close if the reply gate cannot be disposed, preserving an earlier fatal join.</summary>
         internal void CloseReplyGate(IDisposable gate)
         {
             try { gate.Dispose(); }
+            catch (Exception) when (_fatalJoin is not null) { ThrowIfFatalJoin(); }
             catch (Exception error) when (Recoverable(error))
             {
                 _failures.Capture(LinuxControlFailureStage.ReplyGateClose, null, error);
@@ -556,7 +556,8 @@ internal sealed class LinuxEmptyObservationControlServer
         /// <param name="cleanupCancellation">The cleanup callback registration owned by the handler.</param>
         /// <param name="operation">The parsed control operation, when available.</param>
         /// <param name="atStage">Updates the handler's active diagnostic stage before each release.</param>
-        /// <remarks>Recoverable connection close failures stay latched while the handler returns its remaining resources.</remarks>
+        /// <remarks>A failed connection close blocks custody. Return the control registration even after a
+        /// process-level fault so the server's final control drain cannot wait on a departed handler.</remarks>
         internal async ValueTask ReleaseHandlerResourcesAsync(Func<Task>? releaseConnection, SemaphoreSlim? heldReplyOrder,
             SupervisionWorkRegistry.Control control, CancellationTokenRegistration cleanupCancellation,
             EvidenceControlOperation? operation, Action<LinuxControlFailureStage> atStage)
@@ -565,9 +566,10 @@ internal sealed class LinuxEmptyObservationControlServer
             {
                 atStage(LinuxControlFailureStage.ConnectionRelease);
                 try { await releaseConnection().ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error))
+                catch (Exception error)
                 {
-                    _failures.Capture(LinuxControlFailureStage.ConnectionRelease, operation, error);
+                    if (Recoverable(error)) _failures.Capture(LinuxControlFailureStage.ConnectionRelease, operation, error);
+                    else RetainFatalJoin(error);
                     Interlocked.Exchange(ref _connectionCloseFailed, 1);
                     _sequence.RecordFailure();
                 }
@@ -580,12 +582,24 @@ internal sealed class LinuxEmptyObservationControlServer
             cleanupCancellation.Dispose();
         }
 
+        /// <summary>Retains a process-level handler or drain fault before subsequent resource releases can replace it.</summary>
+        /// <remarks>Handlers can fail concurrently. Only the server drain propagates the first retained fault.</remarks>
+        internal void RetainFatalJoin(Exception error) => Interlocked.CompareExchange(ref _fatalJoin, error, null);
+
+        /// <summary>Propagates the first process-level join fault after the server drains every control.</summary>
+        internal void ThrowIfFatalJoin()
+        {
+            if (_fatalJoin is not null) ExceptionDispatchInfo.Throw(_fatalJoin);
+        }
+
         /// <summary>Awaits the supplied original operation and records a caught drain failure.</summary>
         /// <param name="join">The original synchronous or asynchronous operation, invoked inside failure capture.</param>
         /// <param name="stage">The fixed server stage active for this join.</param>
         /// <param name="previousFailure">An earlier listener observation, read only if this join fails.</param>
         /// <param name="expectedCancellation">The original signal lifetime token whose requested cancellation is expected.</param>
         /// <returns>True if the original operation joined or its original signal cancellation was expected.</returns>
+        /// <remarks>The server drains serially. Call <see cref="ThrowIfFatalJoin"/> after the final control join,
+        /// before publishing I/O completion. Process-level faults never enter the closed diagnostic.</remarks>
         internal async Task<bool> JoinAsync(Func<Task> join, LinuxControlFailureStage stage,
             Func<LinuxControlFailure?>? previousFailure = null, CancellationToken expectedCancellation = default)
         {
@@ -598,9 +612,10 @@ internal sealed class LinuxEmptyObservationControlServer
             {
                 return true;
             }
-            catch (Exception error) when (Recoverable(error))
+            catch (Exception error)
             {
-                _failures.Capture(stage, null, error, previousFailure?.Invoke());
+                if (Recoverable(error)) _failures.Capture(stage, null, error, previousFailure?.Invoke());
+                else RetainFatalJoin(error);
                 _sequence.RecordFailure();
                 return false;
             }

@@ -1,7 +1,7 @@
 """Deterministic data-only checks for retained owner-death support modules.
 
-These tests exercise Python helpers with temporary or mocked inputs. They do
-not execute the dormant owner-death shell procedure or grant native credit.
+The tests run extracted Python and shell helpers with temporary or mocked
+inputs. They never start the owner-death procedure or grant native credit.
 """
 
 import builtins
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -43,6 +44,17 @@ def embedded_pidfd_helper():
 
 
 OWNER_PIDFD_SIGNAL_CODE = embedded_pidfd_helper()
+
+
+def embedded_launcher_helper():
+    common = (ROOT / "procedures/owner-death/checkpoint-owner-death-common.sh").read_text()
+    marker = "read -r -d '' LAUNCHER_OWNER_CODE <<'LAUNCHER_OWNER_PY' || :\n"
+    start = common.index(marker) + len(marker)
+    end = common.index("\nLAUNCHER_OWNER_PY", start)
+    return common[start:end]
+
+
+LAUNCHER_OWNER_CODE = embedded_launcher_helper()
 
 
 def valid_record(case):
@@ -108,20 +120,14 @@ def valid_record(case):
 
 
 class WorkspaceHardeningTests(unittest.TestCase):
-    def test_copy_role_closes_source_when_target_open_fails(self):
-        source_stat = mock.Mock(st_mode=stat.S_IFREG | 0o600, st_nlink=1,
-                                st_uid=0, st_gid=0)
-        nodes = {"directories": {"." : {}},
-                 "files": {"copy.bin": {"mode": "0600", "bytes": 0, "sha256": "0" * 64}}}
-        with tempfile.TemporaryDirectory() as temp:
-            src, dst = Path(temp) / "source", Path(temp) / "target"
-            with (mock.patch.object(workspace.Path, "lstat", return_value=source_stat),
-                  mock.patch.object(workspace, "check_deadline"),
-                  mock.patch.object(workspace.os, "open", side_effect=[73, OSError("target denied")]),
-                  mock.patch.object(workspace.os, "close") as close):
-                with self.assertRaisesRegex(OSError, "target denied"):
-                    workspace.copy_role(src, dst, nodes, 1)
-            close.assert_called_once_with(73)
+    def test_sealed_tree_rejects_unlisted_policy_file(self):
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555, st_uid=0, st_gid=0)
+        leaf = SimpleNamespace(st_mode=stat.S_IFREG | 0o444, st_uid=0, st_gid=0, st_nlink=1)
+        with (mock.patch.object(workspace, "check_deadline"),
+              mock.patch.object(workspace.os, "walk", return_value=[("/unused", [], ["fixture-policy.json"])]),
+              mock.patch.object(Path, "lstat", side_effect=[directory, leaf])):
+            with self.assertRaisesRegex(workspace.Reject, "sealed-extra-file"):
+                workspace.verify_materialized(Path("/unused"), {"files": {}, "directories": {"."}}, 1)
 
     def test_sealed_walk_aborts_on_traversal_error(self):
         def broken_walk(_root, *, topdown, followlinks, onerror):
@@ -303,6 +309,297 @@ class OwnerPidfdSignalTests(unittest.TestCase):
         with mock.patch.object(parser.Path, "open", return_value=reader):
             self.assertEqual(parser.MAX_RECEIPT_BYTES, len(parser.read_receipt("unused.json")))
         self.assertEqual(parser.MAX_RECEIPT_BYTES + 1, reader.requested)
+
+
+class OwnerGuardianHandshakeTests(unittest.TestCase):
+    child_pid = 4242
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.pidfile = Path(directory.name) / "guardian.pid"
+        self.listener = mock.Mock()
+        self.execute = mock.Mock()
+        self.guard = compile(LAUNCHER_OWNER_CODE, "owner-launcher", "exec")
+        # Use real files for exclusive PID publication. Never fork, signal, bind or run the payload.
+        patches = [
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(sys, "argv", [
+                "owner-launcher", str(self.pidfile), str(self.pidfile.with_suffix(".sock")),
+                str(self.pidfile.with_suffix(".ready")), "100000", "fake-systemd-run",
+            ]),
+            mock.patch.object(time, "CLOCK_BOOTTIME", 7, create=True),
+            mock.patch.object(time, "clock_gettime", return_value=1.0),
+            mock.patch.object(signal, "signal"),
+            mock.patch.object(socket, "socket", return_value=self.listener),
+            mock.patch.object(os, "chmod"),
+            mock.patch.object(os, "pipe", return_value=(-2, -3)),
+            mock.patch.object(os, "kill", side_effect=AssertionError("unexpected signal")),
+            mock.patch.object(os, "killpg", side_effect=AssertionError("unexpected group signal")),
+            mock.patch.object(os, "execvp", self.execute),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _run_guardian(self, *operations):
+        commands = iter(operations)
+        replies = []
+        gate = bytearray()
+        gate_closed = False
+        close_fd, write_fd = os.close, os.write
+
+        def accept():
+            # Publication must finish even when write returns a short count.
+            self.assertEqual(b"4242\n", self.pidfile.read_bytes())
+            self.assertEqual(0o600, stat.S_IMODE(self.pidfile.stat().st_mode))
+            connection = mock.MagicMock()
+            connection.recv.side_effect = io.BytesIO(f"{next(commands)} {self.child_pid}\n".encode()).read
+            connection.sendall.side_effect = replies.append
+            return connection, None
+
+        def write(fd, data):
+            if fd == -3:
+                gate.extend(data)
+                return len(data)
+            return write_fd(fd, data[:2])
+
+        def close(fd):
+            nonlocal gate_closed
+            if fd == -3:
+                gate_closed = True
+            elif fd != -2:
+                close_fd(fd)
+
+        def waitid(_kind, pid, _options):
+            self.assertEqual(self.child_pid, pid)
+            if gate_closed:
+                return SimpleNamespace(si_code=os.CLD_EXITED, si_status=0 if gate else 125)
+            return None
+
+        self.listener.accept.side_effect = accept
+        with (
+            mock.patch.object(os, "fork", return_value=self.child_pid),
+            mock.patch.object(os, "write", side_effect=write),
+            mock.patch.object(os, "close", side_effect=close),
+            mock.patch.object(os, "P_PID", 1, create=True),
+            mock.patch.object(os, "WEXITED", 2, create=True),
+            mock.patch.object(os, "WNOHANG", 4, create=True),
+            mock.patch.object(os, "WNOWAIT", 8, create=True),
+            mock.patch.object(os, "CLD_EXITED", 1, create=True),
+            mock.patch.object(os, "waitid", side_effect=waitid, create=True),
+            mock.patch.object(os, "waitpid", side_effect=lambda pid, _: (pid, (0 if gate else 125) << 8)) as waitpid,
+            mock.patch.object(os.path, "isdir", return_value=False),
+            mock.patch.object(subprocess, "run", return_value=SimpleNamespace(stdout=b"")),
+        ):
+            try:
+                exec(self.guard, {"__name__": "__main__"})
+            finally:
+                self.assertTrue(gate_closed)
+                waitpid.assert_called_once_with(self.child_pid, 0)
+                self.execute.assert_not_called()
+        return bytes(gate), replies
+
+    def test_pid_collision_preserves_existing_record(self):
+        self.pidfile.write_bytes(b"prior-record")
+        with self.assertRaises(FileExistsError):
+            self._run_guardian()
+        self.assertEqual(b"prior-record", self.pidfile.read_bytes())
+        self.listener.accept.assert_not_called()
+
+    def test_cancel_closes_gate_and_joins_without_release_or_exec(self):
+        gate, replies = self._run_guardian("cancel", "join")
+        self.assertEqual(b"", gate)
+        self.assertEqual([b"exited 0 125 cancelled\n", b"joined 0 125 cancelled\n"], replies)
+
+    def test_registered_release_is_explicit_and_joined(self):
+        gate, replies = self._run_guardian("state", "release", "join")
+        self.assertEqual(b"S", gate)
+        self.assertEqual([b"live 0 - pending\n", b"exited 0 0 released\n", b"joined 0 0 released\n"], replies)
+
+    def _check_child_exit(self, gate):
+        class ChildExit(BaseException):
+            pass
+
+        with (
+            mock.patch.object(os, "fork", return_value=0),
+            mock.patch.object(os, "close"),
+            mock.patch.object(os, "read", return_value=gate),
+            mock.patch.object(os, "_exit", side_effect=ChildExit()) as exit_call,
+            mock.patch.object(os, "waitpid") as waitpid,
+            mock.patch.object(os, "setsid", side_effect=OSError("setsid failed")) as setsid,
+        ):
+            with self.assertRaises(ChildExit):
+                exec(self.guard, {"__name__": "__main__"})
+        exit_call.assert_called_once_with(125)
+        waitpid.assert_not_called()
+        self.execute.assert_not_called()
+        self.assertFalse(self.pidfile.with_suffix(".ready").exists())
+        return setsid
+
+    def test_child_exits_before_exec_when_gate_is_not_released(self):
+        self._check_child_exit(b"").assert_not_called()
+
+    def test_child_error_after_release_exits_without_parent_cleanup(self):
+        self._check_child_exit(b"S").assert_called_once_with()
+
+
+class OwnerGuardianShellTests(unittest.TestCase):
+    def run_cleanup(self, scenario):
+        common = (ROOT / "procedures/owner-death/checkpoint-owner-death-common.sh").read_text()
+        start = common.index("\nlauncher_pid_wait(){") + 1
+        helpers = common[start:common.index("\ncleanup(){", start)]
+        launch_line = (
+            '  /usr/bin/python3.12 -I -S -B -c "$LAUNCHER_OWNER_CODE" '
+            '"$pidfile" "$control" "$ready" "$deadline" "$@" &'
+        )
+        # Use a harmless real child and interrupt this shell between spawning
+        # that child and recording $!. Keep the production signal traps intact.
+        test_launch_line = '''  : &
+  kill -s "${scenario#interrupted-}" "$$"'''
+        self.assertEqual(1, helpers.count(launch_line))
+        helpers = helpers.replace(launch_line, test_launch_line)
+        # Exercise the shell's registration, cancellation, join and retry logic.
+        # Stub only the guardian, platform observations, timers and service calls.
+        harness = r'''set -euo pipefail
+scenario=$1; G=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+owner=appsurface-evidence-owner-$G.service; worker=appsurface-evidence-worker-$G.service
+hard_end_ms=9000; CLEANUP_RESERVE=30; cleanup_deadline_ms=0; sleeps=0; killed=0
+launch_pid=; launch_pgid=; launch_guard_pid=55; launch_gate=; launch_pid_file=launcher.pid
+launch_ready_file=launcher.ready; launch_owner_socket=launcher.sock
+launch_status=; launch_guard_unresolved=0; guard=alive; guard_exit=0
+launcher_state=live; launcher_others=0; launcher_exit=0; gate=pending
+mono_ms(){ printf '%s' "$((1000+sleeps*200))"; }
+cleanup_remaining_ms(){ ((killed==0)); }
+cleanup_exec(){
+ case "$1" in
+  sleep)
+   sleeps=$((sleeps+1))
+   case "$scenario:$sleeps" in
+    pending:1) : >"$launch_pid_file" ;;
+    pending:2) printf 4242 >>"$launch_pid_file" ;;
+    pending:3) printf '\n' >>"$launch_pid_file" ;;
+    ready-partial:1) printf '\n' >>"$launch_ready_file" ;;
+   esac ;;
+  systemctl) echo "$2" ;;
+  *) return 1 ;;
+ esac
+}
+stat(){
+ [[ $1 == -c && $3 == -- ]] || return 1
+ case "$2" in
+  '%d:%i:%u:%g:%a:%h') printf '1:2:0:0:600:1' ;;
+  '%d:%i:%u:%g:%a:%h:%s') printf '1:2:0:0:600:1:%d' "$(wc -c <"$4")" ;;
+  *) return 1 ;;
+ esac
+}
+cleanup_guard_exited(){ [[ $guard == exited ]]; }
+wait(){
+ echo "wait:$1"
+ if [[ $scenario == interrupted-INT || $scenario == interrupted-TERM ]]; then
+  builtin wait "$1"
+ else
+  return "$guard_exit"
+ fi
+}
+launcher_owner_call(){
+ echo "$1"
+ case "$1" in
+  state) launch_gate=$gate ;;
+  cancel) gate=cancelled; launch_gate=$gate; launcher_state=exited; launcher_exit=125 ;;
+  join) guard=exited; launcher_state=joined ;;
+  term) if [[ $scenario != retry-exhausted ]]; then launcher_state=exited; fi ;;
+  kill) killed=1 ;;
+  *) return 1 ;;
+ esac
+}
+cleanup_targets(){ echo probe; CLEANUP_TARGET_LIST=(); }
+cleanup_wait_settled(){
+ echo settled
+ if [[ $scenario == stop-timeout && $1 != "$cleanup_deadline_ms" ]]; then return 1; fi
+}
+case "$scenario" in
+ pending) ;;
+ clean-no-pid) guard=exited ;;
+ nonzero-guard) guard=exited; guard_exit=9 ;;
+ interrupted-INT|interrupted-TERM)
+  launch_guard_pid=
+  trap 'exit 1' INT TERM
+  original_traps=$(trap -p INT TERM)
+  if launcher_owner_start "$launch_pid_file" "$launch_owner_socket" \
+     "$launch_ready_file" "$hard_end_ms" /bin/true; then
+   echo unexpected-launch-success
+   exit 2
+  fi
+  [[ $launch_start_interrupted == 1 && $launch_guard_pid == "$!" && -z $launch_pid ]] || exit 3
+  [[ $(trap -p INT TERM) == "$original_traps" ]] || exit 4
+  printf '4242\n' >"$launch_pid_file"
+  echo "startup-interrupted:$launch_guard_pid" ;;
+ *)
+  launch_pid=4242; launch_gate=released; gate=released
+  case "$scenario" in
+   ready-partial) printf 4242 >"$launch_ready_file" ;;
+   ready-extra) printf '4242\n999\n' >"$launch_ready_file" ;;
+   ready-mismatch) printf '7777\n' >"$launch_ready_file" ;;
+  esac ;;
+esac
+rc=0; premeasurement_cleanup || rc=$?
+echo "result:$rc:$launch_guard_unresolved:$launch_pid:$launch_guard_pid:$launch_status"
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            result = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", helpers + "\n" + harness, "test-shell", scenario],
+                cwd=temp, capture_output=True, text=True, timeout=10,
+            )
+        self.assertEqual(0, result.returncode, result.stderr)
+        return result.stdout.splitlines()
+
+    def assert_pending_join(self, events, guard_pid):
+        self.assertIn("cancel", events)
+        self.assertNotIn("release", events)
+        self.assertLess(events.index("cancel"), events.index("join"))
+        self.assertLess(events.index("join"), events.index(f"wait:{guard_pid}"))
+        self.assertLess(events.index(f"wait:{guard_pid}"), events.index("probe"))
+        self.assertEqual("result:0:0:::125", events[-1])
+
+    def test_pending_child_waits_for_complete_pid_and_joins_before_first_probe(self):
+        self.assert_pending_join(self.run_cleanup("pending"), "55")
+
+    def test_interrupt_during_launcher_start_is_deferred_and_joined_before_probe(self):
+        for signal_name in ("INT", "TERM"):
+            with self.subTest(signal=signal_name):
+                events = self.run_cleanup(f"interrupted-{signal_name}")
+                self.assertRegex(events[0], r"^startup-interrupted:[1-9][0-9]*$")
+                self.assert_pending_join(events, events[0].split(":")[1])
+
+    def test_exit_before_pid_reaps_guard_once_and_requires_success(self):
+        self.assertEqual(["wait:55", "probe", "settled", "probe", "result:0:0:::0"],
+                         self.run_cleanup("clean-no-pid"))
+        self.assertEqual(["wait:55", "result:1:1:::9"], self.run_cleanup("nonzero-guard"))
+
+    def test_ready_child_joins_before_settlement_even_when_marker_is_written_in_parts(self):
+        events = self.run_cleanup("ready-partial")
+        self.assertLess(events.index("wait:55"), events.index("settled"))
+        self.assertEqual("result:0:0:::0", events[-1])
+
+    def test_invalid_ready_record_is_never_retried(self):
+        for scenario in ("ready-extra", "ready-mismatch"):
+            with self.subTest(scenario=scenario):
+                self.assertEqual(["probe", "result:1:0:4242:55:"], self.run_cleanup(scenario))
+
+    def test_released_child_without_marker_retries_after_settlement_and_joins_before_final_probe(self):
+        for scenario, settlement in (("released-retry", ["settled"]), ("stop-timeout", ["settled", "probe", "settled"])):
+            with self.subTest(scenario=scenario):
+                events = self.run_cleanup(scenario)
+                self.assertEqual(["probe", "state", *settlement,
+                    "state", "term", "state", "join", "wait:55", "probe", "result:0:0:::0",
+                ], events)
+
+    def test_exhausted_retry_fails_without_claiming_a_join(self):
+        events = self.run_cleanup("retry-exhausted")
+        self.assertIn("kill", events)
+        self.assertNotIn("join", events)
+        self.assertEqual("result:1:0:4242:55:", events[-1])
 
 
 if __name__ == "__main__":

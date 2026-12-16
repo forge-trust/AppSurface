@@ -99,16 +99,18 @@ def _load(path, expected, *, deadline):
     return module
 
 
-def _copy_file(source, target, row, *, deadline, seal=True):
+def _copy_file(source, target, row, *, binding, deadline, seal=True):
+    """Copy and verify a single source, closing both descriptors through the captured binding."""
     need(source.resolve(strict=True) == source, "copy-alias")
     infd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    outfd = None
-    try:
+    owned = [infd]
+    with binding.closing_descriptors(owned):
         before = os.fstat(infd)
         need(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
              and before.st_size == row["bytes"] and 0 <= before.st_size <= 2 * 1024**3
              and format(stat.S_IMODE(before.st_mode), "04o") == row["mode"], "current-copy-source")
         outfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        owned.insert(0, outfd)
         sha, total = hashlib.sha256(), 0
         while True:
             remaining(deadline)
@@ -128,13 +130,10 @@ def _copy_file(source, target, row, *, deadline, seal=True):
         os.fchown(outfd, 0, 0)
         os.fchmod(outfd, (0o555 if int(row["mode"], 8) & 0o111 else 0o444) if seal else int(row["mode"], 8))
         os.fsync(outfd)
-    finally:
-        if outfd is not None:
-            os.close(outfd)
-        os.close(infd)
 
 
-def copy_tree(source, target, rows, directories, workspace, *, deadline, seal=True):
+def copy_tree(source, target, rows, directories, workspace, *, binding, deadline, seal=True):
+    """Copy the full inventory using the caller's captured modules and original deadline."""
     need(len(rows) + len(directories) <= 65536
          and sum(row["bytes"] for row in rows.values()) <= 4 * 1024**3, "current-tree-envelope")
     target.mkdir(mode=0o700)
@@ -144,7 +143,7 @@ def copy_tree(source, target, rows, directories, workspace, *, deadline, seal=Tr
         (target / name).mkdir(mode=0o700)
     for name, row in sorted(rows.items()):
         workspace.need(workspace.valid_rel(name), "current-file-name")
-        _copy_file(source / name, target / name, row, deadline=deadline, seal=seal)
+        _copy_file(source / name, target / name, row, binding=binding, deadline=deadline, seal=seal)
     directory_mode = "0555" if seal else "0700"
     nodes = {"files": {name: {**row, "mode": ("0555" if int(row["mode"], 8) & 0o111 else "0444") if seal else row["mode"]}
                        for name, row in rows.items()},
@@ -156,10 +155,13 @@ def copy_tree(source, target, rows, directories, workspace, *, deadline, seal=Tr
     if seal:
         workspace.verify_materialized(target, nodes, boot_end)
     else:
-        # N16 owns its original later source seal. Verify these actual retained
-        # modes/membership now; never label a sealed projection as writable input.
+        # Retained source keeps its captured modes; check the actual files and
+        # membership before the later source seal.
+        def reject_walk_error(error):
+            raise error
+
         seen_files, seen_dirs = set(), set()
-        for base, dirs, files in os.walk(target, followlinks=False):
+        for base, dirs, files in os.walk(target, followlinks=False, onerror=reject_walk_error):
             remaining(deadline)
             base_path = Path(base)
             relative = base_path.relative_to(target).as_posix()
@@ -182,7 +184,7 @@ def copy_tree(source, target, rows, directories, workspace, *, deadline, seal=Tr
     return nodes
 
 
-def prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw, *, deadline, source_sealed=True):
+def prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw, *, deadline):
     """Stage complete verified current images without creating native authority.
 
     The caller owns the original source and receipt boundary. This repeats the
@@ -191,7 +193,7 @@ def prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw
     paths preserve the existing staged layout, including dormant owner-death
     parser and shell inputs retained for compatibility.
     """
-    need(os.geteuid() == 0 and type(source_sealed) is bool, "retained-root-required")
+    need(os.geteuid() == 0, "retained-root-required")
     need(re.fullmatch("[0-9a-f]{32}", context["generation"]), "retained-generation")
     need(digest(cap_raw) == context["capture_sha256"]
          and digest(build_raw) == context["build_receipt_sha256"], "retained-input-hashes")
@@ -223,8 +225,8 @@ def prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw
                  and sum(row["bytes"] for row in rows.values()) <= 1024**3
                  and all(row["bytes"] <= 256 * 1024**2 for row in rows.values()), "historical-core-envelope")
         roots[role] = retained / role
-        nodes[role] = copy_tree(root, roots[role], rows, directories, workspace, deadline=deadline,
-                                seal=(role != "source" or source_sealed))
+        nodes[role] = copy_tree(root, roots[role], rows, directories, workspace, binding=binding, deadline=deadline,
+                                seal=(role != "source"))
     control = retained / "control"
     control.mkdir(mode=0o700)
     save(control / "source.json", cap_raw)

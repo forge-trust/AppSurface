@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Retained historical Audit implementation: metadata only, no loader/payload execution.
+"""Audit sealed deployment metadata without executing the loader or payload.
 
-C1 root dispatcher calls Audit directly over its actual sealed inputs. The old CLI
-and unrelated historical embedded build-contract adapter are omitted. No OS/tree,
-ELF, alias, FD, command deadline or closed-output predicate below is changed.
+Audit.build returns the checked metadata to the slot bridge. On a dependency
+failure, AuditError carries bounded private context and the original deadline
+to run-native.py, which owns diagnostic retention.
 """
-import argparse
 import hashlib
 import json
 import math
@@ -15,7 +14,6 @@ import selectors
 import signal
 import stat
 import subprocess
-import sys
 import time
 
 SCHEMA = "issue779-fixture-os-elf-pins-v2"
@@ -91,93 +89,6 @@ def root_node(info, directory=False):
         reject("os-metadata")
     if directory and not stat.S_ISDIR(info.st_mode):
         reject("os-parent")
-
-
-def create_empty_helper(path, *, deadline):
-    """Create only a fresh empty-audit-helper directory and explicitly seal0555.
-
-    This is ordinary metadata preparation, not root custody or an OS trust
-    grant. The caller owns the canonical parent and must exclude concurrent
-    writers; no privileged UID is required here. The complete native Audit
-    still checks actual root ownership, protected ancestors and exact modes.
-    The fixed leaf is created exclusively0700, opened without following links,
-    and fchmod'ed0555 independently of the usual000/077 umask. The original
-    absolute monotonic deadline bounds every phase. Existing nodes are never
-    adopted, replaced or removed. A failure retains any partial new directory;
-    the caller must discard that failed generation. Returns its canonical Path.
-    """
-    from pathlib import Path
-
-    parent_fd = helper_fd = None
-
-    def check():
-        if (type(deadline) not in (int, float) or not math.isfinite(deadline)
-                or time.monotonic() >= deadline):
-            reject("empty-helper-deadline")
-
-    def need(condition, category):
-        if not condition:
-            reject("empty-helper-" + category)
-
-    def named():
-        return os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-
-    try:
-        check()
-        path = Path(path)
-        canonical_path(str(path))
-        need(path.name == "empty-audit-helper"
-             and path.parent.resolve(strict=True) == path.parent, "path")
-        uid, gid = os.geteuid(), os.getegid()
-        parent = path.parent.lstat()
-        need(stat.S_ISDIR(parent.st_mode) and parent.st_uid == uid and parent.st_gid == gid
-             and stat.S_IMODE(parent.st_mode) in (0o700, 0o555), "parent")
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        check()
-        parent_fd = os.open(path.parent, flags)
-        need(identity(parent) == identity(os.fstat(parent_fd))
-             == identity(path.parent.lstat()), "parent-open")
-        check()
-        os.mkdir(path.name, mode=0o700, dir_fd=parent_fd)
-        parent_after = os.fstat(parent_fd)
-        need(identity(parent_after)[:5] == identity(parent)[:5]
-             and identity(parent_after) == identity(path.parent.lstat()), "parent-create")
-        check()
-        first = named()
-        need(stat.S_ISDIR(first.st_mode) and first.st_uid == uid and first.st_gid == gid
-             and stat.S_IMODE(first.st_mode) == 0o700, "created-node")
-        helper_fd = os.open(path.name, flags, dir_fd=parent_fd)
-        need(identity(first) == identity(os.fstat(helper_fd)) == identity(named())
-             and not os.listdir(helper_fd), "opened-node")
-        check()
-        os.fchmod(helper_fd, 0o555)
-        after = os.fstat(helper_fd)
-        expected = (first.st_dev, first.st_ino, stat.S_IFDIR | 0o555, first.st_uid,
-                    first.st_gid, first.st_nlink, first.st_size, first.st_mtime_ns,
-                    after.st_ctime_ns)
-        need(identity(after) == expected == identity(named())
-             and not os.listdir(helper_fd), "sealed-node")
-        need(identity(parent_after) == identity(os.fstat(parent_fd))
-             == identity(path.parent.lstat()), "parent-final")
-        need(identity(after) == identity(os.fstat(helper_fd)) == identity(named()), "helper-final")
-        check()
-        return path
-    except AuditError as error:
-        if str(error).startswith("empty-helper-"):
-            raise
-        raise AuditError("empty-helper-path") from None
-    except (OSError, TypeError, ValueError, RuntimeError, OverflowError):
-        raise AuditError("empty-helper-io") from None
-    finally:
-        close_failed = False
-        for fd in (helper_fd, parent_fd):
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    close_failed = True
-        if close_failed:
-            raise AuditError("empty-helper-close") from None
 
 
 class Audit:
@@ -596,18 +507,6 @@ class Audit:
             # Diagnostic failure does not replace the existing fixed rejection.
             return
 
-    def publish_failure_context(self, output):
-        """Best-effort private optional sidecar on the original deadline, with no success authority."""
-        try:
-            self.check()
-            if self.failure_context is None or not 0 < len(self.failure_context) <= 32768:
-                return False
-            self.publish(output + ".failure-context.json", self.failure_context)
-            self.check()
-            return True
-        except BaseException:
-            return False
-
     def resolve_directory(self, path):
         # RUNPATH directories must themselves be strict no-link root-owned OS/deployment paths.
         info = self.no_link_chain(path)
@@ -678,22 +577,14 @@ class Audit:
             reject("python-stdlib-empty")
         return (entries, hashes), sorted(set(native))
 
-    def build(self, runtime, tool, include_tool, helper, *, additional_helpers=()):
+    def build(self, runtime, tool, include_tool, helper):
         """Audit every actual deployment root after initialize_tools().
 
-        additional_helpers is an optional tuple of at most one canonical helper
-        root (N04/N07's coordinator in addition to peer). It shares the original
-        OS/ELF/hash/alias, membership, deadline and output bounds. The default
-        retains the original runtime/tool/helper roots and behavior.
+        The fixed N01–N03 baseline audits runtime, tool and the actual N03 peer
+        helper roots under the original OS/ELF/hash/alias, membership, deadline
+        and output bounds.
         """
-        if type(additional_helpers) is not tuple or len(additional_helpers) > 1:
-            reject("additional-helper-count")
-        for extra in additional_helpers:
-            canonical_path(extra)
-            if any(extra == root or extra.startswith(root + "/") or root.startswith(extra + "/")
-                   for root in (runtime, tool, helper)):
-                reject("additional-helper-overlap")
-        self.roots = (runtime, tool, helper, *additional_helpers)
+        self.roots = (runtime, tool, helper)
         self.require_fixed_python_bootstrap()
         python_before, python_native = self.pin_python_standard_library()
         pending = list(self.commands.values()) + python_native
@@ -701,7 +592,7 @@ class Audit:
             entries, hashes = self.inventory(root)
             self.trees[root] = (entries, hashes)
             for path, (_, prefix) in hashes.items():
-                if prefix.startswith(b"\x7fELF") and (root == runtime or root in (helper, *additional_helpers) or include_tool):
+                if prefix.startswith(b"\x7fELF") and (root == runtime or root == helper or include_tool):
                     pending.append(path)
         while pending:
             self.check()
@@ -746,76 +637,3 @@ class Audit:
         data = bytes(encoded)
         self.check()
         return data
-
-    def publish(self, output, data):
-        """Exclusive caller-owned 0600 data under retained private parent; late error stays error."""
-        canonical_path(output)
-        parent, name = os.path.split(output)
-        # Output may be in a private caller directory below sticky /tmp. No input/OS alias exception.
-        paths = ["/"]
-        current = ""
-        for part in parent[1:].split("/"):
-            current += "/" + part
-            paths.append(current)
-        retained = []
-        fd = None
-        failure = None
-        try:
-            prior = None
-            for path in paths:
-                self.check()
-                info = os.lstat(path)
-                if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                    reject("output-parent-link")
-                if path == parent:
-                    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                        reject("output-private-parent")
-                elif info.st_uid != 0 or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
-                    reject("output-ancestor")
-                opened = os.open(path if prior is None else os.path.basename(path),
-                                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                 dir_fd=prior)
-                retained.append((path, opened, identity(info)))
-                if identity(os.fstat(opened)) != identity(info):
-                    reject("output-parent-substitution")
-                prior = opened
-            self.check()
-            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         0o600, dir_fd=prior)
-            os.fchmod(fd, 0o600)
-            view = memoryview(data)
-            while view:
-                self.check()
-                written = os.write(fd, view)
-                if written <= 0:
-                    reject("output-write")
-                view = view[written:]
-            os.fsync(fd)
-            info = os.fstat(fd)
-            named = os.stat(name, dir_fd=prior, follow_symlinks=False)
-            if (identity(info) != identity(named) or info.st_uid != os.geteuid()
-                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
-                    or info.st_size != len(data)):
-                reject("output-metadata")
-            for path, opened, expected in retained:
-                if identity(os.fstat(opened)) != expected or identity(os.lstat(path)) != expected:
-                    # Parent mtime changes when creating this file: compare custody fields below instead.
-                    if identity(os.fstat(opened))[:6] != expected[:6] or identity(os.lstat(path))[:6] != expected[:6]:
-                        reject("output-parent-changed")
-            self.check()
-        except BaseException as caught:
-            failure = caught
-        finally:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except BaseException as caught:
-                    failure = failure or caught
-            for _, opened, _ in reversed(retained):
-                try:
-                    os.close(opened)
-                except BaseException as caught:
-                    failure = failure or caught
-        if failure is not None:
-            raise failure
-        self.check()

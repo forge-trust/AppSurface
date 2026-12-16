@@ -194,6 +194,20 @@ public sealed class LinuxOwnerActivationTests
     }
 
     [Fact]
+    public void OwnerRuntimeAndStopLimitsAcceptTheirExactMicrosecondBounds()
+    {
+        var facts = Sample();
+        facts = facts with
+        {
+            Unit = facts.Unit with { RuntimeMaxMicroseconds = 3_600_000_000, TimeoutStopMicroseconds = 30_000_000 }
+        };
+        // Thirty seconds of elapsed runtime leave exactly one hour including the stop reserve.
+        var now = facts.ActiveSinceMicroseconds + 30_000_000;
+        facts.RequireDeadline(now, TimeSpan.FromHours(1));
+        AssertClosed(() => facts.RequireDeadline(now - 1, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
     public void StopReserveAndElapsedRuntimeFitExactlyAtTheDeadline()
     {
         Sample().RequireDeadline(Now, TimeSpan.FromSeconds(29));

@@ -144,7 +144,8 @@ public sealed class SupervisionControlSequenceTests
         var ledger = new SupervisionWorkRegistry(); var workload = ledger.BeginWorkload(); var entered = Gate();
         var actual = new TaskCompletionSource<SupervisionControlJoinFacts>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancellation = new CancellationTokenSource();
-        var sequence = new SupervisionControlSequence(ledger, _ => { entered.SetResult(); return actual.Task; });
+        var failures = new LinuxControlFailureLatch();
+        var sequence = new SupervisionControlSequence(ledger, _ => { entered.SetResult(); return actual.Task; }, failures);
         var stop = sequence.StopAsync(cancellation.Token);
         try
         {
@@ -155,6 +156,79 @@ public sealed class SupervisionControlSequenceTests
         finally { actual.TrySetResult(Joined()); workload.Complete(); await RejectAsync(stop); }
         Assert.True(sequence.Failed); Assert.False(sequence.ClaimWait().Positive);
         Assert.Same(stop, sequence.StopAsync(default));
+        Assert.Equal(EvidenceNativeObservationErrorKind.Cancelled, failures.First?.ErrorKind);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FatalStopFaultReachesStopAndWaitOnlyAfterWorkloadsDrain(bool finalDrain)
+    {
+        var failures = new LinuxControlFailureLatch();
+        var ledger = new SupervisionWorkRegistry();
+        var workload = ledger.BeginWorkload();
+        var entered = Gate();
+        var fatal = new OutOfMemoryException();
+        var sequence = new SupervisionControlSequence(ledger, _ =>
+        {
+            entered.SetResult();
+            return finalDrain ? Task.FromException<SupervisionControlJoinFacts>(fatal) : throw fatal;
+        }, failures);
+        using var cancellation = new CancellationTokenSource();
+        var stop = sequence.StopAsync(cancellation.Token, finalDrain);
+        var wait = sequence.JoinStartedStopAsync();
+        try
+        {
+            await entered.Task.WaitAsync(Guard);
+            cancellation.Cancel();
+            Assert.False(stop.IsCompleted);
+            Assert.False(wait.IsCompleted);
+            Assert.True(ledger.IsWorkloadAdmissionClosed);
+            Assert.Same(stop, sequence.StopAsync(default, finalDrain: !finalDrain));
+        }
+        finally { workload.Complete(); }
+
+        Assert.Same(fatal, await Assert.ThrowsAsync<OutOfMemoryException>(() => stop.WaitAsync(Guard)));
+        Assert.Same(fatal, await Assert.ThrowsAsync<OutOfMemoryException>(() => wait.WaitAsync(Guard)));
+        Assert.True(sequence.Failed);
+        Assert.False(sequence.ClaimWait().Positive);
+        Reject(() => sequence.ClaimExit());
+        Assert.Null(failures.First);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task StopRetainsOnlyTheOriginalClosedDiagnosticThroughDrainAndRejection(bool finalDrain, bool cancelled)
+    {
+        var failures = new LinuxControlFailureLatch();
+        var ledger = new SupervisionWorkRegistry();
+        var workload = ledger.BeginWorkload();
+        var sequence = new SupervisionControlSequence(ledger, _ => cancelled
+            ? Task.FromException<SupervisionControlJoinFacts>(new OperationCanceledException("private-canary"))
+            : throw new EvidenceAdmissionException("ASEVD402", "private-canary"), failures);
+        var stop = sequence.StopAsync(default, finalDrain);
+        var wait = sequence.JoinStartedStopAsync();
+        try
+        {
+            Assert.Same(stop, sequence.StopAsync(default, finalDrain: !finalDrain));
+            Assert.False(stop.IsCompleted);
+            Assert.False(wait.IsCompleted);
+        }
+        finally { workload.Complete(); }
+
+        await RejectAsync(stop);
+        await wait.WaitAsync(Guard);
+        Assert.False(sequence.ClaimWait().Positive);
+        var first = Assert.IsType<LinuxControlFailure>(failures.First);
+        Assert.Equal(finalDrain ? LinuxControlFailureStage.DescendantsStop : LinuxControlFailureStage.Stop, first.Stage);
+        Assert.Equal(finalDrain ? null : EvidenceControlOperation.Stop, first.Operation);
+        Assert.Equal(cancelled ? EvidenceNativeObservationErrorKind.Cancelled : EvidenceNativeObservationErrorKind.Admission,
+            first.ErrorKind);
+        Assert.Equal(cancelled ? null : "ASEVD402", first.DiagnosticCode);
+        Assert.DoesNotContain("private-canary", first.ToJson());
     }
 
     [Theory]

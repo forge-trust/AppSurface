@@ -10,6 +10,52 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class EvidenceEmptyObservationFilesTests
 {
     [Fact]
+    public async Task InvalidManifestRejectsPermanentlyButStillAllowsIndependentAccountCleanup()
+    {
+        var plan = Plan();
+        var manifest = Manifest(plan);
+        var root = new LinuxWorkspaceLifetime();
+        var transfer = new SupervisionCustodyTransfer();
+        transfer.Diagnostics.At(LinuxCustodyOperation.FileVerification, null);
+        Assert.Throws<EvidenceAdmissionException>(() => root.VerifyEvidence(transfer, () =>
+            EvidenceEmptyObservationFiles.Verify(plan, EvidenceCanonicalJson.Serialize(plan),
+                "null"u8.ToArray(), Summary(manifest))));
+        Assert.Equal(LinuxCustodyOperation.FileVerification, transfer.Diagnostics.Reported!.Operation);
+        var checks = 0;
+        var closed = false;
+        await LinuxRunWorkspace.RootCustody.CloseAndRecheckAccountsAsync(() =>
+        {
+            root.RequireOpen();
+            checks++;
+        }, () =>
+        {
+            closed = true;
+            return Task.CompletedTask;
+        }, error => Assert.Fail(error.Message), new object(), root);
+        Assert.True(closed);
+        Assert.Equal(2, checks);
+        Assert.Throws<EvidenceAdmissionException>(() => root.VerifyEvidence(transfer, () => Verify(plan, manifest)));
+    }
+
+    [Fact]
+    public async Task NativeReadFaultDuringVerificationStillBlocksAccountDeletion()
+    {
+        var root = new LinuxWorkspaceLifetime();
+        var transfer = new SupervisionCustodyTransfer();
+        Assert.Throws<EvidenceAdmissionException>(() => root.VerifyEvidence(transfer, () =>
+            root.Inspect<byte[]>(transfer, () => throw new IOException())));
+        var closed = false;
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            LinuxRunWorkspace.RootCustody.CloseAndRecheckAccountsAsync(root.RequireOpen, () =>
+            {
+                closed = true;
+                return Task.CompletedTask;
+            }, _ => { }, new object(), root));
+        Assert.False(closed);
+        Assert.False(root.ControlAvailable);
+    }
+
+    [Fact]
     public void EvenVerifiedFilesCannotOverrideAFailedRunOrCleanup()
     {
         var plan = Plan();

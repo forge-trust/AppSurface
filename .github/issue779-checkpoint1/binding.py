@@ -8,6 +8,7 @@ command count, TRX fact, review Boolean or image artifact is translated here.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ import subprocess
 import time
 
 
+SDK_VERSION = "10.0.402"
 SELECTORS = ("None",)
 CASES = ("N01", "N02", "N03")
 CASE_SETS = {"None": CASES}
@@ -130,6 +132,34 @@ def _identity(s):
 
 def _remaining(deadline):
     require(time.monotonic() < deadline, "verification-deadline")
+
+
+@contextmanager
+def closing_descriptors(descriptors):
+    """Close every owned fd once, in the order supplied at scope exit.
+
+    A failed close can already have released the fd, so never retry it. Keep an
+    operation failure primary. Otherwise the first close error rejects the work.
+    """
+    primary = None
+    try:
+        yield
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        first_close = None
+        for fd in descriptors:
+            try:
+                os.close(fd)
+            except OSError as error:
+                if first_close is None:
+                    first_close = error
+        if first_close is not None:
+            if primary is None:
+                raise first_close
+            if primary.__cause__ is None:
+                raise primary from first_close
 
 
 def read(path, maximum=MAX_JSON, *, deadline):
@@ -264,6 +294,47 @@ def validate_image(value, expected_entry):
     return value
 
 
+COMMAND_OPTION_ALIASES = {"--configuration": "-c", "--output": "-o"}
+
+
+def _scan_command_options(argv, flags, paired, category_prefix):
+    """Validate argv's option suffix against one caller-owned closed allowlist.
+
+    The caller supplies command-specific bare flags and exact paired values,
+    preserving separate build and helper policies. Shared aliases count as one
+    option for duplicate detection. Rejection categories retain that caller's
+    prefix, and the returned canonical option set supports phase checks.
+    """
+    seen = set()
+    index = 3
+    while index < len(argv):
+        option = argv[index]
+        canonical_option = COMMAND_OPTION_ALIASES.get(option, option)
+        require(canonical_option not in seen, category_prefix + "-duplicate-option")
+        seen.add(canonical_option)
+        if option in paired:
+            require(index + 1 < len(argv) and argv[index + 1] == paired[option],
+                    category_prefix + "-option-value")
+            index += 2
+        else:
+            require(option in flags, category_prefix + "-unknown-option")
+            index += 1
+    return seen
+
+
+def _validate_command_log(row, logs, category):
+    """Validate one command's closed log receipt and reserve its absolute path.
+
+    The caller owns the set shared across the relevant build and helper phases,
+    so a log path cannot be reused while each receipt keeps its own rejection
+    category.
+    """
+    log = str(absolute(row["log_path"]))
+    require(log not in logs and type(row["log_sha256"]) is str
+            and HEX64.fullmatch(row["log_sha256"]) and integer(row["log_bytes"], 0, MAX_LOG), category)
+    logs.add(log)
+
+
 def validate_build(value, capture_raw, expected_source, selector):
     """Strict current receipt, with exactly the two genuine publication phases.
 
@@ -277,7 +348,7 @@ def validate_build(value, capture_raw, expected_source, selector):
     require(selector in SELECTORS and value["selector"] == selector
             and value["schema"] == "issue779-checkpoint1-build-v1"
             and value["source"] == expected_source and value["configuration"] == "Release"
-            and value["sdk_version"] == "10.0.402" and value["native_execution"] is False, "build-identity")
+            and value["sdk_version"] == SDK_VERSION and value["native_execution"] is False, "build-identity")
     require(value["source_capture_sha256"] == digest(capture_raw)
             == value["source_after_capture_sha256"], "build-capture-binding")
     source = absolute(value["source_root"])
@@ -312,33 +383,12 @@ def validate_build(value, capture_raw, expected_source, selector):
         flags |= {"--locked-mode", "--disable-parallel"} if verb == "restore" else {"--no-restore"}
         paired = {"-c": "Release", "--configuration": "Release", "-o": str(tool),
                   "--output": str(tool), "--self-contained": "false"} if verb == "publish" else {}
-        seen_options = set()
-        index = 3
-        while index < len(argv):
-            option = argv[index]
-            canonical_option = {"--configuration": "-c", "--output": "-o"}.get(option, option)
-            require(canonical_option not in seen_options, "build-command-duplicate-option")
-            seen_options.add(canonical_option)
-            if option in paired:
-                require(index + 1 < len(argv) and argv[index + 1] == paired[option], "build-command-option-value")
-                index += 2
-            else:
-                require(option in flags, "build-command-unknown-option")
-                index += 1
-        require("--locked-mode" in argv if verb == "restore" else "--no-restore" in argv,
-                "build-command-mode")
+        seen = _scan_command_options(argv, flags, paired, "build-command")
+        require(("--locked-mode" if verb == "restore" else "--no-restore") in seen, "build-command-mode")
         if verb == "publish":
-            options = list(zip(argv, argv[1:]))
-            require(sum(a in ("-c", "--configuration") for a in argv) == 1
-                    and any(a in ("-c", "--configuration") and b == "Release" for a, b in options),
-                    "build-command-release")
-            outputs = [b for a, b in options if a in ("-o", "--output")]
-            require(outputs == [str(tool)], "build-command-output")
-        log = str(absolute(row["log_path"]))
-        require(log not in logs and type(row["log_sha256"]) is str
-                and HEX64.fullmatch(row["log_sha256"]) and integer(row["log_bytes"], 0, MAX_LOG),
-                "build-command-log")
-        logs.add(log)
+            require("-c" in seen, "build-command-release")
+            require("-o" in seen, "build-command-output")
+        _validate_command_log(row, logs, "build-command-log")
     helpers = value["helpers"]
     require(type(helpers) is dict and set(helpers) == required_helpers(selector), "helper-set")
     roots = [source, tool, runtime]
@@ -371,32 +421,19 @@ def validate_helper_commands(helper_id, rows, source, output, logs):
         flags = {"-warnaserror", "-p:UseSharedCompilation=false", "--nologo"}
         flags |= {"--locked-mode", "--disable-parallel"} if verb == "restore" else {"--no-restore"}
         # Restore forwards MSBuild properties; dotnet restore has no -c option.
-        pairs = {}
+        paired = {}
         if verb == "restore":
             flags.add("-p:Configuration=Release")
         else:
-            pairs.update({"-c": "Release", "--configuration": "Release",
-                          "-o": str(output), "--output": str(output), "--self-contained": "false"})
-        seen = set()
-        index = 3
-        while index < len(argv):
-            option = argv[index]
-            canonical_option = {"--configuration": "-c", "--output": "-o"}.get(option, option)
-            require(canonical_option not in seen, "helper-command-duplicate-option")
-            seen.add(canonical_option)
-            if option in pairs:
-                require(index + 1 < len(argv) and argv[index + 1] == pairs[option], "helper-command-option-value")
-                index += 2
-            else:
-                require(option in flags, "helper-command-unknown-option")
-                index += 1
-        require("-warnaserror" in seen and ("--locked-mode" in seen if verb == "restore" else "--no-restore" in seen), "helper-command-mode")
+            paired.update({"-c": "Release", "--configuration": "Release",
+                           "-o": str(output), "--output": str(output), "--self-contained": "false"})
+        seen = _scan_command_options(argv, flags, paired, "helper-command")
+        require("-warnaserror" in seen and ("--locked-mode" if verb == "restore" else "--no-restore") in seen,
+                "helper-command-mode")
         require(("-p:Configuration=Release" if verb == "restore" else "-c") in seen, "helper-command-release")
-        if verb == "publish": require("-o" in seen, "helper-command-output")
-        log = str(absolute(row["log_path"]))
-        require(log not in logs and type(row["log_sha256"]) is str and HEX64.fullmatch(row["log_sha256"])
-                and integer(row["log_bytes"], 0, MAX_LOG), "helper-command-log")
-        logs.add(log)
+        if verb == "publish":
+            require("-o" in seen, "helper-command-output")
+        _validate_command_log(row, logs, "helper-command-log")
 
 
 def verify_image(value, *, deadline):

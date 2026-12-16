@@ -72,7 +72,7 @@ def build_helper_inputs(context, prepared, binding, *, helper_id, deadline):
     generation.chmod(0o755)
     root = generation / "bundle"
     nodes = staging.copy_tree(Path(image["root"]), root, image["files"], set(image["directories"]),
-                              workspace, deadline=deadline, seal=True)
+                              workspace, binding=binding, deadline=deadline, seal=True)
     node = {"schema": "issue779-build-node-inventory-v1", "root_name": "tool", **nodes}
     raw = staging.canonical(node)
     tsv = "".join(f"{row['mode']}\t{row['sha256']}\t{name}\n"

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
@@ -90,6 +91,11 @@ internal static partial class LinuxEmptyObservationExecution
             manifest = custody.VerifyObservationFiles(cleanupToken);
         }
         catch (Exception error) when (Recoverable(error)) { Record(error); failed = true; }
+        catch (Exception error) when (phase == EvidenceNativeObservationPhase.ServerRun)
+        {
+            // Preserve the original fault before cancellation and listener disposal can fail.
+            resourceCloser.RetainFatalServerFault(error);
+        }
         finally
         {
             if (owner is not null)
@@ -103,7 +109,7 @@ internal static partial class LinuxEmptyObservationExecution
             // Interrupt actual I/O before joining original tasks. This code runs outside every handler.
             failed |= !await resourceCloser.DrainServerAndWorkerAsync(() => serverLifetime?.Cancel(), listener,
                 serverTask, worker is null ? null : worker.StopAndJoinAsync).ConfigureAwait(false);
-            if (failed && worker is not null && owner is not null)
+            if (failed && !resourceCloser.HasFatalServerFault && worker is not null && owner is not null)
                 workerFailureMarker = CaptureWorkerFailureMarker(owner.RequireControlIdentity,
                     () => worker.Output, cleanupToken);
             custody = await resourceCloser.JoinCleanupCustodyAsync(custody, takeCustody, cleanupToken)
@@ -180,6 +186,7 @@ internal static partial class LinuxEmptyObservationExecution
     {
         private readonly Action<EvidenceNativeObservationPhase> _setPhase;
         private readonly Action<Exception> _record;
+        private Exception? _fatalServerFault;
 
         /// <summary>Creates a closer using the execution's phase setter and first-fault recorder.</summary>
         /// <param name="setPhase">The phase setter used immediately before each close attempt.</param>
@@ -193,12 +200,20 @@ internal static partial class LinuxEmptyObservationExecution
         /// <summary>Whether any recoverable resource close failed.</summary>
         internal bool Failed { get; private set; }
 
+        /// <summary>Whether the server join retained a process-level fault for rethrow after owner cleanup.</summary>
+        internal bool HasFatalServerFault => _fatalServerFault is not null;
+
+        /// <summary>Retains the first process-level server fault until all original owner closes have been attempted.</summary>
+        internal void RetainFatalServerFault(Exception error) => _fatalServerFault ??= error;
+
         /// <summary>Interrupts control I/O and joins its original operations before stopping the worker.</summary>
         /// <param name="cancelServer">Interrupts the original control server lifetime.</param>
         /// <param name="listener">The original listener, when acquired.</param>
         /// <param name="server">The original server task, when dispatched.</param>
         /// <param name="stopWorker">The original worker's retained stop and join operation, when acquired.</param>
-        /// <returns>False on a recoverable server join failure. Resource close failures are recorded through <see cref="Failed"/>.</returns>
+        /// <returns>False on server join failure. Recoverable resource close failures are recorded through <see cref="Failed"/>.</returns>
+        /// <remarks>The original server task can also be the reason execution entered cleanup. Its process-level fault
+        /// must survive this second await without skipping worker or owner release. Finish with <see cref="CloseExecutionResources"/>.</remarks>
         internal async ValueTask<bool> DrainServerAndWorkerAsync(Action cancelServer, IAsyncDisposable? listener,
             Task? server, Func<Task>? stopWorker)
         {
@@ -210,7 +225,12 @@ internal static partial class LinuxEmptyObservationExecution
             {
                 _setPhase(EvidenceNativeObservationPhase.ServerJoin);
                 try { await server.ConfigureAwait(false); }
-                catch (Exception error) when (Recoverable(error)) { _record(error); serverJoined = false; }
+                catch (Exception error)
+                {
+                    serverJoined = false;
+                    if (Recoverable(error)) _record(error);
+                    else RetainFatalServerFault(error);
+                }
             }
             if (stopWorker is not null)
                 await CloseAsync(EvidenceNativeObservationPhase.WorkerJoin, () => new ValueTask(stopWorker())).ConfigureAwait(false);
@@ -226,7 +246,7 @@ internal static partial class LinuxEmptyObservationExecution
             if (retained is not null || transfer is null) return retained;
             _setPhase(EvidenceNativeObservationPhase.CleanupCustody);
             try { return await transfer(token).ConfigureAwait(false); }
-            catch (Exception error) when (Recoverable(error)) { RecordFailure(error); return null; }
+            catch (Exception error) when (ContinueCleanup(error)) { RecordFailure(error); return null; }
         }
 
         /// <summary>Closes accounts through their acquired custody, then the original worker and workspace owners.</summary>
@@ -260,7 +280,8 @@ internal static partial class LinuxEmptyObservationExecution
         /// <param name="owner">The original native owner, when acquired.</param>
         /// <param name="input">The original protected launch input, when opened.</param>
         /// <param name="backend">The original backend, when connected.</param>
-        /// <remarks>Expected cancellation from closing the owner does not replace the captured monotonic deadline.</remarks>
+        /// <remarks>Expected cancellation from closing the owner does not replace the captured monotonic deadline.
+        /// Any retained process-level server fault propagates after these final closes.</remarks>
         internal void CloseExecutionResources(TimeProvider clock, Func<(long StartedAt, TimeSpan Remaining)>? sampleFinalCloseBudget,
             CancellationTokenSource? serverLifetime, CancellationTokenSource? job,
             IDisposable? owner, IDisposable? input, IDisposable? backend)
@@ -275,6 +296,7 @@ internal static partial class LinuxEmptyObservationExecution
             Close(EvidenceNativeObservationPhase.BackendClose, () => backend?.Dispose());
             if (sampleFinalCloseBudget is not null)
                 Close(EvidenceNativeObservationPhase.FinalDeadline, () => RequireFinalClose(clock, budget.StartedAt, budget.Remaining));
+            if (_fatalServerFault is not null) ExceptionDispatchInfo.Throw(_fatalServerFault);
         }
 
         /// <summary>Closes one synchronous resource and records recoverable errors for later rejection.</summary>
@@ -284,7 +306,7 @@ internal static partial class LinuxEmptyObservationExecution
         {
             _setPhase(closePhase);
             try { close(); }
-            catch (Exception error) when (Recoverable(error)) { RecordFailure(error); }
+            catch (Exception error) when (ContinueCleanup(error)) { RecordFailure(error); }
         }
 
         /// <summary>Closes one asynchronous resource and records recoverable errors for later rejection.</summary>
@@ -292,11 +314,15 @@ internal static partial class LinuxEmptyObservationExecution
         {
             _setPhase(closePhase);
             try { await close().ConfigureAwait(false); }
-            catch (Exception error) when (Recoverable(error)) { RecordFailure(error); }
+            catch (Exception error) when (ContinueCleanup(error)) { RecordFailure(error); }
         }
+
+        // A second fault cannot replace the server fault or cut short the remaining releases.
+        private bool ContinueCleanup(Exception error) => HasFatalServerFault || Recoverable(error);
 
         private void RecordFailure(Exception error)
         {
+            if (HasFatalServerFault) return;
             _record(error);
             Failed = true;
         }

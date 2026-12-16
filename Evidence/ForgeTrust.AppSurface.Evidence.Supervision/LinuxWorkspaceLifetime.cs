@@ -14,6 +14,8 @@ internal sealed class LinuxWorkspaceLifetime(Action? quarantineParent = null)
 {
     private bool _closed;
     private bool _quarantined;
+    private bool _outputFailed;
+    private bool _evidenceRejected;
 
     /// <summary>Runs a workspace acquisition and always unwinds the handles that have not transferred.</summary>
     /// <remarks>Failures involving an existing workspace quarantine it before cleanup. Cancellation
@@ -28,7 +30,24 @@ internal sealed class LinuxWorkspaceLifetime(Action? quarantineParent = null)
     }
 
     /// <summary>Gets whether the owner can proceed to its independent native checks.</summary>
-    internal bool Available => !_closed && !_quarantined;
+    internal bool Available => ControlAvailable && !_outputFailed;
+
+    /// <summary>Allows an independent control inspection only. It grants no work or custody authority.</summary>
+    internal bool ControlAvailable => !_closed && !_quarantined;
+
+    /// <summary>Checks just a worker output or raw-results directory while holding the workspace lock.</summary>
+    /// <remarks>Only the fixed output inspections may use this path. Identity, control and descriptor
+    /// checks stay outside it and still quarantine the entire workspace on failure.</remarks>
+    internal void InspectOutput(Action inspect)
+    {
+        RequireOpen();
+        try { inspect(); }
+        catch (Exception error) when (Recoverable(error))
+        {
+            _outputFailed = true;
+            throw;
+        }
+    }
 
     /// <summary>Rejects any further use after close or quarantine.</summary>
     internal void RequireOpen()
@@ -70,16 +89,35 @@ internal sealed class LinuxWorkspaceLifetime(Action? quarantineParent = null)
         throw LinuxWorkspaceLayout.Invalid();
     }
 
-    /// <summary>Rechecks live work or control state, preserving cancellation of original work only.</summary>
-    /// <remarks>Work cancellation closes admission while retaining the control path. A control
-    /// recheck uses the default token here and treats any interrupted inspection as a failure.</remarks>
-    internal void Recheck(Action inspect, CancellationToken workToken = default, Action? closeAdmission = null)
+    /// <summary>Rechecks work. Cancellation or an output-only fault closes admission and retains control.</summary>
+    internal void RecheckWork(Action inspect, CancellationToken workToken, Action closeAdmission)
+    {
+        ArgumentNullException.ThrowIfNull(closeAdmission);
+        RequireOpen();
+        Recheck(inspect, new WorkInspection(workToken, closeAdmission));
+    }
+
+    /// <summary>Rechecks control independently of output faults. Any interrupted inspection quarantines it.</summary>
+    internal void RecheckControl(Action inspect)
+    {
+        if (!ControlAvailable) throw LinuxWorkspaceLayout.Invalid();
+        Recheck(inspect, null);
+    }
+
+    private readonly record struct WorkInspection(CancellationToken Token, Action CloseAdmission);
+
+    private void Recheck(Action inspect, WorkInspection? work)
     {
         try { inspect(); }
-        catch (OperationCanceledException) when (closeAdmission is not null && workToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (work is { Token.IsCancellationRequested: true } canceled)
         {
-            closeAdmission();
+            canceled.CloseAdmission();
             throw;
+        }
+        catch (Exception error) when (work is { } failed && _outputFailed && Recoverable(error))
+        {
+            failed.CloseAdmission();
+            throw LinuxWorkspaceLayout.Invalid();
         }
         catch (Exception error) when (Recoverable(error))
         {
@@ -108,6 +146,23 @@ internal sealed class LinuxWorkspaceLifetime(Action? quarantineParent = null)
         {
             transfer.Diagnostics.ReportAfterTransfer(transfer.FirstFailure, error);
             Quarantine();
+            throw LinuxWorkspaceLayout.Invalid();
+        }
+    }
+
+    /// <summary>Rejects failed detached verification permanently without forfeiting the tree needed for cleanup.</summary>
+    /// <remarks>Native reads and custody checks still use <see cref="Inspect{T}"/>. A failed read therefore
+    /// quarantines the holder even during verification. Only the issued holder can close accounts, after
+    /// rechecking the whole terminal tree and original owners before and after deletion.</remarks>
+    internal T VerifyEvidence<T>(SupervisionCustodyTransfer transfer, Func<T> verify)
+    {
+        RequireOpen();
+        if (_evidenceRejected) throw LinuxWorkspaceLayout.Invalid();
+        try { return verify(); }
+        catch (Exception error) when (Recoverable(error))
+        {
+            _evidenceRejected = true;
+            transfer.Diagnostics.ReportAfterTransfer(transfer.FirstFailure, error);
             throw LinuxWorkspaceLayout.Invalid();
         }
     }

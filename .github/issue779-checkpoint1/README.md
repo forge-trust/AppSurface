@@ -23,8 +23,11 @@ test, prepared plan, or coverage report cannot close the native qualification.
    rechecks the same source after build and the original native procedure.
 2. [Prepare the runtime](prepare-runtime.py) in a fresh private output tree.
    Use the actual distribution-matched, framework-dependent runtime closure.
-   The separate pinned .NET SDK 10.0.402 compiles the qualifier and is excluded
+   The separate [pinned .NET SDK](../../global.json) compiles the qualifier and is excluded
    from the protected runtime. Build and runtime sources are disjoint.
+   On an SDK upgrade, update `SDK_VERSION` in [binding.py](binding.py) and `RequiredSdk` in
+   [ObservationCoverageSupplement](../../tools/ForgeTrust.AppSurface.Evidence.Validation/ObservationCoverageSupplement.cs).
+   Tests compare both pins with `global.json`. Each validator enforces its own exact version at runtime.
 3. [Publish the qualifier](publish.py) and the fixed [peer helper](publish-helpers.py)
    with locked restore and Release publish. The build receipt records the
    original successful command exits and bounded log hashes, the tool and
@@ -64,7 +67,10 @@ trees and installed images remain outside the artifact output. The
 [retention check](check-retention.py) runs after the original operations join
 and before upload. Native failures emit the closed
 `issue779-checkpoint1-driver-failure-v1` record. It reports the category, stage,
-error kind, and optional numeric errno. Unresolved or ambiguous runtime
+error kind, and optional numeric errno. The [OS audit](procedures/os_audit.py)
+reports `audit-command-group-retained` when a command's process group still
+exists after cleanup. The diagnostic omits the command and its arguments.
+Unresolved or ambiguous runtime
 dependencies can also produce a bounded, private
 `native/os-audit-dependency.json` diagnostic. Preserve the original failed
 result when using either record for diagnosis.
@@ -84,7 +90,10 @@ The worker replay measures the authenticated body and selected Supervision
 code. The [worker observer](observation_worker_hits.py) verifies the original
 credential and process sample against the joined worker result and binds the
 tracker output to that process. Both modules must report hits, including the
-authenticated Qualification state machine.
+authenticated Qualification state machine. The observer attempts to close every
+event and tracker descriptor and the observer itself before returning hits.
+Any close failure rejects the replay. If processing also failed, the original
+error remains primary.
 
 The workflow publishes `observation-coverage-None-{runId}-{runAttempt}`.
 Its receipt binds the current source capture, completed replay result, and
@@ -109,5 +118,8 @@ python3 -B -m unittest discover -s .github/issue779-checkpoint1 -p 'test_*.py'
 ```
 
 These tests verify source and inventory bindings, protocol records, shell
-materialization, and bounded artifacts. The protected Linux workflow exercises
+materialization, and bounded artifacts. The [materialization tests](test_fixture_materialization.py)
+compare the fragments used by the fixture, dispatcher and retainer with both the
+[inventory](procedures/inventory.json) and the [fragment directory](procedures/fragments/).
+The protected Linux workflow exercises
 the actual UID, peer, process, and custody boundaries.

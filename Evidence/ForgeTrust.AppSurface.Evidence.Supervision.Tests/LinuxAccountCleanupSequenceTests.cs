@@ -46,7 +46,7 @@ public sealed class LinuxAccountCleanupSequenceTests
         var quarantined = false;
         var stage = LinuxAccountPreparationStage.CleanupCheck;
         var cleanup = LinuxRunAccounts.CompleteCleanupAsync(() => end.Task, () => stage, failures,
-            () => quarantined = true);
+            () => quarantined = true, setup: null);
         Assert.False(cleanup.IsCompleted);
         Assert.False(quarantined);
 
@@ -72,6 +72,109 @@ public sealed class LinuxAccountCleanupSequenceTests
         Assert.Equal(lateFault ? stage : LinuxAccountPreparationStage.CleanupNameCheck,
             error.FirstFailure!.PreparationStage);
         Assert.DoesNotContain("private", error.FirstFailure.ToJson());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task SetupReleaseWaitsForCleanupAndPreservesTheFirstFailure(bool cleanupFails, bool releaseFails)
+    {
+        var failures = new LinuxAccountFailureLatch();
+        var end = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var setup = new SetupProbe(releaseFails ? new InvalidOperationException("private setup release failure") : null);
+        var quarantines = 0;
+        var close = LinuxRunAccounts.CompleteCleanupAsync(() => end.Task,
+            () => LinuxAccountPreparationStage.FinalNamesAbsent, failures, () => quarantines++, setup);
+        Assert.Equal(0, setup.Releases);
+        Assert.False(close.IsCompleted);
+
+        if (cleanupFails) end.SetException(new IOException("private NSS failure"));
+        else end.SetResult(true);
+
+        if (cleanupFails || releaseFails)
+        {
+            var error = await Assert.ThrowsAsync<LinuxRunAccountException>(() => close.WaitAsync(Guard));
+            Assert.Equal(LinuxRunAccountFailure.CleanupFailed, error.Failure);
+            var first = Assert.IsType<LinuxAccountFailure>(error.FirstFailure);
+            Assert.Same(failures.First, first);
+            Assert.Equal(cleanupFails ? LinuxAccountPreparationStage.FinalNamesAbsent
+                : LinuxAccountPreparationStage.CleanupCheck, first.PreparationStage);
+            Assert.Equal(cleanupFails ? EvidenceNativeObservationErrorKind.Io
+                : EvidenceNativeObservationErrorKind.InvalidOperation, first.ErrorKind);
+            Assert.DoesNotContain("private", first.ToJson());
+            Assert.Equal(1, quarantines);
+        }
+        else
+        {
+            await close.WaitAsync(Guard);
+            Assert.Null(failures.First);
+            Assert.Equal(0, quarantines);
+        }
+        Assert.Equal(1, setup.Releases);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FatalNameCheckStopsDeletionAndSurvivesWorkspaceRelease(bool releaseFails)
+    {
+        var failures = new LinuxAccountFailureLatch();
+        var fatal = new OutOfMemoryException();
+        var setup = new SetupProbe(releaseFails ? new IOException("secondary release failure") : null);
+        var checks = 0;
+        var deletions = 0;
+        var quarantines = 0;
+
+        Task<bool> Cleanup() => LinuxRunAccounts.CloseReservedAccountsAsync(ReserveAccounts(),
+            _ => { checks++; return Task.FromException<bool>(fatal); },
+            _ => { deletions++; return Task.CompletedTask; }, () => { }, () => { }, failures);
+
+        var thrown = await Assert.ThrowsAsync<OutOfMemoryException>(() =>
+            LinuxRunAccounts.CompleteCleanupAsync(Cleanup, () => LinuxAccountPreparationStage.CleanupNameCheck,
+                failures, () => quarantines++, setup).WaitAsync(Guard));
+
+        Assert.Same(fatal, thrown);
+        Assert.Equal(1, checks);
+        Assert.Equal(0, deletions);
+        Assert.Equal(1, setup.Releases);
+        Assert.Equal(1, quarantines);
+        Assert.Null(failures.First);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FatalWorkspaceReleaseQuarantinesAndPreservesTheFirstFatalError(bool cleanupFails)
+    {
+        var failures = new LinuxAccountFailureLatch();
+        var cleanupError = new OutOfMemoryException();
+        var releaseError = new OutOfMemoryException();
+        var setup = new SetupProbe(releaseError);
+        var quarantines = 0;
+
+        var thrown = await Assert.ThrowsAsync<OutOfMemoryException>(() =>
+            LinuxRunAccounts.CompleteCleanupAsync(
+                () => cleanupFails ? Task.FromException<bool>(cleanupError) : Task.FromResult(true),
+                () => LinuxAccountPreparationStage.FinalOwnershipCheck, failures, () => quarantines++, setup)
+                .WaitAsync(Guard));
+
+        Assert.Same(cleanupFails ? cleanupError : releaseError, thrown);
+        Assert.Equal(1, setup.Releases);
+        Assert.Equal(1, quarantines);
+        Assert.Null(failures.First);
+    }
+
+    private sealed class SetupProbe(Exception? failure) : IDisposable
+    {
+        internal int Releases { get; private set; }
+
+        public void Dispose()
+        {
+            Releases++;
+            if (failure is not null) throw failure;
+        }
     }
 
     [Theory]

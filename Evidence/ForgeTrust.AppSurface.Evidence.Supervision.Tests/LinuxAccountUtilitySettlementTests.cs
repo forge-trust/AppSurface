@@ -181,11 +181,11 @@ public sealed class LinuxAccountUtilitySettlementTests
             LinuxRunAccountOperation.DeleteUser, () => null);
         using var reader = new MemoryStream([1]);
         var pipes = scenario == "no pipes" ? null : new SupervisionOutputPipeOwnership(
-            reader, new MemoryStream(), new Closer(scenario == "write close"), new MemoryStream());
+            reader, new MemoryStream(), new Closer(scenario == "write close" ? new IOException() : null), new MemoryStream());
         if (pipes is not null && scenario != "no collector")
             _ = pipes.BeginCollectAsync(new CancellationToken(scenario == "output cancelled"));
 
-        var backend = new Closer(scenario == "backend close");
+        var backend = new Closer(scenario == "backend close" ? new IOException() : null);
         var samples = 0;
         var settled = await outcome.FinishAsync(pipes, started, pending, () =>
         {
@@ -203,33 +203,105 @@ public sealed class LinuxAccountUtilitySettlementTests
         if (scenario == "backend close") Assert.Equal(LinuxAccountUtilityStage.BackendDispose, failures.First?.UtilityStage);
     }
 
-    private sealed class Closer(bool fail) : IDisposable
+    private sealed class Closer(Exception? failure) : IDisposable
     {
         public bool Closed { get; private set; }
         public void Dispose()
         {
             Closed = true;
-            if (fail) throw new IOException();
+            if (failure is not null) throw failure;
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FatalUtilityBusFailureReachesOwnerAfterBothStops(bool duringStart)
+    {
+        var failures = new LinuxAccountFailureLatch();
+        var outcome = Attempt(failures);
+        var pending = Pending();
+        var fatal = new OutOfMemoryException();
+        var closed = false;
+        Task<string> FailedCall() => SupervisionOperationJoin.CallAsync(
+            () => Task.FromException<string>(fatal), () => closed = true);
+
+        var start = pending.StartAsync(_ => duringStart ? FailedCall() : Task.FromResult(Job), default);
+        if (duringStart) outcome.Fail(await Assert.ThrowsAsync<OutOfMemoryException>(() => start.WaitAsync(Guard)));
+        else Assert.Equal(Job, await start.WaitAsync(Guard));
+
+        var calls = 0;
+        var stop = pending.StopAsync(_ => ++calls == 2 && !duringStart ? FailedCall() : Task.CompletedTask, default);
+        outcome.Fail(await Assert.ThrowsAsync<OutOfMemoryException>(() => stop.WaitAsync(Guard)));
+        Assert.True(closed);
+        Assert.Equal(2, calls);
+        Assert.True(LinuxAccountUtility.StartStopTasksJoined(true, pending));
+        Assert.Equal(duringStart ? SupervisionPendingStartFailure.StartFailed :
+            SupervisionPendingStartFailure.StopFailed, pending.Snapshot.FirstFailure);
+        var thrown = Assert.Throws<OutOfMemoryException>(() =>
+            outcome.RequireFinalOwner(default, () => Assert.Fail("A failed attempt cannot pass the owner check.")));
+        Assert.Same(fatal, thrown);
+        Assert.Null(failures.First);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FirstFatalUtilityErrorSurvivesCancellationAndBothResourceCloses(bool fatalDuringExecution)
+    {
+        var cancelled = new CancellationToken(canceled: true);
+        var failures = new LinuxAccountFailureLatch();
+        var outcome = Attempt(failures);
+        var executionFailure = new OutOfMemoryException();
+        var closeFailure = new OutOfMemoryException();
+        if (fatalDuringExecution) outcome.Fail(executionFailure);
+        else outcome.Fail(new OperationCanceledException(cancelled), cancelled);
+        var first = failures.First;
+        var rollbackStarted = false;
+        outcome.BeginRollback(cancelled, () => rollbackStarted = true);
+        Assert.True(rollbackStarted);
+        Assert.True(outcome.UsesRootTeardownToken(default));
+
+        using var reader = new MemoryStream([1]);
+        var writer = new Closer(closeFailure);
+        var pipes = new SupervisionOutputPipeOwnership(reader, new MemoryStream(), writer, new MemoryStream());
+        _ = pipes.BeginCollectAsync(CancellationToken.None);
+        var backend = new Closer(new OutOfMemoryException());
+        var joined = await outcome.FinishAsync(pipes, false, Pending(), () => throw new InvalidOperationException(),
+            _ => { }, backend).WaitAsync(Guard);
+
+        Assert.False(joined);
+        Assert.True(writer.Closed);
+        Assert.False(reader.CanRead);
+        Assert.True(backend.Closed);
+        var thrown = Assert.Throws<OutOfMemoryException>(() =>
+            outcome.RequireFinalOwner(cancelled, () => Assert.Fail("A failed attempt cannot pass the owner check.")));
+        Assert.Same(fatalDuringExecution ? executionFailure : closeFailure, thrown);
+        Assert.Same(first, failures.First);
+        if (fatalDuringExecution) Assert.Null(first);
+        else Assert.Equal(EvidenceNativeObservationErrorKind.Cancelled, first?.ErrorKind);
     }
 
     [Fact]
     public void TerminalCheckDistinguishesCallerAndLateCancellationFromFailedCleanup()
     {
         var cancelled = new CancellationToken(canceled: true);
-        var errors = new List<Exception>();
+        var interrupted = Attempt(new LinuxAccountFailureLatch());
+        interrupted.Fail(new OperationCanceledException(cancelled), cancelled);
+        var failed = Attempt(new LinuxAccountFailureLatch());
+        failed.Fail(new IOException());
+        var lateFailures = new LinuxAccountFailureLatch();
         var checks = 0;
-        void Check(bool interrupted, bool failed, CancellationToken token) =>
-            LinuxAccountUtility.RequireFinalOwner(interrupted, failed, token, errors.Add, () => checks++);
+        void Check() => checks++;
 
-        var caller = Assert.Throws<OperationCanceledException>(() => Check(true, true, cancelled));
+        var caller = Assert.Throws<OperationCanceledException>(() => interrupted.RequireFinalOwner(cancelled, Check));
         Assert.Equal(cancelled, caller.CancellationToken);
-        Assert.Throws<EvidenceAdmissionException>(() => Check(false, true, default));
-        Assert.Empty(errors);
-        Assert.Throws<EvidenceAdmissionException>(() => Check(false, false, cancelled));
-        Assert.Equal(cancelled, Assert.IsType<OperationCanceledException>(Assert.Single(errors)).CancellationToken);
+        Assert.Throws<EvidenceAdmissionException>(() => failed.RequireFinalOwner(default, Check));
+        Assert.Throws<EvidenceAdmissionException>(() => Attempt(lateFailures).RequireFinalOwner(cancelled, Check));
+        Assert.Equal(EvidenceNativeObservationErrorKind.Cancelled, lateFailures.First?.ErrorKind);
+        Assert.Equal(LinuxAccountUtilityStage.FinalOwnerCheck, lateFailures.First?.UtilityStage);
         Assert.Equal(0, checks);
-        Check(false, false, default);
+        Attempt(new LinuxAccountFailureLatch()).RequireFinalOwner(default, Check);
         Assert.Equal(1, checks);
     }
 
@@ -237,12 +309,26 @@ public sealed class LinuxAccountUtilitySettlementTests
     public void FailedFinalOwnerCheckIsRecordedAndRethrownIntact()
     {
         var original = new IOException();
-        var errors = new List<Exception>();
-        var error = Assert.Throws<IOException>(() =>
-            LinuxAccountUtility.RequireFinalOwner(false, false, default, errors.Add, () => throw original));
+        var failures = new LinuxAccountFailureLatch();
+        var error = Assert.Throws<IOException>(() => Attempt(failures).RequireFinalOwner(default, () => throw original));
         Assert.Same(original, error);
-        Assert.Same(original, Assert.Single(errors));
+        Assert.Equal(LinuxAccountUtilityStage.FinalOwnerCheck, failures.First?.UtilityStage);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Io, failures.First?.ErrorKind);
     }
+
+    [Fact]
+    public void FatalFinalOwnerCheckEscapesWithoutBecomingAnAccountDiagnostic()
+    {
+        var fatal = new OutOfMemoryException();
+        var failures = new LinuxAccountFailureLatch();
+        var thrown = Assert.Throws<OutOfMemoryException>(() =>
+            Attempt(failures).RequireFinalOwner(default, () => throw fatal));
+        Assert.Same(fatal, thrown);
+        Assert.Null(failures.First);
+    }
+
+    private static LinuxAccountUtility.AttemptOutcome Attempt(LinuxAccountFailureLatch failures) =>
+        new(failures, false, LinuxRunAccountOperation.CreateUser, () => null);
 
     private static SupervisionPendingStart Pending() =>
         new(LinuxUnitName.Create(LinuxUnitRole.AccountUtility, Guid.NewGuid()));

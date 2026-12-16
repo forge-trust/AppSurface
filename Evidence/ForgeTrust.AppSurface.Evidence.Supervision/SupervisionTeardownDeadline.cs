@@ -15,9 +15,6 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision;
 /// </remarks>
 internal sealed class SupervisionTeardownDeadline : IDisposable
 {
-    /// <summary>Maximum original job remainder permitted by the protected request contract.</summary>
-    internal static readonly TimeSpan MaximumOriginalRemaining = TimeSpan.FromHours(1);
-
     /// <summary>Maximum separate collection plus cleanup reservation; stopping already consumes cleanup.</summary>
     internal static readonly TimeSpan MaximumReservedAllowance = EvidenceRunBudgetLimits.Collection + EvidenceRunBudgetLimits.Cleanup;
 
@@ -56,7 +53,7 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
     /// </remarks>
     internal void Begin(TimeSpan originalRemaining, TimeSpan reservedAllowance)
     {
-        RequireBound(originalRemaining, MaximumOriginalRemaining, nameof(originalRemaining));
+        RequireBound(originalRemaining, SupervisionTimeLimits.Job, nameof(originalRemaining));
         RequireBound(reservedAllowance, MaximumReservedAllowance, nameof(reservedAllowance));
         var cancel = false;
         lock (_gate)
@@ -112,7 +109,7 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
 
     /// <summary>Gets the borrowed token only while the first reservation is usable.</summary>
     /// <remarks>The owner retains source lifetime. A token borrowed earlier is canceled on expiry or disposal.</remarks>
-    internal CancellationToken Token { get { _ = Inspect(); return _token; } }
+    internal CancellationToken Token { get { _ = SampleRemaining(); return _token; } }
 
     /// <summary>Gets the borrowed source token without implicitly claiming or starting teardown.</summary>
     /// <remarks>
@@ -132,8 +129,7 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
                 if (_failed) throw Unavailable();
                 if (!_begun) return _token;
             }
-            _ = Inspect();
-            return _token;
+            return Token;
         }
     }
 
@@ -156,23 +152,6 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
         catch (Exception error) when (Recoverable(error)) { failed = true; }
         lock (_gate) failed |= _failed;
         if (failed) throw Unavailable();
-    }
-
-    private TimeSpan Inspect()
-    {
-        var remaining = TimeSpan.Zero;
-        lock (_gate)
-        {
-            RequireNotDisposed();
-            if (!_begun) throw Unavailable();
-            if (!_failed && !_expired)
-            {
-                try { remaining = ReadRemaining(); }
-                catch (Exception error) when (Recoverable(error)) { _failed = true; }
-            }
-        }
-        if (remaining == TimeSpan.Zero) { CancelSource(); throw Unavailable(); }
-        return remaining;
     }
 
     // Caller holds _gate. An observed clock regression cannot extend the first expiry.

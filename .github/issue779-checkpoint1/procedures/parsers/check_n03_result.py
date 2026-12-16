@@ -1,6 +1,5 @@
 """Validate the closed N03 result and its retained worker and broker records."""
 
-import hashlib
 import json
 import re
 
@@ -32,7 +31,7 @@ def require_n03_result(raw, source):
 
     if not isinstance(raw, bytes) or not 0 < len(raw) <= 4096 or raw[-1:] != b"\n":
         reject()
-    value = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
     if not isinstance(value, dict) or set(value) != KEYS:
         reject()
     expected = {
@@ -98,15 +97,3 @@ def require_n03_live_records(values, result, *, require):
     require(worker['uid4'] != broker['uid4'] and worker['gid4'] == broker['gid4'] == '65534:65534:65534:65534'
             and worker['cgroup'] == broker['cgroup'], 'n03-selection-continuity')
     return worker, broker
-
-
-def validate_n03_archive(values, source, *, require):
-    """Bind the retained N03 result and live records in a negative archive."""
-    raw = values.get('_retained_raw')
-    require(type(raw) is dict and 'logs/n03/result.json' in raw, 'n03-result-missing')
-    result_raw = raw['logs/n03/result.json']
-    result = require_n03_result(result_raw, source)
-    require(values.get('logs/n03/result.json') == result
-            and values.get('n03-result-sha256') == hashlib.sha256(result_raw).hexdigest(),
-            'n03-result-binding')
-    require_n03_live_records(values, result, require=require)

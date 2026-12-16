@@ -312,32 +312,20 @@ public sealed class EvidenceEmptyObservationPlanTests
     private static EvidenceSupervisorRequest Request(string[]? paths = null, string[]? ids = null,
         string[]? producers = null, byte[]? diff = null, string? solution = null)
     {
-        var values = new Dictionary<string, object?>
-        {
-            ["schema"] = "evidence-supervisor-linux-v1",
-            ["mode"] = "observation",
-            ["tool_root"] = "/opt/tool",
-            ["runtime_root"] = "/opt/runtime",
-            ["runtime_host"] = "/opt/runtime/dotnet",
-            ["entry_path"] = "/opt/tool/Worker.dll",
-            ["policy_file"] = "/opt/tool/policy.json",
-            ["subject_root"] = "/work/subject",
-            ["base_revision"] = new string('a', 40),
-            ["subject_revision"] = new string('b', 40),
-            ["workflow_identity"] = "workflow",
-            ["paths"] = paths ?? ["docs/A.md"],
-            ["observation_profile_ids"] = ids ?? ["empty"],
-            ["observation_producer_ids"] = producers ?? [],
-            ["job_deadline_utc"] = "2099-01-01T00:00:00Z",
-            ["admission_seconds"] = 1,
-            ["start_seconds"] = 1,
-            ["collection_seconds"] = 1,
-            ["cleanup_seconds"] = 2,
-            ["stopping_seconds"] = 1,
-            ["diff_file"] = diff is null ? null : "/opt/tool/changes.diff",
-            ["diff_sha256"] = diff is null ? null : EvidenceDigest.Sha256(diff),
-            ["solution"] = solution,
-        };
+        var values = SupervisorRequestFixture.Create();
+        values["workflow_identity"] = "workflow";
+        values["paths"] = paths ?? ["docs/A.md"];
+        values["observation_profile_ids"] = ids ?? ["empty"];
+        values["observation_producer_ids"] = producers ?? [];
+        values["job_deadline_utc"] = "2099-01-01T00:00:00Z";
+        values["admission_seconds"] = 1;
+        values["start_seconds"] = 1;
+        values["collection_seconds"] = 1;
+        values["cleanup_seconds"] = 2;
+        values["stopping_seconds"] = 1;
+        values["diff_file"] = diff is null ? null : "/opt/tool/changes.diff";
+        values["diff_sha256"] = diff is null ? null : EvidenceDigest.Sha256(diff);
+        values["solution"] = solution;
         return EvidenceSupervisorRequest.Parse(JsonSerializer.SerializeToUtf8Bytes(values));
     }
 

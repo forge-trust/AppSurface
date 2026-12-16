@@ -1,3 +1,6 @@
+using System.Runtime.ExceptionServices;
+using ForgeTrust.AppSurface.Evidence.Supervision;
+
 namespace ForgeTrust.AppSurface.Evidence.Contracts;
 
 /// <summary>
@@ -51,8 +54,6 @@ internal sealed class EvidenceWorkerTestInterruptionException(string message) : 
 /// </summary>
 internal sealed class EvidenceWorkerExecution
 {
-    private static readonly TimeSpan MaximumStoppingGrace = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan MaximumCleanup = TimeSpan.FromMinutes(10);
     private readonly object _gate = new();
     private readonly IEvidenceExecutionSupervisor _supervisor;
     private readonly TimeProvider _timeProvider;
@@ -78,7 +79,6 @@ internal sealed class EvidenceWorkerExecution
     private bool _ownedExitEstablished;
     private bool _collectionStarted;
     private bool _collectionCompleted;
-    private readonly EvidenceAdmissionResult? _admission;
 
     /// <summary>Keeps a stage token source alive while a reserved stop call cancels it outside lifecycle locks.</summary>
     /// <remarks>Stage completion and stop cancellation release independent ownership claims; disposal occurs after both.</remarks>
@@ -154,7 +154,6 @@ internal sealed class EvidenceWorkerExecution
     /// <param name="cleanupAllowance">Cumulative stop and disposal allowance, at most ten minutes.</param>
     /// <param name="stoppingAllowance">Stop/join portion of cleanup, at most thirty seconds.</param>
     /// <param name="fatalTermination">Test-only fatal interruption seam; production callers omit this argument.</param>
-    /// <param name="admission">Optional shared capability whose claim eligibility is revoked on the first terminal cause.</param>
     /// <param name="collectionReserve">Protected final collection time reserved from stopping and disposal, at most sixty seconds.</param>
     /// <param name="jobAllowanceSampledAt">Original timestamp for the supplied allowance, or now for local callers.</param>
     internal EvidenceWorkerExecution(
@@ -164,7 +163,6 @@ internal sealed class EvidenceWorkerExecution
         TimeSpan cleanupAllowance,
         TimeSpan stoppingAllowance,
         Func<string, Exception>? fatalTermination = null,
-        EvidenceAdmissionResult? admission = null,
         TimeSpan collectionReserve = default,
         long? jobAllowanceSampledAt = null)
     {
@@ -179,8 +177,9 @@ internal sealed class EvidenceWorkerExecution
         _startedAt = jobAllowanceSampledAt ?? now;
         var elapsed = timeProvider.GetElapsedTime(_startedAt, now);
         if (elapsed < TimeSpan.Zero || elapsed >= jobRemaining
-            || cleanupAllowance <= TimeSpan.Zero || cleanupAllowance > MaximumCleanup
-            || stoppingAllowance <= TimeSpan.Zero || stoppingAllowance > MaximumStoppingGrace || stoppingAllowance > cleanupAllowance
+            || cleanupAllowance <= TimeSpan.Zero || cleanupAllowance > EvidenceRunBudgetLimits.Cleanup
+            || stoppingAllowance <= TimeSpan.Zero || stoppingAllowance > EvidenceRunBudgetLimits.Stopping
+            || stoppingAllowance > cleanupAllowance
             || collectionReserve < TimeSpan.Zero || collectionReserve > EvidenceRunBudgetLimits.Collection
             || collectionReserve >= jobRemaining - elapsed)
         {
@@ -195,7 +194,6 @@ internal sealed class EvidenceWorkerExecution
         _stoppingAllowance = stoppingAllowance;
         _collectionReserve = collectionReserve;
         _fatalTermination = fatalTermination ?? FatalTermination;
-        _admission = admission;
     }
 
     /// <summary>Gets the immutable first terminal code; None means the run remains eligible to proceed.</summary>
@@ -232,7 +230,12 @@ internal sealed class EvidenceWorkerExecution
     /// <summary>Gets whether bounded final collection completed successfully.</summary>
     internal bool CollectionCompleted { get { lock (_gate) return _collectionCompleted; } }
 
-    /// <summary>Irreversibly latches a failure before the shared admission capability is wired to this lifecycle.</summary>
+    /// <summary>Optional test signal completed after a late fault is observed.</summary>
+    /// <remarks>Set before starting the operation. The signal carries no exception data and cannot establish owned exit.</remarks>
+    internal TaskCompletionSource? LateFaultObservedForTests { get; set; }
+
+    /// <summary>Closes admission to new work and records a stage failure if no earlier terminal cause exists.</summary>
+    /// <remarks>The caller remains responsible for revoking any admission capability it holds.</remarks>
     internal void LatchFailure() => Latch(EvidenceWorkerTerminalCode.StageFailed, null);
 
     /// <summary>Latches a host-selected terminal cause, closes work admission, and stops/joins owned work.</summary>
@@ -348,6 +351,9 @@ internal sealed class EvidenceWorkerExecution
                 var ownershipResult = await Task.WhenAny(ownershipTask, timeoutTask, cancelTask).ConfigureAwait(false);
                 if (ownershipResult != ownershipTask)
                 {
+                    // Stop joins the actual children under its own deadline. The interrupted
+                    // wait can still fault independently when those children finish.
+                    ObserveLateFault(ownershipTask);
                     var ownershipCause = callerCancellationToken.IsCancellationRequested
                         ? EvidenceWorkerTerminalCode.CallerCancelled
                         : EvidenceWorkerTerminalCode.DeadlineExceeded;
@@ -434,9 +440,8 @@ internal sealed class EvidenceWorkerExecution
         Exception cancellation = cause == EvidenceWorkerTerminalCode.CallerCancelled
             ? new OperationCanceledException(callerCancellationToken)
             : new TimeoutException("Evidence stage deadline exceeded.");
+        ObserveLateFault(callbackTask);
         await StopAndJoinAsync(cause, cancellation).ConfigureAwait(false);
-        _ = callbackTask.ContinueWith(static task => _ = task.Exception, CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         lock (_gate) if (ReferenceEquals(_activeStage, stageCancellation)) _activeStage = null;
         stageCancellation!.ReleaseStage();
         return (cause == EvidenceWorkerTerminalCode.CallerCancelled ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut, default);
@@ -444,7 +449,7 @@ internal sealed class EvidenceWorkerExecution
 
     /// <summary>
     /// Joins owned work and runs registered disposers once, serially in reverse order.
-    /// Concurrent callers share the same cleanup result.
+    /// Concurrent and subsequent callers share the original cleanup task and its result.
     /// </summary>
     internal ValueTask<bool> StopAndDisposeAsync()
     {
@@ -466,7 +471,6 @@ internal sealed class EvidenceWorkerExecution
         Func<CancellationToken, ValueTask>[] disposers;
         lock (_gate)
         {
-            if (_cleanupFinished) return _terminalCode == EvidenceWorkerTerminalCode.None;
             _cleanupStarted = true;
             disposers = _disposers.AsEnumerable().Reverse().ToArray();
         }
@@ -480,6 +484,7 @@ internal sealed class EvidenceWorkerExecution
             lock (_gate) _ownedWork.Add(disposeTask);
             if (await Task.WhenAny(disposeTask, DelayForRemainingAsync(remaining)).ConfigureAwait(false) != disposeTask)
             {
+                ObserveLateFault(disposeTask);
                 throw _fatalTermination("Evidence cleanup did not settle within its budget.");
             }
 
@@ -549,12 +554,11 @@ internal sealed class EvidenceWorkerExecution
             var cancelTask = Task.Run(cancellation.Cancel, CancellationToken.None);
             var grace = Min(_stoppingAllowance, Min(CleanupRemaining, JobRemaining));
             var graceStartedAt = _timeProvider.GetTimestamp();
-            var settle = Task.WhenAll(task, cancelTask);
-            if (grace <= TimeSpan.Zero || await Task.WhenAny(settle, DelayForRemainingAsync(grace)).ConfigureAwait(false) != settle
-                || Remaining(grace, graceStartedAt) <= TimeSpan.Zero)
+            var settlement = Task.WhenAll(task, cancelTask);
+            if (!await WaitWithinStopDeadlineAsync(settlement, graceStartedAt, grace).ConfigureAwait(false))
                 throw _fatalTermination("Evidence collection did not settle within its bounded grace.");
-            try { await task.ConfigureAwait(false); }
-            catch (Exception ex) when (IsRecoverableException(ex)) { }
+            // An interrupted collection has already failed. Preserve its original terminal cause.
+            _ = await JoinSucceededAsync(settlement).ConfigureAwait(false);
             return (cause == EvidenceWorkerTerminalCode.CallerCancelled ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut, default);
         }
 
@@ -602,10 +606,8 @@ internal sealed class EvidenceWorkerExecution
         lock (_gate)
         {
             if (code is EvidenceWorkerTerminalCode terminalCode) LatchLocked(terminalCode, cause);
-            if (_terminalCode != EvidenceWorkerTerminalCode.None) _admission?.LatchFailure();
             _admissionClosed = true;
             if (_stopAndJoinTask is { } existing) return new ValueTask(existing);
-            if (_ownedExitEstablished) return ValueTask.CompletedTask;
             _cleanupStartedAt ??= _timeProvider.GetTimestamp();
             tasks = _ownedWork.ToArray();
             completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -644,17 +646,13 @@ internal sealed class EvidenceWorkerExecution
             ? Task.CompletedTask
             : Task.Run(activeStage.CancelAndReleaseStopLease, CancellationToken.None);
         using var stoppingCancellation = new CancellationTokenSource(grace, _timeProvider);
-        if (!await WaitWithinStopDeadlineAsync(Task.WhenAll(closeTask, cancelTask), stopStartedAt, grace).ConfigureAwait(false))
+        var admissionClosure = Task.WhenAll(closeTask, cancelTask);
+        if (!await WaitWithinStopDeadlineAsync(admissionClosure, stopStartedAt, grace).ConfigureAwait(false))
         {
             throw _fatalTermination("Evidence admission did not close within its bounded stopping grace.");
         }
 
-        try
-        {
-            await closeTask.ConfigureAwait(false);
-            await cancelTask.ConfigureAwait(false);
-        }
-        catch (Exception ex) when (IsRecoverableException(ex))
+        if (!await JoinSucceededAsync(admissionClosure).ConfigureAwait(false))
         {
             throw _fatalTermination("Evidence admission could not be closed safely.");
         }
@@ -673,13 +671,19 @@ internal sealed class EvidenceWorkerExecution
         }
 
         var exitTask = Task.Run(async () => await _supervisor.WaitForOwnedExitAsync(stoppingCancellation.Token).ConfigureAwait(false), CancellationToken.None);
-        var callbackJoins = Task.WhenAll(tasks.Select(SettleIgnoringCallbackFailureAsync));
-        if (!await WaitWithinStopDeadlineAsync(callbackJoins, stopStartedAt, grace).ConfigureAwait(false))
+        try
         {
-            throw _fatalTermination("Owned Evidence callback or write remained active after its bounded grace.");
+            var callbackJoins = Task.WhenAll(tasks.Select(SettleIgnoringCallbackFailureAsync));
+            if (!await WaitWithinStopDeadlineAsync(callbackJoins, stopStartedAt, grace).ConfigureAwait(false))
+                throw _fatalTermination("Owned Evidence callback or write remained active after its bounded grace.");
+            await callbackJoins.ConfigureAwait(false);
         }
-
-        await callbackJoins.ConfigureAwait(false);
+        catch
+        {
+            // Exit runs concurrently. A failed callback join leaves no caller to await its result.
+            ObserveLateFault(exitTask);
+            throw;
+        }
 
         if (!await WaitWithinStopDeadlineAsync(exitTask, stopStartedAt, grace).ConfigureAwait(false))
         {
@@ -698,9 +702,40 @@ internal sealed class EvidenceWorkerExecution
     private async Task<bool> WaitWithinStopDeadlineAsync(Task task, long startedAt, TimeSpan allowance)
     {
         var remaining = Remaining(allowance, startedAt);
-        if (remaining <= TimeSpan.Zero) return false;
-        return await Task.WhenAny(task, DelayForRemainingAsync(remaining)).ConfigureAwait(false) == task
-            && Remaining(allowance, startedAt) > TimeSpan.Zero;
+        if (remaining > TimeSpan.Zero
+            && await Task.WhenAny(task, DelayForRemainingAsync(remaining)).ConfigureAwait(false) == task
+            && Remaining(allowance, startedAt) > TimeSpan.Zero)
+            return true;
+        ObserveLateFault(task);
+        return false;
+    }
+
+    private void ObserveLateFault(Task task) =>
+        _ = task.ContinueWith(static (completed, signal) =>
+        {
+            _ = completed.Exception;
+            ((TaskCompletionSource?)signal)?.TrySetResult();
+        }, LateFaultObservedForTests, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    private static async Task<bool> JoinSucceededAsync(Task join)
+    {
+        try
+        {
+            await join.ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception error) when (IsRecoverableException(error))
+        {
+            // Await exposes one failure. Cancel can aggregate several callbacks, and a
+            // recoverable failure must never hide a fatal fault in another participant.
+            if (join.Exception is { } failures)
+            {
+                foreach (var failure in failures.Flatten().InnerExceptions)
+                    if (!IsRecoverableException(failure)) ExceptionDispatchInfo.Throw(failure);
+            }
+            return false;
+        }
     }
 
     private Task DelayForRemainingAsync(TimeSpan remaining)
@@ -758,7 +793,6 @@ internal sealed class EvidenceWorkerExecution
             _terminalCode = code;
             _terminalException = exception;
             _admissionClosed = true;
-            _admission?.LatchFailure();
         }
     }
 
@@ -792,8 +826,7 @@ internal sealed class EvidenceWorkerExecution
         _ => false,
     };
 
-    private static bool IsFatalRuntimeException(Exception exception) => exception is OutOfMemoryException or StackOverflowException or AccessViolationException;
-    private static bool IsRecoverableException(Exception exception) => !IsFatalRuntimeException(exception)
+    private static bool IsRecoverableException(Exception exception) => SupervisionCleanup.Recoverable(exception)
         && exception is not EvidenceWorkerTestInterruptionException;
     private static TimeSpan Min(TimeSpan left, TimeSpan right) => left <= right ? left : right;
     private bool HasCurrentCollectionLease() =>

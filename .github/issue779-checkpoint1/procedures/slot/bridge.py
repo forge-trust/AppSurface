@@ -18,7 +18,7 @@ import types
 
 HERE = Path(__file__).resolve().parent
 C1 = HERE.parents[1]
-CASES = ("None",)
+CASES = ("N01", "N02", "N03")
 N03_RESULT_PARSER = C1 / "procedures/parsers/check_n03_result.py"
 RETAINED_ARCHIVE_PARSER = C1 / "procedures/parsers/inspect_retained_archive.py"
 MAX_PROCEDURE = 131072
@@ -185,7 +185,8 @@ def _write_archive(path, raw, deadline):
 
 def prerequisites(context, *, deadline):
     """Verify original current inputs and adopt only the dispatcher's five root600 files."""
-    need(os.geteuid() == 0 and sys.platform == "linux" and context["selector"] in CASES, "root-selector")
+    need(os.geteuid() == 0 and sys.platform == "linux"
+         and context.get("selector") == "None", "root-selector")
     need(0 < remaining(deadline) <= 900 and re.fullmatch("[0-9a-f]{32}", context["generation"]), "deadline-generation")
     cap_raw = read(context["capture_path"], MAX_JSON, deadline=deadline)
     build_raw = read(context["build_receipt_path"], MAX_JSON, deadline=deadline)
@@ -203,7 +204,7 @@ def prerequisites(context, *, deadline):
     )
     staging = load(C1 / "procedures/staging.py", capture, source_root, deadline=deadline)
     prepared = staging.prepare_verified_inputs(context, binding, capture, build, cap_raw, build_raw,
-                                                 deadline=deadline, source_sealed=False)
+                                                 deadline=deadline)
     helpers = load(C1 / "procedures/slot/helpers.py", capture, source_root, deadline=deadline)
     peer = helpers.build_peer_inputs(context, prepared, binding, deadline=deadline)
     need(peer["generation"] == context["generation"], "helper-input-generation")
@@ -212,13 +213,7 @@ def prerequisites(context, *, deadline):
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=min(15, remaining(deadline)), check=False)
     need(base.returncode == 0 and re.fullmatch(b"[0-9a-f]{40}\\n", base.stdout), "current-parent")
-    return binding, staging, capture, build, prepared, peer, base.stdout.decode().strip(), output
-
-
-def slot_modules(case, capture, source_root, *, deadline):
-    """The None baseline has no additional case-specific data validators."""
-    need(case == "None", "slot-case-selector")
-    return {}
+    return staging, capture, build, prepared, peer, base.stdout.decode().strip(), output
 
 
 def load_modules(paths, capture, source_root, *, deadline):
@@ -239,16 +234,12 @@ def load_modules(paths, capture, source_root, *, deadline):
     return modules
 
 
-def additional_arguments(case, context, prepared, binding, capture, source_root, reviewed, *, deadline):
-    """The None baseline has no additional case-specific helper or parser inputs."""
-    need(case == "None", "slot-case-selector")
-    return []
-
 def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, archive_raw, deadline):
     """Re-run original readable data predicates against all actual retained raw bytes."""
+    need(context.get("selector") == "None", "slot-case-selector")
+    case = context["selector"]
     capture, build = decode(capture_raw), decode(build_raw)
     need(sha(capture_raw) == context["capture_sha256"] and sha(build_raw) == context["build_receipt_sha256"], "packet-inputs")
-    case = context["selector"]
     need(set(packet) == {"schema", "source", "selector", "input_generation", "source_capture_sha256",
          "build_receipt_sha256", "base_revision", "procedure_sha256", "archive_sha256", "files", "commands"}, "packet-fields")
     need(packet["schema"] == "issue779-checkpoint1-native-family-v1" and packet["source"] == context["source"]
@@ -264,20 +255,18 @@ def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, arc
         need(packet["files"][name] == {"bytes": len(raw), "sha256": sha(raw)}, "packet-retained-bytes")
     need(type(archive_raw) is bytes and packet["archive_sha256"] == sha(archive_raw), "packet-archive")
     records = load_records(case, capture, source_root, deadline=deadline)
-    archive_reader = load(C1 / "procedures/parsers/inspect_retained_archive.py", capture,
-                          source_root, deadline=deadline)
-    need(archive_reader.unpack_members(archive_raw, records.ARCHIVE_NAMES, need=need) == raw_members,
-         "packet-raw-archive-members")
+    archive_reader = load(RETAINED_ARCHIVE_PARSER, capture, source_root, deadline=deadline)
+    members = archive_reader.unpack_members(archive_raw, records.ARCHIVE_NAMES, need=need)
+    need(members == raw_members, "packet-raw-archive-members")
     need(re.fullmatch("[0-9a-f]{40}", packet["base_revision"]), "packet-base")
-    modules = slot_modules(case, capture, source_root, deadline=deadline)
-    records.validate(archive_raw, source=context["source"], base=packet["base_revision"],
-        generation=context["generation"],
-        entry_sha=build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"],
-        modules=modules)
-    cases = ("N01", "N02", "N03")
-    rows = [{"case": name, "passed": True, "skipped": False,
-             "procedure_sha256": packet["procedure_sha256"], "evidence_sha256": sha(canonical(packet))} for name in cases]
-    return rows if case == "None" else rows[0]
+    records.validate(members, source=context["source"], base=packet["base_revision"],
+                     generation=context["generation"])
+    rows = [
+        {"case": name, "passed": True, "skipped": False,
+         "procedure_sha256": packet["procedure_sha256"], "evidence_sha256": sha(canonical(packet))}
+        for name in CASES
+    ]
+    return rows
 
 
 def _command_receipts(capture, *, deadline):
@@ -335,7 +324,7 @@ def _run_fixture(context, native, runner, fixture, reviewed, control, output, *,
 
 
 def execute_case(context, *, deadline):
-    binding, staging, capture, build, prepared, peer, base, output = prerequisites(context, deadline=deadline)
+    staging, capture, build, prepared, peer, base, output = prerequisites(context, deadline=deadline)
     source_root, control = Path(build["source_root"]), prepared["control"]
     case = context["selector"]
     reviewed = prepared["retained"] / "reviewed"
@@ -348,13 +337,10 @@ def execute_case(context, *, deadline):
     staging.save(reviewed / "dispatch.sh", dispatch_raw)
     os.chmod(reviewed / "dispatch.sh", 0o444)
     audit_module = load(C1 / "procedures/os_audit.py", capture, source_root, deadline=deadline)
-    extra_flags = additional_arguments(case, context, prepared, binding, capture, source_root, reviewed, deadline=deadline)
-    extra_roots = []
     audit_owner = audit_module.Audit(min(deadline - 5, time.monotonic() + 60))
     audit_owner.initialize_tools()
     audit = audit_owner.build(
-        str(prepared["roots"]["runtime"]), str(prepared["roots"]["tool"]), False, str(peer["root"]),
-        additional_helpers=tuple(extra_roots))
+        str(prepared["roots"]["runtime"]), str(prepared["roots"]["tool"]), False, str(peer["root"]))
     staging.save(control / "os-audit.json", audit)
     native = load(C1 / "procedures/native_process.py", capture, source_root, deadline=deadline)
     commands_output = output / "commands"
@@ -381,11 +367,9 @@ def execute_case(context, *, deadline):
         "--n03-helper-root", str(peer["root"]), "--n03-helper-map", str(peer["map"]), "--n03-helper-map-sha256", peer["map_sha256"],
         "--n03-helper-nodes", str(peer["nodes"]), "--n03-helper-nodes-sha256", peer["nodes_sha256"],
         "--n03-helper-entry-sha256", peer["entry_sha256"], "--n03-helper-generation", peer["generation"]]
-    fixture += extra_flags
     archive = _run_fixture(context, native, runner, fixture, reviewed, control, output, deadline=deadline)
     records = load_records(case, capture, source_root, deadline=deadline)
-    archive_reader = load(C1 / "procedures/parsers/inspect_retained_archive.py", capture,
-                          source_root, deadline=deadline)
+    archive_reader = load(RETAINED_ARCHIVE_PARSER, capture, source_root, deadline=deadline)
     values = archive_reader.unpack_members(archive, records.ARCHIVE_NAMES, need=need)
     save_archive(output / "native-private.tar", archive, deadline=deadline)
     retained = output / "retained"
@@ -401,15 +385,28 @@ def execute_case(context, *, deadline):
         "files": {n: {"bytes": len(v), "sha256": sha(v)} for n, v in values.items()}, "commands": runner.records}
     result = validate_packet(context, packet, prepared["capture_raw"], prepared["build_raw"], values,
                              archive_raw=archive, deadline=deadline)
-    for name in (("N01", "N02", "N03") if case == "None" else (case,)):
-        staging.save(output / (name + "-evidence.json"), canonical(packet))
+    packet_raw = canonical(packet)
+    for name in CASES:
+        staging.save(output / (name + "-evidence.json"), packet_raw)
     return result
+
+
+def read_case_packet(output, *, deadline):
+    """Require every bounded case file to match the canonical bytes used for the result digest."""
+    primary, *copies = (output / (name + "-evidence.json") for name in CASES)
+    raw = read(primary, MAX_JSON, deadline=deadline)
+    for path in copies:
+        need(read(path, MAX_JSON, deadline=deadline) == raw, "packet-copy")
+    packet = decode(raw)
+    need(raw == canonical(packet), "packet-canonical")
+    return packet
 
 
 def verify_packet(context, *, deadline):
     """No process/repair: bind retained actual leaves and repeat original data predicates."""
+    need(context.get("selector") == "None", "slot-case-selector")
     output = Path(context["output"])
-    packet = decode(read(output / (("N01" if context["selector"] == "None" else context["selector"]) + "-evidence.json"), MAX_JSON, deadline=deadline))
+    packet = read_case_packet(output, deadline=deadline)
     capture_raw = read(context["capture_path"], MAX_JSON, deadline=deadline)
     build_raw = read(context["build_receipt_path"], MAX_JSON, deadline=deadline)
     capture, build = decode(capture_raw), decode(build_raw)

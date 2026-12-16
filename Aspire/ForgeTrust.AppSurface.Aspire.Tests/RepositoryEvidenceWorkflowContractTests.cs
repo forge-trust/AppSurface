@@ -13,6 +13,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     private const string ExactSdkSelectorInvocation = "./.github/scripts/select-exact-coverage-sdk.ps1 "
         + "-ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE";
     private const string BuildLockedValidatorInvocation = "./.github/scripts/build-locked-validator.ps1";
+    private const string EventHeadExpression = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}";
     private const string NativeCoverageCollectionRoot = "${{ steps.native-coverage-paths.outputs.collection-root }}";
     private const string CoverageReuseFeed = "${{ steps.native-coverage-paths.outputs.reuse-feed }}";
     private const string CoverageReuseDiagnostics = "${{ steps.packed-reuse-diagnostics.outputs.path }}";
@@ -144,6 +145,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var sdk = global.RootElement.GetProperty("sdk");
         var pinnedSdk = sdk.GetProperty("version").GetString();
         Assert.Equal("10.0.402", pinnedSdk);
+        Assert.Equal(ObservationCoverageSupplement.RequiredSdk, pinnedSdk);
         Assert.Equal("disable", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
 
@@ -616,7 +618,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var checkout = FindStep(NativeJob["steps"].AsSequence(), "Checkout event source commit and full history");
         var with = checkout["with"].AsMapping();
 
-        Assert.Equal("${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}", with["ref"].AsScalar());
+        Assert.Equal(EventHeadExpression, with["ref"].AsScalar());
         Assert.Equal("0", with["fetch-depth"].AsScalar());
         Assert.Equal("false", with["persist-credentials"].AsScalar());
     }
@@ -724,7 +726,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ steps.plan.outputs.v3_diff_base }}", preflightOutputs["v3_diff_base"].AsScalar());
         var checkout = FindStep(preflight["steps"].AsSequence(), "Checkout exact event head with full history");
         var checkoutWith = checkout["with"].AsMapping();
-        Assert.Equal("${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}", checkoutWith["ref"].AsScalar());
+        Assert.Equal(EventHeadExpression, checkoutWith["ref"].AsScalar());
         Assert.Equal("0", checkoutWith["fetch-depth"].AsScalar());
 
         var preflightPlan = FindStep(preflight["steps"].AsSequence(), "Collect and plan solution coverage");
@@ -988,14 +990,13 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     [Fact]
     public void InstalledCoverageCandidateAndConsumersUseTheSameEventHead()
     {
-        var expected = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}";
         var jobs = _buildWorkflow["jobs"].AsMapping();
-        Assert.Equal(expected, _buildWorkflow["env"].AsMapping()["COVERAGE_SOURCE_COMMIT"].AsScalar());
+        Assert.Equal(EventHeadExpression, _buildWorkflow["env"].AsMapping()["COVERAGE_SOURCE_COMMIT"].AsScalar());
         foreach (var name in new[] { "coverage-cli-candidate", "coverage-security-platform", "coverage-collection", "build" })
         {
             var job = jobs[name].AsMapping();
             var checkout = FindStep(job["steps"].AsSequence(), "Checkout code")["with"].AsMapping();
-            Assert.Equal(expected, checkout["ref"].AsScalar());
+            Assert.Equal(EventHeadExpression, checkout["ref"].AsScalar());
             Assert.Equal("0", checkout["fetch-depth"].AsScalar());
             if (name == "coverage-cli-candidate")
             {
@@ -1172,6 +1173,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         var qualification = LoadWorkflow(repository, "issue779-checkpoint1-worker.yml");
         Assert.Contains(new YamlScalarNode("workflow_call"), qualification["on"].AsMapping().Children.Keys);
+        Assert.Equal(EventHeadExpression, qualification["env"].AsMapping()["C1_SOURCE"].AsScalar());
         var workerJob = qualification["jobs"].AsMapping()["worker-selector"].AsMapping();
         Assert.Equal("None", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
         Assert.DoesNotContain(new YamlScalarNode("strategy"), workerJob.Children.Keys);
@@ -1182,6 +1184,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var upload = FindStep(workers, "Preserve same-attempt Observation native coverage");
         var checkout = workers[0].AsMapping();
         Assert.StartsWith("actions/checkout@", checkout["uses"].AsScalar(), StringComparison.Ordinal);
+        Assert.Equal("${{ env.C1_SOURCE }}", checkout["with"].AsMapping()["ref"].AsScalar());
         Assert.Equal("false", checkout["with"].AsMapping()["persist-credentials"].AsScalar());
         Assert.True(IndexOf(workers, checkout) < IndexOf(workers, original));
         Assert.True(IndexOf(workers, original) < IndexOf(workers, pristine));

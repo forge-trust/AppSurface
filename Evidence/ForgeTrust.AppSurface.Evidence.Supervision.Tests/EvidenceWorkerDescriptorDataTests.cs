@@ -13,6 +13,7 @@ public sealed class EvidenceWorkerDescriptorDataTests
     private static readonly Guid Generation = Guid.Parse("4523b7bf-72a3-4fc7-a367-86857556e574");
     private static readonly LinuxRunAccountSnapshot Accounts = new(65010, 65011, 65012, 65013, 65014);
     private static readonly LinuxWorkspaceLayout Layout = LinuxWorkspaceLayout.Create(Generation, Accounts);
+    private static readonly EvidenceLinuxArtifactIdentity OutputIdentity = new(0, 27, 83, Accounts.WorkerUid, Accounts.WorkerGid);
     private static readonly string EntryHash = new('a', 64);
     private static readonly string PolicyHash = new('b', 64);
 
@@ -77,6 +78,60 @@ public sealed class EvidenceWorkerDescriptorDataTests
         var cancellation = Assert.Throws<OperationCanceledException>(
             () => EvidenceLinuxWorkerSupervisor.ValidateWorkerPreparationCompletion(caller.Token, original, original));
         Assert.Equal(caller.Token, cancellation.CancellationToken);
+    }
+
+    [Fact]
+    public void FinalReadyAllowanceUsesTheTighterElapsedPreparationCapAndPreservesLegacyAllowance()
+    {
+        var original = TimeSpan.FromSeconds(10);
+        var clock = new BudgetClock();
+
+        // The broker's four-second fresh remainder already reflects the six seconds of preparation.
+        var preparationBound = EvidenceLinuxWorkerSupervisor.BoundWorkerReadyAllowance(
+            TimeSpan.FromSeconds(4), original, clock, handshakeStarted: 10, finalReadySampledAt: 16);
+        Assert.Equal(TimeSpan.FromSeconds(4), preparationBound.Allowance);
+        Assert.Equal(16, preparationBound.SampledAt);
+        Assert.Equal(TimeSpan.FromSeconds(3), EvidenceLinuxWorkerSupervisor.WorkerPreparationRemaining(
+            preparationBound.Allowance, TimeSpan.FromSeconds(1)));
+
+        // An extra second of response transit spends the original cap even if the fresh value remains four seconds.
+        var delayed = EvidenceLinuxWorkerSupervisor.BoundWorkerReadyAllowance(
+            TimeSpan.FromSeconds(4), original, clock, handshakeStarted: 10, finalReadySampledAt: 17);
+        Assert.Equal(TimeSpan.FromSeconds(3), delayed.Allowance);
+        Assert.Equal(17, delayed.SampledAt);
+
+        var tighter = EvidenceLinuxWorkerSupervisor.BoundWorkerReadyAllowance(
+            TimeSpan.FromSeconds(2), original, clock, handshakeStarted: 10, finalReadySampledAt: 16);
+        Assert.Equal(TimeSpan.FromSeconds(2), tighter.Allowance);
+        Assert.Equal(16, tighter.SampledAt);
+
+        var legacy = EvidenceLinuxWorkerSupervisor.BoundWorkerReadyAllowance(
+            TimeSpan.FromSeconds(4), null, clock, handshakeStarted: 10, finalReadySampledAt: 17);
+        Assert.Equal(TimeSpan.FromSeconds(4), legacy.Allowance);
+        Assert.Equal(10, legacy.SampledAt);
+
+        var expired = Assert.Throws<EvidenceAdmissionException>(() =>
+            EvidenceLinuxWorkerSupervisor.BoundWorkerReadyAllowance(
+                TimeSpan.FromSeconds(4), original, clock, handshakeStarted: 10, finalReadySampledAt: 20));
+        Assert.Equal("ASEVD402", expired.Code);
+    }
+
+    [Fact]
+    public void PhasedAllowanceCannotOutliveTheBrokerAfterDelayedAnnouncementsAndResponseTransit()
+    {
+        var clock = new BudgetClock();
+        const long deadline = 20;
+        for (var announced = 10; announced <= 12; announced++)
+        {
+            var preparation = TimeSpan.FromSeconds(deadline - announced);
+            for (var received = 16; received <= 17; received++)
+            {
+                var bound = EvidenceLinuxWorkerSupervisor.BoundWorkerReadyAllowance(
+                    TimeSpan.FromSeconds(deadline - 16), preparation, clock, handshakeStarted: 10, received);
+                Assert.True(bound.Allowance <= clock.GetElapsedTime(bound.SampledAt, deadline));
+                Assert.Equal(TimeSpan.FromSeconds(deadline - announced - (received - 10)), bound.Allowance);
+            }
+        }
     }
 
     [Fact]
@@ -166,6 +221,8 @@ public sealed class EvidenceWorkerDescriptorDataTests
         Assert.Equal(30, descriptor.AdmissionSeconds);
         Assert.Equal(120, descriptor.StartSeconds);
         Assert.Equal(60, descriptor.CollectionSeconds);
+        Assert.Equal(600, descriptor.CleanupSeconds);
+        Assert.Equal(30, descriptor.StoppingSeconds);
 
         var paths = Assert.IsAssignableFrom<IList<string>>(descriptor.Paths);
         Assert.Throws<NotSupportedException>(() => paths[0] = "changed");
@@ -225,6 +282,10 @@ public sealed class EvidenceWorkerDescriptorDataTests
     [InlineData("worker_pid", "0")]
     [InlineData("worker_pid", "1.5")]
     [InlineData("admission_seconds", "31")]
+    [InlineData("start_seconds", "121")]
+    [InlineData("collection_seconds", "61")]
+    [InlineData("cleanup_seconds", "601")]
+    [InlineData("stopping_seconds", "31")]
     [InlineData("base_revision", "\"\\u0001\"")]
     [InlineData("tool_root", "\"relative\"")]
     [InlineData("tool_root", "\"/opt/tool/../outside\"")]
@@ -549,6 +610,28 @@ public sealed class EvidenceWorkerDescriptorDataTests
         Reject(() => Make(entry: "/" + hash[1..]));
     }
 
+    [Fact]
+    public void DescriptorMapsEveryDeadlineFieldToItsMatchingProperty()
+    {
+        var jobDeadline = new DateTimeOffset(2034, 6, 7, 8, 9, 10, TimeSpan.Zero);
+        var fields = MakeDescriptorFields();
+        fields["job_deadline_utc"] = "2034-06-07T08:09:10.0000000Z";
+        fields["admission_seconds"] = 17;
+        fields["start_seconds"] = 67;
+        fields["collection_seconds"] = 53;
+        fields["cleanup_seconds"] = 499;
+        fields["stopping_seconds"] = 19;
+
+        var descriptor = ParseDescriptor(fields);
+
+        Assert.Equal(jobDeadline, descriptor.JobDeadlineUtc);
+        Assert.Equal(17, descriptor.AdmissionSeconds);
+        Assert.Equal(67, descriptor.StartSeconds);
+        Assert.Equal(53, descriptor.CollectionSeconds);
+        Assert.Equal(499, descriptor.CleanupSeconds);
+        Assert.Equal(19, descriptor.StoppingSeconds);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("private-canary")]
@@ -565,16 +648,16 @@ public sealed class EvidenceWorkerDescriptorDataTests
     {
         var request = Parse(Valid());
         Reject(() => EvidenceWorkerDescriptorData.Create(null!, Generation, 123, 456, Accounts, Layout,
-            0, 27, 83, 65010, 65011, EntryHash, PolicyHash, TimeSpan.FromSeconds(60)));
+            OutputIdentity, EntryHash, PolicyHash, TimeSpan.FromSeconds(60)));
         Reject(() => EvidenceWorkerDescriptorData.Create(request, Generation, 123, 456, null!, Layout,
-            0, 27, 83, 65010, 65011, EntryHash, PolicyHash, TimeSpan.FromSeconds(60)));
+            OutputIdentity, EntryHash, PolicyHash, TimeSpan.FromSeconds(60)));
         Reject(() => EvidenceWorkerDescriptorData.Create(request, Generation, 123, 456, Accounts, null!,
-            0, 27, 83, 65010, 65011, EntryHash, PolicyHash, TimeSpan.FromSeconds(60)));
+            OutputIdentity, EntryHash, PolicyHash, TimeSpan.FromSeconds(60)));
         Reject(() => Make(generation: Guid.Empty));
         Reject(() => EvidenceWorkerDescriptorData.Create(request, Generation, 123, 456, Accounts, Layout,
-            0, 27, 83, 65010, 65011, null!, PolicyHash, TimeSpan.FromSeconds(60)));
+            OutputIdentity, null!, PolicyHash, TimeSpan.FromSeconds(60)));
         Reject(() => EvidenceWorkerDescriptorData.Create(request, Generation, 123, 456, Accounts, Layout,
-            0, 27, 83, 65010, 65011, EntryHash, null!, TimeSpan.FromSeconds(60)));
+            OutputIdentity, EntryHash, null!, TimeSpan.FromSeconds(60)));
     }
 
     [Fact]
@@ -597,12 +680,12 @@ public sealed class EvidenceWorkerDescriptorDataTests
     [Fact]
     public void OutputIdentityRequiresNonzeroInodeAndTheExactWorkerOwnerAndGroup()
     {
-        Reject(() => Make(inode: 0));
-        Reject(() => Make(uid: 0));
-        Reject(() => Make(uid: 65012));
-        Reject(() => Make(gid: 0));
-        Reject(() => Make(gid: 65013));
-        Assert.True(Make(inode: ulong.MaxValue).ReadyLength > 0); // Numeric range is not kernel authentication.
+        Reject(() => Make(identity: OutputIdentity with { Inode = 0 }));
+        Reject(() => Make(identity: OutputIdentity with { Uid = 0 }));
+        Reject(() => Make(identity: OutputIdentity with { Uid = 65012 }));
+        Reject(() => Make(identity: OutputIdentity with { Gid = 0 }));
+        Reject(() => Make(identity: OutputIdentity with { Gid = 65013 }));
+        Assert.True(Make(identity: OutputIdentity with { Inode = ulong.MaxValue }).ReadyLength > 0); // Numeric range is not kernel authentication.
     }
 
     [Theory]
@@ -633,7 +716,7 @@ public sealed class EvidenceWorkerDescriptorDataTests
         AddPadding(paths, EvidenceWorkerDescriptorData.MaximumReadyJsonBytes - initial.ReadyLength);
         var exact = Make(Parse(Valid(paths)));
         Assert.Equal(EvidenceWorkerDescriptorData.MaximumReadyJsonBytes, exact.ReadyLength);
-        Assert.Equal(EvidenceWorkerDescriptorData.MaximumJsonBytes, exact.ReadyLength + 1);
+        Assert.Equal(SupervisionControlLineFraming.MaximumResponseLineBytes, exact.ReadyLength + 1);
         Assert.InRange(exact.DescriptorLength + 1, 1, EvidenceWorkerDescriptorData.MaximumJsonBytes);
         AddPadding(paths, 1);
         var stillValidRequest = Parse(Valid(paths));
@@ -711,38 +794,28 @@ public sealed class EvidenceWorkerDescriptorDataTests
     private static EvidenceWorkerDescriptorData Make(EvidenceSupervisorRequest? request = null,
         Guid? generation = null, int workerPid = 123, int brokerPid = 456,
         LinuxRunAccountSnapshot? accounts = null, LinuxWorkspaceLayout? layout = null,
-        ulong inode = 83, uint uid = 65010, uint gid = 65011, string? entry = null, string? policy = null,
+        EvidenceLinuxArtifactIdentity? identity = null, string? entry = null, string? policy = null,
         TimeSpan? remaining = null) =>
         EvidenceWorkerDescriptorData.Create(request ?? Parse(Valid()), generation ?? Generation, workerPid, brokerPid,
-            accounts ?? Accounts, layout ?? Layout, 0, 27, inode, uid, gid, entry ?? EntryHash, policy ?? PolicyHash,
+            accounts ?? Accounts, layout ?? Layout, identity ?? OutputIdentity, entry ?? EntryHash, policy ?? PolicyHash,
             remaining ?? TimeSpan.FromSeconds(60));
 
     private static EvidenceSupervisorRequest Parse(Dictionary<string, object?> fields) =>
         EvidenceSupervisorRequest.Parse(JsonSerializer.SerializeToUtf8Bytes(fields));
 
-    private static Dictionary<string, object?> Valid(string[]? paths = null) => new()
+    private static Dictionary<string, object?> Valid(string[]? paths = null)
     {
-        ["schema"] = "evidence-supervisor-linux-v1",
-        ["mode"] = "observation",
-        ["tool_root"] = "/opt/tool",
-        ["runtime_root"] = "/opt/runtime",
-        ["runtime_host"] = "/opt/runtime/dotnet",
-        ["entry_path"] = "/opt/tool/Worker.dll",
-        ["policy_file"] = "/opt/tool/policy.json",
-        ["subject_root"] = "/work/subject",
-        ["base_revision"] = new string('a', 40),
-        ["subject_revision"] = new string('b', 40),
-        ["workflow_identity"] = "workflow/ref",
-        ["paths"] = paths ?? new[] { "src/Item.cs" },
-        ["observation_profile_ids"] = new[] { "profile-1" },
-        ["observation_producer_ids"] = Array.Empty<string>(),
-        ["job_deadline_utc"] = "2001-01-01T00:00:00Z",
-        ["admission_seconds"] = 30,
-        ["start_seconds"] = 120,
-        ["collection_seconds"] = 60,
-        ["cleanup_seconds"] = 600,
-        ["stopping_seconds"] = 30,
-    };
+        var fields = SupervisorRequestFixture.Create();
+        fields["workflow_identity"] = "workflow/ref";
+        fields["paths"] = paths ?? new[] { "src/Item.cs" };
+        fields["observation_producer_ids"] = Array.Empty<string>();
+        fields["admission_seconds"] = 30;
+        fields["start_seconds"] = 120;
+        fields["collection_seconds"] = 60;
+        fields["cleanup_seconds"] = 600;
+        fields["stopping_seconds"] = 30;
+        return fields;
+    }
 
     private static void AddPadding(string[] paths, int count)
     {

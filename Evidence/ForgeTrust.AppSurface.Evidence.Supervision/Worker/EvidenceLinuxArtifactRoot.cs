@@ -47,7 +47,6 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
     private const ulong ParentResolveFlags = ResolveBeneath | ResolveNoSymlinks | ResolveNoMagiclinks;
     private const ulong DescendantResolveFlags = ParentResolveFlags | ResolveNoXdev;
     private const ulong O_RDONLY = 0;
-    private const ulong O_WRONLY = 1;
     private const ulong O_RDWR = 2;
     private const ulong O_CREAT = 0x40;
     private const ulong O_EXCL = 0x80;
@@ -199,7 +198,7 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
     }
 
     /// <summary>Creates and writes an artifact through a newly exclusive retained descriptor.</summary>
-    /// <param name="relativePath">A bounded relative path with safe components; every directory is created exclusively.</param>
+    /// <param name="relativePath">A bounded relative path. Missing directories are created and every parent is verified.</param>
     /// <param name="contents">Bytes to write, limited to 256 MiB per file and 256 MiB total.</param>
     /// <param name="cancellationToken">Cancellation observed between bounded write operations.</param>
     /// <remarks>Files use exact mode <c>0600</c>. A path can be written only once per root; collisions fail closed.</remarks>
@@ -214,12 +213,12 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
             cancellationToken.ThrowIfCancellationRequested();
             EnsureRootBinding();
             ValidateTotalSize(_totalBytes, contents.Length);
-            var (parentFd, leaf) = OpenParent(relativePath, create: true, cancellationToken);
+            using var parent = OpenParent(relativePath, create: true, cancellationToken);
             SafeFileHandle? file = null;
             FileStream? stream = null;
             try
             {
-                file = OpenAt2(parentFd, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, ArtifactFileMode, DescendantResolveFlags);
+                file = parent.OpenLeaf(O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, ArtifactFileMode);
                 // The created path remains inside this root if any later write or verification step fails.
                 // Reserve its full declared size before the next fallible operation so a partial file cannot
                 // make later writes exceed the aggregate quota.
@@ -242,10 +241,6 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
                 file?.Dispose();
                 stream?.Dispose();
                 throw;
-            }
-            finally
-            {
-                if (parentFd != Fd(_root)) CloseFd(parentFd);
             }
         }
         finally { _sync.Release(); }
@@ -330,35 +325,50 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
         finally { _sync.Release(); }
     }
 
-    private (int ParentFd, string Leaf) OpenParent(string relativePath, bool create, CancellationToken cancellationToken)
+    /// <summary>Walks a validated relative path while the caller holds the root's operation lock.</summary>
+    private ArtifactParent OpenParent(string relativePath, bool create, CancellationToken cancellationToken)
     {
         var components = relativePath.Split('/');
-        var current = Fd(_root);
+        var parent = new ArtifactParent(this, components[^1]);
         try
         {
             for (var i = 0; i < components.Length - 1; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (create && MkdirAt(current, components[i], DirectoryMode) != 0 && Marshal.GetLastPInvokeError() != 17)
-                    throw IoError("Could not create an artifact subdirectory.");
-                using var next = OpenAt2(current, components[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, DescendantResolveFlags);
-                var directoryInfo = StatFd(next);
-                if (!IsDirectory(directoryInfo) || directoryInfo.Uid != _uid || directoryInfo.Gid != _gid || (directoryInfo.Mode & PermissionMask) != DirectoryMode)
-                    throw new IOException("Artifact subdirectory owner or mode is unsafe.");
-                if (current != Fd(_root)) CloseFd(current);
-                current = Fd(next);
-                next.SetHandleAsInvalid();
+                parent.Descend(components[i], create);
             }
-
-            return (current, components[^1]);
+            return parent;
         }
         catch
         {
-            // Opening a later component may fail after ownership has moved to an intermediate
-            // descriptor. The root belongs to this instance; every intermediate belongs here.
-            if (current != Fd(_root)) CloseFd(current);
+            parent.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Borrows the retained root and owns only the directory opened during descent.</summary>
+    private sealed class ArtifactParent(EvidenceLinuxArtifactRoot owner, string leaf) : IDisposable
+    {
+        private SafeFileHandle? _directory;
+        private int Descriptor => Fd(_directory ?? owner._root);
+
+        /// <summary>Retains the previous directory until the new one has passed its ownership and mode checks.</summary>
+        internal void Descend(string component, bool create)
+        {
+            const int AlreadyExists = 17;
+            if (create && MkdirAt(Descriptor, component, DirectoryMode) != 0 && Marshal.GetLastPInvokeError() != AlreadyExists)
+                throw IoError("Could not create an artifact subdirectory.");
+            var next = OpenAt2(Descriptor, component, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, DescendantResolveFlags);
+            using var previous = _directory;
+            _directory = next;
+            RequireIdentity(next, null, owner._uid, owner._gid, DirectoryMode, "Artifact subdirectory owner or mode is unsafe.");
+        }
+
+        /// <summary>Opens the selected leaf with the fixed descendant policy. The caller owns the returned handle.</summary>
+        internal SafeFileHandle OpenLeaf(ulong flags, uint mode) => OpenAt2(Descriptor, leaf, flags, mode, DescendantResolveFlags);
+
+        /// <inheritdoc />
+        public void Dispose() => _directory?.Dispose();
     }
 
     private void EnsureRootBinding()
@@ -391,13 +401,9 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
         const string changed = "Retained artifact identity, link count, owner, mode or size changed.";
         if (!Matches(info, identity) || info.Size != (ulong)length) throw new IOException(changed);
         RequireFilePolicy(info, _uid, _gid, changed);
-        var (parentFd, leaf) = OpenParent(path, create: false, CancellationToken.None);
-        try
-        {
-            using var named = OpenAt2(parentFd, leaf, O_PATH | O_CLOEXEC, 0, DescendantResolveFlags);
-            if (!Matches(StatFd(named), identity)) throw new IOException("Artifact name no longer identifies its retained file.");
-        }
-        finally { if (parentFd != Fd(_root)) CloseFd(parentFd); }
+        using var parent = OpenParent(path, create: false, CancellationToken.None);
+        using var named = parent.OpenLeaf(O_PATH | O_CLOEXEC, 0);
+        if (!Matches(StatFd(named), identity)) throw new IOException("Artifact name no longer identifies its retained file.");
         return info;
     }
 

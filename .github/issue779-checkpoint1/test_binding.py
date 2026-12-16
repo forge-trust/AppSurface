@@ -7,6 +7,7 @@ They have not been executed as part of source preparation.
 
 import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -37,7 +38,7 @@ def image_model(root, entry):
 def build_model(selector="None"):
     capture = binding.canonical(capture_model())
     value = {"schema": "issue779-checkpoint1-build-v1", "source": HEAD,
-             "selector": selector, "configuration": "Release", "sdk_version": "10.0.402",
+             "selector": selector, "configuration": "Release", "sdk_version": binding.SDK_VERSION,
              "source_root": "/data/current-source", "source_capture_sha256": binding.digest(capture),
              "source_after_capture_sha256": binding.digest(capture),
              "tool": image_model("/data/fresh-tool", "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"),
@@ -64,6 +65,13 @@ def build_model(selector="None"):
                 "log_path": "/data/logs/" + helper_id + "-" + phase + ".log", "log_sha256": SHA, "log_bytes": 100})
         value["helpers"][helper_id] = helper
     return value, capture
+
+
+class SdkPinTests(unittest.TestCase):
+    def test_independent_publisher_sdk_pin_matches_repository_global_json(self):
+        repository = Path(__file__).resolve().parents[2]
+        global_sdk = json.loads((repository / "global.json").read_text())["sdk"]["version"]
+        self.assertEqual(global_sdk, binding.SDK_VERSION)
 
 
 class CaptureTests(unittest.TestCase):
@@ -186,6 +194,38 @@ class BuildTests(unittest.TestCase):
                 argv[argv.index(original)] = replacement
                 with self.assertRaises(binding.Rejected):
                     binding.validate_build(value, raw, HEAD, "None")
+
+    def test_publication_options_and_log_reuse_keep_per_command_categories(self):
+        for role in ("build", "helper"):
+            for mutation, category in (("duplicate-alias", "duplicate-option"), ("debug", "option-value"),
+                                       ("conflicting-output", "duplicate-option"), ("reused-log", "log"),
+                                       ("missing-release", "release"), ("missing-output", "output")):
+                with self.subTest(role=role, mutation=mutation):
+                    value, raw = build_model()
+                    receipt = value if role == "build" else value["helpers"]["peer"]
+                    publish = receipt["commands"][1]
+                    argv = publish["argv"]
+                    if mutation == "duplicate-alias":
+                        argv.extend(("--configuration", "Release"))
+                    elif mutation == "debug":
+                        argv[argv.index("-c") + 1] = "Debug"
+                    elif mutation == "conflicting-output":
+                        argv.extend(("--output", "/data/other"))
+                    elif mutation == "reused-log":
+                        publish["log_path"] = value["commands"][0]["log_path"]
+                    else:
+                        index = argv.index("-c" if mutation == "missing-release" else "-o")
+                        del argv[index:index + 2]
+                    with self.assertRaisesRegex(binding.Rejected, f"^{role}-command-{category}$"):
+                        binding.validate_build(value, raw, HEAD, "None")
+
+    def test_both_publish_commands_accept_long_aliases_in_place_of_short_options(self):
+        value, raw = build_model()
+        for receipt in (value, value["helpers"]["peer"]):
+            argv = receipt["commands"][1]["argv"]
+            argv[argv.index("-c")] = "--configuration"
+            argv[argv.index("-o")] = "--output"
+        binding.validate_build(value, raw, HEAD, "None")
 
     def test_shared_or_overlapping_input_roots_reject(self):
         value, raw = build_model()

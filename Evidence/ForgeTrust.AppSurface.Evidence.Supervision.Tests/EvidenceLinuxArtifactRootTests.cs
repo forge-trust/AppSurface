@@ -197,6 +197,36 @@ public sealed class EvidenceLinuxArtifactRootTests
     }
 
     [LinuxX64ArtifactFact]
+    public async Task ArtifactTraversalRetainsOnlyTheRootDirectoryAcrossSuccessAndFailure()
+    {
+        using var parent = new ParentDirectory();
+        await using var root = parent.Allocate("artifacts");
+        var slot = TestPathUtils.PathUnder(parent.ParentPath, "artifacts");
+        var first = TestPathUtils.PathUnder(slot, "run");
+        var second = TestPathUtils.PathUnder(first, "nested");
+        byte[] contents = [1, 2, 3];
+
+        await root.WriteAsync("run/nested/item.bin", contents, CancellationToken.None);
+        await root.VerifyAsync("run/nested/item.bin", contents.Length, Digest(contents), CancellationToken.None);
+        AssertDirectoryOwnership();
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            root.WriteAsync("run/nested/item.bin/blocked", contents, CancellationToken.None).AsTask());
+        await root.WriteAsync("direct.bin", contents, CancellationToken.None);
+        await root.VerifyAsync("direct.bin", contents.Length, Digest(contents), CancellationToken.None);
+        AssertDirectoryOwnership();
+
+        void AssertDirectoryOwnership()
+        {
+            // Other tests can open files concurrently. Match only directories unique to this allocation.
+            var targets = new DirectoryInfo("/proc/self/fd").EnumerateFileSystemInfos()
+                .Select(entry => entry.LinkTarget)
+                .Where(target => target == slot || target == first || target == second);
+            Assert.Equal(slot, Assert.Single(targets));
+        }
+    }
+
+    [LinuxX64ArtifactFact]
     public async Task FailedExclusiveWriteKeepsItsQuotaReservationAndPreCreationRejectionDoesNotAddMore()
     {
         using var parent = new ParentDirectory();

@@ -10,19 +10,23 @@ using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
 /// <summary>One fixed directory policy, as data only.</summary>
+/// <param name="Kind">The role shared by setup, recovery and native custody.</param>
 /// <param name="Name">Fixed child name; empty selects the generation root.</param>
 /// <param name="ParentName">Fixed parent policy name; null selects the retained /run ancestor.</param>
 /// <param name="Uid">Required owner.</param>
 /// <param name="Gid">Required group.</param>
-/// <param name="Permissions">Exact permission bits, including absence of extra special bits.</param>
-internal sealed record LinuxWorkspaceDirectoryPolicy(string Name, string? ParentName,
-    uint Uid, uint Gid, ushort Permissions);
+internal sealed record LinuxWorkspaceDirectoryPolicy(LinuxCustodyNodeKind Kind, string Name, string? ParentName,
+    uint Uid, uint Gid)
+{
+    /// <summary>Gets the assigned permission bits, including absence of extra special bits.</summary>
+    internal ushort Permissions => LinuxCustodyData.OriginalPermissions(Kind);
+}
 
 /// <summary>Closed generation layout and metadata guards. None of these data APIs creates a workspace or account.</summary>
 internal sealed class LinuxWorkspaceLayout
 {
     /// <summary>Maximum descriptor bytes, counted before copying or native creation.</summary>
-    internal const int MaximumDescriptorBytes = 64 * 1024;
+    internal const int MaximumDescriptorBytes = EvidenceWorkerDescriptorData.MaximumJsonBytes;
     /// <summary>Fixed descriptor filename.</summary>
     internal const string DescriptorName = "worker-control.json";
     /// <summary>Fixed worker-owned exclusive artifact allocation slot; workspace creation does not allocate it.</summary>
@@ -33,11 +37,11 @@ internal sealed class LinuxWorkspaceLayout
         AccountData = accounts with { };
         Name = "appsurface-evidence-" + id.ToString("N");
         Root = "/run/" + Name;
-        GenerationDirectory = new(string.Empty, null, 0, accounts.WorkerGid, 0x1e8); // 0750.
-        ControlDirectory = new("worker", string.Empty, 0, accounts.WorkerGid, 0x1c8); // 0710.
-        BrokerDirectory = new("broker", "worker", 0, accounts.WorkerGid, 0x1c8); // 0710.
-        OutputDirectory = new("output", string.Empty, accounts.WorkerUid, accounts.WorkerGid, 0x1c0); // 0700.
-        RawResultsDirectory = new("raw-results", string.Empty, accounts.SubjectUid, accounts.ResultsGid, 0x1c8);
+        GenerationDirectory = new(LinuxCustodyNodeKind.Generation, string.Empty, null, 0, accounts.WorkerGid);
+        ControlDirectory = new(LinuxCustodyNodeKind.Control, "worker", string.Empty, 0, accounts.WorkerGid);
+        BrokerDirectory = new(LinuxCustodyNodeKind.Broker, "broker", ControlDirectory.Name, 0, accounts.WorkerGid);
+        OutputDirectory = new(LinuxCustodyNodeKind.Output, "output", string.Empty, accounts.WorkerUid, accounts.WorkerGid);
+        RawResultsDirectory = new(LinuxCustodyNodeKind.RawResults, "raw-results", string.Empty, accounts.SubjectUid, accounts.ResultsGid);
         Directories = Array.AsReadOnly(new[]
         {
             GenerationDirectory, ControlDirectory, BrokerDirectory, OutputDirectory, RawResultsDirectory,
@@ -189,7 +193,7 @@ internal sealed class LinuxWorkspaceLayout
 /// <summary>Fresh retained /run workspace owned by an actual armed owner and its actual accounts.</summary>
 /// <remarks>
 /// Never adopts an existing generation or child, and never removes worker artifacts. Creation/descriptor failure
-/// preserves partial paths for quarantine; the caller must preserve account ownership and custody too. Creation
+/// preserves partial paths. A setup that never issued a worker must seal its original tree before account release. Creation
 /// requires the account holder's actual RequireOwnedBy validation. No caller pathname selects a directory.
 /// Descriptor publication is one attempt, even after failure. Publish after actual worker PID capture and before ready authentication.
 /// The descriptor and broker are beneath the root-owned worker control directory, disjoint from output as
@@ -248,12 +252,13 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         }
     }
     /// <summary>Gets whether a single descriptor attempt completed all sealing and byte rechecks.</summary>
-    internal bool DescriptorWritten { get { lock (_gate) return _lifetime.Available && _descriptor is not null; } }
+    internal bool DescriptorWritten { get { lock (_gate) return _lifetime.ControlAvailable && _descriptor is not null; } }
     /// <summary>Gets the actual sealed byte digest as data, or null before successful publication.</summary>
     internal string? DescriptorSha256 { get { lock (_gate) return _descriptorHash; } }
 
     /// <summary>Exclusively creates this generation, its three children and the nested broker under protected /run.</summary>
-    /// <remarks>Any failure closes all obtained FDs and preserves partial generation paths; it never chmods a collision.</remarks>
+    /// <remarks>Builds root-only directories first. The account owner retains the actual handles before
+    /// the first group assignment, including on failure. Earlier failures close only root-owned handles.</remarks>
     internal static LinuxRunWorkspace Create(LinuxOwnerActivation owner, LinuxRunAccounts accounts,
         CancellationToken token)
     {
@@ -271,7 +276,6 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
             var layout = LinuxWorkspaceLayout.Create(owner.RunId, new(accounts.WorkerUid, accounts.WorkerGid,
                 accounts.SubjectUid, accounts.SubjectGid, accounts.ResultsGid));
             var result = new LinuxRunWorkspace(owner, accounts, layout, nodes);
-            accounts.RetainWorkspaceForCustody(result, owner); // Retain before the first directory mutation.
             var slash = result.AddAncestor(null, "/", token);
             var run = result.AddAncestor(slash, "run", token);
             var generation = result.CreateDirectory(run, layout.GenerationDirectory, token);
@@ -282,8 +286,14 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
             result._controlRoot = control;
             result._brokerDirectory = broker;
             result._outputParent = output;
-            result.Recheck(token);
-            nodes = []; // Ownership transfers only after all fixed policies and names recheck.
+            lock (result._gate)
+            {
+                accounts.RetainWorkspaceForCustody(result, owner);
+                nodes = []; // Even partial assignment now belongs to the original account close.
+                result.CheckSetupTree(SetupPhase.Created, token);
+                result.SetDirectoryOwnership(recover: false, token);
+                result.Recheck(token);
+            }
             return result;
         }
     }
@@ -350,7 +360,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         lock (_gate)
         {
             RequireAccountOwner(accounts, owner);
-            _lifetime.Recheck(() => RecheckCore(default, InspectionPurpose.Control));
+            _lifetime.RecheckControl(() => RecheckCore(default, InspectionPurpose.Control));
         }
         token.ThrowIfCancellationRequested();
     }
@@ -416,7 +426,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     internal void Recheck(CancellationToken token)
     {
         lock (_gate)
-            _lifetime.Recheck(() => RecheckCore(token, InspectionPurpose.Work), token, _owner.CloseWorkAdmission);
+            _lifetime.RecheckWork(() => RecheckCore(token, InspectionPurpose.Work), token, _owner.CloseWorkAdmission);
     }
 
     private void RecheckCore(CancellationToken token, InspectionPurpose purpose)
@@ -455,8 +465,12 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         }
     }
 
-    private bool CloseOriginalHandles() =>
-        CloseRetainedWorkspaceHandles(_nodes.Select(static node => node.Handle).ToList(), _descriptor);
+    private bool CloseOriginalHandles()
+    {
+        var handles = _nodes.Select(static node => node.Handle).ToList();
+        if (_setupSocket is not null) handles.Add(_setupSocket);
+        return CloseRetainedWorkspaceHandles(handles, _descriptor);
+    }
 
     /// <summary>Closes the original sealed descriptor and retained directories.</summary>
     /// <param name="directories">The caller's ordered directory handle snapshot. Appends the descriptor when present.</param>
@@ -484,7 +498,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     private DirectoryNode CreateDirectory(DirectoryNode parent, LinuxWorkspaceDirectoryPolicy policy,
         CancellationToken token)
     {
-        Check(token); RecheckDirectories(token);
+        Check(token); RecheckDirectories(token, InspectionPurpose.Staging);
         LinuxWorkspaceLayout.RequireParent(policy, parent.Policy);
         if (policy.ParentName is null) LinuxWorkspaceLayout.RequireGenerationParent(parent.Parent?.Name, parent.Name);
         var name = policy.ParentName is null ? _layout.Name : policy.Name;
@@ -493,14 +507,8 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         var handle = OpenAt2(Fd(parent.Handle), name, DirectoryFlags, 0, ChildResolution);
         var node = new DirectoryNode(handle, parent, name, policy);
         _nodes.Add(node);
-        var created = LinuxProtectedMetadata.From(StatFd(handle));
-        LinuxWorkspaceLayout.RequireCreatedDirectory(created);
-        RequireSameNamed(parent.Handle, name, created);
-        Check(token);
-        LinuxWorkspaceLayout.RequireMutation(Fchown(handle, policy.Uid, policy.Gid));
-        LinuxWorkspaceLayout.RequireMutation(Fchmod(handle, policy.Permissions));
         node.Metadata = LinuxProtectedMetadata.From(StatFd(handle));
-        LinuxWorkspaceLayout.RequireDirectory(node.Metadata, policy);
+        LinuxWorkspaceLayout.RequireCreatedDirectory(node.Metadata);
         RequireSameNamed(parent.Handle, name, node.Metadata);
         Check(token);
         return node;
@@ -511,9 +519,16 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         foreach (var node in _nodes)
         {
             Check(token, purpose);
-            if (purpose == InspectionPurpose.Control && !_layout.RequiresControlInspection(node.Policy)) continue;
+            if (purpose == InspectionPurpose.Staging || _layout.RequiresControlInspection(node.Policy)) InspectDirectory(node);
+            else if (purpose == InspectionPurpose.Work) _lifetime.InspectOutput(() => InspectDirectory(node));
+            Check(token, purpose);
+        }
+
+        void InspectDirectory(DirectoryNode node)
+        {
             var current = LinuxProtectedMetadata.From(StatFd(node.Handle));
             if (node.Policy is null) LinuxWorkspaceLayout.RequireAncestor(current);
+            else if (purpose == InspectionPurpose.Staging) LinuxWorkspaceLayout.RequireCreatedDirectory(current);
             else LinuxWorkspaceLayout.RequireDirectory(current, node.Policy);
             current.RequireSameObject(node.Metadata, LinuxWorkspaceLayout.Invalid, ancestor: true);
             if (node.Parent is null)
@@ -522,7 +537,6 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
                 LinuxProtectedMetadata.From(StatFd(named)).RequireSameObject(node.Metadata, LinuxWorkspaceLayout.Invalid, ancestor: true);
             }
             else RequireSameNamed(node.Parent.Handle, node.Name, node.Metadata, node.Policy is null);
-            Check(token, purpose);
         }
     }
 
@@ -592,10 +606,11 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
 
     private void Check(CancellationToken token, InspectionPurpose purpose = InspectionPurpose.Work)
     {
-        if (!_lifetime.Available || _custodyStarted) throw LinuxWorkspaceLayout.Invalid();
+        if (_custodyStarted || !_lifetime.ControlAvailable) throw LinuxWorkspaceLayout.Invalid();
         token.ThrowIfCancellationRequested();
-        if (purpose == InspectionPurpose.Work)
+        if (purpose != InspectionPurpose.Control)
         {
+            _lifetime.RequireOpen();
             _owner.RequireActive(token);
             _accounts.RequireOwnedBy(_owner, token);
         }
@@ -607,7 +622,7 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         token.ThrowIfCancellationRequested();
     }
 
-    private enum InspectionPurpose { Work, Control }
+    private enum InspectionPurpose { Staging, Work, Control }
 
     private sealed class DirectoryNode(SafeFileHandle handle, DirectoryNode? parent, string name,
         LinuxWorkspaceDirectoryPolicy? policy)
