@@ -275,10 +275,10 @@ internal static partial class PathPolicyVerifier
 
         // An @include can have any extension, nest further includes, or point outside its owner's directory.
         // Revisit only automatic files that could include others. Let the SDK resolve quoting and paths.
-        foreach (var path in headTree.Files.Keys)
+        var responseFiles = headTree.Files.Keys.Where(path =>
+            ResponseFileScope(Path.GetFileName(path.AsSpan())) != BuildScope.None && !changed.Contains(path));
+        foreach (var path in responseFiles)
         {
-            if (ResponseFileScope(Path.GetFileName(path.AsSpan())) == BuildScope.None || changed.Contains(path))
-                continue;
             var content = await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, headTree.Commit, path, cancellationToken);
             if (content.Contains('@'))
                 changed.Add(path);

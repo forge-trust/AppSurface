@@ -174,10 +174,8 @@ internal static partial class PathPolicyCompilation
         // Share metadata only while reading this completed build. A later build may
         // overwrite a reference at the same path, and aliases must stay owner-specific.
         var references = new Dictionary<(string, MetadataReferenceProperties), MetadataReference>();
-        foreach (var selection in group)
+        foreach (var selection in group.Where(item => !excluded.Contains(item.ProjectPath)))
         {
-            if (excluded.Contains(selection.ProjectPath))
-                continue;
             var file = CaptureFile(directory, selection.ProjectPath, selection.TargetFramework);
             if (!File.Exists(file))
                 throw new InvalidOperationException($"SDK returned no compiler response for '{selection.Owner}'.");

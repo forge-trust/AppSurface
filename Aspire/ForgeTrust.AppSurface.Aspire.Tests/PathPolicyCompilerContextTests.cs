@@ -1775,9 +1775,10 @@ public sealed class PathPolicyCompilerContextTests
         var batches = 0;
         var individual = 0;
         var forced = 0;
-        foreach (var file in Directory.EnumerateFiles(logs, "path-policy-*.log"))
+        var stages = Directory.EnumerateFiles(logs, "path-policy-*.log")
+            .Select(file => Path.GetFileNameWithoutExtension(file));
+        foreach (var stage in stages)
         {
-            var stage = Path.GetFileNameWithoutExtension(file);
             if (stage.EndsWith("-capture", StringComparison.Ordinal))
                 forced++;
             else if (stage.StartsWith("path-policy-items", StringComparison.Ordinal)
