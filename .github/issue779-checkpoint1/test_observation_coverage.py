@@ -159,6 +159,13 @@ class ObservationCoverageTests(unittest.TestCase):
             "replayResultSha256": binding.digest(replay),
         })
 
+    def test_branch_diagnostics_reject_malformed_receipt_before_staging(self):
+        self.artifact.mkdir()
+        (self.artifact / "receipt.json").write_bytes(b"{")
+        with self.assertRaisesRegex(binding.Rejected, "^json-encoding$"):
+            coverage.preserve_branch_diagnostics()
+        self.assertFalse(self.branch_diagnostics.exists())
+
     def test_branch_diagnostics_bind_raw_reports_to_the_existing_coverage_receipt(self):
         with (patch.object(binding, "verify_build"),
               patch.object(binding, "validate_result"),

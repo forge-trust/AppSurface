@@ -52,7 +52,7 @@ class DependencyRetentionControls(unittest.TestCase):
             self.assertEqual("dependency-unresolved-or-ambiguous", str(error))
             self.assertEqual(owner.deadline, error.failure_deadline)
             return error
-        self.fail("Ambiguous modeled dependencies unexpectedly resolved")
+        raise AssertionError("Ambiguous modeled dependencies unexpectedly resolved")
 
     def test_original_context_bytes_are_retained_exclusively_private(self):
         error = self.original_error()

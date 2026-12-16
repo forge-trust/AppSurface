@@ -67,7 +67,6 @@ def command(argv, phase, log, source_root, environment, deadline):
     """
     process = None
     eof = False
-    timed_out = False
     total = 0
     with log.open("xb") as stream:
         log.chmod(0o600)
@@ -81,7 +80,6 @@ def command(argv, phase, log, source_root, environment, deadline):
                 while not eof or process.poll() is None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        timed_out = True
                         raise binding.Rejected("build-command-deadline")
                     for key, _ in events.select(min(remaining, 0.1)):
                         data = os.read(key.fd, 65536)
@@ -108,7 +106,7 @@ def command(argv, phase, log, source_root, environment, deadline):
                     binding.require(remaining > 0, "build-final-group")
                     time.sleep(min(0.01, remaining))
     raw = binding.read(log, binding.MAX_LOG, deadline=deadline)
-    binding.require(eof and not timed_out, "build-command-output")
+    binding.require(eof, "build-command-output")
     return {"phase": phase, "argv": argv, "exit": code,
             "timed_out": False, "joined": True, "log_path": str(log),
             "log_sha256": binding.digest(raw), "log_bytes": len(raw)}

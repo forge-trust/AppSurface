@@ -190,7 +190,7 @@ def preserve_branch_diagnostics():
     deadline = time.monotonic() + 10
     runner_temp = Path(os.environ["RUNNER_TEMP"])
     receipt_raw = binding.read(runner_temp / "observation-coverage" / "receipt.json", 4096, deadline=deadline)
-    receipt = binding.decode(receipt_raw)
+    binding.decode(receipt_raw)  # Reject malformed JSON before retaining the digest of the original bytes.
     reports = {"supervisor.json": work / "supervisor.json",
                "combined.json": work / "worker" / "coverage.json"}
     raw_reports = {name: binding.read(path, MAX_REPORT, deadline=deadline) for name, path in reports.items()}
