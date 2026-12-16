@@ -238,17 +238,17 @@ class OwnerPidfdSignalTests(unittest.TestCase):
             raise AssertionError(f"unexpected file read: {path}")
 
         class FakePoll:
-            def __init__(inner_self):
-                inner_self.calls = 0
-                inner_self.fd = None
+            def __init__(self):
+                self.calls = 0
+                self.fd = None
 
-            def register(inner_self, fd, _events):
-                inner_self.fd = fd
+            def register(self, fd, _events):
+                self.fd = fd
 
-            def poll(inner_self, _timeout):
-                inner_self.calls += 1
-                if exited_on_poll == inner_self.calls:
-                    return [(inner_self.fd, select.POLLIN)]
+            def poll(self, _timeout):
+                self.calls += 1
+                if exited_on_poll == self.calls:
+                    return [(self.fd, select.POLLIN)]
                 return []
 
         namespace = {"__name__": "__main__"}

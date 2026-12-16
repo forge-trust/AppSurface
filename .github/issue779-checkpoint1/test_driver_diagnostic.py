@@ -38,7 +38,7 @@ class DriverDiagnosticTests(unittest.TestCase):
             operation()
         except Exception as error:
             return driver.failure_diagnostic(error)
-        self.fail("The negative control did not reject")
+        raise self.failureException("The negative control did not reject")
 
     def assert_closed(self, value):
         self.assertEqual(set(value), {"schema", "category", "stage", "error_kind", "errno",
