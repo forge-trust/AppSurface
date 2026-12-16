@@ -1,64 +1,72 @@
+using Markdig;
+using Markdig.Syntax;
+
 namespace ForgeTrust.AppSurface.Docs.Services;
 
 /// <summary>
-/// Tracks fenced-code state while one Markdown line scanner processes a document.
+/// Maps Markdown code blocks to the source lines used by the directive scanners.
 /// </summary>
 /// <remarks>
-/// A new tracker belongs to each scan. It recognizes backtick and tilde fences of at least three characters. A closing
-/// fence must use the opening character, be at least as long as the opening fence, and have only whitespace after it.
+/// Markdig determines fence indentation relative to its containing list or quote. The map also protects indented
+/// lines from being treated as directives when their indentation uses tabs.
 /// </remarks>
-internal struct AppSurfaceDocsMarkdownCodeFenceTracker
+internal sealed class AppSurfaceDocsMarkdownCodeFenceTracker
 {
-    private char _openingFenceCharacter;
-    private int _openingFenceLength;
-    private bool _isInsideCodeFence;
+    private const int CodeIndent = 4;
+    private readonly HashSet<int> _codeLines = [];
 
-    /// <summary>
-    /// Identifies code-fence delimiters and content while updating this scan's fenced-code state.
-    /// </summary>
-    /// <param name="line">The line after the caller's leading-whitespace handling.</param>
-    /// <returns><see langword="true" /> for a delimiter line or any line inside a fenced code block.</returns>
-    internal bool IsCodeLine(string line)
+    internal AppSurfaceDocsMarkdownCodeFenceTracker(string markdown)
     {
-        ArgumentNullException.ThrowIfNull(line);
-        if (!TryGetFence(line, out var fenceCharacter, out var fenceLength))
+        ArgumentNullException.ThrowIfNull(markdown);
+        if (!markdown.Contains("```", StringComparison.Ordinal) && !markdown.Contains("~~~", StringComparison.Ordinal))
         {
-            return _isInsideCodeFence;
+            return;
         }
 
-        if (!_isInsideCodeFence)
+        var lineStarts = new List<int> { 0 };
+        for (var newline = markdown.IndexOf('\n'); newline >= 0; newline = markdown.IndexOf('\n', newline + 1))
         {
-            _openingFenceCharacter = fenceCharacter;
-            _openingFenceLength = fenceLength;
-            _isInsideCodeFence = true;
+            lineStarts.Add(newline + 1);
+        }
+
+        int FindLine(int position)
+        {
+            var index = lineStarts.BinarySearch(position);
+            return index >= 0 ? index : ~index - 1;
+        }
+
+        foreach (var block in Markdown.Parse(markdown).Descendants<CodeBlock>())
+        {
+            var firstLine = FindLine(block.Span.Start);
+            // Unclosed fences can have a source span ending at the opener. Their content lines retain source positions.
+            var lastLine = block.Lines.Count == 0
+                ? firstLine
+                : FindLine(block.Lines.Lines[block.Lines.Count - 1].Position);
+            for (var line = firstLine; line <= lastLine; line++)
+            {
+                _codeLines.Add(line);
+            }
+        }
+    }
+
+    /// <summary>Checks whether an original source line belongs to code or has code indentation.</summary>
+    /// <param name="lineIndex">The zero-based index in the source split on line feeds.</param>
+    /// <param name="line">The original Markdown line, including its leading whitespace.</param>
+    /// <returns><see langword="true" /> when directive scanners should leave the line literal.</returns>
+    internal bool IsCodeLine(int lineIndex, string line)
+    {
+        if (_codeLines.Contains(lineIndex))
+        {
             return true;
         }
 
-        if (line[fenceLength..].Trim().Length == 0
-            && fenceCharacter == _openingFenceCharacter
-            && fenceLength >= _openingFenceLength)
+        var indentLength = 0;
+        while (indentLength < line.Length && indentLength < CodeIndent && line[indentLength] == ' ')
         {
-            _isInsideCodeFence = false;
+            indentLength++;
         }
 
-        return true;
-    }
-
-    private static bool TryGetFence(string value, out char character, out int length)
-    {
-        character = default;
-        length = 0;
-        if (value.Length < 3 || (value[0] != '`' && value[0] != '~'))
-        {
-            return false;
-        }
-
-        character = value[0];
-        while (length < value.Length && value[length] == character)
-        {
-            length++;
-        }
-
-        return length >= 3;
+        // A leading tab reaches the next four-column tab stop.
+        return indentLength == CodeIndent || (indentLength < line.Length && line[indentLength] == '\t');
     }
 }

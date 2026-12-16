@@ -140,9 +140,16 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project handoff version, run identity, selected instance, or Docs root is invalid.");
         }
 
-        var export = string.Equals(expectedMode, AppSurfaceDocsProjectHandoffService.PreviewMode, StringComparison.Ordinal)
-            ? null
-            : ValidateExportDocument(document, strictHarvest);
+        var isPreview = string.Equals(expectedMode, AppSurfaceDocsProjectHandoffService.PreviewMode, StringComparison.Ordinal);
+        if (isPreview && document.Rejection is not null)
+        {
+            throw new InvalidOperationException(
+                string.IsNullOrWhiteSpace(document.Rejection)
+                    ? "The selected Docs instance failed strict preview harvest."
+                    : document.Rejection);
+        }
+
+        var export = isPreview ? null : ValidateExportDocument(document, strictHarvest);
         return new AppSurfaceDocsProjectHandoff(document.DocsRootPath, export);
     }
 
@@ -244,7 +251,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project export handoff contains an unsafe or ambiguous route manifest.", exception);
         }
 
-        var expectedSnapshotId = AppSurfaceDocsProjectHandoffService.ComputeSnapshotId(
+        var expectedSnapshotId = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(
             document.DocsRootPath,
             document.RouteRootPath,
             document.Routes,
@@ -256,7 +263,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project export handoff snapshot digest does not match its route, concept, diagnostic, and asset inventory.");
         }
 
-        var expectedGenerationId = AppSurfaceDocsProjectHandoffService.ComputeGenerationId(document.Assets);
+        var expectedGenerationId = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(document.Assets);
         if (!string.Equals(expectedGenerationId, document.AssetGenerationId, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException("The project export handoff asset generation digest does not match its mounted asset inventory.");

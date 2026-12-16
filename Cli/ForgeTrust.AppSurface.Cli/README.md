@@ -1448,6 +1448,8 @@ appsurface docs export --project ./DocsHost/DocsHost.csproj --output ./dist/docs
 
 Preview and export use the consuming project's registrations and configuration. Call `services.AddAppSurfaceDocsProjectExportHandoff()` when registering the consuming host so the CLI can resolve its Docs routes and snapshot. Pass `--instance` to select a named Docs instance. Project-backed static export requires anonymous read access. An authorization-protected instance can render the viewer in the live project under its normal policy. Selecting that instance for static export produces a diagnostic before crawl and leaves the output archive unwritten. Published archives carry the viewer assets used at export time.
 
+For project-backed preview, `--strict` checks the selected instance's aggregate harvest health before opening its Docs root. Project export applies the selected snapshot's strict harvest and Markdown-fence checks.
+
 ### `appsurface docs export`
 
 Export AppSurface Docs from a repository checkout or a consuming project to static files.

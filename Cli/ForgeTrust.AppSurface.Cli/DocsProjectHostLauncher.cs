@@ -53,9 +53,9 @@ internal interface IAppSurfaceDocsProjectHostProcess : IAsyncDisposable
 /// <remarks>
 /// Use this request for project-backed preview or export so the startup budget covers both launching the project and
 /// validating its handoff. Set <see cref="HandoffMode"/> to the preview or export mode understood by the consuming host.
-/// Strict harvest and the selected instance both come from <see cref="HostArgs"/>. Preview applies the strict setting
-/// during host startup, while export checks it through the private handoff. A missing instance is interpreted as
-/// <c>default</c> by the reader.
+/// Strict harvest and the selected instance both come from <see cref="HostArgs"/>. Project launches check the selected
+/// instance through the private handoff. Preview of the default instance also forwards the legacy host setting.
+/// A missing instance is interpreted as <c>default</c> by the reader.
 /// </remarks>
 /// <param name="HostArgs">The selected project and CLI arguments, including the total startup timeout.</param>
 /// <param name="EnvironmentName">The ASP.NET Core and .NET environment passed to the consuming project.</param>
@@ -196,11 +196,13 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
             var runId = Guid.NewGuid().ToString("N");
             var handoffPath = PathUtils.PathUnder(runDirectory, "handoff.json");
             using var startupTimeout = CreateStartupTimeout(args.StartupTimeout, cancellationToken);
+            var isDefaultInstance = projectLaunch.InstanceName is null
+                                    || string.Equals(projectLaunch.InstanceName, "default", StringComparison.OrdinalIgnoreCase);
             var processArgs = new ExportSourceRequest(
                 ExportSourceKind.Project,
                 projectLaunch.ProjectPath,
                 projectLaunch.Framework,
-                BuildApplicationArguments(args.Args, args.StrictHarvest && !isExport),
+                BuildApplicationArguments(args.Args, args.StrictHarvest && !isExport && isDefaultInstance),
                 NoBuild: false)
             {
                 PrivateRunDirectory = runDirectory,
@@ -211,7 +213,7 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
                     handoffPath,
                     runId,
                     projectLaunch.InstanceName,
-                    args.StrictHarvest && isExport)
+                    args.StrictHarvest)
             };
 
             try

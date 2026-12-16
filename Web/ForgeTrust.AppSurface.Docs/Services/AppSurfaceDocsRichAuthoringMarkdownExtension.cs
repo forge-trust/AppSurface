@@ -187,14 +187,13 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         }
 
         var lines = markdown.Split('\n');
-        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker();
+        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker(markdown);
         var richFenceDepth = 0;
         var literalOverflowDepth = 0;
         for (var index = 0; index < lines.Length; index++)
         {
             var line = lines[index];
-            var trimmed = line.TrimStart(' ', '\t');
-            if (codeFenceTracker.IsCodeLine(trimmed))
+            if (codeFenceTracker.IsCodeLine(index, line))
             {
                 continue;
             }
@@ -258,13 +257,12 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         var tabsIdentifier = 0;
         var documentIdentifier = GetDocumentIdentifier(sourcePath);
         string? tabsToken = null;
-        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker();
+        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker(markdown);
         var openSourceDirectives = new List<string>();
         for (var index = 0; index < lines.Length; index++)
         {
             var line = lines[index];
-            var trimmed = line.TrimStart(' ', '\t');
-            if (codeFenceTracker.IsCodeLine(trimmed))
+            if (codeFenceTracker.IsCodeLine(index, line))
             {
                 result.Add(line);
                 continue;
@@ -275,7 +273,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
                 if (directive.Equals("tabs", StringComparison.OrdinalIgnoreCase)
                     && !openSourceDirectives.Contains("tabs", StringComparer.OrdinalIgnoreCase)
                     && TryParseQuotedValue(prompt, MaximumPromptRunes, out var parsedPrompt)
-                    && TryReadTabs(lines, index, out var endIndex, out var panels)
+                    && TryReadTabs(lines, index, codeFenceTracker, out var endIndex, out var panels)
                     && panels.Count is >= 2 and <= 4
                     && !panels.Any(panel => !TryParseQuotedValue(panel.Label, MaximumLabelRunes, out _))
                     && panels.Select(panel => panel.Label[1..^1].Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Count() == panels.Count)
@@ -461,6 +459,7 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
     private static bool TryReadTabs(
         IReadOnlyList<string> lines,
         int openingIndex,
+        AppSurfaceDocsMarkdownCodeFenceTracker codeFenceTracker,
         out int endIndex,
         out List<AppSurfaceDocsRichAuthoringSourcePanel> panels)
     {
@@ -468,14 +467,12 @@ internal static class AppSurfaceDocsRichAuthoringSyntax
         panels = [];
         List<string>? panelLines = null;
         string? label = null;
-        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker();
         var calloutDepth = 0;
 
         for (var index = openingIndex + 1; index < lines.Count; index++)
         {
             var line = lines[index];
-            var trimmed = line.TrimStart(' ', '\t');
-            if (codeFenceTracker.IsCodeLine(trimmed))
+            if (codeFenceTracker.IsCodeLine(index, line))
             {
                 panelLines?.Add(line);
                 continue;

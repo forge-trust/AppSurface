@@ -147,6 +147,70 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("broken", true, true)]
+    [InlineData("broken", false, false)]
+    [InlineData("healthy", true, false)]
+    public async Task StartedAsync_NamedPreviewChecksOnlyTheSelectedInstanceWhenStrict(
+        string selectedInstance,
+        bool strict,
+        bool expectedFailure)
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("preview", destination, "named-preview", strict);
+        configuration[AppSurfaceDocsProjectHandoffService.InstanceConfigurationKey] = selectedInstance;
+
+        var healthyRoot = TestPathUtils.PathUnder(_root, "healthy");
+        var brokenRoot = TestPathUtils.PathUnder(_root, "broken");
+        Directory.CreateDirectory(healthyRoot);
+        Directory.CreateDirectory(brokenRoot);
+        var instances = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Healthy:Source:RepositoryRoot"] = healthyRoot,
+            ["Healthy:Routing:RouteRootPath"] = "/healthy",
+            ["Healthy:Routing:DocsRootPath"] = "/healthy/docs",
+            ["Broken:Source:RepositoryRoot"] = brokenRoot,
+            ["Broken:Routing:RouteRootPath"] = "/broken",
+            ["Broken:Routing:DocsRootPath"] = "/broken/docs"
+        }).Build();
+
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            ContentRootPath = _root,
+            EnvironmentName = Environments.Development
+        });
+        builder.Services.AddControllersWithViews();
+        var healthy = builder.Services.AddAppSurfaceDocs(
+            "healthy",
+            instances.GetSection("Healthy"),
+            new AppSurfaceDocsInstanceDeclaration.HarvestTestInputs([]));
+        var broken = builder.Services.AddAppSurfaceDocs(
+            "broken",
+            instances.GetSection("Broken"),
+            new AppSurfaceDocsInstanceDeclaration.HarvestTestInputs([new FailedHandoffHarvester()]));
+        builder.Services.AddAppSurfaceDocsProjectExportHandoff();
+
+        await using var app = builder.Build();
+        var endpoints = (IEndpointRouteBuilder)app;
+        healthy.MapEndpoints(endpoints);
+        broken.MapEndpoints(endpoints);
+        endpoints.FinalizeAppSurfaceDocsInstances();
+
+        await RunAfterApplicationStartedAsync(configuration, app.Services);
+
+        using var receipt = await ReadReceiptAsync(destination);
+        var document = receipt.RootElement;
+        Assert.Equal(selectedInstance, document.GetProperty("instanceName").GetString());
+        Assert.Equal($"/{selectedInstance}/docs", document.GetProperty("docsRootPath").GetString());
+        Assert.Equal(expectedFailure, document.TryGetProperty("rejection", out var rejection));
+        if (expectedFailure)
+        {
+            Assert.Contains("strict preview", rejection.GetString(), StringComparison.Ordinal);
+            Assert.Contains("Failing diagnostic codes include", rejection.GetString(), StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public async Task StartedAsync_CanceledBeforeApplicationStarted_ShouldNotPublishReceipt()
     {
@@ -262,7 +326,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         Assert.Equal(expectedHash, asset.GetProperty("sha256").GetString());
         Assert.Equal("text/javascript", asset.GetProperty("contentType").GetString());
 
-        var expectedGeneration = AppSurfaceDocsProjectHandoffService.ComputeGenerationId(
+        var expectedGeneration = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(
         [
             new AppSurfaceDocsProjectHandoffAsset(
                 ModuleProviderId,
@@ -475,6 +539,35 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         Assert.False(File.Exists(destination));
     }
 
+    [Theory]
+    [InlineData(false, "2c62c46b436100977585a4c25a191c453162274d5c8d057576087dfa45d97332")]
+    [InlineData(true, "995857f14a85bfc83ede3e8293eba5def42589926d74f36f6e7fad8b12be95ca")]
+    public void ComputeSnapshotId_ShouldMatchV1VectorsWithOptionalFields(bool includeOptionalFields, string expected)
+    {
+        AppSurfaceDocsProjectHandoffRoute[] routes =
+        [
+            new("Guide.md", "/docs/guide", "/docs/guide",
+                [new("/docs/Guide.md", "/docs/Guide.md", "MarkdownSource")], [], true)
+        ];
+        AppSurfaceDocsProjectHandoffConcept[] concepts =
+        [
+            new("/docs/guide", includeOptionalFields ? "en" : null, includeOptionalFields ? "guide" : null,
+                "Guide", false, false)
+        ];
+        AppSurfaceDocsProjectHandoffDiagnostic[] diagnostics =
+        [
+            new("code", "Warning", includeOptionalFields ? "Markdown" : null, "Problem", "Cause", "Fix")
+        ];
+        AppSurfaceDocsProjectHandoffAsset[] assets =
+        [
+            new("likec4", "viewer", "/docs/_fence-assets/likec4/viewer.js", 23, "abc", "text/javascript")
+        ];
+
+        // SHA-256 of the independently reconstructed v1 JSON, with null properties omitted.
+        Assert.Equal(expected, AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(
+            "/docs", "/docs", routes, concepts, diagnostics, assets));
+    }
+
     [Fact]
     public void ComputeGenerationId_ShouldBeStableAcrossAssetOrdering()
     {
@@ -484,10 +577,12 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             new AppSurfaceDocsProjectHandoffAsset("first", "module-a", "/docs/a.js", 1, "a", "text/javascript")
         };
 
-        Assert.Equal(
-            AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets),
-            AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets.Reverse().ToArray()));
-        Assert.Matches("^[a-f0-9]{64}$", AppSurfaceDocsProjectHandoffService.ComputeGenerationId([]));
+        // SHA-256 of the independently reconstructed, ordinally sorted v1 JSON.
+        const string expected = "206b29a5576aeb2f537b97e55900aacbb264948e2ae03cc9a4eac394bc8e9718";
+        const string empty = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+        Assert.Equal(expected, AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(assets));
+        Assert.Equal(expected, AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(assets.Reverse().ToArray()));
+        Assert.Equal(empty, AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId([]));
     }
 
     [Theory]

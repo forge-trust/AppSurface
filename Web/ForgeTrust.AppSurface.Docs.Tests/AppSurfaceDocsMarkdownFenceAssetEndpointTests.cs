@@ -67,6 +67,28 @@ public sealed class AppSurfaceDocsMarkdownFenceAssetEndpointTests : IDisposable
             .MustNotHaveHappened();
     }
 
+    [Fact]
+    public async Task PinnedExportAndAssetLookupUseTheSameExactModuleReferences()
+    {
+        var provider = A.Fake<IAppSurfaceDocsMarkdownFenceProvider>();
+        using var services = await CreateServicesAsync(provider);
+        using var scope = services.CreateScope();
+        var runtime = scope.ServiceProvider.GetRequiredService<IAppSurfaceDocsRequestRuntimeAccessor>().GetRequiredRuntime();
+        var expected = new AppSurfaceDocsMarkdownFencePageAssetReference(
+            ProviderId, AssetId, runtime.DocsUrlBuilder.BuildMarkdownFenceAssetUrl(ProviderId, AssetId));
+
+        var pinned = await runtime.Aggregator.PinProjectExportSnapshotAsync(CancellationToken.None);
+
+        Assert.Equal(expected, Assert.Single(pinned.MarkdownFenceAssets));
+        Assert.True(await runtime.Aggregator.IsMarkdownFenceAssetPublishedAsync(expected, CancellationToken.None));
+        Assert.False(await runtime.Aggregator.IsMarkdownFenceAssetPublishedAsync(
+            expected with { ProviderId = ProviderId.ToUpperInvariant() }, CancellationToken.None));
+        Assert.False(await runtime.Aggregator.IsMarkdownFenceAssetPublishedAsync(
+            expected with { AssetId = AssetId.ToUpperInvariant() }, CancellationToken.None));
+        Assert.False(await runtime.Aggregator.IsMarkdownFenceAssetPublishedAsync(
+            expected with { RoutePath = expected.RoutePath.ToUpperInvariant() }, CancellationToken.None));
+    }
+
     [Theory]
     [InlineData("", AssetId, "providerId")]
     [InlineData("bad/provider", AssetId, "providerId")]

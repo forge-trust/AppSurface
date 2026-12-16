@@ -1,7 +1,10 @@
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using FakeItEasy;
 using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs;
+using ForgeTrust.AppSurface.Docs.LikeC4;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
 using Microsoft.AspNetCore.Hosting;
@@ -240,6 +243,152 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         Assert.Equal(1, provider.RenderCount);
         Assert.Equal(2, CountOccurrences(doc.Content, "data-appsurfacedocs-fence-provider=\"testviz\""));
         Assert.DoesNotContain("data-appsurfacedocs-fence-placeholder", doc.Content, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetDocsAsync_ShouldRenderLikeC4AfterAnIndentedBacktickExample()
+    {
+        var viewer = Encoding.UTF8.GetBytes("export {};");
+        var manifestPath = TestPathUtils.PathUnder(_root, "manifest.json");
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(_root, "viewer.js"), viewer);
+        var manifest = new
+        {
+            schemaVersion = 1,
+            packageVersion = LikeC4MarkdownFenceProvider.PackageVersion,
+            files = new[]
+            {
+                new { path = "viewer.js", assetId = "viewer", sha256 = Convert.ToHexStringLower(SHA256.HashData(viewer)) }
+            },
+            projects = new[]
+            {
+                new
+                {
+                    name = "model",
+                    assetId = "viewer",
+                    views = new[] { new { id = "walkthrough", type = "dynamic" } }
+                }
+            }
+        };
+        await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifest));
+
+        var services = new ServiceCollection();
+        services.AddAppSurfaceDocsLikeC4(options => options.ManifestPath = manifestPath);
+        using var serviceProvider = services.BuildServiceProvider();
+        var provider = serviceProvider.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
+        await WriteMarkdownAsync(
+            "LikeC4.md",
+            """
+            # Guide
+
+                ```markdown
+                :::likec4 example literal
+                This is an indented code example.
+                :::
+
+            :::likec4 model walkthrough
+            Real caption.
+            :::
+            """);
+
+        var (aggregator, cache) = CreateAggregator(provider);
+        using (cache)
+        {
+            var doc = Assert.Single(await aggregator.GetDocsAsync());
+            var asset = Assert.Single(doc.MarkdownFenceAssets!);
+            var health = await aggregator.GetHarvestHealthAsync();
+
+            Assert.Equal("likec4", asset.ProviderId);
+            Assert.Equal("viewer", asset.AssetId);
+            Assert.Contains(":::likec4 example literal", doc.Content, StringComparison.Ordinal);
+            Assert.Contains("Real caption.", doc.Content, StringComparison.Ordinal);
+            Assert.Contains("data-appsurfacedocs-fence-provider=\"likec4\"", doc.Content, StringComparison.Ordinal);
+            Assert.DoesNotContain(
+                health.Diagnostics,
+                diagnostic => diagnostic.Code.StartsWith("appsurfacedocs.markdown_fence.", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task GetDocsAsync_ShouldKeepIndentedRichExamplesLiteralInsideAndBeforeTabs()
+    {
+        await WriteMarkdownAsync(
+            "Rich.md",
+            """
+            # Guide
+
+                ```markdown
+                :::callout danger
+                Example only.
+                :::
+
+            :::tabs "Choose a path"
+            :::tab "First"
+                ```markdown
+                :::callout danger
+                Example inside a panel.
+                :::
+
+            First body.
+            :::
+            :::tab "Second"
+            Second body.
+            :::
+            :::
+
+            :::callout note
+            Real callout.
+            :::
+            """);
+
+        var doc = Assert.Single(await HarvestPublishedAsync());
+
+        Assert.Contains("data-appsurfacedocs-rich=\"tabs\"", doc.Content, StringComparison.Ordinal);
+        Assert.Contains(":::callout danger", doc.Content, StringComparison.Ordinal);
+        Assert.DoesNotContain("docs-rich-callout--danger", doc.Content, StringComparison.Ordinal);
+        Assert.Contains("First body.", doc.Content, StringComparison.Ordinal);
+        Assert.Contains("Second body.", doc.Content, StringComparison.Ordinal);
+        Assert.Contains("docs-rich-callout--note", doc.Content, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetDocsAsync_ShouldKeepListNestedCodeLiteralInsideRichTabs()
+    {
+        var provider = new AppSurfaceDocsTestMarkdownFenceProvider();
+        await WriteMarkdownAsync(
+            "ListCode.md",
+            """
+            # Guide
+
+            :::tabs "Choose a path"
+            :::tab "First"
+            - item
+
+                ```md
+              :::testviz example
+              :::
+              :::tab "Example"
+              :::callout danger
+              :::
+                ```
+            :::
+            :::tab "Second"
+            Second body.
+            :::
+            :::
+
+            :::testviz actual
+            Caption.
+            :::
+            """);
+
+        var doc = Assert.Single(await HarvestPublishedAsync(provider));
+
+        Assert.Equal(1, provider.RenderCount);
+        Assert.Equal("actual", provider.LastContext!.Arguments);
+        Assert.Single(doc.MarkdownFenceAssets!);
+        Assert.Contains("data-appsurfacedocs-rich=\"tabs\"", doc.Content, StringComparison.Ordinal);
+        Assert.Contains("Second body.", doc.Content, StringComparison.Ordinal);
+        Assert.DoesNotContain("docs-rich-callout--danger", doc.Content, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -558,6 +707,27 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         Assert.Single(plan.Mounts);
         Assert.Contains(":::fixture example", plan.Markdown, StringComparison.Ordinal);
         Assert.Contains(":::fixture still-example", plan.Markdown, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData('`')]
+    [InlineData('~')]
+    public void MarkdownFenceProviderSet_Render_ShouldRespectFenceIndentationAndClosingLength(char fenceCharacter)
+    {
+        var provider = new AppSurfaceDocsTestMarkdownFenceProvider();
+        var providerSet = CreateProviderSet([provider]);
+        var fence = new string(fenceCharacter, 3);
+        var longerFence = new string(fenceCharacter, 4);
+        var markdown = $"   {fence}markdown\n:::testviz example\n    {fence}\n:::testviz still-code\n   {longerFence}\n:::testviz actual\nCaption.\n:::";
+
+        var plan = providerSet.Render(markdown, "Guide.md");
+
+        Assert.Equal(1, provider.RenderCount);
+        Assert.Equal(6, provider.LastContext!.SourceLine);
+        Assert.Single(plan.Mounts);
+        Assert.Contains(":::testviz example", plan.Markdown, StringComparison.Ordinal);
+        Assert.Contains(":::testviz still-code", plan.Markdown, StringComparison.Ordinal);
+        Assert.Empty(plan.Diagnostics);
     }
 
     [Fact]

@@ -74,9 +74,14 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task StartAsync_ForwardsStrictHostArgumentForPreviewWhenRequested(bool strictHarvest)
+    [InlineData(false, null, false)]
+    [InlineData(true, null, true)]
+    [InlineData(true, "DEFAULT", true)]
+    [InlineData(true, "architecture", false)]
+    public async Task StartAsync_ForwardsStrictPreviewToTheSelectedInstance(
+        bool strictHarvest,
+        string? instanceName,
+        bool forwardLegacyOption)
     {
         await WriteProjectAsync();
         var executor = new CapturingCommandExecutor();
@@ -87,7 +92,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         var hostArgs = CreateHostArgs([], TimeSpan.FromSeconds(5)) with
         {
             StrictHarvest = strictHarvest,
-            ProjectLaunch = new AppSurfaceDocsProjectLaunch(ProjectPath, "net10.0", null)
+            ProjectLaunch = new AppSurfaceDocsProjectLaunch(ProjectPath, "net10.0", instanceName)
         };
         var child = await launcher.StartAsync(
             CreateRequest(hostArgs, "Development", "preview"),
@@ -98,15 +103,15 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
 
         const string strictOption = "--AppSurfaceDocs:Harvest:FailOnFailure";
-        Assert.Equal(strictHarvest, processSpec.Arguments.Contains(strictOption));
-        if (strictHarvest)
+        Assert.Equal(forwardLegacyOption, processSpec.Arguments.Contains(strictOption));
+        if (forwardLegacyOption)
         {
             Assert.Equal("true", GetArgument(processSpec.Arguments, strictOption));
         }
 
-        Assert.Equal("default", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Instance"]);
+        Assert.Equal(instanceName ?? "default", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Instance"]);
         Assert.Equal("preview", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Mode"]);
-        Assert.Equal("False", processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Strict"]);
+        Assert.Equal(strictHarvest.ToString(), processSpec.EnvironmentOverrides["AppSurfaceDocs__ProjectHandoff__Strict"]);
 
         await child.DisposeAsync();
 

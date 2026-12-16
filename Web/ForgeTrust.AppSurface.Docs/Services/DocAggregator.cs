@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
@@ -312,8 +313,12 @@ internal sealed class DocsSearchIndexProjectionCache
 internal sealed record MarkdownDownloadSource(byte[] Bytes, string CanonicalPath);
 
 /// <summary>Read-only export projections captured from one pinned Docs snapshot.</summary>
+/// <param name="MarkdownFenceAssets">Distinct published module references with ordinal identifier and route equality.</param>
+/// <param name="RouteManifest">Public canonical routes and aliases for this snapshot.</param>
+/// <param name="ConceptPages">Version-switching concept pages in this snapshot.</param>
+/// <param name="Health">The health and diagnostics from the same harvest.</param>
 internal sealed record AppSurfaceDocsPinnedExportSnapshot(
-    IReadOnlyList<DocNode> Docs,
+    IReadOnlySet<AppSurfaceDocsMarkdownFencePageAssetReference> MarkdownFenceAssets,
     AppSurfaceDocsRouteManifest RouteManifest,
     IReadOnlyList<AppSurfaceDocsConceptExportPage> ConceptPages,
     DocHarvestHealthSnapshot Health);
@@ -426,6 +431,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
 
     private sealed record CachedDocsSnapshot(
         Dictionary<string, DocNode> DocsByPath,
+        FrozenSet<AppSurfaceDocsMarkdownFencePageAssetReference> MarkdownFenceAssets,
         DocPathResolver PathResolver,
         DocRouteIdentityCatalog RouteIdentityCatalog,
         AppSurfaceDocsRouteManifest RouteManifest,
@@ -931,6 +937,18 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         return snapshot.DocsByPath.Values.OrderBy(n => n.Path).ToList();
     }
 
+    /// <summary>Checks whether the current or pinned snapshot publishes the exact module reference.</summary>
+    /// <param name="reference">The provider, asset, and route triple to match using ordinal equality.</param>
+    /// <param name="cancellationToken">Token observed while waiting for the snapshot.</param>
+    /// <returns>Whether the selected snapshot publishes the module at that route.</returns>
+    internal async ValueTask<bool> IsMarkdownFenceAssetPublishedAsync(
+        AppSurfaceDocsMarkdownFencePageAssetReference reference,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = await GetCachedDocsSnapshotAsync().WaitAsync(cancellationToken);
+        return snapshot.MarkdownFenceAssets.Contains(reference);
+    }
+
     /// <summary>
     /// Returns structured health for the current AppSurface Docs harvest snapshot.
     /// </summary>
@@ -1096,7 +1114,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             Diagnostics = snapshot.HarvestHealth.Diagnostics.ToArray()
         };
         return new AppSurfaceDocsPinnedExportSnapshot(
-            snapshot.DocsByPath.Values.OrderBy(node => node.Path).ToArray(),
+            snapshot.MarkdownFenceAssets,
             snapshot.RouteManifest,
             BuildConceptExportPages(snapshot),
             health);
@@ -1396,8 +1414,12 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                 SnapshotCacheDuration.TotalMinutes);
 
             var markdownDownloadSourceSnapshot = new MarkdownDownloadSourceSnapshot(markdownDownloadSources);
+            var markdownFenceAssets = docsByPath.Values
+                .SelectMany(doc => doc.MarkdownFenceAssets ?? [])
+                .ToFrozenSet();
             return new CachedDocsSnapshot(
                 docsByPath,
+                markdownFenceAssets,
                 pathResolver,
                 finalRouteIdentityCatalog,
                 routeManifest,

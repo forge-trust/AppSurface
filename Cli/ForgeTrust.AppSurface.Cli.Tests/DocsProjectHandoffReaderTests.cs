@@ -29,6 +29,19 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         Assert.Null(handoff.Export);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReportsTheSelectedInstancesPreviewRejection(bool strict)
+    {
+        await WriteAsync(AppSurfaceDocsProjectHandoffDocument.CreatePreview(
+            "run", "architecture", "/architecture/guide", "The selected Docs snapshot fails strict preview."));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync("preview", "architecture", strict));
+
+        Assert.Equal("The selected Docs snapshot fails strict preview.", error.Message);
+    }
+
     [Fact]
     public async Task AcceptsTheExactExportProjectionAndAssetInventory()
     {
@@ -347,8 +360,8 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
             new("likec4", "viewer", "/docs/_fence-assets/likec4/viewer.js", 23, new string('e', 64), "text/javascript")
         ];
         diagnostics ??= [];
-        var snapshot = AppSurfaceDocsProjectHandoffService.ComputeSnapshotId("/docs", "/docs", routes, concepts, diagnostics, assets);
-        var generation = AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets);
+        var snapshot = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId("/docs", "/docs", routes, concepts, diagnostics, assets);
+        var generation = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(assets);
         return AppSurfaceDocsProjectHandoffDocument.CreateExport(
             "run", "default", "/docs", "/docs", snapshot, generation, true, null, routes, concepts, diagnostics, assets, 4096);
     }

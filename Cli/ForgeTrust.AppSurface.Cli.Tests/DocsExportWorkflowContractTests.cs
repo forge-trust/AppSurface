@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using YamlDotNet.RepresentationModel;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -73,21 +74,10 @@ public sealed class DocsExportWorkflowContractTests
             GetScalar(verifyEnv, "AppSurfaceDocs__Harvest__JavaScript__IncludeGlobs__0"));
 
         var exportRun = GetScalar(exportStep, "run");
-        Assert.Contains("printf '%s\\n' '/' '/docs' > \"$RUNNER_TEMP/appsurface-docs-seeds.txt\"", exportRun, StringComparison.Ordinal);
-        Assert.Contains("dotnet run --project Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj", exportRun, StringComparison.Ordinal);
-        Assert.Contains("--no-build", exportRun, StringComparison.Ordinal);
-        Assert.Contains("docs export", exportRun, StringComparison.Ordinal);
-        Assert.Contains(
-            $"--project {RepositoryHostProject}",
-            exportRun,
-            StringComparison.Ordinal);
+        Assert.Equal("bash scripts/export-appsurface-docs.sh \"$RUNNER_TEMP/appsurface-docs-pages\"", exportRun.Trim());
         var nodeSetup = FindStep(steps, "Setup Node.js for LikeC4 diagrams");
         Assert.Equal("24", GetScalar(GetMapping(nodeSetup, "with"), "node-version"));
-        Assert.Contains("--mode cdn", exportRun, StringComparison.Ordinal);
-        Assert.Contains("--strict", exportRun, StringComparison.Ordinal);
-        Assert.Contains("--seeds \"$RUNNER_TEMP/appsurface-docs-seeds.txt\"", exportRun, StringComparison.Ordinal);
-        Assert.Contains("--output \"$RUNNER_TEMP/appsurface-docs-pages\"", exportRun, StringComparison.Ordinal);
-        Assert.Contains("--public-origin https://forge-trust.com", exportRun, StringComparison.Ordinal);
+        Assert.True(Array.IndexOf(steps, nodeSetup) < Array.IndexOf(steps, exportStep));
 
         var hydrateStep = FindStep(steps, "Hydrate release-pinned docs archives");
         Assert.Equal(PagesPublishCondition, GetScalar(hydrateStep, "if"));
@@ -116,9 +106,46 @@ public sealed class DocsExportWorkflowContractTests
         var export = FindStep(steps, "Export current docs root and exact docs tree");
         Assert.Equal("24", GetScalar(GetMapping(nodeSetup, "with"), "node-version"));
         Assert.True(Array.IndexOf(steps, nodeSetup) < Array.IndexOf(steps, export));
-        Assert.Equal("${{ github.workspace }}", GetScalar(GetMapping(export, "env"), "AppSurfaceDocs__Source__RepositoryRoot"));
-        Assert.Contains($"--project {RepositoryHostProject}", GetScalar(export, "run"), StringComparison.Ordinal);
-        Assert.Contains("--strict", GetScalar(export, "run"), StringComparison.Ordinal);
+        var exportEnv = GetMapping(export, "env");
+        Assert.Equal("${{ github.workspace }}", GetScalar(exportEnv, "AppSurfaceDocs__Source__RepositoryRoot"));
+        Assert.Equal("${{ needs.validate-release.outputs.base_ref }}", GetScalar(exportEnv, "AppSurfaceDocs__Contributor__DefaultBranch"));
+        Assert.Equal("${{ needs.validate-release.outputs.tag_commit }}", GetScalar(exportEnv, "AppSurfaceDocs__Contributor__SourceRef"));
+        Assert.Equal("${{ needs.validate-release.outputs.version }}", GetScalar(exportEnv, "VERSION"));
+        Assert.Equal("${{ runner.temp }}/appsurface-existing-pages", GetScalar(exportEnv, "EXISTING_PAGES_ROOT"));
+
+        var exportRun = GetScalar(export, "run");
+        const string exportCommand = "bash scripts/export-appsurface-docs.sh \"${EXISTING_PAGES_ROOT}\"";
+        const string copyCommand = "cp -R \"${EXISTING_PAGES_ROOT}/.\" \"${exact_tree}/\"";
+        Assert.Contains(exportCommand, exportRun, StringComparison.Ordinal);
+        Assert.Contains("exact_tree=\"${RUNNER_TEMP}/appsurface-docs-exact/releases/${VERSION}\"", exportRun, StringComparison.Ordinal);
+        Assert.Contains(copyCommand, exportRun, StringComparison.Ordinal);
+        Assert.True(exportRun.IndexOf(exportCommand, StringComparison.Ordinal) < exportRun.IndexOf(copyCommand, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void RepositoryDocsExportScript_Should_Use_The_Strict_Cdn_Contract()
+    {
+        var repoRoot = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
+        var script = File.ReadAllText(TestPathUtils.PathUnder(repoRoot, "scripts", "export-appsurface-docs.sh"));
+
+        Assert.Contains("set -euo pipefail", script, StringComparison.Ordinal);
+        Assert.Contains("output=\"$1\"", script, StringComparison.Ordinal);
+        Assert.Contains("mktemp -d", script, StringComparison.Ordinal);
+        Assert.Contains("trap 'rm -rf -- \"$stage_directory\"' EXIT", script, StringComparison.Ordinal);
+        Assert.Contains("seeds_file=\"$stage_directory/seeds.txt\"", script, StringComparison.Ordinal);
+        Assert.Contains("printf '%s\\n' '/' '/docs' > \"$seeds_file\"", script, StringComparison.Ordinal);
+        Assert.Contains(
+            "dotnet run --project Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj -c Release --no-build --no-restore --",
+            script,
+            StringComparison.Ordinal);
+        Assert.Contains("docs export", script, StringComparison.Ordinal);
+        Assert.Contains($"--project {RepositoryHostProject}", script, StringComparison.Ordinal);
+        Assert.Contains("--mode cdn", script, StringComparison.Ordinal);
+        Assert.Contains("--seeds \"$seeds_file\"", script, StringComparison.Ordinal);
+        Assert.Contains("--output \"$output\"", script, StringComparison.Ordinal);
+        Assert.Contains("--public-origin https://forge-trust.com", script, StringComparison.Ordinal);
+        Assert.Contains("--startup-timeout-seconds 180", script, StringComparison.Ordinal);
+        Assert.Contains("--strict", script, StringComparison.Ordinal);
     }
 
     [Theory]

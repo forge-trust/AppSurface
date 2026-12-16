@@ -187,16 +187,7 @@ jobs:
           set -euo pipefail
           exact_tree="${RUNNER_TEMP}/appsurface-docs-exact/releases/${VERSION}"
           mkdir -p "${exact_tree}"
-          printf '%s\n' '/' '/docs' > "${RUNNER_TEMP}/appsurface-docs-seeds.txt"
-          dotnet run --project Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj -c Release --no-build --no-restore -- \
-            docs export \
-            --project Web/ForgeTrust.AppSurface.Docs.RepositoryHost/ForgeTrust.AppSurface.Docs.RepositoryHost.csproj \
-            --mode cdn \
-            --seeds "${RUNNER_TEMP}/appsurface-docs-seeds.txt" \
-            --output "${EXISTING_PAGES_ROOT}" \
-            --public-origin https://forge-trust.com \
-            --startup-timeout-seconds 180 \
-            --strict
+          bash scripts/export-appsurface-docs.sh "${EXISTING_PAGES_ROOT}"
           cp -R "${EXISTING_PAGES_ROOT}/." "${exact_tree}/"
 
       - name: Hydrate existing release docs archives

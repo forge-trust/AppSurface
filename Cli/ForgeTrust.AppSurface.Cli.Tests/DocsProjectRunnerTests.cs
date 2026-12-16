@@ -256,8 +256,8 @@ public sealed class DocsProjectRunnerTests : IDisposable
             new("likec4", "viewer", ViewerRoute, Encoding.UTF8.GetByteCount(Viewer),
                 Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Viewer))), "text/javascript")
         ];
-        var digest = AppSurfaceDocsProjectHandoffService.ComputeSnapshotId(DocsRoot, "/product", routes, concepts, diagnostics, assets);
-        var generation = AppSurfaceDocsProjectHandoffService.ComputeGenerationId(assets);
+        var digest = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(DocsRoot, "/product", routes, concepts, diagnostics, assets);
+        var generation = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(assets);
         return AppSurfaceDocsProjectHandoffDocument.CreateExport(
             RunId, Instance, DocsRoot, "/product", digest, generation, true, null, routes, concepts, diagnostics, assets, 4096);
     }

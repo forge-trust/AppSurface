@@ -93,13 +93,12 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
         var closingPlaceholders = new Dictionary<int, string>();
         var mounts = new List<AppSurfaceDocsMarkdownFenceMount>();
         var diagnostics = new List<DocHarvestDiagnostic>();
-        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker();
+        var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker(markdown);
 
         for (var lineIndex = 0; lineIndex < lines.Length; lineIndex++)
         {
             var line = lines[lineIndex];
-            var trimmed = line.TrimStart(' ', '\t');
-            if (codeFenceTracker.IsCodeLine(trimmed))
+            if (codeFenceTracker.IsCodeLine(lineIndex, line))
             {
                 continue;
             }

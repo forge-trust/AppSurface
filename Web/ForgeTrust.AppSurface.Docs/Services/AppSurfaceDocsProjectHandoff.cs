@@ -58,7 +58,7 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
     private const int MaxStrictFailureDiagnosticCodes = 8;
     private const int MaxStrictFailureDiagnosticCodeLength = 80;
 
-    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
+    private static readonly JsonSerializerOptions ReceiptSerializerOptions = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
@@ -121,10 +121,22 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         AppSurfaceDocsProjectHandoffDocument document;
         if (string.Equals(mode, PreviewMode, StringComparison.Ordinal))
         {
+            string? rejection = null;
+            if (IsStrictHarvest(runtime))
+            {
+                var health = await runtime.Aggregator.GetHarvestHealthAsync(cancellationToken);
+                if (health.Status == DocHarvestHealthStatus.Failed)
+                {
+                    var diagnostics = health.Diagnostics.Select(ToHandoffDiagnostic).ToArray();
+                    rejection = CreateStrictFailureRejection(diagnostics, healthFailed: true, operation: PreviewMode);
+                }
+            }
+
             document = AppSurfaceDocsProjectHandoffDocument.CreatePreview(
                 destination.RunId,
                 runtime.Name,
-                runtime.DocsUrlBuilder.CurrentDocsRootPath);
+                runtime.DocsUrlBuilder.CurrentDocsRootPath,
+                rejection);
         }
         else
         {
@@ -196,31 +208,23 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         var diagnostics = snapshot.Health.Diagnostics
             .Concat(routeManifest.Diagnostics)
             .Distinct()
-            .Select(diagnostic => new AppSurfaceDocsProjectHandoffDiagnostic(
-                diagnostic.Code,
-                diagnostic.Severity.ToString(),
-                diagnostic.HarvesterType,
-                diagnostic.Problem,
-                diagnostic.Cause,
-                diagnostic.Fix))
+            .Select(ToHandoffDiagnostic)
             .ToArray();
-        var assets = await CreateAssetInventoryAsync(runtime, snapshot.Docs, cancellationToken);
-        var snapshotId = ComputeSnapshotId(
+        var assets = await CreateAssetInventoryAsync(runtime, snapshot.MarkdownFenceAssets, cancellationToken);
+        var snapshotId = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(
             runtime.DocsUrlBuilder.CurrentDocsRootPath,
             runtime.DocsUrlBuilder.RouteRootPath,
             routes,
             concepts,
             diagnostics,
             assets);
-        var generationId = ComputeGenerationId(assets);
-        var strict = runtime.Options.Harvest?.FailOnFailure == true
-                     || bool.TryParse(_configuration[StrictConfigurationKey], out var strictOverride) && strictOverride;
+        var generationId = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(assets);
         var healthFailed = snapshot.Health.Status == DocHarvestHealthStatus.Failed;
-        var strictFailure = strict
+        var strictFailure = IsStrictHarvest(runtime)
                             && (healthFailed
                                 || diagnostics.Any(IsStrictFenceFailure));
         var rejection = strictFailure
-            ? CreateStrictFailureRejection(diagnostics, healthFailed)
+            ? CreateStrictFailureRejection(diagnostics, healthFailed, operation: ExportMode)
             : null;
 
         return AppSurfaceDocsProjectHandoffDocument.CreateExport(
@@ -240,6 +244,23 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
                 ?? AppSurfaceDocsVersioningOptions.DefaultMaxRewrittenFileSizeBytes)));
     }
 
+    private bool IsStrictHarvest(AppSurfaceDocsRuntime runtime)
+    {
+        return runtime.Options.Harvest?.FailOnFailure == true
+               || bool.TryParse(_configuration[StrictConfigurationKey], out var strictOverride) && strictOverride;
+    }
+
+    private static AppSurfaceDocsProjectHandoffDiagnostic ToHandoffDiagnostic(DocHarvestDiagnostic diagnostic)
+    {
+        return new AppSurfaceDocsProjectHandoffDiagnostic(
+            diagnostic.Code,
+            diagnostic.Severity.ToString(),
+            diagnostic.HarvesterType,
+            diagnostic.Problem,
+            diagnostic.Cause,
+            diagnostic.Fix);
+    }
+
     private static AppSurfaceDocsProjectHandoffAlias ToHandoffAlias(AppSurfaceDocsRouteAlias alias)
     {
         return new AppSurfaceDocsProjectHandoffAlias(alias.RoutePath, alias.LiveUrl, alias.Kind.ToString());
@@ -247,22 +268,19 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
 
     private static async Task<IReadOnlyList<AppSurfaceDocsProjectHandoffAsset>> CreateAssetInventoryAsync(
         AppSurfaceDocsRuntime runtime,
-        IReadOnlyList<DocNode> docs,
+        IReadOnlySet<AppSurfaceDocsMarkdownFencePageAssetReference> references,
         CancellationToken cancellationToken)
     {
-        var references = docs
-            .SelectMany(doc => doc.MarkdownFenceAssets ?? [])
-            .DistinctBy(asset => (asset.ProviderId, asset.AssetId, asset.RoutePath))
-            .OrderBy(asset => asset.ProviderId, StringComparer.Ordinal)
-            .ThenBy(asset => asset.AssetId, StringComparer.Ordinal)
-            .ToArray();
-        if (references.Length > MaxAssets)
+        if (references.Count > MaxAssets)
         {
             throw new InvalidOperationException($"The selected Docs snapshot references more than {MaxAssets} module assets.");
         }
 
-        var assets = new List<AppSurfaceDocsProjectHandoffAsset>(references.Length);
-        foreach (var reference in references)
+        var assets = new List<AppSurfaceDocsProjectHandoffAsset>(references.Count);
+        foreach (var reference in references
+                     .OrderBy(asset => asset.ProviderId, StringComparer.Ordinal)
+                     .ThenBy(asset => asset.AssetId, StringComparer.Ordinal)
+                     .ThenBy(asset => asset.RoutePath, StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var content = await runtime.GetMarkdownFenceAssetAsync(
@@ -367,7 +385,8 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
 
     private static string CreateStrictFailureRejection(
         IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics,
-        bool healthFailed)
+        bool healthFailed,
+        string operation)
     {
         var codes = diagnostics
             .Where(diagnostic => IsStrictFenceFailure(diagnostic)
@@ -381,7 +400,7 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
             ? $" Failing diagnostic codes include {string.Join(", ", codes)}."
             : " Harvest health is failed, but no Error or Fatal diagnostic code was available.";
 
-        return "The selected Docs snapshot contains diagnostics that fail strict export." + codeSummary;
+        return $"The selected Docs snapshot contains diagnostics that fail strict {operation}." + codeSummary;
     }
 
     private static bool IsHardDiagnostic(AppSurfaceDocsProjectHandoffDiagnostic diagnostic)
@@ -398,41 +417,6 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
                 ? character
                 : '?')
             .ToArray());
-    }
-
-    internal static string ComputeSnapshotId(
-        string docsRootPath,
-        string routeRootPath,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffRoute> routes,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffConcept> concepts,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffAsset> assets)
-    {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(
-            new { docsRootPath, routeRootPath, routes, concepts, diagnostics, assets },
-            SerializerOptions);
-        return Convert.ToHexStringLower(SHA256.HashData(bytes));
-    }
-
-    internal static string ComputeGenerationId(IReadOnlyList<AppSurfaceDocsProjectHandoffAsset> assets)
-    {
-        var canonicalAssets = assets
-            .OrderBy(asset => asset.ProviderId, StringComparer.Ordinal)
-            .ThenBy(asset => asset.AssetId, StringComparer.Ordinal)
-            .ThenBy(asset => asset.RoutePath, StringComparer.Ordinal)
-            .ToArray();
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(
-            canonicalAssets.Select(asset => new
-            {
-                asset.ProviderId,
-                asset.AssetId,
-                asset.RoutePath,
-                asset.Length,
-                asset.Sha256,
-                asset.ContentType
-            }).ToArray(),
-            SerializerOptions);
-        return Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
 
     private static async Task<(long Length, string Sha256)> HashBoundedAsync(
@@ -493,7 +477,7 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         AppSurfaceDocsProjectHandoffDocument document,
         CancellationToken cancellationToken)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(document, SerializerOptions);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(document, ReceiptSerializerOptions);
         if (bytes.Length > MaxHandoffBytes)
         {
             throw new InvalidOperationException($"The project handoff exceeds the {MaxHandoffBytes}-byte limit.");
@@ -550,7 +534,17 @@ internal sealed record AppSurfaceDocsProjectHandoffDocument(
     IReadOnlyList<AppSurfaceDocsProjectHandoffAsset>? Assets,
     int? MaxRewrittenFileSizeBytes)
 {
-    internal static AppSurfaceDocsProjectHandoffDocument CreatePreview(string runId, string instanceName, string docsRootPath)
+    /// <summary>Creates the preview result for the selected instance.</summary>
+    /// <param name="runId">The private launch identifier expected by the CLI.</param>
+    /// <param name="instanceName">The selected Docs instance.</param>
+    /// <param name="docsRootPath">The application's Docs root.</param>
+    /// <param name="rejection">The reason strict preview cannot start, or null for a ready preview.</param>
+    /// <returns>The readiness or rejection receipt for this preview.</returns>
+    internal static AppSurfaceDocsProjectHandoffDocument CreatePreview(
+        string runId,
+        string instanceName,
+        string docsRootPath,
+        string? rejection = null)
     {
         return new AppSurfaceDocsProjectHandoffDocument(
             SchemaVersion: AppSurfaceDocsProjectHandoffService.SchemaVersion,
@@ -562,7 +556,7 @@ internal sealed record AppSurfaceDocsProjectHandoffDocument(
             SnapshotId: null,
             AssetGenerationId: null,
             ExportEligible: null,
-            Rejection: null,
+            Rejection: rejection,
             Routes: null,
             Concepts: null,
             Diagnostics: null,

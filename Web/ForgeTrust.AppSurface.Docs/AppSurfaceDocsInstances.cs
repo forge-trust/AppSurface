@@ -253,6 +253,11 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
 
     internal AppSurfaceDocsMarkdownFenceProviderSet MarkdownFenceProviders { get; }
 
+    /// <summary>Reads a module asset published by the current or pinned snapshot of this Docs instance.</summary>
+    /// <param name="providerId">The provider that owns the module.</param>
+    /// <param name="assetId">The provider's module identifier.</param>
+    /// <param name="cancellationToken">Token for snapshot and asset access.</param>
+    /// <returns>The provider's asset, or null when the identifier or publication check fails or the asset is unavailable.</returns>
     internal async Task<AppSurfaceDocsMarkdownFenceAssetContent?> GetMarkdownFenceAssetAsync(
         string providerId,
         string assetId,
@@ -266,12 +271,8 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         }
 
         var expectedPath = DocsUrlBuilder.BuildMarkdownFenceAssetUrl(providerId, assetId);
-        var docs = await Aggregator.GetDocsAsync(cancellationToken).ConfigureAwait(false);
-        var isPublished = docs.Any(doc => doc.MarkdownFenceAssets?.Any(asset =>
-            string.Equals(asset.ProviderId, providerId, StringComparison.Ordinal)
-            && string.Equals(asset.AssetId, assetId, StringComparison.Ordinal)
-            && string.Equals(asset.RoutePath, expectedPath, StringComparison.Ordinal)) == true);
-        if (!isPublished)
+        var reference = new AppSurfaceDocsMarkdownFencePageAssetReference(providerId, assetId, expectedPath);
+        if (!await Aggregator.IsMarkdownFenceAssetPublishedAsync(reference, cancellationToken).ConfigureAwait(false))
         {
             return null;
         }
