@@ -425,7 +425,7 @@ internal static class ObservationCoberturaReader
                 next = rows with { Methods = rows.Methods.Add(identity) };
 
             return new LineCoverage(Hit || hit, checked(BranchesCovered + covered), checked(BranchesValid + valid))
-                { Rows = next };
+            { Rows = next };
         }
 
         /// <summary>

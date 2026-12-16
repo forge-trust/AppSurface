@@ -253,7 +253,8 @@ public sealed class LinuxRunWorkspaceTests
     {
         var layout = LinuxWorkspaceLayout.Create(Id, Accounts);
         var socket = Metadata(terminal ? (ushort)0xc180 : (ushort)0xc1b0, 0, terminal ? 0 : Accounts.WorkerGid)
-            with { LinkCount = 1, Length = 0 };
+            with
+        { LinkCount = 1, Length = 0 };
 
         LinuxRunWorkspace.RequireSetupSocketMetadata(socket, socket, layout, terminal);
         Reject(() => LinuxRunWorkspace.RequireSetupDirectoryMetadata(socket, socket, null!, layout, terminal));
