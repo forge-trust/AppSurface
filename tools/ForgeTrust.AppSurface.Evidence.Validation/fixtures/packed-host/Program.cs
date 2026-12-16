@@ -2,17 +2,21 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Evidence.Readiness;
+using ForgeTrust.AppSurface.Evidence.Validation;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 
-Check(args.Length > 1, "proof root and assembly IDs required");
-var root = Path.GetFullPath(args[0]);
+Check(args.Length > 1, "proof output path and assembly IDs required");
+var proofOutputPath = Path.GetFullPath(args[0]);
+var root = Path.GetDirectoryName(proofOutputPath)
+    ?? throw new ArgumentException("Proof output path must have a parent directory.", nameof(args));
 Check(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") is null, "synthetic local child only");
 var ids = args.Skip(1).ToArray();
 var assemblies = ids.Select(id => Assembly.Load(id)).Select(assembly => new
@@ -27,7 +31,13 @@ var profile = new EvidenceProfile("local", EvidenceProfileScope.Targeted,
     [new EvidenceResourceDeclaration("web", "completion", 30, [])], [declaration],
     [new EvidenceObligation("http", "http", "Real Kestrel response", ["http"], "http/ok@1")]);
 var policy = new EvidencePolicy("packed-host", "1", profile.Id, [profile], [new EvidencePolicyRule("all", "**", profile.Id)]);
-var plan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("input.txt")]);
+var planner = new EvidencePlanner();
+var namedPlan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(
+    EvidenceCanonicalJson.Serialize(planner.ResolveProfile(policy, profile.Id)));
+var pathPlan = planner.Resolve(policy, [new NormalizedDiffPath("input.txt")]);
+Check(namedPlan.ContractVersion == "1.2" && namedPlan.RequestedProfileId == profile.Id
+    && namedPlan.ChangedPaths.Count == 0 && namedPlan.PatchSha256 is null, "named public planner contract");
+Check(pathPlan.ContractVersion == "1.1" && namedPlan.PlanDigest != pathPlan.PlanDigest, "distinct path plan");
 var state = new State();
 EvidenceHostOptions Options(string run) => new() { Reuse = true, RepositoryRoot = Path.Join(root, "repo"),
     ReceiptStore = Path.Join(root, "receipts"), ArtifactDirectory = Path.Join(root, run),
@@ -35,13 +45,17 @@ EvidenceHostOptions Options(string run) => new() { Reuse = true, RepositoryRoot 
 var firstProducer = new Producer(state);
 var firstFactoryCount = 0;
 EvidenceManifest first;
+string firstArtifactDirectory;
+var firstOptions = Options("first");
 Console.WriteLine("packed-host: preparing fresh run");
-await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, registration =>
+await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(namedPlan, registration =>
 {
     registration.AddProducer(firstProducer, "packed-http-v1");
     registration.AddResource("web", "kestrel-body-and-health-v1");
-}, Options("first")))
+}, firstOptions))
 {
+    firstArtifactDirectory = Path.GetRelativePath(firstOptions.ArtifactDirectory!, prepared.ArtifactDirectories[firstProducer.Id])
+        .Replace('\\', '/');
     CheckPreparedRun(prepared.RequiredResourceIds.SequenceEqual(new[] { "web" }), "first exact resource closure", prepared);
     first = await prepared.RunAsync(async (requested, token) =>
     {
@@ -74,6 +88,9 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
     Console.WriteLine("packed-host: fresh RunAsync completed");
     CheckPreparedRun(first.ExecutionVerdict == EvidenceExecutionVerdict.Passed
         && first.ProducerResults is [{ Outcome: EvidenceProducerOutcome.Passed }], "fresh host passed", prepared, first);
+    CheckPreparedRun(first.ResourceResults is [{ Outcome: EvidenceResourceOutcome.Ready }]
+        && prepared.Plan.PlanDigest == namedPlan.PlanDigest
+        && EvidenceManifestBuilder.VerifyForGate(namedPlan, first), "fresh named plan closes through the gate", prepared, first);
 }
 Check(state.Cleaned == 1 && firstProducer.Runs == 1 && first.Metrics.CleanupCompleted, "fresh actual application cleanup");
 Console.WriteLine("packed-host: fresh prepared owner disposed");
@@ -82,7 +99,7 @@ var secondFactoryCount = 0;
 EvidenceManifest second;
 string restored;
 Console.WriteLine("packed-host: preparing warm run");
-await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, registration =>
+await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(pathPlan, registration =>
 {
     registration.AddProducer(secondProducer, "packed-http-v1");
     registration.AddResource("web", "kestrel-body-and-health-v1");
@@ -97,19 +114,28 @@ await using (var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, regis
         && second.ProducerResults is [{ Outcome: EvidenceProducerOutcome.Reused }],
         "warm host informational reuse", prepared, second);
     Check(EvidenceManifestBuilder.Verify(prepared.Plan, second) && !EvidenceManifestBuilder.VerifyForGate(prepared.Plan, second), "current claim verification");
+    Check(second.ContractVersion == "1.1" && second.ProducerResults.Single().OriginManifestDigest == first.ManifestDigest,
+        "unchanged producer key admits the named receipt for a path plan");
     restored = Path.Join(prepared.ArtifactDirectories["http"], "reports", "result.txt");
     Check(await File.ReadAllTextAsync(restored) == "owned-http-evidence", "restored real HTTP artifact");
     var artifact = second.ProducerResults.Single().Artifacts!.Single();
     Check(artifact.Sha256 == Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(restored))), "restored artifact digest");
 }
 Check(firstFactoryCount == 1 && secondFactoryCount == 0 && secondProducer.Runs == 0 && state.Cleaned == 1, "selective Kestrel startup");
-await File.WriteAllTextAsync(Path.Join(root, "host-proof.json"), JsonSerializer.Serialize(new
+var namedHostProof = new PackedHostProof(namedPlan, first, firstArtifactDirectory,
+    second.ContractVersion, second.ProducerResults.Single().OriginManifestDigest);
+var hostProof = JsonSerializer.SerializeToNode(new
 {
     passed = true, firstFactoryCount, secondFactoryCount, firstProducerRuns = firstProducer.Runs,
     secondProducerRuns = secondProducer.Runs, cleanedApplications = state.Cleaned,
     firstOutcome = first.ProducerResults.Single().Outcome.ToString(), secondOutcome = second.ProducerResults.Single().Outcome.ToString(),
-    claim = second.ClaimKind.ToString(), eligibility = second.Eligibility.ToString(), restoredArtifact = restored, assemblies
-}, new JsonSerializerOptions { WriteIndented = true }));
+    claim = second.ClaimKind.ToString(), eligibility = second.Eligibility.ToString(), restoredArtifact = restored, assemblies,
+}, new JsonSerializerOptions { WriteIndented = true })!.AsObject();
+var namedHostProofJson = JsonNode.Parse(EvidenceCanonicalJson.Serialize(namedHostProof))!.AsObject();
+foreach (var property in namedHostProofJson)
+    hostProof.Add(property.Key, property.Value?.DeepClone());
+await File.WriteAllTextAsync(proofOutputPath,
+    hostProof.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
 static void Check(bool condition, string reason) { if (!condition) throw new InvalidOperationException(reason); }
 static void CheckPreparedRun(bool condition, string assertion, EvidencePreparedRun prepared, EvidenceManifest? manifest = null)

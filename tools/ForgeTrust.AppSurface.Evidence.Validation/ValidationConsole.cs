@@ -21,8 +21,24 @@ internal static class ValidationConsole
     /// <summary>Selects a caller-supplied console, or the process streams, for the rest of the calling asynchronous method.</summary>
     /// <param name="console">The caller-supplied console; null selects the process streams, even inside another command.</param>
     /// <remarks>Call this from an <c>async</c> method, whose return restores the previous selection. Writers are synchronized because producers can run concurrently.</remarks>
-    internal static void Use(IConsole? console) =>
-        Current.Value = console is null ? null : new(TextWriter.Synchronized(console.Output), TextWriter.Synchronized(console.Error));
+    internal static void Use(IConsole? console)
+    {
+        if (console is null)
+        {
+            Current.Value = null;
+            return;
+        }
+
+        Use(console.Output, console.Error);
+    }
+
+    /// <summary>Selects separate writers for the rest of the calling asynchronous method.</summary>
+    /// <param name="output">The writer for normal workflow output.</param>
+    /// <param name="error">The writer for workflow diagnostics.</param>
+    /// <remarks>Use this overload when calling a workflow directly with caller-owned writers. Call from an async method
+    /// so its return restores the previous selection. Both writers are synchronized for concurrent producers.</remarks>
+    internal static void Use(TextWriter output, TextWriter error) =>
+        Current.Value = new(TextWriter.Synchronized(output), TextWriter.Synchronized(error));
 
     private sealed record Streams(TextWriter Out, TextWriter Error);
 }

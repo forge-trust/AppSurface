@@ -306,7 +306,7 @@ internal static class CoverageRunArtifactReader
     [ExcludeFromCodeCoverage(Justification = "Native stat layouts vary by Unix OS and architecture; the platform security lanes exercise their supported layouts.")]
     private static bool UnixHandleIsRegularFile(SafeFileHandle handle)
     {
-        var buffer = Marshal.AllocHGlobal(512);
+        var buffer = Marshal.AllocHGlobal(UnixStatBufferSize);
         try
         {
             if (UnixFStat(handle.DangerousGetHandle().ToInt32(), buffer) != 0)
@@ -314,24 +314,7 @@ internal static class CoverageRunArtifactReader
                 throw new IOException("Unable to inspect collector artifact handle.", new Win32Exception(Marshal.GetLastPInvokeError()));
             }
 
-            uint mode;
-            if (OperatingSystem.IsMacOS())
-            {
-                mode = unchecked((ushort)Marshal.ReadInt16(buffer, 4));
-            }
-            else if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
-            {
-                mode = unchecked((uint)Marshal.ReadInt32(buffer, 24));
-            }
-            else if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
-            {
-                mode = unchecked((uint)Marshal.ReadInt32(buffer, 16));
-            }
-            else
-            {
-                throw new IOException($"Secure artifact inspection is unsupported on {RuntimeInformation.ProcessArchitecture} Linux.");
-            }
-
+            var mode = ReadUnixMode(buffer, OperatingSystem.IsMacOS(), RuntimeInformation.ProcessArchitecture);
             return (mode & 0xF000) == 0x8000;
         }
         finally

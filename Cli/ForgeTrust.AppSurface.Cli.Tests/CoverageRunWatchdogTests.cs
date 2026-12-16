@@ -4,6 +4,7 @@ using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 using CommandException = ForgeTrust.AppSurface.Evidence.Coverage.CoverageExecutionException;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -195,21 +196,32 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
+        var clock = new ManualTimestampProvider();
+        var stallTimeout = TimeSpan.FromMilliseconds(50);
+        const string warning = "Coverage watchdog warning";
         await using var supervisor = new CoverageRunWatchdogSupervisor(
             CoverageRunWatchdogMode.Warn,
             TimeSpan.Zero,
-            TimeSpan.FromMilliseconds(50),
+            stallTimeout,
             CoverageTextWriters.Create(console.Output, console.Error),
-            TimeProvider.System,
+            clock,
             CancellationToken.None);
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/Rearmed.Tests/Rearmed.Tests.csproj");
-        var artifact = Path.Join(output.Path, "coverage-watchdog.json");
+        var artifact = TestPathUtils.PathUnder(output.Path, "coverage-watchdog.json");
 
+        clock.Advance(stallTimeout);
         await WaitForIncidentOrdinalAsync(artifact, 1);
+        await WaitForErrorOccurrencesAsync(console, warning, 1);
         operation.ObserveBytes(1);
+        clock.Advance(stallTimeout);
         await WaitForIncidentOrdinalAsync(artifact, 2);
+        await WaitForErrorOccurrencesAsync(console, warning, 2);
 
+        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(artifact));
+        Assert.Equal(2, document.RootElement.GetProperty("incidentOrdinal").GetInt32());
+        Assert.Equal(1L, document.RootElement.GetProperty("primary").GetProperty("outputBytes").GetInt64());
+        Assert.Equal(2, CountOccurrences(console.ReadErrorString(), warning));
         Assert.False(supervisor.CancellationToken.IsCancellationRequested);
     }
 
@@ -893,6 +905,9 @@ public sealed class CoverageRunWatchdogTests
         await output.FirstWriteStarted.WaitAsync(TimeSpan.FromSeconds(2));
 
         await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(TimeSpan.FromSeconds(1));
+        // The fallback's bounded wait can return while its write is still scheduled.
+        // Keep stdout blocked until the error stream confirms that the fallback wrote.
+        await error.FirstWriteCompleted.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(1, error.WriteCount);
         Assert.Contains("critical-error", error.ReadString(), StringComparison.Ordinal);
@@ -900,6 +915,7 @@ public sealed class CoverageRunWatchdogTests
         output.ReleaseFirstWrite();
         await blocked;
         await sink.WriteOutputAsync("queue-drained").WaitAsync(TimeSpan.FromSeconds(1));
+        await output.SecondWriteCompleted.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(1, error.WriteCount);
         Assert.Equal(1, CountOccurrences(error.ReadString(), "critical-error"));
@@ -1447,11 +1463,14 @@ public sealed class CoverageRunWatchdogTests
         private readonly MemoryStream _capture = new();
         private readonly TaskCompletionSource _firstWriteStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _releaseFirstWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _firstWriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _secondWriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _sync = new();
         private int _writeCount;
 
         public Task FirstWriteStarted => _firstWriteStarted.Task;
+
+        public Task FirstWriteCompleted => _firstWriteCompleted.Task;
 
         public Task SecondWriteCompleted => _secondWriteCompleted.Task;
 
@@ -1508,7 +1527,11 @@ public sealed class CoverageRunWatchdogTests
                 _capture.Write(buffer.Span);
             }
 
-            if (ordinal == 2)
+            if (ordinal == 1)
+            {
+                _firstWriteCompleted.TrySetResult();
+            }
+            else if (ordinal == 2)
             {
                 _secondWriteCompleted.TrySetResult();
             }

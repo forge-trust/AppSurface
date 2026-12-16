@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 
@@ -20,6 +21,23 @@ public sealed class EvidenceReusePackageProofTests
     private const int MaximumCliReportBytes = 16 * 1024 * 1024;
     private const string CliCoverageGate =
         """{"passed":true,"tolerancePercent":0,"thresholds":{"line":95,"branch":85},"effectiveThresholds":{"line":95,"branch":85}}""";
+
+    [Fact]
+    public void PinSdkVersionDisablesRollForwardAndKeepsTheOtherSettings()
+    {
+        var (version, pinned) = EvidenceReusePackageProof.PinSdkVersion(
+            """{"sdk":{"version":"10.0.402","rollForward":"latestFeature","allowPrerelease":false}}""");
+
+        Assert.Equal("10.0.402", version);
+        Assert.Equal("""{"sdk":{"version":"10.0.402","rollForward":"disable","allowPrerelease":false}}""", pinned);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"sdk":{"rollForward":"latestFeature"}}""")]
+    public void PinSdkVersionRejectsAConfigurationWithoutAVersion(string configuration) =>
+        Assert.Throws<InvalidDataException>(() => EvidenceReusePackageProof.PinSdkVersion(configuration));
 
     [Fact]
     public async Task CandidateArchiveCaptureKeepsTheValidatedBytesAfterTheSourceChanges()
@@ -149,6 +167,55 @@ public sealed class EvidenceReusePackageProofTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => EvidenceReusePackageProof.RunAsync(fixture.Root,
             Version, output, Path.Join(fixture.Root, "not-used-dotnet"), Commit, cancellation.Token));
         Assert.False(Directory.Exists(output));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("path", "prepared-named-plan-gate")]
+    [InlineData("wrong-profile", "prepared-named-plan-gate")]
+    [InlineData("observation", "prepared-named-plan-gate")]
+    [InlineData("wrong-version", "prepared-cross-selection-reuse")]
+    [InlineData("wrong-origin", "prepared-cross-selection-reuse")]
+    [InlineData("wrong-bytes", "prepared-named-retained-artifact")]
+    [InlineData("wrong-layout", "prepared-named-retained-artifact")]
+    [InlineData("null-layout", "prepared-named-retained-artifact")]
+    public async Task PackedNamedHostProofRequiresItsClaimArtifactAndCrossSelectionReceipt(string? variation, string? error)
+    {
+        using var scratch = new ProofScratch();
+        var custodyPath = EvidenceReuseOutput.GetCustodyComponents("http");
+        var report = TestPathUtils.PathUnder(scratch.Root, ["first", .. custodyPath, "reports"]);
+        Directory.CreateDirectory(report);
+        var bytes = "good"u8.ToArray();
+        File.WriteAllBytes(TestPathUtils.PathUnder(report, "result.txt"), variation == "wrong-bytes" ? "fail"u8.ToArray() : bytes);
+
+        var profile = new EvidenceProfile(variation == "wrong-profile" ? "other" : "local", EvidenceProfileScope.Targeted, [],
+            [new EvidenceProducerDeclaration("http", "custom", "1", [], ["ok"],
+                [new EvidenceArtifactSlot("report", "reports", "text/plain", true, 32)], 30)],
+            [new EvidenceObligation("web", "http", "exercise readiness", ["http"], "ok")]);
+        var policy = new EvidencePolicy("packed", "1", profile.Id, [profile], []);
+        var planner = new EvidencePlanner();
+        var plan = variation == "path" ? planner.Resolve(policy, [new NormalizedDiffPath("input.txt")])
+            : planner.ResolveProfile(policy, profile.Id);
+        var artifact = new EvidenceArtifactResult("report", "reports/result.txt", "text/plain", bytes.Length, EvidenceDigest.Sha256(bytes));
+        var manifest = EvidenceManifestBuilder.Build(plan, [new EvidenceProducerResult("http", EvidenceProducerOutcome.Passed, ["ok"], Artifacts: [artifact])],
+            observationOnly: variation == "observation");
+        var namedHostProof = new PackedHostProof(plan, manifest, variation switch
+        {
+            "wrong-layout" => "../outside",
+            "null-layout" => null,
+            _ => string.Join('/', custodyPath),
+        }, variation == "wrong-version" ? "1.2" : "1.1",
+            variation == "wrong-origin" ? new string('a', 64) : manifest.ManifestDigest);
+        using var proof = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(namedHostProof));
+        if (error is null)
+        {
+            await EvidenceReusePackageProof.VerifyNamedHostRunAsync(proof.RootElement, scratch.Root, CancellationToken.None);
+            return;
+        }
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            EvidenceReusePackageProof.VerifyNamedHostRunAsync(proof.RootElement, scratch.Root, CancellationToken.None));
+        Assert.Equal("Native validation contract failed: packed-reuse/" + error, exception.Message);
     }
 
     [Fact]
@@ -395,8 +462,10 @@ public sealed class EvidenceReusePackageProofTests
             var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
             var repositoryGlobalJson = await File.ReadAllTextAsync(Path.Join(repository, "global.json"), deadline.Token);
             var proofGlobalJson = await File.ReadAllTextAsync(globalJsonPath, deadline.Token);
-            Assert.Equal(repositoryGlobalJson, proofGlobalJson);
+            using var repositoryPin = JsonDocument.Parse(repositoryGlobalJson);
             using var globalJson = JsonDocument.Parse(proofGlobalJson);
+            Assert.Equal(repositoryPin.RootElement.GetProperty("sdk").GetProperty("version").GetString(),
+                globalJson.RootElement.GetProperty("sdk").GetProperty("version").GetString());
             Assert.Equal("disable", globalJson.RootElement.GetProperty("sdk").GetProperty("rollForward").GetString());
             Assert.False(globalJson.RootElement.GetProperty("sdk").GetProperty("allowPrerelease").GetBoolean());
 
@@ -819,17 +888,23 @@ public sealed class EvidenceReusePackageProofTests
             var (admitted, _) = await EvidenceReusePackageAdmission.InspectFeedAsync(fixture.Root, Version, Commit);
             Assert.Equal(7, admitted.Count);
             using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            var dotnet = TestDotnetHost.ResolveExisting();
+            // CI installs the exact pin. A contributor host may hold only a newer .NET 10 SDK, which the proof must
+            // reject at its SDK query instead of rolling forward to tool installation.
+            var hasPinnedSdk = TestSdkSelection.HasPinnedSdk(dotnet);
+            var failedStage = hasPinnedSdk ? "tool-install" : "sdk";
 
             var result = await EvidenceReusePackageProof.RunAsync(fixture.Root, Version, output,
-                TestDotnetHost.ResolveExisting(), Commit, deadline.Token);
+                dotnet, Commit, deadline.Token);
 
             Assert.Equal(1, result);
             using var proof = JsonDocument.Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output, "proof.json")));
             Assert.False(proof.RootElement.GetProperty("passed").GetBoolean());
-            Assert.Equal("tool-install", proof.RootElement.GetProperty("stage").GetString());
-            Assert.Equal("Native validation contract failed: packed-reuse/stage-tool-install",
+            Assert.Equal(hasPinnedSdk ? "tool-install" : "admission", proof.RootElement.GetProperty("stage").GetString());
+            Assert.Equal($"Native validation contract failed: packed-reuse/stage-{failedStage}",
                 proof.RootElement.GetProperty("contract").GetString());
-            Assert.True(File.Exists(TestPathUtils.PathUnder(output, "tool-install.log")));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(output, $"{failedStage}.log")));
+            Assert.Equal(hasPinnedSdk, File.Exists(TestPathUtils.PathUnder(output, "tool-install.log")));
             Assert.False(Directory.Exists(TestPathUtils.PathUnder(output, "host-app")));
             Assert.False(Directory.Exists(TestPathUtils.PathUnder(output, "cli-inputs")));
             foreach (var package in admitted.Values)
@@ -1232,6 +1307,40 @@ public sealed class EvidenceReusePackageProofTests
     }
 
     private sealed record ProgressRecord(string Boundary, int? ExitCode);
+
+    [Theory]
+    [InlineData(true, 0L)]
+    [InlineData(false, 0L)]
+    [InlineData(false, TimeSpan.TicksPerMillisecond - 1)]
+    [InlineData(false, 1 - TimeSpan.TicksPerMillisecond)]
+    public async Task ZeroMillisecondStageDeadlineLeavesThePreviousTranscriptAndDoesNotLaunch(
+        bool hasLogPath, long timeoutTicks)
+    {
+        using var fixture = new ProofScratch();
+        var logPath = TestPathUtils.PathUnder(fixture.Root, "sdk.log");
+        await File.WriteAllTextAsync(logPath, "previous transcript");
+        var start = PackedProofProcess.CreateStartInfo(
+            TestPathUtils.PathUnder(fixture.Root, "missing-dotnet"), ["--version"], fixture.Root);
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PackedProofProcess.RunAsync(
+            "sdk", start, hasLogPath ? logPath : string.Empty, CancellationToken.None, TimeSpan.FromTicks(timeoutTicks)));
+
+        Assert.True(failure.CancellationToken.IsCancellationRequested);
+        Assert.Equal("previous transcript", await File.ReadAllTextAsync(logPath));
+    }
+
+    [Fact]
+    public async Task AlreadyCancelledStageCancelsBeforeAccessingTheLog()
+    {
+        using var fixture = new ProofScratch();
+        var start = PackedProofProcess.CreateStartInfo(
+            TestPathUtils.PathUnder(fixture.Root, "missing-dotnet"), ["--version"], fixture.Root);
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PackedProofProcess.RunAsync(
+            "sdk", start, string.Empty, new CancellationToken(canceled: true)));
+
+        Assert.True(failure.CancellationToken.IsCancellationRequested);
+    }
 
     [Fact]
     public async Task NonzeroProbeExitIsReturnedWhenFinalStageLogCannotBeWritten()

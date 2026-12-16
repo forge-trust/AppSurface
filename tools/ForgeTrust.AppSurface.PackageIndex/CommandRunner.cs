@@ -101,7 +101,10 @@ internal sealed class ProcessCommandRunner : ICommandRunner
         {
             foreach (var (key, value) in request.Environment)
             {
-                startInfo.Environment[key] = value;
+                if (value is null)
+                    startInfo.Environment.Remove(key);
+                else
+                    startInfo.Environment[key] = value;
             }
         }
 

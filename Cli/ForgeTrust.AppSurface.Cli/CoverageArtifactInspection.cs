@@ -320,11 +320,9 @@ internal static class CoverageArtifactInspector
         nint buffer = 0;
         try
         {
-            buffer = Marshal.AllocHGlobal(512);
+            buffer = Marshal.AllocHGlobal(CoverageFileSystemInterop.UnixStatBufferSize);
             if (calls.UnixStat(descriptor, buffer) != 0) throw new IOException("Unable to inspect candidate handle.");
-            var mode = calls.IsMacOS
-                ? unchecked((ushort)Marshal.ReadInt16(buffer, 4))
-                : unchecked((uint)Marshal.ReadInt32(buffer, calls.Architecture == Architecture.X64 ? 24 : 16));
+            var mode = CoverageFileSystemInterop.ReadUnixMode(buffer, calls.IsMacOS, calls.Architecture);
             if ((mode & 0xF000) != 0x8000) return false;
             length = Marshal.ReadInt64(buffer, calls.IsMacOS ? 96 : 48);
             if (length < 0) return false;

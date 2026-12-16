@@ -70,8 +70,12 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.PathPolicySemanticRuleTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryGitChangesTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryPathPolicyTests",
-        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceOutputTests",
-        "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceWorkflowTests",
+        $"FullyQualifiedName~{typeof(LocalEvidenceFingerprintEdgeTests).FullName}",
+        $"FullyQualifiedName~{typeof(LocalEvidenceOutputTests).FullName}",
+        $"FullyQualifiedName~{typeof(LocalEvidenceReuseDiagnosticsTests).FullName}",
+        $"FullyQualifiedName~{typeof(LocalEvidenceReuseTests).FullName}",
+        $"FullyQualifiedName~{typeof(LocalEvidenceSdkIdentityTests).FullName}",
+        $"FullyQualifiedName~{typeof(LocalEvidenceWorkflowTests).FullName}",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.EvidenceCommandRunnerTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowContractTests",
         "FullyQualifiedName~ForgeTrust.AppSurface.Aspire.Tests.RepositoryEvidenceWorkflowTests",
@@ -143,7 +147,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var sdk = global.RootElement.GetProperty("sdk");
         var pinnedSdk = sdk.GetProperty("version").GetString();
         Assert.Equal("10.0.402", pinnedSdk);
-        Assert.Equal("disable", sdk.GetProperty("rollForward").GetString());
+        // Local builds may use a newer .NET 10 SDK; each worker below still installs only the exact version.
+        Assert.Equal("latestFeature", sdk.GetProperty("rollForward").GetString());
         Assert.False(sdk.GetProperty("allowPrerelease").GetBoolean());
 
         var setups = 0;
@@ -1362,7 +1367,6 @@ public sealed class RepositoryEvidenceWorkflowContractTests
 
         var diagnostics = FindStep(steps, "Upload package validation diagnostics");
         var diagnosticPaths = diagnostics["with"].AsMapping()["path"].AsScalar();
-        Assert.Contains("${{ runner.temp }}/package-evidence-*/package-checks/artifacts/durable-template-consumer-proof.json", diagnosticPaths);
         Assert.DoesNotContain("${{ runner.temp }}/package-evidence-*/package-checks/**", diagnosticPaths);
         Assert.DoesNotContain("${{ runner.temp }}/package-evidence-*/package-checks/artifacts/**", diagnosticPaths);
         Assert.DoesNotContain("nuget-packages", diagnosticPaths);

@@ -22,6 +22,7 @@
     <EmbeddedResource Include="../../tests/config-key-compatibility/baseline-commit.txt"
                       LogicalName="ForgeTrust.AppSurface.Evidence.Validation.ConfigBaselineCommit.txt" />
     <Compile Remove="fixtures/**/*.cs" />
+    <Compile Include="fixtures/packed-host/PackedHostProof.cs" />
     <None Include="fixtures/**/*" Exclude="fixtures/**/bin/**;fixtures/**/obj/**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

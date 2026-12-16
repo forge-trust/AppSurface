@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/NamedProfile.Library/NamedProfile.Library.csproj" />
+  <Project Path="tests/NamedProfile.Tests/NamedProfile.Tests.csproj" />
+</Solution>
