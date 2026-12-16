@@ -3,22 +3,78 @@ using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 using Microsoft.Build.Framework;
 using Microsoft.CodeAnalysis;
+using static ForgeTrust.AppSurface.Evidence.Validation.PathPolicyProjectGraph;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 internal static partial class PathPolicyCompilation
 {
+    /// <summary>Partitions the selected owners before any compiler build can change the snapshot.</summary>
+    /// <param name="IndividualFirst">Ordered captures that must finish before nested projects write generated sources.</param>
+    /// <param name="BatchCandidates">Remaining owners, still subject to batch compatibility checks and individual fallback.</param>
+    private sealed record ProjectCapturePlan(
+        IReadOnlyList<ProjectSelection> IndividualFirst, IReadOnlyList<ProjectSelection> BatchCandidates);
+
+    /// <summary>Orders captures whose default source globs could pick up a nested project's generated attributes.</summary>
+    /// <returns>Both parts of the schedule. Unselected projects build through their actual consumers.</returns>
+    private static ProjectCapturePlan PlanProjectCaptures(IReadOnlyList<ProjectSelection> selections,
+        PathPolicyProjectGraph graph, CancellationToken cancellationToken)
+    {
+        var individualFirst = new List<ProjectSelection>();
+        while (selections.Count > 0)
+        {
+            var owners = selections.Select(item => item.ProjectPath).ToArray();
+            var projects = graph.FindDependencies(owners, cancellationToken);
+            projects.UnionWith(owners);
+            var byDirectory = projects.ToLookup(project => Path.GetDirectoryName(project)!, PathComparer);
+            var enclosing = new HashSet<string>(PathComparer);
+            var nested = new HashSet<string>(PathComparer);
+            foreach (var project in projects)
+            {
+                var directory = Path.GetDirectoryName(project)!;
+                while (Path.GetDirectoryName(directory) is { } parent)
+                {
+                    if (byDirectory.Contains(parent))
+                    {
+                        enclosing.UnionWith(byDirectory[parent]);
+                        nested.Add(project);
+                    }
+                    directory = parent;
+                }
+            }
+            if (enclosing.Count == 0)
+                break;
+
+            // A selected caller can build either side of an overlap through a reference.
+            // Finish callers that only build enclosing projects first, then reconsider the rest.
+            graph.ExpandConsumers(enclosing, cancellationToken);
+            graph.ExpandConsumers(nested, cancellationToken);
+            var first = selections.Where(item => enclosing.Contains(item.ProjectPath) && !nested.Contains(item.ProjectPath)).ToArray();
+            if (first.Length == 0)
+            {
+                // One SDK build can require both projects. Keep its reference order intact.
+                first = selections.Where(item => enclosing.Contains(item.ProjectPath))
+                    .OrderBy(item => Path.GetDirectoryName(item.ProjectPath), PathComparer).ToArray();
+            }
+            individualFirst.AddRange(first);
+            selections = selections.Except(first).ToArray();
+        }
+
+        return new(individualFirst, selections);
+    }
+
     // A traversal build lets MSBuild schedule shared project references once. Each selected
     // project returns the arguments from its own Build, including targets that run after Build.
     private static async Task LoadProjectBatchesAsync(CompilerWorkspace workspace, IReadOnlyList<ProjectSelection> selections,
-        IReadOnlyDictionary<string, ProjectInventory> inventories,
+        PathPolicyProjectGraph graph,
         Dictionary<(string Project, string Framework), LoadedProjectContext> loaded, CancellationToken cancellationToken)
     {
         // Debug and Release can be building concurrently on the same runner.
         var nodes = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
-        foreach (var (settings, group) in SelectCompatibleBatches(workspace, selections, inventories, cancellationToken))
+        foreach (var (settings, group) in SelectCompatibleBatches(workspace, selections, graph, cancellationToken))
         {
-            var dependencies = FindDependencies(group, inventories, cancellationToken).Where(inventories.ContainsKey).ToArray();
+            var dependencies = graph.FindDependencies(group.Select(item => item.ProjectPath), cancellationToken)
+                .Where(graph.Projects.ContainsKey).ToArray();
             var request = new PathPolicyBatchRequest(settings, dependencies);
             var (directory, driver, targets) = await WriteBatchBuildFilesAsync(workspace.ScratchRoot, group, request, cancellationToken)
                 .ConfigureAwait(false);
@@ -40,14 +96,14 @@ internal static partial class PathPolicyCompilation
     /// <summary>Groups compatible owners, leaving singletons and custom dependency graphs to individual capture.</summary>
     private static IEnumerable<(PathPolicyBuildSettings Settings, ProjectSelection[] Projects)> SelectCompatibleBatches(
         CompilerWorkspace workspace, IReadOnlyList<ProjectSelection> selections,
-        IReadOnlyDictionary<string, ProjectInventory> inventories, CancellationToken cancellationToken)
+        PathPolicyProjectGraph graph, CancellationToken cancellationToken)
     {
         // The capture import is a global property. Keep it out of the entire build graph
         // of any owner that relies on its own import or has a nonstandard build context.
-        var individual = inventories.Values.Where(item => !item.CanBatch
+        var individual = graph.Projects.Values.Where(item => !item.CanBatch
                 || PathPolicyFixtureFeed.GetPackageFamily(RelativePath(workspace.SnapshotRoot, item.ProjectPath)) is not null)
             .Select(item => item.ProjectPath).ToHashSet(PathComparer);
-        ExpandReferencingProjects(inventories.Values, individual, cancellationToken);
+        graph.ExpandConsumers(individual, cancellationToken);
         var groups = selections.Where(item => !individual.Contains(item.ProjectPath))
             .GroupBy(item => PathPolicyBuildSettings.ForCapture(item.ProjectPath, item.Owner.EntryPath,
                 workspace.Configuration, item.TargetFramework));
@@ -58,7 +114,7 @@ internal static partial class PathPolicyCompilation
             var remaining = group.ToArray();
             while (remaining.Length > 1)
             {
-                var dependencies = FindDependencies(remaining, inventories, cancellationToken);
+                var dependencies = graph.FindDependencies(remaining.Select(item => item.ProjectPath), cancellationToken);
                 var roots = remaining.Where(item => !dependencies.Contains(item.ProjectPath)).ToArray();
                 if (roots.Length == 0)
                     break; // Leave cycles to the SDK's individual build diagnostics.
@@ -67,24 +123,6 @@ internal static partial class PathPolicyCompilation
                 remaining = remaining.Where(item => dependencies.Contains(item.ProjectPath)).ToArray();
             }
         }
-    }
-
-    // Walk through unselected projects too. A selected dependency can be several references away.
-    private static HashSet<string> FindDependencies(IEnumerable<ProjectSelection> selections,
-        IReadOnlyDictionary<string, ProjectInventory> inventories, CancellationToken cancellationToken)
-    {
-        var dependencies = new HashSet<string>(PathComparer);
-        var pending = new Queue<string>(selections.Select(item => item.ProjectPath));
-        while (pending.TryDequeue(out var path))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!inventories.TryGetValue(path, out var inventory))
-                continue;
-            foreach (var reference in inventory.Contexts.SelectMany(context => context.ProjectReferences))
-                if (dependencies.Add(reference))
-                    pending.Enqueue(reference);
-        }
-        return dependencies;
     }
 
     /// <summary>Writes a traversal driver for independent owners and a capture import that preserves native reference negotiation.</summary>

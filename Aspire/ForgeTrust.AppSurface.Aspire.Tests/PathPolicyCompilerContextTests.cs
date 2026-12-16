@@ -553,6 +553,59 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public void ProjectGraph_TraversesBothDirectionsAcrossFrameworksAndCycles()
+    {
+        using var scratch = new ScratchDirectory();
+        var app = TestPathUtils.PathUnder(scratch.Root, "App.csproj");
+        var bridge = TestPathUtils.PathUnder(scratch.Root, "Bridge.csproj");
+        var library = TestPathUtils.PathUnder(scratch.Root, "Library.csproj");
+        var external = TestPathUtils.PathUnder(scratch.Root, "External.csproj");
+        var graph = new PathPolicyProjectGraph([
+            new(app, false, [
+                new("net10.0", [], [bridge]),
+                new("net9.0", [], [bridge, external]),
+            ]),
+            new(bridge, true, [new("net10.0", [], [library])]),
+            new(library, true, [new("net10.0", [], [bridge])]),
+        ]);
+
+        // Only a path reached through a reference can disqualify an owner from being a batch root.
+        var dependencies = graph.FindDependencies([app], CancellationToken.None);
+        Assert.Equal([bridge, external, library], dependencies.Order(StringComparer.Ordinal));
+        var cycle = graph.FindDependencies([bridge], CancellationToken.None);
+        Assert.Equal([bridge, library], cycle.Order(StringComparer.Ordinal));
+
+        var consumers = new HashSet<string>(PathPolicyProjectGraph.PathComparer) { library };
+        graph.ExpandConsumers(consumers, CancellationToken.None);
+        Assert.Equal([app, bridge, library], consumers.Order(StringComparer.Ordinal));
+        Assert.False(graph.Projects.ContainsKey(external));
+        var externalConsumers = new HashSet<string>(PathPolicyProjectGraph.PathComparer) { external };
+        graph.ExpandConsumers(externalConsumers, CancellationToken.None);
+        Assert.Equal([app, external], externalConsumers.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void ProjectGraph_UsesPlatformPathIdentityAndHonorsCancellation()
+    {
+        using var scratch = new ScratchDirectory();
+        var app = TestPathUtils.PathUnder(scratch.Root, "App.csproj");
+        var alternateCase = TestPathUtils.PathUnder(scratch.Root, "app.csproj");
+        var library = TestPathUtils.PathUnder(scratch.Root, "Library.csproj");
+        var graph = new PathPolicyProjectGraph([new(app, true, [new("net10.0", [], [library])])]);
+
+        Assert.Equal(OperatingSystem.IsWindows(), graph.Projects.ContainsKey(alternateCase));
+        Assert.Equal(OperatingSystem.IsWindows(),
+            graph.FindDependencies([alternateCase], CancellationToken.None).Contains(library));
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() => graph.FindDependencies([app], cancelled.Token));
+        var consumers = new HashSet<string>(PathPolicyProjectGraph.PathComparer) { library };
+        Assert.Throws<OperationCanceledException>(() => graph.ExpandConsumers(consumers, cancelled.Token));
+        Assert.Equal(library, Assert.Single(consumers));
+    }
+
+    [Fact]
     public void ReconcileReferences_UsesPlatformPathIdentityAndKeepsInnerBuildsSeparate()
     {
         using var scratch = new ScratchDirectory();
@@ -1103,6 +1156,128 @@ public sealed class PathPolicyCompilerContextTests
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
         Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 2, Individual: 0, ForcedCaptures: 0),
             ReadPathPolicyStages(compilerScratch));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoadAsync_CapturesParentBeforeNestedBuildOutputsEnterItsCompileGlob(bool individualParent)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string parent = "src/Parent.csproj";
+        const string child = "src/nested/Child.csproj";
+        const string source = "src/nested/Shared.cs";
+        WriteFile(snapshot, parent, MinimalSdkProject);
+        WriteFile(snapshot, child, MinimalSdkProject);
+        WriteFile(snapshot, source, "public class Shared { }");
+        WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Other/Other.cs", "public class Other { }");
+        // Force the parent down the individual path while the child and Other can still batch.
+        if (individualParent)
+            WriteFile(snapshot, "src/MSBuild.rsp", "-p:DefineConstants=PARENT");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [source, "Other/Other.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal([parent, child], contexts.Where(context => context.Path == source)
+            .Select(context => context.Owner.EntryPath));
+        var stages = ReadPathPolicyStages(compilerScratch);
+        Assert.Equal(1, stages.Individual);
+        Assert.Equal(1, stages.Batches);
+    }
+
+    [Fact]
+    public async Task LoadAsync_CapturesParentBeforeABatchBuildsAnUnselectedNestedDependency()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "src/Parent.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/Parent.cs", "public class Parent { }");
+        WriteFile(snapshot, "src/MSBuild.rsp", "-p:DefineConstants=PARENT");
+        WriteFile(snapshot, "src/nested/Child.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/nested/Child.cs", "public class Child { }");
+        WriteFile(snapshot, "Bridge/Bridge.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><ProjectReference Include="../src/nested/Child.csproj" /></ItemGroup>
+            </Project>
+            """);
+        foreach (var name in new[] { "First", "Second" })
+        {
+            WriteFile(snapshot, $"{name}/{name}.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../Bridge/Bridge.csproj" /></ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Client.cs", $"public class {name} : Child {{ }}");
+        }
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot,
+            ["src/Parent.cs", "First/Client.cs", "Second/Client.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["First", "Second", "Parent"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(1, ReadPathPolicyStages(compilerScratch).Batches);
+    }
+
+    [Fact]
+    public async Task LoadAsync_BuildsAnUnselectedParentDependencyBeforeItsNestedProject()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "src/Parent.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/Parent.cs", "public class Parent { }");
+        WriteFile(snapshot, "src/nested/Child.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/nested/Child.cs", "public class Child { }");
+        WriteFile(snapshot, "Consumer/Consumer.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><ProjectReference Include="../src/Parent.csproj" /></ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Consumer/Consumer.cs", "public class Consumer : Parent { }");
+        WriteFile(snapshot, "Consumer/MSBuild.rsp", "-p:DefineConstants=CONSUMER");
+        WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Other/Other.cs", "public class Other { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["Consumer/Consumer.cs", "Other/Other.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            expandOwners: ["src/nested/Child.csproj"]);
+
+        Assert.Equal(["Consumer", "Other", "Child"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(1, ReadPathPolicyStages(compilerScratch).Batches);
+    }
+
+    [Fact]
+    public async Task LoadAsync_PreservesTheSdkBuildWhenTheParentReferencesItsNestedProject()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "src/Parent.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup>
+                <Compile Remove="nested/**/*.cs" />
+                <ProjectReference Include="nested/Child.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "src/Parent.cs", "public class Parent : Child { }");
+        WriteFile(snapshot, "src/nested/Child.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/nested/Child.cs", "public class Child { }");
+
+        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, ["src/Parent.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Equal("Parent", GetDeclaredTypeName(context));
+        Assert.DoesNotContain(context.Model.Compilation.GetDiagnostics(),
+            item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
     }
 
     [Fact]

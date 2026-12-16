@@ -5,6 +5,7 @@ using ForgeTrust.AppSurface.Core;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Text;
+using static ForgeTrust.AppSurface.Evidence.Validation.PathPolicyProjectGraph;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -14,11 +15,6 @@ internal static partial class PathPolicyCompilation
     private const string DefaultConfiguration = "Release";
     private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CompilationTimeout = TimeSpan.FromMinutes(5);
-
-    /// <summary>Compares absolute SDK paths during inventory and capture. Git paths remain ordinal.</summary>
-    internal static StringComparer PathComparer { get; } = OperatingSystem.IsWindows()
-        ? StringComparer.OrdinalIgnoreCase
-        : StringComparer.Ordinal;
 
     /// <summary>Loads contexts for requested sources and every source owned by an explicitly expanded project or script.</summary>
     /// <param name="snapshotRoot">The root of an isolated Git tree.</param>
@@ -68,14 +64,14 @@ internal static partial class PathPolicyCompilation
         var projectPaths = requested.Length > 0 || expandedProjectPaths.Count > 0
             ? EnumerateFiles(snapshotRoot, "*.csproj").ToArray()
             : [];
-        var inventories = await EvaluateProjectsAsync(workspace, projectPaths, cancellationToken)
+        var graph = await EvaluateProjectsAsync(workspace, projectPaths, cancellationToken)
             .ConfigureAwait(false);
 
         var requestedByFullPath = requested.ToDictionary(path => path.FullPath, path => path.RelativePath, PathComparer);
         var lateSources = lateSourceCandidates is null ? requested
             : NormalizePaths(snapshotRoot, lateSourceCandidates, "late source candidate");
-        ExpandReferencingProjects(inventories.Values, expandedProjectPaths, cancellationToken);
-        var projectSelections = SelectProjectContexts(inventories.Values, requestedByFullPath, expandedProjectPaths, workspace);
+        graph.ExpandConsumers(expandedProjectPaths, cancellationToken);
+        var projectSelections = SelectProjectContexts(graph.Projects.Values, requestedByFullPath, expandedProjectPaths, workspace);
 
         var expandedSourcePaths = expanded
             .Where(path => path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -104,7 +100,11 @@ internal static partial class PathPolicyCompilation
         var result = new Dictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext>();
         var loadedProjects = new Dictionary<(string Project, string Framework), LoadedProjectContext>();
 
-        await LoadProjectBatchesAsync(workspace, projectSelections, inventories, loadedProjects, cancellationToken)
+        var plan = PlanProjectCaptures(projectSelections, graph, cancellationToken);
+        foreach (var selection in plan.IndividualFirst)
+            await GetProjectContextAsync(selection.ProjectPath, selection.TargetFramework).ConfigureAwait(false);
+
+        await LoadProjectBatchesAsync(workspace, plan.BatchCandidates, graph, loadedProjects, cancellationToken)
             .ConfigureAwait(false);
         foreach (var selection in projectSelections.OrderBy(item => item.Owner.ToString(), StringComparer.Ordinal))
         {
@@ -123,9 +123,9 @@ internal static partial class PathPolicyCompilation
             AddOwnedContexts(selected, loaded, result, isExpanded);
         }
 
-        await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, inventories, scratch,
+        await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, graph.Projects, scratch,
             GetProjectContextAsync, result, cancellationToken).ConfigureAwait(false);
-        await AddNearestProjectFallbackContextsAsync(snapshotRoot, lateSources, inventories,
+        await AddNearestProjectFallbackContextsAsync(snapshotRoot, lateSources, graph.Projects,
             GetProjectContextAsync, result, cancellationToken).ConfigureAwait(false);
 
         return result.Values
@@ -192,11 +192,11 @@ internal static partial class PathPolicyCompilation
     private static bool IsGeneratedDirectory(string name)
         => name is ".git" or "bin" or "obj" or "node_modules" or "artifacts" or "TestResults";
 
-    private static async Task<IReadOnlyDictionary<string, ProjectInventory>> EvaluateProjectsAsync(CompilerWorkspace workspace,
+    private static async Task<PathPolicyProjectGraph> EvaluateProjectsAsync(CompilerWorkspace workspace,
         IReadOnlyCollection<string> projectPaths, CancellationToken cancellationToken)
     {
         var shared = new List<string>();
-        var result = new Dictionary<string, ProjectInventory>(PathComparer);
+        var inventories = new List<ProjectInventory>(projectPaths.Count);
         var directoryResponses = new Dictionary<string, bool>(PathComparer);
         foreach (var project in projectPaths)
         {
@@ -204,18 +204,14 @@ internal static partial class PathPolicyCompilation
             var directory = Path.GetDirectoryName(project)!;
             if (HasDirectoryResponseFile(directory)
                 || File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile)))
-                result.Add(project, await EvaluateResponseFileProjectAsync(workspace, project, cancellationToken).ConfigureAwait(false));
+                inventories.Add(await EvaluateResponseFileProjectAsync(workspace, project, cancellationToken).ConfigureAwait(false));
             else
                 shared.Add(project);
         }
 
         if (shared.Count > 0)
-        {
-            var inventories = await EvaluateSharedProjectsAsync(workspace, shared, cancellationToken).ConfigureAwait(false);
-            foreach (var inventory in inventories)
-                result.Add(inventory.ProjectPath, inventory);
-        }
-        return result;
+            inventories.AddRange(await EvaluateSharedProjectsAsync(workspace, shared, cancellationToken).ConfigureAwait(false));
+        return new PathPolicyProjectGraph(inventories);
 
         // The SDK searches beyond the snapshot. Probe each shared ancestor once per inventory.
         bool HasDirectoryResponseFile(string? directory)
@@ -690,30 +686,6 @@ internal static partial class PathPolicyCompilation
         }
 
         return selections;
-    }
-
-    /// <summary>Adds all direct and transitive consumers of the given absolute project paths to the set in place.</summary>
-    /// <param name="inventories">The evaluated graph for the current discovery or restored build.</param>
-    /// <param name="expanded">Initial paths and the resulting closure, compared with <see cref="PathComparer"/>.</param>
-    /// <param name="cancellationToken">Cancels traversal between projects.</param>
-    internal static void ExpandReferencingProjects(IEnumerable<ProjectInventory> inventories,
-        HashSet<string> expanded, CancellationToken cancellationToken)
-    {
-        if (expanded.Count == 0)
-            return;
-
-        var referencingProjects = inventories
-            .SelectMany(project => project.Contexts.SelectMany(context => context.ProjectReferences)
-                .Distinct(PathComparer).Select(reference => (Reference: reference, Project: project.ProjectPath)))
-            .ToLookup(edge => edge.Reference, edge => edge.Project, PathComparer);
-        var pending = new Queue<string>(expanded);
-        while (pending.TryDequeue(out var project))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            foreach (var referencingProject in referencingProjects[project])
-                if (expanded.Add(referencingProject))
-                    pending.Enqueue(referencingProject);
-        }
     }
 
     private static string[] EnumerateFileBasedEntries(string root, CancellationToken cancellationToken)

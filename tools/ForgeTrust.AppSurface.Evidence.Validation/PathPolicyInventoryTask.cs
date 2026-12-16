@@ -24,7 +24,7 @@ internal sealed record ProjectEvaluationContext(string TargetFramework, string[]
     /// <returns>The explicit framework's sources and references, including initial dependencies only for single-target builds.</returns>
     internal ProjectEvaluationContext ReconcileReferences(IEnumerable<string> initialReferences, bool singleTarget) =>
         singleTarget
-            ? this with { ProjectReferences = ProjectReferences.Union(initialReferences, PathPolicyCompilation.PathComparer).ToArray() }
+            ? this with { ProjectReferences = ProjectReferences.Union(initialReferences, PathPolicyProjectGraph.PathComparer).ToArray() }
             : this;
 }
 
@@ -225,19 +225,19 @@ public sealed class PathPolicyBatchFilterTask : ITask
     public bool Execute()
     {
         var request = JsonSerializer.Deserialize<PathPolicyBatchRequest>(File.ReadAllText(PathPolicyBatchRequest.InputFile(Directory)))!;
-        var dependencies = request.Dependencies.ToHashSet(PathPolicyCompilation.PathComparer);
+        var dependencies = request.Dependencies.ToHashSet(PathPolicyProjectGraph.PathComparer);
         var settings = request.Settings with { TargetFramework = null };
         using var collection = new ProjectCollection();
-        var inventories = Projects.Select(item => item.ItemSpec).Concat(dependencies)
-            .Select(path => PathPolicyInventoryTask.Evaluate(collection, path, settings, includeSources: false)).ToArray();
+        var graph = new PathPolicyProjectGraph(Projects.Select(item => item.ItemSpec).Concat(dependencies)
+            .Select(path => PathPolicyInventoryTask.Evaluate(collection, path, settings, includeSources: false)));
 
         // A new reference may point at an unexamined project or another owner in this batch.
         // Neither was checked as a dependency when the traversal was planned.
-        var individual = inventories.Where(item => !item.CanBatch || item.Contexts is not [var context]
+        var individual = graph.Projects.Values.Where(item => !item.CanBatch || item.Contexts is not [var context]
                 || (!dependencies.Contains(item.ProjectPath) && context.TargetFramework != request.Settings.TargetFramework)
                 || context.ProjectReferences.Any(path => !dependencies.Contains(path)))
-            .Select(item => item.ProjectPath).ToHashSet(PathPolicyCompilation.PathComparer);
-        PathPolicyCompilation.ExpandReferencingProjects(inventories, individual, CancellationToken.None);
+            .Select(item => item.ProjectPath).ToHashSet(PathPolicyProjectGraph.PathComparer);
+        graph.ExpandConsumers(individual, CancellationToken.None);
         var compatible = Projects.Where(item => !individual.Contains(item.ItemSpec)).ToArray();
         CompatibleProjects = compatible.Length > 1 ? compatible : [];
         var excluded = Projects.Except(CompatibleProjects).Select(item => item.ItemSpec);
