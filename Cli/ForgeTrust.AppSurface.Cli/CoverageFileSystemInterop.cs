@@ -18,6 +18,9 @@ namespace ForgeTrust.AppSurface.CoverageArtifacts;
 /// </remarks>
 internal static partial class CoverageFileSystemInterop
 {
+    /// <summary>Storage sufficient for the native <c>stat</c> structure on the supported Unix ABIs.</summary>
+    internal const int UnixStatBufferSize = 512;
+
     /// <summary>Atomically creates a fresh Windows directory with the supplied private owner/ACL; an existing path is never accepted.</summary>
     /// <param name="path">An extended absolute path beneath a retained validated parent.</param>
     /// <param name="securityAttributes">Pointer to caller-pinned SECURITY_ATTRIBUTES and descriptor for this call.</param>
@@ -80,6 +83,24 @@ internal static partial class CoverageFileSystemInterop
     internal static int UnixFStat(int descriptor, nint buffer) => InvokeUnixFStat(
         OperatingSystem.IsMacOS() ? "macos" : "unix", RuntimeInformation.ProcessArchitecture,
         descriptor, buffer, UnixFStatNative, DarwinX64FStatNative);
+
+    /// <summary>Reads the unsigned file-kind and permission bits from a successful native <c>fstat</c> call.</summary>
+    /// <param name="buffer">The populated native <c>stat</c> buffer.</param>
+    /// <param name="macos">Whether the buffer uses the Darwin layout.</param>
+    /// <param name="architecture">The architecture whose ABI produced the buffer.</param>
+    /// <exception cref="IOException">The Linux architecture has no verified mode layout.</exception>
+    internal static uint ReadUnixMode(nint buffer, bool macos, Architecture architecture)
+    {
+        if (macos)
+            return unchecked((ushort)Marshal.ReadInt16(buffer, 4));
+
+        return architecture switch
+        {
+            Architecture.X64 => unchecked((uint)Marshal.ReadInt32(buffer, 24)),
+            Architecture.Arm64 => unchecked((uint)Marshal.ReadInt32(buffer, 16)),
+            _ => throw new IOException($"Secure file inspection is unsupported on {architecture} Linux."),
+        };
+    }
 
     /// <summary>Dispatches fstat to the ABI-compatible libc symbol.</summary>
     /// <remarks>Intel Darwin's 64-bit inode structure is exposed as <c>fstat$INODE64</c>; arm64 uses <c>fstat</c>.</remarks>

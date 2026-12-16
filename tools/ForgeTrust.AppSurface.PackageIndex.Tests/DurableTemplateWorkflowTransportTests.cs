@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ForgeTrust.AppSurface.RepositoryTooling;
 using YamlDotNet.RepresentationModel;
 
 namespace ForgeTrust.AppSurface.PackageIndex.Tests;
@@ -37,7 +38,7 @@ public sealed class DurableTemplateWorkflowTransportTests
             var paths = ReadPathLines(step);
             if (jobName != "pack-and-verify")
             {
-                Assert.Equal([artifacts + "/durable-template-consumer-proof.json"],
+                Assert.Equal([$"{artifacts}/{PackageEvidenceFileNames.DurableTemplateConsumerReceipt}"],
                     paths.Where(path => path.Contains("durable-template", StringComparison.Ordinal)));
             }
             Assert.Equal([artifacts + "/cloudtasks-package-consumer-proof.md"],

@@ -3,11 +3,14 @@ using System.Globalization;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
+using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
-public sealed class EvidenceCommandRunnerTests
+public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
 {
     [Fact]
     public async Task ForegroundDescendantPid_IsPublishedOnlyAfterItsWriterCloses()
@@ -39,17 +42,7 @@ public sealed class EvidenceCommandRunnerTests
         }
         finally
         {
-            cancellation.Cancel();
-            try { await running; }
-            catch (OperationCanceledException)
-            {
-                // The test cancels the fixture before draining its task here.
-            }
-            catch (EvidenceCommandException)
-            {
-                // Teardown observes runner failures without masking an earlier assertion.
-            }
-            Directory.Delete(parent, recursive: true);
+            await StopForegroundFixtureAsync(parent, cancellation, running);
         }
     }
 
@@ -199,13 +192,22 @@ public sealed class EvidenceCommandRunnerTests
     [InlineData(false)]
     public async Task Producer_RefusesUndeclaredOrTruncatedAssertions(bool truncate)
     {
-        var request = CreateShellRequest("printf 'complete-output'", "[Console]::Write('complete-output')") with { MaximumOutputBytes = truncate ? 3 : 1024 };
+        var request = OperatingSystem.IsWindows()
+            ? new EvidenceCommandRequest("cmd.exe", ["/d", "/c", "echo complete-output"], Environment.CurrentDirectory, TimeSpan.FromSeconds(10))
+            : CreateShellRequest("printf 'complete-output'", "[Console]::Write('complete-output')");
+        request = request with { MaximumOutputBytes = truncate ? 3 : 1024 };
         var declaration = new EvidenceProducerDeclaration("native-command", "command", "1.0", [], ["declared@1"], [], 10);
+        var evaluated = false;
         var producer = new EvidenceCommandProducer("native-command", new EvidenceCommandRunner(), request,
-            (_, _, _) => ValueTask.FromResult<IReadOnlyList<string>>(["undeclared@1"]));
+            (_, _, _) =>
+            {
+                evaluated = true;
+                return ValueTask.FromResult<IReadOnlyList<string>>(["undeclared@1"]);
+            });
         var result = await producer.ProduceAsync(new EvidenceProducerContext(CreatePlan(declaration), declaration, TimeProvider.System), CancellationToken.None);
         Assert.Equal(EvidenceProducerOutcome.Invalid, result.Outcome);
         Assert.Empty(result.SatisfiedAssertionIds);
+        Assert.Equal(!truncate, evaluated);
     }
 
     [Fact]
@@ -577,53 +579,56 @@ public sealed class EvidenceCommandRunnerTests
     public async Task RunAsync_StopsForegroundDescendantsOnTimeoutOrCallerCancellation(bool cancel)
     {
         var parent = Directory.CreateTempSubdirectory("evidence-command-descendant-").FullName;
-        var pidPath = Path.Join(parent, "child.pid");
+        var pidPath = TestPathUtils.PathUnder(parent, "child.pid");
         using var cancellation = new CancellationTokenSource();
-        Task<EvidenceCommandResult>? running = null;
+        var clock = new FakeTimeProvider();
+        var request = CreateForegroundDescendantRequest(pidPath);
+        var running = new EvidenceCommandRunner(static stream => stream, clock).RunAsync(request, cancellation.Token);
         try
         {
-            var request = CreateForegroundDescendantRequest(pidPath);
-            running = new EvidenceCommandRunner().RunAsync(request, cancellation.Token);
+            using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            while (!File.Exists(pidPath) && !running.IsCompleted)
+                await Task.Delay(10, startup.Token);
+            Assert.True(File.Exists(pidPath), "The fixture must publish its foreground child's PID.");
+            using var child = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(pidPath, startup.Token), CultureInfo.InvariantCulture));
+            Assert.False(child.HasExited);
+
             if (cancel)
             {
-                var readiness = Stopwatch.StartNew();
-                while ((!File.Exists(pidPath) || !int.TryParse(await File.ReadAllTextAsync(pidPath), out _))
-                    && readiness.Elapsed < request.Timeout)
-                    await Task.Delay(10);
-                Assert.True(File.Exists(pidPath), "The foreground child must start before cancellation.");
                 cancellation.Cancel();
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(10)));
             }
             else
             {
-                var exception = await Assert.ThrowsAsync<EvidenceCommandException>(() => running);
+                clock.Advance(request.Timeout);
+                var exception = await Assert.ThrowsAsync<EvidenceCommandException>(() => running.WaitAsync(TimeSpan.FromSeconds(10)));
                 Assert.Equal("timeout", exception.Code);
             }
-            Assert.True(File.Exists(pidPath), "The foreground descendant must be observed before its parent stops.");
-            var pid = int.Parse(await File.ReadAllTextAsync(pidPath));
-            var cleanup = Stopwatch.StartNew();
-            while (IsRunning(pid) && cleanup.Elapsed < TimeSpan.FromSeconds(2)) await Task.Delay(10);
-            Assert.False(IsRunning(pid), "The owned foreground descendant must not survive command cleanup.");
+            await AssertDescendantTerminatedAsync(child);
         }
         finally
         {
-            // Readiness can fail before the caller-cancellation assertion. Stop and
-            // observe the command before removing its marker files in that case.
-            cancellation.Cancel();
-            if (running is not null)
-            {
-                try { await running; }
-                catch (OperationCanceledException) { }
-                catch (EvidenceCommandException) { }
-            }
-            Directory.Delete(parent, recursive: true);
+            await StopForegroundFixtureAsync(parent, cancellation, running);
         }
+    }
 
-        static bool IsRunning(int pid)
+    private async Task StopForegroundFixtureAsync(string markerDirectory, CancellationTokenSource cancellation,
+        Task<EvidenceCommandResult> running)
+    {
+        // Readiness assertions can fail before shutdown begins. Settle the runner before removing its markers.
+        cancellation.Cancel();
+        try { await running; }
+        catch (OperationCanceledException)
         {
-            try { using var child = Process.GetProcessById(pid); return !child.HasExited; }
-            catch (ArgumentException) { return false; }
+            output.WriteLine("Foreground fixture cancellation observed during teardown.");
         }
+        catch (EvidenceCommandException exception)
+        {
+            // Keep the runner diagnosis without masking the original assertion.
+            output.WriteLine("Foreground fixture outcome during teardown: {0}. Cleanup unconfirmed: {1}.",
+                exception.Code, exception.CleanupUnconfirmed);
+        }
+        Directory.Delete(markerDirectory, recursive: true);
     }
 
     private static EvidenceCommandRequest CreateForegroundDescendantRequest(string pidPath, bool gatePublication = false)

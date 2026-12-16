@@ -5,6 +5,7 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Collection("Native evidence program")]
 public sealed partial class EvidenceHostBootstrapTests
 {
     [Fact]

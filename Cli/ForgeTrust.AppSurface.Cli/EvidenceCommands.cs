@@ -103,9 +103,12 @@ internal sealed partial class EvidenceDoctorCommand(EvidenceCliWorkflow workflow
 /// <summary>
 /// Resolves a policy and explicit diff into a plan without starting resources or executing producers.
 /// </summary>
-[Command("evidence explain", Description = "Explain the selected profile, obligations, producers, resources, and optional read-only receipt candidates.")]
-internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer? coverageProducer = null) : EvidencePlanningCommandBase(workflow)
+[Command(EvidenceExplainCommand.CommandName, Description = "Explain the selected profile, obligations, producers, resources, and optional read-only receipt candidates.")]
+internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer? coverageProducer = null) : EvidenceNamedPlanningCommandBase(workflow)
 {
+    /// <summary>The CLI route shared by command registration and raw selector admission.</summary>
+    internal const string CommandName = "evidence explain";
+
     private readonly EvidenceReuseExecutionResolver? _reuseResolver = coverageProducer is null ? null : new EvidenceReuseExecutionResolver(coverageProducer);
 
     /// <summary>Gets or sets the output directory for plan and summary artifacts.</summary>
@@ -140,10 +143,11 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
                 receiptWait = EvidenceReuseCommandOptions.ParseReceiptWaitTimeout(ReceiptWaitTimeout);
                 ValidateReadOnlyOutput(OutputDirectory, ReceiptStore);
             }
+            var request = CreatePlanningRequest();
             var resolution = Reuse
-                ? await Workflow.ResolveAsync(CreatePlanningRequest(), cancellationToken)
+                ? await Workflow.ResolveAsync(request, cancellationToken)
                 : null;
-            var plan = resolution?.Plan ?? await Workflow.ExplainAsync(CreatePlanningRequest(), cancellationToken);
+            var plan = resolution?.Plan ?? await Workflow.ExplainAsync(request, cancellationToken);
             EvidenceReuseCommandOptions.ValidateContext(Reuse, plan);
             var decisions = Reuse
                 ? await (_reuseResolver ?? throw new CommandException("ASEVD216: Read-only reuse explanation requires the built-in coverage adapter. Fix: run the installed appsurface tool with its Evidence services registered. Code: reuse.explain_unavailable."))
@@ -152,9 +156,11 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
                 : null;
             await Workflow.WritePlanAsync(plan, OutputDirectory, cancellationToken, decisions);
             await console.Output.WriteLineAsync(decisions is null
-                ? EvidenceCliWorkflow.FormatSummary(plan)
-                : EvidenceCliWorkflow.FormatSummary(plan, decisions));
-            await console.Output.WriteLineAsync($"Artifacts: {Path.Join(OutputDirectory, "evidence-plan.json")}, {Path.Join(OutputDirectory, "evidence-summary.json")}");
+                ? EvidenceSummaryFormatter.FormatSummary(plan)
+                : EvidenceSummaryFormatter.FormatSummary(plan, decisions));
+            var artifacts = EvidenceRunOutput.FormatArtifactPaths(OutputDirectory,
+                EvidenceRunOutput.PlanFileName, EvidenceRunOutput.SummaryFileName);
+            await console.Output.WriteLineAsync($"Artifacts: {artifacts}");
         }
         catch (EvidencePlanningException exception)
         {
@@ -194,9 +200,12 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
 /// <summary>
 /// Executes the selected built-in evidence producer and emits a truthful manifest.
 /// </summary>
-[Command("evidence run", Description = "Run selected built-in evidence and write a plan, manifest, and human summary.")]
-internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer coverageProducer) : EvidencePlanningCommandBase(workflow)
+[Command(EvidenceRunCommand.CommandName, Description = "Run selected built-in evidence and write a plan, manifest, and human summary.")]
+internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer coverageProducer) : EvidenceNamedPlanningCommandBase(workflow)
 {
+    /// <summary>The CLI route shared by command registration and raw selector admission.</summary>
+    internal const string CommandName = "evidence run";
+
     private readonly CoverageEvidenceProducer _coverageProducer = coverageProducer ?? throw new ArgumentNullException(nameof(coverageProducer));
 
     /// <summary>Gets or sets the output directory for plan, manifest, and producer artifacts.</summary>
@@ -343,14 +352,16 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
 
             await Workflow.WriteManifestAsync(manifest, outputDirectory, cancellationToken, reuseDecisions, plan);
             await console.Output.WriteLineAsync(reuseDecisions is null
-                ? EvidenceCliWorkflow.FormatSummary(manifest)
-                : EvidenceCliWorkflow.FormatSummary(manifest, reuseDecisions));
+                ? EvidenceSummaryFormatter.FormatSummary(manifest)
+                : EvidenceSummaryFormatter.FormatSummary(manifest, reuseDecisions));
             foreach (var report in testReports)
             {
                 await console.Output.WriteLineAsync(report);
             }
 
-            await console.Output.WriteLineAsync($"Artifacts: {Path.Join(outputDirectory, "evidence-plan.json")}, {Path.Join(outputDirectory, "evidence-manifest.json")}, {Path.Join(outputDirectory, "evidence-summary.json")}");
+            var artifacts = EvidenceRunOutput.FormatArtifactPaths(outputDirectory,
+                EvidenceRunOutput.PlanFileName, EvidenceRunOutput.ManifestFileName, EvidenceRunOutput.SummaryFileName);
+            await console.Output.WriteLineAsync($"Artifacts: {artifacts}");
             await WriteGitHubSummaryAsync(StepSummaryPathResolver(), manifest, testReports, cancellationToken);
             if (manifest.ClaimKind == EvidenceClaimKind.None)
             {
@@ -515,14 +526,20 @@ internal static class EvidenceReuseCommandOptions
 internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow) : ICommand
 {
     private readonly EvidenceCliWorkflow _workflow = workflow ?? throw new ArgumentNullException(nameof(workflow));
+    private string? _planPath;
 
     /// <summary>Gets or sets the manifest path to verify.</summary>
     [CommandParameter(0, Description = "Generated evidence-manifest.json path to verify.")]
     public string ManifestPath { get; set; } = string.Empty;
 
-    /// <summary>Gets or sets the resolved plan path. Defaults next to the manifest.</summary>
-    [CommandOption("plan", Description = "Generated evidence-plan.json path. Defaults next to the manifest.")]
-    public string? PlanPath { get; set; }
+    /// <summary>Gets or sets the expected plan path. Omit the option to use the plan beside the manifest.</summary>
+    /// <remarks>A supplied option requires a nonblank path. The binding treats an explicit null assignment as blank.</remarks>
+    [CommandOption("plan", Description = "Nonblank expected evidence-plan.json path. Omit to use the plan beside the manifest.")]
+    public string? PlanPath
+    {
+        get => _planPath;
+        set => _planPath = value ?? string.Empty;
+    }
 
     /// <summary>Gets or sets whether the verified manifest must be eligible for gate admission.</summary>
     [CommandOption("for-gate", Description = "Require gate admission in addition to canonical integrity; local reused evidence is informational only.")]
@@ -542,12 +559,21 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
                 throw new CommandException("ASEVD212: evidence verify requires an evidence-manifest.json path.");
             }
 
-            var planPath = string.IsNullOrWhiteSpace(PlanPath)
-                ? Path.Join(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, "evidence-plan.json")
-                : PlanPath;
-            var (_, manifest) = await _workflow.VerifyAsync(planPath, ManifestPath, ArtifactRoot, console.RegisterCancellationHandler(), ForGate);
+            var expectedPlanPath = PlanPath;
+            if (expectedPlanPath is not null && string.IsNullOrWhiteSpace(expectedPlanPath))
+            {
+                throw new CommandException("ASEVD208: Evidence plan path is empty or invalid. Fix: Supply a nonblank path with --plan.");
+            }
+
+            var cancellationToken = console.RegisterCancellationHandler();
+            var (_, manifest) = expectedPlanPath is null
+                ? await _workflow.VerifyAsync(
+                    PathUtils.PathUnder(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, EvidenceRunOutput.PlanFileName),
+                    ManifestPath, ArtifactRoot, cancellationToken, ForGate)
+                : await _workflow.VerifyExpectedPlanAsync(
+                    expectedPlanPath, ManifestPath, ArtifactRoot, cancellationToken, ForGate);
             await console.Output.WriteLineAsync($"Evidence manifest verified: {manifest.ClaimKind} ({manifest.Eligibility})");
-            await console.Output.WriteLineAsync(EvidenceCliWorkflow.ManifestProvenanceNotice);
+            await console.Output.WriteLineAsync(EvidenceSummaryFormatter.ManifestProvenanceNotice);
         }
         catch (EvidenceCliException exception)
         {
@@ -561,6 +587,12 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
 /// </summary>
 internal abstract partial class EvidencePlanningCommandBase(EvidenceCliWorkflow workflow) : ICommand
 {
+    /// <summary>The long option name for explicit changed paths, shared with raw selector admission.</summary>
+    internal const string PathOptionName = "path";
+
+    /// <summary>The long option name for a unified diff, shared with raw selector admission.</summary>
+    internal const string DiffFileOptionName = "diff-file";
+
     /// <summary>
     /// Gets the policy-planning workflow shared by derived EvidenceHost commands.
     /// </summary>
@@ -571,18 +603,54 @@ internal abstract partial class EvidencePlanningCommandBase(EvidenceCliWorkflow 
     public string PolicyPath { get; set; } = Path.Join(".appsurface", "evidence", "evidence.policy.json");
 
     /// <summary>Gets or sets explicit changed repository-relative paths. Repeat for multiple paths.</summary>
-    [CommandOption("path", Description = "Repeatable normalized repository-relative changed path.")]
-    public string[] Paths { get; set; } = [];
+    [CommandOption(PathOptionName, Description = "Repeatable normalized repository-relative changed path.")]
+    public string[] Paths
+    {
+        get => _paths ?? [];
+        set => _paths = value ?? [];
+    }
+    private string[]? _paths;
 
     /// <summary>Gets or sets an optional unified diff used to derive changed paths.</summary>
-    [CommandOption("diff-file", Description = "Unified diff file used to derive changed paths without local Git history.")]
-    public string? DiffFile { get; set; }
+    [CommandOption(DiffFileOptionName, Description = "Unified diff file used to derive changed paths without local Git history.")]
+    public string? DiffFile
+    {
+        get => _diffFile;
+        set => _diffFile = value ?? string.Empty;
+    }
+    private string? _diffFile;
 
     /// <inheritdoc />
     public abstract ValueTask ExecuteAsync(IConsole console);
 
+    /// <summary>Gets the bound profile ID, or null for path-only commands and omitted profile options.</summary>
+    protected virtual string? BoundProfileId => null;
+
     /// <summary>
-    /// Creates the explicit policy-and-diff input consumed by a planning operation.
+    /// Admits the bound selectors and creates the request consumed by the planning workflow.
     /// </summary>
-    protected EvidencePlanningRequest CreatePlanningRequest() => new(PolicyPath, Paths, DiffFile);
+    /// <remarks>Uses the raw option values to distinguish omitted selectors from explicitly empty ones.</remarks>
+    protected EvidencePlanningRequest CreatePlanningRequest() =>
+        EvidencePlanningRequest.FromOptions(PolicyPath, _paths, DiffFile, BoundProfileId);
+}
+
+/// <summary>Shares named profile option binding between <c>evidence explain</c> and <c>evidence run</c>.</summary>
+internal abstract class EvidenceNamedPlanningCommandBase(EvidenceCliWorkflow workflow) : EvidencePlanningCommandBase(workflow)
+{
+    /// <summary>The long option name for a named profile, shared with raw selector admission.</summary>
+    internal const string ProfileOptionName = "profile";
+
+    private string? _profileId;
+
+    /// <summary>Gets or sets the exact profile ID declared by the selected policy.</summary>
+    /// <remarks>Explicitly assigning null binds a blank option, which differs from omitting the option.</remarks>
+    [CommandOption(ProfileOptionName, Description = "Exact, case-sensitive profile ID declared by --policy. Cannot be combined with --path or --diff-file.")]
+    public string? ProfileId
+    {
+        get => _profileId;
+        set => _profileId = value ?? string.Empty;
+    }
+
+    /// <inheritdoc />
+    protected override string? BoundProfileId => ProfileId;
 }

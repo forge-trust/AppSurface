@@ -33,6 +33,8 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["reuse-package-proof"] = "--feed {root} --version 1.0.0 --source-commit {commit} --dotnet {file} --output {new}",
         ["path-policy"] = "--repository {root} --base main",
         ["scoped-routes"] = "--repository {root}",
+        ["schema-generate"] = "--repository {root}",
+        ["schema-verify"] = "--repository {root}",
     };
 
     private static readonly Dictionary<string, string?> InvalidValues = new()
@@ -92,6 +94,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["local --dotnet"] = "{missing}",
         ["local --scope"] = "typo",
         ["local --full-coverage"] = "yes",
+        ["local --fresh"] = "yes",
         ["local-plan --repository"] = "{root}",
         ["local-plan --base"] = "main\nHEAD",
         ["local-plan --policy"] = AnyNonblank,
@@ -131,6 +134,8 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["path-policy --dotnet"] = "{missing}",
         ["scoped-routes --repository"] = AnyNonblank,
         ["scoped-routes --mode"] = "fix",
+        ["schema-generate --repository"] = AnyNonblank,
+        ["schema-verify --repository"] = AnyNonblank,
     };
 
     private readonly string _root = Directory.CreateTempSubdirectory("appsurface-validation-options-").FullName;

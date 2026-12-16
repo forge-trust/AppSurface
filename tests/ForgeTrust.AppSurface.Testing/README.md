@@ -2,6 +2,13 @@
 
 `ForgeTrust.AppSurface.Testing` provides test-only fixture paths with clear containment intent and subprocess tool selection. It is not a public package and it is not a production filesystem sandbox.
 
+## Run Git in repository fixtures
+
+[The shared Git runner](TestGitCommandRunner.cs) removes inherited `GIT_*` variables, runs Git with
+explicit command and cleanup deadlines, and returns the exit code and untrimmed streams. Enable
+system and global configuration isolation for fixtures that must ignore machine or user Git settings.
+The fixture owns its repository-local configuration and decides whether to trim command output.
+
 ## Resolve dotnet for test subprocesses
 
 Use `Resolve()` when configured SDK hints must remain authoritative. It prefers a fully qualified
@@ -17,6 +24,17 @@ host hints, roots, and `PATH` entries resolve against the current directory. The
 The tests exercise both internal explicit-input overloads with temporary files and supplied
 environment values. Keep these helpers limited to test subprocess host selection. Production
 command validation follows its own rules. [Resolver tests](../ForgeTrust.AppSurface.Testing.Tests/TestDotnetHostTests.cs)
+
+## Carry the SDK selection into fixtures
+
+The repository's [`global.json`](../../CONTRIBUTING.md#local-setup) does not apply to a subprocess started in
+temporary storage. When a test runs an SDK command there, call `TestSdkSelection.CopyTo(root)` on a directory at or
+above its working directory, or commit `ReadRepositoryConfiguration()` when the fixture is a Git repository. Otherwise
+a host that also has .NET 11 selects it while inheriting MSBuild settings from the .NET 10 test run, and evaluation fails.
+
+Use `HasPinnedSdk(host)` only for a test of behavior that requires the exact pinned version. Contributors may have
+only a newer .NET 10 SDK. CI always installs the exact version, so do not skip there.
+[Implementation](TestSdkSelection.cs)
 
 ## Use `PathUnder` for full fixture paths
 

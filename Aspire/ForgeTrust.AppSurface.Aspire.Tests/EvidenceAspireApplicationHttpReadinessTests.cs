@@ -7,6 +7,7 @@ using Microsoft.Extensions.Hosting;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Collection(AspireApplicationBuilderCollection.Name)]
 public sealed class EvidenceAspireApplicationHttpReadinessTests
 {
     [Fact]
@@ -55,27 +56,15 @@ public sealed class EvidenceAspireApplicationHttpReadinessTests
 
     private static async Task<EvidenceAspireApplication> StartEmptyApplicationAsync(Action<IDistributedApplicationBuilder>? configure = null)
     {
-        var originalDcpPath = Environment.GetEnvironmentVariable("ASPIRE_DCP_PATH");
-        var originalDashboardPath = Environment.GetEnvironmentVariable("ASPIRE_DASHBOARD_PATH");
-        Environment.SetEnvironmentVariable("ASPIRE_DCP_PATH", "dummy");
-        Environment.SetEnvironmentVariable("ASPIRE_DASHBOARD_PATH", "dummy");
-        try
+        var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-            {
-                Args = [],
-                AssemblyName = typeof(EvidenceAspireApplicationHttpReadinessTests).Assembly.GetName().Name,
-                ProjectDirectory = Directory.GetCurrentDirectory(),
-                DisableDashboard = true,
-            });
-            configure?.Invoke(builder);
-            builder.Services.RemoveAll<IHostedService>();
-            return await EvidenceAspireApplication.StartAsync(builder);
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("ASPIRE_DCP_PATH", originalDcpPath);
-            Environment.SetEnvironmentVariable("ASPIRE_DASHBOARD_PATH", originalDashboardPath);
-        }
+            Args = [],
+            AssemblyName = typeof(EvidenceAspireApplicationHttpReadinessTests).Assembly.GetName().Name,
+            ProjectDirectory = Directory.GetCurrentDirectory(),
+            DisableDashboard = true,
+        });
+        configure?.Invoke(builder);
+        builder.Services.RemoveAll<IHostedService>();
+        return await EvidenceAspireApplication.StartAsync(builder);
     }
 }

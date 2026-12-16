@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -257,7 +256,7 @@ public sealed partial class CoverageEvidenceProducerTests
         await File.WriteAllTextAsync(solutionPath, "{}");
         await File.WriteAllTextAsync(projectPath, "<Project />");
         var diffBytes = Encoding.UTF8.GetBytes("--- a/src/Feature.cs\n+++ b/src/Feature.cs\n@@ -0,0 +1 @@\n+public sealed class Feature;\n");
-        var snapshot = new EvidenceDiffSnapshot(diffBytes, "feature.diff", Convert.ToHexString(SHA256.HashData(diffBytes)));
+        var snapshot = new EvidenceDiffSnapshot(diffBytes, "feature.diff");
         var producer = CreateProducer(new PassingCoverageRunProcessRunner());
         var outputDirectory = Path.Join(directory.Path, "output");
         using var standardOutputWriter = new StringWriter();

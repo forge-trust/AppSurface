@@ -689,6 +689,7 @@ packages:
       - ForgeTrust.AppSurface.Evidence.Contracts
       - ForgeTrust.AppSurface.Evidence.Planner
     expected_dependency_package_ids:
+      - ForgeTrust.AppSurface.Core
       - ForgeTrust.AppSurface.Evidence.Contracts
       - ForgeTrust.AppSurface.Evidence.Coverage
       - ForgeTrust.AppSurface.Evidence.Planner

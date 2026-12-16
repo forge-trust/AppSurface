@@ -4,6 +4,7 @@ using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 using CommandException = ForgeTrust.AppSurface.Evidence.Coverage.CoverageExecutionException;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -195,22 +196,23 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
-        var timeProvider = new ManualTimeProvider();
         using var incidentPublished = new SemaphoreSlim(0);
-        var timeout = TimeSpan.FromMilliseconds(50);
+        var clock = new ManualTimestampProvider();
+        var stallTimeout = TimeSpan.FromMilliseconds(50);
+        const string warning = "Coverage watchdog warning";
         await using var supervisor = new CoverageRunWatchdogSupervisor(
             CoverageRunWatchdogMode.Warn,
             TimeSpan.Zero,
-            timeout,
+            stallTimeout,
             CoverageTextWriters.Create(console.Output, console.Error),
-            timeProvider,
+            clock,
             CancellationToken.None);
         supervisor.ArtifactPublished = _ => incidentPublished.Release();
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/Rearmed.Tests/Rearmed.Tests.csproj");
-        var artifact = Path.Join(output.Path, "coverage-watchdog.json");
+        var artifact = TestPathUtils.PathUnder(output.Path, "coverage-watchdog.json");
 
-        timeProvider.Advance(timeout);
+        clock.Advance(stallTimeout);
         Assert.True(await incidentPublished.WaitAsync(TimeSpan.FromSeconds(5)));
         using (var firstIncident = JsonDocument.Parse(await File.ReadAllTextAsync(artifact)))
         {
@@ -218,17 +220,17 @@ public sealed class CoverageRunWatchdogTests
             Assert.Equal("warning", firstIncident.RootElement.GetProperty("outcome").GetString());
         }
 
-        await WaitForErrorOccurrencesAsync(console, "Coverage watchdog warning", 1);
+        await WaitForErrorOccurrencesAsync(console, warning, 1);
         operation.ObserveBytes(1);
-        timeProvider.Advance(timeout);
+        clock.Advance(stallTimeout);
         Assert.True(await incidentPublished.WaitAsync(TimeSpan.FromSeconds(10)));
-        await WaitForErrorOccurrencesAsync(console, "Coverage watchdog warning", 2);
+        await WaitForErrorOccurrencesAsync(console, warning, 2);
 
-        using var secondIncident = JsonDocument.Parse(await File.ReadAllTextAsync(artifact));
-        Assert.Equal(2, secondIncident.RootElement.GetProperty("incidentOrdinal").GetInt32());
-        Assert.Equal("warning", secondIncident.RootElement.GetProperty("outcome").GetString());
-        Assert.Equal(2, CountOccurrences(console.ReadErrorString(), "Coverage watchdog warning"));
-
+        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(artifact));
+        Assert.Equal(2, document.RootElement.GetProperty("incidentOrdinal").GetInt32());
+        Assert.Equal("warning", document.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(1L, document.RootElement.GetProperty("primary").GetProperty("outputBytes").GetInt64());
+        Assert.Equal(2, CountOccurrences(console.ReadErrorString(), warning));
         Assert.False(supervisor.CancellationToken.IsCancellationRequested);
     }
 
@@ -1423,21 +1425,6 @@ public sealed class CoverageRunWatchdogTests
             => TimeProvider.System.CreateTimer(callback, state, dueTime, period);
 
         public void Release() => Volatile.Write(ref _released, 1);
-    }
-
-    private sealed class ManualTimeProvider : TimeProvider
-    {
-        private long _timestamp;
-
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-            => TimeProvider.System.CreateTimer(callback, state, dueTime, period);
-
-        public void Advance(TimeSpan elapsed)
-            => Interlocked.Add(ref _timestamp, elapsed.Ticks);
     }
 
     private sealed class BlockingWriteStream : Stream

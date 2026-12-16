@@ -18,7 +18,7 @@ internal sealed record TestRunProject(string DeclaredPath, string FullPath, stri
 /// <param name="Phase">Stable phase name: <c>evaluate</c>, <c>restore</c>, <c>build</c>, <c>discover</c> or <c>run</c>.</param>
 /// <param name="Command">The executable followed by the exact arguments used, for the rerun hint.</param>
 /// <param name="Failure">The reason the step failed, or <see langword="null"/> on success.</param>
-/// <param name="SubReason">Detail for <see cref="TestRunReason.DiscoveryFailed"/>; otherwise <see langword="null"/>.</param>
+/// <param name="SubReason">Stable code for a discovery failure or incomplete evaluation output, when applicable.</param>
 /// <param name="Detail">Short operator detail free of child output, such as the host path or a <c>global.json</c> runner.</param>
 internal sealed record TestRunStep(string Phase, IReadOnlyList<string> Command, TestRunReason? Failure = null, string? SubReason = null, string? Detail = null);
 
@@ -123,11 +123,22 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         [
             "msbuild", Path.GetFileName(project.FullPath), $"-property:Configuration={_configuration}",
             "-getProperty:TargetFrameworks", "-getProperty:TargetFramework", "-getProperty:RunSettingsFilePath",
-            "-getProperty:VSTestSetting", "-getProperty:TestingPlatformDotnetTestSupport", "-nologo",
+            "-getProperty:VSTestSetting", "-getProperty:TestingPlatformDotnetTestSupport", .. BuildServerFlags,
         ];
         var step = new TestRunStep("evaluate", Command(arguments));
         var result = await _runner.RunAsync(new ChildProcessRequest(_dotnetPath, arguments, project.Directory), cancellationToken).ConfigureAwait(false);
-        if (!result.Started || IsMissingSdk(result))
+        if (!result.Started)
+        {
+            return step with { Failure = TestRunReason.ToolchainUnavailable, Detail = $"dotnet host '{_dotnetPath}'" };
+        }
+
+        if (result.OutputIncomplete)
+        {
+            var (code, detail) = DescribeIncompleteOutput(result);
+            return step with { Failure = TestRunReason.BuildFailed, SubReason = code, Detail = detail };
+        }
+
+        if (IsMissingSdk(result))
         {
             return step with { Failure = TestRunReason.ToolchainUnavailable, Detail = $"dotnet host '{_dotnetPath}'" };
         }
@@ -195,9 +206,13 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return new TestRunInventory(step with { Failure = TestRunReason.DiscoveryFailed, SubReason = "ExitCode" }, []);
         }
 
-        if (result.OutputTruncated)
+        if (result.OutputIncomplete)
         {
-            return new TestRunInventory(step with { Failure = TestRunReason.DiscoveryFailed, SubReason = "OutputTooLarge" }, []);
+            return new TestRunInventory(step with
+            {
+                Failure = TestRunReason.DiscoveryFailed,
+                SubReason = DescribeIncompleteOutput(result).Code,
+            }, []);
         }
 
         return TryParseListing(result.StandardOutput, out var identities)
@@ -394,9 +409,19 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
 
     private string[] TestArguments(TestRunProject project)
     {
-        string[] arguments = ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build", "--nologo", "--disable-build-servers", "-nodeReuse:false", "-tl:off"];
+        string[] arguments = ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build", .. BuildServerFlags];
         return project.Filter is null ? arguments : [.. arguments, "--filter", project.Filter];
     }
+
+    private static (string Code, string Detail) DescribeIncompleteOutput(ChildProcessResult result) =>
+        result switch
+        {
+            { OutputLimitExceeded: true, OutputDrainTimedOut: true } =>
+                ("OutputTooLargeAndDrainTimedOut", "Child output exceeded the capture limit and the post-exit output drain timed out."),
+            { OutputDrainTimedOut: true } =>
+                ("OutputDrainTimedOut", "The post-exit output drain timed out."),
+            _ => ("OutputTooLarge", "Child output exceeded the capture limit."),
+        };
 
     private string[] Command(string[] arguments) => [_dotnetPath, .. arguments];
 
