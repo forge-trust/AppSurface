@@ -27,8 +27,9 @@ public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
         Assert.Null(result.Reason);
     }
 
-    [Fact]
-    public async Task AnyAdditionalMatchableRoleEndpointWithPolicyIsRejected()
+    [Theory]
+    [MemberData(nameof(ExportEndpointRoles))]
+    public async Task AnyAdditionalMatchableRoleEndpointWithPolicyIsRejected(string roleName)
     {
         using var services = CreateServices(withRestrictiveFallback: false);
         var endpoints = CreateRoleEndpoints("architecture", allowAnonymous: true).ToList();
@@ -36,7 +37,7 @@ public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
             .RequireAssertion(_ => true)
             .Build();
         endpoints.Add(CreateEndpoint(
-            AppSurfaceDocsProjectExportEndpointRole.Index,
+            Enum.Parse<AppSurfaceDocsProjectExportEndpointRole>(roleName),
             "architecture",
             allowAnonymous: false,
             policy: routeDependentPolicy));
@@ -87,6 +88,10 @@ public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
         Assert.True(result.Eligible);
         Assert.Null(result.Reason);
     }
+
+    public static TheoryData<string> ExportEndpointRoles =>
+        new(Enum.GetValues<AppSurfaceDocsProjectExportEndpointRole>()
+            .Select(role => role.ToString()));
 
     private static ServiceProvider CreateServices(bool withRestrictiveFallback)
     {

@@ -107,6 +107,25 @@ test('accepts a direct npm JavaScript path or a native npm executable', async t 
   assert.deepEqual(executable, { executable: 'npm.exe', prefix: [] })
 })
 
+test('launches a relative native npm path from the consuming project', async t => {
+  const workingDirectory = await temporaryDirectory(t)
+  const projectDirectory = path.dirname(process.execPath)
+  const npmPath = '.' + path.sep + path.basename(process.execPath)
+  const npm = await resolveNpmInvocation({ npmPath, projectDirectory })
+  const result = spawnSync(npm.executable, [...npm.prefix, '--version'], {
+    cwd: workingDirectory,
+    encoding: 'utf8',
+  })
+
+  assert.deepEqual(npm, { executable: path.resolve(projectDirectory, npmPath), prefix: [] })
+  assert.equal(result.error, undefined)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout.trim(), 'v' + process.versions.node)
+
+  const absolute = await resolveNpmInvocation({ npmPath: process.execPath, projectDirectory })
+  assert.deepEqual(absolute, { executable: process.execPath, prefix: [] })
+})
+
 test('reports how to configure npm when a Windows shim has no JavaScript entry', async t => {
   const root = await temporaryDirectory(t)
 
@@ -289,6 +308,9 @@ test('rejects incomplete cached project metadata for otherwise current inputs', 
 
   await writeFile(manifestPath, JSON.stringify(manifest))
   assert.equal(await currentManifestIsValid(manifestPath, request, inputHash, toolchainHash), true)
+
+  await writeFile(manifestPath, JSON.stringify({ ...manifest, schemaVersion: 2 }))
+  assert.equal(await currentManifestIsValid(manifestPath, request, inputHash, toolchainHash), false)
 
   const incompleteProjects = [
     { description: 'empty project list', projects: [] },

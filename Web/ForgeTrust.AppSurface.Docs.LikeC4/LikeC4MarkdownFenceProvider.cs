@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Docs.Models;
+using ForgeTrust.AppSurface.ReleaseContracts;
 using Microsoft.Extensions.Options;
 
 namespace ForgeTrust.AppSurface.Docs.LikeC4;
@@ -11,7 +12,8 @@ namespace ForgeTrust.AppSurface.Docs.LikeC4;
 internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocsLikeC4Options> options)
     : IAppSurfaceDocsMarkdownFenceProvider
 {
-    private const int SchemaVersion = 1;
+    private const int ManifestSchemaVersion = 1;
+    private const int ViewerPayloadSchemaVersion = 1;
     private const long MaximumManifestBytes = 2_097_152;
     private static readonly JsonSerializerOptions ManifestJson = new(JsonSerializerDefaults.Web);
     internal static readonly string PackageVersion = typeof(LikeC4MarkdownFenceProvider).Assembly
@@ -68,7 +70,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
 
             _publishedAssets[(manifestPath, asset.Id)] = asset;
             var payload = JsonSerializer.Serialize(
-                new ViewerPayload(SchemaVersion, projectName, viewId), ManifestJson);
+                new ViewerPayload(ViewerPayloadSchemaVersion, projectName, viewId), ManifestJson);
             return new AppSurfaceDocsMarkdownFenceRenderResult(payload, new(asset.Id), []);
         }
         catch (IncompatibleManifestException exception)
@@ -142,7 +144,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
         }
 
         var manifest = JsonSerializer.Deserialize<GeneratedManifest>(stream, ManifestJson);
-        if (manifest?.SchemaVersion != SchemaVersion)
+        if (manifest?.SchemaVersion != ManifestSchemaVersion)
         {
             throw new IncompatibleManifestException("manifest_schema", "The manifest uses an unsupported schema version.");
         }
@@ -162,8 +164,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
         var assets = new Dictionary<string, ViewerAsset>(StringComparer.Ordinal);
         foreach (var file in manifest.Files)
         {
-            if (file is null || file.AssetId is not { Length: > 0 and <= 128 } id
-                || !id.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_')
+            if (file is null || !DocFenceModule.IsAssetId(file.AssetId)
                 || file.Sha256 is not { Length: 64 } digest || !digest.All(char.IsAsciiHexDigit)
                 || string.IsNullOrWhiteSpace(file.Path) || !file.Path.EndsWith(".js", StringComparison.OrdinalIgnoreCase))
             {
@@ -171,7 +172,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
             }
 
             var path = PathUtils.PathUnder(root, file.Path.Split('/'));
-            if (!assets.TryAdd(id, new ViewerAsset(id, path, digest)))
+            if (!assets.TryAdd(file.AssetId, new ViewerAsset(file.AssetId, path, digest)))
             {
                 throw new InvalidDataException("The generated LikeC4 manifest contains a duplicate viewer ID.");
             }

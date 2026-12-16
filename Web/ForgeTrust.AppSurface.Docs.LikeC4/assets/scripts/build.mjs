@@ -14,15 +14,16 @@ import {
 } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
-import { collectBrowserNotices } from './browser-notices.mjs'
+import { bundleViewer } from './bundle-viewer.mjs'
 
 const assetsDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const packageManifestPath = path.join(assetsDirectory, 'package.json')
 const packageLockPath = path.join(assetsDirectory, 'package-lock.json')
 const viewerEntryPath = path.join(assetsDirectory, 'src', 'viewer-entry.mjs')
 const generatedManifestName = 'manifest.json'
+const manifestSchemaVersion = 1
 const excludedModelDirectories = new Set(['.git', 'bin', 'node_modules', 'obj'])
 const supportedViewTypes = new Set(['dynamic', 'element', 'deployment'])
 const lockWaitMilliseconds = 30 * 60 * 1000
@@ -100,10 +101,14 @@ async function resolveNpmInvocation({ npmPath, projectDirectory }, {
     return { executable: nodeExecutable, prefix: [path.resolve(projectDirectory, npmPath)] }
   }
 
-  const launcher = path.basename(npmPath)
+  const launcher = platform === 'win32' ? path.win32.basename(npmPath) : path.basename(npmPath)
   const windowsShim = platform === 'win32' && (launcher.toLowerCase() === 'npm' || /\.(?:cmd|bat)$/i.test(launcher))
   if (!windowsShim) {
-    return { executable: npmPath, prefix: [] }
+    const isPath = path.isAbsolute(npmPath)
+      || npmPath.includes('/')
+      || (platform === 'win32' && (npmPath.includes('\\') || /^[A-Za-z]:/.test(npmPath)))
+    const executable = isPath ? path.resolve(projectDirectory, npmPath) : npmPath
+    return { executable, prefix: [] }
   }
 
   // The standard Windows npm launcher sits beside the npm package. Invoke its JavaScript entry directly.
@@ -606,7 +611,7 @@ function isHash(value) {
 async function currentManifestIsValid(manifestPath, request, inputHash, toolchainHash) {
   try {
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
-    if (manifest.schemaVersion !== 1
+    if (manifest.schemaVersion !== manifestSchemaVersion
       || manifest.packageId !== 'ForgeTrust.AppSurface.Docs.LikeC4'
       || manifest.packageVersion !== request.packageVersion
       || !isHash(manifest.inputHash)
@@ -766,66 +771,13 @@ async function generate(request, toolchain) {
       const viewerEntry = await writeViewerEntry(stagingDirectory, projects, generationVersion)
       const assetFilePath = path.join(stagingDirectory, assetPath)
       await mkdir(path.dirname(assetFilePath), { recursive: true })
-      const { build } = await import(pathToFileURL(path.join(toolchain.toolchainDirectory, 'node_modules', 'esbuild', 'lib', 'main.js')).href)
-      const buildResult = await build({
-        absWorkingDir: stagingDirectory,
-        entryPoints: [viewerEntry],
-        outfile: assetFilePath,
-        bundle: true,
-        format: 'esm',
-        platform: 'browser',
-        target: ['es2022'],
-        minify: true,
-        legalComments: 'inline',
-        metafile: true,
-        nodePaths: [path.join(toolchain.toolchainDirectory, 'node_modules')],
-        define: {
-          'import.meta.env.DEV': 'false',
-          'import.meta.env.MODE': '"production"',
-          'process.env.NODE_ENV': '"production"',
-        },
-        plugins: [{
-          name: 'appsurface-likec4-archive-styles',
-          setup(builder) {
-            const shimNamespace = 'appsurface-likec4-archive-styles'
-            const nodeModulesDirectory = path.join(toolchain.toolchainDirectory, 'node_modules')
-            const reactRuntime = path.join(nodeModulesDirectory, 'react', 'jsx-runtime.js')
-            const adapterPath = path.join(assetsDirectory, 'src', 'archive-style.mjs')
-
-            builder.onResolve({ filter: /^react\/jsx-runtime$/ }, ({ importer }) => {
-              const normalizedImporter = importer.replaceAll(path.sep, '/')
-              const isLikeC4StyleModule = normalizedImporter.includes('/node_modules/likec4/react/')
-              const isMantineStyleModule = normalizedImporter.includes('/node_modules/@mantine/')
-              if (!isLikeC4StyleModule && !isMantineStyleModule) return undefined
-              return { path: 'jsx-runtime', namespace: shimNamespace }
-            })
-
-            builder.onLoad({ filter: /.*/, namespace: shimNamespace }, () => ({
-              loader: 'js',
-              resolveDir: nodeModulesDirectory,
-              contents: [
-                `import { jsx as rawJsx, jsxs as rawJsxs, Fragment } from ${JSON.stringify(reactRuntime)}`,
-                `import { ArchiveStyle } from ${JSON.stringify(adapterPath)}`,
-                'export { Fragment }',
-                'export const jsx = (type, props, key) => rawJsx(type === "style" ? ArchiveStyle : type, props, key)',
-                'export const jsxs = (type, props, key) => rawJsxs(type === "style" ? ArchiveStyle : type, props, key)',
-              ].join('\n'),
-            }))
-          },
-        }],
-        loader: {
-          '.gif': 'dataurl',
-          '.jpeg': 'dataurl',
-          '.jpg': 'dataurl',
-          '.png': 'dataurl',
-          '.svg': 'dataurl',
-          '.webp': 'dataurl',
-          '.woff': 'dataurl',
-          '.woff2': 'binary',
-        },
+      await bundleViewer({
+        assetsDirectory,
+        toolchainDirectory: toolchain.toolchainDirectory,
+        stagingDirectory,
+        viewerEntry,
+        assetFilePath,
       })
-      const browserNotices = await collectBrowserNotices([buildResult.metafile], stagingDirectory)
-      await writeFile(assetFilePath, `${await readFile(assetFilePath, 'utf8')}${browserNotices}`)
 
       const currentInputHash = await computeInputHash(request, toolchain.toolchainHash)
       if (currentInputHash !== inputHash) {
@@ -834,7 +786,7 @@ async function generate(request, toolchain) {
 
       const assetBytes = await readFile(assetFilePath)
       const manifest = {
-        schemaVersion: 1,
+        schemaVersion: manifestSchemaVersion,
         packageId: 'ForgeTrust.AppSurface.Docs.LikeC4',
         packageVersion: request.packageVersion,
         generationVersion,

@@ -1,7 +1,7 @@
 namespace ForgeTrust.AppSurface.PackageIndex;
 
 /// <summary>
-/// Safely recreates isolated package-consumer proof workspaces.
+/// Safely prepares and cleans up isolated package-consumer proof workspaces.
 /// </summary>
 internal static class PackageProofWorkDirectory
 {
@@ -84,6 +84,44 @@ internal static class PackageProofWorkDirectory
         }
 
         Directory.CreateDirectory(normalizedWorkDirectory);
+    }
+
+    /// <summary>Attempts to remove a temporary proof workspace after its owner releases it.</summary>
+    /// <param name="proofWorkDirectory">Temporary workspace previously created for this proof.</param>
+    internal static void TryDelete(string proofWorkDirectory)
+    {
+        TryDelete(
+            proofWorkDirectory,
+            Directory.Exists,
+            static directory => Directory.Delete(directory, recursive: true));
+    }
+
+    /// <summary>
+    /// Deletes a temporary proof workspace and tolerates cleanup failures after proof evidence has been published.
+    /// </summary>
+    /// <param name="proofWorkDirectory">Temporary workspace to delete.</param>
+    /// <param name="directoryExists">Directory existence probe.</param>
+    /// <param name="deleteDirectory">Recursive directory deletion operation.</param>
+    internal static void TryDelete(
+        string proofWorkDirectory,
+        Func<string, bool> directoryExists,
+        Action<string> deleteDirectory)
+    {
+        try
+        {
+            if (directoryExists(proofWorkDirectory))
+            {
+                deleteDirectory(proofWorkDirectory);
+            }
+        }
+        catch (IOException)
+        {
+            // A temporary proof workspace never participates in the uploaded package artifact.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // A temporary proof workspace never participates in the uploaded package artifact.
+        }
     }
 
     private static string NormalizeDirectoryForSafetyComparison(string path)

@@ -224,19 +224,19 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
             : null;
 
         return AppSurfaceDocsProjectHandoffDocument.CreateExport(
-            runId,
-            runtime.Name,
-            runtime.DocsUrlBuilder.CurrentDocsRootPath,
-            runtime.DocsUrlBuilder.RouteRootPath,
-            snapshotId,
-            generationId,
-            !strictFailure,
-            rejection,
-            routes,
-            concepts,
-            diagnostics,
-            assets,
-            checked((int)(runtime.Options.Versioning?.MaxRewrittenFileSizeBytes
+            runId: runId,
+            instanceName: runtime.Name,
+            docsRootPath: runtime.DocsUrlBuilder.CurrentDocsRootPath,
+            routeRootPath: runtime.DocsUrlBuilder.RouteRootPath,
+            snapshotId: snapshotId,
+            assetGenerationId: generationId,
+            exportEligible: !strictFailure,
+            rejection: rejection,
+            routes: routes,
+            concepts: concepts,
+            diagnostics: diagnostics,
+            assets: assets,
+            maxRewrittenFileSizeBytes: checked((int)(runtime.Options.Versioning?.MaxRewrittenFileSizeBytes
                 ?? AppSurfaceDocsVersioningOptions.DefaultMaxRewrittenFileSizeBytes)));
     }
 
@@ -302,14 +302,7 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
             .Where(candidate => IsSelectedInstance(candidate, instanceName))
             .Where(candidate => candidate.Metadata.GetMetadata<ISuppressMatchingMetadata>()?.SuppressMatching != true)
             .ToArray();
-        var roles = new[]
-        {
-            AppSurfaceDocsProjectExportEndpointRole.Index,
-            AppSurfaceDocsProjectExportEndpointRole.Details,
-            AppSurfaceDocsProjectExportEndpointRole.Section,
-            AppSurfaceDocsProjectExportEndpointRole.FenceAsset
-        };
-        foreach (var role in roles)
+        foreach (var role in Enum.GetValues<AppSurfaceDocsProjectExportEndpointRole>())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var roleEndpoints = selected
@@ -560,21 +553,21 @@ internal sealed record AppSurfaceDocsProjectHandoffDocument(
     internal static AppSurfaceDocsProjectHandoffDocument CreatePreview(string runId, string instanceName, string docsRootPath)
     {
         return new AppSurfaceDocsProjectHandoffDocument(
-            AppSurfaceDocsProjectHandoffService.SchemaVersion,
-            AppSurfaceDocsProjectHandoffService.PreviewMode,
-            runId,
-            instanceName,
-            docsRootPath,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null);
+            SchemaVersion: AppSurfaceDocsProjectHandoffService.SchemaVersion,
+            Mode: AppSurfaceDocsProjectHandoffService.PreviewMode,
+            RunId: runId,
+            InstanceName: instanceName,
+            DocsRootPath: docsRootPath,
+            RouteRootPath: null,
+            SnapshotId: null,
+            AssetGenerationId: null,
+            ExportEligible: null,
+            Rejection: null,
+            Routes: null,
+            Concepts: null,
+            Diagnostics: null,
+            Assets: null,
+            MaxRewrittenFileSizeBytes: null);
     }
 
     internal static AppSurfaceDocsProjectHandoffDocument CreateExport(
@@ -593,21 +586,21 @@ internal sealed record AppSurfaceDocsProjectHandoffDocument(
         int maxRewrittenFileSizeBytes)
     {
         return new AppSurfaceDocsProjectHandoffDocument(
-            AppSurfaceDocsProjectHandoffService.SchemaVersion,
-            AppSurfaceDocsProjectHandoffService.ExportMode,
-            runId,
-            instanceName,
-            docsRootPath,
-            routeRootPath,
-            snapshotId,
-            assetGenerationId,
-            exportEligible,
-            rejection,
-            routes,
-            concepts,
-            diagnostics,
-            assets,
-            maxRewrittenFileSizeBytes);
+            SchemaVersion: AppSurfaceDocsProjectHandoffService.SchemaVersion,
+            Mode: AppSurfaceDocsProjectHandoffService.ExportMode,
+            RunId: runId,
+            InstanceName: instanceName,
+            DocsRootPath: docsRootPath,
+            RouteRootPath: routeRootPath,
+            SnapshotId: snapshotId,
+            AssetGenerationId: assetGenerationId,
+            ExportEligible: exportEligible,
+            Rejection: rejection,
+            Routes: routes,
+            Concepts: concepts,
+            Diagnostics: diagnostics,
+            Assets: assets,
+            MaxRewrittenFileSizeBytes: maxRewrittenFileSizeBytes);
     }
 
     internal static AppSurfaceDocsProjectHandoffDocument CreateExportFailure(
@@ -618,21 +611,21 @@ internal sealed record AppSurfaceDocsProjectHandoffDocument(
         string rejection)
     {
         return new AppSurfaceDocsProjectHandoffDocument(
-            AppSurfaceDocsProjectHandoffService.SchemaVersion,
-            AppSurfaceDocsProjectHandoffService.ExportMode,
-            runId,
-            instanceName,
-            docsRootPath,
-            routeRootPath,
-            null,
-            null,
-            false,
-            rejection,
-            null,
-            null,
-            null,
-            null,
-            null);
+            SchemaVersion: AppSurfaceDocsProjectHandoffService.SchemaVersion,
+            Mode: AppSurfaceDocsProjectHandoffService.ExportMode,
+            RunId: runId,
+            InstanceName: instanceName,
+            DocsRootPath: docsRootPath,
+            RouteRootPath: routeRootPath,
+            SnapshotId: null,
+            AssetGenerationId: null,
+            ExportEligible: false,
+            Rejection: rejection,
+            Routes: null,
+            Concepts: null,
+            Diagnostics: null,
+            Assets: null,
+            MaxRewrittenFileSizeBytes: null);
     }
 }
 

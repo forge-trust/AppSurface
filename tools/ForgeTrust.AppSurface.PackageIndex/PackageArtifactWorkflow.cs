@@ -1,5 +1,4 @@
 using System.Text;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.RepositoryTooling;
 
@@ -11,7 +10,6 @@ namespace ForgeTrust.AppSurface.PackageIndex;
 internal sealed class PackageArtifactWorkflow
 {
     private const string TailwindMainPackageId = "ForgeTrust.AppSurface.Web.Tailwind";
-    private const string DocsLikeC4PackageId = "ForgeTrust.AppSurface.Docs.LikeC4";
     private const string CloudTasksPackageId = "ForgeTrust.AppSurface.Durable.GoogleCloudTasks";
 
     internal const int RestoreTimeoutMilliseconds = 180_000;
@@ -136,9 +134,8 @@ internal sealed class PackageArtifactWorkflow
         CleanPackageArtifacts(request.ArtifactsOutputPath);
         DeleteArtifactManifest(request.ArtifactManifestPath);
         DeleteFileIfPresent(Path.Join(request.ArtifactsOutputPath, CloudTasksPackageConsumerProof.ReportFileName));
-        var likeC4ProofReportPath = Path.ChangeExtension(request.DocsProofReportPath, "likec4.md");
-        DeleteFileIfPresent(likeC4ProofReportPath);
-        DeleteFileIfPresent(Path.ChangeExtension(likeC4ProofReportPath, "browser.trx"));
+        var likeC4Proof = new DocsLikeC4PackageConsumerProof(_commandRunner, request.DocsProofReportPath);
+        likeC4Proof.ResetReports();
 
         await RunRepositoryCommandAsync(
             request,
@@ -354,9 +351,9 @@ internal sealed class PackageArtifactWorkflow
             }
         }
 
-        if (plan.Entries.Any(entry => string.Equals(entry.PackageId, DocsLikeC4PackageId, StringComparison.OrdinalIgnoreCase)))
+        if (plan.Entries.Any(entry => string.Equals(entry.PackageId, DocsLikeC4PackageConsumerProof.PackageId, StringComparison.OrdinalIgnoreCase)))
         {
-            await RunDocsLikeC4PackedConsumerProofAsync(request, likeC4ProofReportPath, cancellationToken);
+            await likeC4Proof.RunAsync(request.RepositoryRoot, request.ArtifactsOutputPath, request.PackageVersion, cancellationToken);
         }
 
         await _artifactManifestWriter.WriteAsync(
@@ -381,12 +378,12 @@ internal sealed class PackageArtifactWorkflow
             }
             finally
             {
-                TryDeleteProofWorkspace(tailwindProofWorkDirectory);
+                PackageProofWorkDirectory.TryDelete(tailwindProofWorkDirectory);
             }
         }
         else if (hasTailwindPackage)
         {
-            TryDeleteProofWorkspace(tailwindProofWorkDirectory);
+            PackageProofWorkDirectory.TryDelete(tailwindProofWorkDirectory);
         }
 
         return report;
@@ -479,126 +476,6 @@ internal sealed class PackageArtifactWorkflow
             cancellationToken);
     }
 
-    private async Task RunDocsLikeC4PackedConsumerProofAsync(
-        PackageArtifactRequest request,
-        string reportPath,
-        CancellationToken cancellationToken)
-    {
-        var workspace = Directory.CreateTempSubdirectory("appsurface-likec4-consumer-").FullName;
-        var browserReportPath = Path.ChangeExtension(reportPath, "browser.trx");
-        var browserResultsDirectory = Path.GetDirectoryName(reportPath)
-            ?? throw new PackageIndexException("LikeC4 browser proof report directory could not be determined.");
-        try
-        {
-            await _commandRunner.RunAsync(
-                new CommandRunRequest(
-                    "bash",
-                    [
-                        "scripts/verify-docs-likec4-package-consumer.sh",
-                        "--artifacts", request.ArtifactsOutputPath,
-                        "--package-version", request.PackageVersion,
-                        "--work-directory", workspace,
-                        "--report-path", reportPath
-                    ],
-                    request.RepositoryRoot,
-                    "LikeC4 packed consumer proof",
-                    DocsLikeC4PackageId,
-                    "verify",
-                    "verifying the packed LikeC4 consumer",
-                    300_000,
-                    new Dictionary<string, string?> { ["CI"] = "true" },
-                    IncludeStandardOutputOnFailure: true),
-                cancellationToken);
-            if (!File.Exists(reportPath))
-            {
-                throw new PackageIndexException($"LikeC4 packed consumer proof did not write its report: {reportPath}.");
-            }
-
-            try
-            {
-                await _commandRunner.RunAsync(
-                    new CommandRunRequest(
-                        "dotnet",
-                        [
-                            "test",
-                            "Web/ForgeTrust.RazorWire.IntegrationTests/ForgeTrust.RazorWire.IntegrationTests.csproj",
-                            "--configuration", "Release",
-                            "--no-build",
-                            "--no-restore",
-                            "--filter", "FullyQualifiedName~AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests",
-                            "--logger", $"trx;LogFileName={Path.GetFileName(browserReportPath)}",
-                            "--results-directory", browserResultsDirectory
-                        ],
-                        request.RepositoryRoot,
-                        "LikeC4 packed consumer Playwright proof",
-                        DocsLikeC4PackageId,
-                        "verify",
-                        "running the packaged live and static browser proof",
-                        600_000,
-                        new Dictionary<string, string?>
-                        {
-                            ["CI"] = "true",
-                            ["APPSURFACE_DOCS_LIKEC4_PROOF_DIRECTORY"] = workspace
-                        },
-                        IncludeStandardOutputOnFailure: true),
-                    cancellationToken);
-
-                RequireSinglePassingLikeC4BrowserTest(browserReportPath);
-            }
-            catch (PackageIndexException exception)
-            {
-                await File.AppendAllTextAsync(
-                    reportPath,
-                    $"\n## Packaged Playwright proof\n\nStatus: **failed**\n\nBrowser test results: `{browserReportPath}`\n\nCaptured failure: {exception.Message}\n",
-                    cancellationToken);
-                throw;
-            }
-
-            await File.AppendAllTextAsync(
-                reportPath,
-                $"\n## Packaged Playwright proof\n\nStatus: **passed**\n\nThe filtered package-consumer browser test reported exactly one passed test and zero skipped tests. The TRX result is retained at `{browserReportPath}`.\n",
-                cancellationToken);
-        }
-        finally
-        {
-            TryDeleteProofWorkspace(workspace);
-        }
-    }
-
-    private static void RequireSinglePassingLikeC4BrowserTest(string browserReportPath)
-    {
-        if (!File.Exists(browserReportPath))
-        {
-            throw new PackageIndexException(
-                $"LikeC4 packed consumer Playwright proof did not write its TRX report: {browserReportPath}.");
-        }
-
-        XDocument results;
-        try
-        {
-            results = XDocument.Load(browserReportPath);
-        }
-        catch (System.Xml.XmlException exception)
-        {
-            throw new PackageIndexException(
-                $"LikeC4 packed consumer Playwright proof wrote invalid TRX results at {browserReportPath}: {exception.Message}");
-        }
-
-        var testResults = results.Descendants()
-            .Where(element => element.Name.LocalName == "UnitTestResult")
-            .ToArray();
-        if (testResults.Length != 1
-            || !string.Equals(
-                testResults[0].Attribute("outcome")?.Value,
-                "Passed",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            var outcomes = string.Join(", ", testResults.Select(result => result.Attribute("outcome")?.Value ?? "unknown"));
-            throw new PackageIndexException(
-                $"LikeC4 packed consumer Playwright proof must report exactly one passed test and zero skipped tests. Found {testResults.Length} result(s) with outcome(s): {outcomes}. TRX: {browserReportPath}.");
-        }
-    }
-
     private async Task RunTailwindPackedConsumerProofAsync(
         PackageArtifactRequest request,
         string proofWorkDirectory,
@@ -679,42 +556,6 @@ internal sealed class PackageArtifactWorkflow
         foreach (var symbolPackagePath in Directory.EnumerateFiles(artifactsOutputPath, "*.snupkg", SearchOption.TopDirectoryOnly))
         {
             File.Delete(symbolPackagePath);
-        }
-    }
-
-    private static void TryDeleteProofWorkspace(string proofWorkDirectory)
-    {
-        TryDeleteProofWorkspace(
-            proofWorkDirectory,
-            Directory.Exists,
-            static directory => Directory.Delete(directory, recursive: true));
-    }
-
-    /// <summary>
-    /// Deletes a temporary proof workspace and tolerates cleanup failures after proof evidence has been published.
-    /// </summary>
-    /// <param name="proofWorkDirectory">Temporary workspace to delete.</param>
-    /// <param name="directoryExists">Directory existence probe.</param>
-    /// <param name="deleteDirectory">Recursive directory deletion operation.</param>
-    internal static void TryDeleteProofWorkspace(
-        string proofWorkDirectory,
-        Func<string, bool> directoryExists,
-        Action<string> deleteDirectory)
-    {
-        try
-        {
-            if (directoryExists(proofWorkDirectory))
-            {
-                deleteDirectory(proofWorkDirectory);
-            }
-        }
-        catch (IOException)
-        {
-            // A temporary proof workspace never participates in the uploaded package artifact.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // A temporary proof workspace never participates in the uploaded package artifact.
         }
     }
 

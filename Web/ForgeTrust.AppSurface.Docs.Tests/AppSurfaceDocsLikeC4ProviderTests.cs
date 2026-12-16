@@ -14,26 +14,29 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("appsurface-likec4-provider-");
     private static readonly AppSurfaceDocsMarkdownFenceInstanceContext DefaultInstance = new("default", "/docs", "/docs");
 
-    [Fact]
-    public async Task ResolvesTheProjectAndViewAndServesOnlyPublishedViewerBytes()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(128)]
+    public async Task ResolvesTheProjectAndViewAndServesOnlyPublishedViewerBytes(int assetIdLength)
     {
-        var path = WriteManifest("public", "public-viewer", "export const source = 'public';");
+        var assetId = new string('A', assetIdLength - 1) + "_";
+        var path = WriteManifest("public", assetId, "export const source = 'public';");
         using var services = CreateDefaultServices(path);
         var provider = services.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
 
         Assert.Equal("likec4", provider.Id);
         Assert.Equal(["likec4"], provider.Directives);
-        Assert.Null(await provider.GetAssetAsync(DefaultInstance, "public-viewer", CancellationToken.None));
+        Assert.Null(await provider.GetAssetAsync(DefaultInstance, assetId, CancellationToken.None));
 
         var result = Render(provider);
         Assert.Empty(result.Diagnostics);
-        Assert.Equal("public-viewer", result.ModuleAsset?.AssetId);
+        Assert.Equal(assetId, result.ModuleAsset?.AssetId);
         var payload = Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(result.Payload)));
         Assert.Equal(3, payload.Count);
         Assert.Equal(1, payload["schemaVersion"]?.GetValue<int>());
         Assert.Equal("model", payload["projectName"]?.GetValue<string>());
         Assert.Equal("walkthrough", payload["viewId"]?.GetValue<string>());
-        var asset = await provider.GetAssetAsync(DefaultInstance, "public-viewer", CancellationToken.None);
+        var asset = await provider.GetAssetAsync(DefaultInstance, assetId, CancellationToken.None);
         Assert.NotNull(asset);
         Assert.Equal("text/javascript", asset.ContentType);
         using var reader = new StreamReader(asset.Content);
@@ -88,6 +91,9 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
     [InlineData("empty projects", "manifest_unavailable")]
     [InlineData("null file", "manifest_unavailable")]
     [InlineData("invalid asset identifier", "manifest_unavailable")]
+    [InlineData("empty asset identifier", "manifest_unavailable")]
+    [InlineData("overlong asset identifier", "manifest_unavailable")]
+    [InlineData("non-ASCII asset identifier", "manifest_unavailable")]
     [InlineData("invalid digest", "manifest_unavailable")]
     [InlineData("empty path", "manifest_unavailable")]
     [InlineData("path traversal", "manifest_unavailable")]
@@ -212,7 +218,23 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
             case "empty files": files.Clear(); break;
             case "empty projects": projects.Clear(); break;
             case "null file": files[0] = null; break;
-            case "invalid asset identifier": file["assetId"] = "../viewer"; break;
+            case "invalid asset identifier":
+                file["assetId"] = "../viewer";
+                project["assetId"] = "../viewer";
+                break;
+            case "empty asset identifier":
+                file["assetId"] = "";
+                project["assetId"] = "";
+                break;
+            case "overlong asset identifier":
+                var overlongId = new string('a', 129);
+                file["assetId"] = overlongId;
+                project["assetId"] = overlongId;
+                break;
+            case "non-ASCII asset identifier":
+                file["assetId"] = "viewér";
+                project["assetId"] = "viewér";
+                break;
             case "invalid digest": file["sha256"] = new string('x', 64); break;
             case "empty path": file["path"] = ""; break;
             case "path traversal": file["path"] = "../viewer.js"; break;
