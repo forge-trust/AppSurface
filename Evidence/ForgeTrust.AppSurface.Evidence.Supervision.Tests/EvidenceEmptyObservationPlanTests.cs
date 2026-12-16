@@ -46,8 +46,9 @@ public sealed class EvidenceEmptyObservationPlanTests
         Assert.Equal("empty", plan.Profile.Id);
         Assert.Equal(EvidenceDigest.Sha256(canonical), plan.PolicyDigest);
         var second = Resolve(Request(), canonical);
-        var mutableRules = Assert.IsAssignableFrom<IList<string>>(plan.MatchedRuleIds);
-        mutableRules[0] = "mutated";
+        var rules = Assert.IsAssignableFrom<IList<string>>(plan.MatchedRuleIds);
+        Assert.Throws<NotSupportedException>(() => rules[0] = "mutated");
+        Assert.Equal("docs", Assert.Single(plan.MatchedRuleIds));
         Assert.Equal("docs", Assert.Single(second.MatchedRuleIds));
     }
 
