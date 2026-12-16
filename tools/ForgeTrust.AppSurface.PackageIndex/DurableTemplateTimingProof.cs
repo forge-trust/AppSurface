@@ -128,7 +128,7 @@ internal sealed record DurableTemplateTimingCheckpoints(
 /// <param name="Checkpoints">Four first-Work assertions from the final test command.</param>
 /// <param name="CleanupComplete">Whether every sample-owned resource was cleaned up.</param>
 /// <param name="Succeeded">Whether the workload and proof assertions completed successfully.</param>
-/// <param name="FailureCode">Empty on success; otherwise a short safe code without diagnostics or secrets.</param>
+/// <param name="FailureCode">Safe code for the first recorded sample failure, or empty on success. Cleanup status is recorded separately.</param>
 internal sealed record DurableTemplateTimingSample(
     int Ordinal,
     string SampleId,

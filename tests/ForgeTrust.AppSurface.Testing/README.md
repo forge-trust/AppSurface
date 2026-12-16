@@ -2,6 +2,13 @@
 
 `ForgeTrust.AppSurface.Testing` provides test-only fixture paths with clear containment intent and subprocess tool selection. It is not a public package and it is not a production filesystem sandbox.
 
+## Run Git in repository fixtures
+
+[The shared Git runner](TestGitCommandRunner.cs) removes inherited `GIT_*` variables, runs Git with
+explicit command and cleanup deadlines, and returns the exit code and untrimmed streams. Enable
+system and global configuration isolation for fixtures that must ignore machine or user Git settings.
+The fixture owns its repository-local configuration and decides whether to trim command output.
+
 ## Resolve dotnet for test subprocesses
 
 Use `Resolve()` when configured SDK hints must remain authoritative. It prefers a fully qualified
