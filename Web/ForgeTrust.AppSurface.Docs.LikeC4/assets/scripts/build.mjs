@@ -24,6 +24,7 @@ const packageLockPath = path.join(assetsDirectory, 'package-lock.json')
 const viewerEntryPath = path.join(assetsDirectory, 'src', 'viewer-entry.mjs')
 const generatedManifestName = 'manifest.json'
 const excludedModelDirectories = new Set(['.git', 'bin', 'node_modules', 'obj'])
+const supportedViewTypes = new Set(['dynamic', 'element', 'deployment'])
 const lockWaitMilliseconds = 30 * 60 * 1000
 const lockPollMilliseconds = 500
 const lockHeartbeatMilliseconds = 10 * 1000
@@ -615,6 +616,7 @@ async function currentManifestIsValid(manifestPath, request, inputHash, toolchai
       || !/^[A-Za-z0-9_-]{1,64}$/.test(manifest.generationVersion)
       || manifest.generationDirectory !== `generations/${manifest.generationVersion}`
       || !Array.isArray(manifest.projects)
+      || manifest.projects.length !== request.projects.length
       || !Array.isArray(manifest.files)
       || manifest.files.length !== 1) {
       return false
@@ -627,6 +629,26 @@ async function currentManifestIsValid(manifestPath, request, inputHash, toolchai
       || !Number.isSafeInteger(file.size)
       || file.size < 1) {
       return false
+    }
+
+    const requestedProjectNames = new Set(request.projects.map(project => project.name))
+    for (const project of manifest.projects) {
+      if (!project || !requestedProjectNames.delete(project.name)
+        || project.assetId !== file.assetId
+        || !Array.isArray(project.views)
+        || project.views.length === 0) {
+        return false
+      }
+
+      const viewIds = new Set()
+      for (const view of project.views) {
+        if (!view || typeof view.id !== 'string' || view.id.trim() === ''
+          || !supportedViewTypes.has(view.type)
+          || viewIds.has(view.id)) {
+          return false
+        }
+        viewIds.add(view.id)
+      }
     }
 
     const generationRoot = path.join(path.dirname(manifestPath), manifest.generationDirectory)
@@ -678,7 +700,7 @@ async function exportProject(project, index, toolchainDirectory, stagingDirector
   const views = viewEntries.map(([key, view]) => {
     const id = view.id ?? key
     const type = view._type ?? view.type
-    if (typeof id !== 'string' || !['dynamic', 'element', 'deployment'].includes(type)) {
+    if (typeof id !== 'string' || !supportedViewTypes.has(type)) {
       fail(`LikeC4 project '${project.name}' contains an unsupported or malformed view record '${key}'.`)
     }
     const variant = type === 'dynamic' ? (view.variant === 'sequence' ? 'sequence' : 'diagram') : null
@@ -874,6 +896,7 @@ if (invokedFile && invokedFile === await realpath(fileURLToPath(import.meta.url)
 export {
   acquireDirectoryLock,
   computeInputHash,
+  currentManifestIsValid,
   isToolchainReady,
   listWorkspaceFiles,
   ownerIsStale,

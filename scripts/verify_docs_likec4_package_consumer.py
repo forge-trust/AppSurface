@@ -8,6 +8,26 @@ import json
 import pathlib
 
 
+def _validate_manifest_relative_path(relative_path: pathlib.PurePath, escape_message: str) -> None:
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        raise SystemExit(escape_message)
+
+
+def _resolve_under_root(
+    root: pathlib.Path,
+    relative_path: pathlib.PurePath,
+    escape_message: str,
+) -> pathlib.Path:
+    """Resolve a manifest-relative path beneath an already resolved root."""
+    _validate_manifest_relative_path(relative_path, escape_message)
+    resolved_path = root.joinpath(*relative_path.parts).resolve()
+    try:
+        resolved_path.relative_to(root)
+    except ValueError:
+        raise SystemExit(escape_message) from None
+    return resolved_path
+
+
 def _verify_generated_root(
     root: pathlib.Path,
     expected_version: str,
@@ -30,15 +50,13 @@ def _verify_generated_root(
     if not isinstance(generation_directory, str) or not generation_directory.strip() or "\\" in generation_directory:
         raise SystemExit(f"The LikeC4 manifest contains an invalid generation directory: {generation_directory!r}")
     generation_segments = pathlib.PurePosixPath(generation_directory)
-    if generation_segments.is_absolute() or not generation_segments.parts or ".." in generation_segments.parts:
-        raise SystemExit(f"The LikeC4 generation directory escapes its output root: {generation_directory}")
+    generation_escape_message = f"The LikeC4 generation directory escapes its output root: {generation_directory}"
+    if not generation_segments.parts:
+        raise SystemExit(generation_escape_message)
     if use_generation_directory:
-        generation_root = (root.joinpath(*generation_segments.parts)).resolve()
-        try:
-            generation_root.relative_to(root)
-        except ValueError:
-            raise SystemExit(f"The LikeC4 generation directory escapes its output root: {generation_directory}") from None
+        generation_root = _resolve_under_root(root, generation_segments, generation_escape_message)
     else:
+        _validate_manifest_relative_path(generation_segments, generation_escape_message)
         generation_root = root
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
@@ -67,13 +85,8 @@ def _verify_generated_root(
         if not isinstance(relative, str) or not relative or "\\" in relative:
             raise SystemExit(f"The LikeC4 manifest contains an invalid file path: {entry!r}")
         relative_segments = pathlib.PurePosixPath(relative)
-        if relative_segments.is_absolute() or ".." in relative_segments.parts:
-            raise SystemExit(f"The LikeC4 manifest path escapes its generation directory: {relative}")
-        asset_path = generation_root.joinpath(*relative_segments.parts).resolve()
-        try:
-            asset_path.relative_to(generation_root)
-        except ValueError:
-            raise SystemExit(f"The LikeC4 manifest path escapes its generation directory: {relative}") from None
+        asset_escape_message = f"The LikeC4 manifest path escapes its generation directory: {relative}"
+        asset_path = _resolve_under_root(generation_root, relative_segments, asset_escape_message)
         if not asset_path.is_file():
             raise SystemExit(f"The LikeC4 manifest references a missing generated file: {asset_path}")
         content = asset_path.read_bytes()
@@ -155,13 +168,8 @@ def verify_static_export(export_root: str | pathlib.Path, release_prefix: str) -
     if not isinstance(canonical_artifact, str) or not canonical_artifact.strip() or "\\" in canonical_artifact:
         raise SystemExit(f"The architecture page has no safe canonical artifact mapping: {page_entry!r}")
     artifact_parts = pathlib.Path(canonical_artifact)
-    if artifact_parts.is_absolute() or ".." in artifact_parts.parts:
-        raise SystemExit(f"The architecture page canonical artifact escapes the export tree: {canonical_artifact}")
-    document_path = root.joinpath(*artifact_parts.parts).resolve()
-    try:
-        document_path.relative_to(root)
-    except ValueError:
-        raise SystemExit(f"The architecture page canonical artifact escapes the export tree: {canonical_artifact}") from None
+    artifact_escape_message = f"The architecture page canonical artifact escapes the export tree: {canonical_artifact}"
+    document_path = _resolve_under_root(root, artifact_parts, artifact_escape_message)
     if not document_path.is_file() or document_path.stat().st_size == 0:
         raise SystemExit(f"The strict package CLI export did not write the canonical architecture page: {document_path}")
     static_document_url = "/" + artifact_parts.as_posix().lstrip("/")

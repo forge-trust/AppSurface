@@ -2977,7 +2977,6 @@ public sealed class ProgramEntryPointTests
         Assert.Equal("http://127.0.0.1:61236/architecture/guide", browserLauncher.Url?.AbsoluteUri);
         Assert.True(project.Disposed);
         Assert.Equal("Development", projectLauncher.EnvironmentName);
-        Assert.True(projectLauncher.SkipHttpReadinessProbe);
         Assert.Equal(AppSurfaceDocsProjectHandoffService.PreviewMode, projectLauncher.HandoffMode);
         Assert.Equal(instanceName, projectLauncher.InstanceName);
         Assert.False(projectLauncher.StrictHarvest);
@@ -4880,8 +4879,6 @@ public sealed class ProgramEntryPointTests
     {
         public string? EnvironmentName { get; private set; }
 
-        public bool SkipHttpReadinessProbe { get; private set; }
-
         public string? HandoffMode { get; private set; }
 
         public string? InstanceName { get; private set; }
@@ -4889,18 +4886,13 @@ public sealed class ProgramEntryPointTests
         public bool StrictHarvest { get; private set; }
 
         public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
-            AppSurfaceDocsHostArgs args,
-            string environmentName,
-            CancellationToken cancellationToken,
-            bool skipHttpReadinessProbe = false,
-            string? handoffMode = null,
-            string? instanceName = null)
+            AppSurfaceDocsProjectHandoffRequest request,
+            CancellationToken cancellationToken)
         {
-            EnvironmentName = environmentName;
-            SkipHttpReadinessProbe = skipHttpReadinessProbe;
-            HandoffMode = handoffMode;
-            InstanceName = instanceName;
-            StrictHarvest = args.StrictHarvest;
+            EnvironmentName = request.EnvironmentName;
+            HandoffMode = request.HandoffMode;
+            InstanceName = request.HostArgs.ProjectLaunch?.InstanceName;
+            StrictHarvest = request.HostArgs.StrictHarvest;
             return Task.FromResult(process);
         }
     }
@@ -4914,6 +4906,8 @@ public sealed class ProgramEntryPointTests
         public string RunId { get; } = runId;
 
         public bool Disposed { get; private set; }
+
+        public bool HasExited => Disposed;
 
         public Task WaitForExitAsync(CancellationToken cancellationToken)
         {

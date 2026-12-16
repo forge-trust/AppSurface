@@ -100,6 +100,55 @@ class GeneratedManifestTests(unittest.TestCase):
             self.assertEqual("1", file_count)
             self.assertEqual("viewer.mjs", bundles)
 
+    def test_flat_published_layout_ignores_symlinked_unused_generation_directory(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-published-flat-symlink-") as directory:
+            output_root = Path(directory) / "generated-output"
+            output_root.mkdir()
+            write_generated_output(output_root)
+            published_root = Path(directory) / "published-output"
+            published_root.mkdir()
+            (published_root / "manifest.json").write_bytes((output_root / "manifest.json").read_bytes())
+            (published_root / "viewer.mjs").write_bytes((output_root / "generated" / "viewer.mjs").read_bytes())
+            outside_root = Path(directory) / "outside"
+            outside_root.mkdir()
+            (published_root / "generated").symlink_to(outside_root, target_is_directory=True)
+
+            receipt = verifier.verify_generated_output(
+                output_root,
+                PRERELEASE_VERSION,
+                published_root,
+            )
+
+            digest, file_count, bundles = receipt.split("\t")
+            self.assertEqual(64, len(digest))
+            self.assertEqual("1", file_count)
+            self.assertEqual("viewer.mjs", bundles)
+
+    def test_valid_output_matches_published_asset_under_generation_directory(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-published-generation-") as directory:
+            output_root = Path(directory) / "generated-output"
+            output_root.mkdir()
+            write_generated_output(output_root)
+            published_root = Path(directory) / "published-output"
+            published_root.mkdir()
+            (published_root / "manifest.json").write_bytes((output_root / "manifest.json").read_bytes())
+            published_generation = published_root / "generated"
+            published_generation.mkdir()
+            (published_generation / "viewer.mjs").write_bytes(
+                (output_root / "generated" / "viewer.mjs").read_bytes()
+            )
+
+            receipt = verifier.verify_generated_output(
+                output_root,
+                PRERELEASE_VERSION,
+                published_root,
+            )
+
+            digest, file_count, bundles = receipt.split("\t")
+            self.assertEqual(64, len(digest))
+            self.assertEqual("1", file_count)
+            self.assertEqual("viewer.mjs", bundles)
+
     def test_rejects_mismatched_package_version_with_existing_diagnostic(self):
         with tempfile.TemporaryDirectory(prefix="likec4-version-") as directory:
             output_root = Path(directory)
@@ -114,6 +163,21 @@ class GeneratedManifestTests(unittest.TestCase):
             manifest = write_generated_output(output_root)
             manifest["generationDirectory"] = "../outside"
             (output_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            with self.assertRaisesRegex(SystemExit, "generation directory escapes its output root"):
+                verifier.verify_generated_output(output_root, PRERELEASE_VERSION)
+
+    def test_rejects_symlinked_generation_directory_escape(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-generation-symlink-") as directory:
+            output_root = Path(directory) / "output"
+            output_root.mkdir()
+            write_generated_output(output_root)
+            generated_root = output_root / "generated"
+            (generated_root / "viewer.mjs").unlink()
+            generated_root.rmdir()
+            outside_root = Path(directory) / "outside"
+            outside_root.mkdir()
+            generated_root.symlink_to(outside_root, target_is_directory=True)
 
             with self.assertRaisesRegex(SystemExit, "generation directory escapes its output root"):
                 verifier.verify_generated_output(output_root, PRERELEASE_VERSION)
@@ -156,6 +220,34 @@ class StaticExportTests(unittest.TestCase):
             self.assertEqual("/routes/architecture.html", document_url)
             self.assertEqual("7", mount_count)
             self.assertEqual(viewer_path, viewer_paths)
+
+    def test_rejects_canonical_artifact_path_escape(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-static-artifact-escape-") as directory:
+            export_root = Path(directory)
+            prefix = f"/product/docs/releases/{PRERELEASE_VERSION}"
+            write_static_export(export_root, prefix)
+            route_manifest_path = export_root / ".appsurface-docs-route-manifest.json"
+            route_manifest = json.loads(route_manifest_path.read_text(encoding="utf-8"))
+            route_manifest["entries"][0]["canonicalArtifactPath"] = "../architecture.html"
+            route_manifest_path.write_text(json.dumps(route_manifest), encoding="utf-8")
+
+            with self.assertRaisesRegex(SystemExit, "canonical artifact escapes the export tree"):
+                verifier.verify_static_export(export_root, prefix)
+
+    def test_rejects_symlinked_canonical_artifact_escape(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-static-artifact-symlink-") as directory:
+            export_root = Path(directory) / "export"
+            export_root.mkdir()
+            prefix = f"/product/docs/releases/{PRERELEASE_VERSION}"
+            write_static_export(export_root, prefix)
+            outside_page = Path(directory) / "outside.html"
+            outside_page.write_text("outside", encoding="utf-8")
+            canonical_page = export_root / "routes" / "architecture.html"
+            canonical_page.unlink()
+            canonical_page.symlink_to(outside_page)
+
+            with self.assertRaisesRegex(SystemExit, "canonical artifact escapes the export tree"):
+                verifier.verify_static_export(export_root, prefix)
 
     def test_rejects_viewer_reference_outside_release_prefix(self):
         with tempfile.TemporaryDirectory(prefix="likec4-static-prefix-") as directory:

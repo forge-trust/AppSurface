@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using AngleSharp;
 using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
+using ForgeTrust.AppSurface.Docs.Services;
 using ForgeTrust.AppSurface.ReleaseContracts;
 
 namespace ForgeTrust.AppSurface.Release;
@@ -570,7 +571,11 @@ internal static class ReleaseDocsStaticConceptPublication
         var release = releases.Single(item => item.Version == sourceIdentity.Version && string.Equals(item.ManifestSha256, sourceIdentity.ReleaseManifestSha256, StringComparison.OrdinalIgnoreCase));
         var mount = Join(root, "v/" + Uri.EscapeDataString(release.Version));
         RebaseDocument(document, mount, release.UsesExportRoot);
-        var viewerScripts = BindFenceModuleIntegrity(document, mount, release.FilePins!);
+        var filePins = release.FilePins!;
+        var viewerScripts = DocFenceArchiveModuleBinder.Bind(
+            document,
+            mount,
+            member => filePins.TryGetValue(member, out var pin) ? pin.Sha256 : null);
         var sourceKey = DocConceptIdentityIndex.CreateSourceKey(config.InstanceId, sourceIdentity);
         var choiceLinks = new List<DocConceptChoiceLink>();
         foreach (var target in releases.Where(item => item.IsPublic && item.Version != sourceIdentity.Version))
@@ -672,30 +677,6 @@ internal static class ReleaseDocsStaticConceptPublication
 
     /// <summary>The build-owned existing theme bootstrap hash; the Docs parity test binds it to the theme package.</summary>
     internal const string ThemeBootstrapHash = "sha256-+j2Lg3GeG7Bz0atNRFfABL82+IWJ7cDIZxWaD7ngdio=";
-
-    private static IReadOnlyCollection<string> BindFenceModuleIntegrity(
-        IDocument document,
-        string mount,
-        IReadOnlyDictionary<string, StaticFilePin> filePins)
-    {
-        var viewerScripts = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var script in document.QuerySelectorAll(DocFenceArchiveModule.Selector))
-        {
-            var integrity = DocFenceArchiveModule.GetIntegrity(
-                script.GetAttribute("src"),
-                mount,
-                script.GetAttribute(DocFenceArchiveModule.ProviderAttribute),
-                script.GetAttribute(DocFenceArchiveModule.AssetAttribute),
-                member => filePins.TryGetValue(member, out var pin) ? pin.Sha256 : null);
-            if (integrity is not null)
-            {
-                script.SetAttribute("integrity", integrity);
-                viewerScripts.Add(integrity);
-            }
-        }
-
-        return viewerScripts;
-    }
 
     private static string StaticPolicy(IDocument? document = null, IReadOnlyCollection<string>? viewerScripts = null)
     {

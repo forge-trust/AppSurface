@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -7,6 +8,7 @@ import test from 'node:test'
 import {
   acquireDirectoryLock,
   computeInputHash,
+  currentManifestIsValid,
   isToolchainReady,
   listWorkspaceFiles,
   ownerIsStale,
@@ -244,6 +246,93 @@ test('reports a missing LikeC4 CLI entry while rejecting a warm toolchain', asyn
   }
 
   assert.deepEqual(diagnostics, [`LikeC4 CLI entry is missing at '${cliEntryPath}'.`])
+})
+
+test('rejects incomplete cached project metadata for otherwise current inputs', async t => {
+  const root = await temporaryDirectory(t)
+  const manifestPath = path.join(root, 'manifest.json')
+  const generationVersion = 'g-test-generation'
+  const assetBytes = Buffer.from('viewer bundle')
+  const assetPath = path.join(root, 'generations', generationVersion, 'assets', `${generationVersion}.js`)
+  await mkdir(path.dirname(assetPath), { recursive: true })
+  await writeFile(assetPath, assetBytes)
+
+  const inputHash = 'a'.repeat(64)
+  const toolchainHash = 'b'.repeat(64)
+  const request = {
+    packageVersion: '1.2.3',
+    projects: [{ name: 'first-model' }, { name: 'second-model' }],
+  }
+  const makeProject = name => ({
+    name,
+    project: null,
+    projectId: name,
+    assetId: generationVersion,
+    views: [{ id: 'home', title: 'Home', type: 'element', variant: null }],
+  })
+  const manifest = {
+    schemaVersion: 1,
+    packageId: 'ForgeTrust.AppSurface.Docs.LikeC4',
+    packageVersion: request.packageVersion,
+    generationVersion,
+    inputHash,
+    toolchainHash,
+    generationDirectory: `generations/${generationVersion}`,
+    projects: request.projects.map(project => makeProject(project.name)),
+    files: [{
+      assetId: generationVersion,
+      path: `assets/${generationVersion}.js`,
+      sha256: createHash('sha256').update(assetBytes).digest('hex'),
+      size: assetBytes.length,
+    }],
+  }
+
+  await writeFile(manifestPath, JSON.stringify(manifest))
+  assert.equal(await currentManifestIsValid(manifestPath, request, inputHash, toolchainHash), true)
+
+  const incompleteProjects = [
+    { description: 'empty project list', projects: [] },
+    { description: 'missing requested project', projects: [manifest.projects[0]] },
+    {
+      description: 'unexpected project key',
+      projects: [manifest.projects[0], { ...manifest.projects[1], name: 'unexpected-model' }],
+    },
+    {
+      description: 'duplicate project key',
+      projects: [manifest.projects[0], { ...manifest.projects[0] }],
+    },
+    {
+      description: 'wrong bundled asset',
+      projects: [manifest.projects[0], { ...manifest.projects[1], assetId: 'g-other-generation' }],
+    },
+    {
+      description: 'empty view list',
+      projects: [manifest.projects[0], { ...manifest.projects[1], views: [] }],
+    },
+    {
+      description: 'unusable view metadata',
+      projects: [manifest.projects[0], {
+        ...manifest.projects[1],
+        views: [{ id: ' ', title: 'Home', type: 'element', variant: null }],
+      }],
+    },
+    {
+      description: 'duplicate view key',
+      projects: [manifest.projects[0], {
+        ...manifest.projects[1],
+        views: [...manifest.projects[1].views, { ...manifest.projects[1].views[0] }],
+      }],
+    },
+  ]
+
+  for (const { description, projects } of incompleteProjects) {
+    await writeFile(manifestPath, JSON.stringify({ ...manifest, projects }))
+    assert.equal(
+      await currentManifestIsValid(manifestPath, request, inputHash, toolchainHash),
+      false,
+      description,
+    )
+  }
 })
 
 test('hashes files reached through symlinked directories and files, including additions and removals', async t => {

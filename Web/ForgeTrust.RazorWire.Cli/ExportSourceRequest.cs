@@ -81,20 +81,12 @@ public sealed record ExportSourceRequest(
         new Dictionary<string, string>();
 
     /// <summary>
-    /// Skips only the launcher's generic HTTP readiness GET after it observes a listening address.
+    /// Uses readiness checks for a consuming project's private handoff.
     /// </summary>
     /// <remarks>
-    /// This internal seam is reserved for project-backed handoff workflows that must inspect their private readiness
-    /// document before making the first request to application content. Ordinary resolver callers retain the HTTP probe.
+    /// The resolver requires the launched application to publish a loopback listener and skips its generic HTTP
+    /// readiness GET so the caller can inspect the private handoff before requesting application content. Ordinary
+    /// resolver callers retain the HTTP probe.
     /// </remarks>
-    internal bool SkipHttpReadinessProbe { get; init; }
-
-    /// <summary>
-    /// Requires a launched target to publish an actual loopback listening address before returning it to the caller.
-    /// </summary>
-    /// <remarks>
-    /// This is used by private project preview and handoff workflows. The resolver checks the address emitted by the
-    /// running server because host configuration can override a requested <c>--urls</c> value.
-    /// </remarks>
-    internal bool RequireLoopbackListener { get; init; }
+    internal bool UsePrivateHandoffReadiness { get; init; }
 }

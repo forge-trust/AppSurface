@@ -909,22 +909,10 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         AppSurfaceDocsVerifiedReleaseArchive archive)
     {
         var document = new HtmlParser().ParseDocument(html);
-        var viewerScripts = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var script in document.QuerySelectorAll(DocFenceArchiveModule.Selector))
-        {
-            var integrity = DocFenceArchiveModule.GetIntegrity(
-                script.GetAttribute("src"),
-                mount,
-                script.GetAttribute(DocFenceArchiveModule.ProviderAttribute),
-                script.GetAttribute(DocFenceArchiveModule.AssetAttribute),
-                member => archive.TryGetFile(member, out var file) ? file.Sha256 : null);
-            if (integrity is not null)
-            {
-                script.SetAttribute("integrity", integrity);
-                viewerScripts.Add(integrity);
-            }
-        }
-
+        var viewerScripts = DocFenceArchiveModuleBinder.Bind(
+            document,
+            mount,
+            member => archive.TryGetFile(member, out var file) ? file.Sha256 : null);
         return viewerScripts.Count > 0 ? (document.ToHtml(), viewerScripts) : (html, viewerScripts);
     }
 

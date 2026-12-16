@@ -171,14 +171,14 @@ public sealed class ExportSourceResolver
                 AppReadyTimeout.TotalSeconds);
 
             var baseUrl = await WaitForBoundBaseUrlAsync(boundBaseUrlSource, logs, cancellationToken);
-            if (request.RequireLoopbackListener && !IsLoopbackListeningBaseUrl(baseUrl))
+            if (request.UsePrivateHandoffReadiness && !IsLoopbackListeningBaseUrl(baseUrl))
             {
                 throw new InvalidOperationException(
                     $"Target application published non-loopback listening URL '{baseUrl}' for a private project handoff. "
                     + "Configure the consuming host to bind only to loopback.");
             }
 
-            if (!request.SkipHttpReadinessProbe)
+            if (!request.UsePrivateHandoffReadiness)
             {
                 await WaitForAppReadyAsync(
                     baseUrl,

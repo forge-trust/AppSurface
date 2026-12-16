@@ -93,9 +93,8 @@ public class ExportSourceResolverTests
     {
         var fakeProcess = new FakeTargetAppProcess();
         var factory = new FakeTargetAppProcessFactory(_ => fakeProcess);
-        var resolver = CreateResolver(
-            factory,
-            new TestHttpHelpers.Factory(TestHttpHelpers.FixedStatus(System.Net.HttpStatusCode.OK)));
+        var httpFactory = new TestHttpHelpers.Factory(TestHttpHelpers.FixedStatus(System.Net.HttpStatusCode.OK));
+        var resolver = CreateResolver(factory, httpFactory);
         resolver.ListeningUrlTimeout = TimeSpan.FromSeconds(1);
         resolver.AppReadyTimeout = TimeSpan.FromSeconds(1);
         resolver.AppReadyPollInterval = TimeSpan.FromMilliseconds(10);
@@ -117,10 +116,11 @@ public class ExportSourceResolverTests
         Assert.Equal("http://127.0.0.1:5010", result.BaseUrl);
         Assert.True(fakeProcess.Started);
         Assert.False(fakeProcess.Disposed);
+        Assert.Equal(["ExportEngine"], httpFactory.RequestedClientNames);
     }
 
     [Fact]
-    public async Task ResolveAsync_Should_Skip_Generic_Http_Readiness_Probe_For_Private_Handoff()
+    public async Task ResolveAsync_Should_UsePrivateHandoffReadinessWithoutGenericHttpProbe()
     {
         var fakeProcess = new FakeTargetAppProcess();
         var factory = new FakeTargetAppProcessFactory(_ => fakeProcess);
@@ -134,7 +134,7 @@ public class ExportSourceResolverTests
             [],
             false)
         {
-            SkipHttpReadinessProbe = true
+            UsePrivateHandoffReadiness = true
         };
         fakeProcess.OnStart = () => fakeProcess.EmitOutput("Now listening on: http://127.0.0.1:5011");
 
@@ -159,8 +159,7 @@ public class ExportSourceResolverTests
             [],
             false)
         {
-            SkipHttpReadinessProbe = true,
-            RequireLoopbackListener = true
+            UsePrivateHandoffReadiness = true
         };
         fakeProcess.OnStart = () => fakeProcess.EmitOutput("Now listening on: http://0.0.0.0:5012");
 

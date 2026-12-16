@@ -9,25 +9,41 @@ namespace ForgeTrust.AppSurface.Cli;
 
 internal interface IAppSurfaceDocsProjectHostLauncher
 {
+    /// <summary>Starts a consuming project for the requested private Docs handoff.</summary>
+    /// <remarks>
+    /// Implementations require a preview or export handoff mode and return only after the consuming process has
+    /// published its loopback listening address. The caller validates the required handoff path, run identity, and
+    /// process exit state before proceeding.
+    /// </remarks>
+    /// <param name="request">The project, environment, and required handoff mode for this launch.</param>
+    /// <param name="cancellationToken">Cancellation observed while publishing and starting the project.</param>
+    /// <returns>The started process, including its required handoff and lifetime state.</returns>
     Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
-        AppSurfaceDocsHostArgs args,
-        string environmentName,
-        CancellationToken cancellationToken,
-        bool skipHttpReadinessProbe = false,
-        string? handoffMode = null,
-        string? instanceName = null);
+        AppSurfaceDocsProjectHandoffRequest request,
+        CancellationToken cancellationToken);
 }
 
+/// <summary>Owns a consuming Docs project process and the private handoff state for its launch.</summary>
+/// <remarks>
+/// Implementations must provide a nonblank handoff path and run identity, the actual process exit state, and a wait
+/// operation that completes when the process exits.
+/// </remarks>
 internal interface IAppSurfaceDocsProjectHostProcess : IAsyncDisposable
 {
+    /// <summary>Gets the loopback base URL reported by the started application.</summary>
     string BaseUrl { get; }
 
-    string HandoffPath => string.Empty;
+    /// <summary>Gets the private handoff file path created for this launch.</summary>
+    string HandoffPath { get; }
 
-    string RunId => string.Empty;
+    /// <summary>Gets the run identity the handoff must report.</summary>
+    string RunId { get; }
 
-    bool HasExited => false;
+    /// <summary>Gets whether the consuming process has exited.</summary>
+    bool HasExited { get; }
 
+    /// <summary>Waits for the consuming process to exit.</summary>
+    /// <param name="cancellationToken">Cancellation observed while waiting for process exit.</param>
     Task WaitForExitAsync(CancellationToken cancellationToken);
 }
 
@@ -112,13 +128,7 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
         ArgumentNullException.ThrowIfNull(projectLaunch);
         var instanceName = projectLaunch.InstanceName;
         var startupClock = Stopwatch.StartNew();
-        var process = await launcher.StartAsync(
-            request.HostArgs,
-            request.EnvironmentName,
-            cancellationToken,
-            skipHttpReadinessProbe: true,
-            handoffMode: request.HandoffMode,
-            instanceName: instanceName);
+        var process = await launcher.StartAsync(request, cancellationToken);
 
         try
         {
@@ -154,15 +164,31 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
     }
 
     public async Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
-        AppSurfaceDocsHostArgs args,
-        string environmentName,
-        CancellationToken cancellationToken,
-        bool skipHttpReadinessProbe = false,
-        string? handoffMode = null,
-        string? instanceName = null)
+        AppSurfaceDocsProjectHandoffRequest request,
+        CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(args.ProjectLaunch);
-        ArgumentException.ThrowIfNullOrWhiteSpace(environmentName);
+        ArgumentNullException.ThrowIfNull(request);
+        var args = request.HostArgs;
+        var projectLaunch = args.ProjectLaunch;
+        ArgumentNullException.ThrowIfNull(projectLaunch);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.EnvironmentName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.HandoffMode);
+
+        var isExport = string.Equals(
+            request.HandoffMode,
+            AppSurfaceDocsProjectHandoffService.ExportMode,
+            StringComparison.Ordinal);
+        var isPreview = string.Equals(
+            request.HandoffMode,
+            AppSurfaceDocsProjectHandoffService.PreviewMode,
+            StringComparison.Ordinal);
+        if (!isExport && !isPreview)
+        {
+            throw new ArgumentException(
+                $"The Docs project handoff mode must be '{AppSurfaceDocsProjectHandoffService.PreviewMode}' or "
+                + $"'{AppSurfaceDocsProjectHandoffService.ExportMode}'.",
+                nameof(request));
+        }
 
         var runDirectory = CreatePrivateRunDirectory();
         try
@@ -170,23 +196,21 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
             var runId = Guid.NewGuid().ToString("N");
             var handoffPath = PathUtils.PathUnder(runDirectory, "handoff.json");
             using var startupTimeout = CreateStartupTimeout(args.StartupTimeout, cancellationToken);
-            var isExport = string.Equals(handoffMode, AppSurfaceDocsProjectHandoffService.ExportMode, StringComparison.Ordinal);
             var processArgs = new ExportSourceRequest(
                 ExportSourceKind.Project,
-                args.ProjectLaunch.ProjectPath,
-                args.ProjectLaunch.Framework,
+                projectLaunch.ProjectPath,
+                projectLaunch.Framework,
                 BuildApplicationArguments(args.Args, args.StrictHarvest && !isExport),
                 NoBuild: false)
             {
                 PrivateRunDirectory = runDirectory,
-                SkipHttpReadinessProbe = skipHttpReadinessProbe,
-                RequireLoopbackListener = true,
+                UsePrivateHandoffReadiness = true,
                 EnvironmentOverrides = BuildEnvironmentOverrides(
-                    environmentName,
-                    handoffMode,
+                    request.EnvironmentName,
+                    request.HandoffMode,
                     handoffPath,
                     runId,
-                    instanceName,
+                    projectLaunch.InstanceName,
                     args.StrictHarvest && isExport)
             };
 
@@ -265,7 +289,7 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
 
     private static IReadOnlyDictionary<string, string> BuildEnvironmentOverrides(
         string environmentName,
-        string? handoffMode,
+        string handoffMode,
         string handoffPath,
         string runId,
         string? instanceName,
@@ -274,16 +298,13 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         var overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             [AspNetCoreEnvironment] = environmentName,
-            [DotNetEnvironment] = environmentName
+            [DotNetEnvironment] = environmentName,
+            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.ModeConfigurationKey)] = handoffMode,
+            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.PathConfigurationKey)] = handoffPath,
+            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.RunIdConfigurationKey)] = runId,
+            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.InstanceConfigurationKey)] = instanceName ?? "default",
+            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.StrictConfigurationKey)] = strictHarvest.ToString(CultureInfo.InvariantCulture)
         };
-        if (!string.IsNullOrWhiteSpace(handoffMode))
-        {
-            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.ModeConfigurationKey)] = handoffMode;
-            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.PathConfigurationKey)] = handoffPath;
-            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.RunIdConfigurationKey)] = runId;
-            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.InstanceConfigurationKey)] = instanceName ?? "default";
-            overrides[ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.StrictConfigurationKey)] = strictHarvest.ToString(CultureInfo.InvariantCulture);
-        }
 
         return overrides;
     }

@@ -33,7 +33,6 @@ public sealed class DocsProjectRunnerTests : IDisposable
         await runner.ExportAsync(args, CancellationToken.None);
 
         Assert.Equal("Production", launcher.EnvironmentName);
-        Assert.True(launcher.SkipHttpReadinessProbe);
         Assert.Equal("export", launcher.Mode);
         Assert.Equal(Instance, launcher.InstanceName);
         Assert.Equal(strictHarvest, launcher.StrictHarvest);
@@ -180,7 +179,6 @@ public sealed class DocsProjectRunnerTests : IDisposable
         Assert.Equal(new Uri(launcher.Process.BaseUrl + DocsRoot), browser.LastAttempt);
         Assert.Equal("Development", launcher.EnvironmentName);
         Assert.Equal("preview", launcher.Mode);
-        Assert.True(launcher.SkipHttpReadinessProbe);
         Assert.True(launcher.Process.Disposed);
     }
 
@@ -301,20 +299,18 @@ public sealed class DocsProjectRunnerTests : IDisposable
     {
         internal ProjectProcess Process { get; } = new(handoffPath);
         internal string? EnvironmentName { get; private set; }
-        internal bool SkipHttpReadinessProbe { get; private set; }
         internal string? Mode { get; private set; }
         internal string? InstanceName { get; private set; }
         internal bool StrictHarvest { get; private set; }
 
         public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
-            AppSurfaceDocsHostArgs args, string environmentName, CancellationToken cancellationToken,
-            bool skipHttpReadinessProbe, string? handoffMode, string? instanceName)
+            AppSurfaceDocsProjectHandoffRequest request,
+            CancellationToken cancellationToken)
         {
-            EnvironmentName = environmentName;
-            SkipHttpReadinessProbe = skipHttpReadinessProbe;
-            Mode = handoffMode;
-            InstanceName = instanceName;
-            StrictHarvest = args.StrictHarvest;
+            EnvironmentName = request.EnvironmentName;
+            Mode = request.HandoffMode;
+            InstanceName = request.HostArgs.ProjectLaunch?.InstanceName;
+            StrictHarvest = request.HostArgs.StrictHarvest;
             onStart?.Invoke();
             return Task.FromResult<IAppSurfaceDocsProjectHostProcess>(Process);
         }
@@ -325,6 +321,7 @@ public sealed class DocsProjectRunnerTests : IDisposable
         public string HandoffPath { get; } = handoffPath;
         public string BaseUrl => "http://127.0.0.1:5017";
         public string RunId => DocsProjectRunnerTests.RunId;
+        public bool HasExited => Disposed;
         internal bool Disposed { get; private set; }
 
         public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
