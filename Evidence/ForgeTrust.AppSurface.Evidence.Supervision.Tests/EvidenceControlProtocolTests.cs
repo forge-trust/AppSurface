@@ -288,7 +288,17 @@ public sealed class EvidenceControlProtocolTests
     [Fact]
     public void InvalidUtf8AndSurrogatesCannotBecomeReplacementText()
     {
-        Reject(new byte[] { (byte)'{', (byte)'"', 0xff, (byte)'"', (byte)':', (byte)'0', (byte)'}' });
+        const string valid = "{\"op\":\"run\",\"executable\":\"tool\",\"arguments\":[\"x\uFFFDy\"],\"working_directory\":\"source\"}";
+        var accepted = Assert.IsType<EvidenceRunControlRequest>(Parse(valid));
+        Assert.Equal("x\uFFFDy", Assert.Single(accepted.Arguments));
+        var invalid = Encoding.UTF8.GetBytes(valid);
+        var replacement = Encoding.UTF8.GetBytes("\uFFFD");
+        var offset = invalid.AsSpan().IndexOf(replacement);
+        Assert.True(offset >= 0);
+        invalid[offset] = 0xff;
+        invalid[offset + 1] = (byte)'x';
+        invalid[offset + 2] = (byte)'x';
+        Reject(invalid);
         Reject("{\"op\":\"run\",\"executable\":\"t\",\"arguments\":[\"\\uD800\"],\"working_directory\":\"s\"}");
     }
 

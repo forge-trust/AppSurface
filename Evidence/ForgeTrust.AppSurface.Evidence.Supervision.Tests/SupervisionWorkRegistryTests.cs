@@ -139,19 +139,35 @@ public sealed class SupervisionWorkRegistryTests
         var first = registry.BeginWorkload();
         var second = registry.BeginWorkload();
         var start = Barrier();
-        var closers = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+        var joins = Enumerable.Range(0, 8)
+            .Select(_ => new TaskCompletionSource<Task<bool>>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        var closers = joins.Select(join => Task.Run(async () =>
         {
             await start.Task.WaitAsync(Guard);
-            return await registry.CloseAndJoinWorkloadsAsync().WaitAsync(Guard);
+            var actual = registry.CloseAndJoinWorkloadsAsync();
+            join.SetResult(actual);
+            return await actual.WaitAsync(Guard);
         })).ToArray();
         start.SetResult();
         var witness = registry.CloseAndJoinWorkloadsAsync();
-        Assert.Equal(2, registry.ActiveWorkloads);
-        Assert.False(witness.IsCompleted);
-        Assert.True(first.Complete());
-        Assert.Equal(1, registry.ActiveWorkloads);
-        Assert.False(witness.IsCompleted);
-        Assert.True(second.Complete());
+        try
+        {
+            var actualJoins = await Task.WhenAll(joins.Select(join => join.Task)).WaitAsync(Guard);
+            Assert.Equal(2, registry.ActiveWorkloads);
+            Assert.False(witness.IsCompleted);
+            Assert.All(actualJoins, join => Assert.False(join.IsCompleted));
+            Assert.True(first.Complete());
+            Assert.Equal(1, registry.ActiveWorkloads);
+            Assert.False(witness.IsCompleted);
+            Assert.All(actualJoins, join => Assert.False(join.IsCompleted));
+            Assert.True(second.Complete());
+        }
+        finally
+        {
+            first.Complete();
+            second.Complete();
+            await Task.WhenAll(closers).WaitAsync(Guard);
+        }
         Assert.True(await witness.WaitAsync(Guard));
         Assert.All(await Task.WhenAll(closers).WaitAsync(Guard), result => Assert.True(result));
         Assert.Throws<InvalidOperationException>(() => registry.BeginWorkload());

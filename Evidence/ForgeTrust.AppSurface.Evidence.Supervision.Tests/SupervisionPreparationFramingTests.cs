@@ -28,8 +28,10 @@ public sealed class SupervisionPreparationFramingTests
         Assert.True(stream.CanWrite);
         await framing.WriteResponseAsync(Encoding.UTF8.GetBytes("{\"ok\":true,\"descriptor\":{}}"), default);
         Assert.False(stream.CanWrite);
-        var lines = Encoding.UTF8.GetString(stream.ToArray()[Request.Length..]).Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(3, lines.Length);
+        var lines = Encoding.UTF8.GetString(stream.ToArray()[Request.Length..]).Split('\n');
+        Assert.Equal(4, lines.Length);
+        Assert.All(lines[..3], line => Assert.NotEmpty(line));
+        Assert.Empty(lines[3]);
         using var prepared = JsonDocument.Parse(lines[0]);
         Assert.Equal("pre-admission", prepared.RootElement.GetProperty("phase").GetString());
         Assert.Equal(remainingMilliseconds, prepared.RootElement.GetProperty("remaining_job_ms").GetInt64());

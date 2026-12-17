@@ -17,7 +17,7 @@ MAX_RETAINER = 131072
 
 NONE = (
     "procedures/slot/retain-none.sh.in",
-    "30e643a42b4d0d65fb77d07f34a0efdd811328240d25f4f30b8c0d11714b909f",
+    "7f4aafe6fc650bc5849a3df66f2ec2e41b6bce9e6a0ac4a2788c0837d76f0470",
 )
 RETAINERS = {"None": NONE}
 

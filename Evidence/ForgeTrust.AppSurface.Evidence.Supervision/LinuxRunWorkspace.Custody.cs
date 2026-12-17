@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -122,6 +123,13 @@ internal sealed partial class LinuxRunWorkspace
             catch (Exception error) when (Recoverable(error))
             {
                 throw custody._lifetime.AbortTransfer(custody._transfer, error, custody.Dispose);
+            }
+            catch
+            {
+                custody._lifetime.Quarantine();
+                try { custody.Dispose(); }
+                catch (Exception error) when (Recoverable(error)) { }
+                throw;
             }
         }
 
@@ -254,20 +262,30 @@ internal sealed partial class LinuxRunWorkspace
             CloseOriginalOwnersAsync(_worker, () => _workspace.CloseOriginalForCustody(this), _transfer.Diagnostics);
 
         /// <summary>Joins the original worker disposal before closing the original workspace handles.</summary>
-        /// <remarks>Always attempts both recoverable closes. A failure preserves the first diagnostic and
-        /// rejects the transfer. This procedure cannot issue custody or grant account release.</remarks>
+        /// <remarks>Always attempts both closes. A fatal failure is rethrown after both attempts.
+        /// A recoverable failure preserves the first diagnostic and rejects the transfer.</remarks>
         internal static async Task CloseOriginalOwnersAsync(IAsyncDisposable worker, Action closeWorkspace,
             LinuxCustodyFailureLatch failures)
         {
             var failed = false;
+            Exception? fatal = null;
             failures.At(LinuxCustodyOperation.OriginalOwnerClose, null);
             try { await worker.DisposeAsync().ConfigureAwait(false); }
-            catch (Exception error) when (Recoverable(error))
-            { failures.CaptureCurrent(SupervisionCustodyFailure.LocalCloseFailed, error); failed = true; }
+            catch (Exception error)
+            {
+                if (Recoverable(error)) failures.CaptureCurrent(SupervisionCustodyFailure.LocalCloseFailed, error);
+                else fatal = error;
+                failed = true;
+            }
             failures.At(LinuxCustodyOperation.OriginalOwnerClose, null);
             try { closeWorkspace(); }
-            catch (Exception error) when (Recoverable(error))
-            { failures.CaptureCurrent(SupervisionCustodyFailure.LocalCloseFailed, error); failed = true; }
+            catch (Exception error)
+            {
+                if (!Recoverable(error)) fatal ??= error;
+                else if (fatal is null) failures.CaptureCurrent(SupervisionCustodyFailure.LocalCloseFailed, error);
+                failed = true;
+            }
+            if (fatal is not null) ExceptionDispatchInfo.Capture(fatal).Throw();
             if (failed) throw LinuxWorkspaceLayout.Invalid();
         }
 

@@ -494,6 +494,8 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         var observationInputs = TestPathUtils.PathUnder(fixture.Root, "observation-inputs");
         Directory.CreateDirectory(observationInputs);
         arrangeObservationInputs?.Invoke(observationInputs);
+        // Invalid project shards must reach the post-collection checks with a valid replay.
+        if (changeCoverage is not null) fixture.WriteObservationReplay(observationInputs, currentAttempt);
         var candidate = TestPathUtils.PathUnder(fixture.Root, "appsurface");
         await File.WriteAllTextAsync(candidate, "installed candidate placeholder");
         var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
@@ -503,9 +505,11 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             EvidenceAttempt = evidenceAttempt,
         };
         fixture.SdkResponses.Enqueue(ObservationCoverageSupplement.RequiredSdk);
+        var collected = false;
         var collector = fixture.CreateWithSettings(settings, async (request, _) =>
         {
             Assert.Contains("--solution", request.Arguments);
+            collected = true;
             await fixture.CompleteCommandAsync(request);
             await WriteCanonicalProjectReportsAsync(coverage);
             if (changeCoverage is not null)
@@ -516,6 +520,7 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
             WithWorkflowAsync(() => collector.CollectAsync(CancellationToken.None), fixture.Root, currentAttempt));
 
+        Assert.Equal(changeCoverage is not null, collected);
         Assert.False(File.Exists(TestPathUtils.PathUnder(coverage, "collection-receipt.json")));
         Assert.Empty(fixture.Writer.WrittenArtifacts);
         return error;
@@ -1900,6 +1905,55 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
 
         private static string Hash(byte[] bytes) =>
             Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+
+        public void WriteObservationReplay(string inputs, string attempt)
+        {
+            const string supervision = "ForgeTrust.AppSurface.Evidence.Supervision";
+            const string qualification = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
+            var selector = TestPathUtils.PathUnder(inputs, $"observation-coverage-None-123-{attempt}");
+            Directory.CreateDirectory(selector);
+            var report = new XElement("coverage", new XAttribute("lines-covered", 2), new XAttribute("lines-valid", 2),
+                new XAttribute("branches-covered", 0), new XAttribute("branches-valid", 0),
+                new XElement("packages",
+                    Package("Evidence", supervision, "LinuxWorkerProcess", "LinuxWorkerProcess.cs"),
+                    Package("tools", qualification, "EvidenceObservationWorkerExecution/<RunAuthenticatedAsync>d__0",
+                        "EvidenceObservationWorkerExecution.cs")));
+            var reportPath = TestPathUtils.PathUnder(selector, ObservationCoverageSupplement.ReportFileName);
+            report.Save(reportPath);
+            var sourceCaptureSha256 = new string('c', 64);
+            var result = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schema = "issue779-checkpoint1-result-v1", source = Commit, selector = "None",
+                source_capture_sha256 = sourceCaptureSha256, build_receipt_sha256 = new string('a', 64),
+                plan_sha256 = new string('b', 64), exit = 0, skipped = 0, native_acceptance = false,
+                cases = new[] { "N01", "N02", "N03" }.Select(name => new
+                {
+                    @case = name, passed = true, skipped = false,
+                    procedure_sha256 = new string('d', 64), evidence_sha256 = new string('e', 64)
+                })
+            });
+            File.WriteAllBytes(TestPathUtils.PathUnder(selector, ObservationCoverageSupplement.ResultFileName), result);
+            var receipt = new
+            {
+                schemaVersion = 2, selector = "None", commit = Commit, tree = new string('b', 40),
+                sdk = ObservationCoverageSupplement.RequiredSdk, repository = "forge-trust/AppSurface",
+                runId = "123", runAttempt = attempt, sourceCaptureSha256,
+                replayResultSha256 = Hash(result), reportSha256 = Hash(File.ReadAllBytes(reportPath))
+            };
+            File.WriteAllBytes(TestPathUtils.PathUnder(selector, ObservationCoverageSupplement.ReceiptFileName),
+                JsonSerializer.SerializeToUtf8Bytes(receipt));
+
+            XElement Package(string folder, string module, string type, string source)
+            {
+                var directory = TestPathUtils.PathUnder(Root, folder, module);
+                Directory.CreateDirectory(directory);
+                var path = TestPathUtils.PathUnder(directory, source);
+                File.WriteAllText(path, "// Synthetic source for coverage collection tests");
+                return new XElement("package", new XAttribute("name", module), new XElement("classes",
+                    new XElement("class", new XAttribute("name", $"{module}.{type}"), new XAttribute("filename", path),
+                        new XElement("lines", new XElement("line", new XAttribute("number", 1), new XAttribute("hits", 1))))));
+            }
+        }
 
         public async Task WriteNativeV2ProofAsync(string output, string defect)
         {

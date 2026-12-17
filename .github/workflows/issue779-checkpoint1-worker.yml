@@ -77,10 +77,20 @@ jobs:
           cp /etc/apt/apt-mirrors.txt "$C1_EVIDENCE/runtime-mirrors-before.txt"
           # Use the same complete entry grammar for recognition and replacement.
           mirror_pattern='^http://(azure\.archive\.ubuntu\.com|us-east-[12]\.ec2\.archive\.ubuntu\.com|us-west-2\.ec2\.archive\.ubuntu\.com)/ubuntu(/?)([[:space:]]|$)'
-          grep -Eq "$mirror_pattern" /etc/apt/apt-mirrors.txt
-          sudo --non-interactive sed --in-place --regexp-extended \
-            -e "s@$mirror_pattern@https://archive.ubuntu.com/ubuntu\\2\\3@" \
-            /etc/apt/apt-mirrors.txt
+          if grep -Eq "$mirror_pattern" /etc/apt/apt-mirrors.txt; then
+            sudo --non-interactive sed --in-place --regexp-extended \
+              -e "s@$mirror_pattern@https://archive.ubuntu.com/ubuntu\\2\\3@" \
+              /etc/apt/apt-mirrors.txt
+          else
+            # Hosted images without a regional mirror already carry the two canonical entries.
+            awk '
+              NF == 0 || /^[[:space:]]*#/ { next }
+              $1 ~ /^https:\/\/archive\.ubuntu\.com\/ubuntu\/?$/ { archive = 1; next }
+              $1 ~ /^https:\/\/security\.ubuntu\.com\/ubuntu\/?$/ { security = 1; next }
+              { unexpected = 1 }
+              END { exit !(archive && security && !unexpected) }
+            ' /etc/apt/apt-mirrors.txt
+          fi
           cp /etc/apt/apt-mirrors.txt "$C1_EVIDENCE/runtime-mirrors-after.txt"
           grep -Fq 'https://archive.ubuntu.com/ubuntu' /etc/apt/apt-mirrors.txt
           if grep -iFq 'http://' /etc/apt/apt-mirrors.txt; then
@@ -183,17 +193,24 @@ jobs:
             --runtime "$C1_RUNTIME" --build-receipt "$C1_EVIDENCE/build.json" \
             --output "$C1_EVIDENCE/plan" > "$C1_EVIDENCE/preparation.log" 2>&1
       - name: Execute the fixed genuine Linux procedure with its original clocks
+        id: native
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           ulimit -c 0
-          timeout --signal=KILL 900 sudo --non-interactive /usr/bin/env -i \
+          status=0
+          sudo --non-interactive /usr/bin/env -i \
             PATH=/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_CLI_HOME=/tmp XDG_RUNTIME_DIR=/tmp \
-            /usr/bin/python3 -B .github/issue779-checkpoint1/run-native.py run \
+            /usr/bin/timeout --signal=KILL 900 /usr/bin/python3 -B .github/issue779-checkpoint1/run-native.py run \
             --plan "$C1_EVIDENCE/plan/plan.json" --output "$C1_EVIDENCE/native" \
             --workflow-identity "github-actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            > "$C1_EVIDENCE/native-driver.log" 2>&1
+            > "$C1_EVIDENCE/native-driver.log" 2>&1 || status=$?
+          # Retain ordinary driver failures, but never hand off the tree after a hard timeout.
+          if (( status == 0 || status == 1 )); then
+            echo "driver_returned=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
       - name: Recheck current source after builds and native work
         if: always()
         shell: bash
@@ -201,7 +218,7 @@ jobs:
           python3 -B .github/issue779-checkpoint1/capture-source.py "$C1_SOURCE" "$C1_EVIDENCE/source.json" --verify
       - name: Validate bounded private artifacts
         id: retention
-        if: always()
+        if: always() && !cancelled() && (steps.native.outcome == 'skipped' || steps.native.outputs.driver_returned == 'true')
         shell: bash
         run: |
           set -euo pipefail

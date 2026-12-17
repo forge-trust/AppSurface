@@ -29,14 +29,17 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// </summary>
     internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(75);
 
+    /// <summary>Time reserved within the collection budget for validating and promoting the merged report.</summary>
+    internal static TimeSpan ObservationCompositionReserve { get; } = TimeSpan.FromMinutes(5);
+
     /// <summary>Shares the collector's original CI budget with the optional Observation merge.</summary>
     /// <param name="elapsed">Monotonic time since collection started, including report validation.</param>
-    /// <returns>Only the unspent portion of the collector's command limit.</returns>
+    /// <returns>The unspent command time after reserving time for post-merge composition.</returns>
     internal static TimeSpan ObservationMergeTimeout(TimeSpan elapsed)
     {
-        if (elapsed < TimeSpan.Zero || elapsed >= CollectionCommandTimeout)
+        if (elapsed < TimeSpan.Zero || elapsed >= CollectionCommandTimeout - ObservationCompositionReserve)
             throw new TimeoutException("No collection time remains for the Observation coverage merge.");
-        return CollectionCommandTimeout - elapsed;
+        return CollectionCommandTimeout - elapsed - ObservationCompositionReserve;
     }
 
     /// <summary>Limit for other coverage commands, including collection inside a producer run, which policy also bounds.</summary>
@@ -235,19 +238,24 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             && (!Path.IsPathFullyQualified(coverageCli) || !File.Exists(coverageCli)))
             throw new ArgumentException("The installed coverage CLI must be an existing absolute executable.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
-        var coverage = Path.Join(Path.GetFullPath(_settings.OutputDirectory), "coverage");
+        var coverage = PathUtils.PathUnder(Path.GetFullPath(_settings.OutputDirectory), "coverage");
         var solutionPath = RepositorySolution.PathIn(root);
         var expected = File.Exists(solutionPath) ? RepositorySolution.ReadTestProjects(root) : [];
         if (expected.Count == 0
             || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
             throw new ArgumentException("Collection requires a solution, an absolute SDK host and fresh output.");
+        if (_settings.ObservationCoverageDirectory is { } inputDirectory)
+            ObservationCoverageSupplement.EnsureDisjoint(Path.GetFullPath(inputDirectory), coverage);
         var workflow = CaptureWorkflowRunIdentities(_settings.EvidenceAttempt);
         SolutionCoverageHandoff.RequireRun(workflow.CollectionRun);
         var proof = new List<CommandProof>();
         var identity = await ReadIdentityAsync(root, proof, cancellationToken).ConfigureAwait(false);
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
+        if (_settings.ObservationCoverageDirectory is { } replayDirectory)
+            await ObservationCoverageSupplement.ValidateReplayInputsAsync(replayDirectory, root, coverage, identity,
+                workflow.CurrentReplayContext, _settings.CoverageCliPath!, cancellationToken).ConfigureAwait(false);
         Directory.CreateDirectory(coverage);
         var collectionStart = Stopwatch.GetTimestamp();
         await RunCoverageCollectorAsync(root, coverage, proof, expected, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);

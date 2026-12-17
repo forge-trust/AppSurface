@@ -21,6 +21,30 @@ def load_bridge(family):
 
 
 class FailedFixtureRetentionTests(unittest.TestCase):
+    def test_passing_fixture_still_collects_when_runner_returns_after_fixture_cap(self):
+        bridge, _ = load_bridge("slot")
+        clock = types.SimpleNamespace(now=334.0)
+        native = types.SimpleNamespace(ROOT_PREFIX=[], root_deadline=repr)
+        calls = []
+
+        def run(argv, deadline, **kwargs):
+            calls.append(deadline)
+            if len(calls) == 1:
+                clock.now = 966.0
+                return 0, b""
+            return 0, b"NATIVE_RETENTION_COMPLETED:DATA_ONLY:FILES=1\n"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "dispatch.sh").write_bytes(b"dispatch")
+            (root / "retain-native.sh").write_bytes(b"retainer")
+            (root / "native.tar").write_bytes(b"archive")
+            with patch.object(bridge, "time", types.SimpleNamespace(monotonic=lambda: clock.now)):
+                result = bridge._run_fixture({"selector": "None", "generation": "a" * 32}, native,
+                    types.SimpleNamespace(run=run), ["a", "b", "c"], root, root, root, deadline=1000)
+        self.assertEqual(b"archive", result)
+        self.assertEqual([964.0, 995.0], calls)
+
     def exercise(self, family, *, save_failure=None, nonzero=False, budget=700):
         bridge, path = load_bridge(family)
         with tempfile.TemporaryDirectory(prefix="c1-failed-retention-") as temporary:

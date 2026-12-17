@@ -55,10 +55,68 @@ public sealed class SupervisionTeardownDeadlineTests
         Assert.Equal(TimeSpan.FromSeconds(4), sample.Remaining);
         clock.AfterTimestampRead = null;
         clock.Advance(TimeSpan.FromSeconds(2.5), fireTimers: false);
-        LinuxEmptyObservationExecution.RequireFinalClose(clock, sample.StartedAt, sample.Remaining);
+        Assert.Equal(TimeSpan.FromMilliseconds(500),
+            LinuxEmptyObservationExecution.RequireFinalClose(clock, sample.StartedAt, sample.Remaining));
         clock.Advance(TimeSpan.FromMilliseconds(500), fireTimers: false);
         Assert.Throws<EvidenceAdmissionException>(() =>
             LinuxEmptyObservationExecution.RequireFinalClose(clock, sample.StartedAt, sample.Remaining));
+    }
+
+    [Fact]
+    public void DelayedBeginCannotExtendTheOriginalJobCutoff()
+    {
+        var clock = new ManualClock();
+        using var deadline = new SupervisionTeardownDeadline(clock);
+        var original = (clock.GetTimestamp(), TimeSpan.FromSeconds(2));
+        clock.Advance(TimeSpan.FromMilliseconds(500), fireTimers: false);
+        deadline.Begin(original, TimeSpan.FromSeconds(10));
+        Assert.Equal(TimeSpan.FromMilliseconds(1500), deadline.Remaining);
+        clock.Advance(TimeSpan.FromMilliseconds(1500));
+        Reject(() => { _ = deadline.Remaining; });
+
+        using var expired = new SupervisionTeardownDeadline(clock);
+        var stale = (clock.GetTimestamp(), TimeSpan.FromSeconds(1));
+        clock.Advance(TimeSpan.FromSeconds(1), fireTimers: false);
+        Reject(() => expired.Begin(stale, TimeSpan.FromSeconds(10)));
+        Assert.True(expired.IsStarted);
+    }
+
+    [Fact]
+    public async Task DisposeJoinsAnExpiryNotificationBeforeClosingTheSource()
+    {
+        var clock = new ManualClock();
+        var deadline = new SupervisionTeardownDeadline(clock);
+        deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timerDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        clock.OnTimerDispose = () => timerDisposed.TrySetResult();
+        using var callback = token.Register(() =>
+        {
+            entered.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(5));
+        });
+        var expiry = Task.Run(() => clock.Advance(TimeSpan.FromSeconds(10)));
+        Task? dispose = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            dispose = Task.Run(() => { disposing.TrySetResult(); deadline.Dispose(); });
+            await disposing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var completed = await Task.WhenAny(timerDisposed.Task, Task.Delay(100));
+            Assert.NotSame(timerDisposed.Task, completed);
+        }
+        finally
+        {
+            release.Set();
+            await expiry.WaitAsync(TimeSpan.FromSeconds(2));
+            if (dispose is not null) await dispose.WaitAsync(TimeSpan.FromSeconds(2));
+            else deadline.Dispose();
+        }
+        Assert.True(token.IsCancellationRequested);
+        Assert.True(timerDisposed.Task.IsCompleted);
     }
 
     [Fact]
@@ -467,11 +525,14 @@ public sealed class SupervisionTeardownDeadlineTests
         Assert.Equal(0, clock.CreatedTimers);
         deadline.Begin(TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(5));
         clock.Advance(TimeSpan.FromSeconds(5));
-        await abortRequested.Task;
-        Assert.True(observation.IsCancellationRequested);
-        Assert.False(original.IsCompleted);
-        Assert.False(joined.IsCompleted);
-        release.SetResult("joined");
+        try
+        {
+            await abortRequested.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(observation.IsCancellationRequested);
+            Assert.False(original.IsCompleted);
+            Assert.False(joined.IsCompleted);
+        }
+        finally { release.TrySetResult("joined"); }
         Assert.Equal("joined", await original);
         await Assert.ThrowsAsync<OperationCanceledException>(() => joined);
         Assert.True(original.IsCompletedSuccessfully);

@@ -160,6 +160,25 @@ public sealed class LinuxRunWorkspaceCustodyTests
         Assert.Equal(1, worker.Attempts);
     }
 
+    [Fact]
+    public async Task OriginalCloseAttemptsWorkspaceAfterFatalWorkerClose()
+    {
+        var worker = new PendingDisposal();
+        var fatal = new OutOfMemoryException();
+        var closed = 0;
+        var failures = new LinuxCustodyFailureLatch();
+        var closing = LinuxRunWorkspace.RootCustody.CloseOriginalOwnersAsync(worker, () =>
+        {
+            closed++;
+            throw new IOException("later close failure");
+        }, failures);
+        worker.Completion.SetException(fatal);
+        var escaped = await Assert.ThrowsAsync<OutOfMemoryException>(() => closing.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Same(fatal, escaped);
+        Assert.Equal(1, closed);
+        Assert.Null(failures.First);
+    }
+
     private sealed class PendingDisposal : IAsyncDisposable
     {
         internal TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

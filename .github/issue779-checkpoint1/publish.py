@@ -132,6 +132,10 @@ def publish(args):
     binding.require(args.selector in binding.SELECTORS and not output.exists()
                     and not output.is_symlink() and not tool.exists()
                     and not tool.is_symlink(), "publish-fresh-output")
+    log_names = {"sdk-version.log", "locked-restore.log", "publish.log"}
+    for helper in binding.required_helpers(args.selector):
+        log_names.update((f"helper-{helper}-locked-restore.log", f"helper-{helper}-publish.log"))
+    binding.require(output.name not in log_names, "publish-fresh-output")
     binding.require(source_root.resolve(strict=True) == source_root
                     and runtime.resolve(strict=True) == runtime
                     and sdk.resolve(strict=True) == sdk

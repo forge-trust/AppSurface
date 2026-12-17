@@ -57,36 +57,13 @@ internal static class ObservationCoverageSupplement
         SolutionCoverageIdentity identity, ReplayContext replayContext, string coverageCliPath,
         Func<string, IReadOnlyList<string>, CancellationToken, Task> merge, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(identity);
-        ArgumentNullException.ThrowIfNull(replayContext);
-        var run = replayContext.CurrentRun;
-        ArgumentNullException.ThrowIfNull(run);
         ArgumentNullException.ThrowIfNull(merge);
-        identity.Validate();
-        if (identity.Sdk != RequiredSdk)
-            throw new InvalidDataException("Observation coverage requires the pinned " + RequiredSdk + " SDK.");
-        if (replayContext.RunnerOs != "Linux" || replayContext.GitHubActions != "true")
-            throw new InvalidDataException("Observation coverage intake requires a GitHub Linux workflow runner.");
-        var githubWorkspace = replayContext.Workspace;
-        if (!Path.IsPathFullyQualified(repositoryRoot) || githubWorkspace is null
-            || !Path.IsPathFullyQualified(githubWorkspace)
-            || !Path.IsPathFullyQualified(inputDirectory) || !Path.IsPathFullyQualified(coverageDirectory)
-            || !Path.IsPathFullyQualified(coverageCliPath) || !File.Exists(coverageCliPath))
-            throw new InvalidDataException("Observation coverage paths and the installed candidate CLI must be absolute.");
-
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repositoryRoot));
-        var workspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(githubWorkspace));
+        var (observationInput, replay) = await ValidateReplayAsync(inputDirectory, repositoryRoot, coverageDirectory,
+            identity, replayContext, coverageCliPath, cancellationToken).ConfigureAwait(false);
+        var root = Path.GetFullPath(repositoryRoot);
         var input = Path.GetFullPath(inputDirectory);
         var coverage = Path.GetFullPath(coverageDirectory);
-        if (!Directory.Exists(root) || !string.Equals(root, workspace, StringComparison.Ordinal))
-            throw new InvalidDataException("Observation coverage must be produced in the current GITHUB_WORKSPACE checkout.");
-        ValidateRun(run);
-        EnsureDisjoint(input, coverage);
-        CoveragePaths.RejectLinkChain(input);
-        if (!Directory.Exists(input)) throw new InvalidDataException("Observation coverage input directory is missing.");
-
-        var (observationInput, replay) = await ReadAndValidateInputAsync(input, root, identity, run, cancellationToken)
-            .ConfigureAwait(false);
+        var run = replayContext.CurrentRun;
 
         var primaryReport = PathUtils.PathUnder(coverage, ReportFileName);
         CoveragePaths.RejectLinkChain(coverage);
@@ -185,6 +162,48 @@ internal static class ObservationCoverageSupplement
         }
     }
 
+    /// <summary>Validates the replay context and its bound inputs before collection or composition.</summary>
+    internal static async Task ValidateReplayInputsAsync(string inputDirectory, string repositoryRoot, string coverageDirectory,
+        SolutionCoverageIdentity identity, ReplayContext replayContext, string coverageCliPath, CancellationToken cancellationToken)
+    {
+        await ValidateReplayAsync(inputDirectory, repositoryRoot, coverageDirectory, identity, replayContext, coverageCliPath,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<(ObservationInput Input, ValidatedCoverage Report)> ValidateReplayAsync(string inputDirectory,
+        string repositoryRoot, string coverageDirectory, SolutionCoverageIdentity identity, ReplayContext replayContext,
+        string coverageCliPath, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(replayContext);
+        var run = replayContext.CurrentRun;
+        ArgumentNullException.ThrowIfNull(run);
+        identity.Validate();
+        if (identity.Sdk != RequiredSdk)
+            throw new InvalidDataException("Observation coverage requires the pinned " + RequiredSdk + " SDK.");
+        if (replayContext.RunnerOs != "Linux" || replayContext.GitHubActions != "true")
+            throw new InvalidDataException("Observation coverage intake requires a GitHub Linux workflow runner.");
+        var githubWorkspace = replayContext.Workspace;
+        if (!Path.IsPathFullyQualified(repositoryRoot) || githubWorkspace is null
+            || !Path.IsPathFullyQualified(githubWorkspace)
+            || !Path.IsPathFullyQualified(inputDirectory) || !Path.IsPathFullyQualified(coverageDirectory)
+            || !Path.IsPathFullyQualified(coverageCliPath) || !File.Exists(coverageCliPath))
+            throw new InvalidDataException("Observation coverage paths and the installed candidate CLI must be absolute.");
+
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repositoryRoot));
+        var workspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(githubWorkspace));
+        var input = Path.GetFullPath(inputDirectory);
+        if (!Directory.Exists(root) || !string.Equals(root, workspace, StringComparison.Ordinal))
+            throw new InvalidDataException("Observation coverage must be produced in the current GITHUB_WORKSPACE checkout.");
+        ValidateRun(run);
+        EnsureDisjoint(input, Path.GetFullPath(coverageDirectory));
+        CoveragePaths.RejectLinkChain(input);
+        if (!Directory.Exists(input)) throw new InvalidDataException("Observation coverage input directory is missing.");
+
+        return await ReadAndValidateInputAsync(input, root, identity, run, cancellationToken).ConfigureAwait(false);
+
+    }
+
     /// <summary>Removes the owned staging directory without following a replacement link or losing a prior failure.</summary>
     private static void RemoveMergeScratch(string scratchRoot, Exception? compositionFailure)
     {
@@ -257,6 +276,13 @@ internal static class ObservationCoverageSupplement
         {
             var message = $"Observation coverage composition rejected ({exception.Rejection.Check}).";
             await WriteCompositionDiagnosticAsync(coverage, exception.Rejection, message).ConfigureAwait(false);
+            throw new InvalidDataException(message, exception);
+        }
+        catch (InvalidDataException exception)
+        {
+            var malformed = new CompositionRejection("merged-report-malformed", 1, 0);
+            var message = $"Observation coverage composition rejected ({malformed.Check}).";
+            await WriteCompositionDiagnosticAsync(coverage, malformed, message).ConfigureAwait(false);
             throw new InvalidDataException(message, exception);
         }
         if (FindCompositionRejection(baseline, replay, composed) is { } rejection)
@@ -365,7 +391,7 @@ internal static class ObservationCoverageSupplement
             PathUtils.PathUnder(directory, ReportFileName));
     }
 
-    private static void EnsureDisjoint(string input, string output)
+    internal static void EnsureDisjoint(string input, string output)
     {
         if (CoveragePaths.Overlap(input, output, StringComparison.Ordinal))
             throw new InvalidDataException("Observation coverage input and collection output must be disjoint.");

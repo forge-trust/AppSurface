@@ -7,6 +7,8 @@ import stat
 import subprocess
 import sys
 
+import binding
+
 
 def git(*args):
     return subprocess.check_output(["git", *args], timeout=15)
@@ -35,7 +37,8 @@ def snapshot(expected):
         body = path.read_bytes()
         observed = hashlib.sha1(b"blob " + str(len(body)).encode() + b"\0" + body).hexdigest().encode()
         require(observed == blob, "source-blob")
-        require(bool(info.st_mode & 0o111) == (mode == b"100755"), "source-mode")
+        expected_mode = 0o755 if mode == b"100755" else 0o644
+        require(stat.S_IMODE(info.st_mode) == expected_mode, "source-mode")
         rows[str(path)] = {"sha256": hashlib.sha256(body).hexdigest(),
                            "mode": format(stat.S_IMODE(info.st_mode), "04o"), "git_blob": blob.decode()}
     return {"schema": "issue779-checkpoint2-source-v1", "source": head,
@@ -47,7 +50,7 @@ def main():
     os.umask(0o077)
     observed = snapshot(expected)
     if "--verify" in sys.argv:
-        require(json.loads(destination.read_bytes()) == observed, "source-receipt")
+        require(binding.decode(destination.read_bytes()) == observed, "source-receipt")
     else:
         with destination.open("x") as stream:
             json.dump(observed, stream, sort_keys=True)

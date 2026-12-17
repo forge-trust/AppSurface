@@ -100,7 +100,9 @@ public sealed class EvidenceWorkerHandshakeFramingTests
     [InlineData(64 * 1024)]
     public async Task UnterminatedFrameRejectsAtEofOrAtTheByteLimit(int payloadLength)
     {
-        using var input = new MemoryStream(Enumerable.Repeat((byte)' ', payloadLength).ToArray());
+        const int limit = 64 * 1024;
+        using var input = new CountingReadStream(Enumerable.Repeat((byte)' ', payloadLength).ToArray(),
+            rejectReadAtEnd: payloadLength == limit);
         var frameReader = new EvidenceLinuxWorkerHandshakeFrameReader(input, () => true);
 
         var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
@@ -108,6 +110,7 @@ public sealed class EvidenceWorkerHandshakeFramingTests
 
         Assert.Equal("ASEVD402", failure.Code);
         Assert.Equal(payloadLength, input.Position);
+        if (payloadLength < limit) Assert.Equal(2, input.ReadCount);
     }
 
     [Fact]
@@ -168,12 +171,14 @@ public sealed class EvidenceWorkerHandshakeFramingTests
         Assert.Equal(code, failure.Code);
     }
 
-    private sealed class CountingReadStream(byte[] bytes) : MemoryStream(bytes)
+    private sealed class CountingReadStream(byte[] bytes, bool rejectReadAtEnd = false) : MemoryStream(bytes)
     {
         internal int ReadCount { get; private set; }
 
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            if (rejectReadAtEnd && Position == Length)
+                throw new InvalidOperationException("The reader attempted a read after reaching the byte limit.");
             ReadCount++;
             return base.ReadAsync(buffer, cancellationToken);
         }

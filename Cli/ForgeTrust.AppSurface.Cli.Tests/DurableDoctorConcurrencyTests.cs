@@ -371,6 +371,7 @@ public sealed class DurableDoctorConcurrencyTests
         var budget = new DurableDoctorBudget(request.Timeout, clock);
         var call = service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, applicationName),
             request, testDeadline.Token).AsTask();
+        var assertionsPassed = false;
         try
         {
             var onlineToken = await started.Task.WaitAsync(testDeadline.Token);
@@ -393,21 +394,35 @@ public sealed class DurableDoctorConcurrencyTests
             else
                 Assert.Equal(["deadline"], failure.Categories);
             Assert.True(closed.Task.IsCompletedSuccessfully, "Doctor returned before closing its owned session.");
+
+            if (fenceBlocked)
+            {
+                await using var release = FenceCommand(blocker, shared: false, unlock: true);
+                Assert.True((bool)(await release.ExecuteScalarAsync(testDeadline.Token))!);
+            }
+            else
+            {
+                await transaction!.RollbackAsync(testDeadline.Token);
+            }
+            assertionsPassed = true;
         }
         finally
         {
-            if (!call.IsCompleted) await testDeadline.CancelAsync();
-            await ((Task)call).ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
-        }
-        if (fenceBlocked)
-        {
-            await using var release = FenceCommand(blocker, shared: false, unlock: true);
-            Assert.True((bool)(await release.ExecuteScalarAsync())!);
-        }
-        else
-        {
-            await transaction!.RollbackAsync();
-            await transaction.DisposeAsync();
+            async Task CleanupAsync()
+            {
+                var cancellation = call.IsCompleted ? Task.CompletedTask : testDeadline.CancelAsync();
+                // Closing the blocker releases either kind of lock before joining the doctor.
+                await blocker.CloseAsync();
+                await ((Task)call).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await cancellation;
+                if (transaction is not null) await transaction.DisposeAsync();
+            }
+
+            try { await CleanupAsync().WaitAsync(TestLimit); }
+            catch (Exception) when (!assertionsPassed)
+            {
+                // Preserve the original test failure if cleanup also fails.
+            }
         }
         await AssertReleasedAsync(fixture, applicationName);
         Assert.True((await fixture.InspectAsync()).Schema!.IsCompatible);

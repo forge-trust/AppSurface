@@ -26,7 +26,10 @@ def reject_duplicate_keys(pairs):
     return result
 
 def decode_receipt(raw):
-    return json.loads(raw, object_pairs_hook=reject_duplicate_keys)
+    try:
+        return json.loads(raw, object_pairs_hook=reject_duplicate_keys)
+    except RecursionError as error:
+        raise ValueError("receipt-json-depth") from error
 
 def read_receipt(path):
     with Path(path).open("rb") as stream:
@@ -65,8 +68,10 @@ def validate(record):
     signal = record["signal"]
     shape(signal, {"name", "target_pid", "pre_signal_owner", "syscall_succeeded",
                    "elapsed_seconds", "from_activation_usec"}, "signal-shape")
+    ident(signal["pre_signal_owner"])
     need(signal["name"] == ("SIGKILL" if case == "N13" else "SIGSTOP")
-         and signal["target_pid"] == owner["pid"] and signal["pre_signal_owner"] == owner
+         and type(signal["target_pid"]) is int and signal["target_pid"] == owner["pid"]
+         and signal["pre_signal_owner"] == owner
          and signal["syscall_succeeded"] is True, "signal-binding")
     need(type(signal["elapsed_seconds"]) is int and 0 <= signal["elapsed_seconds"] <= 120
          and type(signal["from_activation_usec"]) is int
@@ -131,9 +136,8 @@ def validate(record):
              and type(terminal["owner_exit_usec"]) is int
              and policy["active_enter_usec"] + 120000000 <= terminal["owner_exit_usec"]
              <= policy["active_enter_usec"] + 125000000
-             # /proc/uptime reports centiseconds; mono_ms only pads that value.
              and terminal["owner_exit_usec"] <= policy["active_enter_usec"]
-             + terminal["from_activation_usec"] + 9999, "n14-deadline-causality")
+             + terminal["from_activation_usec"], "n14-deadline-causality")
     bound = policy["runtime_max_usec"] + (policy["timeout_stop_usec"] if case == "N14" else 0)
     need(terminal["from_activation_usec"] <= bound, "termination-outside-original-systemd-bound")
     pipes = record["pipes"]

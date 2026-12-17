@@ -224,6 +224,51 @@ public sealed class SupervisionWorkerLifetimeTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CallerCancellationCallbacksCannotJoinStopAndMustFinishBeforeSourceDisposal(bool captureOutsideContext)
+    {
+        var owner = new SupervisionWorkerLifetime();
+        using var caller = new CancellationTokenSource();
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken startup = default;
+        await owner.StartAsync(token => { startup = token; return Task.CompletedTask; }, caller.Token);
+
+        void Reenter(object? state)
+        {
+            var rejected = false;
+            try
+            {
+                var stop = owner.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
+                _ = stop.Wait(TimeSpan.FromMilliseconds(100));
+            }
+            catch (EvidenceAdmissionException) { rejected = true; }
+            entered.TrySetResult(rejected);
+            release.Wait(TimeSpan.FromSeconds(5));
+        }
+
+        using var registration = captureOutsideContext
+            ? startup.Register(Reenter, null) : startup.UnsafeRegister(Reenter, null);
+        var cancel = Task.Run(caller.Cancel);
+        Task? stop = null;
+        try
+        {
+            Assert.True(await entered.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+            stop = Task.Run(() => owner.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask));
+            var completed = await Task.WhenAny(stop, Task.Delay(100));
+            Assert.NotSame(stop, completed);
+        }
+        finally
+        {
+            release.Set();
+            await cancel.WaitAsync(TimeSpan.FromSeconds(2));
+            if (stop is not null) await AssertRejectedStopAsync(stop);
+        }
+        Assert.True(owner.StopJoined);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task FinalizationFailureOrMissingTaskRemainsTheSameSharedFailure(bool missing)

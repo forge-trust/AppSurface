@@ -303,20 +303,20 @@ def _run_fixture(context, native, runner, fixture, reviewed, control, output, *,
     except BaseException as caught:
         fixture_error = caught
     finally:
-        if deadline - time.monotonic() > 35:
-            try:
-                runner.phase = "private-retention"
-                retain_end = min(deadline - 5, time.monotonic() + 30)
-                _, retention_marker = runner.run(native.ROOT_PREFIX + [str(reviewed / "retain-native.sh"), "--execute",
-                    "--generation", context["generation"], "--deadline-monotonic-ms", native.root_deadline(retain_end),
-                    "--reviewed-script-sha256", sha(read(reviewed / "retain-native.sh", 131072, deadline=retain_end))], retain_end)
-                need(retention_marker.startswith(b"NATIVE_RETENTION_COMPLETED:DATA_ONLY:FILES="), "retention-terminal-marker")
-                archive = read(control / "native.tar", MAX_ARCHIVE, deadline=retain_end)
-                if fixture_error is not None:
-                    save_archive(output / "native-private.tar", archive, deadline=retain_end)
-            except BaseException:
-                if fixture_error is None:
-                    raise
+        try:
+            runner.phase = "private-retention"
+            retain_end = min(deadline - 5, time.monotonic() + 30)
+            remaining(retain_end)
+            _, retention_marker = runner.run(native.ROOT_PREFIX + [str(reviewed / "retain-native.sh"), "--execute",
+                "--generation", context["generation"], "--deadline-monotonic-ms", native.root_deadline(retain_end),
+                "--reviewed-script-sha256", sha(read(reviewed / "retain-native.sh", 131072, deadline=retain_end))], retain_end)
+            need(retention_marker.startswith(b"NATIVE_RETENTION_COMPLETED:DATA_ONLY:FILES="), "retention-terminal-marker")
+            archive = read(control / "native.tar", MAX_ARCHIVE, deadline=retain_end)
+            if fixture_error is not None:
+                save_archive(output / "native-private.tar", archive, deadline=retain_end)
+        except BaseException:
+            if fixture_error is None:
+                raise
         if fixture_error is not None:
             raise fixture_error
     need(archive is not None, "retention-missing")
@@ -409,6 +409,8 @@ def verify_packet(context, *, deadline):
     packet = read_case_packet(output, deadline=deadline)
     capture_raw = read(context["capture_path"], MAX_JSON, deadline=deadline)
     build_raw = read(context["build_receipt_path"], MAX_JSON, deadline=deadline)
+    need(sha(capture_raw) == context["capture_sha256"] and
+         sha(build_raw) == context["build_receipt_sha256"], "packet-inputs")
     capture, build = decode(capture_raw), decode(build_raw)
     records = load_records(context["selector"], capture, Path(build["source_root"]), deadline=deadline)
     need(set(packet["files"]) <= records.ARCHIVE_NAMES, "aggregate-fixed-leaves")

@@ -4,8 +4,8 @@ Only receipts, logs and the procedure's bounded private archives belong here.
 The sealed source, SDK and publication trees remain outside the artifact root.
 All nodes are checked before any permission change. The fixed 96 MiB total,
 32 MiB file and 512-file limits are retention limits, not product quotas. The
-fixed native-private.tar and N15 native.tar leaves retain their original
-33,619,968-byte USTAR bound.
+fixed native/native-private.tar and native/native.tar leaves retain their
+original 33,619,968-byte USTAR bound.
 """
 
 from pathlib import Path
@@ -20,7 +20,7 @@ TOTAL_LIMIT = 96 * 1024 * 1024
 FILE_COUNT_LIMIT = 512
 NODE_LIMIT = 1024
 ARCHIVE_LIMIT = 33619968
-ARCHIVE_NAMES = frozenset(("native-private.tar", "native.tar"))
+ARCHIVE_PATHS = frozenset((Path("native/native-private.tar"), Path("native/native.tar")))
 
 def check(root, *, deadline=None):
     """Validate a settled private tree, then apply private upload permissions.
@@ -51,7 +51,7 @@ def _check(root, *, deadline, total_limit, file_count_limit, node_limit):
         if not directory:
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                 raise ValueError("retention-file")
-            maximum = ARCHIVE_LIMIT if path.name in ARCHIVE_NAMES else FILE_LIMIT
+            maximum = ARCHIVE_LIMIT if path.relative_to(root) in ARCHIVE_PATHS else FILE_LIMIT
             if not 0 <= metadata.st_size <= maximum:
                 raise ValueError("retention-file-bytes")
             total += metadata.st_size

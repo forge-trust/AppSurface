@@ -83,7 +83,10 @@ internal sealed class LinuxAccountUtility
                 pipes.StandardOutput, pipes.StandardError);
             outcome.Stage = LinuxAccountUtilityStage.Start;
             startAttempted = true; // The pending coordinator reserves before it can invoke StartTransientUnit.
-            await pending.StartAsync(ct => backend.StartAccountUtilityAsync(recipe, ct), deadline.Token).ConfigureAwait(false);
+            // Cancellation may interrupt this wait while the transport is still joining.
+            // The pending coordinator retains the actual start through both stop attempts.
+            await AwaitStartAsync(pending, ct => backend.StartAccountUtilityAsync(recipe, ct), deadline.Token)
+                .ConfigureAwait(false);
             outcome.Stage = LinuxAccountUtilityStage.CloseWrites;
             pipes.CloseWriteCopies(); // Actual start task, including FD transfer, has joined.
             while (true)
@@ -112,24 +115,14 @@ internal sealed class LinuxAccountUtility
                     ? CancellationTokenSource.CreateLinkedTokenSource(owner.RootTeardownToken)
                     : new CancellationTokenSource();
                 stopDeadline.CancelAfter(owner.CleanupAllowance);
-                if (startAttempted)
+                await StopAndWaitAsync(outcome, startAttempted, pending, async ct =>
                 {
-                    await pending.StopAsync(async ct =>
-                    {
-                        owner.RequireCleanup(ct);
-                        using var stop = await LinuxSystemdBackend.ConnectAsync(ct).ConfigureAwait(false);
-                        await stop.StopUnitAsync(pending.Unit, ct).ConfigureAwait(false);
-                        owner.RequireCleanup(ct);
-                    }, stopDeadline.Token).ConfigureAwait(false);
-                }
-                outcome.Stage = LinuxAccountUtilityStage.CloseWrites;
-                if (pipes is not null) pipes.CloseWriteCopies();
-                if (startAttempted)
-                {
-                    outcome.Stage = LinuxAccountUtilityStage.GroupRead;
-                    await WaitForEmptyGroupAsync(owner.RequireCleanup, ct => LinuxCgroupProbe.Read(pending.Unit, ct),
-                        stopDeadline.Token).ConfigureAwait(false);
-                }
+                    owner.RequireCleanup(ct);
+                    using var stop = await LinuxSystemdBackend.ConnectAsync(ct).ConfigureAwait(false);
+                    await stop.StopUnitAsync(pending.Unit, ct).ConfigureAwait(false);
+                    owner.RequireCleanup(ct);
+                }, () => pipes?.CloseWriteCopies(), owner.RequireCleanup,
+                    ct => LinuxCgroupProbe.Read(pending.Unit, ct), stopDeadline.Token).ConfigureAwait(false);
             }
             catch (Exception error) { outcome.Fail(error); }
 
@@ -145,6 +138,34 @@ internal sealed class LinuxAccountUtility
             }
         }
         outcome.RequireFinalOwner(token, () => RequireOwner(owner, cleanup, token));
+    }
+
+    /// <summary>Waits for startup until cancellation while the coordinator retains the actual start.</summary>
+    /// <param name="pending">The coordinator that joins the start during the stop sequence.</param>
+    /// <param name="start">The original start operation, including output handle transfer.</param>
+    /// <param name="token">The original forward deadline.</param>
+    internal static Task<string> AwaitStartAsync(SupervisionPendingStart pending,
+        Func<CancellationToken, Task<string>> start, CancellationToken token) =>
+        pending.StartAsync(start, token).WaitAsync(token);
+
+    /// <summary>Joins the stop sequence and checks the group even when a start or stop failed.</summary>
+    /// <remarks>Failure stays latched. The caller still joins the original pumps and rechecks the group.</remarks>
+    internal static async Task StopAndWaitAsync(AttemptOutcome outcome, bool started, SupervisionPendingStart pending,
+        Func<CancellationToken, Task> stop, Action closeWrites, Action<CancellationToken> requireCleanup,
+        Func<CancellationToken, LinuxCgroupSample> readGroup, CancellationToken token)
+    {
+        outcome.Stage = LinuxAccountUtilityStage.Stop;
+        if (started)
+        {
+            try { await pending.StopAsync(stop, token).ConfigureAwait(false); }
+            catch (Exception error) { outcome.Fail(error); }
+        }
+        outcome.Stage = LinuxAccountUtilityStage.CloseWrites;
+        try { closeWrites(); }
+        catch (Exception error) { outcome.Fail(error); }
+        if (!started) return;
+        outcome.Stage = LinuxAccountUtilityStage.GroupRead;
+        await WaitForEmptyGroupAsync(requireCleanup, readGroup, token).ConfigureAwait(false);
     }
 
     /// <summary>Tracks a single utility's diagnostics and joins. Only the native executor can publish settlement.</summary>

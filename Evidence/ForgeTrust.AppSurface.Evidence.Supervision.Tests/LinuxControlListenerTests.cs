@@ -134,7 +134,7 @@ public sealed class LinuxControlListenerTests
         var disposeWorker = LinuxControlListener.DrainAndCloseOwnedResourcesAsync(new ValueTask(Drain()), namedSocket, parent,
             failures, () => failureIndex == 3 ? throw new IOException() : false, () => quarantineCalls++, completion);
         await disposeWorker.WaitAsync(TimeSpan.FromSeconds(5));
-        await RejectAsync(completion.Task);
+        await RejectAsync(completion.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(["drain", "named", "parent"], order);
         Assert.True(namedSocket.Disposed);
         Assert.True(parent.Disposed);
@@ -398,7 +398,7 @@ public sealed class LinuxControlListenerTests
         Assert.False(close.IsCompleted);
         Assert.False(checkedUnderLock || quarantined);
         dispatched.SetResult();
-        if (drainFails || earlierFailure) await RejectAsync(close);
+        if (drainFails || earlierFailure) await RejectAsync(close.WaitAsync(TimeSpan.FromSeconds(5)));
         else await close.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(drainFails, quarantined);
         Assert.Equal(!drainFails, checkedUnderLock);

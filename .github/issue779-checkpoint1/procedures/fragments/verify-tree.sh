@@ -4,13 +4,20 @@ verify_tree() {
  local root=$1 manifest=$2 expected=$3 node_file=$4 node_digest=$5 root_name=$6 sealed=${7:-0} policy_extra=${8:-0}
  local line m h rel extra previous= kind declared_bytes node_rows depth desired size
  local root_before
- local rows=0 total=0 ancestor_nodes scratch uuid scratch_before scratch_after checksum_bytes=0
+ local rows=0 total=0 ancestor_nodes scratch uuid scratch_before scratch_after checksum_bytes=0 checksum_cap policy_path
  local pre_fd post_fd check_fd read_fd field n pass record named opened path
  local -a fields=()
  local -A wanted=() node_modes=() node_hashes=() node_bytes=() manifest_seen=() pre=() seen=()
  absolute "$root"; [[ -d $root && ! -L $root ]] || fail input-root
  # Old sha256sum's first-64-byte comparison already rejected escaped backslash names.
  [[ $root != *\\* ]] || fail manifest-path
+ # Each checksum row adds len(root)-3 bytes to the manifest row.
+ # Reserve that expansion for every permitted row under the same manifest cap.
+ checksum_cap=$((MAX_MANIFEST_BYTES + MAX_ROWS * ( ${#root} > 3 ? ${#root} - 3 : 0 )))
+ if ((policy_extra)); then
+  policy_path=$root/fixture-policy.json
+  checksum_cap=$((checksum_cap+67+${#policy_path}))
+ fi
  ancestor_nodes=${#components[@]}
  root_before=$(bounded stat -c '%d:%i:%f:%u:%g' -- "$root")
  pin_file "$manifest" "$expected" "$MAX_MANIFEST_BYTES"
@@ -66,23 +73,23 @@ verify_tree() {
  exec {pre_fd}<>"$scratch/pre" {post_fd}<>"$scratch/post" {check_fd}<>"$scratch/checks"
  batch_scratch_pin "$scratch/pre" "$pre_fd" 16777216
  batch_scratch_pin "$scratch/post" "$post_fd" 16777216
- batch_scratch_pin "$scratch/checks" "$check_fd" "$MAX_MANIFEST_BYTES"
+ batch_scratch_pin "$scratch/checks" "$check_fd" "$checksum_cap"
  batch_root_pin "$root" "$root_before"
  batch_snapshot "$root" "$scratch/pre" "$pre_fd"
  # Exactly one checksum batch: expected hashes derive only from authenticated inputs.
  for rel in "${!node_hashes[@]}"; do
   batch_check_time
   path=$root/$rel; checksum_bytes=$((checksum_bytes+67+${#path}))
-  ((checksum_bytes<=MAX_MANIFEST_BYTES)) || fail audit-checksum-byte-bound
+  ((checksum_bytes<=checksum_cap)) || fail audit-checksum-byte-bound
   printf '%s  %s\n' "${node_hashes[$rel]}" "$path" >&"$check_fd"
  done
- batch_scratch_pin "$scratch/checks" "$check_fd" "$MAX_MANIFEST_BYTES"
+ batch_scratch_pin "$scratch/checks" "$check_fd" "$checksum_cap"
  for pass in pre post; do
   if [[ $pass == post ]]; then
    # A failed/missing checksum is a fixed rejection, not a partial successful audit.
    batch_root_pin "$root" "$root_before"
    bounded sha256sum --check --strict --status -- "$scratch/checks" || fail manifest-content
-   batch_scratch_pin "$scratch/checks" "$check_fd" "$MAX_MANIFEST_BYTES"
+   batch_scratch_pin "$scratch/checks" "$check_fd" "$checksum_cap"
    batch_root_pin "$root" "$root_before"
    batch_snapshot "$root" "$scratch/post" "$post_fd"
   fi

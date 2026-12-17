@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Tmds.DBus.Protocol;
 
@@ -210,7 +209,7 @@ internal sealed record LinuxOwnerFacts(LinuxUnitProperties Unit, string Restart,
 /// This is owner authority only, never worker admission or accepted consumer proof. Dispose never recreates
 /// the armed file. The protected bootstrap retains the generation until all pending starts and units settle.
 /// </remarks>
-internal sealed partial class LinuxOwnerActivation : IDisposable
+internal sealed class LinuxOwnerActivation : IDisposable
 {
     private readonly EvidenceProtectedLaunchInput _input;
     private readonly LinuxOwnerFacts _facts;
@@ -275,7 +274,7 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
         RequireCleanup(default);
         var seconds = TeardownAllowanceSeconds(_input.Request.CleanupSeconds, _input.Request.CollectionSeconds,
             Volatile.Read(ref _workerReserved) != 0);
-        _teardown.Begin(_input.Remaining, TimeSpan.FromSeconds(seconds));
+        _teardown.Begin(_input.SampleRemaining(), TimeSpan.FromSeconds(seconds));
         RequireCleanup(default);
     }
 
@@ -346,8 +345,9 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
         var facts = await backend.ReadOwnerAsync(token).ConfigureAwait(false);
         var id = LinuxOwnerFacts.ParseOwnerGeneration(facts.Unit.Id);
         var request = input.Request;
+        var sample = input.SampleRemaining();
         facts.Require(id, (uint)System.Environment.ProcessId, request.RuntimeHost, request.EntryPath, input.RequestPath,
-            MonotonicMicroseconds(), input.Remaining);
+            TimestampMicroseconds(sample.StartedAt), sample.Remaining);
         LinuxProcessIdentity? identity = null;
         LinuxOwnerGuard? guard = null;
         try
@@ -391,7 +391,8 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
 
     private void RequireOriginalDeadline(bool allowStopping)
     {
-        _facts.RequireDeadline(MonotonicMicroseconds(), _input.Remaining, allowStopping);
+        var sample = _input.SampleRemaining();
+        _facts.RequireDeadline(TimestampMicroseconds(sample.StartedAt), sample.Remaining, allowStopping);
         if (allowStopping && _teardown.IsStarted)
         {
             _teardown.Token.ThrowIfCancellationRequested();
@@ -433,8 +434,18 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
         }
     }
 
-    private static ulong MonotonicMicroseconds() =>
-        ToMonotonicMicroseconds(ClockGetTime(1, out var time), time.Seconds, time.Nanoseconds);
+    // On Linux the system timestamp and systemd's activation timestamp use CLOCK_MONOTONIC.
+    private static ulong TimestampMicroseconds(long timestamp) =>
+        TimestampMicroseconds(timestamp, TimeProvider.System.TimestampFrequency);
+
+    /// <summary>Converts a Linux monotonic timestamp to the systemd microsecond clock.</summary>
+    internal static ulong TimestampMicroseconds(long timestamp, long frequency)
+    {
+        if (timestamp < 0 || frequency <= 0) throw LinuxOwnerFacts.Invalid();
+        var seconds = timestamp / frequency;
+        var nanoseconds = (long)((Int128)(timestamp % frequency) * 1_000_000_000 / frequency);
+        return ToMonotonicMicroseconds(0, seconds, nanoseconds);
+    }
 
     /// <summary>Checks the sampled monotonic clock result and converts it to whole microseconds.</summary>
     internal static ulong ToMonotonicMicroseconds(int result, long seconds, long nanoseconds)
@@ -443,9 +454,6 @@ internal sealed partial class LinuxOwnerActivation : IDisposable
             throw LinuxOwnerFacts.Invalid();
         return checked((ulong)seconds * 1_000_000 + (ulong)nanoseconds / 1000);
     }
-    [StructLayout(LayoutKind.Sequential)] private struct NativeTime { internal long Seconds; internal long Nanoseconds; }
-    [LibraryImport("libc", EntryPoint = "clock_gettime", SetLastError = true)]
-    private static partial int ClockGetTime(int clock, out NativeTime time);
 }
 
 /// <summary>Monotonically closes owner work admission and rejects cleanup after an observed owner failure.</summary>

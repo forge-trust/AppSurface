@@ -68,7 +68,7 @@ internal sealed class EvidenceWorkerExecution
     private Task? _stopAndJoinTask;
     private readonly long _startedAt;
     private long? _cleanupStartedAt;
-    private StageCancellationLifetime? _activeStage;
+    private readonly HashSet<StageCancellationLifetime> _activeStages = [];
     private EvidenceWorkerTerminalCode _terminalCode;
     private Exception? _terminalException;
     private bool _admissionClosed;
@@ -313,7 +313,7 @@ internal sealed class EvidenceWorkerExecution
             else
             {
                 if (_admissionClosed || _terminalCode != EvidenceWorkerTerminalCode.None
-                    || !HasCurrentArmedLease() || JobRemaining < deadline + CleanupRemaining + _collectionReserve)
+                    || !HasCurrentArmedLease() || !HasStageBudget(deadline))
                 {
                     LatchLocked(EvidenceWorkerTerminalCode.AdmissionClosed, null);
                     _admissionClosed = true;
@@ -323,7 +323,7 @@ internal sealed class EvidenceWorkerExecution
                 {
                     stageCancellation = new StageCancellationLifetime(
                         CancellationTokenSource.CreateLinkedTokenSource(callerCancellationToken));
-                    _activeStage = stageCancellation;
+                    _activeStages.Add(stageCancellation);
                     stageStartedAt = _timeProvider.GetTimestamp();
                     callbackTask = Task.Run(async () => await callback(stageCancellation.Token).ConfigureAwait(false), CancellationToken.None);
                     _ownedWork.Add(callbackTask);
@@ -400,8 +400,7 @@ internal sealed class EvidenceWorkerExecution
             }
             finally
             {
-                lock (_gate) if (ReferenceEquals(_activeStage, stageCancellation)) _activeStage = null;
-                stageCancellation!.ReleaseStage();
+                ReleaseStage(stageCancellation!);
             }
         }
 
@@ -412,9 +411,8 @@ internal sealed class EvidenceWorkerExecution
             ? new OperationCanceledException(callerCancellationToken)
             : new TimeoutException("Evidence stage deadline exceeded.");
         ObserveLateFault(callbackTask);
-        await StopAndJoinAsync(cause, cancellation).ConfigureAwait(false);
-        lock (_gate) if (ReferenceEquals(_activeStage, stageCancellation)) _activeStage = null;
-        stageCancellation!.ReleaseStage();
+        try { await StopAndJoinAsync(cause, cancellation).ConfigureAwait(false); }
+        finally { ReleaseStage(stageCancellation!); }
         return (cause == EvidenceWorkerTerminalCode.CallerCancelled ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut, default);
     }
 
@@ -530,23 +528,29 @@ internal sealed class EvidenceWorkerExecution
         }
 
         EvidenceWorkerTerminalCode terminalCodeAtCollectionStart;
+        long collectionStartedAt;
+        TimeSpan collectionAllowance;
         lock (_gate)
         {
-            if (!_ownedExitEstablished || !_cleanupFinished || _collectionStarted || JobRemaining < deadline || !HasCurrentCollectionLease())
+            if (!_ownedExitEstablished || !_cleanupFinished || _collectionStarted || !HasCurrentCollectionLease())
                 return (EvidenceWorkerStageOutcome.Rejected, default);
+            collectionStartedAt = _timeProvider.GetTimestamp();
+            var jobRemaining = RemainingAt(_jobAllowance, _startedAt, collectionStartedAt);
+            if (jobRemaining < deadline) return (EvidenceWorkerStageOutcome.Rejected, default);
+            collectionAllowance = Min(deadline, jobRemaining - _stoppingAllowance);
+            if (collectionAllowance <= TimeSpan.Zero) return (EvidenceWorkerStageOutcome.Rejected, default);
             _collectionStarted = true;
             terminalCodeAtCollectionStart = _terminalCode;
         }
 
-        var collectionStartedAt = _timeProvider.GetTimestamp();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(callerCancellationToken);
         var task = Task.Run(async () => await collector(cancellation.Token).ConfigureAwait(false), CancellationToken.None);
         lock (_gate) _ownedWork.Add(task);
-        var timeout = DelayForRemainingAsync(Min(Remaining(deadline, collectionStartedAt), JobRemaining));
+        var timeout = DelayForRemainingAsync(Remaining(collectionAllowance, collectionStartedAt));
         var caller = Task.Delay(Timeout.InfiniteTimeSpan, _timeProvider, callerCancellationToken);
         var completed = await Task.WhenAny(task, timeout, caller).ConfigureAwait(false);
         if (completed != task || callerCancellationToken.IsCancellationRequested
-            || Remaining(deadline, collectionStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
+            || Remaining(collectionAllowance, collectionStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
         {
             var cause = callerCancellationToken.IsCancellationRequested
                 ? EvidenceWorkerTerminalCode.CallerCancelled
@@ -555,7 +559,7 @@ internal sealed class EvidenceWorkerExecution
                 ? new OperationCanceledException(callerCancellationToken)
                 : new TimeoutException("Evidence collection deadline exceeded."));
             var cancelTask = Task.Run(cancellation.Cancel, CancellationToken.None);
-            var grace = Min(_stoppingAllowance, Min(CleanupRemaining, JobRemaining));
+            var grace = Min(_stoppingAllowance, JobRemaining);
             var graceStartedAt = _timeProvider.GetTimestamp();
             var settlement = Task.WhenAll(task, cancelTask);
             if (!await WaitWithinStopDeadlineAsync(settlement, graceStartedAt, grace).ConfigureAwait(false))
@@ -571,7 +575,7 @@ internal sealed class EvidenceWorkerExecution
             lock (_gate)
             {
                 var stateAndLeaseAreCurrent = _terminalCode == terminalCodeAtCollectionStart && HasCurrentCollectionLease();
-                if (Remaining(deadline, collectionStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
+                if (Remaining(collectionAllowance, collectionStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
                 {
                     LatchLocked(EvidenceWorkerTerminalCode.DeadlineExceeded, new TimeoutException("Evidence collection deadline exceeded."));
                     return (EvidenceWorkerStageOutcome.TimedOut, default);
@@ -639,15 +643,14 @@ internal sealed class EvidenceWorkerExecution
         var stopStartedAt = _timeProvider.GetTimestamp();
 
         var closeTask = Task.Run(_supervisor.CloseAdmission, CancellationToken.None);
-        StageCancellationLifetime? activeStage;
+        StageCancellationLifetime[] activeStages;
         lock (_gate)
         {
-            activeStage = _activeStage;
-            activeStage?.AcquireStopLease();
+            activeStages = _activeStages.ToArray();
+            foreach (var stage in activeStages) stage.AcquireStopLease();
         }
-        var cancelTask = activeStage is null
-            ? Task.CompletedTask
-            : Task.Run(activeStage.CancelAndReleaseStopLease, CancellationToken.None);
+        var cancelTask = Task.WhenAll(activeStages.Select(stage =>
+            Task.Run(stage.CancelAndReleaseStopLease, CancellationToken.None)));
         using var stoppingCancellation = new CancellationTokenSource(grace, _timeProvider);
         var admissionClosure = Task.WhenAll(closeTask, cancelTask);
         if (!await WaitWithinStopDeadlineAsync(admissionClosure, stopStartedAt, grace).ConfigureAwait(false))
@@ -799,6 +802,20 @@ internal sealed class EvidenceWorkerExecution
         }
     }
 
+    private void ReleaseStage(StageCancellationLifetime stage)
+    {
+        lock (_gate) _activeStages.Remove(stage);
+        stage.ReleaseStage();
+    }
+
+    // Called under _gate so both sides describe the same monotonic instant.
+    private bool HasStageBudget(TimeSpan deadline)
+    {
+        var now = _timeProvider.GetTimestamp();
+        return RemainingAt(_jobAllowance, _startedAt, now)
+            >= deadline + CleanupRemainingAt(now) + _collectionReserve;
+    }
+
     private TimeSpan JobRemaining => Remaining(_jobAllowance, _startedAt);
     private TimeSpan CleanupRemaining
     {
@@ -806,18 +823,26 @@ internal sealed class EvidenceWorkerExecution
         {
             lock (_gate)
             {
-                var remainingForCleanup = JobRemaining - _collectionReserve;
-                if (remainingForCleanup <= TimeSpan.Zero) return TimeSpan.Zero;
-                return _cleanupStartedAt is long started
-                    ? Min(Remaining(_cleanupAllowance, started), remainingForCleanup)
-                    : Min(_cleanupAllowance, remainingForCleanup);
+                return CleanupRemainingAt(_timeProvider.GetTimestamp());
             }
         }
     }
 
-    private TimeSpan Remaining(TimeSpan allowance, long started)
+    private TimeSpan CleanupRemainingAt(long now)
     {
-        var elapsed = _timeProvider.GetElapsedTime(started, _timeProvider.GetTimestamp());
+        var remainingForCleanup = RemainingAt(_jobAllowance, _startedAt, now) - _collectionReserve;
+        if (remainingForCleanup <= TimeSpan.Zero) return TimeSpan.Zero;
+        return _cleanupStartedAt is long started
+            ? Min(RemainingAt(_cleanupAllowance, started, now), remainingForCleanup)
+            : Min(_cleanupAllowance, remainingForCleanup);
+    }
+
+    private TimeSpan Remaining(TimeSpan allowance, long started)
+        => RemainingAt(allowance, started, _timeProvider.GetTimestamp());
+
+    private TimeSpan RemainingAt(TimeSpan allowance, long started, long now)
+    {
+        var elapsed = _timeProvider.GetElapsedTime(started, now);
         return elapsed >= allowance ? TimeSpan.Zero : allowance - elapsed;
     }
 

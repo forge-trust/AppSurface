@@ -6,9 +6,10 @@
 #  "fixture_parent_absent":true}
 # Main must observe actual parent absence; metadata here is continuity, not authority.
 @RETAINER_SETUP@
-bounded /usr/bin/jq -e --arg g "${v[generation]}" '
+bounded /usr/bin/jq -se --arg g "${v[generation]}" '
+ length==1 and (.[0] |
  type=="object" and keys==["fixture_parent_absent","generation","schema"] and
- .schema=="issue779-native-dispatch-marker-v1" and .generation==$g and .fixture_parent_absent==true
+ .schema=="issue779-native-dispatch-marker-v1" and .generation==$g and .fixture_parent_absent==true)
  ' "$marker" >/dev/null
 @RETAINER_EXIT@
 bounded /usr/bin/mkdir -m 0700 -- "$stage" "$stage/logs" "$stage/logs/n03"
@@ -18,7 +19,8 @@ if [[ -e $parent || -L $parent ]]; then
  protected_parent "$parent"; [[ $(bounded /usr/bin/stat -c '%u:%g:%a' -- "$parent") == 0:0:700 ]] || fail fixture-parent-custody
  parent_before=$(identity "$parent")
  bounded /usr/bin/bash -o pipefail -c '/usr/bin/find -P "$1" -mindepth 1 -maxdepth 1 -printf "%f\t%y\t%U\t%G\t%m\n" | /usr/bin/head -c 4097' -- "$parent" >"$control/fixture-children.txt"
- [[ $(bounded /usr/bin/stat -c %s -- "$control/fixture-children.txt") -le 4096 ]] || fail fixture-selection-bound
+ child_list_bytes=$(bounded /usr/bin/stat -c %s -- "$control/fixture-children.txt") || fail fixture-selection-bound
+ [[ $child_list_bytes =~ ^[0-9]+$ ]] && ((child_list_bytes<=4096)) || fail fixture-selection-bound
  count=$(bounded /usr/bin/wc -l <"$control/fixture-children.txt")
  ((count<=1)) || fail nonunique-fixture-namespace
  if ((count==0)); then status=parent-empty

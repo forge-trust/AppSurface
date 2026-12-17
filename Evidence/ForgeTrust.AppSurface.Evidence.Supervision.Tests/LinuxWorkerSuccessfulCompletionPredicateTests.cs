@@ -6,6 +6,32 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 /// <summary>Tests the worker's closed natural-exit and joined-output success predicate as detached data.</summary>
 public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
 {
+    [Theory]
+    [InlineData("stop")]
+    [InlineData("physical")]
+    [InlineData("pending")]
+    [InlineData("monitor")]
+    [InlineData("output")]
+    public async Task CustodyRejectsEachMissingPrerequisiteWithAllOthersSatisfied(string missing)
+    {
+        var lifetime = new SupervisionWorkerLifetime();
+        var state = new LinuxWorkerSettlement(lifetime, () => Assert.Fail("Unexpected quarantine"));
+        var pending = new SupervisionPendingStart(LinuxUnitName.Create(LinuxUnitRole.Worker, Guid.NewGuid()));
+        await lifetime.StartAsync(_ => Task.CompletedTask, default);
+        if (missing != "stop") await lifetime.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
+        if (missing != "pending") await pending.StopAsync(_ => Task.CompletedTask, default);
+        var terminal = Terminal(1, 0);
+        state.Monitor = missing == "monitor"
+            ? new TaskCompletionSource<LinuxUnitProperties>(TaskCreationOptions.RunContinuationsAsynchronously).Task
+            : Task.FromResult(terminal);
+        state.NaturalTerminal = terminal;
+        if (missing != "output") state.ObserveOutput(await SuccessfulOutput());
+        if (missing != "physical") state.FinishJoins(true);
+
+        var failure = Assert.Throws<EvidenceAdmissionException>(() => state.RequireCustodyJoins(pending.Snapshot));
+        Assert.Equal("ASEVD410", failure.Code);
+    }
+
     [Fact]
     public async Task OnlyZeroNaturalExitWithSuccessfulJoinedStreamsPasses()
     {

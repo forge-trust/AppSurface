@@ -13,7 +13,12 @@ public sealed class SupervisionCustodyTransferTests
             var transfer = new SupervisionCustodyTransfer();
             var stages = SuccessCallbacks();
             stages[1] = () => Task.FromException(error);
-            await Assert.ThrowsAsync<EvidenceAdmissionException>(() => Run(transfer, stages).WaitAsync(TimeSpan.FromSeconds(5)));
+            var calls = new List<int>();
+            stages[3] = () => { calls.Add(3); return Task.FromException(new IOException()); };
+            stages[4] = () => { calls.Add(4); return Task.CompletedTask; };
+            var escaped = await Record.ExceptionAsync(() => Run(transfer, stages).WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Same(error, escaped);
+            Assert.Equal(new[] { 3, 4 }, calls);
             Assert.Equal(SupervisionCustodyFailure.PreflightFailed, transfer.FirstFailure);
             Assert.False(transfer.SuccessfulCompleted);
             Assert.Null(transfer.Diagnostics.First);

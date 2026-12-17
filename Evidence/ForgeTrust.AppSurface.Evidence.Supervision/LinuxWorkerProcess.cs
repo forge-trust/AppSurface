@@ -39,6 +39,8 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     private readonly LinuxWorkerSettlement _settlement;
     private TaskCompletionSource? _dispose;
     private int _dispatchAttempted;
+    private int _successfulStops;
+    private bool _containmentUnavailable;
 
     private LinuxWorkerProcess(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxControlListener listener,
@@ -379,7 +381,11 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             return _owner.RootTeardownToken;
         });
         _cleanupDeadline = deadline;
-        if (!teardownStarted) _settlement.Fail();
+        if (!teardownStarted)
+        {
+            _containmentUnavailable = true;
+            _settlement.Fail();
+        }
         await _pending.StopAsync(StopSelectedUnitAsync, deadline.Token).ConfigureAwait(false);
     }
 
@@ -405,25 +411,37 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         using var stopDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         stopDeadline.CancelAfter(TimeSpan.FromTicks(Math.Min(_owner.CleanupRemaining.Ticks,
             TimeSpan.FromSeconds(_input.Request.StoppingSeconds).Ticks)));
-        using var stop = await LinuxSystemdBackend.ConnectAsync(stopDeadline.Token).ConfigureAwait(false);
-        await RequestStopAsync().ConfigureAwait(false);
-        _owner.RequireCleanup(stopDeadline.Token);
-
-        Task RequestStopAsync() => stop.StopUnitAsync(Unit, stopDeadline.Token);
+        using (var stop = await LinuxSystemdBackend.ConnectAsync(stopDeadline.Token).ConfigureAwait(false))
+        {
+            await stop.StopUnitAsync(Unit, stopDeadline.Token).ConfigureAwait(false);
+            _owner.RequireCleanup(stopDeadline.Token);
+        }
+        Interlocked.Increment(ref _successfulStops);
     }
 
     private async Task FinalizeAsync()
     {
-        var settled = await FinalizeWorkerResourcesAsync(
-            dispatched: Volatile.Read(ref _dispatchAttempted) != 0,
-            waitForStoppedUnitAndGroup: WaitForStoppedUnitAndGroup,
-            monitor: _settlement.Monitor,
-            finalizeOutput: _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(_settlement.ObserveOutput) : null,
-            latchExecutionFailure: _settlement.Fail,
-            disposeObservations: () => _observations?.Dispose(),
-            sampleFinalState: SampleFinalStateAsync,
-            backend: _backend,
-            checkAfterBackendClose: CheckAfterBackendClose).ConfigureAwait(false);
+        LinuxSystemdBackend? recovery = null;
+        var recoveryRejected = false;
+        bool settled;
+        try
+        {
+            settled = await FinalizeWorkerResourcesAsync(
+                dispatched: Volatile.Read(ref _dispatchAttempted) != 0,
+                waitForStoppedUnitAndGroup: WaitForStoppedUnitAndGroup,
+                monitor: _settlement.Monitor,
+                finalizeOutput: _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(_settlement.ObserveOutput) : null,
+                latchExecutionFailure: _settlement.Fail,
+                disposeObservations: () => _observations?.Dispose(),
+                sampleFinalState: SampleFinalStateAsync,
+                backend: _backend,
+                checkAfterBackendClose: CheckAfterBackendClose).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { recovery?.Dispose(); }
+            catch { _settlement.Fail(); throw; }
+        }
         _settlement.FinishJoins(settled);
 
         async Task WaitForStoppedUnitAndGroup()
@@ -431,29 +449,81 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             await WaitForStoppedUnitAndGroupAsync(_recipe!, _worker?.Pid, ct =>
             {
                 _owner.RequireCleanup(ct);
-                return _backend!.ReadUnitAsync(Unit, ct);
-            }, ct => LinuxCgroupProbe.Read(Unit, ct), _cleanupDeadline!.Token).ConfigureAwait(false);
+                return ReadRetainedUnitAsync(ct);
+            }, ct => LinuxCgroupProbe.Read(Unit, ct), _cleanupDeadline!.Token,
+                allowPreSpawnFailure: StopsJoined()).ConfigureAwait(false);
         }
 
         async Task<(bool UnitJoined, bool GroupJoined)> SampleFinalStateAsync()
         {
             _owner.RequireCleanup(default);
             if (Volatile.Read(ref _dispatchAttempted) == 0) return (true, true);
-            // Keep the original AddRef through the final authenticated terminal and cgroup observations.
-            var stopped = await _backend!.ReadUnitAsync(Unit, _cleanupDeadline!.Token).ConfigureAwait(false);
-            var unitJoined = IsStoppedOriginalMain(_recipe!, stopped, _worker?.Pid);
-            var finalGroup = LinuxCgroupProbe.Read(Unit, default);
+            // Keep the authenticated unit reference through the final terminal and cgroup observations.
+            var stopped = await ReadRetainedUnitAsync(_cleanupDeadline!.Token).ConfigureAwait(false);
+            var unitJoined = IsStoppedOriginalMain(_recipe!, stopped, _worker?.Pid, StopsJoined());
+            var finalGroup = LinuxCgroupProbe.Read(Unit, _cleanupDeadline!.Token);
             var groupJoined = LinuxAccountUtility.GroupEmpty(finalGroup);
             return (unitJoined, groupJoined);
         }
 
         bool CheckAfterBackendClose()
         {
-            var pendingSettled = _pending.Snapshot.IsSettled;
+            var pending = _pending.Snapshot;
+            var pendingSettled = pending.IsSettled;
+            if (Volatile.Read(ref _dispatchAttempted) != 0) pendingSettled = StopsJoined();
             _owner.RequireCleanup(default);
             return pendingSettled;
         }
+
+        async Task<LinuxUnitProperties> ReadRetainedUnitAsync(CancellationToken token)
+        {
+            _owner.RequireCleanup(token);
+            if (recoveryRejected) throw LinuxSystemdBackend.InvalidControl();
+            if (recovery is null && !_backend!.IsClosed)
+            {
+                try { return RequireJobData(await _backend.ReadUnitAsync(Unit, token).ConfigureAwait(false)); }
+                catch (Exception error) when (SupervisionCleanup.Recoverable(error)
+                    && !token.IsCancellationRequested && _backend.IsClosed)
+                { }
+            }
+            if (recovery is null)
+            {
+                // A closed start connection loses AddRef. Authenticate independently and hold a new
+                // reference through the final policy, job and kernel-group observations.
+                if (_backend!.FirstStartFailure?.DBusCategory is not null
+                    and not LinuxSystemdStartError.NoReply) throw LinuxSystemdBackend.InvalidControl();
+                try
+                {
+                    recovery = await LinuxSystemdBackend.ConnectAsync(token).ConfigureAwait(false);
+                    await recovery.ReferenceWorkerAsync(_recipe!, token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    recoveryRejected = true;
+                    throw;
+                }
+            }
+            _owner.RequireCleanup(token);
+            return RequireJobData(await recovery.ReadUnitAsync(Unit, token).ConfigureAwait(false));
+        }
+
+        static LinuxUnitProperties RequireJobData(LinuxUnitProperties facts)
+        {
+            if (facts.JobId is null || facts.JobPath is null) throw LinuxSystemdBackend.InvalidControl();
+            return facts;
+        }
+
+        bool StopsJoined() => HasJoinedWorkerProcedures(_pending.Snapshot,
+            Volatile.Read(ref _successfulStops), _containmentUnavailable);
     }
+
+    /// <summary>Checks the original task joins and both successful stops, including after a failed start.</summary>
+    /// <remarks>This is procedure bookkeeping only. Unit, job, group, output and owner checks remain required.</remarks>
+    internal static bool HasJoinedWorkerProcedures(SupervisionPendingStartSnapshot pending, int successfulStops,
+        bool containmentUnavailable) => !containmentUnavailable && successfulStops == 2
+        && pending.ReservedStartAndStopJoined
+        && (pending.FirstFailure is SupervisionPendingStartFailure.None or SupervisionPendingStartFailure.StartFailed
+            or SupervisionPendingStartFailure.StartCancelled);
 
     /// <summary>Coordinates worker joins and final checks without creating owner, admission or custody authority.</summary>
     /// <param name="dispatched">Whether a start request may have reached the selected worker unit.</param>
@@ -517,22 +587,36 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     /// <param name="readUnit">Reads the same unit through the original start connection and owner check.</param>
     /// <param name="readGroup">Reads the actual selected group only after the unit sample matches.</param>
     /// <param name="token">The original cleanup token used for reads and delays.</param>
+    /// <param name="allowPreSpawnFailure">Whether the original start and both successful stops joined.</param>
     /// <remarks>The caller still joins the monitor and output and performs its final post-pump inspection.</remarks>
     internal static async Task WaitForStoppedUnitAndGroupAsync(LinuxWorkerUnit recipe, uint? workerPid,
         Func<CancellationToken, Task<LinuxUnitProperties>> readUnit, Func<CancellationToken, LinuxCgroupSample> readGroup,
-        CancellationToken token)
+        CancellationToken token, bool allowPreSpawnFailure = false)
     {
         while (true)
         {
+            token.ThrowIfCancellationRequested();
             var stopped = await readUnit(token).ConfigureAwait(false);
-            if (IsStoppedOriginalMain(recipe, stopped, workerPid) && LinuxAccountUtility.GroupEmpty(readGroup(token)))
-                return;
+            if (IsStoppedOriginalMain(recipe, stopped, workerPid, allowPreSpawnFailure))
+            {
+                token.ThrowIfCancellationRequested();
+                if (LinuxAccountUtility.GroupEmpty(readGroup(token)))
+                {
+                    token.ThrowIfCancellationRequested();
+                    return;
+                }
+            }
             await Task.Delay(UnitPollInterval, token).ConfigureAwait(false);
         }
     }
 
-    private static bool IsStoppedOriginalMain(LinuxWorkerUnit recipe, LinuxUnitProperties stopped, uint? workerPid) =>
-        recipe.HasStopped(stopped) && (workerPid is null || stopped.ExecMainPid == workerPid);
+    private static bool IsStoppedOriginalMain(LinuxWorkerUnit recipe, LinuxUnitProperties stopped, uint? workerPid,
+        bool allowPreSpawnFailure)
+    {
+        if (stopped.JobId is not null && (stopped.JobId != 0 || stopped.JobPath != "/")) return false;
+        if (workerPid is null && allowPreSpawnFailure && recipe.HasPreSpawnFailure(stopped)) return true;
+        return recipe.HasStopped(stopped) && (workerPid is null || stopped.ExecMainPid == workerPid);
+    }
 
     /// <summary>Joins the original worker monitor before finalizing both original output streams.</summary>
     /// <param name="monitor">The original terminal monitor, when started.</param>

@@ -103,15 +103,19 @@ public sealed class EvidenceWorkerNativeHandshakeTests
             Directory.CreateDirectory(directoryPath);
             _directory = new(directoryPath);
             Path = TestPathUtils.PathUnder(_directory.FullName, "control.sock");
-            Listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            Socket? listener = null;
             try
             {
+                listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                Listener = listener;
                 Listener.Bind(new UnixDomainSocketEndPoint(Path));
                 Listener.Listen(1);
             }
             catch
             {
-                Dispose();
+                listener?.Dispose();
+                File.Delete(Path);
+                _directory.Delete();
                 throw;
             }
         }

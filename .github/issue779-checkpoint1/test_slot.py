@@ -5,6 +5,7 @@ import copy
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import call, patch
 
@@ -101,6 +102,36 @@ class SlotPacketControls(unittest.TestCase):
     def write_packets(self):
         for path in self.paths:
             path.write_bytes(self.raw)
+
+    def test_changed_inputs_reject_before_loading_any_validator(self):
+        self.context.update(capture_sha256=bridge.sha(b"capture"), build_receipt_sha256=bridge.sha(b"build"),
+                            build_receipt_path=self.root / "build.json")
+        for capture, build in ((b"changed", b"build"), (b"capture", b"changed")):
+            with self.subTest(capture=capture, build=build), \
+                    patch.object(bridge, "read_case_packet", return_value={}), \
+                    patch.object(bridge, "read", side_effect=[capture, build]), \
+                    patch.object(bridge, "load_records") as load:
+                with self.assertRaisesRegex(ValueError, "^c1-slot-peer-packet-inputs$"):
+                    bridge.verify_packet(self.context, deadline=time.monotonic() + 5)
+                load.assert_not_called()
+
+    def test_matching_inputs_use_the_checked_snapshots_for_validation(self):
+        capture = bridge.canonical({"source": "fixture"})
+        build = bridge.canonical({"source_root": "/source"})
+        archive = b"archive bytes"
+        packet = {"files": {}, "commands": []}
+        self.context.update(capture_sha256=bridge.sha(capture), build_receipt_sha256=bridge.sha(build),
+                            build_receipt_path=self.root / "build.json")
+        with patch.object(bridge, "read_case_packet", return_value=packet), \
+                patch.object(bridge, "read", side_effect=[capture, build, archive]) as read, \
+                patch.object(bridge, "load_records", return_value=SimpleNamespace(ARCHIVE_NAMES=set())) as load, \
+                patch.object(bridge, "verify_command_logs"), \
+                patch.object(bridge, "validate_packet", return_value="validated") as validate:
+            deadline = time.monotonic() + 5
+            self.assertEqual("validated", bridge.verify_packet(self.context, deadline=deadline))
+        self.assertEqual(3, read.call_count)
+        load.assert_called_once_with("None", bridge.decode(capture), Path("/source"), deadline=deadline)
+        validate.assert_called_once_with(self.context, packet, capture, build, {}, archive_raw=archive, deadline=deadline)
 
     def test_matching_packets_use_the_original_deadline_and_size_limit(self):
         self.write_packets()

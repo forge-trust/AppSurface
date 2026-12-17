@@ -1,4 +1,5 @@
 using System.Text;
+using System.Threading.Tasks.Sources;
 using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
@@ -169,35 +170,33 @@ public sealed class LinuxControlConnectionTests
         Assert.Equal(0, tooLargeStream.WriteCalls);
     }
 
-    [Fact]
-    public async Task ConcurrentPreparationAndFinalReplyReserveOnlyOneWriter()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConcurrentPreparationAndFinalReplyReserveOnlyOneWriter(bool preparationFirst)
     {
-        using var stream = new ScriptedStream(Ready);
+        using var stream = new ScriptedStream(Ready, gateWrite: true);
         using var framing = new SupervisionControlLineFraming(stream);
         await framing.ReadRequestAsync(default);
-        using var start = new Barrier(2);
-
-        async Task<bool> AttemptAsync(Func<Task> write)
+        Task Prepare() => framing.WritePreparationAsync(120000, default);
+        Task Respond() => framing.WriteResponseAsync(Encoding.UTF8.GetBytes("{\"ok\":true}"), default);
+        var first = preparationFirst ? Prepare() : Respond();
+        try
         {
-            Assert.True(start.SignalAndWait(Guard));
-            try
-            {
-                await write().WaitAsync(Guard);
-                return true;
-            }
-            catch (ControlLineException)
-            {
-                return false;
-            }
+            await stream.Entered.Task.WaitAsync(Guard);
+            Assert.False(first.IsCompleted);
+            var second = preparationFirst ? Respond() : Prepare();
+            var failure = await Assert.ThrowsAsync<ControlLineException>(() => second.WaitAsync(Guard));
+            Assert.Equal(ControlLineFailure.InvalidSequence, failure.Failure);
+            Assert.Equal(1, stream.WriteCalls);
         }
-
-        var preparation = Task.Run(() => AttemptAsync(() => framing.WritePreparationAsync(120000, default)));
-        var response = Task.Run(() => AttemptAsync(() =>
-            framing.WriteResponseAsync(Encoding.UTF8.GetBytes("{\"ok\":true}"), default)));
-        var accepted = await Task.WhenAll(preparation, response).WaitAsync(Guard);
-
-        Assert.True(accepted.Count(static succeeded => succeeded) <= 1);
-        Assert.InRange(stream.WriteCalls, 0, 1);
+        finally
+        {
+            stream.Release();
+            try { await first.WaitAsync(Guard); }
+            catch (ControlLineException error) when (error.Failure == ControlLineFailure.Closed) { }
+        }
+        Assert.Equal(1, stream.WriteCalls);
     }
 
     [Theory]
@@ -414,20 +413,21 @@ public sealed class LinuxControlConnectionTests
     public async Task CancelledReadJoinsBothOriginalOperationAndConcurrentClose()
     {
         using var cancellation = new CancellationTokenSource();
-        using var stream = new CloseBarrierStream(gateRead: true);
-        using var framing = new SupervisionControlLineFraming(stream);
+        using var stream = new CloseBarrierStream();
+        var transportRead = new ObservedRead();
+        using var framing = new SupervisionControlLineFraming(transportRead.ReadAsync,
+            (_, _) => ValueTask.CompletedTask, stream.Dispose);
         var read = framing.ReadRequestAsync(cancellation.Token);
         Task? closer = null;
         try
         {
-            await stream.ReadEntered.Task.WaitAsync(Guard);
             closer = Task.Run(framing.Dispose);
             await stream.CloseEntered.Task.WaitAsync(Guard);
             cancellation.Cancel();
             Assert.False(read.IsCompleted);
-            stream.ReleaseRead();
-            await stream.ReadCompleted.Task.WaitAsync(Guard);
-            Assert.True(stream.ReadFinished);
+            transportRead.Complete();
+            // The framing continuation has returned from processing the read while close remains blocked.
+            await transportRead.Resumed.Task.WaitAsync(Guard);
             Assert.False(read.IsCompleted);
             stream.ReleaseClose();
             await closer.WaitAsync(Guard);
@@ -437,7 +437,7 @@ public sealed class LinuxControlConnectionTests
         }
         finally
         {
-            stream.ReleaseRead();
+            transportRead.Complete();
             stream.ReleaseClose();
             if (closer is not null) await closer.WaitAsync(Guard);
             try { await read.WaitAsync(Guard); } catch (OperationCanceledException) { }
@@ -469,36 +469,46 @@ public sealed class LinuxControlConnectionTests
         }
     }
 
-    private sealed class CloseBarrierStream(bool gateRead = false, bool failClose = true) : Stream
+    private sealed class ObservedRead : IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> _source;
+        private int _completed;
+        internal TaskCompletionSource Resumed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token) => new(this, _source.Version);
+        internal void Complete()
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0) _source.SetResult(0);
+        }
+        public int GetResult(short token) => _source.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => _source.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags)
+        {
+            _source.OnCompleted(_ =>
+            {
+                try { continuation(state); }
+                finally { Resumed.TrySetResult(); }
+            }, null, token, flags);
+        }
+    }
+
+    private sealed class CloseBarrierStream(bool failClose = true) : Stream
     {
         private readonly MemoryStream _input = new(Ready, writable: false);
         private readonly ManualResetEventSlim _releaseClose = new(false);
-        // The explicit completion signal lets the test await the original read independently of ReleaseRead.
-        private readonly TaskCompletionSource _releaseRead = new();
         private int _closeCalls;
         private int _closeStarted;
-        internal TaskCompletionSource ReadEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal TaskCompletionSource ReadCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource CloseEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal bool ReadFinished { get; private set; }
         internal bool CloseTimedOut { get; private set; }
         internal int CloseCalls => Volatile.Read(ref _closeCalls);
-        internal void ReleaseRead() => _releaseRead.TrySetResult();
         internal void ReleaseClose() => _releaseClose.Set();
         public override bool CanRead => true;
         public override bool CanWrite => true;
         public override bool CanSeek => false;
         public override long Length => throw new NotSupportedException();
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            ReadEntered.TrySetResult();
-            if (gateRead) await _releaseRead.Task.ConfigureAwait(false);
-            var count = _input.Read(buffer.Span);
-            ReadFinished = true;
-            ReadCompleted.TrySetResult();
-            return count;
-        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(_input.Read(buffer.Span));
         protected override void Dispose(bool disposing)
         {
             if (disposing)

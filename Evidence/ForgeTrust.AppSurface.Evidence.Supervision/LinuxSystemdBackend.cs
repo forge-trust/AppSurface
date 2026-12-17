@@ -53,6 +53,13 @@ internal sealed record LinuxUnitProperties(
     string User, string Group, string Type, string KillMode, bool RemainAfterExit,
     ulong RuntimeMaxMicroseconds, ulong TimeoutStopMicroseconds)
 {
+    /// <summary>Gets the current systemd job ID, when the unit supplied a typed job tuple.</summary>
+    internal uint? JobId { get; init; }
+    /// <summary>Gets the current systemd job path, when the unit supplied a typed job tuple.</summary>
+    internal string? JobPath { get; init; }
+    /// <summary>Gets the service result, when supplied by systemd.</summary>
+    internal string? Result { get; init; }
+
     /// <summary>Projects required typed properties without inventing missing values.</summary>
     internal static LinuxUnitProperties Parse(IReadOnlyDictionary<string, VariantValue> unit,
         IReadOnlyDictionary<string, VariantValue> service)
@@ -61,12 +68,24 @@ internal sealed record LinuxUnitProperties(
         ArgumentNullException.ThrowIfNull(service);
         try
         {
-            return new(Text(unit, "Id"), Text(unit, "LoadState"), Text(unit, "ActiveState"),
+            var properties = new LinuxUnitProperties(Text(unit, "Id"), Text(unit, "LoadState"), Text(unit, "ActiveState"),
                 Text(unit, "SubState"), Text(service, "ControlGroup"), service["MainPID"].GetUInt32(),
                 service["ExecMainPID"].GetUInt32(), service["ExecMainCode"].GetInt32(),
                 service["ExecMainStatus"].GetInt32(), Text(service, "User"), Text(service, "Group"),
                 Text(service, "Type"), Text(service, "KillMode"), service["RemainAfterExit"].GetBool(),
                 service["RuntimeMaxUSec"].GetUInt64(), service["TimeoutStopUSec"].GetUInt64());
+            if (unit.TryGetValue("Job", out var job))
+            {
+                if (job.Type != VariantValueType.Struct || job.Count != 2
+                    || job.GetItem(0).Type != VariantValueType.UInt32
+                    || job.GetItem(1).Type != VariantValueType.ObjectPath) throw LinuxSystemdBackend.InvalidControl();
+                properties = properties with
+                {
+                    JobId = job.GetItem(0).GetUInt32(),
+                    JobPath = job.GetItem(1).GetObjectPathAsString()
+                };
+            }
+            return service.ContainsKey("Result") ? properties with { Result = Text(service, "Result") } : properties;
         }
         catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException or ArgumentException)
         {
@@ -89,6 +108,17 @@ internal sealed record LinuxUnitProperties(
 /// </remarks>
 internal static class SupervisionOperationJoin
 {
+    /// <summary>Checks cancellation before constructing or dispatching an operation, then joins it.</summary>
+    /// <param name="operation">Creates and submits the original operation.</param>
+    /// <param name="abort">Closes the transport if cancellation follows submission.</param>
+    /// <param name="token">The original caller deadline.</param>
+    internal static Task<T> RunAsync<T>(Func<Task<T>> operation, Action abort, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        token.ThrowIfCancellationRequested();
+        return RunAsync(operation(), abort, token);
+    }
+
     /// <summary>Normalizes system-bus faults after joining the original operation.</summary>
     /// <param name="operation">Starts and joins the call, including request construction that can fail synchronously.</param>
     /// <param name="close">Closes the original connection on failure.</param>
@@ -211,7 +241,7 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     internal async Task<LinuxUnitProperties> ReadUnitAsync(LinuxUnitName unit, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(unit);
-        var path = await CallAsync(ManagerRequest("GetUnit", "s", unit.Value), "o",
+        var path = await CallAsync(() => ManagerRequest("GetUnit", "s", unit.Value), "o",
             static message => message.GetBodyReader().ReadObjectPath().ToString(), token).ConfigureAwait(false);
         var result = await ReadPropertiesAsync(path, token).ConfigureAwait(false);
         if (result.Id != unit.Value) throw InvalidControl();
@@ -222,7 +252,7 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     internal async Task StopUnitAsync(LinuxUnitName unit, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(unit);
-        _ = await CallAsync(ManagerRequest("StopUnit", "ss", unit.Value, "replace"), "o",
+        _ = await CallAsync(() => ManagerRequest("StopUnit", "ss", unit.Value, "replace"), "o",
             static message => message.GetBodyReader().ReadObjectPath().ToString(), token).ConfigureAwait(false);
     }
 
@@ -230,6 +260,56 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _closed, 1) == 0) _connection.Dispose();
+    }
+
+    /// <summary>Gets whether this connection has been irreversibly closed.</summary>
+    internal bool IsClosed => Volatile.Read(ref _closed) != 0;
+
+    /// <summary>Retains and verifies an existing worker on this authenticated connection until it closes.</summary>
+    internal async Task ReferenceWorkerAsync(LinuxWorkerUnit recipe, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(recipe);
+        _ = await CallAsync(() => ManagerRequest("RefUnit", "s", recipe.Unit.Value), "",
+            static _ => true, token).ConfigureAwait(false);
+        var path = await CallAsync(() => ManagerRequest("GetUnit", "s", recipe.Unit.Value), "o",
+            static message => message.GetBodyReader().ReadObjectPath().ToString(), token).ConfigureAwait(false);
+        ValidateManagerObjectPath(path, ManagerPath + "/unit/");
+        var unit = await ReadInterfaceAsync(path, UnitInterface, token).ConfigureAwait(false);
+        var service = await ReadInterfaceAsync(path, ServiceInterface, token).ConfigureAwait(false);
+        RequireRecoveryIdentity(recipe, unit, service);
+    }
+
+    /// <summary>Checks that a newly retained worker still names the original owner and launch command.</summary>
+    internal static void RequireRecoveryIdentity(LinuxWorkerUnit recipe, IReadOnlyDictionary<string, VariantValue> unit,
+        IReadOnlyDictionary<string, VariantValue> service)
+    {
+        try
+        {
+            var dependencies = unit["BindsTo"];
+            var commands = service["ExecStart"];
+            if (unit["Id"].GetString() != recipe.Unit.Value
+                || dependencies.Type != VariantValueType.Array || dependencies.ItemType != VariantValueType.String
+                || dependencies.Count != 1 || dependencies.GetItem(0).GetString() != recipe.Owner.Value
+                || commands.Type != VariantValueType.Array || commands.ItemType != VariantValueType.Struct || commands.Count != 1)
+                throw InvalidControl();
+            var command = commands.GetItem(0);
+            if (command.Type != VariantValueType.Struct || command.Count != 10
+                || command.GetItem(0).GetString() != recipe.Arguments[0] || command.GetItem(2).GetBool())
+                throw InvalidControl();
+            var arguments = command.GetItem(1);
+            if (arguments.Type != VariantValueType.Array || arguments.ItemType != VariantValueType.String
+                || arguments.Count != recipe.Arguments.Count) throw InvalidControl();
+            for (var i = 0; i < arguments.Count; i++)
+                if (arguments.GetItem(i).GetString() != recipe.Arguments[i]) throw InvalidControl();
+            for (var i = 3; i < 7; i++) _ = command.GetItem(i).GetUInt64();
+            _ = command.GetItem(7).GetUInt32();
+            _ = command.GetItem(8).GetInt32();
+            _ = command.GetItem(9).GetInt32();
+        }
+        catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException or ArgumentException)
+        {
+            throw InvalidControl();
+        }
     }
 
     private async Task<LinuxUnitProperties> ReadPropertiesAsync(string path, CancellationToken token)
@@ -242,10 +322,7 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
 
     private Task<IReadOnlyDictionary<string, VariantValue>> ReadInterfaceAsync(string path, string @interface, CancellationToken token)
     {
-        using var writer = _connection.GetMessageWriter();
-        writer.WriteMethodCallHeader(_manager, path, "org.freedesktop.DBus.Properties", "GetAll", "s");
-        writer.WriteString(@interface);
-        return CallAsync<IReadOnlyDictionary<string, VariantValue>>(writer.CreateMessage(), "a{sv}", static message =>
+        return CallAsync<IReadOnlyDictionary<string, VariantValue>>(Request, "a{sv}", static message =>
         {
             var reader = message.GetBodyReader();
             var end = reader.ReadDictionaryStart();
@@ -258,17 +335,32 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
             }
             return new ReadOnlyDictionary<string, VariantValue>(properties);
         }, token);
+
+        MessageBuffer Request()
+        {
+            using var writer = _connection.GetMessageWriter();
+            writer.WriteMethodCallHeader(_manager, path, "org.freedesktop.DBus.Properties", "GetAll", "s");
+            writer.WriteString(@interface);
+            return writer.CreateMessage();
+        }
     }
 
-    private async Task<T> CallAsync<T>(MessageBuffer request, string signature, Func<Message, T> read, CancellationToken token)
+    private async Task<T> CallAsync<T>(Func<MessageBuffer> request, string signature, Func<Message, T> read, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         if (Volatile.Read(ref _closed) != 0) throw InvalidControl();
         return await SupervisionOperationJoin.CallAsync(() =>
-            SupervisionOperationJoin.RunAsync(_connection.CallMethodAsync(request, (message, _) =>
+        {
+            return SupervisionOperationJoin.RunAsync(() =>
             {
-                RequireReply(message, _manager, signature);
-                return read(message);
-            }), Dispose, token), Dispose).ConfigureAwait(false);
+                var requestMessage = request();
+                return _connection.CallMethodAsync(requestMessage, (message, _) =>
+                {
+                    RequireReply(message, _manager, signature);
+                    return read(message);
+                });
+            }, Dispose, token);
+        }, Dispose).ConfigureAwait(false);
     }
 
     private MessageBuffer ManagerRequest(string member, string signature, string? first = null,
@@ -322,7 +414,7 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     private static void RequireReply(Message message, string sender, string signature)
     {
         RequireReplyField(message.SenderAsString, sender);
-        RequireReplyField(message.SignatureAsString, signature);
+        RequireReplyField(message.SignatureAsString ?? string.Empty, signature);
     }
 
     /// <summary>Checks an exact reply header field without decoding the reply body.</summary>

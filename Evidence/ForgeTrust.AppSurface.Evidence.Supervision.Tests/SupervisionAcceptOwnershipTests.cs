@@ -322,14 +322,16 @@ public sealed class SupervisionAcceptOwnershipTests
     }
 
     [Fact]
-    public async Task RepeatedActualResourceRejectsAndClosesItsExistingOwnershipExactlyOnce()
+    public async Task RepeatedActualResourceRejectsWithoutClosingThePublishedOwnership()
     {
         var item = new Item(); var closes = 0;
         var owner = new SupervisionAcceptOwnership<Item>(_ => Task.FromResult(item), () => { },
             _ => { Interlocked.Increment(ref closes); return ValueTask.CompletedTask; });
-        await owner.AcceptAsync(default).WaitAsync(Guard);
+        Assert.Same(item, await owner.AcceptAsync(default).WaitAsync(Guard));
         await RejectAsync(owner.AcceptAsync(default));
-        Assert.Equal(1, closes); Assert.True(owner.Failed);
+        Assert.Equal(0, closes); Assert.True(owner.Failed);
+        await owner.ReleaseAsync(item).WaitAsync(Guard);
+        Assert.Equal(1, closes);
         await RejectAsync(owner.DisposeAsync().AsTask());
         Assert.Equal(1, closes);
     }

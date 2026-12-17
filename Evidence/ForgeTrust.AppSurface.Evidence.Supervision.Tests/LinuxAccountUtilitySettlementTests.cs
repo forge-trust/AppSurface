@@ -10,6 +10,61 @@ public sealed class LinuxAccountUtilitySettlementTests
     private const string Job = "/org/freedesktop/systemd1/job/42";
 
     [Fact]
+    public async Task CancelledForwardWaitAllowsStopBeforeTheOriginalStartJoins()
+    {
+        using var forward = new CancellationTokenSource();
+        var pending = Pending();
+        var releaseStart = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var start = LinuxAccountUtility.AwaitStartAsync(pending, _ => releaseStart.Task, forward.Token);
+        forward.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start.WaitAsync(Guard));
+        var calls = 0;
+        var stop = pending.StopAsync(_ =>
+        {
+            Interlocked.Increment(ref calls);
+            firstStop.TrySetResult();
+            return Task.CompletedTask;
+        }, default);
+        try
+        {
+            await firstStop.Task.WaitAsync(Guard);
+            Assert.False(pending.Snapshot.StartJoined);
+            Assert.False(stop.IsCompleted);
+        }
+        finally
+        {
+            releaseStart.TrySetResult(Job);
+            await Assert.ThrowsAsync<EvidenceAdmissionException>(() => stop.WaitAsync(Guard));
+        }
+        Assert.Equal(2, calls);
+        Assert.True(pending.Snapshot.ReservedStartAndStopJoined);
+    }
+
+    [Fact]
+    public async Task JoinedStartFailureStillChecksTheGroupAfterBothStops()
+    {
+        var pending = Pending();
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            pending.StartAsync(_ => Task.FromException<string>(new IOException()), default));
+        var outcome = Attempt(new LinuxAccountFailureLatch());
+        var calls = new List<string>();
+        await LinuxAccountUtility.StopAndWaitAsync(outcome, true, pending, _ =>
+        {
+            calls.Add("stop");
+            return Task.CompletedTask;
+        }, () => calls.Add("close"), _ => calls.Add("owner"), _ =>
+        {
+            calls.Add("group");
+            return new(false, null, null, null, null, null);
+        }, default).WaitAsync(Guard);
+
+        Assert.True(outcome.Failed);
+        Assert.True(pending.Snapshot.ReservedStartAndStopJoined);
+        Assert.Equal(["stop", "stop", "close", "owner", "group"], calls);
+    }
+
+    [Fact]
     public async Task StartAndStopMustActuallyJoinBeforeTheAttemptCountsAsJoined()
     {
         Assert.True(LinuxAccountUtility.StartStopTasksJoined(startAttempted: false, Pending()));
@@ -129,6 +184,7 @@ public sealed class LinuxAccountUtilitySettlementTests
     [InlineData(false, true, false)]
     [InlineData(true, false, false)]
     [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
     [InlineData(true, true, true)]
     public void RollbackUsesOriginalDeadlineAndKeepsTheFirstFailure(bool failed, bool cancelled, bool cleanup)
     {
@@ -154,6 +210,53 @@ public sealed class LinuxAccountUtilitySettlementTests
             first.UtilityStage);
         Assert.Equal(EvidenceNativeObservationErrorKind.Cancelled, first.ErrorKind);
         Assert.DoesNotContain("rollback-canary", first.ToJson());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FinalizationRequiresTheReservedStartAndStopToJoin(bool finishStop)
+    {
+        var pending = Pending();
+        await pending.StartAsync(_ => Task.FromResult(Job), default);
+        var secondStopEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var stop = pending.StopAsync(_ =>
+        {
+            if (Interlocked.Increment(ref calls) != 2) return Task.CompletedTask;
+            secondStopEntered.TrySetResult();
+            return releaseSecondStop.Task;
+        }, default);
+
+        try
+        {
+            await secondStopEntered.Task.WaitAsync(Guard);
+            if (finishStop)
+            {
+                releaseSecondStop.TrySetResult();
+                await stop.WaitAsync(Guard);
+            }
+
+            var outcome = Attempt(new LinuxAccountFailureLatch());
+            var pipes = new SupervisionOutputPipeOwnership(new MemoryStream(), new MemoryStream(),
+                new MemoryStream(), new MemoryStream());
+            _ = pipes.BeginCollectAsync(default);
+            var samples = 0;
+            var joined = await outcome.FinishAsync(pipes, true, pending, () =>
+            {
+                samples++;
+                return new(false, null, null, null, null, null);
+            }, _ => { }, null).WaitAsync(Guard);
+
+            Assert.Equal(finishStop, joined);
+            Assert.Equal(finishStop ? 1 : 0, samples);
+        }
+        finally
+        {
+            releaseSecondStop.TrySetResult();
+            await stop.WaitAsync(Guard);
+        }
     }
 
     [Theory]

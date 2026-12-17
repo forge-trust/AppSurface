@@ -115,22 +115,31 @@
   [[ $s1 =~ ^[1-9][0-9]*$ ]] || return 1
   [[ ${f[1]:-} == "$parent_pid" ]] || return 1
   if [[ $entry == "$managed" ]]; then [[ ${f[2]:-} == "$parent_pid" && ${f[3]:-} == "$parent_pid" ]] || return 1; else [[ ${f[2]:-} == "$pid" && ${f[3]:-} == "$pid" ]] || return 1; fi
-  status1=$(bounded head -c 16385 "/proc/$pid/status"); ((${#status1}<=16384)) || return 1
-  u1=$(bounded awk '$1=="Uid:"{print $2":"$3":"$4":"$5}' <<<"$status1")
-  g1=$(bounded awk '$1=="Gid:"{print $2":"$3":"$4":"$5}' <<<"$status1")
-  groups=$(bounded awk '$1=="Groups:"{for(i=2;i<=NF;i++)print $i}' <<<"$status1")
-  nnp1=$(bounded awk '$1=="NoNewPrivs:"{print $2}' <<<"$status1")
-  cap1=$(bounded awk '$1=="CapEff:"{print $2}' <<<"$status1")
+  status1=$(bounded head -c 16385 "/proc/$pid/status") || return 1; ((${#status1}<=16384)) || return 1
+  u1=$(bounded awk '$1=="Uid:"{print $2":"$3":"$4":"$5}' <<<"$status1") || return 1
+  g1=$(bounded awk '$1=="Gid:"{print $2":"$3":"$4":"$5}' <<<"$status1") || return 1
+  groups=$(bounded awk '$1=="Groups:"{n++; for(i=2;i<=NF;i++)print $i} END{if(n!=1)exit 1}' <<<"$status1") || return 1
+  nnp1=$(bounded awk '$1=="NoNewPrivs:"{print $2}' <<<"$status1") || return 1
+  cap1=$(bounded awk '$1=="CapEff:"{print $2}' <<<"$status1") || return 1
   [[ $nnp1 == 1 && $cap1 =~ ^0{16}$ ]] || return 1
   [[ $u1 == "$uid:$uid:$uid:$uid" && $g1 == "$gid:$gid:$gid:$gid" && -z $groups ]] || return 1
-  cg1=$(bounded cat "/proc/$pid/cgroup"); exe1=$(bounded readlink "/proc/$pid/exe")
+  cg1=$(bounded cat "/proc/$pid/cgroup") || return 1
+  exe1=$(bounded readlink "/proc/$pid/exe") || return 1
   [[ $cg1 == "$current_cgroup" && $exe1 == "$host" ]] || return 1
-  [[ $(bounded stat -Lc '%d:%i:%s:%f' "/proc/$pid/exe") == "$(bounded stat -c '%d:%i:%s:%f' "$host")" ]] || return 1
+  local actual_stat expected_stat
+  actual_stat=$(bounded stat -Lc '%d:%i:%s:%f' "/proc/$pid/exe") || return 1
+  expected_stat=$(bounded stat -c '%d:%i:%s:%f' "$host") || return 1
+  [[ -n $actual_stat && $actual_stat == "$expected_stat" ]] || return 1
   local actual_hash expected_hash
-  actual_hash=$(bounded sha256sum "/proc/$pid/exe"); expected_hash=$(bounded sha256sum "$host"); [[ ${actual_hash:0:64} == "${expected_hash:0:64}" ]] || return 1
-  argfile=$output.argv; bounded head -c 16385 "/proc/$pid/cmdline" >"$argfile"
-  (( $(bounded stat -c %s "$argfile")<=16384 )) || return 1
+  actual_hash=$(bounded sha256sum "/proc/$pid/exe") || return 1
+  expected_hash=$(bounded sha256sum "$host") || return 1
+  [[ ${actual_hash:0:64} =~ ^[0-9a-f]{64}$ && ${actual_hash:0:64} == "${expected_hash:0:64}" ]] || return 1
+  argfile=$output.argv; bounded head -c 16385 "/proc/$pid/cmdline" >"$argfile" || return 1
+  local argv_bytes x=
+  argv_bytes=$(bounded stat -c %s "$argfile") || return 1
+  [[ $argv_bytes =~ ^[0-9]+$ ]] && ((argv_bytes<=16384)) || return 1
   while IFS= read -r -d '' x; do args+=("$x"); ((${#args[@]}<=14)) || return 1; done <"$argfile"
+  [[ -z $x ]] || return 1
   if [[ $entry == "$managed" ]]; then
    [[ ${#args[@]} == 6 && ${args[0]} == "$host" && ${args[1]} == "$managed" && ${args[2]} == evidence && ${args[3]} == worker && ${args[4]} == --control && ${args[5]} == "$sock" ]] || return 1
   else
@@ -138,13 +147,17 @@
    [[ ${#args[@]} == ${#expected[@]} ]] || return 1
    for ((x=0;x<${#args[@]};x++)); do [[ ${args[x]} == "${expected[x]}" ]] || return 1; done
   fi
-  status2=$(bounded head -c 16385 "/proc/$pid/status"); ((${#status2}<=16384)) || return 1
-  u2=$(bounded awk '$1=="Uid:"{print $2":"$3":"$4":"$5}' <<<"$status2"); g2=$(bounded awk '$1=="Gid:"{print $2":"$3":"$4":"$5}' <<<"$status2"); cg2=$(bounded cat "/proc/$pid/cgroup")
-  nnp2=$(bounded awk '$1=="NoNewPrivs:"{print $2}' <<<"$status2")
-  cap2=$(bounded awk '$1=="CapEff:"{print $2}' <<<"$status2")
+  status2=$(bounded head -c 16385 "/proc/$pid/status") || return 1; ((${#status2}<=16384)) || return 1
+  u2=$(bounded awk '$1=="Uid:"{print $2":"$3":"$4":"$5}' <<<"$status2") || return 1
+  g2=$(bounded awk '$1=="Gid:"{print $2":"$3":"$4":"$5}' <<<"$status2") || return 1
+  cg2=$(bounded cat "/proc/$pid/cgroup") || return 1
+  nnp2=$(bounded awk '$1=="NoNewPrivs:"{print $2}' <<<"$status2") || return 1
+  cap2=$(bounded awk '$1=="CapEff:"{print $2}' <<<"$status2") || return 1
   [[ $nnp2 == 1 && $cap2 =~ ^0{16}$ && $nnp1 == "$nnp2" && $cap1 == "$cap2" ]] || return 1
   IFS= read -r text <"/proc/$pid/stat" || return 1; tail=${text##*) }; read -r -a f <<<"$tail"; s2=${f[19]:-}
-  [[ $s1 == "$s2" && $u1 == "$u2" && $g1 == "$g2" && $cg1 == "$cg2" && $(bounded readlink "/proc/$pid/exe") == "$host" ]] || return 1
+  local exe2
+  exe2=$(bounded readlink "/proc/$pid/exe") || return 1
+  [[ $s1 == "$s2" && $u1 == "$u2" && $g1 == "$g2" && $cg1 == "$cg2" && $exe2 == "$host" ]] || return 1
   bounded jq -jcS -n --argjson pid "$pid" --arg ticks "$s1" --arg uid "$u1" --arg gid "$g1" --arg cg "$cg1" '{schema:"issue779-n03-owned-image-sample-v1",pid:$pid,start_ticks:$ticks,uid4:$uid,gid4:$gid,cgroup:$cg,exact_managed_argv:true,image_pinned:true,empty_groups:true,no_new_privs:1,effective_capabilities_zero:true}' >"$output" || return 1
   remaining >/dev/null
  }

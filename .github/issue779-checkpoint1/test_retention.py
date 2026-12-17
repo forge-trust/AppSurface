@@ -37,14 +37,18 @@ class RetentionControls(unittest.TestCase):
         self.assertEqual(self.evidence.stat().st_mode & 0o777, 0o700)
 
     def test_only_fixed_raw_archives_retain_the_original_ustar_byte_cap(self):
-        for name in ("native-private.tar", "native.tar", "arbitrary.tar"):
+        nested = self.evidence / "nested"
+        nested.mkdir()
+        (self.evidence / "native").mkdir()
+        for name in ("native/native-private.tar", "native/native.tar", "native-private.tar", "native.tar",
+                     "arbitrary.tar", "nested/native-private.tar", "nested/native.tar"):
             with self.subTest(name=name):
                 node = self.evidence / name
                 with node.open("xb") as stream:
                     stream.truncate(retention.ARCHIVE_LIMIT)
                 node.chmod(0o644)
                 try:
-                    if name in retention.ARCHIVE_NAMES:
+                    if Path(name) in retention.ARCHIVE_PATHS:
                         result = retention.check(self.evidence)
                         self.assertEqual(result["bytes"], retention.ARCHIVE_LIMIT + self.log.stat().st_size)
                         self.assertEqual(node.stat().st_size, retention.ARCHIVE_LIMIT)

@@ -7,8 +7,12 @@ capability and never establish a physical dependency resolution.
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import stat
+import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import unittest.mock as mock
 
@@ -27,6 +31,31 @@ PREFIX = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + b"\x3e\x00"
 
 
 class AuditDependencyDiagnosticControls(unittest.TestCase):
+    def test_link_target_components_are_resolved_before_parent_components(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "actual" / "deep").mkdir(parents=True)
+            (root / "actual" / "target").write_bytes(b"correct")
+            (root / "target").write_bytes(b"wrong")
+            (root / "alias").symlink_to("actual/deep", target_is_directory=True)
+            (root / "link").symlink_to("alias/../target")
+            real_lstat = os.lstat
+
+            def root_owned(path):
+                fact = real_lstat(path)
+                fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+                values = {name: getattr(fact, name) for name in fields}
+                if stat.S_ISLNK(fact.st_mode):
+                    values["st_mode"] = stat.S_IFLNK | 0o777
+                return SimpleNamespace(**values, st_uid=0, st_gid=0)
+
+            owner = audit.Audit(time.monotonic() + 5)
+            with mock.patch.object(audit.os, "lstat", side_effect=root_owned):
+                resolved, links = owner.resolve_os(str(root / "link"))
+            self.assertEqual(str(root / "actual" / "target"), resolved)
+            self.assertEqual([str(root / "link"), str(root / "alias")], [row["path"] for row in links])
+            self.assertEqual((root / "link").read_bytes(), Path(resolved).read_bytes())
+
     def inspect(self, *, cache=(), runpath=False):
         """Call actual candidate selection with explicit metadata-only I/O models."""
         owner = audit.Audit(time.monotonic() + 30)

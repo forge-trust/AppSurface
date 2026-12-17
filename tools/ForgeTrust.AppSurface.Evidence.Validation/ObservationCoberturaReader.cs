@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
@@ -8,13 +9,12 @@ using ForgeTrust.AppSurface.Core;
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>Reads bounded Cobertura reports into validated source-point and summary data for Observation composition.</summary>
-internal static class ObservationCoberturaReader
+internal static partial class ObservationCoberturaReader
 {
     /// <summary>Maximum number of bytes accepted for a Cobertura report.</summary>
     internal const int MaximumReportBytes = 64 * 1024 * 1024;
 
     private const string SupervisionModule = "ForgeTrust.AppSurface.Evidence.Supervision";
-    private const string SupervisionSourcePrefix = "Evidence/" + SupervisionModule + "/";
     private const string WorkerContractsNamespace = "ForgeTrust.AppSurface.Evidence.Contracts";
     private const string QualificationModule = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
     private const string QualificationSourceFile = "EvidenceObservationWorkerExecution.cs";
@@ -109,7 +109,13 @@ internal static class ObservationCoberturaReader
     /// <summary>Checks each declared source root while preserving its authored spelling for filename resolution.</summary>
     private static string[] ReadSources(XElement root, string repositoryRoot)
     {
-        var sources = root.Elements("sources").Elements("source")
+        var declarations = root.Elements("sources").ToArray();
+        if (declarations.Length > 1 || declarations.Any(declaration => declaration.HasAttributes
+                || declaration.Elements().Any(element => element.Name != "source" || element.HasAttributes || element.HasElements)
+                || declaration.Nodes().OfType<XText>().Any(text => !string.IsNullOrWhiteSpace(text.Value))))
+            throw new InvalidDataException("Observation coverage source declarations are malformed.");
+
+        var sources = declarations.Elements("source")
             .Select(source => source.Value.Trim()).Where(source => source.Length > 0).ToArray();
         foreach (var source in sources)
         {
@@ -154,6 +160,15 @@ internal static class ObservationCoberturaReader
             var packageHasAuthenticatedStateMachineHit = false;
             foreach (var coverageClass in package.Elements("classes").Elements("class"))
             {
+                foreach (var line in coverageClass.Descendants("line"))
+                {
+                    var lines = line.Parent;
+                    var parent = lines?.Parent;
+                    if (lines?.Name != "lines" || !(parent == coverageClass
+                            || parent?.Name == "method" && parent.Parent?.Name == "methods"
+                            && parent.Parent.Parent == coverageClass))
+                        throw new InvalidDataException("Observation coverage contains a line outside the class or method lines.");
+                }
                 var className = coverageClass.Attribute("name")?.Value;
                 if (origin == ReportOrigin.NativeReplay && !(isQualificationReplay
                         ? IsQualificationExecutionClass(className)
@@ -287,8 +302,9 @@ internal static class ObservationCoberturaReader
 
     private static string ResolveSupervisionFilename(string filename, IReadOnlyList<string> sources, string repositoryRoot)
     {
+        var supervisionRoot = Path.GetFullPath(PathUtils.PathUnder(repositoryRoot, "Evidence", SupervisionModule));
         return ResolveCandidateFilename(filename, sources, repositoryRoot,
-            candidate => Path.GetRelativePath(repositoryRoot, candidate).Replace('\\', '/').StartsWith(SupervisionSourcePrefix, StringComparison.Ordinal),
+            candidate => CoveragePaths.IsDescendant(supervisionRoot, candidate),
             "Observation coverage must identify one existing Supervision candidate source file per class.");
     }
 
@@ -395,6 +411,39 @@ internal static class ObservationCoberturaReader
     /// <param name="Signature">The method signature.</param>
     internal readonly record struct MethodIdentity(string? ClassName, string? Name, string? Signature);
 
+    // Coverlet retains compiler-generated names. ReportGenerator represents a local function
+    // as two methods on the declaring class. Require both names on this exact source line.
+    [GeneratedRegex(@"\A<(?<outer>[A-Za-z0-9_]+)>g__(?<local>[A-Za-z0-9_]+)\|[0-9]+(?:_[0-9]+)?\z")]
+    private static partial Regex LocalFunction();
+
+    [GeneratedRegex(@"\A<>c__DisplayClass[0-9]+_[0-9]+\z")]
+    private static partial Regex ClosureClass();
+
+    [GeneratedRegex(@"\A<RunAuthenticatedAsync>b__[0-9]+\z")]
+    private static partial Regex AuthenticatedLambda();
+
+    private static bool MatchesMirror(ImmutableHashSet<MethodIdentity> mirrors, MethodIdentity replay)
+    {
+        if (mirrors.Contains(replay)) return true;
+        if (mirrors.Count != 2) return false;
+
+        var parts = replay.ClassName!.Split('/', 4);
+        var method = replay.Name!;
+        if (parts.Length == 3 && method == "MoveNext" && replay.Signature == "()"
+            && parts[2].StartsWith("<<", StringComparison.Ordinal) && parts[2].EndsWith(">d", StringComparison.Ordinal))
+            method = parts[2][1..^2];
+        else if (parts.Length > 2) return false;
+        if (parts.Length > 1 && !ClosureClass().IsMatch(parts[1])) return false;
+
+        if (parts.Length == 3 && parts[0] == QualificationExecutionClass && AuthenticatedLambda().IsMatch(method))
+            return mirrors.Contains(new(parts[0], "RunAuthenticatedAsync", "()"))
+                && mirrors.Contains(new(parts[0], "<RunAuthenticatedAsync", "()"));
+
+        var local = LocalFunction().Match(method);
+        return local.Success && mirrors.Contains(new(parts[0], local.Groups["local"].Value, "()"))
+            && mirrors.Any(m => m.ClassName == parts[0] && m.Name == local.Groups["outer"].Value);
+    }
+
     /// <summary>Aggregated ordinary and gate-scored coverage for one source line.</summary>
     /// <param name="Hit">Whether any observation hit the line.</param>
     /// <param name="BranchesCovered">The sum of reported covered branches.</param>
@@ -435,7 +484,7 @@ internal static class ObservationCoberturaReader
         internal (int Covered, IReadOnlySet<MethodIdentity>? Methods) ProjectReplay(LineCoverage replay)
         {
             if (Rows is not { Methods.Count: > 1 } baseline || replay.Rows is not { Methods.Count: 1 } measured
-                || baseline.Valid != measured.Valid)
+                || baseline.Valid != measured.Valid || !MatchesMirror(baseline.Methods, measured.Methods.Single()))
                 return (replay.BranchesCovered, null);
 
             return (checked(measured.Covered * (baseline.Methods.Count + 1)), baseline.Methods);

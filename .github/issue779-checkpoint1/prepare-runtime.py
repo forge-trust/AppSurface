@@ -67,20 +67,27 @@ def open_dir(root_fd, parts):
     try:
         for part in parts:
             child = os.open(part, DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
+            previous = fd
             fd = child
+            os.close(previous)
         return fd
     except BaseException:
-        os.close(fd)
-        raise
+        with binding.closing_descriptors([fd]):
+            raise
 
 
 def open_file(root_fd, parts):
     parent = open_dir(root_fd, parts[:-1])
+    leaf = None
     try:
-        return os.open(parts[-1], FILE_FLAGS, dir_fd=parent)
-    finally:
-        os.close(parent)
+        with binding.closing_descriptors([parent]):
+            leaf = os.open(parts[-1], FILE_FLAGS, dir_fd=parent)
+        return leaf
+    except BaseException:
+        if leaf is not None:
+            with binding.closing_descriptors([leaf]):
+                raise
+        raise
 
 
 def stat_at(root_fd, parts):
@@ -284,11 +291,12 @@ def copy_file(root_fd, temp_root, rel, expected, deadline):
     require(identity(before) == expected["identity"], "runtime-source-substitution")
     source_fd = open_file(root_fd, parts)
     destination = temp_root.joinpath(*parts)
-    target_fd = None
-    try:
+    owned = [source_fd]
+    with binding.closing_descriptors(owned):
         require(identity(before) == identity(os.fstat(source_fd)), "runtime-source-substitution")
         target_fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                             | os.O_CLOEXEC, int(expected["mode"], 8))
+        owned.append(target_fd)
         digest = hashlib.sha256()
         copied = 0
         while True:
@@ -310,10 +318,6 @@ def copy_file(root_fd, temp_root, rel, expected, deadline):
                 and identity(before) == identity(os.fstat(source_fd))
                 == identity(stat_at(root_fd, parts)), "runtime-source-substitution")
         os.fsync(target_fd)
-    finally:
-        os.close(source_fd)
-        if target_fd is not None:
-            os.close(target_fd)
 
 
 def _write_private(path, raw):
@@ -391,6 +395,7 @@ def prepare_runtime(sdk_root, output, receipt=None, *, deadline=None):
     require(not output.exists() and not output.is_symlink()
             and not binding.overlaps(sdk_root, output), "runtime-output-fresh")
     if receipt is not None:
+        require(receipt.parent.resolve(strict=True) == receipt.parent, "runtime-root-alias")
         receipt_parent = receipt.parent.lstat()
         require(stat.S_ISDIR(receipt_parent.st_mode) and receipt_parent.st_uid == os.geteuid()
                 and stat.S_IMODE(receipt_parent.st_mode) == 0o700

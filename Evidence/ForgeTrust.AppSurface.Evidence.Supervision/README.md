@@ -56,6 +56,18 @@ joins the original call even if abort fails. When a start was reserved, the
 [pending start](SupervisionPendingStart.cs) waits for the start and both stop attempts before reporting
 the first process-level fault on the shared stop task. Recoverable errors retain their first closed diagnostic.
 
+If worker startup loses its systemd connection, cleanup authenticates a separate connection and retains
+the existing unit while checking its generated name, fixed command and owner dependency. The original
+start and both stop attempts must join, both stops must succeed, and the final unit must have no pending
+job and an empty kernel group. A failed start remains a failed run. A failed service with no main PID
+can settle only when systemd reports a resource failure with no execution status or pending job and the
+same joins and group checks succeed. These checks establish physical settlement only. A failed
+startup without the original monitor and control server still leaves the accounts quarantined.
+
+If beginning root teardown fails, the worker is marked unsettled and its workspace is quarantined.
+The canceled cleanup deadline still joins the reserved start, and finalization cannot publish physical
+settlement for a dispatched worker. No renewed cleanup allowance is created.
+
 The owner creates the fixed workspace directories as root and retains them before assigning account IDs.
 Setup, listener binding and custody use the same directory roles and independently verify the native objects.
 If setup fails before a worker is reserved, cleanup checks every original handle, name and directory listing,
@@ -126,6 +138,9 @@ An output or raw-results directory fault closes work admission and prevents succ
 wait still require independent checks of the owner, accounts, control path, peer and sealed descriptor.
 If detached manifest validation fails, the run stays failed. Cleanup can still release accounts after
 independently rechecking the original root custody. A native read failure or changed tree blocks release.
+If allocation fails after creating the fixed output slot, root custody still discovers it under the
+retained output parent and checks its ownership, mode and contents. An invalid slot or unexpected
+name blocks account release. Failure before slot creation may leave the output parent empty.
 
 `EvidenceEmptyObservationFiles.Verify` checks bounded copies and exact bytes; it grants no admission, native
 custody, enrollment, or accepted consumer proof. `RootCustody.VerifyObservationFiles` first requires successful

@@ -9,6 +9,83 @@ public sealed class EvidenceWorkerExecutionPortableTests
     private static readonly TimeSpan StoppingAllowance = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan TestGuard = TimeSpan.FromSeconds(5);
 
+    [Fact]
+    public async Task StageAdmissionUsesOneJobRemainderForTheEntireReserve()
+    {
+        var clock = new ManualClock();
+        var execution = CreateExecution(timeProvider: clock);
+        clock.ElapseWithoutDeliveringTimers(TimeSpan.FromSeconds(269));
+        // Advancing on the next read exposes comparisons assembled from two different instants.
+        clock.OnNextTimestamp(() => clock.OnNextTimestamp(() =>
+            clock.ElapseWithoutDeliveringTimers(TimeSpan.FromSeconds(5))));
+        var invoked = false;
+        var result = await execution.ExecuteAsync(EvidenceRunStage.Admission, TimeSpan.FromSeconds(2), _ =>
+        {
+            invoked = true;
+            return ValueTask.FromResult("unexpected");
+        }).AsTask().WaitAsync(TestGuard);
+        Assert.Equal(EvidenceWorkerStageOutcome.Rejected, result.Outcome);
+        Assert.False(invoked);
+    }
+
+    [Fact]
+    public async Task StopCancelsEveryConcurrentlyAdmittedStage()
+    {
+        var execution = CreateExecution();
+        using var fallback = new CancellationTokenSource();
+        var started = new[] { Signal(), Signal() };
+        var settled = new[] { Signal(), Signal() };
+        var stages = Enumerable.Range(0, 2).Select(index => execution.ExecuteAsync<string>(
+            EvidenceRunStage.Admission, TimeSpan.FromSeconds(10), async token =>
+            {
+                started[index].TrySetResult();
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+                finally { settled[index].TrySetResult(); }
+                return "unreachable";
+            }, fallback.Token).AsTask()).ToArray();
+        try
+        {
+            await Task.WhenAll(started.Select(signal => signal.Task)).WaitAsync(TestGuard);
+            await execution.RequestTerminalStopAsync(EvidenceWorkerTerminalCode.StageFailed).AsTask().WaitAsync(TestGuard);
+            await Task.WhenAll(settled.Select(signal => signal.Task)).WaitAsync(TestGuard);
+        }
+        finally
+        {
+            fallback.Cancel();
+            await Task.WhenAll(stages).WaitAsync(TestGuard);
+        }
+        Assert.True(execution.OwnWorkStopped);
+    }
+
+    [Fact]
+    public async Task CollectionCancellationCanSettleAfterCleanupAllowanceExpires()
+    {
+        var clock = new ManualClock();
+        var execution = CreateExecution(timeProvider: clock);
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+        clock.ElapseWithoutDeliveringTimers(CleanupAllowance + TimeSpan.FromSeconds(1));
+        using var caller = new CancellationTokenSource();
+        var started = Signal();
+        var collection = execution.CollectAsync<string>(TimeSpan.FromSeconds(2), async token =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return "unreachable";
+        }, caller.Token).AsTask();
+        try
+        {
+            await started.Task.WaitAsync(TestGuard);
+            caller.Cancel();
+            Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, (await collection.WaitAsync(TestGuard)).Outcome);
+            Assert.False(execution.CollectionCompleted);
+        }
+        finally
+        {
+            caller.Cancel();
+            await collection.WaitAsync(TestGuard);
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -58,6 +135,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         finally
         {
             releaseChild.TrySetResult();
+            await stage.WaitAsync(TestGuard);
         }
 
         var result = await stage.WaitAsync(TestGuard);
@@ -734,12 +812,20 @@ public sealed class EvidenceWorkerExecutionPortableTests
         }));
 
         var firstCleanup = execution.StopAndDisposeAsync().AsTask();
-        await disposerStarted.Task.WaitAsync(TestGuard);
-        var concurrentCleanup = execution.StopAndDisposeAsync().AsTask();
-
-        Assert.Same(firstCleanup, concurrentCleanup);
-        Assert.False(firstCleanup.IsCompleted);
-        releaseDisposer.TrySetResult();
+        Task<bool>? concurrentCleanup = null;
+        try
+        {
+            await disposerStarted.Task.WaitAsync(TestGuard);
+            concurrentCleanup = execution.StopAndDisposeAsync().AsTask();
+            Assert.Same(firstCleanup, concurrentCleanup);
+            Assert.False(firstCleanup.IsCompleted);
+        }
+        finally
+        {
+            releaseDisposer.TrySetResult();
+            await firstCleanup.WaitAsync(TestGuard);
+            if (concurrentCleanup is not null) await concurrentCleanup.WaitAsync(TestGuard);
+        }
 
         Assert.True(await firstCleanup.WaitAsync(TestGuard));
         Assert.Same(firstCleanup, execution.StopAndDisposeAsync().AsTask());
@@ -1139,6 +1225,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         var deadline = TimeSpan.FromSeconds(2);
         var started = Signal();
         var cancellationStarted = Signal();
+        var releaseCollector = Signal();
         Exception failure = fatalCancellation
             ? new EvidenceWorkerTestInterruptionException("fatal cancellation callback")
             : new IOException("recoverable cancellation callback");
@@ -1150,13 +1237,26 @@ public sealed class EvidenceWorkerExecutionPortableTests
                 throw failure;
             });
             started.TrySetResult();
-            await cancellationStarted.Task;
+            await Task.WhenAny(cancellationStarted.Task, releaseCollector.Task);
             throw new IOException("collector failed during cancellation");
         }).AsTask();
 
-        await started.Task.WaitAsync(TestGuard);
-        await clock.WaitForNewTimerAsync(previousTimerCount).WaitAsync(TestGuard);
-        clock.Advance(deadline);
+        try
+        {
+            await started.Task.WaitAsync(TestGuard);
+            await clock.WaitForNewTimerAsync(previousTimerCount).WaitAsync(TestGuard);
+            clock.Advance(deadline);
+            await cancellationStarted.Task.WaitAsync(TestGuard);
+        }
+        finally
+        {
+            releaseCollector.TrySetResult();
+            if (!cancellationStarted.Task.IsCompleted)
+            {
+                try { await collection.WaitAsync(TestGuard); }
+                catch (Exception error) when (error is not TimeoutException) { }
+            }
+        }
 
         if (fatalCancellation)
         {

@@ -8,7 +8,7 @@ internal sealed partial class LinuxSystemdBackend
     /// <remarks>These are sampled data; only <see cref="LinuxOwnerActivation"/> can bind them to the live owner and consume its guard.</remarks>
     internal async Task<LinuxOwnerFacts> ReadOwnerAsync(CancellationToken token)
     {
-        var path = await CallAsync(ManagerRequest("GetUnitByPID", "u", processId: (uint)Environment.ProcessId),
+        var path = await CallAsync(() => ManagerRequest("GetUnitByPID", "u", processId: (uint)Environment.ProcessId),
             "o", static message => message.GetBodyReader().ReadObjectPath().ToString(), token).ConfigureAwait(false);
         ValidateManagerObjectPath(path, ManagerPath + "/unit/");
         var unit = await ReadInterfaceAsync(path, UnitInterface, token).ConfigureAwait(false);

@@ -62,6 +62,19 @@ public sealed class LinuxOwnerActivationTests
         AssertClosed(() => LinuxOwnerActivation.ToMonotonicMicroseconds(result, seconds, nanoseconds));
 
     [Theory]
+    [InlineData(2_000_001_987L, 1_000_000_000L, 2_000_001ul)]
+    [InlineData(25_999_999L, 10_000_000L, 2_599_999ul)]
+    [InlineData(123L, 3L, 41_000_000ul)]
+    public void PairedJobTimestampUsesSystemdMicroseconds(long timestamp, long frequency, ulong expected) =>
+        Assert.Equal(expected, LinuxOwnerActivation.TimestampMicroseconds(timestamp, frequency));
+
+    [Theory]
+    [InlineData(-1L, 1L)]
+    [InlineData(1L, 0L)]
+    public void InvalidPairedJobTimestampRejects(long timestamp, long frequency) =>
+        AssertClosed(() => LinuxOwnerActivation.TimestampMicroseconds(timestamp, frequency));
+
+    [Theory]
     [InlineData("Conditions", false)]
     [InlineData("ConditionResult", false)]
     [InlineData("ActiveEnterTimestampMonotonic", false)]

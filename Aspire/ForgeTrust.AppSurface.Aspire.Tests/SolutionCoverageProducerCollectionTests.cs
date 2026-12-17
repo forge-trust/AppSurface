@@ -10,8 +10,10 @@ public sealed class SolutionCoverageProducerCollectionTests
     public void ObservationMergeSharesTheOriginalCollectionBudget()
     {
         var limit = SolutionCoverageProducer.CollectionCommandTimeout;
-        Assert.Equal(limit, SolutionCoverageProducer.ObservationMergeTimeout(TimeSpan.Zero));
-        Assert.Equal(TimeSpan.FromSeconds(1), SolutionCoverageProducer.ObservationMergeTimeout(limit - TimeSpan.FromSeconds(1)));
+        var mergeLimit = limit - SolutionCoverageProducer.ObservationCompositionReserve;
+        Assert.Equal(mergeLimit, SolutionCoverageProducer.ObservationMergeTimeout(TimeSpan.Zero));
+        Assert.Equal(TimeSpan.FromSeconds(1), SolutionCoverageProducer.ObservationMergeTimeout(mergeLimit - TimeSpan.FromSeconds(1)));
+        Assert.Throws<TimeoutException>(() => SolutionCoverageProducer.ObservationMergeTimeout(mergeLimit));
         Assert.Throws<TimeoutException>(() => SolutionCoverageProducer.ObservationMergeTimeout(limit));
         Assert.Throws<TimeoutException>(() => SolutionCoverageProducer.ObservationMergeTimeout(limit + TimeSpan.FromTicks(1)));
         Assert.Throws<TimeoutException>(() => SolutionCoverageProducer.ObservationMergeTimeout(TimeSpan.FromTicks(-1)));

@@ -172,6 +172,9 @@ internal sealed class EvidenceLinuxArtifactRoot : IAsyncDisposable
         }
         catch
         {
+            // Never unlink a slot whose identity may have changed. The supervisor retains the
+            // output parent and fixed slot name independently. RootCustody inventories even an
+            // empty slot and quarantines the workspace and accounts if its checks fail.
             root?.Dispose();
             parent?.Dispose();
             slash?.Dispose();

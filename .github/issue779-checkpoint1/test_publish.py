@@ -179,6 +179,17 @@ class PublisherControls(unittest.TestCase):
         self.assertEqual(args.output.read_bytes(), b"owned sentinel")
         self.assertEqual(self.processes, [])
 
+    def test_receipt_cannot_occupy_a_selected_build_log(self):
+        args = self.arguments()
+        for name in ("sdk-version.log", "locked-restore.log", "publish.log",
+                     "helper-peer-locked-restore.log", "helper-peer-publish.log"):
+            args.output = args.output.parent / name
+            with self.subTest(name=name), patch.object(publisher.binding, "read") as read:
+                with self.assertRaisesRegex(publisher.binding.Rejected, "^publish-fresh-output$"):
+                    publisher.publish(args)
+                read.assert_not_called()
+        self.assertEqual(self.processes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

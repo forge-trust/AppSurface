@@ -93,6 +93,7 @@ public sealed class LinuxRunWorkspaceTests
 
         Assert.Same(interrupted, Assert.Throws<OperationCanceledException>(
             () => state.RecheckWork(Inspect, source.Token, () => closed++)));
+        Assert.Equal(1, closed);
         state.RequireOpen();
         state.RecheckControl(() => { });
         Reject(() => state.RecheckControl(Inspect));

@@ -717,6 +717,112 @@ public sealed class LinuxWorkerUnitTests
         Assert.Empty(groups);
     }
 
+    [Theory]
+    [InlineData("name")]
+    [InlineData("owner")]
+    [InlineData("missing")]
+    [InlineData("command")]
+    [InlineData("ignore-failure")]
+    [InlineData("arguments")]
+    [InlineData("extra")]
+    [InlineData("malformed")]
+    public void RecoveryRequiresTheOriginalUnitOwnerAndCompleteCommand(string mutation)
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        var recipe = Create(output, error);
+        var unit = new Dictionary<string, VariantValue>
+        {
+            ["Id"] = recipe.Unit.Value,
+            ["BindsTo"] = recipe.Properties["BindsTo"]
+        };
+        var argv = recipe.Arguments.ToArray();
+        var service = new Dictionary<string, VariantValue> { ["ExecStart"] = Commands() };
+        LinuxSystemdBackend.RequireRecoveryIdentity(recipe, unit, service);
+        switch (mutation)
+        {
+            case "name": unit["Id"] = "canary"; break;
+            case "owner": unit["BindsTo"] = VariantValue.Array(new[] { "canary" }); break;
+            case "missing": unit.Remove("BindsTo"); break;
+            case "command": service["ExecStart"] = Commands("canary"); break;
+            case "ignore-failure": service["ExecStart"] = Commands(ignoreFailure: true); break;
+            case "arguments": argv[^1] = "canary"; service["ExecStart"] = Commands(); break;
+            case "extra": argv = [.. argv, "canary"]; service["ExecStart"] = Commands(); break;
+            case "malformed": service["ExecStart"] = "canary"; break;
+            default: throw new ArgumentOutOfRangeException(nameof(mutation));
+        }
+        AssertClosed(() => LinuxSystemdBackend.RequireRecoveryIdentity(recipe, unit, service));
+
+        VariantValue Commands(string? executable = null, bool ignoreFailure = false) =>
+            new Array<Struct<string, Array<string>, bool, ulong, ulong, ulong, ulong, uint, int, int>>
+            {
+                Struct.Create(executable ?? recipe.Arguments[0], new Array<string>(argv), ignoreFailure,
+                    0ul, 0ul, 0ul, 0ul, 123u, 0, 0)
+            }.AsVariantValue();
+    }
+
+    [Fact]
+    public async Task FailedStartRequiresBothSuccessfulStopsBeforeWorkerSettlement()
+    {
+        foreach (var failStop in new[] { false, true })
+        {
+            var pending = new SupervisionPendingStart(LinuxUnitName.Create(LinuxUnitRole.Worker, Guid.NewGuid()));
+            await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+                pending.StartAsync(_ => Task.FromException<string>(new IOException()), default));
+            var successfulStops = 0;
+            await Assert.ThrowsAsync<EvidenceAdmissionException>(() => pending.StopAsync(_ =>
+            {
+                if (failStop) return Task.FromException(new IOException());
+                successfulStops++;
+                return Task.CompletedTask;
+            }, default));
+
+            Assert.True(pending.Snapshot.ReservedStartAndStopJoined);
+            Assert.Equal(!failStop, LinuxWorkerProcess.HasJoinedWorkerProcedures(pending.Snapshot, successfulStops, false));
+            Assert.False(LinuxWorkerProcess.HasJoinedWorkerProcedures(pending.Snapshot, successfulStops, true));
+        }
+    }
+
+    [Fact]
+    public async Task PreSpawnFailureRequiresSettledJobsAndAnEmptyGroup()
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        var recipe = Create(output, error);
+        var stopped = Stopped(Running(recipe));
+        var failed = stopped with
+        {
+            ActiveState = "failed",
+            SubState = "failed",
+            MainPid = 0,
+            ExecMainPid = 0,
+            ExecMainCode = 0,
+            ExecMainStatus = 0,
+            Result = "resources",
+            JobId = 0,
+            JobPath = "/"
+        };
+        Assert.True(recipe.HasPreSpawnFailure(failed));
+        Assert.False(recipe.HasStopped(failed));
+        Assert.False(recipe.HasPreSpawnFailure(failed with { Result = "success" }));
+        Assert.False(recipe.HasPreSpawnFailure(failed with { JobId = 42, JobPath = "/org/freedesktop/systemd1/job/42" }));
+        Assert.False(recipe.HasPreSpawnFailure(failed with { JobId = null, JobPath = null }));
+        Assert.False(recipe.HasPreSpawnFailure(failed with { ExecMainPid = 42 }));
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var probes = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, null, _ => Task.FromResult(failed),
+                _ => { probes++; return new(false, null, null, null, null, null); }, cancelled.Token));
+        Assert.Equal(0, probes);
+
+        await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, null, _ => Task.FromResult(failed),
+            _ => { probes++; return new(false, null, null, null, null, null); }, default,
+            allowPreSpawnFailure: true).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, probes);
+    }
+
     [Fact]
     public async Task SettlementWaitAllowsAnAbsentGroupAfterAStopWithoutCapturedMain()
     {

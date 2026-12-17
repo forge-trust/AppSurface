@@ -79,27 +79,72 @@ public sealed class LinuxObservationWorkerFailureTests
     }
 
     [Fact]
-    public async Task MarkerWriteCanRemainPendingOnlyAfterCustodyAndResourceCloses()
+    public async Task MarkerWriteStartsOnlyAfterTheOriginalCleanupJoins()
     {
-        var operations = new List<string>();
         var marker = LinuxEmptyObservationExecution.CaptureWorkerFailureMarker(
-            _ => operations.Add("identity"),
-            () => { operations.Add("output"); return Receipt("ASEVDOBS:Collect:Io\n"); }, default);
-        operations.Add("custody");
-        operations.Add("resource-closes");
+            _ => { }, () => Receipt("ASEVDOBS:Collect:Io\n"), default);
+        var cleanup = new TaskCompletionSource<(long, TimeSpan)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var write = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var report = LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker,
-            (_, _) => { operations.Add("write"); return write.Task; }, TimeProvider.System, DiagnosticBudget());
+        var report = LinuxEmptyObservationExecution.ReportAfterCleanupAsync(cleanup.Task, marker,
+            (_, _) => { writeStarted.TrySetResult(); return write.Task; }, TimeProvider.System).AsTask();
 
         try
         {
-            Assert.Equal(["identity", "output", "custody", "resource-closes", "write"], operations);
+            Assert.False(writeStarted.Task.IsCompleted);
+            Assert.False(report.IsCompleted);
+            cleanup.TrySetResult(DiagnosticBudget());
+            await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
             Assert.False(report.IsCompleted);
         }
         finally
         {
+            cleanup.TrySetResult(DiagnosticBudget());
             write.TrySetResult();
             await report;
+        }
+    }
+
+    [Fact]
+    public async Task SynchronousDiagnosticWriteCannotBlockTheResultPastTheBudget()
+    {
+        var clock = new DiagnosticClock();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var report = LinuxEmptyObservationExecution.ReportWorkerFailureAsync("ASEVDOBS:Collect:Io",
+            (_, _) =>
+            {
+                entered.TrySetResult();
+                release.Wait(TimeSpan.FromSeconds(5));
+                return Task.CompletedTask;
+            }, clock, (0, TimeSpan.FromSeconds(30))).AsTask();
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            clock.Expire();
+            await report.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        finally { release.Set(); }
+    }
+
+    private sealed class DiagnosticClock : TimeProvider
+    {
+        private TimerCallback? _callback;
+        private object? _state;
+        public override long GetTimestamp() => 0;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            _callback = callback;
+            _state = state;
+            return new Timer();
+        }
+        internal void Expire() => _callback!(_state);
+
+        private sealed class Timer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
     }
 

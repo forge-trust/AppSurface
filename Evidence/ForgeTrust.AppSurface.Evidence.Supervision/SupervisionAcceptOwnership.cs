@@ -262,7 +262,7 @@ internal sealed class SupervisionAcceptOwnership<T> : IAsyncDisposable where T :
         {
             if (result is not null)
             {
-                if (_known.TryGetValue(result, out returned))
+                if (_known.TryGetValue(result, out _))
                 {
                     _failed = true;
                     _closed = true;

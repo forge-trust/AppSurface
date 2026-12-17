@@ -334,7 +334,13 @@ public sealed class EvidenceWorkerDescriptorDataTests
         RejectMutatedDescriptor(facts => facts["paths"] = JsonSerializer.SerializeToNode(
             new[] { new string('值', 1400) }));
         RejectMutatedDescriptor(facts => facts["paths"] = JsonSerializer.SerializeToNode(
-            Enumerable.Repeat("src/Item.cs", 4097).ToArray()));
+            Enumerable.Range(0, 4097).Select(index => $"p{index:x3}").ToArray()));
+        var accepted = MakeDescriptorFields();
+        accepted["paths"] = JsonSerializer.SerializeToNode(
+            Enumerable.Range(0, 4096).Select(index => $"p{index:x3}").ToArray());
+        Assert.Equal(4096, ParseDescriptor(accepted).Paths.Count);
+        RejectMutatedDescriptor(facts => facts["paths"] = JsonSerializer.SerializeToNode(
+            new[] { "src/Item.cs", "src/Item.cs" }));
         RejectMutatedDescriptor(facts => facts["tool_root"] = "/" + new string('值', 1400));
         RejectMutatedDescriptor(facts => facts["base_revision"] = new string('a', 257));
     }

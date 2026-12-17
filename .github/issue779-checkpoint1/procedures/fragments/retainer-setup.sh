@@ -54,7 +54,9 @@ file_fact() {
  local path=$1 cap=$2
  protected_parent "${path%/*}"; absolute "$path"
  [[ -f $path && ! -L $path && $(bounded /usr/bin/stat -c '%u:%g:%a:%h' -- "$path") == 0:0:600:1 ]] || fail file-custody
- [[ $(bounded /usr/bin/stat -c %s -- "$path") -le $cap ]] || fail file-bound
+ local size
+ size=$(bounded /usr/bin/stat -c %s -- "$path") || fail file-bound
+ [[ $size =~ ^[0-9]+$ ]] && ((size<=cap)) || fail file-bound
 }
 # Self source may be root0500 after external privileged-interpretation bootstrap.
 protected_parent "${BASH_SOURCE[0]%/*}"; absolute "${BASH_SOURCE[0]}"

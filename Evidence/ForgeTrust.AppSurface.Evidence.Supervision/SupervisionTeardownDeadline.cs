@@ -30,6 +30,8 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
     private bool _expired;
     private bool _failed;
     private bool _disposed;
+    private TaskCompletionSource? _cancellationFinished;
+    private int _cancellingThread;
 
     /// <summary>Creates scheduling state without starting a timer.</summary>
     /// <param name="clock">Owner-selected monotonic clock and matching timer provider.</param>
@@ -51,9 +53,14 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
     /// Inputs are checked on every call. Valid repeated calls are no-ops, including after expiry; they
     /// cannot restore usable Remaining or Token. Timer/clock failure permanently rejects this instance.
     /// </remarks>
-    internal void Begin(TimeSpan originalRemaining, TimeSpan reservedAllowance)
+    internal void Begin(TimeSpan originalRemaining, TimeSpan reservedAllowance) =>
+        Begin((_clock.GetTimestamp(), originalRemaining), reservedAllowance);
+
+    /// <summary>Begins using the timestamp paired with the original job remainder.</summary>
+    /// <remarks>Time spent between the original sample and this call consumes the original job budget.</remarks>
+    internal void Begin((long StartedAt, TimeSpan Remaining) original, TimeSpan reservedAllowance)
     {
-        RequireBound(originalRemaining, SupervisionTimeLimits.Job, nameof(originalRemaining));
+        RequireBound(original.Remaining, SupervisionTimeLimits.Job, nameof(original));
         RequireBound(reservedAllowance, MaximumReservedAllowance, nameof(reservedAllowance));
         var cancel = false;
         lock (_gate)
@@ -62,16 +69,27 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
             if (_failed) throw Unavailable();
             if (_begun) return;
             _begun = true;
-            _allowance = originalRemaining < reservedAllowance ? originalRemaining : reservedAllowance;
             try
             {
                 _startedAt = _clock.GetTimestamp();
-                _timer = _clock.CreateTimer(static state => ((SupervisionTeardownDeadline)state!).OnTimer(),
-                    this, _allowance, Timeout.InfiniteTimeSpan);
-                // Timer acquisition itself consumes the first reservation rather than moving its expiry.
-                var remaining = ReadRemaining();
-                if (remaining == TimeSpan.Zero) cancel = true;
-                else if (!_timer.Change(remaining, Timeout.InfiniteTimeSpan)) throw Unavailable();
+                var elapsed = _clock.GetElapsedTime(original.StartedAt, _startedAt);
+                if (elapsed < TimeSpan.Zero) throw Unavailable();
+                if (elapsed >= original.Remaining)
+                {
+                    _expired = true;
+                    cancel = true;
+                }
+                else
+                {
+                    var remaining = original.Remaining - elapsed;
+                    _allowance = remaining < reservedAllowance ? remaining : reservedAllowance;
+                    _timer = _clock.CreateTimer(static state => ((SupervisionTeardownDeadline)state!).OnTimer(),
+                        this, _allowance, Timeout.InfiniteTimeSpan);
+                    // Timer acquisition itself consumes the first reservation rather than moving its expiry.
+                    remaining = ReadRemaining();
+                    if (remaining == TimeSpan.Zero) cancel = true;
+                    else if (!_timer.Change(remaining, Timeout.InfiniteTimeSpan)) throw Unavailable();
+                }
             }
             catch (Exception error) when (Recoverable(error)) { _failed = true; cancel = true; }
         }
@@ -141,10 +159,14 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
+            if (_cancellingThread == Environment.CurrentManagedThreadId) throw Unavailable();
             _disposed = true;
             timer = _timer;
         }
         CancelSource();
+        Task cancellationFinished;
+        lock (_gate) cancellationFinished = _cancellationFinished!.Task;
+        cancellationFinished.GetAwaiter().GetResult();
         var failed = false;
         try { timer?.Dispose(); }
         catch (Exception error) when (Recoverable(error)) { failed = true; }
@@ -185,9 +207,22 @@ internal sealed class SupervisionTeardownDeadline : IDisposable
 
     private void CancelSource()
     {
+        TaskCompletionSource completion;
+        lock (_gate)
+        {
+            if (_cancellationFinished is not null) return;
+            completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _cancellationFinished = completion;
+            _cancellingThread = Environment.CurrentManagedThreadId;
+        }
         try { _source.Cancel(); }
         catch (ObjectDisposedException) { lock (_gate) if (!_disposed) _failed = true; }
         catch (Exception error) when (Recoverable(error)) { lock (_gate) _failed = true; }
+        finally
+        {
+            lock (_gate) _cancellingThread = 0;
+            completion.TrySetResult();
+        }
     }
 
     private void RequireNotDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);

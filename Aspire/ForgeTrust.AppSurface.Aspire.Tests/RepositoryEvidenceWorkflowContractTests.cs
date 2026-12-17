@@ -1196,6 +1196,10 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(workers, pristine) < IndexOf(workers, replay));
         Assert.True(IndexOf(workers, replay) < IndexOf(workers, upload));
         Assert.Contains("sudo --non-interactive /usr/bin/env -i", original["run"].AsScalar());
+        Assert.Contains("/usr/bin/timeout --signal=KILL 900 /usr/bin/python3 -B", original["run"].AsScalar());
+        Assert.Contains("status == 0 || status == 1", original["run"].AsScalar());
+        Assert.Contains("steps.native.outputs.driver_returned == 'true'",
+            FindStep(workers, "Validate bounded private artifacts")["if"].AsScalar());
         Assert.Contains("observation-coverage.py capture", replay["run"].AsScalar());
         Assert.Contains("success()", upload["if"].AsScalar());
 

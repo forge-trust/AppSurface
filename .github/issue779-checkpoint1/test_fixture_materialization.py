@@ -57,6 +57,28 @@ class CapturedProcedures(unittest.TestCase):
             "sha256": hashlib.sha256(record.read_bytes()).hexdigest()}
 
 
+class ArchiveEndTests(unittest.TestCase):
+    def test_archive_requires_complete_zero_end_marker_and_padding(self):
+        reader = load_module("c1_archive_end", "procedures/parsers/inspect_retained_archive.py")
+        entries = [
+            ("fixture-stdout.log", b"x"),
+            ("retention-selection.json", slot.canonical({
+                "schema": "issue779-native-retention-selection-v1", "selection_status": "parent-empty",
+                "data_file_count": 1, "data_bytes": 1, "missing_fixed_file_count": 0,
+            })),
+        ]
+        allowed = {name for name, _ in entries}
+        raw = retained_archive(entries)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+            list(archive)
+            end = archive.offset
+        for valid in (raw, raw[:end + 1024]):
+            self.assertEqual(dict(entries), reader.unpack_members(valid, allowed, need=slot.need))
+        for invalid in (raw[:end + 512], raw[:-1], raw[:end + 512] + b"x" + raw[end + 513:]):
+            with self.subTest(size=len(invalid)), self.assertRaisesRegex(ValueError, "archive-end"):
+                reader.unpack_members(invalid, allowed, need=slot.need)
+
+
 class RetainedArchiveTests(CapturedProcedures):
     def setUp(self):
         super().setUp()
@@ -116,8 +138,12 @@ class BaselineMaterializationTests(CapturedProcedures):
     def test_fixed_fixture_reassembles_exact_captured_bytes(self):
         raw = slot.checkpoint_source("None", SOURCE_ROOT, self.capture,
                                      deadline=time.monotonic() + 10)
-        self.assertEqual("67d8cd6761c2d97cbdc7cebb1ae7a85c57ef1f4fed9e2e51846ba45c8b97a53f",
-                         hashlib.sha256(raw).hexdigest())
+        inventory = json.loads((ROOT / "procedures/inventory.json").read_bytes())
+        checkpoint, = (row for row in inventory["files"]
+                       if row.get("materialized_path") == "procedures/slot/checkpoint-none.sh")
+        digest = hashlib.sha256(raw).hexdigest()
+        self.assertEqual("6bea4883a8a9225dec12eb20f5522b28d53b31274f25c0092ed7e5c81c83093f", digest)
+        self.assertEqual(checkpoint["materialized_sha256"], digest)
         self.assertEqual({"None"}, set(fixture_source.TEMPLATES))
         self.assertEqual(("N01", "N02", "N03"), binding.CASE_SETS["None"])
 
@@ -259,7 +285,7 @@ cg1=0::/system.slice/issue779-native-tool-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1.ser
         )
         expected = (
             "b9c94b96ab6fe54ceeaa425e24e77ed2f270506eed2be222b7fd0dd527e6fade",
-            "30e643a42b4d0d65fb77d07f34a0efdd811328240d25f4f30b8c0d11714b909f",
+            "7f4aafe6fc650bc5849a3df66f2ec2e41b6bce9e6a0ac4a2788c0837d76f0470",
         )
         self.assertEqual(len(scripts), len(expected))
         for raw, digest in zip(scripts, expected):

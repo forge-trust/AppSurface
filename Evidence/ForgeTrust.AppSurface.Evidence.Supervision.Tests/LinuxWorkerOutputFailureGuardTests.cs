@@ -14,11 +14,13 @@ public sealed class LinuxWorkerOutputFailureGuardTests
         using var stdout = new GatedEofStream();
         using var stderr = new MemoryStream();
         var collected = new SupervisionOutputCollector().CollectAsync(stdout, stderr, default);
+        Task? guard = null;
         try
         {
             await stdout.Entered.Task.WaitAsync(Guard);
 
-            LinuxWorkerProcess.RequireCollectorTaskNotFailed(collected);
+            guard = Task.Run(() => LinuxWorkerProcess.RequireCollectorTaskNotFailed(collected));
+            await guard.WaitAsync(Guard);
             Assert.False(collected.IsCompleted);
 
             stdout.Release();
@@ -30,6 +32,7 @@ public sealed class LinuxWorkerOutputFailureGuardTests
         {
             stdout.Release();
             await collected.WaitAsync(Guard);
+            if (guard is not null) await guard.WaitAsync(Guard);
         }
     }
 

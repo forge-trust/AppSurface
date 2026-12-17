@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
 
@@ -38,6 +39,7 @@ internal sealed class SupervisionCustodyTransfer
     private Task? _run;
     private CancellationToken _originalToken;
     private SupervisionCustodyFailure _firstFailure;
+    private Exception? _firstFatal;
 
     /// <summary>Retains closed phase details before exception normalization. This data has no custody authority.</summary>
     /// <remarks>Only the original serial procedure updates the current checkpoint. Other threads
@@ -131,11 +133,14 @@ internal sealed class SupervisionCustodyTransfer
         lock (_gate) ObserveCancellationLocked(token);
         await AttemptAsync(finalNativeRecheck, SupervisionCustodyFailure.FinalNativeRecheckFailed)
             .ConfigureAwait(false);
+        Exception? fatal;
         lock (_gate)
         {
             ObserveCancellationLocked(token);
-            if (_firstFailure != SupervisionCustodyFailure.None) throw Rejected();
+            fatal = _firstFatal;
+            if (fatal is null && _firstFailure != SupervisionCustodyFailure.None) throw Rejected();
         }
+        if (fatal is not null) ExceptionDispatchInfo.Capture(fatal).Throw();
     }
 
     private async Task AttemptBeforeMutationAsync(Func<Task> procedure, SupervisionCustodyFailure failure,
@@ -162,8 +167,11 @@ internal sealed class SupervisionCustodyTransfer
         catch (Exception error)
         {
             // Preserve the callback's original stage, even when cancellation determines the joined result.
-            if (Recoverable(error))
-                Diagnostics.CaptureCurrent(failure, error);
+            lock (_gate)
+            {
+                if (!Recoverable(error)) _firstFatal ??= error;
+                else if (_firstFatal is null) Diagnostics.CaptureCurrent(failure, error);
+            }
             RecordFailure(error is OperationCanceledException ? SupervisionCustodyFailure.Cancelled : failure);
         }
         finally { _insideProcedure.Value = previous; }

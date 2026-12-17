@@ -15,10 +15,12 @@ internal sealed class SupervisionWorkerLifetime
 {
     private readonly object _gate = new();
     private readonly AsyncLocal<bool> _insideProcedure = new();
-    private int _signallingThread;
+    [ThreadStatic]
+    private static SupervisionWorkerLifetime? _signallingLifetime;
     private TaskCompletionSource? _start;
     private TaskCompletionSource? _stop;
     private CancellationTokenSource? _startupCancellation;
+    private CancellationTokenRegistration _callerRegistration;
     private CancellationToken _callerToken;
     private bool _closed;
     private bool _startJoined;
@@ -34,8 +36,8 @@ internal sealed class SupervisionWorkerLifetime
     /// <summary>Gets sticky procedure failure, without claiming anything about native process settlement.</summary>
     internal bool Failed { get { lock (_gate) return _failed || _callerToken.IsCancellationRequested; } }
 
-    /// <summary>Reserves and executes one startup using a retained linked cancellation source.</summary>
-    /// <remarks>The linked source remains alive through finalization, so a returned startup can retain its token for monitoring.</remarks>
+    /// <summary>Reserves and executes one startup using a retained cancellation source.</summary>
+    /// <remarks>The caller registration and source remain alive through finalization for startup monitoring.</remarks>
     internal Task StartAsync(Func<CancellationToken, Task> start, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(start);
@@ -46,7 +48,9 @@ internal sealed class SupervisionWorkerLifetime
         {
             if (_closed || _start is not null) throw Rejected();
             _callerToken = token;
-            _startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+            _startupCancellation = new CancellationTokenSource();
+            _callerRegistration = token.UnsafeRegister(static state =>
+                ((SupervisionWorkerLifetime)state!).SignalStartup(), this);
             ownedToken = _startupCancellation.Token;
             completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _start = completion;
@@ -120,15 +124,11 @@ internal sealed class SupervisionWorkerLifetime
         _insideProcedure.Value = true;
         try
         {
-            // Register may restore a context captured outside startup. Synchronous callbacks
-            // still run on the signalling thread, which cannot join its own stop.
-            Volatile.Write(ref _signallingThread, Environment.CurrentManagedThreadId);
-            cancellation?.Cancel();
+            SignalStartup();
         }
         catch (Exception) { Fail(); }
         finally
         {
-            Volatile.Write(ref _signallingThread, 0);
             _insideProcedure.Value = previous;
         }
         await AttemptAsync(contain).ConfigureAwait(false);
@@ -138,12 +138,26 @@ internal sealed class SupervisionWorkerLifetime
             catch (Exception) { Fail(); }
         }
         await AttemptAsync(finalize).ConfigureAwait(false);
+        // Join caller-triggered notification before disposing the source it can still use.
+        try { _callerRegistration.Dispose(); }
+        catch (Exception) { Fail(); }
         try { cancellation?.Dispose(); }
         catch (Exception) { Fail(); }
         bool failed;
         lock (_gate) { _stopJoined = true; failed = _failed || _callerToken.IsCancellationRequested; }
         if (failed) completion.TrySetException(Rejected());
         else completion.TrySetResult();
+    }
+
+    private void SignalStartup()
+    {
+        // Cancellation registrations can restore an execution context captured outside this
+        // lifetime. A thread-local guard still identifies callbacks running inside Cancel.
+        var previous = _signallingLifetime;
+        _signallingLifetime = this;
+        try { _startupCancellation?.Cancel(); }
+        catch (Exception) { Fail(); }
+        finally { _signallingLifetime = previous; }
     }
 
     private async Task AttemptAsync(Func<Task> procedure)
@@ -158,7 +172,7 @@ internal sealed class SupervisionWorkerLifetime
     private void Fail() { lock (_gate) { _failed = true; _closed = true; } }
     private void RequireExternalCaller()
     {
-        if (_insideProcedure.Value || Volatile.Read(ref _signallingThread) == Environment.CurrentManagedThreadId)
+        if (_insideProcedure.Value || ReferenceEquals(_signallingLifetime, this))
             throw Rejected();
     }
     private static EvidenceAdmissionException Rejected() =>

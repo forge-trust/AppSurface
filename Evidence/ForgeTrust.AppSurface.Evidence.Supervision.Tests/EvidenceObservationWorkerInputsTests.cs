@@ -113,6 +113,7 @@ public sealed class EvidenceObservationWorkerInputsTests
             () => EvidenceObservationWorkerInputs.ResolveAsync(descriptor, CancellationToken.None));
 
         Assert.Equal("ASEVD403", error.Code);
+        Assert.StartsWith("ASEVD403: Protected input exceeded its byte limit.", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -33,6 +33,7 @@ def load_module(name, relative):
 
 workspace = load_module("c1_owner_death_workspace_test", "procedures/owner-death/workspace.py")
 parser = load_module("c1_owner_death_record_test", "procedures/parsers/check_owner_death_record.py")
+n03_parser = load_module("c1_n03_result_test", "procedures/parsers/check_n03_result.py")
 
 
 def embedded_pidfd_helper():
@@ -143,6 +144,63 @@ class WorkspaceHardeningTests(unittest.TestCase):
 
 
 class ReceiptHardeningTests(unittest.TestCase):
+    def test_activation_clock_uses_monotonic_microseconds(self):
+        common = (ROOT / "procedures/owner-death/checkpoint-owner-death-common.sh").read_text()
+        helper = next(line for line in common.splitlines() if line.startswith("monotonic_usec(){"))
+        script = ('set -eu\npython=$1\nbounded_exec(){ "$python" "${@:2}"; }\n'
+                  + helper + '\nmonotonic_usec')
+        before = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        result = subprocess.run(["/bin/bash", "-c", script, "_", sys.executable], check=True,
+                                capture_output=True, text=True, timeout=5)
+        after = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        measured = int(result.stdout)
+        self.assertLessEqual((before + 999) // 1000, measured)
+        self.assertLessEqual(measured, (after + 999) // 1000)
+
+    def test_shell_and_parser_share_the_original_systemd_bound(self):
+        common = (ROOT / "procedures/owner-death/checkpoint-owner-death-common.sh").read_text()
+        start = common.index("owner_stop_deadline_usec=$((active_enter_usec+runtime_usec))")
+        end = common.index("while :; do", start)
+        bound = common[start:end]
+        for case, limit in (("N13", 120_000_000), ("N14", 125_000_000)):
+            with self.subTest(case=case):
+                script = ('set -eu\nOWNER_DEATH_CASE=$1; active_enter_usec=1000000; '
+                          'runtime_usec=120000000; timeout_usec=5000000\n'
+                          + bound + 'printf "%s" "$((owner_stop_deadline_usec-active_enter_usec))"')
+                result = subprocess.run(["/bin/bash", "-c", script, "_", case], check=True,
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(limit, int(result.stdout))
+                record = valid_record(case)
+                record["termination"].update(from_activation_usec=limit, elapsed_seconds=limit // 1_000_000)
+                self.assertTrue(parser.validate(record))
+                record["termination"]["from_activation_usec"] += 1
+                with self.assertRaisesRegex(ValueError, "termination-outside-original-systemd-bound"):
+                    parser.validate(record)
+
+    def test_signal_identity_requires_integer_types(self):
+        for case in ("N13", "N14"):
+            for field in ("target_pid", "pre_signal_owner"):
+                with self.subTest(case=case, field=field):
+                    record = valid_record(case)
+                    if field == "target_pid":
+                        record["signal"][field] = float(record["owner"]["pid"])
+                    else:
+                        record["signal"][field] = {**record["owner"], "pid": float(record["owner"]["pid"])}
+                    with self.assertRaisesRegex(ValueError, "pid-starttime|signal-binding"):
+                        parser.validate(record)
+
+    def test_nested_receipts_use_normal_rejection(self):
+        raw = b"[" * 2000 + b"]" * 2000 + b"\n"
+        with self.assertRaisesRegex(ValueError, "n03-closed-data-rejected"):
+            n03_parser.require_n03_result(raw, "a" * 40)
+        with self.assertRaisesRegex(ValueError, "receipt-json-depth"):
+            parser.decode_receipt(raw)
+        with mock.patch.object(parser, "read_receipt", return_value=raw), \
+             mock.patch.object(sys, "argv", ["parser", "unused"]), \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(2, parser.main())
+            self.assertIn("OWNER_DEATH_RECORD_REJECTED:receipt-json-depth", stderr.getvalue())
+
     def test_valid_n13_and_n14_receipts_still_validate(self):
         for case in ("N13", "N14"):
             with self.subTest(case=case):
@@ -196,6 +254,30 @@ class OwnerPidfdSignalTests(unittest.TestCase):
     owner_cgroup = "/system.slice/" + owner_unit
     worker_cgroup = "/system.slice/" + worker_unit
 
+    def test_guardian_group_scan_reads_binary_process_names_and_rejects_bad_groups(self):
+        start = LAUNCHER_OWNER_CODE.index("def group_others():")
+        end = LAUNCHER_OWNER_CODE.index("def send(", start)
+        records = {
+            "/proc/123/stat": b"123 (name\xff) extra) S 1 4242 0",
+            "/proc/124/stat": b"124 (other) S 1 999 0",
+        }
+        def open_stat(path, mode):
+            self.assertEqual("rb", mode)
+            return io.BytesIO(records[path])
+
+        fake_os = SimpleNamespace(path=SimpleNamespace(isdir=lambda _: True), listdir=lambda _: ["123", "124"])
+        scope = {"os": fake_os, "child": 4242, "remaining": lambda: None, "open": open_stat}
+        exec(compile(LAUNCHER_OWNER_CODE[start:end], "guardian-group-scan", "exec"), scope)
+        self.assertEqual(1, scope["group_others"]())
+        records["/proc/123/stat"] = b"123 (name\xff) S 1 999 0"
+        self.assertEqual(0, scope["group_others"]())
+        records["/proc/123/stat"] = b"123 (name) S 1"
+        with self.assertRaisesRegex(ValueError, "proc-stat-shape"):
+            scope["group_others"]()
+        records["/proc/123/stat"] = b"123 (name) S 1 invalid"
+        with self.assertRaises(ValueError):
+            scope["group_others"]()
+
     def _arguments(self, case):
         return [
             str(self.owner_pid), str(self.owner_start), "0", "0", self.owner_cgroup,
@@ -227,7 +309,8 @@ class OwnerPidfdSignalTests(unittest.TestCase):
             pid = int(path.split("/")[2])
             if path.endswith("/stat"):
                 starttime = self.owner_start if pid == self.owner_pid else self.worker_start
-                return io.StringIO(self._proc_stat(pid, starttime))
+                name = b"fixture" + bytes([255]) + b") process"
+                return io.BytesIO(self._proc_stat(pid, starttime).encode().replace(b"fixture process", name))
             if path.endswith("/status"):
                 uid = 0 if pid == self.owner_pid else 1000
                 gid = 0 if pid == self.owner_pid else 1000

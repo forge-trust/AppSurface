@@ -132,13 +132,25 @@ class Audit:
         current = ""
         links = []
         steps = 0
+        terminal_file = False
         root_node(self.sample("/"), True)
         while queue:
             self.check()
             steps += 1
             if steps > 256:
                 reject("alias-step-bound")
-            current += "/" + queue.pop(0)
+            part = queue.pop(0)
+            if part in ("", ".", ".."):
+                if part == "..":
+                    if not current:
+                        reject("alias-root-escape")
+                    current = os.path.dirname(current)
+                    if current == "/":
+                        current = ""
+                terminal_file = False
+                continue
+            current += "/" + part
+            canonical_path(current)
             info = self.sample(current)
             if stat.S_ISLNK(info.st_mode):
                 if len(links) >= MAX_LINKS:
@@ -155,24 +167,20 @@ class Audit:
                     reject("alias-changed")
                 links.append({"path": current, "target": target, "uid": 0, "gid": 0,
                               "mode": "777", "device": info.st_dev, "inode": info.st_ino})
-                raw = target if target.startswith("/") else os.path.dirname(current) + "/" + target
-                normalized = []
-                for part in raw.split("/"):
-                    if part in ("", "."):
-                        continue
-                    if part == "..":
-                        if not normalized:
-                            reject("alias-root-escape")
-                        normalized.pop()
-                    else:
-                        normalized.append(part)
-                resolved = canonical_path("/" + "/".join(normalized))
-                queue = resolved[1:].split("/") + queue
-                current = ""
+                # Resolve each target component before interpreting a later ..,
+                # just as the kernel does when a target itself traverses links.
+                current = "" if target.startswith("/") else os.path.dirname(current)
+                if current == "/":
+                    current = ""
+                queue = target.split("/") + queue
+                terminal_file = False
             else:
                 root_node(info, bool(queue))
                 if not queue and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
                     reject("os-file-shape")
+                terminal_file = not queue
+        if not terminal_file:
+            reject("os-file-shape")
         return current, links
 
     def no_link_chain(self, path):

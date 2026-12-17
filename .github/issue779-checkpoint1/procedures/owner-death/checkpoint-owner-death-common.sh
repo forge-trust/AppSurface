@@ -48,6 +48,7 @@ start_ms=$(mono_ms) || fail monotonic-clock; hard_end_ms=$((start_ms+FIXTURE_SEC
 remaining(){ local n=$(((work_end_ms-$(mono_ms))/1000)); ((n>0)) || return 1; printf '%s' "$n"; }
 remaining_ms(){ local n=$((work_end_ms-$(mono_ms))); ((n>0)) || return 1; printf '%s' "$n"; }
 bounded_exec(){ local ms duration; ms=$(remaining_ms) || return 124; ((ms>5000)) && ms=5000; printf -v duration '%d.%03ds' "$((ms/1000))" "$((ms%1000))"; timeout --foreground --signal=KILL "$duration" "$@"; }
+monotonic_usec(){ bounded_exec /usr/bin/python3.12 -I -S -B -c 'import time; print((time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 999) // 1000)'; }
 systemctl_bounded(){ bounded_exec systemctl "$@"; }
 # A lowered two-minute owner plus its original five-second stop reserve must fit
 # the already-created request deadline. Integer UTC sampling leaves one second
@@ -157,9 +158,12 @@ def group_others():
             remaining()
             if not name.isdecimal() or int(name) == child: continue
             try:
-                with open('/proc/' + name + '/stat', 'r') as stream: text = stream.read(8192)
+                with open('/proc/' + name + '/stat', 'rb') as stream: text = stream.read(8192)
             except FileNotFoundError: continue
-            fields = text.rsplit(')', 1)[1].split()
+            prefix, separator, tail = text.rpartition(b')')
+            fields = tail.split()
+            if not separator or not prefix.startswith(name.encode() + b' (') or len(fields) < 3:
+                raise ValueError('proc-stat-shape')
             if int(fields[2]) == child: return 1
         return 0
     # Portable procedure tests use ps only; native qualification requires procfs.
@@ -309,11 +313,11 @@ def boottime():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 def proc_identity(pid):
-    with open('/proc/' + str(pid) + '/stat', 'r', encoding='ascii') as stream:
+    with open('/proc/' + str(pid) + '/stat', 'rb') as stream:
         text = stream.read(8192)
-    prefix, separator, tail = text.rpartition(')')
+    prefix, separator, tail = text.rpartition(b')')
     fields = tail.split()
-    if not separator or not prefix.startswith(str(pid) + ' (') or len(fields) <= 19:
+    if not separator or not prefix.startswith(str(pid).encode() + b' (') or len(fields) <= 19:
         fail('proc-stat-shape')
     starttime = int(fields[19])
     values = {}
@@ -811,12 +815,15 @@ else
   "$G" "$active_enter_usec" "$OWNER_DEATH_CASE" "$work_end_ms" || fail owner-sigstop
 fi
 signal_sent=1
-signal_start=$(mono_ms) || fail monotonic-clock
-signal_from_activation_usec=$((signal_start*1000-active_enter_usec)); ((signal_from_activation_usec>=0 && signal_from_activation_usec<runtime_usec)) || fail signal-outside-original-runtime
+signal_start=$(monotonic_usec) || fail monotonic-clock
+signal_from_activation_usec=$((signal_start-active_enter_usec)); ((signal_from_activation_usec>=0 && signal_from_activation_usec<runtime_usec)) || fail signal-outside-original-runtime
 # N14 sends no follow-up signal and creates no timer: wait for the already-running systemd
 # RuntimeMax/TimeoutStop/final-kill policy, within the original monotonic job bound.
-owner_stop_deadline_ms=$(((active_enter_usec+runtime_usec+timeout_usec)/1000))
-while (( $(mono_ms) < owner_stop_deadline_ms )); do
+owner_stop_deadline_usec=$((active_enter_usec+runtime_usec))
+if [[ $OWNER_DEATH_CASE == N14 ]]; then owner_stop_deadline_usec=$((owner_stop_deadline_usec+timeout_usec)); fi
+while :; do
+ now_usec=$(monotonic_usec) || fail monotonic-clock
+ ((now_usec<owner_stop_deadline_usec)) || break
  owner_facts_live=$(unit_sample "$owner") || fail owner-terminal-sample
  worker_facts_live=$(unit_sample "$worker") || fail worker-terminal-sample
  owner_state=$(field "$owner_facts_live" ActiveState); worker_state=$(field "$worker_facts_live" ActiveState)
@@ -848,7 +855,9 @@ for unit in "$owner" "$worker"; do
   [[ -z $control_group ]] || fail cgroup-disappearance-unbound
  fi
 done
-elapsed_from_activation_usec=$(( $(mono_ms)*1000-active_enter_usec )); ((elapsed_from_activation_usec>=0 && elapsed_from_activation_usec<=runtime_usec+timeout_usec)) || fail original-deadline-exceeded
+settled_usec=$(monotonic_usec) || fail monotonic-clock
+elapsed_from_activation_usec=$((settled_usec-active_enter_usec))
+((elapsed_from_activation_usec>=0 && elapsed_from_activation_usec<=owner_stop_deadline_usec-active_enter_usec)) || fail original-deadline-exceeded
 # wait is the actual systemd-run EOF/join boundary; preserve its numeric status as data.
 cleanup_deadline_ms=$work_end_ms
 while :; do

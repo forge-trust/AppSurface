@@ -269,6 +269,18 @@ internal sealed class LinuxWorkerUnit
             && (value.ExecMainCode == 1 || signalled);
     }
 
+    /// <summary>Matches a failed service that exhausted resources before it acquired a main PID.</summary>
+    /// <remarks>This metadata alone cannot establish settlement. The caller must join the original start
+    /// and both successful stops, and independently verify the empty kernel group.</remarks>
+    internal bool HasPreSpawnFailure(LinuxUnitProperties value)
+    {
+        RequireObservedPolicy(value);
+        return value.ActiveState == "failed" && value.SubState == "failed"
+            && value.MainPid == 0 && value.ExecMainPid == 0
+            && value.ExecMainCode == 0 && value.ExecMainStatus == 0
+            && value.Result == "resources" && value.JobId == 0 && value.JobPath == "/";
+    }
+
     private bool HasActiveExitedSignal(LinuxUnitProperties value)
     {
         RequireObservedPolicy(value);

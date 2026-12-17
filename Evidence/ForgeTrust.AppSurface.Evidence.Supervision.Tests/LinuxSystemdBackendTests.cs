@@ -7,6 +7,26 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
 public sealed class LinuxSystemdBackendTests
 {
+    [Fact]
+    public void CancelledDeadlineDoesNotCreateOrSubmitAnOperation()
+    {
+        using var deadline = new CancellationTokenSource();
+        deadline.Cancel();
+        var submitted = false;
+        var aborted = false;
+        var error = Assert.Throws<OperationCanceledException>(() =>
+        {
+            _ = SupervisionOperationJoin.RunAsync(() =>
+            {
+                submitted = true;
+                return Task.FromResult(1);
+            }, () => aborted = true, deadline.Token);
+        });
+        Assert.Equal(deadline.Token, error.CancellationToken);
+        Assert.False(submitted);
+        Assert.False(aborted);
+    }
+
     [Theory]
     [InlineData(0, "owner")]
     [InlineData(1, "worker")]
@@ -119,6 +139,23 @@ public sealed class LinuxSystemdBackendTests
         AssertClosed(() => LinuxSystemdBackend.RequireOpenOutputHandles(invalid, original));
         AssertClosed(() => LinuxSystemdBackend.RequireOpenOutputHandles(original, invalid));
         Assert.False(original.IsClosed);
+    }
+
+    [Fact]
+    public void JobAndResultRequireTypedSystemdProperties()
+    {
+        var (unit, service) = Properties();
+        unit["Job"] = VariantValue.Struct(0u, VariantValue.ObjectPath(new ObjectPath("/")));
+        service["Result"] = "resources";
+        var facts = LinuxUnitProperties.Parse(unit, service);
+        Assert.Equal(0u, facts.JobId);
+        Assert.Equal("/", facts.JobPath);
+        Assert.Equal("resources", facts.Result);
+
+        unit["Job"] = VariantValue.Struct(0u, "/");
+        AssertClosed(() => LinuxUnitProperties.Parse(unit, service));
+        unit["Job"] = "canary";
+        AssertClosed(() => LinuxUnitProperties.Parse(unit, service));
     }
 
     [Fact]

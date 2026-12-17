@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
@@ -36,7 +37,7 @@ internal sealed class LinuxWorkspaceLayout
     {
         AccountData = accounts with { };
         Name = "appsurface-evidence-" + id.ToString("N");
-        Root = "/run/" + Name;
+        Root = PathUtils.PathUnder("/run", Name);
         GenerationDirectory = new(LinuxCustodyNodeKind.Generation, string.Empty, null, 0, accounts.WorkerGid);
         ControlDirectory = new(LinuxCustodyNodeKind.Control, "worker", string.Empty, 0, accounts.WorkerGid);
         BrokerDirectory = new(LinuxCustodyNodeKind.Broker, "broker", ControlDirectory.Name, 0, accounts.WorkerGid);
@@ -55,15 +56,15 @@ internal sealed class LinuxWorkspaceLayout
     /// <summary>Gets the root-selected absolute generation path.</summary>
     internal string Root { get; }
     /// <summary>Gets the fixed control root, disjoint from the worker-owned output parent.</summary>
-    internal string ControlRoot => Root + "/worker";
+    internal string ControlRoot => PathUtils.PathUnder(Root, ControlDirectory.Name);
     /// <summary>Gets the bounded listener path; this does not bind a socket.</summary>
-    internal string ControlSocket => ControlRoot + "/broker/control.sock";
+    internal string ControlSocket => PathUtils.PathUnder(ControlRoot, BrokerDirectory.Name, LinuxControlListenerPolicy.SocketName);
     /// <summary>Gets the fixed descriptor path.</summary>
-    internal string DescriptorPath => ControlRoot + "/" + DescriptorName;
+    internal string DescriptorPath => PathUtils.PathUnder(ControlRoot, DescriptorName);
     /// <summary>Gets the worker's exclusively prepared 0700 artifact parent.</summary>
-    internal string OutputParent => Root + "/output";
+    internal string OutputParent => PathUtils.PathUnder(Root, OutputDirectory.Name);
     /// <summary>Gets the subject-owned results directory, not a claim of subject traversal through the outer root.</summary>
-    internal string RawResultsRoot => Root + "/raw-results";
+    internal string RawResultsRoot => PathUtils.PathUnder(Root, RawResultsDirectory.Name);
     /// <summary>Gets the copied selected worker group.</summary>
     internal uint WorkerGid { get; }
     /// <summary>Gets the complete copied account comparison data, including the subject's separate primary group.</summary>

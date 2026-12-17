@@ -5,6 +5,7 @@ Reports supply coverage data and grant no Observation, package, or release autho
 """
 
 import base64
+from contextlib import ExitStack
 import hashlib
 import os
 from pathlib import Path
@@ -70,9 +71,15 @@ QUALIFICATION_AUTHENTICATED_STATE_MACHINE = re.compile(
     re.escape(QUALIFICATION_EXECUTION_CLASS) + r"/<RunAuthenticatedAsync>d__[0-9]+"
 )
 MAX_REPORT = 16 * 1024 * 1024
+# The workflow's 2,550 s hard stop also covers Python startup and shutdown.
+CAPTURE_SECONDS = 2520
+SETTLEMENT_SECONDS = 30
+COVERLET_FINALIZE_SECONDS = 30
+MEASURE_END = "C1_REPLAY_MEASURE_END"
 ROOT_ENV = ("PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8",
             "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_CLI_HOME=/tmp", "XDG_RUNTIME_DIR=/tmp")
-SUDO = ("sudo", "--non-interactive", "/usr/bin/env", "-i", *ROOT_ENV, "/usr/bin/python3", "-B")
+ROOT_COMMAND = ("sudo", "--non-interactive", "/usr/bin/env", "-i", *ROOT_ENV)
+SUDO = (*ROOT_COMMAND, "/usr/bin/python3", "-B")
 FIXTURE_PARENT = Path("/run/appsurface-evidence-fixture")
 
 
@@ -90,11 +97,12 @@ def paths():
 
 def capture():
     """Verify the selector's native replay before publishing run-bound coverage."""
+    end = time.monotonic() + CAPTURE_SECONDS
     inputs, evidence, work = paths()
     source = os.environ["C1_SOURCE"]
     selector = os.environ["C1_SELECTOR"]
     binding.require(selector in binding.SELECTORS, "coverage-selector")
-    deadline = time.monotonic() + 90
+    deadline = min(end, time.monotonic() + 90)
     pristine = binding.read(evidence / "source.json", deadline=deadline)
     build_raw = binding.read(evidence / "build.json", deadline=deadline)
     build = binding.decode(build_raw)
@@ -106,23 +114,24 @@ def capture():
     hits = work / "hits"
     hits.mkdir(mode=0o700)
     report = work / "supervisor.json"
-    measure(inputs, "supervisor", "json", report, hits, MODULE, ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT)
-    verify_replay(work, pristine, selector)
-    binding.verify_build(build, pristine, source, selector, deadline=time.monotonic() + 90)
-    report = measure_worker_replay(inputs, report, selector)
-    replay_raw = verify_replay(report.parent, pristine, selector)
+    measure(inputs, "supervisor", "json", report, hits, MODULE, ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT,
+            pristine=pristine, selector=selector, end=end)
+    binding.verify_build(build, pristine, source, selector, deadline=min(end, time.monotonic() + 90))
+    report, replay_raw = measure_worker_replay(inputs, report, selector, pristine, end)
 
-    deadline = time.monotonic() + 90
+    deadline = min(end, time.monotonic() + 90)
     binding.verify_build(build, pristine, source, selector, deadline=deadline)
     raw = binding.read(report, maximum=MAX_REPORT, deadline=deadline)
     verify_report(raw, selector)
     identity = binding.decode(pristine)
+    binding._remaining(deadline)
     output = Path(os.environ["RUNNER_TEMP"]) / "observation-coverage"
     output.mkdir(mode=0o700)
     with (output / "result.json").open("xb") as stream:
         stream.write(replay_raw)
     with (output / report.name).open("xb") as stream:
         stream.write(raw)
+    binding._remaining(deadline)
     save(output / "receipt.json", {
         "schemaVersion": 2,
         "selector": selector,
@@ -136,6 +145,7 @@ def capture():
         "replayResultSha256": binding.digest(replay_raw),
         "reportSha256": hashlib.sha256(raw).hexdigest(),
     })
+    binding._remaining(deadline)
 
 
 def retain_pristine_fixture(evidence, pristine, build_raw, deadline):
@@ -151,20 +161,21 @@ def retain_pristine_fixture(evidence, pristine, build_raw, deadline):
                    check=True, timeout=10, stdin=subprocess.DEVNULL)
 
 
-def measure_worker_replay(inputs, supervisor_report, selector):
+def measure_worker_replay(inputs, supervisor_report, selector, pristine, end):
     """Merge one joined worker's closed instrumentation scope with its supervisor replay."""
     worker = supervisor_report.parent / "worker"
     worker.mkdir(mode=0o700)
     report = worker / "coverage.cobertura.xml"
     options = ("--single-hit", "--merge-with", str(supervisor_report))
-    measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE,
-            (*WORKER_TYPES, WORKER_CONTROL), "--include-test-assembly", *options,
-            additional_includes=(QUALIFICATION_WORKER_INCLUDE,),
-            additional_excluded_files=WORKER_REPLAY_EXCLUDED_FILES)
-    return report
+    result = measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE,
+                     (*WORKER_TYPES, WORKER_CONTROL), "--include-test-assembly", *options,
+                     pristine=pristine, selector=selector, end=end,
+                     additional_includes=(QUALIFICATION_WORKER_INCLUDE,),
+                     additional_excluded_files=WORKER_REPLAY_EXCLUDED_FILES)
+    return report, result
 
 
-def measure(inputs, role, format_name, report, temp, namespace, types, *options,
+def measure(inputs, role, format_name, report, temp, namespace, types, *options, pristine, selector, end,
             additional_includes=(), additional_excluded_files=()):
     formats, destination = ["--format", format_name], str(report)
     if format_name == "cobertura":
@@ -180,8 +191,30 @@ def measure(inputs, role, format_name, report, temp, namespace, types, *options,
         command.extend(("--include", f"[{MODULE}]{namespace}.{name}*"))
     for pattern in additional_includes:
         command.extend(("--include", pattern))
-    subprocess.run(command, check=True, timeout=1200, env={**os.environ, "TMPDIR": str(temp)},
-                   stdin=subprocess.DEVNULL)
+    started = time.monotonic()
+    timeout = min(1200, end - started - SETTLEMENT_SECONDS)
+    binding.require(timeout > 0, "coverage-capture-deadline")
+    environment = {**os.environ, "TMPDIR": str(temp), MEASURE_END: str(started + timeout)}
+    try:
+        subprocess.run(command, check=True, timeout=timeout, env=environment, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        # Killing Coverlet alone does not join its target. Only a complete, bound
+        # result from this fresh role directory confirms the protected join.
+        wait_for_settlement(report.parent, pristine, selector, min(end, time.monotonic() + SETTLEMENT_SECONDS))
+        raise
+    return verify_replay(report.parent, pristine, selector, end)
+
+
+def wait_for_settlement(work, pristine, selector, deadline):
+    """Observe the original join without retrying dispatch or releasing quarantined paths."""
+    while time.monotonic() < deadline:
+        try:
+            verify_replay(work, pristine, selector, deadline)
+            return
+        except (OSError, ValueError):
+            # The joined driver may still be publishing the receipt.
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    raise binding.Rejected("coverage-replay-settlement-unconfirmed")
 
 
 def preserve_branch_diagnostics():
@@ -210,8 +243,8 @@ def preserve_branch_diagnostics():
     })
 
 
-def verify_replay(work, pristine, selector):
-    deadline = time.monotonic() + 90
+def verify_replay(work, pristine, selector, end):
+    deadline = min(end, time.monotonic() + 90)
     raw = binding.read(work / "result.json", deadline=deadline)
     result = binding.decode(raw)
     binding.validate_result(result, pristine)
@@ -219,6 +252,7 @@ def verify_replay(work, pristine, selector):
                     and result["build_receipt_sha256"] == binding.digest(binding.read(work / "build.json", deadline=deadline))
                     and result["plan_sha256"] == binding.digest(binding.read(work / "plan" / "plan.json", deadline=deadline)),
                     "coverage-replay-binding")
+    binding._remaining(deadline)
     return raw
 
 
@@ -290,12 +324,18 @@ def replay(role):
     workflow = "github-actions-" + suffix
     plan = str(work / "plan" / "plan.json")
     native = str(work / "native")
+    # Reserve the original native timeout, hit transfer and Coverlet's report
+    # write and image restoration. Never shorten the native run.
+    remaining = float(os.environ[MEASURE_END]) - time.monotonic()
+    native_seconds = 940 if role == "worker" else 915
+    binding.require(remaining > native_seconds + COVERLET_FINALIZE_SECONDS, "coverage-replay-reserve")
+    # The timeout must be able to signal the privileged driver, even if sudo uses a separate session.
+    command = [*ROOT_COMMAND, "/usr/bin/timeout", "--signal=KILL",
+               "915" if role == "worker" else "900", "/usr/bin/python3", "-B"]
     if role == "worker":
-        replay_worker(["timeout", "--signal=KILL", "915", *SUDO],
-                      work, tool, plan, native, workflow, selector)
+        replay_worker(command, work, tool, plan, native, workflow, selector)
         return
-    subprocess.run(["timeout", "--signal=KILL", "900", *SUDO,
-                    DRIVER, "run", "--plan", plan, "--output", native,
+    subprocess.run([*command, DRIVER, "run", "--plan", plan, "--output", native,
                     "--workflow-identity", workflow],
                    check=True, timeout=905, stdin=subprocess.DEVNULL)
     # The input tree stays runner-owned. Transfer only the single joined root
@@ -331,12 +371,27 @@ def replay_worker(root_command, work, tool, plan, native, workflow, selector):
         binding.require(binding.digest(raw) == payload["hitsSha256"][module],
                         "coverage-worker-hit-digest")
         raw_by_module[module] = raw
-    for module in modules:
-        # Input to the same Coverlet invocation that generated the nonce. This
-        # exclusive create rejects any stray file written outside the worker.
-        with (Path("/tmp") / leaves[module]).open("xb") as hit:
+    # Keep each inode pinned until publication. A collision on a later nonce
+    # must not leave the earlier tracker behind or remove the colliding file.
+    with ExitStack() as handles, ExitStack() as rollback:
+        for module in modules:
+            path = Path("/tmp") / leaves[module]
+            hit = handles.enter_context(path.open("xb"))
+            rollback.callback(remove_owned_tracker, path, hit)
             hit.write(raw_by_module[module])
-    save(work / "result.json", payload["result"])
+            hit.flush()
+        save(work / "result.json", payload["result"])
+        rollback.pop_all()
+
+
+def remove_owned_tracker(path, hit):
+    """Remove only a tracker still naming this transfer's open file."""
+    try:
+        if os.path.samestat(path.lstat(), os.fstat(hit.fileno())):
+            path.unlink()
+    except FileNotFoundError:
+        # An absent tracker requires no rollback.
+        pass
 
 
 def return_hits(directory, leaf, uid, gid):

@@ -87,24 +87,34 @@ public sealed class EvidenceProcessEntryPointTests
     public async Task RunAsync_UnsupportedOrUnprivilegedSupervisorEntryReturnsClosedFailure()
     {
         using var console = new FakeInMemoryConsole();
-        const string requestPath = "/run/appsurface-qualification-test-request.json";
-        Assert.False(File.Exists(requestPath) || Directory.Exists(requestPath));
+        var directory = Directory.CreateTempSubdirectory("asw-");
+        try
+        {
+            var requestPath = OperatingSystem.IsLinux()
+                ? TestPathUtils.PathUnder(directory.FullName, "request.json")
+                : $"/run/{directory.Name}/request.json";
+            Assert.False(File.Exists(requestPath) || Directory.Exists(requestPath));
+            var exitCode = await EvidenceProcessEntryPoint.RunAsync(
+                ["evidence", "supervise", "--request", requestPath], console);
 
-        var exitCode = await EvidenceProcessEntryPoint.RunAsync(
-            ["evidence", "supervise", "--request", requestPath],
-            console);
-
-        var error = console.ReadErrorString();
-        Assert.Equal(1, exitCode);
-        Assert.Contains("ASEVD4", error, StringComparison.Ordinal);
-        Assert.DoesNotContain(requestPath, error, StringComparison.Ordinal);
-        Assert.Empty(console.ReadOutputString());
+            var error = console.ReadErrorString();
+            Assert.Equal(1, exitCode);
+            Assert.Contains("ASEVD4", error, StringComparison.Ordinal);
+            Assert.DoesNotContain(requestPath, error, StringComparison.Ordinal);
+            Assert.Empty(console.ReadOutputString());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 
     [Fact]
     public async Task RunAsync_WorkerMissingControlSocketReturnsClosedFailure()
     {
-        var directory = Directory.CreateTempSubdirectory("asw-");
+        var directory = OperatingSystem.IsLinux()
+            ? Directory.CreateDirectory(TestPathUtils.PathUnder("/tmp", $"asw-{Guid.NewGuid():N}"))
+            : Directory.CreateTempSubdirectory("asw-");
         try
         {
             var controlPath = OperatingSystem.IsLinux()

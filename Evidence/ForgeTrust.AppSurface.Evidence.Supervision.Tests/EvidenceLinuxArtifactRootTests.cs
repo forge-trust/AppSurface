@@ -144,11 +144,13 @@ public sealed class EvidenceLinuxArtifactRootTests
         if (length > 0) contents[^1] = 17;
         file.Write(contents);
         file.Flush();
+        file.Position = length == 0 ? 1 : 7;
+        var originalPosition = file.Position;
 
         await EvidenceLinuxArtifactRoot.RequireRetainedBytesAsync(file.SafeFileHandle, length,
             Digest(contents).ToLowerInvariant(), default);
 
-        Assert.Equal(length, file.Position);
+        Assert.Equal(originalPosition, file.Position);
     }
 
     [Theory]

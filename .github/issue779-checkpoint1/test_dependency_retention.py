@@ -66,6 +66,27 @@ class DependencyRetentionControls(unittest.TestCase):
         self.assertFalse(driver.retain_dependency_failure(error, self.output))
         self.assertEqual(before, (self.target.read_bytes(), self.target.stat().st_ino))
 
+    def test_audit_path_data_accepts_literal_backslashes_without_relaxing_output_paths(self):
+        error = self.original_error()
+        value = json.loads(error.failure_context)
+        value["requester"] = "/opt/vendor\\compat/requester"
+        value["cache_candidates"][0] = "/opt/vendor\\compat/libfixture.so.1"
+        value["combined_candidates"] = sorted(value["cache_candidates"])
+        error.failure_context = json.dumps(value).encode()
+        self.assertEqual(value["requester"], audit.canonical_path(value["requester"]))
+        self.assertTrue(driver.retain_dependency_failure(error, self.output))
+        self.assertEqual(error.failure_context, self.target.read_bytes())
+        with self.assertRaises(driver.binding.Rejected):
+            driver.binding.absolute(value["requester"])
+
+    def test_audit_path_data_uses_the_same_rejections_as_the_auditor(self):
+        for path in ("/", "/a/../b", "/a//b", "/a/./b", "/a\nb", "relative", "/" + "a" * 4096):
+            with self.subTest(path=path[:20]):
+                with self.assertRaises(audit.AuditError):
+                    audit.canonical_path(path)
+                with self.assertRaises(driver.binding.Rejected):
+                    driver.audit_diagnostic_path(path)
+
     def test_invalid_or_foreign_context_rejects_before_open(self):
         original = self.original_error()
         value = json.loads(original.failure_context)

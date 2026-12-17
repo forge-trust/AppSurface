@@ -20,6 +20,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 import binding
@@ -113,6 +114,16 @@ def failure_diagnostic(error):
             "exit": 1, "native_acceptance": False, "coverage_credit": False}
 
 
+def audit_diagnostic_path(value):
+    """Validate audit path data without applying the opened-output path policy."""
+    binding.require(isinstance(value, str) and value.startswith("/") and value != "/"
+        and len(value.encode("utf-8")) <= 4096
+        and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+        and all(part not in ("", ".", "..") for part in value[1:].split("/")),
+        "dependency-context-path")
+    return value
+
+
 def retain_dependency_failure(error, output):
     """Best-effort bounded private context, on the audit's original deadline.
 
@@ -145,7 +156,7 @@ def retain_dependency_failure(error, output):
             and type(value["soname"]) is str
             and re.fullmatch(r"[A-Za-z0-9_.+-]{1,256}", value["soname"])
             and type(value["truncated"]) is bool, "dependency-context-shape")
-        binding.absolute(value["requester"])
+        audit_diagnostic_path(value["requester"])
         for count, candidates in (("candidate_count", "combined_candidates"),
                                   ("runpath_count", "runpath_candidates"),
                                   ("cache_count", "cache_candidates")):
@@ -153,7 +164,7 @@ def retain_dependency_failure(error, output):
                 and type(value[candidates]) is list
                 and len(value[candidates]) == min(value[count], 8), "dependency-context-candidates")
             for path in value[candidates]:
-                binding.absolute(path)
+                audit_diagnostic_path(path)
         binding.require(value["candidate_count"] != 1 and value["truncated"] == any(
             value[name] > 8 for name in ("candidate_count", "runpath_count", "cache_count")),
             "dependency-context-counts")
@@ -230,19 +241,41 @@ def adapter(selector, inventory, *, deadline):
     return module
 
 
-def save(path, raw):
-    """Publish one bounded new private file; never adopt/overwrite an old result."""
+def save(path, raw, *, deadline):
+    """Publish a complete private file only while the original deadline holds."""
     binding.require(type(raw) is bytes and len(raw) <= binding.MAX_JSON, "output-bytes")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    binding._remaining(deadline)
+    path = Path(path)
+    published = False
+    owned = None
     try:
-        pending = memoryview(raw)
-        while pending:
-            written = os.write(fd, pending)
-            binding.require(written > 0, "output-short-write")
-            pending = pending[written:]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        with tempfile.TemporaryDirectory(prefix=".receipt-", dir=path.parent) as directory:
+            staged = Path(directory) / "receipt"
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                pending = memoryview(raw)
+                while pending:
+                    binding._remaining(deadline)
+                    written = os.write(fd, pending)
+                    binding.require(written > 0, "output-short-write")
+                    pending = pending[written:]
+                os.fsync(fd)
+                owned = os.fstat(fd)
+            finally:
+                os.close(fd)
+            binding._remaining(deadline)
+            os.link(staged, path, follow_symlinks=False)
+            published = True
+            binding._remaining(deadline)
+        binding._remaining(deadline)
+    except BaseException:
+        if published:
+            try:
+                if os.path.samestat(owned, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
 
 
 def fresh_output(path):
@@ -335,10 +368,10 @@ def prepare(args):
     validate_plan(plan, capture_raw, build_raw, inventory_bytes)
     binding.require(time.monotonic() < end, "prepare-deadline")
     destination = fresh_output(args.output)
-    save(destination / "source.json", capture_raw)
-    save(destination / "build-receipt.json", build_raw)
-    save(destination / "procedure-inventory.json", inventory_bytes)
-    save(destination / "plan.json", binding.canonical(plan))
+    save(destination / "source.json", capture_raw, deadline=end)
+    save(destination / "build-receipt.json", build_raw, deadline=end)
+    save(destination / "procedure-inventory.json", inventory_bytes, deadline=end)
+    save(destination / "plan.json", binding.canonical(plan), deadline=end)
     return {"schema": PLAN_SCHEMA, "selector": args.selector,
             "ready_for_native": ready(args.selector, procedure_inventory), "native_execution": False}
 
@@ -394,9 +427,9 @@ def run(args):
     destination = fresh_output(args.output)
     for name, raw in (("plan.json", plan_raw), ("source.json", capture_raw),
                       ("build-receipt.json", build_raw), ("procedure-inventory.json", inventory_bytes)):
-        save(destination / name, raw)
+        save(destination / name, raw, deadline=end)
     execution = {"workflow_identity": args.workflow_identity, "generation": uuid.uuid4().hex}
-    save(destination / "execution.json", binding.canonical(execution))
+    save(destination / "execution.json", binding.canonical(execution), deadline=end)
     supplied = context(destination, plan, build, execution, deadline=end)
     rows = selected.execute(supplied, read=binding.read, deadline=end)
     result = {"schema": "issue779-checkpoint1-result-v1", "source": plan["source"],
@@ -410,7 +443,7 @@ def run(args):
     verified = selected.verify_retained_evidence(supplied, read=binding.read, deadline=end)
     binding.require(type(verified) is list and verified == rows, "native-retained-evidence")
     binding.require(time.monotonic() < end, "native-run-deadline")
-    save(destination / "result.json", binding.canonical(result))
+    save(destination / "result.json", binding.canonical(result), deadline=end)
     return result
 
 

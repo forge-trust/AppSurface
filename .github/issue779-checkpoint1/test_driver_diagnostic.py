@@ -33,6 +33,45 @@ staging = load("c1_staging_diagnostic", ROOT / "procedures/staging.py")
 
 
 class DriverDiagnosticTests(unittest.TestCase):
+    def test_success_receipt_is_not_published_after_sync_or_commit_overruns(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            destination = root / "result.json"
+            for operation in ("sync", "link"):
+                with self.subTest(operation=operation):
+                    expired = False
+                    original_sync, original_link = os.fsync, os.link
+                    remaining = driver.binding._remaining
+
+                    def check(deadline):
+                        if expired:
+                            raise driver.binding.Rejected("verification-deadline")
+                        remaining(deadline)
+
+                    def sync(fd):
+                        nonlocal expired
+                        original_sync(fd)
+                        if operation == "sync":
+                            expired = True
+
+                    def link(source, target, **kwargs):
+                        nonlocal expired
+                        original_link(source, target, **kwargs)
+                        if operation == "link":
+                            expired = True
+
+                    with patch.object(driver.binding, "_remaining", side_effect=check), \
+                            patch.object(driver.os, "fsync", side_effect=sync), \
+                            patch.object(driver.os, "link", side_effect=link):
+                        with self.assertRaisesRegex(driver.binding.Rejected, "^verification-deadline$"):
+                            driver.save(destination, b"success", deadline=time.monotonic() + 5)
+                    self.assertEqual([], list(root.iterdir()))
+            driver.save(destination, b"success", deadline=time.monotonic() + 5)
+            self.assertEqual(b"success", destination.read_bytes())
+            with self.assertRaises(FileExistsError):
+                driver.save(destination, b"replacement", deadline=time.monotonic() + 5)
+            self.assertEqual(b"success", destination.read_bytes())
+
     def observe(self, operation):
         try:
             operation()

@@ -86,6 +86,60 @@ class RuntimeCopyControls(unittest.TestCase):
         self.assertEqual([], list(self.output.iterdir()))
         self.assertFalse(self.receipt.exists())
 
+    def test_close_failure_releases_each_owned_descriptor_once(self):
+        failure = OSError("close failed")
+        with patch.object(runtime.os, "dup", return_value=10), \
+                patch.object(runtime.os, "open", return_value=11), \
+                patch.object(runtime.os, "close", side_effect=[failure, None]) as close:
+            with self.assertRaises(OSError) as caught:
+                runtime.open_dir(9, ("child",))
+        self.assertIs(failure, caught.exception)
+        self.assertEqual([10, 11], [call.args[0] for call in close.call_args_list])
+
+        with patch.object(runtime, "open_dir", return_value=10), \
+                patch.object(runtime.os, "open", return_value=11), \
+                patch.object(runtime.os, "close", side_effect=[failure, None]) as close:
+            with self.assertRaises(OSError) as caught:
+                runtime.open_file(9, ("leaf",))
+        self.assertIs(failure, caught.exception)
+        self.assertEqual([10, 11], [call.args[0] for call in close.call_args_list])
+
+    def test_copy_closes_target_even_when_source_close_fails(self):
+        source = self.sdk / "dotnet"
+        root_fd = os.open(self.sdk, runtime.DIR_FLAGS)
+        self.addCleanup(os.close, root_fd)
+        expected = runtime.read_regular(root_fd, ("dotnet",))
+        source_fd = os.open(source, runtime.FILE_FLAGS)
+        real_close = os.close
+        closed = []
+
+        def close(fd):
+            real_close(fd)
+            closed.append(fd)
+            if fd == source_fd:
+                raise OSError("source close failed")
+
+        with patch.object(runtime, "open_file", return_value=source_fd), \
+                patch.object(runtime.os, "close", side_effect=close):
+            with self.assertRaisesRegex(OSError, "source close failed"):
+                runtime.copy_file(root_fd, self.root, "dotnet", expected, float("inf"))
+        self.assertEqual(closed.count(source_fd), 1)
+        self.assertEqual(len(closed[-2:]), 2)
+        for fd in closed[-2:]:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_receipt_rejects_a_symlinked_ancestor_before_copy(self):
+        private = self.sdk / "private"
+        private.mkdir(mode=0o700)
+        alias = self.root / "alias"
+        alias.symlink_to(self.sdk, target_is_directory=True)
+        with patch.object(runtime, "selected_source_snapshot") as snapshot:
+            with self.assertRaisesRegex(runtime.Rejected, "^runtime-root-alias$"):
+                runtime.prepare_runtime(self.sdk, self.output, alias / "private" / "receipt")
+        snapshot.assert_not_called()
+        self.assertFalse((private / "receipt").exists())
+
     def test_partial_receipt_and_failure_after_promotion_are_retryable(self):
         write = runtime._write_private
         def broken_write(path, raw):

@@ -31,7 +31,10 @@ def require_n03_result(raw, source):
 
     if not isinstance(raw, bytes) or not 0 < len(raw) <= 4096 or raw[-1:] != b"\n":
         reject()
-    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    except RecursionError:
+        reject()
     if not isinstance(value, dict) or set(value) != KEYS:
         reject()
     expected = {

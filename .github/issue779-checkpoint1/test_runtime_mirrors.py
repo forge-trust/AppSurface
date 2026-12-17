@@ -163,9 +163,21 @@ class RuntimeMirrorControls(unittest.TestCase):
                     self.assertEqual(expected, (evidence / "runtime-mirrors-after.txt").read_text())
                     self.assertFalse((evidence / "preflight-completed").exists())
 
+    def test_canonical_https_pair_needs_no_rewrite(self):
+        mirrors = CANONICAL + "\tpriority:2\n" + SECURITY
+        for workflow in WORKFLOWS:
+            result, target, evidence = self.run_preflight(workflow, mirrors)
+            self.assertEqual(0, result.returncode, result.stderr.decode())
+            self.assertEqual(mirrors, target.read_text())
+            for phase in ("before", "after"):
+                self.assertEqual(mirrors, (evidence / f"runtime-mirrors-{phase}.txt").read_text())
+
     def test_unknown_or_missing_expected_source_rejects_before_rewrite(self):
         for workflow in WORKFLOWS:
             for mirrors in ("", CANONICAL + "\n", "http://unknown.invalid/ubuntu/\n",
+                            CANONICAL + "\n" + SECURITY + "https://unknown.invalid/ubuntu/\n",
+                            CANONICAL + "\n" + SECURITY + "http://unknown.invalid/ubuntu/\n",
+                            CANONICAL + "extra\n" + SECURITY,
                             EC2.replace("us-east-2", "us-west-1") + "\n",
                             EC2.replace("ubuntu/", "ubuntu/extra") + "\n"):
                 with self.subTest(workflow=workflow, mirrors=mirrors):

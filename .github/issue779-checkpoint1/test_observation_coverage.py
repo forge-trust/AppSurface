@@ -82,6 +82,7 @@ class ObservationCoverageTests(unittest.TestCase):
             "C1_SOURCE": self.commit, "C1_SELECTOR": "None", "RUNNER_TEMP": str(self.root),
             "GITHUB_REPOSITORY": "forge-trust/AppSurface", "GITHUB_RUN_ID": "101",
             "GITHUB_RUN_ATTEMPT": "2",
+            coverage.MEASURE_END: str(coverage.time.monotonic() + 1200),
         })
         environment.start()
         self.addCleanup(environment.stop)
@@ -204,6 +205,55 @@ class ObservationCoverageTests(unittest.TestCase):
         self.assert_failed_replay_is_unpublished("supervisor")
         self.assertFalse((self.replay / "worker").exists())
 
+    def test_timeout_waits_for_bound_join_but_never_publishes(self):
+        def late_result(command, **kwargs):
+            if "--targetargs" not in command:
+                return self.fake_coverlet(command, **kwargs)
+            self.fake_coverlet(command, **kwargs)
+            (self.replay / "result.json").rename(self.replay / "pending")
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        def publish_after_wrapper_exit(_):
+            (self.replay / "pending").rename(self.replay / "result.json")
+
+        with (patch.object(binding, "verify_build"), patch.object(binding, "validate_result") as validate,
+              patch.object(subprocess, "run", side_effect=late_result),
+              patch.object(coverage.time, "sleep", side_effect=publish_after_wrapper_exit) as wait):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                coverage.capture()
+        wait.assert_called_once()
+        self.assertEqual(2, validate.call_count)  # pristine and joined supervisor
+        self.assertFalse(self.artifact.exists())
+        self.assertFalse((self.replay / "worker").exists())
+
+    def test_worker_timeout_without_join_preserves_quarantine_and_does_not_publish(self):
+        now = [100.0]
+        verification_seconds, supervisor_seconds = 80, 1180
+
+        def verify_build(*args, deadline):
+            now[0] += verification_seconds
+            self.assertLess(now[0], deadline)
+
+        def timeout_worker(command, **kwargs):
+            if "--merge-with" in command:
+                elapsed = 2 * verification_seconds + supervisor_seconds
+                self.assertEqual(coverage.CAPTURE_SECONDS - elapsed - coverage.SETTLEMENT_SECONDS, kwargs["timeout"])
+                now[0] += kwargs["timeout"]
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            self.fake_coverlet(command, **kwargs)
+            if "--targetargs" in command:
+                self.assertLess(supervisor_seconds, kwargs["timeout"])
+                now[0] += supervisor_seconds
+
+        with (patch.object(binding, "verify_build", side_effect=verify_build), patch.object(binding, "validate_result"),
+              patch.object(subprocess, "run", side_effect=timeout_worker),
+              patch.object(coverage.time, "monotonic", side_effect=lambda: now[0]),
+              patch.object(coverage.time, "sleep", side_effect=lambda _: now.__setitem__(0, now[0] + 30))):
+            with self.assertRaisesRegex(binding.Rejected, "coverage-replay-settlement-unconfirmed"):
+                coverage.capture()
+        self.assertTrue((self.replay / "worker").is_dir())
+        self.assertFalse(self.artifact.exists())
+
     def test_failed_worker_replay_does_not_publish_any_coverage(self):
         self.assert_failed_replay_is_unpublished("worker")
         worker = self.replay / "worker"
@@ -288,8 +338,24 @@ class ObservationCoverageTests(unittest.TestCase):
             coverage.replay("supervisor")
 
         self.assertEqual(3, command.call_count)
+        native = command.call_args_list[1].args[0]
+        self.assertEqual([*coverage.ROOT_COMMAND, "/usr/bin/timeout", "--signal=KILL", "900",
+                          "/usr/bin/python3", "-B"], native[:native.index(coverage.DRIVER)])
         self.assertEqual(["return-hits", str(hits), leaf, str(os.getuid()), str(os.getgid())],
                          command.call_args.args[0][-5:])
+
+    def test_replay_cannot_start_native_work_without_full_reserve(self):
+        files = dict(self.build["tool"]["files"])
+        files[coverage.MODULE + ".dll"] = {"sha256": "instrumented"}
+        self.replay.mkdir()
+        # Enough for the native run and hit transfer, but not to finish Coverlet.
+        with (patch.dict(os.environ, {coverage.MEASURE_END: str(coverage.time.monotonic() + 920)}),
+              patch.object(binding, "inventory", return_value={"directories": {}, "files": files}),
+              patch.object(subprocess, "run") as command):
+            with self.assertRaisesRegex(binding.Rejected, "coverage-replay-reserve"):
+                coverage.replay("supervisor")
+        command.assert_called_once()
+        self.assertIn("prepare", command.call_args.args[0])
 
     def test_worker_replay_requires_both_expected_instrumented_assemblies(self):
         original = self.build["tool"]
@@ -632,11 +698,38 @@ class WorkerHitTransferTests(unittest.TestCase):
         self.assertEqual(self.payload["result"], binding.decode((self.worker / "result.json").read_bytes()))
 
     def test_existing_tracker_blocks_transfer_without_publishing_the_result(self):
-        existing = self.temp / self.leaves[0]
-        existing.write_bytes(b"unexpected existing file")
+        for leaf in self.leaves:
+            with self.subTest(leaf=leaf):
+                existing = self.temp / leaf
+                existing.write_bytes(b"unexpected existing file")
+                with self.assertRaises(FileExistsError):
+                    self.replay()
+                self.assertEqual(b"unexpected existing file", existing.read_bytes())
+                self.assertEqual([existing], list(self.temp.iterdir()))
+                self.assertFalse((self.worker / "result.json").exists())
+                existing.unlink()
+                (self.worker / "worker-hit-transfer.json").unlink()
+
+    def test_failure_to_publish_rolls_back_only_owned_trackers(self):
+        existing = self.worker / "result.json"
+        existing.write_bytes(b"original result")
         with self.assertRaises(FileExistsError):
             self.replay()
-        self.assertEqual(b"unexpected existing file", existing.read_bytes())
+        self.assertEqual(b"original result", existing.read_bytes())
+        self.assertEqual([], list(self.temp.iterdir()))
+
+    def test_rollback_preserves_a_substituted_tracker(self):
+        def substitute(*args):
+            path = self.temp / self.leaves[0]
+            path.unlink()
+            path.write_bytes(b"replacement")
+            raise OSError("publication failed")
+
+        with patch.object(coverage, "save", side_effect=substitute):
+            with self.assertRaisesRegex(OSError, "publication failed"):
+                self.replay()
+        self.assertEqual(b"replacement", (self.temp / self.leaves[0]).read_bytes())
+        self.assertFalse((self.temp / self.leaves[1]).exists())
         self.assertFalse((self.worker / "result.json").exists())
 
     def test_replay_rejects_malformed_transfer_without_restoring_either_file(self):

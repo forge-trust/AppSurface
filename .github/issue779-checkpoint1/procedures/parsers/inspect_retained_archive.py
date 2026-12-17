@@ -63,6 +63,11 @@ def unpack_members(raw, allowed, *, need):
                 content = stream.read(member.size + 1)
             need(len(content) == member.size, "archive-short")
             members[name] = content
+        # tarfile stops at the first zero header. Require the complete end marker
+        # and permit only whole zero blocks through the original archive's end.
+        end = archive.offset
+        need(len(raw) % tarfile.BLOCKSIZE == 0 and len(raw) - end >= 2 * tarfile.BLOCKSIZE
+             and not any(memoryview(raw)[end:]), "archive-end")
     need(list(members) == sorted(members) and SELECTION in members, "archive-order")
     _validate_selection(members, allowed, data_bytes, need)
     return members

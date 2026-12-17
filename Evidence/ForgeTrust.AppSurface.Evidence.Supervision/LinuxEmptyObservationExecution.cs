@@ -36,7 +36,6 @@ internal static partial class LinuxEmptyObservationExecution
             () => server?.FirstFailure, () => workspace?.FirstCustodyFailure);
         var failed = false;
         var resourceCloser = new ResourceCloser(currentPhase => phase = currentPhase, Record);
-        var cleanupToken = CancellationToken.None;
         string? workerFailureMarker = null;
         try
         {
@@ -84,7 +83,7 @@ internal static partial class LinuxEmptyObservationExecution
             worker.RequireSuccessfulCompletion();
             phase = EvidenceNativeObservationPhase.BeginTeardown;
             owner.BeginRootTeardown();
-            cleanupToken = owner.RootTeardownToken;
+            var cleanupToken = owner.RootTeardownToken;
             phase = EvidenceNativeObservationPhase.Custody;
             custody = await takeCustody(cleanupToken).ConfigureAwait(false);
             phase = EvidenceNativeObservationPhase.FileVerification;
@@ -98,6 +97,8 @@ internal static partial class LinuxEmptyObservationExecution
         }
         finally
         {
+            // Custody and account release require a live deadline from the original owner.
+            var cleanupToken = new CancellationToken(canceled: true);
             if (owner is not null)
             {
                 resourceCloser.Close(EvidenceNativeObservationPhase.CleanupBegin, () =>
@@ -112,23 +113,34 @@ internal static partial class LinuxEmptyObservationExecution
             if (failed && !resourceCloser.HasFatalServerFault && worker is not null && owner is not null)
                 workerFailureMarker = CaptureWorkerFailureMarker(owner.RequireControlIdentity,
                     () => worker.Output, cleanupToken);
-            custody = await resourceCloser.JoinCleanupCustodyAsync(custody, takeCustody, cleanupToken)
-                .ConfigureAwait(false);
-            await resourceCloser.CloseWorkspaceResourcesAsync(
-                custody is { } ownedCustody ? () => ownedCustody.CloseAccountsAsync(cleanupToken) : null,
-                accounts is { } ownedAccounts ? () => ownedAccounts.CloseAsync(cleanupToken) : null,
-                worker, custody, workspace).ConfigureAwait(false);
             var clock = TimeProvider.System;
-            var budget = resourceCloser.CloseExecutionResources(clock, owner is null ? null : () =>
+            async Task<(long StartedAt, TimeSpan Remaining)> CloseResourcesAsync()
             {
-                cleanupToken.ThrowIfCancellationRequested();
-                owner.RequireControlIdentity(cleanupToken);
-                return owner.SampleCleanupBudget();
-            }, serverLifetime, job, owner, input, backend);
-            await ReportWorkerFailureAsync(workerFailureMarker,
-                static (text, ct) => Console.Error.WriteLineAsync(text, ct), clock, budget).ConfigureAwait(false);
+                custody = await resourceCloser.JoinCleanupCustodyAsync(custody, takeCustody, cleanupToken)
+                    .ConfigureAwait(false);
+                await resourceCloser.CloseWorkspaceResourcesAsync(
+                    custody is { } ownedCustody ? () => ownedCustody.CloseAccountsAsync(cleanupToken) : null,
+                    accounts is { } ownedAccounts ? () => ownedAccounts.CloseAsync(cleanupToken) : null,
+                    worker, custody, workspace).ConfigureAwait(false);
+                return resourceCloser.CloseExecutionResources(clock, owner is null ? null : () =>
+                {
+                    cleanupToken.ThrowIfCancellationRequested();
+                    owner.RequireControlIdentity(cleanupToken);
+                    return owner.SampleCleanupBudget();
+                }, serverLifetime, job, owner, input, backend);
+            }
+            await ReportAfterCleanupAsync(CloseResourcesAsync(), workerFailureMarker,
+                static (text, ct) => Console.Error.WriteLineAsync(text, ct), clock).ConfigureAwait(false);
         }
         return RequireResult(manifest, failed, resourceCloser.Failed, failures, token);
+    }
+
+    /// <summary>Joins the original resource closes before attempting optional worker diagnostics.</summary>
+    internal static async ValueTask ReportAfterCleanupAsync(Task<(long StartedAt, TimeSpan Remaining)> cleanup,
+        string? marker, Func<ReadOnlyMemory<char>, CancellationToken, Task> writeLine, TimeProvider clock)
+    {
+        var budget = await cleanup.ConfigureAwait(false);
+        await ReportWorkerFailureAsync(marker, writeLine, clock, budget).ConfigureAwait(false);
     }
 
     /// <summary>Returns the original detached data only after cleanup, caller cancellation and run failure checks.</summary>
@@ -167,7 +179,19 @@ internal static partial class LinuxEmptyObservationExecution
         {
             var remaining = RequireFinalClose(clock, budget.StartedAt, budget.Remaining);
             using var diagnostic = new CancellationTokenSource(remaining, clock);
-            await writeLine(marker.AsMemory(), diagnostic.Token).ConfigureAwait(false);
+            var token = diagnostic.Token;
+            // A TextWriter can block before returning a task. Keep that synchronous work off the
+            // execution path and bound the wait by the original diagnostic budget.
+            var write = Task.Run(async () =>
+            {
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    await writeLine(marker.AsMemory(), token).ConfigureAwait(false);
+                }
+                catch (Exception error) when (Recoverable(error)) { }
+            });
+            await write.WaitAsync(token).ConfigureAwait(false);
         }
         catch (Exception error) when (Recoverable(error)) { }
     }
