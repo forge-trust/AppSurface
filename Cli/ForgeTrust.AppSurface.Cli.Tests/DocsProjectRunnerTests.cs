@@ -258,8 +258,22 @@ public sealed class DocsProjectRunnerTests : IDisposable
         ];
         var digest = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(DocsRoot, "/product", routes, concepts, diagnostics, assets);
         var generation = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(assets);
-        return AppSurfaceDocsProjectHandoffDocument.CreateExport(
-            RunId, Instance, DocsRoot, "/product", digest, generation, true, null, routes, concepts, diagnostics, assets, 4096);
+        return new AppSurfaceDocsProjectHandoffDocument(
+            SchemaVersion: AppSurfaceDocsProjectHandoffService.SchemaVersion,
+            Mode: AppSurfaceDocsProjectHandoffService.ExportMode,
+            RunId: RunId,
+            InstanceName: Instance,
+            DocsRootPath: DocsRoot,
+            RouteRootPath: "/product",
+            SnapshotId: digest,
+            AssetGenerationId: generation,
+            ExportEligible: true,
+            Rejection: null,
+            Routes: routes,
+            Concepts: concepts,
+            Diagnostics: diagnostics,
+            Assets: assets,
+            MaxRewrittenFileSizeBytes: 4096);
     }
 
     private string HandoffPath => TestPathUtils.PathUnder(_root.FullName, "handoff.json");

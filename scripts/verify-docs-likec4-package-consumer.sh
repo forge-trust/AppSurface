@@ -196,7 +196,10 @@ import sys
 sys.path.insert(0, sys.argv.pop(1))
 from verify_docs_likec4_package_consumer import verify_generated_output
 
-print(verify_generated_output(*sys.argv[1:]))
+arguments = sys.argv[1:]
+if len(arguments) > 2 and not arguments[2]:
+    arguments[2] = None
+print(verify_generated_output(*arguments))
 PY
 }
 
@@ -263,22 +266,23 @@ dotnet tool install ForgeTrust.AppSurface.Cli \
 
 "$tool_directory/appsurface" --version > "$work_directory/appsurface-version.txt"
 
-python3 - "$consumer_directory/Architecture/razorwire.c4" <<'PY'
+rebuilt_overview_title="Packed consumer rebuilt overview"
+python3 - "$consumer_directory/Architecture/package-consumer.likec4" "$rebuilt_overview_title" <<'PY'
 from pathlib import Path
 import sys
 
 model_path = Path(sys.argv[1])
 source = model_path.read_text(encoding="utf-8")
-before = "RazorWire · How does HTML reach the page?"
-after = "RazorWire · Packed consumer rebuild"
-if before not in source:
+before = "title 'Packaged consumer overview'"
+after = f"title '{sys.argv[2]}'"
+if source.count(before) != 1:
     raise SystemExit("The deterministic LikeC4 fixture title was not found before the explicit CLI rebuild")
 with model_path.open("w", encoding="utf-8", newline="\n") as updated_model:
     updated_model.write(source.replace(before, after, 1))
 PY
 Configuration=Release npm_config_offline=true npm_config_audit=false npm_config_fund=false \
   "$tool_directory/appsurface" docs likec4 build --project "$consumer_project_path"
-explicit_generation_receipt="$(verify_generated_output "$generated_output_root" "$package_version")"
+explicit_generation_receipt="$(verify_generated_output "$generated_output_root" "$package_version" "" "$rebuilt_overview_title")"
 
 normal_generation_hash="${normal_generation_receipt%%$'\t'*}"
 explicit_generation_hash="${explicit_generation_receipt%%$'\t'*}"

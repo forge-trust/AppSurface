@@ -71,7 +71,9 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
             _publishedAssets[(manifestPath, asset.Id)] = asset;
             var payload = JsonSerializer.Serialize(
                 new ViewerPayload(ViewerPayloadSchemaVersion, projectName, viewId), ManifestJson);
-            return new AppSurfaceDocsMarkdownFenceRenderResult(payload, new(asset.Id), []);
+            return new AppSurfaceDocsMarkdownFenceRenderResult(
+                new AppSurfaceDocsMarkdownFenceViewer { Payload = payload, AssetId = asset.Id },
+                []);
         }
         catch (IncompatibleManifestException exception)
         {
@@ -133,7 +135,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
 
     private static AppSurfaceDocsMarkdownFenceRenderResult Error(
         string code, string problem, string cause, string fix) =>
-        new(null, null, [new(code, DocHarvestDiagnosticSeverity.Error, problem, cause, fix)]);
+        new(null, [new(code, DocHarvestDiagnosticSeverity.Error, problem, cause, fix)]);
 
     private static ViewerSnapshot ReadManifest(string manifestPath)
     {

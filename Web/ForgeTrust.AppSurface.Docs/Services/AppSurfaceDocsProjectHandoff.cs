@@ -227,20 +227,22 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
             ? CreateStrictFailureRejection(diagnostics, healthFailed, operation: ExportMode)
             : null;
 
-        return AppSurfaceDocsProjectHandoffDocument.CreateExport(
-            runId: runId,
-            instanceName: runtime.Name,
-            docsRootPath: runtime.DocsUrlBuilder.CurrentDocsRootPath,
-            routeRootPath: runtime.DocsUrlBuilder.RouteRootPath,
-            snapshotId: snapshotId,
-            assetGenerationId: generationId,
-            exportEligible: !strictFailure,
-            rejection: rejection,
-            routes: routes,
-            concepts: concepts,
-            diagnostics: diagnostics,
-            assets: assets,
-            maxRewrittenFileSizeBytes: checked((int)(runtime.Options.Versioning?.MaxRewrittenFileSizeBytes
+        return new AppSurfaceDocsProjectHandoffDocument(
+            SchemaVersion: SchemaVersion,
+            Mode: ExportMode,
+            RunId: runId,
+            InstanceName: runtime.Name,
+            DocsRootPath: runtime.DocsUrlBuilder.CurrentDocsRootPath,
+            RouteRootPath: runtime.DocsUrlBuilder.RouteRootPath,
+            SnapshotId: snapshotId,
+            AssetGenerationId: generationId,
+            ExportEligible: !strictFailure,
+            Rejection: rejection,
+            Routes: routes,
+            Concepts: concepts,
+            Diagnostics: diagnostics,
+            Assets: assets,
+            MaxRewrittenFileSizeBytes: checked((int)(runtime.Options.Versioning?.MaxRewrittenFileSizeBytes
                 ?? AppSurfaceDocsVersioningOptions.DefaultMaxRewrittenFileSizeBytes)));
     }
 
@@ -517,6 +519,8 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
     }
 }
 
+/// <summary>Defines the version-one private receipt for project-backed Docs preview and export.</summary>
+/// <remarks>Full export receipts carry the pinned snapshot fields. Preview and export preflight failures use the factories that omit those fields.</remarks>
 internal sealed record AppSurfaceDocsProjectHandoffDocument(
     int SchemaVersion,
     string Mode,
@@ -562,39 +566,6 @@ internal sealed record AppSurfaceDocsProjectHandoffDocument(
             Diagnostics: null,
             Assets: null,
             MaxRewrittenFileSizeBytes: null);
-    }
-
-    internal static AppSurfaceDocsProjectHandoffDocument CreateExport(
-        string runId,
-        string instanceName,
-        string docsRootPath,
-        string routeRootPath,
-        string snapshotId,
-        string assetGenerationId,
-        bool exportEligible,
-        string? rejection,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffRoute> routes,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffConcept> concepts,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffAsset> assets,
-        int maxRewrittenFileSizeBytes)
-    {
-        return new AppSurfaceDocsProjectHandoffDocument(
-            SchemaVersion: AppSurfaceDocsProjectHandoffService.SchemaVersion,
-            Mode: AppSurfaceDocsProjectHandoffService.ExportMode,
-            RunId: runId,
-            InstanceName: instanceName,
-            DocsRootPath: docsRootPath,
-            RouteRootPath: routeRootPath,
-            SnapshotId: snapshotId,
-            AssetGenerationId: assetGenerationId,
-            ExportEligible: exportEligible,
-            Rejection: rejection,
-            Routes: routes,
-            Concepts: concepts,
-            Diagnostics: diagnostics,
-            Assets: assets,
-            MaxRewrittenFileSizeBytes: maxRewrittenFileSizeBytes);
     }
 
     internal static AppSurfaceDocsProjectHandoffDocument CreateExportFailure(

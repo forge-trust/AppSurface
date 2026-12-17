@@ -3157,7 +3157,13 @@ public class AppSurfaceDocsViewsTests
             ],
             [],
             "Calculator Process Name",
-            IntroHtml: "<section class=\"doc-namespace-intro\"><p><a href=\"/docs/guides/intro\">Intro text.</a></p></section>",
+            IntroHtml: """
+                <section class="doc-namespace-intro">
+                    <p><a href="/docs/guides/intro">Intro text.</a></p>
+                    <div data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1" data-appsurfacedocs-fence-payload="{}"></div>
+                    <script type="module" src="/docs/_fence-assets/testviz/module-v1.js" data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1"></script>
+                </section>
+                """,
             EntryPoints:
             [
                 new DocNamespaceEntryPoint { Label = "Process", Target = groupAnchor },
@@ -3193,6 +3199,8 @@ public class AppSurfaceDocsViewsTests
             html.IndexOf("doc-namespace-groups", StringComparison.Ordinal)
             < html.IndexOf("doc-namespace-intro", StringComparison.Ordinal));
         Assert.Equal("/mounted/docs/guides/intro", document.QuerySelector(".doc-namespace-intro a")?.GetAttribute("href"));
+        var introModule = Assert.Single(document.QuerySelectorAll(".doc-namespace-intro script[type='module']"));
+        Assert.Equal("/mounted/docs/_fence-assets/testviz/module-v1.js", introModule.GetAttribute("src"));
         Assert.True(
             html.IndexOf("doc-namespace-intro", StringComparison.Ordinal)
             < html.IndexOf("doc-namespace-entry-points", StringComparison.Ordinal));

@@ -26,7 +26,7 @@ public interface IAppSurfaceDocsMarkdownFenceProvider
 
     /// <summary>Validates one authored fence and produces its passive mount payload and module asset reference.</summary>
     /// <param name="context">The directive operands and server-resolved source and Docs instance context.</param>
-    /// <returns>A render result. A result without both a payload and module asset remains a readable caption without a mount.</returns>
+    /// <returns>A render result. A result without a viewer remains a readable caption.</returns>
     AppSurfaceDocsMarkdownFenceRenderResult Render(AppSurfaceDocsMarkdownFenceContext context);
 
     /// <summary>Opens an asset previously referenced by a valid render result for the selected Docs instance.</summary>
@@ -84,18 +84,25 @@ public sealed record AppSurfaceDocsMarkdownFenceInstanceContext(
     string DocsRootPath,
     string RouteRootPath);
 
-/// <summary>Contains the provider-owned payload and module asset reference for a valid fence.</summary>
-/// <param name="Payload">Opaque text passed to the provider's browser module without interpretation by Docs.</param>
-/// <param name="ModuleAsset">The module-script asset that consumes the payload.</param>
+/// <summary>Contains the optional viewer and source diagnostics for a fence.</summary>
+/// <param name="Viewer">The viewer to mount, or <see langword="null"/> to render only the caption.</param>
 /// <param name="Diagnostics">Source diagnostics produced while validating or resolving the fence.</param>
 public sealed record AppSurfaceDocsMarkdownFenceRenderResult(
-    string? Payload,
-    AppSurfaceDocsMarkdownFenceAssetReference? ModuleAsset,
+    AppSurfaceDocsMarkdownFenceViewer? Viewer,
     IReadOnlyList<AppSurfaceDocsMarkdownFenceDiagnostic> Diagnostics);
 
-/// <summary>Names a provider-owned browser module served through the selected Docs instance.</summary>
-/// <param name="AssetId">An opaque, route-safe identifier checked by the provider against its instance asset set.</param>
-public sealed record AppSurfaceDocsMarkdownFenceAssetReference(string AssetId);
+/// <summary>Groups the payload and provider-owned browser module for a trusted viewer mount.</summary>
+public sealed record AppSurfaceDocsMarkdownFenceViewer
+{
+    /// <summary>Gets the opaque text passed to the browser module, limited to 1,048,576 characters.</summary>
+    public required string Payload { get; init; }
+
+    /// <summary>
+    /// Gets the 1–128 character ASCII module identifier (letters, digits, hyphens, or underscores)
+    /// checked against the provider's instance asset set.
+    /// </summary>
+    public required string AssetId { get; init; }
+}
 
 /// <summary>Identifies a module asset emitted by one harvested documentation page.</summary>
 /// <param name="ProviderId">The stable route-safe provider identifier.</param>

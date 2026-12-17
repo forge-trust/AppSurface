@@ -30,8 +30,8 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
 
         var result = Render(provider);
         Assert.Empty(result.Diagnostics);
-        Assert.Equal(assetId, result.ModuleAsset?.AssetId);
-        var payload = Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(result.Payload)));
+        Assert.Equal(assetId, result.Viewer?.AssetId);
+        var payload = Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(result.Viewer?.Payload)));
         Assert.Equal(3, payload.Count);
         Assert.Equal(1, payload["schemaVersion"]?.GetValue<int>());
         Assert.Equal("model", payload["projectName"]?.GetValue<string>());
@@ -61,8 +61,8 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
         var internalInstance = new AppSurfaceDocsMarkdownFenceInstanceContext("internal", "/staff", "/staff");
 
         Assert.Empty(services.GetServices<IAppSurfaceDocsMarkdownFenceProvider>());
-        Assert.Equal("public-viewer", Render(provider, instance: publicInstance).ModuleAsset?.AssetId);
-        Assert.Equal("internal-viewer", Render(provider, instance: internalInstance).ModuleAsset?.AssetId);
+        Assert.Equal("public-viewer", Render(provider, instance: publicInstance).Viewer?.AssetId);
+        Assert.Equal("internal-viewer", Render(provider, instance: internalInstance).Viewer?.AssetId);
         Assert.Null(await provider.GetAssetAsync(publicInstance, "internal-viewer", CancellationToken.None));
         Assert.Null(await provider.GetAssetAsync(internalInstance, "public-viewer", CancellationToken.None));
     }
@@ -126,11 +126,11 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
         var path = WriteManifest("public", "old-viewer", "export const source = 'old';");
         using var services = CreateDefaultServices(path);
         var provider = services.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
-        Assert.Equal("old-viewer", Render(provider).ModuleAsset?.AssetId);
+        Assert.Equal("old-viewer", Render(provider).Viewer?.AssetId);
 
         WriteManifest("public", "new-viewer", "export const source = 'new';");
         File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
-        Assert.Equal("new-viewer", Render(provider).ModuleAsset?.AssetId);
+        Assert.Equal("new-viewer", Render(provider).Viewer?.AssetId);
         var previous = await provider.GetAssetAsync(DefaultInstance, "old-viewer", CancellationToken.None);
         Assert.NotNull(previous);
         await previous.Content.DisposeAsync();
@@ -264,8 +264,7 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
 
     private static void AssertDiagnostic(AppSurfaceDocsMarkdownFenceRenderResult result, string code)
     {
-        Assert.Null(result.ModuleAsset);
-        Assert.Null(result.Payload);
+        Assert.Null(result.Viewer);
         var diagnostic = Assert.Single(result.Diagnostics);
         Assert.Equal(code, diagnostic.Code);
         Assert.Equal(DocHarvestDiagnosticSeverity.Error, diagnostic.Severity);

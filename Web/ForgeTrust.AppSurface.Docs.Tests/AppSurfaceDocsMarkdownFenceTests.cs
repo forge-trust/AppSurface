@@ -527,35 +527,37 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         var missing = Render(_ => null);
         Assert.Equal("appsurfacedocs.markdown_fence.fixture.provider_returned_null", Assert.Single(missing.Diagnostics).Code);
 
-        var payloadOnly = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult("payload", null, []));
-        Assert.Equal("appsurfacedocs.markdown_fence.fixture.incomplete_render_result", Assert.Single(payloadOnly.Diagnostics).Code);
-
-        var assetOnly = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
-            null,
-            new AppSurfaceDocsMarkdownFenceAssetReference("module"),
+        var nullPayload = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = null!, AssetId = "module" },
             []));
-        Assert.Equal("appsurfacedocs.markdown_fence.fixture.incomplete_render_result", Assert.Single(assetOnly.Diagnostics).Code);
+        var nullPayloadDiagnostic = Assert.Single(nullPayload.Diagnostics);
+        Assert.Equal("appsurfacedocs.markdown_fence.fixture.invalid_mount_data", nullPayloadDiagnostic.Code);
+        Assert.Contains("Guide.md', line 1", nullPayloadDiagnostic.Problem, StringComparison.Ordinal);
+        Assert.Empty(nullPayload.Mounts);
 
-        var emptyCaption = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(null, null, []));
+        var invalidAsset = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "../module" },
+            []));
+        Assert.Equal("appsurfacedocs.markdown_fence.fixture.invalid_mount_data", Assert.Single(invalidAsset.Diagnostics).Code);
+        Assert.Empty(invalidAsset.Mounts);
+
+        var emptyCaption = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(null, []));
         Assert.Empty(emptyCaption.Diagnostics);
         Assert.Empty(emptyCaption.Mounts);
 
         var noDiagnostics = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
-            "payload",
-            new AppSurfaceDocsMarkdownFenceAssetReference("module"),
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
             null!));
         Assert.Empty(noDiagnostics.Diagnostics);
         Assert.Single(noDiagnostics.Mounts);
 
         var nullDiagnostic = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
-            "payload",
-            new AppSurfaceDocsMarkdownFenceAssetReference("module"),
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
             [null!]));
         Assert.Equal("appsurfacedocs.markdown_fence.fixture.null_diagnostic", Assert.Single(nullDiagnostic.Diagnostics).Code);
 
         var normalizedDiagnostic = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
-            "payload",
-            new AppSurfaceDocsMarkdownFenceAssetReference("module"),
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
             [
                 new AppSurfaceDocsMarkdownFenceDiagnostic(
                     "Legacy Code!",
@@ -585,8 +587,7 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
             normalizedDiagnostic.Diagnostics.Select(diagnostic => diagnostic.Code));
 
         var oversizedPayload = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
-            new string('x', 1_048_577),
-            new AppSurfaceDocsMarkdownFenceAssetReference("module"),
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = new string('x', 1_048_577), AssetId = "module" },
             []));
         Assert.Equal("appsurfacedocs.markdown_fence.fixture.invalid_mount_data", Assert.Single(oversizedPayload.Diagnostics).Code);
 
@@ -605,8 +606,7 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
             "fixture",
             ["fixture"],
             _ => new AppSurfaceDocsMarkdownFenceRenderResult(
-                "payload",
-                new AppSurfaceDocsMarkdownFenceAssetReference("module"),
+                new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
                 []));
         var providerSet = CreateProviderSet([provider]);
         var deeplyNested = string.Join(
@@ -695,7 +695,9 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
             {
                 renderCount++;
                 sourceLine = context.SourceLine;
-                return new AppSurfaceDocsMarkdownFenceRenderResult("payload", new AppSurfaceDocsMarkdownFenceAssetReference("module"), []);
+                return new AppSurfaceDocsMarkdownFenceRenderResult(
+                    new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
+                    []);
             });
         var providerSet = CreateProviderSet([provider]);
         const string markdown = "~~~~md\r\n:::fixture example\r\n:::\r\n```\r\n:::fixture still-example\r\n:::\r\n~~~\r\n~~~~~\r\n   :::fixture actual\r\ncaption\r\n   :::\r\n";
@@ -741,8 +743,7 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
             {
                 renderedContext = context;
                 return new AppSurfaceDocsMarkdownFenceRenderResult(
-                    "payload",
-                    new AppSurfaceDocsMarkdownFenceAssetReference("module"),
+                    new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
                     []);
             });
         var providerSet = CreateProviderSet([provider]);
@@ -901,8 +902,7 @@ internal sealed class AppSurfaceDocsTestMarkdownFenceProvider : IAppSurfaceDocsM
         RenderCount++;
         LastContext = context;
         return new AppSurfaceDocsMarkdownFenceRenderResult(
-            Payload,
-            new AppSurfaceDocsMarkdownFenceAssetReference(AssetId),
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = Payload, AssetId = AssetId },
             []);
     }
 
@@ -935,8 +935,7 @@ internal sealed class AppSurfaceDocsTestSecondMarkdownFenceProvider : IAppSurfac
     {
         RenderCount++;
         return new AppSurfaceDocsMarkdownFenceRenderResult(
-            "{\"chart\":true}",
-            new AppSurfaceDocsMarkdownFenceAssetReference("chart-v1"),
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = "{\"chart\":true}", AssetId = "chart-v1" },
             []);
     }
 

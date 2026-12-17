@@ -230,7 +230,7 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                 "provider_returned_null",
                 "The Markdown fence provider returned no render result.",
                 "The provider did not return the required result object.",
-                "Return a render result with either a valid payload and module asset or a source diagnostic.")]);
+                "Return a render result with a valid viewer or a source diagnostic.")]);
         }
 
         var diagnostics = new List<DocHarvestDiagnostic>();
@@ -239,25 +239,13 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
             diagnostics.Add(ToHarvestDiagnostic(provider, context.SourcePath, context.SourceLine, diagnostic));
         }
 
-        if (renderResult.Payload is null || renderResult.ModuleAsset is null)
+        if (renderResult.Viewer is not { } viewer)
         {
-            if (renderResult.Payload is not null || renderResult.ModuleAsset is not null)
-            {
-                diagnostics.Add(CreateProtocolDiagnostic(
-                    provider,
-                    context.SourcePath,
-                    context.SourceLine,
-                    "incomplete_render_result",
-                    "The Markdown fence provider returned only part of a viewer mount.",
-                    "A trusted mount requires both an opaque payload and a module asset reference.",
-                    "Return both values for a mount or return neither value when the fence should remain a caption."));
-            }
-
             return (null, diagnostics);
         }
 
-        if (renderResult.Payload.Length > MaximumPayloadLength
-            || !DocFenceModule.IsAssetId(renderResult.ModuleAsset.AssetId))
+        if (viewer.Payload is null || viewer.Payload.Length > MaximumPayloadLength
+            || !DocFenceModule.IsAssetId(viewer.AssetId))
         {
             diagnostics.Add(CreateProtocolDiagnostic(
                 provider,
@@ -265,18 +253,18 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                 context.SourceLine,
                 "invalid_mount_data",
                 "The Markdown fence provider returned mount data that cannot be safely published.",
-                "The payload exceeded its size bound or the asset identifier was not route-safe.",
-                "Return a payload of at most 1 MiB and an asset ID containing only ASCII letters, digits, hyphens, or underscores."));
+                "The payload was null or exceeded its size bound, or the asset identifier was not route-safe.",
+                "Return a non-null payload of at most 1,048,576 characters and a 1–128 character asset ID containing only ASCII letters, digits, hyphens, or underscores."));
             return (null, diagnostics);
         }
 
-        var assetId = renderResult.ModuleAsset.AssetId;
+        var assetId = viewer.AssetId;
         var mount = new AppSurfaceDocsMarkdownFenceMount(
             Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant(),
             provider.Id,
             assetId,
             _docsUrlBuilder.BuildMarkdownFenceAssetUrl(provider.Id, assetId),
-            renderResult.Payload);
+            viewer.Payload);
         return (mount, diagnostics);
     }
 

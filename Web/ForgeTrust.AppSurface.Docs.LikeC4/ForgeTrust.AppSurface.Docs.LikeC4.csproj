@@ -43,4 +43,7 @@
       <TfmSpecificPackageFile Include="$(_AppSurfaceDocsLikeC4TasksOutputDirectory)/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.deps.json" PackagePath="buildTransitive/tasks/" />
     </ItemGroup>
   </Target>
+
+  <!-- Return the same evaluated version used by the assembly metadata above. -->
+  <Target Name="GetAppSurfaceDocsLikeC4PackageVersion" Returns="$(PackageVersion)" />
 </Project>

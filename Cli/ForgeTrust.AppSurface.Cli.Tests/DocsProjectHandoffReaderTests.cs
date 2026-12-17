@@ -362,8 +362,22 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         diagnostics ??= [];
         var snapshot = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId("/docs", "/docs", routes, concepts, diagnostics, assets);
         var generation = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(assets);
-        return AppSurfaceDocsProjectHandoffDocument.CreateExport(
-            "run", "default", "/docs", "/docs", snapshot, generation, true, null, routes, concepts, diagnostics, assets, 4096);
+        return new AppSurfaceDocsProjectHandoffDocument(
+            SchemaVersion: AppSurfaceDocsProjectHandoffService.SchemaVersion,
+            Mode: AppSurfaceDocsProjectHandoffService.ExportMode,
+            RunId: "run",
+            InstanceName: "default",
+            DocsRootPath: "/docs",
+            RouteRootPath: "/docs",
+            SnapshotId: snapshot,
+            AssetGenerationId: generation,
+            ExportEligible: true,
+            Rejection: null,
+            Routes: routes,
+            Concepts: concepts,
+            Diagnostics: diagnostics,
+            Assets: assets,
+            MaxRewrittenFileSizeBytes: 4096);
     }
 
     private sealed class HostProcess(string handoffPath) : IAppSurfaceDocsProjectHostProcess

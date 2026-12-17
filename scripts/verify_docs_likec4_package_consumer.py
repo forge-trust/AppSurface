@@ -32,6 +32,7 @@ def _verify_generated_root(
     root: pathlib.Path,
     expected_version: str,
     use_generation_directory: bool,
+    expected_overview_title: str | None = None,
 ) -> tuple[str, int, str]:
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
@@ -77,6 +78,16 @@ def _verify_generated_root(
     required_views = {"index", "sidebar", "counter", "chat", "package_overview", "package_deployment"}
     if not required_views.issubset(view_ids):
         raise SystemExit(f"The LikeC4 manifest is missing configured pilot or extension views: {sorted(required_views - view_ids)}")
+    if expected_overview_title is not None:
+        overview = next(
+            (view for view in views if isinstance(view, dict) and view.get("id") == "package_overview"),
+            None,
+        )
+        if overview is None or overview.get("title") != expected_overview_title:
+            raise SystemExit(
+                f"The LikeC4 package_overview title does not match the rebuilt fixture title "
+                f"{expected_overview_title!r}: {manifest_path}"
+            )
     digest = hashlib.sha256()
     digest.update(manifest_bytes)
     bundles = []
@@ -103,11 +114,17 @@ def verify_generated_output(
     output_root: str | pathlib.Path,
     expected_version: str,
     published_root: str | pathlib.Path | None = None,
+    expected_overview_title: str | None = None,
 ) -> str:
     """Validate a generated manifest and return its tab-delimited proof receipt."""
     output_path = pathlib.Path(output_root).resolve()
     published_path = pathlib.Path(published_root).resolve() if published_root is not None else None
-    current = _verify_generated_root(output_path, expected_version, use_generation_directory=True)
+    current = _verify_generated_root(
+        output_path,
+        expected_version,
+        use_generation_directory=True,
+        expected_overview_title=expected_overview_title,
+    )
     if published_path is not None:
         published_matches = []
         published_errors = []

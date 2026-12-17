@@ -118,7 +118,8 @@ public sealed class AppSurfaceDocsMarkdownFenceAssetEndpointTests : IDisposable
         A.CallTo(() => provider.Id).Returns(ProviderId);
         A.CallTo(() => provider.Directives).Returns([ProviderId]);
         A.CallTo(() => provider.Render(A<AppSurfaceDocsMarkdownFenceContext>._))
-            .Returns(new AppSurfaceDocsMarkdownFenceRenderResult("{}", new AppSurfaceDocsMarkdownFenceAssetReference(AssetId), []));
+            .Returns(new AppSurfaceDocsMarkdownFenceRenderResult(
+                new AppSurfaceDocsMarkdownFenceViewer { Payload = "{}", AssetId = AssetId }, []));
 
         var options = new AppSurfaceDocsOptions
         {

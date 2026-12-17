@@ -37,7 +37,10 @@ def write_generated_output(root: Path) -> dict[str, object]:
         "projects": [
             {
                 "name": "razorwire",
-                "views": [{"id": view_id} for view_id in REQUIRED_VIEW_IDS],
+                "views": [
+                    {"id": view_id, "title": "Packaged consumer overview" if view_id == "package_overview" else view_id}
+                    for view_id in REQUIRED_VIEW_IDS
+                ],
             }
         ],
     }
@@ -79,6 +82,47 @@ def write_static_export(root: Path, prefix: str, viewer_prefix: str | None = Non
 
 
 class GeneratedManifestTests(unittest.TestCase):
+    def test_rebuilt_overview_title_is_verified_in_the_manifest(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-rebuilt-title-") as directory:
+            output_root = Path(directory)
+            manifest = write_generated_output(output_root)
+            normal_receipt = verifier.verify_generated_output(output_root, PRERELEASE_VERSION)
+            views = manifest["projects"][0]["views"]
+            overview = next(view for view in views if view["id"] == "package_overview")
+            overview["title"] = "Packed consumer rebuilt overview"
+            (output_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            rebuilt_receipt = verifier.verify_generated_output(
+                output_root,
+                PRERELEASE_VERSION,
+                expected_overview_title="Packed consumer rebuilt overview",
+            )
+
+            self.assertNotEqual(normal_receipt.split("\t")[0], rebuilt_receipt.split("\t")[0])
+
+    def test_rejects_rebuilt_title_missing_from_overview(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-stale-title-") as directory:
+            output_root = Path(directory)
+            manifest = write_generated_output(output_root)
+            views = manifest["projects"][0]["views"]
+            overview = next(view for view in views if view["id"] == "package_overview")
+            other_view = next(view for view in views if view["id"] == "package_deployment")
+            other_view["title"] = "Packed consumer rebuilt overview"
+
+            for title in ("Packaged consumer overview", None):
+                with self.subTest(title=title):
+                    if title is None:
+                        overview.pop("title", None)
+                    else:
+                        overview["title"] = title
+                    (output_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "package_overview title does not match"):
+                        verifier.verify_generated_output(
+                            output_root,
+                            PRERELEASE_VERSION,
+                            expected_overview_title="Packed consumer rebuilt overview",
+                        )
+
     def test_valid_output_matches_published_asset_and_returns_receipt(self):
         with tempfile.TemporaryDirectory(prefix="likec4-generated-") as directory:
             output_root = Path(directory) / "generated-output"

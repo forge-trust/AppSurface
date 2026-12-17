@@ -832,9 +832,11 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceContext context)
         {
             return new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceRenderResult(
-                "{\"fixture\":true}",
-                new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetReference(
-                    _assetIdFromArguments ? context.Arguments : assetId),
+                new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceViewer
+                {
+                    Payload = "{\"fixture\":true}",
+                    AssetId = _assetIdFromArguments ? context.Arguments : assetId
+                },
                 _diagnostics);
         }
 

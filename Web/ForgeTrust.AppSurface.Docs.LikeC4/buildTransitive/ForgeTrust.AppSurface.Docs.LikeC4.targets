@@ -15,6 +15,7 @@
     <_AppSurfaceDocsLikeC4AssetsDirectory Condition="'$(_AppSurfaceDocsLikeC4AssetsDirectory)' == '' and Exists('$(_AppSurfaceDocsLikeC4AssetsSource)/package-lock.json')">$(_AppSurfaceDocsLikeC4AssetsSource)</_AppSurfaceDocsLikeC4AssetsDirectory>
 
     <_AppSurfaceDocsLikeC4TaskAssemblyPackage>$(MSBuildThisFileDirectory)tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll</_AppSurfaceDocsLikeC4TaskAssemblyPackage>
+    <_AppSurfaceDocsLikeC4ProjectSource>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', 'ForgeTrust.AppSurface.Docs.LikeC4.csproj'))</_AppSurfaceDocsLikeC4ProjectSource>
     <_AppSurfaceDocsLikeC4TaskProjectSource>$(MSBuildThisFileDirectory)../Tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.csproj</_AppSurfaceDocsLikeC4TaskProjectSource>
     <_AppSurfaceDocsLikeC4TaskProjectName>ForgeTrust.AppSurface.Docs.LikeC4.Tasks</_AppSurfaceDocsLikeC4TaskProjectName>
     <_AppSurfaceDocsLikeC4TaskAssemblySource>$(MSBuildThisFileDirectory)../Tasks/bin/$(Configuration)/net10.0/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll</_AppSurfaceDocsLikeC4TaskAssemblySource>
@@ -27,6 +28,26 @@
 
   <UsingTask TaskName="ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task"
              AssemblyFile="$(_AppSurfaceDocsLikeC4TaskAssembly)" />
+
+  <Target Name="_ResolveAppSurfaceDocsLikeC4IntegrationVersion"
+          DependsOnTargets="ResolveProjectReferences"
+          Condition="'$(_AppSurfaceDocsLikeC4PackageRoot)' == ''">
+    <!-- Evaluate the integration with the same reference properties used to build it. -->
+    <ItemGroup>
+      <_AppSurfaceDocsLikeC4ProjectReference Include="@(_MSBuildProjectReferenceExistent)"
+          Condition="'%(_MSBuildProjectReferenceExistent.FullPath)' == '$(_AppSurfaceDocsLikeC4ProjectSource)'" />
+    </ItemGroup>
+    <Error Condition="'@(_AppSurfaceDocsLikeC4ProjectReference)' == ''"
+           Text="ASLC4B008: The LikeC4 integration project reference could not be resolved. Fix: Reference ForgeTrust.AppSurface.Docs.LikeC4.csproj when importing its source targets." />
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4ProjectReference)"
+             Targets="GetAppSurfaceDocsLikeC4PackageVersion"
+             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.SetConfiguration);%(_AppSurfaceDocsLikeC4ProjectReference.SetPlatform);%(_AppSurfaceDocsLikeC4ProjectReference.SetTargetFramework)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+      <Output TaskParameter="TargetOutputs" PropertyName="_AppSurfaceDocsLikeC4IntegrationVersion" />
+    </MSBuild>
+    <Error Condition="'$(_AppSurfaceDocsLikeC4IntegrationVersion)' == ''"
+           Text="ASLC4B009: The LikeC4 integration package version could not be resolved. Fix: Set PackageVersion on the integration project." />
+  </Target>
 
   <Target Name="_BuildAppSurfaceDocsLikeC4TaskAssembly"
           Condition="'$(AppSurfaceDocsLikeC4Enabled)' == 'true'
@@ -44,7 +65,7 @@
   </Target>
 
   <Target Name="BuildAppSurfaceDocsLikeC4"
-          DependsOnTargets="ResolveProjectReferences;_BuildAppSurfaceDocsLikeC4TaskAssembly"
+          DependsOnTargets="ResolveProjectReferences;_ResolveAppSurfaceDocsLikeC4IntegrationVersion;_BuildAppSurfaceDocsLikeC4TaskAssembly"
           AfterTargets="ResolveProjectReferences"
           BeforeTargets="AssignTargetPaths;PrepareResources;Compile"
           Condition="'$(AppSurfaceDocsLikeC4Enabled)' == 'true'
@@ -59,7 +80,6 @@
 
     <PropertyGroup>
       <AppSurfaceDocsLikeC4OutputRoot Condition="'$(AppSurfaceDocsLikeC4OutputRoot)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'appsurface-docs', 'likec4'))</AppSurfaceDocsLikeC4OutputRoot>
-      <_AppSurfaceDocsLikeC4IntegrationVersion Condition="'$(_AppSurfaceDocsLikeC4IntegrationVersion)' == ''">$(PackageVersion)</_AppSurfaceDocsLikeC4IntegrationVersion>
     </PropertyGroup>
 
     <ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task
