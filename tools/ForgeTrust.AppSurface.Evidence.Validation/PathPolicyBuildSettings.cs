@@ -101,6 +101,12 @@ internal readonly record struct PathPolicyBuildSettings(
         ["msbuild", project, "-nologo", .. PropertyArguments(CaptureProperties()),
             "-getProperty:TargetFramework,TargetFrameworks", "-getItem:Compile,ProjectReference", "-getResultOutputFile:" + output];
 
+    /// <summary>Restores an owner or traversal without compiling, so ordering can account for newly visible references.</summary>
+    /// <param name="input">Absolute project or restore driver path. Individual projects retain automatic response files.</param>
+    /// <returns>Restore arguments with the same global properties as capture. Package fixtures add their isolated feed.</returns>
+    internal List<string> RestoreArguments(string input) =>
+        ["msbuild", input, "-nologo", "-v:q", "-t:Restore", .. PropertyArguments(CaptureProperties())];
+
     /// <summary>Requests a normal Build with the compiler inputs needed for semantic analysis.</summary>
     /// <param name="input">Absolute SDK project, traversal driver or file-based entry path.</param>
     /// <returns>Mutable arguments for adding the capture transport or isolated fixture feed.</returns>

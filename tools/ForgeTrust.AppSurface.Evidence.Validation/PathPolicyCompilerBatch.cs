@@ -22,17 +22,36 @@ internal static partial class PathPolicyCompilation
     {
         var eligible = selected.ToHashSet();
         var owners = selected.Union(fallback).ToArray();
-        bool replan;
-        do
+        var firstPass = true;
+        while (true)
         {
-            replan = false;
+            if (!firstPass)
+                graph = await EvaluateProjectsAsync(workspace, graph.Projects.Keys.ToArray(), cancellationToken)
+                    .ConfigureAwait(false);
+
             var pending = owners.Where(key => !workspace.IsCaptured(key)).ToArray();
             var plan = PlanProjectCaptures(pending, graph, cancellationToken);
+            var candidates = plan.BatchCandidates.Where(eligible.Contains).ToArray();
+            var batches = SelectCompatibleBatches(workspace, candidates, graph, cancellationToken).ToArray();
+
+            // One traversal already restores all its owners before building. With separate builds
+            // a later restore can reveal a parent after an earlier child has written into obj.
+            if (firstPass)
+            {
+                firstPass = false;
+                var singleBatch = batches.Length == 1 && batches[0].Projects.Length == pending.Length;
+                if (pending.Length > 1 && !singleBatch && FindProjectOverlaps(graph.Projects.Keys).Nested.Count > 0)
+                {
+                    await RestoreForOrderingAsync(workspace, pending, batches, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+            }
+
             foreach (var key in plan.IndividualFirst)
                 await workspace.GetOrLoadAsync(key, cancellationToken).ConfigureAwait(false);
 
-            var candidates = plan.BatchCandidates.Where(eligible.Contains).ToArray();
-            foreach (var (settings, group) in SelectCompatibleBatches(workspace, candidates, graph, cancellationToken))
+            var replan = false;
+            foreach (var (settings, group) in batches)
             {
                 var decision = await LoadProjectBatchAsync(workspace, settings, group, graph, cancellationToken)
                     .ConfigureAwait(false);
@@ -43,12 +62,12 @@ internal static partial class PathPolicyCompilation
                 var individual = decision.OwnersToIsolate.ToHashSet(PathComparer);
                 if (eligible.RemoveWhere(key => individual.Contains(key.ProjectPath)) == 0)
                     throw new InvalidOperationException("The restored batch did not identify any eligible owners to reschedule.");
-                graph = await EvaluateProjectsAsync(workspace, graph.Projects.Keys.ToArray(), cancellationToken)
-                    .ConfigureAwait(false);
                 replan = true;
                 break;
             }
-        } while (replan);
+            if (!replan)
+                return;
+        }
     }
 
     /// <summary>Orders captures whose default source globs could pick up a nested project's generated attributes.</summary>
@@ -62,22 +81,7 @@ internal static partial class PathPolicyCompilation
             var owners = selections.Select(item => item.ProjectPath).ToArray();
             var projects = graph.FindDependencies(owners, cancellationToken);
             projects.UnionWith(owners);
-            var byDirectory = projects.ToLookup(project => Path.GetDirectoryName(project)!, PathComparer);
-            var enclosing = new HashSet<string>(PathComparer);
-            var nested = new HashSet<string>(PathComparer);
-            foreach (var project in projects)
-            {
-                var directory = Path.GetDirectoryName(project)!;
-                while (Path.GetDirectoryName(directory) is { } parent)
-                {
-                    if (byDirectory.Contains(parent))
-                    {
-                        enclosing.UnionWith(byDirectory[parent]);
-                        nested.Add(project);
-                    }
-                    directory = parent;
-                }
-            }
+            var (enclosing, nested) = FindProjectOverlaps(projects);
             if (enclosing.Count == 0)
                 break;
 
@@ -97,6 +101,57 @@ internal static partial class PathPolicyCompilation
         }
 
         return new(individualFirst, selections);
+    }
+
+    private static (HashSet<string> Enclosing, HashSet<string> Nested) FindProjectOverlaps(IEnumerable<string> projects)
+    {
+        var byDirectory = projects.ToLookup(project => Path.GetDirectoryName(project)!, PathComparer);
+        var enclosing = new HashSet<string>(PathComparer);
+        var nested = new HashSet<string>(PathComparer);
+        foreach (var directory in byDirectory)
+        {
+            var parent = Path.GetDirectoryName(directory.Key);
+            while (parent is not null)
+            {
+                if (byDirectory.Contains(parent))
+                {
+                    enclosing.UnionWith(byDirectory[parent]);
+                    nested.UnionWith(directory);
+                }
+                parent = Path.GetDirectoryName(parent);
+            }
+        }
+        return (enclosing, nested);
+    }
+
+    /// <summary>Exposes restore-dependent references across all pending builds before any of them can write compiler outputs.</summary>
+    private static async Task RestoreForOrderingAsync(CompilerWorkspace workspace, ProjectCaptureKey[] pending,
+        (PathPolicyBuildSettings Settings, ProjectCaptureKey[] Projects)[] batches, CancellationToken cancellationToken)
+    {
+        foreach (var (settings, group) in batches)
+        {
+            var driver = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N") + ".proj");
+            await File.WriteAllTextAsync(driver, CreateRestoreTraversal(group).ToString(), cancellationToken);
+            await RestoreAsync(settings.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
+        }
+
+        // Preserve response files, package feeds and framework selection for individual owners.
+        foreach (var key in pending.Except(batches.SelectMany(batch => batch.Projects)))
+        {
+            var owner = workspace.OwnerFor(key);
+            var settings = PathPolicyBuildSettings.ForCapture(key.ProjectPath, owner.EntryPath, workspace.Configuration, key.TargetFramework);
+            var arguments = settings.RestoreArguments(key.ProjectPath);
+            await workspace.AddFixtureArgumentsAsync(owner.EntryPath, arguments, cancellationToken).ConfigureAwait(false);
+            await RestoreAsync(arguments, owner.ToString()).ConfigureAwait(false);
+        }
+
+        async Task RestoreAsync(List<string> arguments, string subject)
+        {
+            var stage = new SdkStage(StageName("restore", Guid.NewGuid().ToString("N")), CompilationTimeout,
+                "SDK restore for compiler ordering", subject);
+            var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
+            await RunSdkAsync(stage, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Runs one traversal and records only the compiler responses admitted by the restored graph.</summary>
@@ -165,6 +220,13 @@ internal static partial class PathPolicyCompilation
         }
     }
 
+    // Both the restore-only pass and the compiler driver must give NuGet the same escaped entry paths.
+    private static XElement CreateRestoreTraversal(IEnumerable<ProjectCaptureKey> group) =>
+        new("Project",
+            new XElement("Import", new XAttribute("Project", "$(MSBuildToolsPath)/NuGet.targets")),
+            new XElement("ItemGroup", group.Select(key => new XElement("RestoreGraphProjectInputItems",
+                new XAttribute("Include", EscapeItem(key.ProjectPath))))));
+
     /// <summary>Writes a traversal driver for independent owners and a capture import that preserves native reference negotiation.</summary>
     /// <returns>The fresh response directory and the absolute paths of both generated files.</returns>
     private static async Task<(string Directory, string Driver, string Targets)> WriteBatchBuildFilesAsync(
@@ -175,13 +237,10 @@ internal static partial class PathPolicyCompilation
         var driver = PathUtils.PathUnder(directory, "build.proj");
         var targets = PathPolicyBatchRequest.CaptureTargets(directory);
         await File.WriteAllTextAsync(PathPolicyBatchRequest.InputFile(directory), JsonSerializer.Serialize(request), cancellationToken);
-        var projects = group.Select(item => EscapeItem(item.ProjectPath)).ToArray();
-        var traversal = new XElement("Project",
-            new XElement("Import", new XAttribute("Project", "$(MSBuildToolsPath)/NuGet.targets")),
+        var traversal = CreateRestoreTraversal(group);
+        traversal.Add(
             new XElement("UsingTask", new XAttribute("TaskName", typeof(PathPolicyBatchFilterTask).FullName!),
                 new XAttribute("AssemblyFile", PathPolicyMsBuild.ValidatorReference)),
-            new XElement("ItemGroup", projects.Select(project => new XElement("RestoreGraphProjectInputItems",
-                new XAttribute("Include", project)))),
             new XElement("Target", new XAttribute("Name", "Build"),
                 new XElement(nameof(PathPolicyBatchFilterTask),
                     new XAttribute(nameof(PathPolicyBatchFilterTask.Projects), "@(RestoreGraphProjectInputItems)"),

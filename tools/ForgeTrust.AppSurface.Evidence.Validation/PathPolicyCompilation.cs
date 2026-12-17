@@ -290,12 +290,9 @@ internal static partial class PathPolicyCompilation
             "SDK compiler-context acquisition", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
-        var fixtureFeed = PathPolicyFixtureFeed.GetPackageFamily(relativeProject) is { } family
-            ? await workspace.GetFixtureFeedAsync(family, cancellationToken).ConfigureAwait(false)
-            : null;
         var settings = PathPolicyBuildSettings.ForCapture(key.ProjectPath, relativeProject, workspace.Configuration, key.TargetFramework);
         var arguments = settings.CaptureArguments(key.ProjectPath);
-        fixtureFeed?.AddCompilerArguments(relativeProject, arguments);
+        await workspace.AddFixtureArgumentsAsync(relativeProject, arguments, cancellationToken).ConfigureAwait(false);
 
         var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
         return await CreateLoadedContextAsync(workspace, owner, output, key.ProjectPath, cancellationToken)
@@ -871,19 +868,21 @@ internal static partial class PathPolicyCompilation
             return loaded;
         }
 
-        /// <summary>Prepares one feed per family for the sequential compiler captures in this workspace.</summary>
-        /// <param name="family">The package family required by the selected fixture entry.</param>
+        /// <summary>Applies the same isolated feed to a fixture's restore and capture, reusing one feed per family.</summary>
+        /// <param name="entry">Repository-relative project path. Ordinary projects keep their authored settings.</param>
+        /// <param name="arguments">SDK arguments to extend with the fixture's feed and lock settings.</param>
         /// <param name="cancellationToken">Cancels feed preparation on a cache miss.</param>
-        /// <returns>The workspace's feed for the family.</returns>
-        internal async Task<PathPolicyFixtureFeed> GetFixtureFeedAsync(PathPolicyFixturePackages family, CancellationToken cancellationToken)
+        internal async Task AddFixtureArgumentsAsync(string entry, List<string> arguments, CancellationToken cancellationToken)
         {
+            if (PathPolicyFixtureFeed.GetPackageFamily(entry) is not { } family)
+                return;
             if (!_fixtureFeeds.TryGetValue(family, out var feed))
             {
                 feed = await PathPolicyFixtureFeed.PrepareAsync(SnapshotRoot, ScratchRoot, Dotnet, Configuration,
                     family, configBaseline, cancellationToken).ConfigureAwait(false);
                 _fixtureFeeds.Add(family, feed);
             }
-            return feed;
+            feed.AddCompilerArguments(entry, arguments);
         }
     }
 

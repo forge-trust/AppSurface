@@ -1358,6 +1358,80 @@ public sealed class PathPolicyCompilerContextTests
             ReadPathPolicyStages(compilerScratch));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoadAsync_RestoresLaterOwnersBeforeBuildingANestedFrameworkGroup(bool individualCaller)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        const string library = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>
+            </Project>
+            """;
+        WriteFile(snapshot, "First/First.csproj", library);
+        WriteFile(snapshot, "First/Source.cs", "public class First { }");
+        WriteFile(snapshot, "src/Parent.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/Parent.cs", "public class Parent { }");
+        WriteFile(snapshot, "src/nested/Child.csproj", library);
+        WriteFile(snapshot, "src/nested/Child.cs", "public class Child { }");
+        WriteFile(snapshot, "zCaller/Caller.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup Condition="Exists('$(BaseIntermediateOutputPath)project.assets.json')">
+                <ProjectReference Include="../src/Parent.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "zCaller/Source.cs", "public class Caller : Parent { }");
+        WriteFile(snapshot, "zPeer/Peer.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "zPeer/Source.cs", "public class Peer { }");
+        if (individualCaller)
+            WriteFile(snapshot, "zCaller/MSBuild.rsp", "-p:DefineConstants=INDIVIDUAL");
+
+        // Only the later net10.0 restore exposes Parent. Child's generated attributes would enter its glob.
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot,
+            ["First/Source.cs", "zCaller/Source.cs", "zPeer/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            expandOwners: ["src/nested/Child.csproj"]);
+
+        Assert.Equal(["First", "Child", "Caller", "Peer"], contexts.Select(GetDeclaredTypeName));
+        Assert.NotNull(contexts[2].Model.Compilation.GetTypeByMetadataName("Parent"));
+        var stages = ReadPathPolicyStages(compilerScratch);
+        Assert.Equal(individualCaller ? 3 : 2, stages.Restores);
+        Assert.Equal(1, stages.Batches);
+        Assert.Equal(2, stages.Individual);
+    }
+
+    [Fact]
+    public async Task LoadAsync_StopsBeforeCompilationWhenAnIndividualOrderingRestoreFails()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "src/Parent.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/nested/Child.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <Target Name="RejectRestore" BeforeTargets="Restore">
+                <Error Text="Child restore failed" />
+              </Target>
+            </Project>
+            """);
+        WriteFile(snapshot, "src/nested/Source.cs", "public class Shared { }");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyCompilation.LoadAsync(snapshot, ["src/nested/Source.cs"],
+                TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+
+        Assert.Contains("src/nested/Child.csproj|net10.0|Release", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Child restore failed", error.Message, StringComparison.Ordinal);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 0, Individual: 0, ForcedCaptures: 0, Restores: 2),
+            ReadPathPolicyStages(compilerScratch));
+    }
+
     [Fact]
     public async Task LoadAsync_BatchesAnOwnerWithALateSourceOnceWithoutExpandingIt()
     {
@@ -1949,6 +2023,7 @@ public sealed class PathPolicyCompilerContextTests
     {
         var logs = TestPathUtils.PathUnder(compilerScratch, PathPolicyLogDirectoryName);
         var inventory = 0;
+        var restores = 0;
         var batches = 0;
         var individual = 0;
         var forced = 0;
@@ -1961,6 +2036,8 @@ public sealed class PathPolicyCompilerContextTests
             else if (stage.StartsWith("path-policy-items", StringComparison.Ordinal)
                 || stage.StartsWith("path-policy-script-items-", StringComparison.Ordinal))
                 inventory++;
+            else if (stage.StartsWith("path-policy-restore-", StringComparison.Ordinal))
+                restores++;
             else if (stage.StartsWith("path-policy-batch-", StringComparison.Ordinal))
                 batches++;
             else if (stage.StartsWith("path-policy-compile-", StringComparison.Ordinal)
@@ -1969,10 +2046,10 @@ public sealed class PathPolicyCompilerContextTests
             else
                 Assert.Fail($"Unrecognized path policy stage '{stage}'.");
         }
-        return new(inventory, batches, individual, forced);
+        return new(inventory, batches, individual, forced, restores);
     }
 
-    private readonly record struct PathPolicyStageSummary(int Inventory, int Batches, int Individual, int ForcedCaptures);
+    private readonly record struct PathPolicyStageSummary(int Inventory, int Batches, int Individual, int ForcedCaptures, int Restores = 0);
 
     private static void WriteFile(string root, string relativePath, string contents)
     {
