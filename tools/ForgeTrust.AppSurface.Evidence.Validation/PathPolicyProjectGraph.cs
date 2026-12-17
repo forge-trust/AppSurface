@@ -18,17 +18,45 @@ internal sealed class PathPolicyProjectGraph
     /// <summary>Gets the evaluated projects by absolute path. References outside the inventory have no entry.</summary>
     internal IReadOnlyDictionary<string, ProjectInventory> Projects { get; }
 
+    /// <summary>Projects with an enclosing project in the inventory, even when that parent is currently unreferenced.</summary>
+    internal IReadOnlySet<string> NestedProjects { get; }
+
     /// <summary>Indexes both directions of each distinct reference, including references from unselected projects.</summary>
     /// <param name="inventories">One evaluation per project, with discovery and framework references already reconciled.</param>
     internal PathPolicyProjectGraph(IEnumerable<ProjectInventory> inventories)
     {
         Projects = inventories.ToDictionary(project => project.ProjectPath, PathComparer);
+        NestedProjects = FindProjectOverlaps(Projects.Keys).Nested;
         var edges = Projects.Values.SelectMany(project => project.Contexts
             .SelectMany(context => context.ProjectReferences)
             .Distinct(PathComparer)
             .Select(reference => (Consumer: project.ProjectPath, Dependency: reference))).ToArray();
         _dependencies = edges.ToLookup(edge => edge.Consumer, edge => edge.Dependency, PathComparer);
         _consumers = edges.ToLookup(edge => edge.Dependency, edge => edge.Consumer, PathComparer);
+    }
+
+    /// <summary>Identifies possible source-glob overlaps in an inventory or the reachable portion of a build graph.</summary>
+    /// <param name="projects">Absolute project paths to compare by directory ancestry.</param>
+    /// <returns>Fresh sets of enclosing and nested projects. An intermediate project can belong to both sets.</returns>
+    internal static (HashSet<string> Enclosing, HashSet<string> Nested) FindProjectOverlaps(IEnumerable<string> projects)
+    {
+        var byDirectory = projects.ToLookup(project => Path.GetDirectoryName(project)!, PathComparer);
+        var enclosing = new HashSet<string>(PathComparer);
+        var nested = new HashSet<string>(PathComparer);
+        foreach (var directory in byDirectory)
+        {
+            var parent = Path.GetDirectoryName(directory.Key);
+            while (parent is not null)
+            {
+                if (byDirectory.Contains(parent))
+                {
+                    enclosing.UnionWith(byDirectory[parent]);
+                    nested.UnionWith(directory);
+                }
+                parent = Path.GetDirectoryName(parent);
+            }
+        }
+        return (enclosing, nested);
     }
 
     /// <summary>Finds projects requiring individual restore and capture, including all callers of conflicting projects.</summary>

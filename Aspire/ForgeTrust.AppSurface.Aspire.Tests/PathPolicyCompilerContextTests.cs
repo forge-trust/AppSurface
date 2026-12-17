@@ -1437,6 +1437,47 @@ public sealed class PathPolicyCompilerContextTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task LoadAsync_BuildsTargetCreatedParentReferencesBeforeNestedProjects(bool restoredImport)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "src/Parent.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/Parent.cs", "public class Parent { }");
+        WriteFile(snapshot, "src/nested/Child.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/nested/Child.cs", "public class Child { }");
+        WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Other/Source.cs", "public class Other { }");
+        WriteFile(snapshot, "zCaller/Reference.targets", """
+            <Project>
+              <Target Name="AddParent" BeforeTargets="_GenerateRestoreProjectPathItemsPerFramework;_GenerateRestoreProjectSpec;PrepareForBuild">
+                <ItemGroup><ProjectReference Include="../src/Parent.csproj" /></ItemGroup>
+              </Target>
+            </Project>
+            """);
+        var condition = restoredImport ? "Exists('$(BaseIntermediateOutputPath)project.assets.json')" : "true";
+        WriteFile(snapshot, "zCaller/Caller.csproj", $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <Import Project="Reference.targets" Condition="{condition}" />
+            </Project>
+            """);
+        WriteFile(snapshot, "zCaller/Source.cs", "public class Caller : Parent { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["zCaller/Source.cs", "Other/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            expandOwners: ["src/nested/Child.csproj"]);
+
+        Assert.Equal(["Other", "Child", "Caller"], contexts.Select(GetDeclaredTypeName));
+        Assert.NotNull(contexts[^1].Model.Compilation.GetTypeByMetadataName("Parent"));
+        var stages = ReadPathPolicyStages(compilerScratch);
+        Assert.Equal(1, stages.Individual);
+        Assert.Equal(restoredImport ? 2 : 1, stages.Batches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task LoadAsync_RestoresLaterOwnersBeforeBuildingANestedFrameworkGroup(bool individualCaller)
     {
         using var scratch = new ScratchDirectory();

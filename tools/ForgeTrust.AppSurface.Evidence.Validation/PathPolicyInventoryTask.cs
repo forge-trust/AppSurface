@@ -34,6 +34,10 @@ internal sealed record ProjectEvaluationContext(string TargetFramework, string[]
 /// <param name="Contexts">Distinct inner builds in framework order.</param>
 internal sealed record ProjectInventory(string ProjectPath, bool CanBatch, IReadOnlyList<ProjectEvaluationContext> Contexts)
 {
+    /// <summary>Whether custom targets can introduce dependencies invisible to evaluated ProjectReference items.</summary>
+    /// <remarks>Conservatively true for command-line inventories that cannot inspect the target table.</remarks>
+    public bool MayWriteReferences { get; init; }
+
     /// <summary>Absolute restore and compiler output locations that must be exclusive to one project within a batch.</summary>
     /// <remarks>Includes discovery and explicit framework values. Projects evaluated individually need no shared path checks.</remarks>
     public string[] IntermediatePaths { get; init; } = [];
@@ -128,7 +132,8 @@ public sealed class PathPolicyInventoryTask : ITask
         var initial = collection.LoadProject(project, settings.CaptureProperties(), toolsVersion: null);
         var (frameworks, singleTarget) = ProjectInventory.SelectFrameworks(
             initial.GetPropertyValue("TargetFramework"), initial.GetPropertyValue("TargetFrameworks"));
-        var canBatch = singleTarget && SupportsBatchCapture(initial);
+        var writesReferences = HasCustomReferenceTarget(initial);
+        var canBatch = singleTarget && !writesReferences && SupportsBatchCapture(initial);
         var intermediatePaths = new HashSet<string>(PathPolicyProjectGraph.PathComparer);
         if (canBatch)
             AddIntermediatePaths(initial, intermediatePaths);
@@ -137,7 +142,8 @@ public sealed class PathPolicyInventoryTask : ITask
         {
             var inner = settings with { TargetFramework = framework };
             var effective = collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null);
-            canBatch = canBatch && SupportsBatchCapture(effective);
+            writesReferences = writesReferences || HasCustomReferenceTarget(effective);
+            canBatch = canBatch && !writesReferences && SupportsBatchCapture(effective);
             if (canBatch)
                 AddIntermediatePaths(effective, intermediatePaths);
             var context = new ProjectEvaluationContext(framework, includeSources ? Paths(effective, "Compile").ToArray() : [],
@@ -145,7 +151,11 @@ public sealed class PathPolicyInventoryTask : ITask
             contexts.Add(context.ReconcileReferences(Paths(initial, "ProjectReference"), singleTarget));
         }
 
-        return new(project, canBatch, contexts) { IntermediatePaths = canBatch ? intermediatePaths.ToArray() : [] };
+        return new(project, canBatch, contexts)
+        {
+            MayWriteReferences = writesReferences,
+            IntermediatePaths = canBatch ? intermediatePaths.ToArray() : [],
+        };
     }
 
     private static readonly string[] IntermediatePathProperties =
@@ -154,9 +164,8 @@ public sealed class PathPolicyInventoryTask : ITask
     private static void AddIntermediatePaths(Project project, HashSet<string> paths)
     {
         // Authored MSBuild paths can be absolute or redirect outside the project with "..".
-        foreach (var property in IntermediatePathProperties)
+        foreach (var value in IntermediatePathProperties.Select(project.GetPropertyValue))
         {
-            var value = project.GetPropertyValue(property);
             if (value.Length == 0)
                 continue;
             var path = Path.GetFullPath(value.Replace('\\', Path.DirectorySeparatorChar), project.DirectoryPath);
@@ -177,8 +186,7 @@ public sealed class PathPolicyInventoryTask : ITask
     private static bool SupportsBatchCapture(Project project) =>
         project.GetPropertyValue("UsingMicrosoftNETSdk") == "true"
         && !project.Imports.Any(import => import.ImportingElement.Project == PathPolicyMsBuild.CaptureImportReference)
-        && !project.GetItems("ProjectReference").Any(OverridesReferenceProperties)
-        && !HasCustomReferenceTarget(project);
+        && !project.GetItems("ProjectReference").Any(OverridesReferenceProperties);
 
     // The effective target table includes imports. Inspect declarations without executing
     // targets or guessing whether their conditions will hold after restore. The SDK itself
@@ -225,7 +233,8 @@ public sealed class PathPolicyInventoryTask : ITask
 /// <summary>Inputs for checking the restored graph before a shared compiler build.</summary>
 /// <param name="Settings">Global settings inherited from the traversal driver, including the owners' explicit framework.</param>
 /// <param name="Dependencies">Known transitive dependencies of the proposed owners, excluding the owners themselves.</param>
-internal sealed record PathPolicyBatchRequest(PathPolicyBuildSettings Settings, string[] Dependencies)
+/// <param name="IncludesNestedProjects">Whether this traversal can write generated files under another project's directory.</param>
+internal sealed record PathPolicyBatchRequest(PathPolicyBuildSettings Settings, string[] Dependencies, bool IncludesNestedProjects)
 {
     /// <summary>Gets the absolute request file in a single traversal's scratch directory.</summary>
     internal static string InputFile(string directory) => PathUtils.PathUnder(directory, "batch.json");
@@ -245,7 +254,7 @@ internal sealed record PathPolicyBatchDecision(string[] BatchOwners, string[] Ow
     /// <summary>A singleton uses the individual compiler path, both before and after restore.</summary>
     internal const int MinimumOwners = 2;
 
-    /// <summary>Whether restore found a dependency outside this traversal and stopped compilation.</summary>
+    /// <summary>Whether restore revealed unexamined dependencies or reference-writing targets and stopped compilation.</summary>
     internal bool RequiresReplan => OwnersToIsolate.Length > 0;
 
     /// <summary>Admits compatible owners only when at least two can share a build. Others load individually on demand.</summary>
@@ -313,7 +322,11 @@ public sealed class PathPolicyBatchFilterTask : ITask
                 || context.ProjectReferences.Any(path => !dependencies.Contains(path)), CancellationToken.None);
         // A new dependency outside this traversal may enclose another owner's build outputs,
         // including through further references. Do not compile even the surviving owners yet.
-        if (graph.FindDependencies(owners, CancellationToken.None).Any(path => !graph.Projects.ContainsKey(path)))
+        // A restored import can also introduce a target that creates references only at execution time.
+        var reachable = graph.FindDependencies(owners, CancellationToken.None);
+        reachable.UnionWith(owners);
+        if (reachable.Any(path => !graph.Projects.TryGetValue(path, out var project)
+                || request.IncludesNestedProjects && project.MayWriteReferences))
             return PathPolicyBatchDecision.Interrupted(owners.Where(individual.Contains).ToArray());
 
         var compatible = owners.Where(path => !individual.Contains(path)).ToArray();

@@ -230,7 +230,7 @@ internal static partial class PathPolicyCompilation
             var (effective, _) = await QueryAsync(settings with { TargetFramework = framework }).ConfigureAwait(false);
             contexts.Add(effective.ReconcileReferences(initial.ProjectReferences, singleTarget));
         }
-        return new(project, CanBatch: false, contexts);
+        return new(project, CanBatch: false, contexts) { MayWriteReferences = true };
 
         async Task<(ProjectEvaluationContext Context, string Targets)> QueryAsync(PathPolicyBuildSettings build)
         {

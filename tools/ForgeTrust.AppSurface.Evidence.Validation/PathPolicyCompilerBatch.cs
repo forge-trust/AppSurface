@@ -40,7 +40,7 @@ internal static partial class PathPolicyCompilation
             {
                 firstPass = false;
                 var singleBatch = batches.Length == 1 && batches[0].Projects.Length == pending.Length;
-                if (pending.Length > 1 && !singleBatch && FindProjectOverlaps(graph.Projects.Keys).Nested.Count > 0)
+                if (pending.Length > 1 && !singleBatch && graph.NestedProjects.Count > 0)
                 {
                     await RestoreForOrderingAsync(workspace, pending, batches, cancellationToken).ConfigureAwait(false);
                     continue;
@@ -82,6 +82,14 @@ internal static partial class PathPolicyCompilation
             var projects = graph.FindDependencies(owners, cancellationToken);
             projects.UnionWith(owners);
             var (enclosing, nested) = FindProjectOverlaps(projects);
+            // A custom target can add a reference to an unselected parent only when it runs.
+            // Its callers must finish before any nested batch can write generated sources.
+            if (projects.Overlaps(graph.NestedProjects))
+            {
+                enclosing.UnionWith(projects.Where(path =>
+                    graph.Projects.TryGetValue(path, out var project) && project.MayWriteReferences));
+                nested.UnionWith(projects.Where(graph.NestedProjects.Contains));
+            }
             if (enclosing.Count == 0)
                 break;
 
@@ -101,27 +109,6 @@ internal static partial class PathPolicyCompilation
         }
 
         return new(individualFirst, selections);
-    }
-
-    private static (HashSet<string> Enclosing, HashSet<string> Nested) FindProjectOverlaps(IEnumerable<string> projects)
-    {
-        var byDirectory = projects.ToLookup(project => Path.GetDirectoryName(project)!, PathComparer);
-        var enclosing = new HashSet<string>(PathComparer);
-        var nested = new HashSet<string>(PathComparer);
-        foreach (var directory in byDirectory)
-        {
-            var parent = Path.GetDirectoryName(directory.Key);
-            while (parent is not null)
-            {
-                if (byDirectory.Contains(parent))
-                {
-                    enclosing.UnionWith(byDirectory[parent]);
-                    nested.UnionWith(directory);
-                }
-                parent = Path.GetDirectoryName(parent);
-            }
-        }
-        return (enclosing, nested);
     }
 
     /// <summary>Exposes restore-dependent references across all pending builds before any of them can write compiler outputs.</summary>
@@ -162,7 +149,9 @@ internal static partial class PathPolicyCompilation
     {
         var dependencies = graph.FindDependencies(group.Select(item => item.ProjectPath), cancellationToken)
             .Where(graph.Projects.ContainsKey).ToArray();
-        var request = new PathPolicyBatchRequest(settings, dependencies);
+        var includesNested = group.Any(key => graph.NestedProjects.Contains(key.ProjectPath))
+            || dependencies.Any(graph.NestedProjects.Contains);
+        var request = new PathPolicyBatchRequest(settings, dependencies, includesNested);
         var (directory, driver, targets) = await WriteBatchBuildFilesAsync(workspace.ScratchRoot, group, request, cancellationToken)
             .ConfigureAwait(false);
         // Debug and Release can be building concurrently on the same runner.
