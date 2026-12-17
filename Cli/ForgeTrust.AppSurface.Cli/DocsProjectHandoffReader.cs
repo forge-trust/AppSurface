@@ -57,38 +57,69 @@ internal static class AppSurfaceDocsProjectHandoffReader
         }
 
         var stopwatch = startupClock ?? Stopwatch.StartNew();
-        while (true)
+        cancellationToken.ThrowIfCancellationRequested();
+        using var startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (startupTimeout is { } timeout)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (startupTimeout is { } timeout && stopwatch.Elapsed >= timeout)
+            var remaining = timeout - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero)
             {
-                throw new TimeoutException(
-                    "The consuming project did not produce its private Docs handoff within the startup budget. "
-                    + "Verify that the consuming host registers services.AddAppSurfaceDocsProjectExportHandoff() "
-                    + "after configuring AppSurface Docs, and check its startup diagnostics.");
+                throw CreateStartupTimeoutException();
             }
 
-            if (File.Exists(path))
-            {
-                return await ReadAndValidateAsync(
-                    path,
-                    expectedMode,
-                    process.RunId,
-                    selectedInstance ?? "default",
-                    strictHarvest,
-                    cancellationToken);
-            }
+            startupCancellation.CancelAfter(remaining);
+        }
 
-            if (process.HasExited)
+        try
+        {
+            while (true)
             {
-                throw new InvalidOperationException(
-                    "The consuming project exited before it wrote the private Docs handoff. "
-                    + "Register services.AddAppSurfaceDocsProjectExportHandoff() after configuring AppSurface Docs.");
-            }
+                startupCancellation.Token.ThrowIfCancellationRequested();
+                if (File.Exists(path))
+                {
+                    var handoff = await ReadAndValidateAsync(
+                        path,
+                        expectedMode,
+                        process.RunId,
+                        selectedInstance ?? "default",
+                        strictHarvest,
+                        startupCancellation.Token);
 
-            await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken);
+                    startupCancellation.Token.ThrowIfCancellationRequested();
+                    if (startupTimeout is { } budget && stopwatch.Elapsed >= budget)
+                    {
+                        throw CreateStartupTimeoutException();
+                    }
+
+                    if (process.HasExited)
+                    {
+                        throw new InvalidOperationException("The consuming project exited before its private Docs handoff was accepted.");
+                    }
+
+                    startupCancellation.Token.ThrowIfCancellationRequested();
+                    return handoff;
+                }
+
+                if (process.HasExited)
+                {
+                    throw new InvalidOperationException(
+                        "The consuming project exited before it wrote the private Docs handoff. "
+                        + "Register services.AddAppSurfaceDocsProjectExportHandoff() after configuring AppSurface Docs.");
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(50), startupCancellation.Token);
+            }
+        }
+        catch (OperationCanceledException) when (startupCancellation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw CreateStartupTimeoutException();
         }
     }
+
+    private static TimeoutException CreateStartupTimeoutException() =>
+        new("The consuming project did not produce its private Docs handoff within the startup budget. "
+            + "Verify that the consuming host registers services.AddAppSurfaceDocsProjectExportHandoff() "
+            + "after configuring AppSurface Docs, and check its startup diagnostics.");
 
     private static async Task<AppSurfaceDocsProjectHandoff> ReadAndValidateAsync(
         string path,
@@ -203,10 +234,17 @@ internal static class AppSurfaceDocsProjectHandoffReader
                     asset.ProviderId,
                     asset.AssetId)
                 || asset.Length is < 0 or > AppSurfaceDocsProjectHandoffService.MaxAssetBytes
-                || !IsSha256(asset.Sha256)
-                || string.IsNullOrWhiteSpace(asset.ContentType)))
+                || !IsSha256(asset.Sha256)))
         {
             throw new InvalidOperationException("The project export handoff contains an invalid or oversized module asset inventory.");
+        }
+
+        var invalidMediaType = document.Assets.FirstOrDefault(asset =>
+            !DocFenceModule.IsJavaScriptMediaType(asset.ContentType));
+        if (invalidMediaType is not null)
+        {
+            throw new InvalidOperationException(
+                $"The project export handoff module asset at '{invalidMediaType.RoutePath}' has an invalid JavaScript media type.");
         }
 
         var duplicateAsset = document.Assets

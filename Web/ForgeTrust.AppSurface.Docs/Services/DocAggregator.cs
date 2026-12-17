@@ -3645,15 +3645,16 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                 continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(readmeNode.Content) || readmeNode.Metadata != null)
+            var hasReadmeContent = !string.IsNullOrWhiteSpace(readmeNode.Content);
+            if (hasReadmeContent || readmeNode.Metadata != null)
             {
                 var readmeMetadata = PrepareNamespaceReadmeMetadata(
                     readmeNode.Metadata,
                     readmeNode.Path,
                     namespaceNode.Metadata);
-                var mergedContent = string.IsNullOrWhiteSpace(readmeNode.Content)
-                    ? namespaceNode.Content
-                    : MergeNamespaceIntroIntoContent(namespaceNode.Content, readmeNode.Content);
+                var mergedContent = hasReadmeContent
+                    ? MergeNamespaceIntroIntoContent(namespaceNode.Content, readmeNode.Content)
+                    : namespaceNode.Content;
                 var mergedMetadata = DocMetadata.Merge(readmeMetadata, namespaceNode.Metadata);
                 if (namespaceNode.Metadata?.Contributor?.HideContributorInfo == true
                     && mergedMetadata is { Contributor: not null })
@@ -3668,9 +3669,9 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                 if (namespaceNode.CSharpNamespaceDocument is { } typedNamespace)
                 {
                     var effectiveEntryPoints = mergedMetadata?.EntryPoints ?? typedNamespace.EntryPoints;
-                    var introHtml = string.IsNullOrWhiteSpace(readmeNode.Content)
-                        ? typedNamespace.IntroHtml
-                        : MergeNamespaceIntroIntoContent(string.Empty, readmeNode.Content);
+                    var introHtml = hasReadmeContent
+                        ? MergeNamespaceIntroIntoContent(string.Empty, readmeNode.Content)
+                        : typedNamespace.IntroHtml;
                     if (renderEntryPointPanel)
                     {
                         var entryPointDiagnostics = ValidateTypedNamespaceEntryPoints(
@@ -3712,7 +3713,9 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                             .Concat(readmeNode.RichAuthoringTabsTokens ?? [])
                             .Distinct(StringComparer.Ordinal)
                             .ToArray(),
-                        MarkdownFenceAssets = MergeMarkdownFenceAssets(namespaceNode, readmeNode)
+                        MarkdownFenceAssets = hasReadmeContent
+                            ? readmeNode.MarkdownFenceAssets
+                            : namespaceNode.MarkdownFenceAssets
                     };
 
                     var typedNamespaceIndex = nodes.FindIndex(n => string.Equals(n.Path, namespaceNode.Path, StringComparison.OrdinalIgnoreCase));

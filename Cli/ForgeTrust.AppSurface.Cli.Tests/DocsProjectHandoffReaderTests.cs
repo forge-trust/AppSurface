@@ -64,6 +64,41 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
     }
 
     [Theory]
+    [InlineData("text/javascript")]
+    [InlineData("application/javascript")]
+    [InlineData("text/ecmascript")]
+    [InlineData("application/ecmascript")]
+    [InlineData("Text/JavaScript; charset=utf-8")]
+    public async Task AcceptsJavaScriptMediaTypesWithoutChangingTheV1Inventory(string contentType)
+    {
+        var document = CreateExport(contentType: contentType);
+        await WriteAsync(document);
+
+        var handoff = await ReadAsync();
+
+        var export = Assert.IsType<AppSurfaceDocsProjectExportData>(handoff.Export);
+        Assert.Equal(contentType, Assert.Single(export.Assets).ContentType);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("text/html")]
+    [InlineData("application/octet-stream")]
+    [InlineData("text/javascript, text/html")]
+    [InlineData("text/javascript; charset=\"unterminated")]
+    public async Task RejectsInvalidModuleMediaTypesEvenWithMatchingV1Digests(string? contentType)
+    {
+        await WriteAsync(CreateExport(contentType: contentType));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+
+        Assert.Contains("invalid JavaScript media type", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("/docs/_fence-assets/likec4/viewer.js", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData("version")]
     [InlineData("mode")]
     [InlineData("run")]
@@ -347,7 +382,8 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         File.WriteAllTextAsync(HandoffPath, JsonSerializer.Serialize(document, HandoffJson));
 
     private static AppSurfaceDocsProjectHandoffDocument CreateExport(
-        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic>? diagnostics = null)
+        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic>? diagnostics = null,
+        string? contentType = "text/javascript")
     {
         AppSurfaceDocsProjectHandoffRoute[] routes =
         [
@@ -357,7 +393,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         AppSurfaceDocsProjectHandoffConcept[] concepts = [new("/docs/guide", "en", "guide", "Guide", false, false)];
         AppSurfaceDocsProjectHandoffAsset[] assets =
         [
-            new("likec4", "viewer", "/docs/_fence-assets/likec4/viewer.js", 23, new string('e', 64), "text/javascript")
+            new("likec4", "viewer", "/docs/_fence-assets/likec4/viewer.js", 23, new string('e', 64), contentType!)
         ];
         diagnostics ??= [];
         var snapshot = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId("/docs", "/docs", routes, concepts, diagnostics, assets);

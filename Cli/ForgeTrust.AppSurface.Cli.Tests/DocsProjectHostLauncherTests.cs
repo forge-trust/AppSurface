@@ -1,3 +1,5 @@
+using System.Text.Json;
+using ForgeTrust.AppSurface.Docs;
 using ForgeTrust.AppSurface.Testing;
 using ForgeTrust.RazorWire.Cli;
 using Microsoft.Extensions.Logging;
@@ -217,6 +219,56 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     }
 
     [Fact]
+    public async Task StartAndReadHandoffAsync_RejectsAnExitedHostEvenWhenReceiptExists()
+    {
+        var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+        await WritePreviewReceiptAsync(path);
+        var process = new FakeHandoffProcess(path) { HasExited = true };
+        var launcher = new FakeHandoffLauncher(process);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            launcher.StartAndReadHandoffAsync(
+                CreateRequest(CreateHostArgs([], null), "Production", "preview"),
+                CancellationToken.None));
+
+        Assert.Contains("exited", failure.Message, StringComparison.Ordinal);
+        Assert.True(process.Disposed);
+    }
+
+    [Fact]
+    public async Task StartAndReadHandoffAsync_ObservesCancellationDuringReceiptValidation()
+    {
+        var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+        await WritePreviewReceiptAsync(path);
+        using var cancellation = new CancellationTokenSource();
+        var process = new FakeHandoffProcess(path) { OnReadRunId = cancellation.Cancel };
+        var launcher = new FakeHandoffLauncher(process);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            launcher.StartAndReadHandoffAsync(
+                CreateRequest(CreateHostArgs([], null), "Production", "preview"),
+                cancellation.Token));
+
+        Assert.True(process.Disposed);
+    }
+
+    [Fact]
+    public async Task StartAndReadHandoffAsync_ReportsDeadlineWhileWaitingForReceipt()
+    {
+        var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+        var process = new FakeHandoffProcess(path);
+        var launcher = new FakeHandoffLauncher(process);
+
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() =>
+            launcher.StartAndReadHandoffAsync(
+                CreateRequest(CreateHostArgs([], TimeSpan.FromSeconds(1)), "Production", "preview"),
+                CancellationToken.None));
+
+        Assert.Contains("startup budget", failure.Message, StringComparison.Ordinal);
+        Assert.True(process.Disposed);
+    }
+
+    [Fact]
     public async Task StartAsync_ReportsStartupTimeoutAndRemovesThePrivateRun()
     {
         await WriteProjectAsync();
@@ -337,6 +389,12 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         string handoffMode) =>
         new(hostArgs, environmentName, handoffMode);
 
+    private static Task WritePreviewReceiptAsync(string path)
+    {
+        var receipt = AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "architecture", "/docs");
+        return File.WriteAllTextAsync(path, JsonSerializer.Serialize(receipt, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+    }
+
     private async Task WriteProjectAsync()
     {
         await File.WriteAllTextAsync(
@@ -361,6 +419,40 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     {
         _loggerFactory.Dispose();
         _root.Delete(recursive: true);
+    }
+
+    private sealed class FakeHandoffLauncher(FakeHandoffProcess process) : IAppSurfaceDocsProjectHostLauncher
+    {
+        public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
+            AppSurfaceDocsProjectHandoffRequest request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult<IAppSurfaceDocsProjectHostProcess>(process);
+    }
+
+    private sealed class FakeHandoffProcess(string path) : IAppSurfaceDocsProjectHostProcess
+    {
+        public string BaseUrl => "http://127.0.0.1:51240";
+        public string HandoffPath => path;
+        public Action? OnReadRunId { get; init; }
+        public string RunId
+        {
+            get
+            {
+                OnReadRunId?.Invoke();
+                return "run";
+            }
+        }
+
+        public bool HasExited { get; init; }
+        public bool Disposed { get; private set; }
+
+        public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed record CommandInvocation(

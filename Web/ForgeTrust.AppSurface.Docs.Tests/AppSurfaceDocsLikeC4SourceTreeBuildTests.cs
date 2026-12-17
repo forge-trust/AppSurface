@@ -1,21 +1,21 @@
 using System.Diagnostics;
 using System.Security;
 using System.Text.Json;
-using ForgeTrust.AppSurface.Docs.LikeC4.Tasks;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
 public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
 {
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, true)]
+    [InlineData(false, false, false, "artifacts")]
+    [InlineData(true, false, false, "bin")]
+    [InlineData(true, true, false, "bin")]
+    [InlineData(true, false, true, "shared-artifacts")]
     public async Task SourceTreeRequestUsesTheIntegrationProjectPackageVersion(
         bool useGlobalHostVersion,
         bool useReferenceVersion,
-        bool removeGlobalVersion)
+        bool removeGlobalVersion,
+        string layout)
     {
         const string hostVersion = "98.76.54-host";
         const string cliVersion = "7.8.9-cli";
@@ -76,9 +76,43 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
                 </Project>
                 """);
 
+            // Each invocation gets its own outputs for the entire project-reference graph.
+            // The SDK imports this file before it computes the project extensions path.
+            var props = TestPathUtils.PathUnder(root, "Isolated.Build.props");
+            var repositoryProps = TestPathUtils.PathUnder(repository, "Directory.Build.props");
+            var isolated = TestPathUtils.PathUnder(root, "isolated");
+            File.WriteAllText(props, $"""
+                <Project>
+                  <Import Project="{SecurityElement.Escape(repositoryProps)}"
+                          Condition="'$(MSBuildProjectName)' != 'Host'" />
+                  <PropertyGroup>
+                    <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**</DefaultItemExcludes>
+                  </PropertyGroup>
+                  <PropertyGroup Condition="'$(UseArtifactsIntermediateOutput)' != 'true' and ('$(ArtifactsPath)' == '' or '$(UseArtifactsIntermediateOutput)' == 'false')">
+                    <BaseIntermediateOutputPath>{SecurityElement.Escape(isolated)}/obj/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+                  </PropertyGroup>
+                  <PropertyGroup Condition="'$(ArtifactsPath)' == ''">
+                    <BaseOutputPath>{SecurityElement.Escape(isolated)}/bin/$(MSBuildProjectName)/</BaseOutputPath>
+                  </PropertyGroup>
+                </Project>
+                """);
+
+            var layoutArguments = new List<string> { $"-p:DirectoryBuildPropsPath={props}" };
+            if (layout != "bin")
+            {
+                var artifacts = TestPathUtils.PathUnder(root, "artifacts");
+                layoutArguments.Add($"-p:ArtifactsPath={artifacts}");
+                if (layout == "shared-artifacts")
+                {
+                    layoutArguments.Add("-p:IncludeProjectNameInArtifactsPaths=false");
+                    // Keep each project's restore assets separate when the SDK shares the output directory.
+                    layoutArguments.Add("-p:UseArtifactsIntermediateOutput=false");
+                }
+            }
+
             await RunDotNetAsync(
-                "restore", hostProject, "--no-dependencies", "-p:NuGetAudit=false",
-                "-nologo", "-verbosity:quiet", "-nodeReuse:false", "-maxCpuCount:1");
+                ["restore", hostProject, "--no-dependencies", "-p:NuGetAudit=false",
+                 "-nologo", "-verbosity:quiet", "-nodeReuse:false", "-maxCpuCount:1", .. layoutArguments]);
 
             var evaluationArguments = new List<string> { "-getProperty:PackageVersion" };
             if (useGlobalHostVersion && !removeGlobalVersion)
@@ -108,12 +142,8 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
                 Assert.NotEqual(cliVersion, integrationVersion);
             }
 
-            var taskAssembly = typeof(BuildAppSurfaceDocsLikeC4Task).Assembly.Location;
-            var arguments = new List<string>
-            {
-                "-target:BuildAppSurfaceDocsLikeC4",
-                $"-property:_AppSurfaceDocsLikeC4TaskAssemblySource={taskAssembly}"
-            };
+            var arguments = new List<string> { "-target:BuildAppSurfaceDocsLikeC4" };
+            arguments.AddRange(layoutArguments);
             if (useGlobalHostVersion)
             {
                 arguments.Add($"-property:PackageVersion={cliVersion}");
@@ -127,6 +157,64 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
             var manifestPath = TestPathUtils.PathUnder(output, "manifest.json");
             using var manifest = JsonDocument.Parse(File.ReadAllText(manifestPath));
             Assert.Equal(integrationVersion, manifest.RootElement.GetProperty("packageVersion").GetString());
+        }
+        finally
+        {
+            workspace.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PackageTargetUsesTheEvaluatedTaskOutputs(bool useArtifacts, bool useCustomPivot)
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var integrationDirectory = TestPathUtils.PathUnder(repository, "Web", "ForgeTrust.AppSurface.Docs.LikeC4");
+        var integrationProject = TestPathUtils.PathUnder(
+            integrationDirectory, "ForgeTrust.AppSurface.Docs.LikeC4.csproj");
+        var taskProject = TestPathUtils.PathUnder(
+            integrationDirectory, "Tasks", "ForgeTrust.AppSurface.Docs.LikeC4.Tasks.csproj");
+        var workspace = Directory.CreateTempSubdirectory("appsurface-likec4-pack-layout-");
+
+        try
+        {
+            var properties = new List<string> { "-property:Configuration=Release" };
+            if (useArtifacts)
+            {
+                properties.Add($"-property:ArtifactsPath={TestPathUtils.PathUnder(workspace.FullName, "artifacts")}");
+                properties.Add("-property:IncludeProjectNameInArtifactsPaths=false");
+                properties.Add("-property:UseArtifactsIntermediateOutput=false");
+            }
+
+            if (useCustomPivot)
+            {
+                properties.Add("-property:ArtifactsPivots=custom-pivot");
+            }
+
+            var taskEvaluation = await RunMsBuildAsync(taskProject,
+                ["-getProperty:TargetPath,TargetDir,ProjectDepsFilePath,IncludeProjectNameInArtifactsPaths", .. properties]);
+            using var taskProperties = JsonDocument.Parse(taskEvaluation);
+            var evaluated = taskProperties.RootElement.GetProperty("Properties");
+            if (useArtifacts)
+            {
+                Assert.Equal("false", evaluated.GetProperty("IncludeProjectNameInArtifactsPaths").GetString());
+            }
+
+            var expected = new[]
+            {
+                evaluated.GetProperty("TargetPath").GetString(),
+                TestPathUtils.PathUnder(evaluated.GetProperty("TargetDir").GetString()!, "ForgeTrust.AppSurface.Core.dll"),
+                evaluated.GetProperty("ProjectDepsFilePath").GetString()
+            };
+            var packageEvaluation = await RunMsBuildAsync(integrationProject,
+                ["-target:GetAppSurfaceDocsLikeC4TaskFiles", "-getItem:_AppSurfaceDocsLikeC4TaskFiles", .. properties]);
+            using var packageItems = JsonDocument.Parse(packageEvaluation);
+            var files = packageItems.RootElement.GetProperty("Items").GetProperty("_AppSurfaceDocsLikeC4TaskFiles")
+                .EnumerateArray().Select(item => item.GetProperty("Identity").GetString()).ToArray();
+
+            Assert.Equal(expected, files);
         }
         finally
         {

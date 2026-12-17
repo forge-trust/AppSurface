@@ -221,7 +221,7 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
                 var source = await _sourceResolver.ResolveAsync(processArgs, startupTimeout.Token);
                 return new AppSurfaceDocsProjectHostProcess(source, runDirectory, handoffPath, runId, _logger);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (startupTimeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 var startupDescription = args.StartupTimeout is { } duration
                     ? $"{duration.TotalSeconds.ToString(CultureInfo.InvariantCulture)} seconds"

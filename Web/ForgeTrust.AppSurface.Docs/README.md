@@ -520,6 +520,8 @@ A package can supply its own fence with `IAppSurfaceDocsMarkdownFenceProvider`. 
 
 A provider validates the opening line's operands and returns an optional [`AppSurfaceDocsMarkdownFenceViewer`](AppSurfaceDocsMarkdownFences.cs) and any source diagnostics. The viewer requires an opaque `Payload` of at most 1,048,576 characters and an `AssetId` of 1–128 ASCII letters, digits, hyphens, or underscores. Docs validates these values, parses and sanitizes the caption, renders the trusted mount, and serves the module through the selected instance's asset route. Keep provider render calls stateless and resolve assets using the supplied server-side instance context. A null viewer leaves the caption visible. Supply a source diagnostic when the fence or its generated assets require a correction.
 
+Return a JavaScript module from [`GetAssetAsync`](AppSurfaceDocsMarkdownFences.cs) with `text/javascript`, `application/javascript`, `text/ecmascript`, or `application/ecmascript`. Docs preserves the supplied media type in the live response and export receipt. An unsupported media type makes the asset unavailable in live Docs and blocks project-backed export.
+
 Match mounts and module scripts using the provider and asset data attributes defined by `AppSurfaceDocsMarkdownFenceProtocol`. A module needs its declared dependencies from the same captured generation. Script URLs can move when an exact archive mounts under a prefix. Stable data attributes let the bundled viewer find the right mount after that rewrite. Registering a provider adds no viewer request to pages without a valid fence.
 
 ## Harvest Health

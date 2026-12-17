@@ -16,11 +16,8 @@
 
     <_AppSurfaceDocsLikeC4TaskAssemblyPackage>$(MSBuildThisFileDirectory)tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll</_AppSurfaceDocsLikeC4TaskAssemblyPackage>
     <_AppSurfaceDocsLikeC4ProjectSource>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', 'ForgeTrust.AppSurface.Docs.LikeC4.csproj'))</_AppSurfaceDocsLikeC4ProjectSource>
-    <_AppSurfaceDocsLikeC4TaskProjectSource>$(MSBuildThisFileDirectory)../Tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.csproj</_AppSurfaceDocsLikeC4TaskProjectSource>
-    <_AppSurfaceDocsLikeC4TaskProjectName>ForgeTrust.AppSurface.Docs.LikeC4.Tasks</_AppSurfaceDocsLikeC4TaskProjectName>
-    <_AppSurfaceDocsLikeC4TaskAssemblySource>$(MSBuildThisFileDirectory)../Tasks/bin/$(Configuration)/net10.0/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll</_AppSurfaceDocsLikeC4TaskAssemblySource>
-    <_AppSurfaceDocsLikeC4TaskAssemblySource Condition="'$(ArtifactsPath)' != ''">$(ArtifactsPath)/bin/$(_AppSurfaceDocsLikeC4TaskProjectName)/$(Configuration.ToLowerInvariant())/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll</_AppSurfaceDocsLikeC4TaskAssemblySource>
-    <_AppSurfaceDocsLikeC4TaskAssembly Condition="Exists('$(_AppSurfaceDocsLikeC4TaskAssemblyPackage)')">$(_AppSurfaceDocsLikeC4TaskAssemblyPackage)</_AppSurfaceDocsLikeC4TaskAssembly>
+    <_AppSurfaceDocsLikeC4TaskAssemblySource>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(MSBuildProjectExtensionsPath)', 'appsurface-docs-likec4', '$(MSBuildProjectName)', '$(Configuration)', '$(TargetFramework)', 'ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll'))</_AppSurfaceDocsLikeC4TaskAssemblySource>
+    <_AppSurfaceDocsLikeC4TaskAssembly Condition="Exists('$(_AppSurfaceDocsLikeC4AssetsPackage)/package-lock.json')">$(_AppSurfaceDocsLikeC4TaskAssemblyPackage)</_AppSurfaceDocsLikeC4TaskAssembly>
     <_AppSurfaceDocsLikeC4TaskAssembly Condition="'$(_AppSurfaceDocsLikeC4TaskAssembly)' == ''">$(_AppSurfaceDocsLikeC4TaskAssemblySource)</_AppSurfaceDocsLikeC4TaskAssembly>
     <_AppSurfaceDocsLikeC4PackageRoot Condition="Exists('$(_AppSurfaceDocsLikeC4AssetsPackage)/package-lock.json')">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</_AppSurfaceDocsLikeC4PackageRoot>
     <_AppSurfaceDocsLikeC4IntegrationVersion Condition="'$(_AppSurfaceDocsLikeC4PackageRoot)' != ''">$([System.IO.Path]::GetFileName('$(_AppSurfaceDocsLikeC4PackageRoot)'))</_AppSurfaceDocsLikeC4IntegrationVersion>
@@ -53,15 +50,16 @@
           Condition="'$(AppSurfaceDocsLikeC4Enabled)' == 'true'
                      and '$(DesignTimeBuild)' != 'true'
                      and '@(AppSurfaceDocsLikeC4Project)' != ''
-                     and '$(_AppSurfaceDocsLikeC4TaskAssembly)' == '$(_AppSurfaceDocsLikeC4TaskAssemblySource)'
-                     and Exists('$(_AppSurfaceDocsLikeC4TaskProjectSource)')
-                     and !Exists('$(_AppSurfaceDocsLikeC4TaskAssembly)')">
-    <MSBuild Projects="$(_AppSurfaceDocsLikeC4TaskProjectSource)"
-             Targets="Build"
-             Properties="Configuration=$(Configuration);TargetFramework=net10.0;ArtifactsPath=$(ArtifactsPath);ArtifactsProjectName=$(_AppSurfaceDocsLikeC4TaskProjectName)"
-             BuildInParallel="false" />
-    <Error Condition="!Exists('$(_AppSurfaceDocsLikeC4TaskAssembly)')"
-           Text="ASLC4B004: The LikeC4 MSBuild task was not produced at '$(_AppSurfaceDocsLikeC4TaskAssembly)'. Fix: Build the package task project with the same ArtifactsPath and Configuration as the consuming project." />
+                     and '$(_AppSurfaceDocsLikeC4PackageRoot)' == ''">
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4ProjectReference)"
+             Targets="BuildAppSurfaceDocsLikeC4TaskFiles"
+             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.SetConfiguration);%(_AppSurfaceDocsLikeC4ProjectReference.SetPlatform);%(_AppSurfaceDocsLikeC4ProjectReference.SetTargetFramework)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+      <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4BuiltTaskFiles" />
+    </MSBuild>
+    <Copy SourceFiles="@(_AppSurfaceDocsLikeC4BuiltTaskFiles)"
+          DestinationFolder="$([System.IO.Path]::GetDirectoryName('$(_AppSurfaceDocsLikeC4TaskAssemblySource)'))"
+          SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="BuildAppSurfaceDocsLikeC4"
@@ -76,7 +74,7 @@
     <Error Condition="'$(AppSurfaceDocsLikeC4ToolchainCacheRoot)' == ''"
            Text="ASLC4B006: No LikeC4 toolchain cache root could be resolved. Fix: Set AppSurfaceDocsLikeC4ToolchainCacheRoot or define XDG_CACHE_HOME, LOCALAPPDATA, HOME, or USERPROFILE." />
     <Error Condition="!Exists('$(_AppSurfaceDocsLikeC4TaskAssembly)')"
-           Text="ASLC4B007: The LikeC4 MSBuild task assembly could not be found at '$(_AppSurfaceDocsLikeC4TaskAssembly)'. Fix: Restore the package or build its source-tree task project with the consuming project's ArtifactsPath." />
+           Text="ASLC4B007: The LikeC4 MSBuild task assembly could not be found at '$(_AppSurfaceDocsLikeC4TaskAssembly)'. Fix: Restore the package or build its source-tree task project." />
 
     <PropertyGroup>
       <AppSurfaceDocsLikeC4OutputRoot Condition="'$(AppSurfaceDocsLikeC4OutputRoot)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'appsurface-docs', 'likec4'))</AppSurfaceDocsLikeC4OutputRoot>

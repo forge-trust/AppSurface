@@ -219,7 +219,7 @@ internal static class ReleaseDocsStaticConceptPublication
                         {
                             var bytes = await ReadBoundedAsync(file, limit, cancellationToken);
                             var document = new HtmlParser().ParseDocument(new UTF8Encoding(false, true).GetString(bytes));
-                            RebaseDocument(document, mount, release.UsesExportRoot);
+                            RebaseAndBindDocument(document, mount, release);
                             var rendered = document.ToHtml();
                             await File.WriteAllTextAsync(file, rendered, cancellationToken);
                             var relative = Path.GetRelativePath(stagingRoot, file).Replace(Path.DirectorySeparatorChar, '/');
@@ -570,12 +570,7 @@ internal static class ReleaseDocsStaticConceptPublication
         if (h1?.ParentElement is null) throw Invalid("A canonical guide shell has no insertable heading.");
         var release = releases.Single(item => item.Version == sourceIdentity.Version && string.Equals(item.ManifestSha256, sourceIdentity.ReleaseManifestSha256, StringComparison.OrdinalIgnoreCase));
         var mount = Join(root, "v/" + Uri.EscapeDataString(release.Version));
-        RebaseDocument(document, mount, release.UsesExportRoot);
-        var filePins = release.FilePins!;
-        var viewerScripts = DocFenceArchiveModuleBinder.Bind(
-            document,
-            mount,
-            member => filePins.TryGetValue(member, out var pin) ? pin.Sha256 : null);
+        var viewerScripts = RebaseAndBindDocument(document, mount, release);
         var sourceKey = DocConceptIdentityIndex.CreateSourceKey(config.InstanceId, sourceIdentity);
         var choiceLinks = new List<DocConceptChoiceLink>();
         foreach (var target in releases.Where(item => item.IsPublic && item.Version != sourceIdentity.Version))
@@ -651,8 +646,10 @@ internal static class ReleaseDocsStaticConceptPublication
             foreach (var child in array) RewriteSearchPaths(child, mount);
     }
 
-    private static void RebaseDocument(IDocument document, string mount, bool usesExportRoot)
+    private static IReadOnlyCollection<string> RebaseAndBindDocument(
+        IDocument document, string mount, StaticRelease release)
     {
+        var usesExportRoot = release.UsesExportRoot;
         string Rebase(string value, string prefix)
         {
             if (!value.StartsWith('/') || value.StartsWith("//", StringComparison.Ordinal)) return value;
@@ -673,6 +670,12 @@ internal static class ReleaseDocsStaticConceptPublication
             var position = content.IndexOf("url=", StringComparison.OrdinalIgnoreCase);
             if (position >= 0) refresh.SetAttribute("content", content[..(position + 4)] + Rebase(content[(position + 4)..].Trim(), mount));
         }
+
+        var filePins = release.FilePins!;
+        return DocFenceArchiveModuleBinder.Bind(
+            document,
+            mount,
+            member => filePins.TryGetValue(member, out var pin) ? pin.Sha256 : null);
     }
 
     /// <summary>The build-owned existing theme bootstrap hash; the Docs parity test binds it to the theme package.</summary>

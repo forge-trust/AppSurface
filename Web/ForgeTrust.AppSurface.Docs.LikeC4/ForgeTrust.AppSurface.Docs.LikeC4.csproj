@@ -7,8 +7,6 @@
     <PackageDescription>Interactive LikeC4 architecture diagrams for AppSurface Docs.</PackageDescription>
     <PackageTags>appsurface;docs;likec4;architecture;diagrams</PackageTags>
     <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddAppSurfaceDocsLikeC4BuildFilesToPackage</TargetsForTfmSpecificContentInPackage>
-    <_AppSurfaceDocsLikeC4TasksOutputDirectory>$(MSBuildProjectDirectory)/Tasks/bin/$(Configuration)/net10.0</_AppSurfaceDocsLikeC4TasksOutputDirectory>
-    <_AppSurfaceDocsLikeC4TasksOutputDirectory Condition="'$(ArtifactsPath)' != ''">$(ArtifactsPath)/bin/ForgeTrust.AppSurface.Docs.LikeC4.Tasks/$(Configuration.ToLowerInvariant())</_AppSurfaceDocsLikeC4TasksOutputDirectory>
   </PropertyGroup>
 
   <ItemGroup>
@@ -37,10 +35,56 @@
     <None Include="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
-  <Target Name="AddAppSurfaceDocsLikeC4BuildFilesToPackage">
+  <!-- Query the declared reference without requiring the integration project to have restored assets. -->
+  <Target Name="_FindAppSurfaceDocsLikeC4TaskReference">
     <ItemGroup>
-      <TfmSpecificPackageFile Include="$(_AppSurfaceDocsLikeC4TasksOutputDirectory)/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll;$(_AppSurfaceDocsLikeC4TasksOutputDirectory)/ForgeTrust.AppSurface.Core.dll" PackagePath="buildTransitive/tasks/" />
-      <TfmSpecificPackageFile Include="$(_AppSurfaceDocsLikeC4TasksOutputDirectory)/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.deps.json" PackagePath="buildTransitive/tasks/" />
+      <_AppSurfaceDocsLikeC4TaskReference Include="@(ProjectReference)"
+          Condition="'%(ProjectReference.Filename)' == 'ForgeTrust.AppSurface.Docs.LikeC4.Tasks'" />
+    </ItemGroup>
+    <Error Condition="'@(_AppSurfaceDocsLikeC4TaskReference)' == ''"
+           Text="ASLC4B004: The LikeC4 task project reference could not be resolved." />
+  </Target>
+
+  <Target Name="GetAppSurfaceDocsLikeC4TaskFiles" DependsOnTargets="_FindAppSurfaceDocsLikeC4TaskReference"
+          Returns="@(_AppSurfaceDocsLikeC4TaskFiles)">
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="GetAppSurfaceDocsLikeC4TaskFiles"
+             Properties="Configuration=$(Configuration);Platform=$(Platform);%(_AppSurfaceDocsLikeC4TaskReference.SetConfiguration);%(_AppSurfaceDocsLikeC4TaskReference.SetPlatform);%(_AppSurfaceDocsLikeC4TaskReference.SetTargetFramework)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4TaskReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+      <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4TaskFiles" />
+    </MSBuild>
+  </Target>
+
+  <Target Name="BuildAppSurfaceDocsLikeC4TaskFiles" DependsOnTargets="_FindAppSurfaceDocsLikeC4TaskReference"
+          Returns="@(_AppSurfaceDocsLikeC4BuiltTaskFiles)">
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="GetAppSurfaceDocsLikeC4TaskAssets"
+             Properties="Configuration=$(Configuration);Platform=$(Platform);%(_AppSurfaceDocsLikeC4TaskReference.SetConfiguration);%(_AppSurfaceDocsLikeC4TaskReference.SetPlatform);%(_AppSurfaceDocsLikeC4TaskReference.SetTargetFramework)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4TaskReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+      <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4TaskAssets" />
+    </MSBuild>
+    <!-- Source imports can be used after a host-only restore. -->
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="Restore" Condition="!Exists('@(_AppSurfaceDocsLikeC4TaskAssets)')"
+             Properties="Configuration=$(Configuration);Platform=$(Platform);%(_AppSurfaceDocsLikeC4TaskReference.SetConfiguration);%(_AppSurfaceDocsLikeC4TaskReference.SetPlatform);%(_AppSurfaceDocsLikeC4TaskReference.SetTargetFramework)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4TaskReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)" />
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="Build"
+             Properties="Configuration=$(Configuration);Platform=$(Platform);%(_AppSurfaceDocsLikeC4TaskReference.SetConfiguration);%(_AppSurfaceDocsLikeC4TaskReference.SetPlatform);%(_AppSurfaceDocsLikeC4TaskReference.SetTargetFramework)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4TaskReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)" />
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="GetAppSurfaceDocsLikeC4TaskFiles"
+             Properties="Configuration=$(Configuration);Platform=$(Platform);%(_AppSurfaceDocsLikeC4TaskReference.SetConfiguration);%(_AppSurfaceDocsLikeC4TaskReference.SetPlatform);%(_AppSurfaceDocsLikeC4TaskReference.SetTargetFramework)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4TaskReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+      <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4BuiltTaskFiles" />
+    </MSBuild>
+  </Target>
+
+  <Target Name="AddAppSurfaceDocsLikeC4BuildFilesToPackage" DependsOnTargets="GetAppSurfaceDocsLikeC4TaskFiles">
+    <Error Condition="!Exists('%(_AppSurfaceDocsLikeC4TaskFiles.Identity)')"
+           Text="ASLC4B004: The LikeC4 task output '%(_AppSurfaceDocsLikeC4TaskFiles.Identity)' is missing. Build the project before packing." />
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="@(_AppSurfaceDocsLikeC4TaskFiles)" PackagePath="buildTransitive/tasks/" />
     </ItemGroup>
   </Target>
 

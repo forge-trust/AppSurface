@@ -85,8 +85,8 @@ public sealed record ExportSourceRequest(
     /// </summary>
     /// <remarks>
     /// The resolver requires the launched application to publish a loopback listener and skips its generic HTTP
-    /// readiness GET so the caller can inspect the private handoff before requesting application content. Ordinary
-    /// resolver callers retain the HTTP probe.
+    /// readiness GET so the caller can inspect the private handoff before requesting application content. The caller's
+    /// cancellation token governs the listener wait. Ordinary resolver callers retain the listener timeout and HTTP probe.
     /// </remarks>
     internal bool UsePrivateHandoffReadiness { get; init; }
 }

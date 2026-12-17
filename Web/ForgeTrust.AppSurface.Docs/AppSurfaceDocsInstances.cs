@@ -257,7 +257,7 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
     /// <param name="providerId">The provider that owns the module.</param>
     /// <param name="assetId">The provider's module identifier.</param>
     /// <param name="cancellationToken">Token for snapshot and asset access.</param>
-    /// <returns>The provider's asset, or null when the identifier or publication check fails or the asset is unavailable.</returns>
+    /// <returns>The provider's asset, or null when it is unavailable, unpublished, or has an unsupported media type.</returns>
     internal async Task<AppSurfaceDocsMarkdownFenceAssetContent?> GetMarkdownFenceAssetAsync(
         string providerId,
         string assetId,
@@ -277,7 +277,14 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
             return null;
         }
 
-        return await provider.GetAssetAsync(MarkdownFenceProviders.Instance, assetId, cancellationToken).ConfigureAwait(false);
+        var asset = await provider.GetAssetAsync(MarkdownFenceProviders.Instance, assetId, cancellationToken).ConfigureAwait(false);
+        if (asset is not null && !DocFenceModule.IsJavaScriptMediaType(asset.ContentType))
+        {
+            await asset.Content.DisposeAsync().ConfigureAwait(false);
+            return null;
+        }
+
+        return asset;
     }
 
     /// <summary>Gets the aggregator lifetime when this runtime owns its shutdown and disposal.</summary>

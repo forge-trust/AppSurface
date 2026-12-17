@@ -290,7 +290,8 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
                 reference.AssetId,
                 cancellationToken)
                 ?? throw new InvalidOperationException(
-                    $"The mounted module asset '{reference.ProviderId}/{reference.AssetId}' is missing from its selected Docs instance.");
+                    $"The mounted module asset '{reference.ProviderId}/{reference.AssetId}' is missing from its selected Docs instance "
+                    + "or has an unsupported JavaScript media type.");
 
             await using var assetStream = content.Content;
             var (length, hash) = await HashBoundedAsync(assetStream, cancellationToken);

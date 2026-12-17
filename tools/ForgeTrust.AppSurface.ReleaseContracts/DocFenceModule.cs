@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Net.Http.Headers;
 
 namespace ForgeTrust.AppSurface.ReleaseContracts;
 
@@ -35,6 +36,24 @@ public static class DocFenceModule
 
     /// <summary>Determines whether <paramref name="value"/> is a 1–128 character route-safe asset identifier.</summary>
     public static bool IsAssetId([NotNullWhen(true)] string? value) => IsIdentifier(value, 128);
+
+    /// <summary>Determines whether a complete media type is supported for a fence module.</summary>
+    /// <param name="contentType">The provider's content type, including any media type parameters.</param>
+    /// <remarks>
+    /// JavaScript and ECMAScript application and text types are accepted case-insensitively.
+    /// The original value is retained for responses and version 1 handoff digests.
+    /// </remarks>
+    public static bool IsJavaScriptMediaType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType)
+            || !MediaTypeHeaderValue.TryParse(contentType, out var parsed))
+        {
+            return false;
+        }
+
+        return parsed.MediaType?.ToLowerInvariant() is
+            "application/javascript" or "text/javascript" or "application/ecmascript" or "text/ecmascript";
+    }
 
     /// <summary>Formats a module path relative to its Docs root. Validate both identifiers before calling.</summary>
     /// <param name="providerId">A validated provider identifier.</param>

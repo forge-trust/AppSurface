@@ -585,7 +585,69 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             outputRoot, "manuals", "docs", "v", "1.0.0", "docs", "_fence-assets", "likec4", "viewer.js")));
     }
 
+    [Fact]
+    public async Task GenerateAsync_BindsMountedHtmlAndPartialsToTheSamePinnedModulesAsGuides()
+    {
+        var fixture = await CreateFixtureAsync(includePolicyMarkup: true);
+        var sourceTree = TestPathUtils.PathUnder(fixture.VerificationRoot, "releases", "1.0.0");
+        var sourceSnapshot = SnapshotFiles(fixture.VerificationRoot);
+        var sourcePartial = TestPathUtils.PathUnder(sourceTree, "export", "start.partial.html");
+        var sourceViewer = TestPathUtils.PathUnder(sourceTree, "docs", "_fence-assets", "likec4", "viewer.js");
+        var viewerBytes = await File.ReadAllBytesAsync(sourceViewer);
+        var integrity = "sha256-" + Convert.ToBase64String(SHA256.HashData(viewerBytes));
+        var partialBytes = await File.ReadAllBytesAsync(sourcePartial);
+        var manifestBytes = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(sourceTree, ReleaseManifestName));
+        Assert.Equal(fixture.Releases["1.0.0"].Pin, Sha256(manifestBytes));
+        using (var manifest = JsonDocument.Parse(manifestBytes))
+        {
+            var files = manifest.RootElement.GetProperty("files").EnumerateArray().ToArray();
+            var partialPin = files.Single(file => file.GetProperty("path").GetString() == "export/start.partial.html");
+            var viewerPin = files.Single(file => file.GetProperty("path").GetString() == "docs/_fence-assets/likec4/viewer.js");
+            Assert.Equal(Sha256(partialBytes), partialPin.GetProperty("sha256").GetString());
+            Assert.Equal(Sha256(viewerBytes), viewerPin.GetProperty("sha256").GetString());
+        }
+
+        var outputRoot = TestPathUtils.PathUnder(_root, "fence-partial-serving");
+        var result = await GenerateAsync(fixture, outputRoot, 4 * 1024 * 1024, routeRoot: "/manuals/docs");
+        var mount = TestPathUtils.PathUnder(outputRoot, "manuals", "docs", "v", "1.0.0");
+        using var inventory = JsonDocument.Parse(await File.ReadAllBytesAsync(result.InventoryPath));
+        var records = inventory.RootElement.GetProperty("files").EnumerateArray().ToArray();
+        foreach (var (filename, kind) in new[]
+        {
+            ("start.html", "guide"),
+            ("landing.html", "mounted-html"),
+            ("start.partial.html", "mounted-html")
+        })
+        {
+            var path = TestPathUtils.PathUnder(mount, "export", filename);
+            var bytes = await File.ReadAllBytesAsync(path);
+            var document = new HtmlParser().ParseDocument(Encoding.UTF8.GetString(bytes));
+            var viewer = document.QuerySelector("script[data-appsurfacedocs-fence-asset=viewer]");
+            var unlisted = document.QuerySelector("script[data-appsurfacedocs-fence-asset=unlisted]");
+            Assert.NotNull(viewer);
+            Assert.NotNull(unlisted);
+            Assert.Equal("/manuals/docs/v/1.0.0/docs/_fence-assets/likec4/viewer.js", viewer.GetAttribute("src"));
+            Assert.Equal(integrity, viewer.GetAttribute("integrity"));
+            Assert.Equal("/manuals/docs/v/1.0.0/docs/_fence-assets/likec4/unlisted.js", unlisted.GetAttribute("src"));
+            Assert.Null(unlisted.GetAttribute("integrity"));
+            var relative = Path.GetRelativePath(outputRoot, path).Replace(Path.DirectorySeparatorChar, '/');
+            var record = records.Single(file => file.GetProperty("path").GetString() == relative);
+            Assert.Equal(kind, record.GetProperty("kind").GetString());
+            Assert.Equal(bytes.LongLength, record.GetProperty("length").GetInt64());
+            Assert.Equal(Sha256(bytes), record.GetProperty("sha256").GetString());
+        }
+
+        Assert.Equal(viewerBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(
+            mount, "docs", "_fence-assets", "likec4", "viewer.js")));
+        Assert.Equal(partialBytes, await File.ReadAllBytesAsync(sourcePartial));
+        Assert.Equal(sourceSnapshot, SnapshotFiles(fixture.VerificationRoot));
+    }
+
     private const string FenceViewer = "export const archive = '1.0.0';";
+    private const string FenceModuleMarkup = """
+        <script type="module" src="/docs/_fence-assets/likec4/viewer.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="viewer"></script>
+        <script type="module" src="/docs/_fence-assets/likec4/unlisted.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="unlisted"></script>
+        """;
 
     public void Dispose()
     {
@@ -678,10 +740,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         var policyMarkup = includePolicyMarkup
             ? "<script data-as-theme-preference-bootstrap nonce=\"bootstrap-nonce\">" + ReadThemeBootstrapScript()
                 + "</script><style nonce=\"style-nonce\">html { color: navy; }</style>"
-                + """
-                <script type="module" src="/docs/_fence-assets/likec4/viewer.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="viewer"></script>
-                <script type="module" src="/docs/_fence-assets/likec4/unlisted.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="unlisted"></script>
-                """
+                + FenceModuleMarkup
             : string.Empty;
         var html = "<!doctype html><html lang=\"en\"><head><title>" + title + "</title>"
             + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + policyMarkup + "</head>"
@@ -693,6 +752,12 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             var viewer = TestPathUtils.PathUnder(exactTreePath, "docs", "_fence-assets", "likec4", "viewer.js");
             Directory.CreateDirectory(Path.GetDirectoryName(viewer)!);
             await File.WriteAllTextAsync(viewer, FenceViewer, new UTF8Encoding(false));
+            var partial = TestPathUtils.PathUnder(exactTreePath, "export", "start.partial.html");
+            var landing = TestPathUtils.PathUnder(exactTreePath, "export", "landing.html");
+            Directory.CreateDirectory(Path.GetDirectoryName(partial)!);
+            await File.WriteAllTextAsync(partial, "<main><h1>Start</h1>" + FenceModuleMarkup + "</main>", new UTF8Encoding(false));
+            await File.WriteAllTextAsync(landing, "<html><head><title>Landing</title>" + FenceModuleMarkup
+                + "</head><body><h1>Landing</h1></body></html>", new UTF8Encoding(false));
         }
 
         if (legacyRouteManifest)

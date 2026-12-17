@@ -341,6 +341,64 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         Assert.True(document.GetProperty("maxRewrittenFileSizeBytes").GetInt32() > 0);
     }
 
+    [Theory]
+    [InlineData("text/javascript; charset=utf-8", true)]
+    [InlineData("Application/ECMAScript", true)]
+    [InlineData("application/javascript", true)]
+    [InlineData("text/ecmascript", true)]
+    [InlineData("text/html", false)]
+    [InlineData("text/javascript; =", false)]
+    [InlineData("invalid media type", false)]
+    [InlineData(null, false)]
+    public async Task StartedAsync_AssetMediaType_IsCheckedBeforeReadingAndStreamIsDisposed(
+        string? contentType,
+        bool accepted)
+    {
+        await WriteMarkdownAsync(
+            "Guide.md",
+            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("export", destination, "media-type-run");
+        var provider = new HandoffTestFenceProvider(
+            ModuleAssetId,
+            Encoding.UTF8.GetBytes(ModuleSource),
+            contentType: contentType);
+        await using var serviceProvider = BuildDocsServices(
+            configuration,
+            provider,
+            CreateExportEndpoints("default", allowAnonymous: true));
+
+        if (accepted)
+        {
+            await RunAfterApplicationStartedAsync(configuration, serviceProvider);
+            using var receipt = await ReadReceiptAsync(destination);
+            var asset = Assert.Single(receipt.RootElement.GetProperty("assets").EnumerateArray());
+            Assert.Equal(contentType, asset.GetProperty("contentType").GetString());
+            var expectedAsset = new AppSurfaceDocsProjectHandoffAsset(
+                ModuleProviderId,
+                ModuleAssetId,
+                "/manuals/next/_fence-assets/handofftest/module-v1.js",
+                Encoding.UTF8.GetByteCount(ModuleSource),
+                Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(ModuleSource))),
+                contentType!);
+            Assert.Equal(
+                AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId([expectedAsset]),
+                receipt.RootElement.GetProperty("assetGenerationId").GetString());
+            Assert.True(provider.LastStream!.WasRead);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunAfterApplicationStartedAsync(configuration, serviceProvider));
+            Assert.Contains("unsupported JavaScript media type", error.Message, StringComparison.Ordinal);
+            Assert.False(File.Exists(destination));
+            Assert.False(provider.LastStream!.WasRead);
+        }
+
+        Assert.False(provider.LastStream.CanRead);
+    }
+
     [Fact]
     public async Task StartedAsync_RestrictiveFallbackDenial_ShouldOmitRouteAndAssetMetadata()
     {
@@ -817,12 +875,15 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         byte[] assetBytes,
         bool returnAsset = true,
         bool assetIdFromArguments = false,
-        IReadOnlyList<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceDiagnostic>? diagnostics = null)
+        IReadOnlyList<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceDiagnostic>? diagnostics = null,
+        string? contentType = "text/javascript")
         : ForgeTrust.AppSurface.Docs.IAppSurfaceDocsMarkdownFenceProvider
     {
         private readonly bool _returnAsset = returnAsset;
         private readonly bool _assetIdFromArguments = assetIdFromArguments;
         private readonly IReadOnlyList<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceDiagnostic> _diagnostics = diagnostics ?? [];
+
+        public RecordingAssetStream? LastStream { get; private set; }
 
         public string Id => ModuleProviderId;
 
@@ -853,9 +914,20 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
                 return ValueTask.FromResult<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent?>(null);
             }
 
-            Stream stream = new MemoryStream(assetBytes, writable: false);
+            LastStream = new RecordingAssetStream(assetBytes);
             return ValueTask.FromResult<ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent?>(
-                new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent(stream, "text/javascript"));
+                new ForgeTrust.AppSurface.Docs.AppSurfaceDocsMarkdownFenceAssetContent(LastStream, contentType!));
+        }
+    }
+
+    private sealed class RecordingAssetStream(byte[] bytes) : MemoryStream(bytes, writable: false)
+    {
+        public bool WasRead { get; private set; }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            WasRead = true;
+            return base.ReadAsync(buffer, cancellationToken);
         }
     }
 

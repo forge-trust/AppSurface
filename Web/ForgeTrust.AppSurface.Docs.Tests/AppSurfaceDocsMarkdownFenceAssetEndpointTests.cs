@@ -21,15 +21,18 @@ public sealed class AppSurfaceDocsMarkdownFenceAssetEndpointTests : IDisposable
     [InlineData("application/javascript", true)]
     [InlineData("text/ecmascript", true)]
     [InlineData("application/ecmascript", true)]
+    [InlineData("Application/JavaScript; charset=utf-8", true)]
     [InlineData("text/html", false)]
+    [InlineData("text/javascript; =", false)]
+    [InlineData(null, false)]
     [InlineData("invalid media type", false)]
     [InlineData("", false)]
-    public async Task RestrictsDefaultInstanceModulesToJavaScript(string mediaType, bool isJavaScript)
+    public async Task RestrictsDefaultInstanceModulesToJavaScript(string? mediaType, bool isJavaScript)
     {
         var provider = A.Fake<IAppSurfaceDocsMarkdownFenceProvider>();
         var stream = new MemoryStream("export {};"u8.ToArray());
         A.CallTo(() => provider.GetAssetAsync(A<AppSurfaceDocsMarkdownFenceInstanceContext>._, AssetId, A<CancellationToken>._))
-            .Returns(new ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>(new AppSurfaceDocsMarkdownFenceAssetContent(stream, mediaType)));
+            .Returns(new ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>(new AppSurfaceDocsMarkdownFenceAssetContent(stream, mediaType!)));
         using var services = await CreateServicesAsync(provider);
         var context = CreateRequest(services, ProviderId, AssetId);
 

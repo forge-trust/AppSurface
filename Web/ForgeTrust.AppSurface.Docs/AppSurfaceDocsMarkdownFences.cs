@@ -120,9 +120,12 @@ internal sealed record AppSurfaceDocsMarkdownFenceMount(
     string RoutePath,
     string Payload);
 
-/// <summary>Provides a module asset response for an authorized Docs asset request.</summary>
-/// <param name="Content">The response stream. The Docs endpoint disposes it after the response completes.</param>
-/// <param name="ContentType">The validated media type sent with the response.</param>
+/// <summary>Provides a module asset for live Docs and project-backed exports.</summary>
+/// <param name="Content">The stream, which Docs disposes after serving or hashing it, or if its media type is unsupported.</param>
+/// <param name="ContentType">
+/// The provider's JavaScript or ECMAScript media type. Docs preserves the supplied value when serving the module and
+/// recording the export receipt. See <see cref="DocFenceModule.IsJavaScriptMediaType"/> for the validation rule.
+/// </param>
 public sealed record AppSurfaceDocsMarkdownFenceAssetContent(Stream Content, string ContentType);
 
 /// <summary>Describes an authoring or artifact diagnostic associated with a source fence.</summary>

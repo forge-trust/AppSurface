@@ -51,7 +51,8 @@ public sealed class ExportSourceResolver
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>
-    /// Gets or sets the maximum time to wait for the launched target app to emit a listening URL.
+    /// Gets or sets the maximum time to wait for an ordinary launched target app to emit a listening URL.
+    /// Private handoff launches use the caller's cancellation token for the entire startup budget.
     /// </summary>
     public TimeSpan ListeningUrlTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
@@ -120,9 +121,9 @@ public sealed class ExportSourceResolver
     /// Thrown when a direct URL source is not reachable, times out, or a project launch cannot be prepared.
     /// </exception>
     /// <exception cref="TimeoutException">
-    /// Thrown when a launched project or DLL does not publish a listening URL within
+    /// Thrown when an ordinary launched project or DLL does not publish a listening URL within
     /// <see cref="ListeningUrlTimeout"/> or does not become ready within
-    /// <see cref="AppReadyTimeout"/>.
+    /// <see cref="AppReadyTimeout"/>. Private handoff launches use the caller's cancellation token.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// Thrown when a launched process exits before becoming crawlable or reports an unusable startup state.
@@ -135,6 +136,11 @@ public sealed class ExportSourceResolver
         CancellationToken cancellationToken = default)
     {
         var startupStopwatch = Stopwatch.StartNew();
+
+        if (request.UsePrivateHandoffReadiness)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
 
         if (request.SourceKind == ExportSourceKind.Url)
         {
@@ -164,33 +170,48 @@ public sealed class ExportSourceResolver
 
         try
         {
-            process.Start();
-            _logger.LogInformation(
-                "Started target application process for export. Listening timeout: {ListeningTimeout}s, ready timeout: {ReadyTimeout}s",
-                ListeningUrlTimeout.TotalSeconds,
-                AppReadyTimeout.TotalSeconds);
-
-            var baseUrl = await WaitForBoundBaseUrlAsync(boundBaseUrlSource, logs, cancellationToken);
-            if (request.UsePrivateHandoffReadiness && !IsLoopbackListeningBaseUrl(baseUrl))
+            if (request.UsePrivateHandoffReadiness)
             {
-                throw new InvalidOperationException(
-                    $"Target application published non-loopback listening URL '{baseUrl}' for a private project handoff. "
-                    + "Configure the consuming host to bind only to loopback.");
+                cancellationToken.ThrowIfCancellationRequested();
             }
 
-            if (!request.UsePrivateHandoffReadiness)
+            process.Start();
+            string baseUrl;
+            if (request.UsePrivateHandoffReadiness)
             {
+                _logger.LogInformation(
+                    "Started target application process for private handoff. Waiting for its listener under caller cancellation.");
+                baseUrl = await boundBaseUrlSource.Task.WaitAsync(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (process.HasExited || Volatile.Read(ref processExited) == 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Target application exited before it became ready.{Environment.NewLine}{GetRecentLogs(logs)}");
+                }
+
+                if (!IsLoopbackListeningBaseUrl(baseUrl))
+                {
+                    throw new InvalidOperationException(
+                        $"Target application published non-loopback listening URL '{baseUrl}' for a private project handoff. "
+                        + "Configure the consuming host to bind only to loopback.");
+                }
+
+                _logger.LogInformation(
+                    "Skipping the generic HTTP readiness probe for the private project handoff workflow.");
+            }
+            else
+            {
+                _logger.LogInformation(
+                    "Started target application process for export. Listening timeout: {ListeningTimeout}s, ready timeout: {ReadyTimeout}s",
+                    ListeningUrlTimeout.TotalSeconds,
+                    AppReadyTimeout.TotalSeconds);
+                baseUrl = await WaitForBoundBaseUrlAsync(boundBaseUrlSource, logs, cancellationToken);
                 await WaitForAppReadyAsync(
                     baseUrl,
                     process,
                     () => Volatile.Read(ref processExited) == 1,
                     logs,
                     cancellationToken);
-            }
-            else
-            {
-                _logger.LogInformation(
-                    "Skipping the generic HTTP readiness probe for the private project handoff workflow.");
             }
 
             startupStopwatch.Stop();

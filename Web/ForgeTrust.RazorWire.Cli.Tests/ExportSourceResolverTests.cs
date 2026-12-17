@@ -146,6 +146,143 @@ public class ExportSourceResolverTests
     }
 
     [Fact]
+    public async Task ResolveAsync_PrivateHandoff_WaitsPastTheGenericListenerTimeout()
+    {
+        var privateProcess = new FakeTargetAppProcess();
+        var privateResolver = CreateResolver(
+            new FakeTargetAppProcessFactory(_ => privateProcess),
+            new ThrowingHttpClientFactory());
+        privateResolver.ListeningUrlTimeout = TimeSpan.Zero;
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false)
+        {
+            UsePrivateHandoffReadiness = true
+        };
+
+        using var cancellation = new CancellationTokenSource();
+        var privateResolution = privateResolver.ResolveAsync(request, cancellation.Token);
+
+        // Observe the ordinary timeout before publishing the private listener.
+        var ordinaryProcess = new FakeTargetAppProcess();
+        var ordinaryResolver = CreateResolver(
+            new FakeTargetAppProcessFactory(_ => ordinaryProcess),
+            new ThrowingHttpClientFactory());
+        ordinaryResolver.ListeningUrlTimeout = TimeSpan.Zero;
+        try
+        {
+            var timeout = await Assert.ThrowsAsync<TimeoutException>(() =>
+                ordinaryResolver.ResolveAsync(request with { UsePrivateHandoffReadiness = false }));
+            Assert.Contains("listening URL within 0 seconds", timeout.Message, StringComparison.Ordinal);
+            Assert.True(ordinaryProcess.Disposed);
+            Assert.False(privateResolution.IsCompleted);
+
+            privateProcess.EmitOutput("Now listening on: http://127.0.0.1:5013");
+            await using var result = await privateResolution.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("http://127.0.0.1:5013", result.BaseUrl);
+        }
+        finally
+        {
+            cancellation.Cancel();
+        }
+
+        Assert.True(privateProcess.Disposed);
+    }
+
+    [Fact]
+    public async Task ResolveAsync_PrivateHandoff_CallerCancellationDisposesTheProcess()
+    {
+        var process = new FakeTargetAppProcess();
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        resolver.ListeningUrlTimeout = TimeSpan.Zero;
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false)
+        {
+            UsePrivateHandoffReadiness = true
+        };
+
+        using var cancellation = new CancellationTokenSource();
+        var resolution = resolver.ResolveAsync(request, cancellation.Token);
+        cancellation.Cancel();
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => resolution);
+        Assert.Equal(cancellation.Token, failure.CancellationToken);
+        Assert.True(process.Disposed);
+    }
+
+    [Fact]
+    public async Task ResolveAsync_PrivateHandoff_ProcessExitBeforeListenerDisposesTheProcess()
+    {
+        var process = new FakeTargetAppProcess();
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false)
+        {
+            UsePrivateHandoffReadiness = true
+        };
+
+        var resolution = resolver.ResolveAsync(request);
+        process.EmitError("private startup failed");
+        process.TriggerExit();
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => resolution);
+        Assert.Contains("before publishing a listening URL", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("private startup failed", failure.Message, StringComparison.Ordinal);
+        Assert.True(process.Disposed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResolveAsync_PrivateHandoff_RejectsCancellationOrExitAfterListener(bool cancel)
+    {
+        var process = new FakeTargetAppProcess();
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false)
+        {
+            UsePrivateHandoffReadiness = true
+        };
+
+        using var cancellation = new CancellationTokenSource();
+        process.OnStart = () =>
+        {
+            process.EmitOutput("Now listening on: http://127.0.0.1:5014");
+            if (cancel)
+            {
+                cancellation.Cancel();
+            }
+            else
+            {
+                process.TriggerExit();
+            }
+        };
+
+        if (cancel)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => resolver.ResolveAsync(request, cancellation.Token));
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => resolver.ResolveAsync(request, cancellation.Token));
+            Assert.Contains("before it became ready", failure.Message, StringComparison.Ordinal);
+        }
+
+        Assert.True(process.Disposed);
+    }
+
+    [Fact]
+    public async Task ResolveAsync_PrivateHandoff_PreCanceledTokenDoesNotStartTheProcess()
+    {
+        var process = new FakeTargetAppProcess();
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false)
+        {
+            UsePrivateHandoffReadiness = true
+        };
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => resolver.ResolveAsync(request, cancellation.Token));
+        Assert.False(process.Started);
+    }
+
+    [Fact]
     public async Task ResolveAsync_Should_Reject_A_NonLoopbackListener_For_Private_Project_Handoff()
     {
         var fakeProcess = new FakeTargetAppProcess();

@@ -5,7 +5,6 @@
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
-    <ArtifactsProjectName>ForgeTrust.AppSurface.Docs.LikeC4.Tasks</ArtifactsProjectName>
   </PropertyGroup>
 
   <ItemGroup>
@@ -23,4 +22,13 @@
       <Private>false</Private>
     </Reference>
   </ItemGroup>
+
+  <Target Name="GetAppSurfaceDocsLikeC4TaskAssets" Returns="$(ProjectAssetsFile)" />
+
+  <Target Name="GetAppSurfaceDocsLikeC4TaskFiles" DependsOnTargets="GetTargetPath"
+          Returns="@(_AppSurfaceDocsLikeC4TaskFiles)">
+    <ItemGroup>
+      <_AppSurfaceDocsLikeC4TaskFiles Include="$(TargetPath);$(TargetDir)ForgeTrust.AppSurface.Core.dll;$(ProjectDepsFilePath)" />
+    </ItemGroup>
+  </Target>
 </Project>
