@@ -19,7 +19,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest import mock
+import unittest.mock as mock
 
 from fixture_test_support import ROOT
 

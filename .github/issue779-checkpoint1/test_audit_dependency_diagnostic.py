@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import time
 import unittest
-from unittest import mock
+import unittest.mock as mock
 
 
 ROOT = Path(__file__).resolve().parent
