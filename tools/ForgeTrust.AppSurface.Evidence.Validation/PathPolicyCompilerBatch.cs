@@ -135,14 +135,15 @@ internal static partial class PathPolicyCompilation
             await RestoreAsync(settings.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
         }
 
-        // Preserve response files, package feeds and framework selection for individual owners.
-        foreach (var key in pending.Except(batches.SelectMany(batch => batch.Projects)))
+        // One restore covers all frameworks of an individual entry and preserves its response files and feed.
+        var individual = pending.Except(batches.SelectMany(batch => batch.Projects));
+        foreach (var project in individual.Select(key => key.ProjectPath).Distinct(PathComparer))
         {
-            var owner = workspace.OwnerFor(key);
-            var settings = PathPolicyBuildSettings.ForCapture(key.ProjectPath, owner.EntryPath, workspace.Configuration, key.TargetFramework);
-            var arguments = settings.RestoreArguments(key.ProjectPath);
-            await workspace.AddFixtureArgumentsAsync(owner.EntryPath, arguments, cancellationToken).ConfigureAwait(false);
-            await RestoreAsync(arguments, owner.ToString()).ConfigureAwait(false);
+            var entry = RelativePath(workspace.SnapshotRoot, project);
+            var settings = PathPolicyBuildSettings.ForCapture(project, entry, workspace.Configuration);
+            var arguments = settings.RestoreArguments(project);
+            await workspace.AddFixtureArgumentsAsync(entry, arguments, cancellationToken).ConfigureAwait(false);
+            await RestoreAsync(arguments, entry).ConfigureAwait(false);
         }
 
         async Task RestoreAsync(List<string> arguments, string subject)
@@ -195,10 +196,8 @@ internal static partial class PathPolicyCompilation
     {
         // The capture import is a global property. Keep it out of the entire build graph
         // of any owner that relies on its own import or has a nonstandard build context.
-        var individual = graph.Projects.Values.Where(item => !item.CanBatch
-                || PathPolicyFixtureFeed.GetPackageFamily(RelativePath(workspace.SnapshotRoot, item.ProjectPath)) is not null)
-            .Select(item => item.ProjectPath).ToHashSet(PathComparer);
-        graph.ExpandConsumers(individual, cancellationToken);
+        var individual = graph.IndividualProjects(item =>
+            PathPolicyFixtureFeed.GetPackageFamily(RelativePath(workspace.SnapshotRoot, item.ProjectPath)) is not null, cancellationToken);
         var groups = selections.Where(item => !individual.Contains(item.ProjectPath))
             .GroupBy(item => PathPolicyBuildSettings.ForCapture(item.ProjectPath, workspace.OwnerFor(item).EntryPath,
                 workspace.Configuration, item.TargetFramework));

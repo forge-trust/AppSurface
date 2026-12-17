@@ -34,6 +34,10 @@ internal sealed record ProjectEvaluationContext(string TargetFramework, string[]
 /// <param name="Contexts">Distinct inner builds in framework order.</param>
 internal sealed record ProjectInventory(string ProjectPath, bool CanBatch, IReadOnlyList<ProjectEvaluationContext> Contexts)
 {
+    /// <summary>Absolute restore and compiler output locations that must be exclusive to one project within a batch.</summary>
+    /// <remarks>Includes discovery and explicit framework values. Projects evaluated individually need no shared path checks.</remarks>
+    public string[] IntermediatePaths { get; init; } = [];
+
     /// <summary>Chooses the same inner builds for the shared inventory and SDK response-file queries.</summary>
     /// <param name="target">The initial TargetFramework value, possibly empty.</param>
     /// <param name="targets">The initial semicolon-delimited TargetFrameworks property, possibly empty.</param>
@@ -125,18 +129,39 @@ public sealed class PathPolicyInventoryTask : ITask
         var (frameworks, singleTarget) = ProjectInventory.SelectFrameworks(
             initial.GetPropertyValue("TargetFramework"), initial.GetPropertyValue("TargetFrameworks"));
         var canBatch = singleTarget && SupportsBatchCapture(initial);
+        var intermediatePaths = new HashSet<string>(PathPolicyProjectGraph.PathComparer);
+        if (canBatch)
+            AddIntermediatePaths(initial, intermediatePaths);
         var contexts = new List<ProjectEvaluationContext>();
         foreach (var framework in frameworks)
         {
             var inner = settings with { TargetFramework = framework };
             var effective = collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null);
             canBatch = canBatch && SupportsBatchCapture(effective);
+            if (canBatch)
+                AddIntermediatePaths(effective, intermediatePaths);
             var context = new ProjectEvaluationContext(framework, includeSources ? Paths(effective, "Compile").ToArray() : [],
                 Paths(effective, "ProjectReference").ToArray());
             contexts.Add(context.ReconcileReferences(Paths(initial, "ProjectReference"), singleTarget));
         }
 
-        return new(project, canBatch, contexts);
+        return new(project, canBatch, contexts) { IntermediatePaths = canBatch ? intermediatePaths.ToArray() : [] };
+    }
+
+    private static readonly string[] IntermediatePathProperties =
+        ["ProjectAssetsFile", "IntermediateOutputPath", "MSBuildProjectExtensionsPath"];
+
+    private static void AddIntermediatePaths(Project project, HashSet<string> paths)
+    {
+        // Authored MSBuild paths can be absolute or redirect outside the project with "..".
+        foreach (var property in IntermediatePathProperties)
+        {
+            var value = project.GetPropertyValue(property);
+            if (value.Length == 0)
+                continue;
+            var path = Path.GetFullPath(value.Replace('\\', Path.DirectorySeparatorChar), project.DirectoryPath);
+            paths.Add(Path.TrimEndingDirectorySeparator(path));
+        }
     }
 
     // MSBuild's task reads the first three directly from project items. Common targets
@@ -283,11 +308,9 @@ public sealed class PathPolicyBatchFilterTask : ITask
         var dependencies = request.Dependencies.ToHashSet(PathPolicyProjectGraph.PathComparer);
         // A new reference may point at an unexamined project or another owner in this batch.
         // Neither was checked as a dependency when the traversal was planned.
-        var individual = graph.Projects.Values.Where(item => !item.CanBatch || item.Contexts is not [var context]
+        var individual = graph.IndividualProjects(item => item.Contexts is not [var context]
                 || (!dependencies.Contains(item.ProjectPath) && context.TargetFramework != request.Settings.TargetFramework)
-                || context.ProjectReferences.Any(path => !dependencies.Contains(path)))
-            .Select(item => item.ProjectPath).ToHashSet(PathPolicyProjectGraph.PathComparer);
-        graph.ExpandConsumers(individual, CancellationToken.None);
+                || context.ProjectReferences.Any(path => !dependencies.Contains(path)), CancellationToken.None);
         // A new dependency outside this traversal may enclose another owner's build outputs,
         // including through further references. Do not compile even the surviving owners yet.
         if (graph.FindDependencies(owners, CancellationToken.None).Any(path => !graph.Projects.ContainsKey(path)))

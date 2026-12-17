@@ -31,6 +31,22 @@ internal sealed class PathPolicyProjectGraph
         _consumers = edges.ToLookup(edge => edge.Dependency, edge => edge.Consumer, PathComparer);
     }
 
+    /// <summary>Finds projects requiring individual restore and capture, including all callers of conflicting projects.</summary>
+    /// <param name="exclude">Additional exclusions for the current pass, such as a private package feed or a new dependency.</param>
+    /// <param name="cancellationToken">Cancels consumer traversal between projects.</param>
+    /// <returns>A fresh set of absolute paths. Recompute on the restored inventory because imports can redirect outputs.</returns>
+    internal HashSet<string> IndividualProjects(Func<ProjectInventory, bool> exclude, CancellationToken cancellationToken)
+    {
+        var individual = Projects.Values.Where(item => !item.CanBatch || exclude(item))
+            .Select(item => item.ProjectPath).ToHashSet(PathComparer);
+        var writers = Projects.Values.SelectMany(item => item.IntermediatePaths.Select(path => (Path: path, item.ProjectPath)))
+            .ToLookup(entry => entry.Path, entry => entry.ProjectPath, PathComparer);
+        foreach (var group in writers.Where(group => group.Count() > 1))
+            individual.UnionWith(group);
+        ExpandConsumers(individual, cancellationToken);
+        return individual;
+    }
+
     /// <summary>Finds every dependency reached through at least one reference, including unexamined leaf paths.</summary>
     /// <param name="projects">Absolute paths of the candidate owners.</param>
     /// <param name="cancellationToken">Cancels traversal between projects.</param>

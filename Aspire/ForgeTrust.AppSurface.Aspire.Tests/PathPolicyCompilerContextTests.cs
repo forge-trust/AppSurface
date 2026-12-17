@@ -898,6 +898,82 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Contains("MSBuild item evaluation failed for 'Library/Library.csproj'", error.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoadAsync_IsolatesCoLocatedProjectsAndTheirConsumers(bool throughReferences)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        var requested = new List<string>();
+        foreach (var name in new[] { "First", "Second" })
+        {
+            WriteFile(snapshot, $"Shared/{name}.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+                  </PropertyGroup>
+                  <ItemGroup><Compile Include="{name}.cs" /></ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"Shared/{name}.cs", $"public class {name} {{ }}");
+            if (throughReferences)
+            {
+                WriteFile(snapshot, $"{name}/Caller.csproj", $"""
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                      <ItemGroup><ProjectReference Include="../Shared/{name}.csproj" /></ItemGroup>
+                    </Project>
+                    """);
+                WriteFile(snapshot, $"{name}/Source.cs", $"public class Caller : {name} {{ }}");
+                requested.Add($"{name}/Source.cs");
+            }
+            else
+                requested.Add($"Shared/{name}.cs");
+
+            WriteFile(snapshot, $"Other{name}/Other.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"Other{name}/Source.cs", "public class Other { }");
+            requested.Add($"Other{name}/Source.cs");
+        }
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, requested,
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(requested.Order(StringComparer.Ordinal), contexts.Select(context => context.Path));
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 2, ForcedCaptures: 0),
+            ReadPathPolicyStages(compilerScratch));
+    }
+
+    [Fact]
+    public async Task LoadAsync_IsolatesIntermediatePathsThatConvergeOnlyAfterRestore()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        foreach (var name in new[] { "First", "Second" })
+        {
+            WriteFile(snapshot, $"{name}/{name}.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <IntermediateOutputPath Condition="Exists('$(BaseIntermediateOutputPath)project.assets.json')">../shared/</IntermediateOutputPath>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Source.cs", $"public class {name} {{ }}");
+        }
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["First/Source.cs", "Second/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["First", "Second"], contexts.Select(GetDeclaredTypeName));
+        // Discovery admits both. The filter sees the redirected intermediate directory and builds neither.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 2, ForcedCaptures: 0),
+            ReadPathPolicyStages(compilerScratch));
+    }
+
     [Fact]
     public async Task LoadAsync_KeepsDifferentFrameworksOutOfTheSameBatch()
     {
@@ -1406,6 +1482,40 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public async Task LoadAsync_OrderingRestoreUsesTheLockedDependencyFramework()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "Library/Library.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>netstandard2.1</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Library/Source.cs", "public class Library { }");
+        WriteFile(snapshot, "Library/packages.lock.json", """
+            { "version": 1, "dependencies": { ".NETStandard,Version=v2.1": {} } }
+            """);
+        WriteFile(snapshot, "src/Owner.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/nested/Child.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><ProjectReference Include="../../Library/Library.csproj" /></ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "src/nested/packages.lock.json", """
+            { "version": 1, "dependencies": { "net10.0": { "library": { "type": "Project" } } } }
+            """);
+        WriteFile(snapshot, "src/nested/Child.cs", "public class Child : Library { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["Library/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None, expandOwners: ["src/nested/Child.csproj"]);
+
+        Assert.Equal(["netstandard2.1", "net10.0"], contexts.Select(context => context.Owner.TargetFramework));
+        Assert.Equal(2, ReadPathPolicyStages(compilerScratch).Restores);
+    }
+
+    [Fact]
     public async Task LoadAsync_StopsBeforeCompilationWhenAnIndividualOrderingRestoreFails()
     {
         using var scratch = new ScratchDirectory();
@@ -1426,7 +1536,7 @@ public sealed class PathPolicyCompilerContextTests
             PathPolicyCompilation.LoadAsync(snapshot, ["src/nested/Source.cs"],
                 TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
 
-        Assert.Contains("src/nested/Child.csproj|net10.0|Release", error.Message, StringComparison.Ordinal);
+        Assert.Contains("SDK restore for compiler ordering failed for 'src/nested/Child.csproj'", error.Message, StringComparison.Ordinal);
         Assert.Contains("Child restore failed", error.Message, StringComparison.Ordinal);
         Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 0, Individual: 0, ForcedCaptures: 0, Restores: 2),
             ReadPathPolicyStages(compilerScratch));
