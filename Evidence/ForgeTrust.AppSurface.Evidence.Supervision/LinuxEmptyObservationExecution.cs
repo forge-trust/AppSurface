@@ -119,14 +119,14 @@ internal static partial class LinuxEmptyObservationExecution
                 accounts is { } ownedAccounts ? () => ownedAccounts.CloseAsync(cleanupToken) : null,
                 worker, custody, workspace).ConfigureAwait(false);
             var clock = TimeProvider.System;
-            resourceCloser.CloseExecutionResources(clock, owner is null ? null : () =>
+            var budget = resourceCloser.CloseExecutionResources(clock, owner is null ? null : () =>
             {
                 cleanupToken.ThrowIfCancellationRequested();
                 owner.RequireControlIdentity(cleanupToken);
                 return owner.SampleCleanupBudget();
             }, serverLifetime, job, owner, input, backend);
             await ReportWorkerFailureAsync(workerFailureMarker,
-                static (text, ct) => Console.Error.WriteLineAsync(text, ct), cleanupToken).ConfigureAwait(false);
+                static (text, ct) => Console.Error.WriteLineAsync(text, ct), clock, budget).ConfigureAwait(false);
         }
         return RequireResult(manifest, failed, resourceCloser.Failed, failures, token);
     }
@@ -156,12 +156,19 @@ internal static partial class LinuxEmptyObservationExecution
     }
 
     /// <summary>Writes a previously captured worker-failure marker after custody transfer and resource cleanup.</summary>
-    /// <remarks>Write faults cannot replace the worker failure; this operation may block, so cleanup must finish first.</remarks>
+    /// <remarks>Owner disposal cancels its borrowed token. Give the write only the unused part of the original
+    /// monotonic budget. Writers may block, so cleanup must finish first. Diagnostic faults preserve the worker failure.</remarks>
     internal static async ValueTask ReportWorkerFailureAsync(string? marker,
-        Func<ReadOnlyMemory<char>, CancellationToken, Task> writeLine, CancellationToken token)
+        Func<ReadOnlyMemory<char>, CancellationToken, Task> writeLine, TimeProvider clock,
+        (long StartedAt, TimeSpan Remaining) budget)
     {
         if (marker is null) return;
-        try { await writeLine(marker.AsMemory(), token).ConfigureAwait(false); }
+        try
+        {
+            var remaining = RequireFinalClose(clock, budget.StartedAt, budget.Remaining);
+            using var diagnostic = new CancellationTokenSource(remaining, clock);
+            await writeLine(marker.AsMemory(), diagnostic.Token).ConfigureAwait(false);
+        }
         catch (Exception error) when (Recoverable(error)) { }
     }
 
@@ -171,7 +178,8 @@ internal static partial class LinuxEmptyObservationExecution
     /// closing its owner. Deliberate owner disposal cancellation is not an expiry signal. Portable clock
     /// controls cannot establish native completion, account release, admission or a successful run.
     /// </remarks>
-    internal static void RequireFinalClose(TimeProvider clock, long startedAt, TimeSpan remaining,
+    /// <returns>The time still available after the original owner's final closes.</returns>
+    internal static TimeSpan RequireFinalClose(TimeProvider clock, long startedAt, TimeSpan remaining,
         CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
@@ -179,6 +187,7 @@ internal static partial class LinuxEmptyObservationExecution
         var elapsed = clock.GetElapsedTime(startedAt);
         if (elapsed < TimeSpan.Zero || elapsed >= remaining) throw Rejected();
         token.ThrowIfCancellationRequested();
+        return remaining - elapsed;
     }
 
     /// <summary>Shares phase recording and the failure latch across the original cleanup closes.</summary>
@@ -282,7 +291,9 @@ internal static partial class LinuxEmptyObservationExecution
         /// <param name="backend">The original backend, when connected.</param>
         /// <remarks>Expected cancellation from closing the owner does not replace the captured monotonic deadline.
         /// Any retained process-level server fault propagates after these final closes.</remarks>
-        internal void CloseExecutionResources(TimeProvider clock, Func<(long StartedAt, TimeSpan Remaining)>? sampleFinalCloseBudget,
+        /// <returns>The original deadline sample for post-close diagnostics, or zero when no sample was obtained.</returns>
+        internal (long StartedAt, TimeSpan Remaining) CloseExecutionResources(TimeProvider clock,
+            Func<(long StartedAt, TimeSpan Remaining)>? sampleFinalCloseBudget,
             CancellationTokenSource? serverLifetime, CancellationTokenSource? job,
             IDisposable? owner, IDisposable? input, IDisposable? backend)
         {
@@ -297,6 +308,7 @@ internal static partial class LinuxEmptyObservationExecution
             if (sampleFinalCloseBudget is not null)
                 Close(EvidenceNativeObservationPhase.FinalDeadline, () => RequireFinalClose(clock, budget.StartedAt, budget.Remaining));
             if (_fatalServerFault is not null) ExceptionDispatchInfo.Throw(_fatalServerFault);
+            return budget;
         }
 
         /// <summary>Closes one synchronous resource and records recoverable errors for later rejection.</summary>

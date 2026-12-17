@@ -554,6 +554,7 @@ class WorkerHitCustodyTests(unittest.TestCase):
                     try:
                         os.close(fd)
                     except OSError:
+                        # Preserve the original test failure if a retained descriptor already closed.
                         pass
                 raise
             finally:
@@ -561,6 +562,7 @@ class WorkerHitCustodyTests(unittest.TestCase):
                     try:
                         os.close(fd)
                     except OSError:
+                        # A failed close can leave an already closed descriptor in the pending set.
                         pass
 
 

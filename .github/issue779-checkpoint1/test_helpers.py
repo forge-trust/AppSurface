@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 import binding
 
@@ -26,6 +27,15 @@ slot_helpers_spec.loader.exec_module(slot_helpers)
 
 
 class CurrentModuleLoading(unittest.TestCase):
+    def test_peer_binds_with_the_supervisors_non_deleting_endpoint(self):
+        repository = Path(__file__).resolve().parents[2]
+        project = repository / PEER_PROJECT
+        endpoint = repository / "Evidence/ForgeTrust.AppSurface.Evidence.Supervision/LinuxOwnedUnixEndPoint.cs"
+        linked = ET.parse(project).findall(".//Compile[@Include]")
+        self.assertIn(endpoint, [(project.parent / item.attrib["Include"]).resolve() for item in linked])
+        broker = project.with_name("Program.cs").read_text(encoding="utf-8")
+        self.assertIn("listener.Bind(new LinuxOwnedUnixEndPoint(selected.Socket))", broker)
+
     def test_executes_the_verified_buffer_with_its_source_origin(self):
         with tempfile.TemporaryDirectory(prefix="c1-current-module-") as temporary:
             source_root = Path(temporary).resolve()

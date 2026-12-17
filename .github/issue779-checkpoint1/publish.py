@@ -98,6 +98,7 @@ def command(argv, phase, log, source_root, environment, deadline):
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
+                        # The group can exit after the probe. Still wait and verify absence below.
                         pass
                 cleanup_end = time.monotonic() + 5
                 process.wait(timeout=5)

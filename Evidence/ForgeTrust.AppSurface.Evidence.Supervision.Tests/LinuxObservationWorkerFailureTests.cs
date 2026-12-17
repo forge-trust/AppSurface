@@ -42,12 +42,20 @@ public sealed class LinuxObservationWorkerFailureTests
     public async Task ReportsOnlyTheClosedMarkerAfterCheckingIdentity(string text, string? expected)
     {
         using var writer = new StringWriter();
-        using var lifetime = new CancellationTokenSource();
+        using var lifetime = new SupervisionTeardownDeadline(TimeProvider.System);
+        lifetime.Begin(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(30));
+        var borrowed = lifetime.Token;
         var operations = new List<string>();
         var marker = LinuxEmptyObservationExecution.CaptureWorkerFailureMarker(
-            token => { Assert.Equal(lifetime.Token, token); operations.Add("identity"); },
-            () => { operations.Add("output"); return Receipt(text); }, lifetime.Token);
-        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker, writer.WriteLineAsync, lifetime.Token);
+            token => { Assert.Equal(borrowed, token); operations.Add("identity"); },
+            () => { operations.Add("output"); return Receipt(text); }, borrowed);
+        var errors = new List<Exception>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(_ => { }, errors.Add);
+        var budget = closer.CloseExecutionResources(TimeProvider.System, lifetime.SampleRemaining,
+            null, null, lifetime, null, null);
+        Assert.Empty(errors);
+        Assert.True(borrowed.IsCancellationRequested);
+        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker, writer.WriteLineAsync, TimeProvider.System, budget);
         Assert.Equal(["identity", "output"], operations);
         Assert.Equal(expected is null ? "" : expected + writer.NewLine, writer.ToString());
     }
@@ -66,7 +74,7 @@ public sealed class LinuxObservationWorkerFailureTests
         var marker = LinuxEmptyObservationExecution.CaptureWorkerFailureMarker(_ => Step(),
             () => { Step(); return Receipt("ASEVDOBS:Collect:Io\n"); }, default);
         await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker,
-            (_, _) => { Step(); return Task.CompletedTask; }, default);
+            (_, _) => { Step(); return Task.CompletedTask; }, TimeProvider.System, DiagnosticBudget());
         Assert.Equal(failAt, attempts);
     }
 
@@ -81,7 +89,7 @@ public sealed class LinuxObservationWorkerFailureTests
         operations.Add("resource-closes");
         var write = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var report = LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker,
-            (_, _) => { operations.Add("write"); return write.Task; }, default);
+            (_, _) => { operations.Add("write"); return write.Task; }, TimeProvider.System, DiagnosticBudget());
 
         try
         {
@@ -94,6 +102,9 @@ public sealed class LinuxObservationWorkerFailureTests
             await report;
         }
     }
+
+    private static (long StartedAt, TimeSpan Remaining) DiagnosticBudget() =>
+        (TimeProvider.System.GetTimestamp(), TimeSpan.FromSeconds(30));
 
     private static SupervisionOutputReceipt Receipt(string text)
     {

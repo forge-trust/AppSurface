@@ -1,6 +1,5 @@
 """Historical bounded C1 utility ownership and joined output, extracted without predicate changes."""
 import hashlib,json,os,re,signal,stat,subprocess,time,uuid
-from pathlib import Path
 
 ROOT_PREFIX = ['/usr/bin/sudo', '-n', '/usr/bin/env', '-i', 'PATH=/usr/bin:/usr/sbin',
                'LANG=C', 'LC_ALL=C', '/usr/bin/bash', '--noprofile', '--norc']

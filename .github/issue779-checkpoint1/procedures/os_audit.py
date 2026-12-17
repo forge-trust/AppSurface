@@ -337,6 +337,7 @@ class Audit:
                     if group_present:
                         os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
+                    # The group exited between the probe and kill. Reap and recheck below.
                     pass
                 except BaseException as caught:
                     error = error or caught
@@ -355,6 +356,7 @@ class Audit:
                 try:
                     os.killpg(process.pid, 0)
                 except ProcessLookupError:
+                    # Absence after the wait is the expected final state.
                     pass
                 except BaseException as caught:
                     error = error or caught

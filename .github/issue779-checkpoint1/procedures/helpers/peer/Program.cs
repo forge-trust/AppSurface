@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using ForgeTrust.AppSurface.Evidence.Supervision;
 using Microsoft.Win32.SafeHandles;
 
 /// <summary>Private N03 observation broker. It sends no bytes to the accepted worker socket.</summary>
@@ -47,7 +48,8 @@ internal static class Program
                 try { peer?.Dispose(); } catch (Exception) { Interlocked.Exchange(ref interruptionCloseFailed, 1); }
                 try { listener?.Dispose(); } catch (Exception) { Interlocked.Exchange(ref interruptionCloseFailed, 1); }
             });
-            listener.Bind(new UnixDomainSocketEndPoint(selected.Socket));
+            // Keep pathname cleanup with the fixture owner, including on cancellation and quarantine.
+            listener.Bind(new LinuxOwnedUnixEndPoint(selected.Socket));
             File.SetUnixFileMode(selected.Socket, UnixFileMode.UserRead | UnixFileMode.UserWrite
                 | UnixFileMode.GroupRead | UnixFileMode.GroupWrite);
             listener.Listen(1);

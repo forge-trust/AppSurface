@@ -1204,7 +1204,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("./.github/workflows/issue779-checkpoint1-worker.yml", caller["uses"].AsScalar());
         Assert.DoesNotContain(new YamlScalarNode("with"), caller.Children.Keys);
         var collection = jobs["coverage-collection"].AsMapping();
-        Assert.Contains("needs.observation-worker-qualification.result == 'success'", collection["if"].AsScalar());
+        Assert.EndsWith("&& (needs.observation-worker-qualification.result == 'success' || " +
+            "(github.event_name != 'pull_request' && needs.coverage-evidence-plan.outputs.requires_coverage != 'true' && " +
+            "needs.observation-worker-qualification.result == 'skipped')) }}", collection["if"].AsScalar(), StringComparison.Ordinal);
         var steps = collection["steps"].AsSequence();
         var download = FindStep(steps, "Download same-attempt Observation native coverage");
         var collect = FindStep(steps, "Collect solution coverage");

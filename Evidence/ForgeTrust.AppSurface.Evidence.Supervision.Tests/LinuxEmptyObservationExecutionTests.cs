@@ -518,6 +518,23 @@ public sealed class LinuxEmptyObservationExecutionTests
         Assert.Empty(errors);
     }
 
+    [Fact]
+    public async Task WorkerDiagnosticsCannotRenewTheBudgetAfterTheLastClose()
+    {
+        var clock = new Clock();
+        var errors = new List<Exception>();
+        var closer = new LinuxEmptyObservationExecution.ResourceCloser(_ => { }, errors.Add);
+        var budget = closer.CloseExecutionResources(clock, () => (clock.GetTimestamp(), TimeSpan.FromSeconds(3)),
+            null, null, null, null, new CloseProbe(() => clock.Advance(2)));
+        Assert.Empty(errors);
+        Assert.Equal(TimeSpan.FromSeconds(1),
+            LinuxEmptyObservationExecution.RequireFinalClose(clock, budget.StartedAt, budget.Remaining));
+        clock.Advance(1);
+        using var writer = new StringWriter();
+        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync("ASEVDOBS:Collect:Io", writer.WriteLineAsync, clock, budget);
+        Assert.Empty(writer.ToString());
+    }
+
     [Theory]
     [InlineData(2, false)]
     [InlineData(3, true)]

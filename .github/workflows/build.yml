@@ -858,7 +858,14 @@ jobs:
 
   coverage-collection:
     needs: [coverage-evidence-plan, coverage-cli-candidate, observation-worker-qualification]
-    if: ${{ !cancelled() && needs.coverage-evidence-plan.result == 'success' && ((needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-cli-candidate.result == 'success' && needs.observation-worker-qualification.result == 'success') || (needs.coverage-evidence-plan.outputs.requires_coverage != 'true' && needs.coverage-cli-candidate.result == 'skipped')) }}
+    # Every PR runs qualification, including plans that skip coverage collection.
+    if: >-
+      ${{ !cancelled() && needs.coverage-evidence-plan.result == 'success' &&
+      ((needs.coverage-evidence-plan.outputs.requires_coverage == 'true' && needs.coverage-cli-candidate.result == 'success') ||
+      (needs.coverage-evidence-plan.outputs.requires_coverage != 'true' && needs.coverage-cli-candidate.result == 'skipped')) &&
+      (needs.observation-worker-qualification.result == 'success' ||
+      (github.event_name != 'pull_request' && needs.coverage-evidence-plan.outputs.requires_coverage != 'true' &&
+      needs.observation-worker-qualification.result == 'skipped')) }}
     # Microsoft.Playwright 1.60.0 supports this image; ubuntu-latest may advance beyond its host table.
     runs-on: ubuntu-24.04
     # Full collection takes 53 to 60 minutes, and 60-minute limits cancelled healthy runs. The validator stops

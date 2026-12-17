@@ -8,4 +8,7 @@
     <SelfContained>false</SelfContained>
     <AssemblyName>NativePeerBroker</AssemblyName>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/LinuxOwnedUnixEndPoint.cs" Link="LinuxOwnedUnixEndPoint.cs" />
+  </ItemGroup>
 </Project>

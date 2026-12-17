@@ -15,16 +15,16 @@
       "historical_path": "packet/cases/N03/tooling/.github/issue779-csharp-native/Program.cs",
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/helpers/peer/Program.cs",
-      "ported_sha256": "81325526ac98da738b749b07d932f5276fb303479da8f72bdb5d685134ab4066",
+      "ported_sha256": "63a3b7ceb30e46b651f92879fa2638dedf12dff72d568f2fec4f4799e012aa7a",
       "sha256": "02a28424a2d57c56213fae8618d50df1019986cadf89246e2ce11411a23c967a"
     },
     {
       "bytes": 364,
       "delta": [],
       "historical_path": "packet/cases/N03/tooling/.github/issue779-csharp-native/NativePeerBroker.csproj",
-      "port_status": "byte-identical-helper-or-parser-only",
+      "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/helpers/peer/NativePeerBroker.csproj",
-      "ported_sha256": "92da6c96d4c88fae754ece54af775a00c1d713c7e44b9a76bda7cc768773514e",
+      "ported_sha256": "f03262f2700472a2a11bd3e9751d9484828b1521cafa9af07870b0a169b77a6e",
       "sha256": "92da6c96d4c88fae754ece54af775a00c1d713c7e44b9a76bda7cc768773514e"
     },
     {
