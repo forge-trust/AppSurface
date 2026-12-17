@@ -296,6 +296,7 @@ class Runner:
                         else:
                             os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
+                        # The group can exit before killpg. We still wait and verify its absence below.
                         pass
                     except BaseException as caught:
                         error = error or caught

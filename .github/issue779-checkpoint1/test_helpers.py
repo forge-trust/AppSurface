@@ -2,7 +2,6 @@
 
 import hashlib
 import importlib.util
-import os
 from pathlib import Path
 import tempfile
 import time
