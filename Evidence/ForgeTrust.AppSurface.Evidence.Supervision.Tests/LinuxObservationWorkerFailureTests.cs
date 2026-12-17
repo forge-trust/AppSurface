@@ -5,6 +5,17 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
 public sealed class LinuxObservationWorkerFailureTests
 {
+    [Fact]
+    public void MarkerRequiresACompleteNonemptyPrefixWithinTheDiagnosticLimit()
+    {
+        const string marker = "ASEVDOBS:Collect:Io";
+        var atLimit = (marker + "\n").PadRight(2048, 'x');
+        Assert.Null(LinuxObservationWorkerFailure.Read(null));
+        Assert.Null(LinuxObservationWorkerFailure.Read(Receipt("")));
+        Assert.Equal(marker, LinuxObservationWorkerFailure.Read(Receipt(atLimit)));
+        Assert.Null(LinuxObservationWorkerFailure.Read(Receipt(atLimit + "x")));
+    }
+
     [Theory]
     [InlineData("ASEVDOBS:Collect:Io\n", "ASEVDOBS:Collect:Io")]
     [InlineData("unrelated output\nASEVDOBS:Exit:Admission\nprivate details\n", "ASEVDOBS:Exit:Admission")]

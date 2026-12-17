@@ -8,6 +8,16 @@ public sealed class SupervisionOutputCollectorTests
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(10);
 
     [Fact]
+    public void UninitializedPrefixDoesNotCountAsAllBytesRetained()
+    {
+        var uninitialized = new SupervisionOutputStreamReceipt(0, default, true, SupervisionOutputFailure.None);
+        var empty = uninitialized with { Prefix = [] };
+
+        Assert.False(uninitialized.AllBytesRetained);
+        Assert.True(empty.AllBytesRetained);
+    }
+
+    [Fact]
     public async Task CollectAsync_JoinsTwoEofsAndCopiesPrefixesWithoutClosingCallerStreams()
     {
         var bytes = new byte[] { 1, 2, 3, 4 };

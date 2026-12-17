@@ -232,6 +232,25 @@ public sealed class SupervisionTeardownDeadlineTests
     }
 
     [Fact]
+    public void QueuedTimerCallbackAfterDisposalCannotRearmOrReopenTheSchedule()
+    {
+        var clock = new ManualClock();
+        var deadline = new SupervisionTeardownDeadline(clock);
+        deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        deadline.Dispose();
+        var reads = clock.TimestampReads;
+
+        clock.DeliverQueuedCallback();
+
+        Assert.True(token.IsCancellationRequested);
+        Assert.Equal(reads, clock.TimestampReads);
+        Assert.Equal(1, clock.CreatedTimers);
+        Assert.Equal(1, clock.DisposedTimers);
+        Assert.Throws<ObjectDisposedException>(() => { _ = deadline.Cancellation; });
+    }
+
+    [Fact]
     public void DisposeBeforeBeginCreatesNoTimerAndCannotReopen()
     {
         var clock = new ManualClock();
@@ -505,6 +524,7 @@ public sealed class SupervisionTeardownDeadlineTests
                 foreach (var timer in _timers.ToArray()) timer.FireDue();
         }
         internal void FireEarly() { foreach (var timer in _timers.ToArray()) timer.FireEarly(); }
+        internal void DeliverQueuedCallback() => Assert.Single(_timers).DeliverQueued();
     }
 
     private sealed class ManualTimer(ManualClock clock, TimerCallback callback, object? state) : ITimer
@@ -533,6 +553,8 @@ public sealed class SupervisionTeardownDeadlineTests
         {
             if (!_disposed) { _due = null; callback(state); }
         }
+        // A callback already queued by the timer can race its disposal.
+        internal void DeliverQueued() => callback(state);
         public void Dispose()
         {
             if (_disposed) return;

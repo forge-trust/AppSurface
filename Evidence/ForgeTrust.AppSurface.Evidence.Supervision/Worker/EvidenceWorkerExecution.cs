@@ -380,36 +380,7 @@ internal sealed class EvidenceWorkerExecution
                     return (EvidenceWorkerStageOutcome.Cancelled, default);
                 }
 
-                EvidenceWorkerStageOutcome? rejectedOutcome = null;
-                lock (_gate)
-                {
-                    var staleLease = !HasCurrentArmedLease();
-                    if (Remaining(deadline, stageStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
-                    {
-                        LatchLocked(EvidenceWorkerTerminalCode.DeadlineExceeded, new TimeoutException("Evidence stage deadline exceeded."));
-                    }
-                    else if (callerCancellationToken.IsCancellationRequested)
-                    {
-                        LatchLocked(EvidenceWorkerTerminalCode.CallerCancelled, new OperationCanceledException(callerCancellationToken));
-                    }
-                    if (staleLease && _terminalCode == EvidenceWorkerTerminalCode.None)
-                    {
-                        LatchLocked(EvidenceWorkerTerminalCode.AdmissionClosed, null);
-                        _admissionClosed = true;
-                    }
-                    if (_terminalCode != EvidenceWorkerTerminalCode.None || _admissionClosed)
-                    {
-                        rejectedOutcome = _terminalCode switch
-                        {
-                            EvidenceWorkerTerminalCode.CallerCancelled => EvidenceWorkerStageOutcome.Cancelled,
-                            EvidenceWorkerTerminalCode.AdmissionClosed => EvidenceWorkerStageOutcome.Rejected,
-                            EvidenceWorkerTerminalCode.DeadlineExceeded => EvidenceWorkerStageOutcome.TimedOut,
-                            _ => EvidenceWorkerStageOutcome.Failed,
-                        };
-                    }
-                }
-
-                if (rejectedOutcome is EvidenceWorkerStageOutcome rejected)
+                if (GetStagePublicationRejection(deadline, stageStartedAt, callerCancellationToken) is { } rejected)
                 {
                     await StopAndJoinAsync(null, null).ConfigureAwait(false);
                     return (rejected, default);
@@ -445,6 +416,38 @@ internal sealed class EvidenceWorkerExecution
         lock (_gate) if (ReferenceEquals(_activeStage, stageCancellation)) _activeStage = null;
         stageCancellation!.ReleaseStage();
         return (cause == EvidenceWorkerTerminalCode.CallerCancelled ? EvidenceWorkerStageOutcome.Cancelled : EvidenceWorkerStageOutcome.TimedOut, default);
+    }
+
+    /// <summary>Returns null only when the joined stage may publish its result.</summary>
+    /// <remarks>The lease check can take time. Recheck the deadline and cancellation under the same lock,
+    /// preserving the first terminal cause and giving an expired deadline precedence over cancellation.</remarks>
+    private EvidenceWorkerStageOutcome? GetStagePublicationRejection(TimeSpan deadline, long stageStartedAt,
+        CancellationToken callerCancellationToken)
+    {
+        lock (_gate)
+        {
+            var staleLease = !HasCurrentArmedLease();
+            if (Remaining(deadline, stageStartedAt) <= TimeSpan.Zero || JobRemaining <= TimeSpan.Zero)
+            {
+                LatchLocked(EvidenceWorkerTerminalCode.DeadlineExceeded, new TimeoutException("Evidence stage deadline exceeded."));
+            }
+            else if (callerCancellationToken.IsCancellationRequested)
+            {
+                LatchLocked(EvidenceWorkerTerminalCode.CallerCancelled, new OperationCanceledException(callerCancellationToken));
+            }
+
+            if (staleLease && _terminalCode == EvidenceWorkerTerminalCode.None)
+                LatchLocked(EvidenceWorkerTerminalCode.AdmissionClosed, null);
+
+            if (_terminalCode == EvidenceWorkerTerminalCode.None && !_admissionClosed) return null;
+            return _terminalCode switch
+            {
+                EvidenceWorkerTerminalCode.CallerCancelled => EvidenceWorkerStageOutcome.Cancelled,
+                EvidenceWorkerTerminalCode.AdmissionClosed => EvidenceWorkerStageOutcome.Rejected,
+                EvidenceWorkerTerminalCode.DeadlineExceeded => EvidenceWorkerStageOutcome.TimedOut,
+                _ => EvidenceWorkerStageOutcome.Failed,
+            };
+        }
     }
 
     /// <summary>

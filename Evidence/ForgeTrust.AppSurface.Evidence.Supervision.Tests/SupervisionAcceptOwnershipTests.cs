@@ -24,6 +24,38 @@ public sealed class SupervisionAcceptOwnershipTests
     }
 
     [Fact]
+    public async Task NestedIndependentAcceptCannotJoinItsOuterOwner()
+    {
+        var outerItem = new Item();
+        var innerItem = new Item();
+        var closes = 0;
+        SupervisionAcceptOwnership<Item>? outer = null;
+        var inner = new SupervisionAcceptOwnership<Item>(_ =>
+        {
+            RejectSelf(outer!, outerItem);
+            return Task.FromResult(innerItem);
+        }, () => { }, _ => { Interlocked.Increment(ref closes); return ValueTask.CompletedTask; });
+        outer = new(async _ =>
+        {
+            Assert.Same(innerItem, await inner.AcceptAsync(default));
+            return outerItem;
+        }, () => { }, _ => { Interlocked.Increment(ref closes); return ValueTask.CompletedTask; });
+
+        try
+        {
+            Assert.Same(outerItem, await outer.AcceptAsync(default).WaitAsync(Guard));
+            Assert.False(outer.Failed);
+            Assert.False(inner.Failed);
+        }
+        finally
+        {
+            await outer.DisposeAsync().AsTask().WaitAsync(Guard);
+            await inner.DisposeAsync().AsTask().WaitAsync(Guard);
+        }
+        Assert.Equal(2, closes);
+    }
+
+    [Fact]
     public async Task PendingAcceptIsRegisteredBeforeSynchronousDelegateReentry()
     {
         var item = new Item();

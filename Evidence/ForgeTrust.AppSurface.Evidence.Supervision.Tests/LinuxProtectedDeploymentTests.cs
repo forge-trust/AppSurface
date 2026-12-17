@@ -2,12 +2,25 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using LinuxResourceLimit = ForgeTrust.AppSurface.Evidence.Supervision.LinuxProtectedDeployment.LinuxResourceLimit;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
 /// <summary>Metadata and kernel-record grammar controls; these tests issue no retained deployment or admission.</summary>
 public sealed class LinuxProtectedDeploymentTests
 {
+    [Fact]
+    public void CancelledOpenPreservesCallerTokenBeforeOpeningProtectedInput()
+    {
+        using var caller = new CancellationTokenSource();
+        caller.Cancel();
+
+        var cancellation = Assert.Throws<OperationCanceledException>(() =>
+            EvidenceProtectedLaunchInput.Open("/run/protected/input.json", caller.Token));
+
+        Assert.Equal(caller.Token, cancellation.CancellationToken);
+    }
+
     [Fact]
     public void ProtectedInputClosesOnlyOnceAndRejectsFurtherReads()
     {
@@ -40,6 +53,75 @@ public sealed class LinuxProtectedDeploymentTests
         Assert.Equal(prefix + name, LinuxProtectedDeployment.ChildName(last, prefix, name));
         Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.ChildName(last, prefix, name + "x"));
         Assert.Throws<EvidenceAdmissionException>(() => LinuxProtectedDeployment.ChildName(last + 1, "", "x"));
+    }
+
+    [Fact]
+    public void SufficientDescriptorLimitIsReadOnceAndNeverLowered()
+    {
+        var reads = 0;
+        int Read(int resource, out LinuxResourceLimit sample)
+        {
+            Assert.Equal(7, resource); // RLIMIT_NOFILE on Linux x64.
+            reads++;
+            sample = new() { Current = 32_768, Maximum = 65_536 };
+            return 0;
+        }
+
+        LinuxProtectedDeployment.ApplyOpenFileLimit(Read,
+            (int _, in LinuxResourceLimit _) => throw new InvalidOperationException("Unexpected setrlimit"));
+        Assert.Equal(1, reads);
+    }
+
+    [Theory]
+    [InlineData("initial read", 1, 0)]
+    [InlineData("hard limit too low", 1, 0)]
+    [InlineData("write", 1, 1)]
+    [InlineData("second read", 2, 1)]
+    [InlineData("soft limit unchanged", 2, 1)]
+    [InlineData("hard limit changed", 2, 1)]
+    [InlineData(null, 2, 1)]
+    public void DescriptorIncreaseRequiresSuccessfulReadbackAndAnUnchangedHardLimit(
+        string? failure, int expectedReads, int expectedWrites)
+    {
+        const ulong hard = 65_536;
+        var reads = 0;
+        var writes = 0;
+        int Read(int resource, out LinuxResourceLimit sample)
+        {
+            Assert.Equal(7, resource);
+            reads++;
+            if (reads == 1)
+            {
+                sample = new() { Current = 1024, Maximum = failure == "hard limit too low" ? 4096UL : hard };
+                return failure == "initial read" ? -1 : 0;
+            }
+
+            Assert.Equal(1, writes);
+            sample = new()
+            {
+                Current = failure == "soft limit unchanged" ? 1024UL : LinuxProtectedDeployment.MinimumOpenFileSoftLimit,
+                Maximum = failure == "hard limit changed" ? hard - 1 : hard,
+            };
+            return failure == "second read" ? -1 : 0;
+        }
+
+        int Write(int resource, in LinuxResourceLimit requested)
+        {
+            Assert.Equal(7, resource);
+            Assert.Equal(1, reads);
+            Assert.Equal(LinuxProtectedDeployment.MinimumOpenFileSoftLimit, requested.Current);
+            Assert.Equal(hard, requested.Maximum);
+            writes++;
+            return failure == "write" ? -1 : 0;
+        }
+
+        if (failure is null)
+            LinuxProtectedDeployment.ApplyOpenFileLimit(Read, Write);
+        else
+            Assert.Equal("ASEVD402", Assert.Throws<EvidenceAdmissionException>(() =>
+                LinuxProtectedDeployment.ApplyOpenFileLimit(Read, Write)).Code);
+        Assert.Equal(expectedReads, reads);
+        Assert.Equal(expectedWrites, writes);
     }
 
     [Fact]

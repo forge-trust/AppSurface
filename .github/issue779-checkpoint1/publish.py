@@ -195,7 +195,8 @@ def publish(args):
     helper_module = importlib.util.module_from_spec(spec)
     exec(compile(helper_raw, str(helper_path), "exec"), helper_module.__dict__)
     helpers = helper_module.publish_helpers(source_root=source_root, capture_raw=capture_raw,
-        selector=args.selector, sdk_root=sdk, output=tool.parent / (tool.name + "-helpers"), deadline=deadline)
+        selector=args.selector, sdk_root=sdk, output=tool.parent / (tool.name + "-helpers"),
+        deadline=deadline, command=command)
     for helper_id, helper in helpers.items():
         for row in helper["commands"]:
             raw = binding.read(Path(row["log_path"]), binding.MAX_LOG, deadline=deadline)

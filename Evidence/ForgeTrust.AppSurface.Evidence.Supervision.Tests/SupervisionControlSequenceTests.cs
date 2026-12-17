@@ -591,6 +591,44 @@ public sealed class SupervisionControlSequenceTests
     }
 
     [Fact]
+    public async Task NestedIndependentStopCannotJoinItsOuterOwner()
+    {
+        SupervisionControlSequence? outer = null;
+        var inner = new SupervisionControlSequence(new(), _ =>
+        {
+            Reject(() => outer!.StopAsync(default));
+            Reject(() => outer!.ClaimWait());
+            return Task.FromResult(Joined());
+        });
+        outer = new(new(), async _ =>
+        {
+            await inner.StopAsync(default);
+            return Joined();
+        });
+
+        await outer.StopAsync(default).WaitAsync(Guard);
+        Assert.False(outer.Failed);
+        Assert.False(inner.Failed);
+        Assert.True(outer.ClaimWait().Positive);
+        Assert.True(inner.ClaimWait().Positive);
+    }
+
+    [Fact]
+    public async Task ForeignOwnerCannotConsumeAnOriginalReplyClaim()
+    {
+        var owner = Create();
+        var other = Create();
+        var ready = owner.ClaimReady();
+
+        Assert.False(ready.TryComplete(other));
+        owner.CompleteWrite(ready, true);
+        Assert.True(owner.ReadyAcknowledged);
+        Assert.False(ready.TryComplete(owner));
+        Assert.False(other.ReadyAcknowledged);
+        await Task.WhenAll(owner.StopAsync(default), other.StopAsync(default)).WaitAsync(Guard);
+    }
+
+    [Fact]
     public void MissingActualOperationsCannotConstructSequence()
     {
         Assert.Throws<ArgumentNullException>(() => new SupervisionControlSequence(null!, _ => Task.FromResult(Joined())));

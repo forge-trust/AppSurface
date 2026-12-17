@@ -55,6 +55,111 @@ public sealed class ObservationCoverageSupplementTests
         Assert.Equal("origin", error.ParamName);
     }
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("Other.Module", false)]
+    [InlineData(Fixture.SupervisionModule, true)]
+    [InlineData(Fixture.QualificationModule, true)]
+    public void CoberturaReader_TracksMethodMirrorsOnlyForOwnedReportGeneratorPackages(string? packageName, bool tracked)
+    {
+        var root = TestPathUtils.PathUnder(Path.GetFullPath(Path.GetTempPath()), "observation-coverage");
+        var source = TestPathUtils.PathUnder(root, "LinuxWorkerProcess.cs");
+        var report = Fixture.BuildReport(root, source, [new(1, true, 1, 2)]);
+        var package = Assert.Single(report.Root!.Elements("packages").Elements("package"));
+        package.SetAttributeValue("name", packageName);
+        AddMethodLine(package, number: 1, hits: 1, branchesCovered: 1, branchesValid: 2, methodName: "Open");
+
+        var result = ObservationCoberturaReader.Read(Encoding.UTF8.GetBytes(report.ToString(SaveOptions.DisableFormatting)),
+            root, ObservationCoberturaReader.ReportOrigin.ReportGenerator);
+        var point = result.GatePoints[new ObservationCoberturaReader.SourceLine(source, 1)];
+
+        Assert.True(point.Hit);
+        Assert.Equal(2, point.BranchesCovered);
+        Assert.Equal(4, point.BranchesValid);
+        if (tracked)
+            Assert.Equal("Open", Assert.Single(point.MirroredMethods!).Name);
+        else
+            Assert.Null(point.MirroredMethods);
+    }
+
+    [Theory]
+    [InlineData("duplicate")]
+    [InlineData("missing method")]
+    [InlineData("missing class")]
+    [InlineData("empty class")]
+    [InlineData("missing name")]
+    [InlineData("empty name")]
+    [InlineData("missing signature")]
+    [InlineData("empty signature")]
+    [InlineData("different hit")]
+    [InlineData("different covered count")]
+    [InlineData("different denominator")]
+    public void CoberturaReader_DisqualifiesMismatchedMethodMirrorsWithoutChangingEarlierSnapshots(string mismatch)
+    {
+        var first = new ObservationCoberturaReader.MethodIdentity("Class", "Open", "()");
+        var second = new ObservationCoberturaReader.MethodIdentity("Class", "Walk", "()");
+        var before = ObservationCoberturaReader.LineCoverage.FirstRow(true, 1, 2, trackMirrors: true)
+            .Include(true, 1, 2, first);
+        (bool Hit, int Covered, int Valid, ObservationCoberturaReader.MethodIdentity? Method) row = mismatch switch
+        {
+            "duplicate" => (true, 1, 2, first),
+            "missing method" => (true, 1, 2, null),
+            "missing class" => (true, 1, 2, second with { ClassName = null }),
+            "empty class" => (true, 1, 2, second with { ClassName = "" }),
+            "missing name" => (true, 1, 2, second with { Name = null }),
+            "empty name" => (true, 1, 2, second with { Name = "" }),
+            "missing signature" => (true, 1, 2, second with { Signature = null }),
+            "empty signature" => (true, 1, 2, second with { Signature = "" }),
+            "different hit" => (false, 1, 2, second),
+            "different covered count" => (true, 0, 2, second),
+            "different denominator" => (true, 1, 3, second),
+            _ => throw new ArgumentOutOfRangeException(nameof(mismatch)),
+        };
+
+        var after = before.Include(row.Hit, row.Covered, row.Valid, row.Method);
+
+        Assert.Equal(first, Assert.Single(before.MirroredMethods!));
+        Assert.Null(after.MirroredMethods);
+        Assert.True(after.Hit);
+        Assert.Equal(2 + row.Covered, after.BranchesCovered);
+        Assert.Equal(4 + row.Valid, after.BranchesValid);
+    }
+
+    [Theory]
+    [InlineData("untracked", 1, false)]
+    [InlineData("no method", 1, false)]
+    [InlineData("two methods", 3, false)]
+    [InlineData("different denominator", 2, false)]
+    [InlineData("one method", 3, true)]
+    public void CoberturaReader_ProjectsOnlyOneMatchingReplayMethodOntoBaselineMirrors(
+        string replayShape, int expectedCovered, bool projected)
+    {
+        var first = new ObservationCoberturaReader.MethodIdentity("Class", "Open", "()");
+        var second = new ObservationCoberturaReader.MethodIdentity("Class", "Walk", "()");
+        var baseline = ObservationCoberturaReader.LineCoverage.FirstRow(false, 0, 2, trackMirrors: true)
+            .Include(false, 0, 2, first).Include(false, 0, 2, second);
+        var replay = replayShape switch
+        {
+            "untracked" => ObservationCoberturaReader.LineCoverage.FirstRow(true, 1, 2, trackMirrors: false),
+            "no method" => ObservationCoberturaReader.LineCoverage.FirstRow(true, 1, 2, trackMirrors: true),
+            "two methods" => ObservationCoberturaReader.LineCoverage.FirstRow(true, 1, 2, trackMirrors: true)
+                .Include(true, 1, 2, first).Include(true, 1, 2, second),
+            "different denominator" => ObservationCoberturaReader.LineCoverage.FirstRow(true, 1, 3, trackMirrors: true)
+                .Include(true, 1, 3, first),
+            "one method" => ObservationCoberturaReader.LineCoverage.FirstRow(true, 1, 2, trackMirrors: true)
+                .Include(true, 1, 2, first),
+            _ => throw new ArgumentOutOfRangeException(nameof(replayShape)),
+        };
+
+        var (covered, methods) = baseline.ProjectReplay(replay);
+
+        Assert.Equal(expectedCovered, covered);
+        if (projected)
+            Assert.True(methods!.SetEquals([first, second]));
+        else
+            Assert.Null(methods);
+    }
+
     [Fact]
     public async Task ComposeAsync_MergesCanonicalRawShardsAndTheN01N03BaselineReport()
     {
@@ -1040,6 +1145,7 @@ public sealed class ObservationCoverageSupplementTests
     [InlineData("")]
     [InlineData("/<WriteAndVerifyAsync>d__3")]
     [InlineData("/<RunAuthenticatedAsync>d__")]
+    [InlineData("/<RunAuthenticatedAsync>d__-1")]
     [InlineData("/<RunAuthenticatedAsync>d__3x")]
     public async Task ComposeAsync_RequiresHitsFromTheAuthenticatedQualificationStateMachine(string classSuffix)
     {
@@ -1761,6 +1867,26 @@ public sealed class ObservationCoverageSupplementTests
     }
 
     [Fact]
+    public async Task ComposeAsync_RejectsSameLengthChangeInLastChunkOfRawProjectShard()
+    {
+        using var fixture = new Fixture();
+        var shard = fixture.RawReports[0];
+        await File.AppendAllTextAsync(shard, new string(' ', 64 * 1024));
+        var merge = fixture.MergeCallback(fixture.ReportGeneratorOutput());
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(async (executable, arguments, token) =>
+        {
+            await merge(executable, arguments, token);
+            await using var stream = File.OpenWrite(shard);
+            stream.Seek(-1, SeekOrigin.End);
+            stream.WriteByte((byte)'\n');
+        }));
+
+        Assert.Equal("Observation coverage staging bytes changed during merge.", error.Message);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+    }
+
+    [Fact]
     public async Task ComposeAsync_RejectsRawProjectShardGrowingBeyondReportBoundDuringMerge()
     {
         using var fixture = new Fixture();
@@ -1791,6 +1917,27 @@ public sealed class ObservationCoverageSupplementTests
     [UnixDirectoryLinkFact]
     public Task ComposeAsync_RetainsCancellationWhenScratchCleanupAlsoFails() =>
         AssertScratchReplacementRejectedAsync(new OperationCanceledException(new CancellationToken(canceled: true)));
+
+    [Fact]
+    public async Task ComposeAsync_RejectsMissingStagedReportsWhenScratchWasRemoved()
+    {
+        using var fixture = new Fixture();
+        var merge = fixture.MergeCallback(fixture.ReportGeneratorOutput());
+
+        async Task RemoveScratchAfterMerge(string executable, IReadOnlyList<string> arguments, CancellationToken token)
+        {
+            await merge(executable, arguments, token);
+            Directory.Delete(Assert.IsType<string>(fixture.ScratchRoot), recursive: true);
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(RemoveScratchAfterMerge));
+
+        Assert.Contains("input path is missing", error.Message, StringComparison.Ordinal);
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
+        Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.OriginalReport));
+        Assert.True(File.Exists(fixture.RetainedFile(ObservationCoverageSupplement.ReportFileName)));
+        Assert.False(Directory.Exists(fixture.ScratchRoot));
+    }
 
     private static async Task AssertScratchReplacementRejectedAsync(OperationCanceledException? cancellation)
     {
@@ -1928,8 +2075,8 @@ public sealed class ObservationCoverageSupplementTests
         private const string Repository = "forge-trust/AppSurface";
         private const string RunId = "123456789";
         private const string Attempt = "2";
-        private const string SupervisionModule = "ForgeTrust.AppSurface.Evidence.Supervision";
-        private const string QualificationModule = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
+        internal const string SupervisionModule = "ForgeTrust.AppSurface.Evidence.Supervision";
+        internal const string QualificationModule = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
         private const string QualificationSourceFile = "EvidenceObservationWorkerExecution.cs";
         internal const string QualificationExecutionClass = QualificationModule + ".EvidenceObservationWorkerExecution";
         private const string SourceFilename = "LinuxWorkerProcess.cs";
@@ -2201,7 +2348,7 @@ public sealed class ObservationCoverageSupplementTests
                 : report;
         }
 
-        private static XDocument BuildReport(string sourceRoot, string filename, IReadOnlyList<ReportLine> lines,
+        internal static XDocument BuildReport(string sourceRoot, string filename, IReadOnlyList<ReportLine> lines,
             string? qualificationFilename = null)
         {
             var coverageClass = new XElement("class",

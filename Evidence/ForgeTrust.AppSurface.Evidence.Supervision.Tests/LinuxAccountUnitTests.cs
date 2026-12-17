@@ -77,6 +77,9 @@ public sealed class LinuxAccountUnitTests
         var shortRun = Recipe(stdout, stderr, TimeSpan.FromSeconds(7), TimeSpan.FromSeconds(2));
         Assert.Equal(5_000_000UL, shortRun.RuntimeMicroseconds);
         Assert.Equal(2_000_000UL, shortRun.StoppingMicroseconds);
+        var minimum = Recipe(stdout, stderr, TimeSpan.FromTicks(20), TimeSpan.FromTicks(10));
+        Assert.Equal(1UL, minimum.RuntimeMicroseconds);
+        AssertClosed(() => Recipe(stdout, stderr, TimeSpan.FromTicks(19), TimeSpan.FromTicks(10)));
         AssertClosed(() => Recipe(stdout, stderr, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5)));
         AssertClosed(() => Recipe(stdout, stderr, TimeSpan.FromHours(1) + TimeSpan.FromTicks(1)));
         AssertClosed(() => Recipe(stdout, stderr, stopping: TimeSpan.FromSeconds(6)));
@@ -97,9 +100,18 @@ public sealed class LinuxAccountUnitTests
             TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5), stdout, stderr));
         AssertClosed(() => LinuxAccountUnit.Create(unit.Unit, unit.Owner, null!,
             TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5), stdout, stderr));
+        AssertClosed(() => LinuxAccountUnit.Create(null!, unit.Owner, unit.Command,
+            TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5), stdout, stderr));
+        AssertClosed(() => LinuxAccountUnit.Create(unit.Unit, null!, unit.Command,
+            TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5), stdout, stderr));
         AssertClosed(() => Recipe(null!, stderr));
+        AssertClosed(() => Recipe(stdout, null!));
         using var invalid = Output(-1);
         AssertClosed(() => Recipe(invalid, stderr));
+        AssertClosed(() => Recipe(stdout, invalid));
+        using var closedError = Output(73);
+        closedError.Dispose();
+        AssertClosed(() => Recipe(stdout, closedError));
         stdout.Dispose();
         AssertClosed(() => Recipe(stdout, stderr));
     }

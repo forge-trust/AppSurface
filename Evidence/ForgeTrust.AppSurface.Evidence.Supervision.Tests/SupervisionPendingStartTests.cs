@@ -43,6 +43,23 @@ public sealed class SupervisionPendingStartTests
     }
 
     [Fact]
+    public async Task FailedStartAndStopRetainTheOriginalSelectedUnit()
+    {
+        var unit = LinuxUnitName.Create(LinuxUnitRole.AccountUtility, Guid.NewGuid());
+        var owner = new SupervisionPendingStart(unit);
+        Assert.Same(unit, owner.Unit);
+
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            owner.StartAsync(_ => throw new IOException("private-canary"), default).WaitAsync(Guard));
+        await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            owner.StopAsync(_ => Task.CompletedTask, default).WaitAsync(Guard));
+
+        Assert.Same(unit, owner.Unit);
+        Assert.True(owner.Snapshot.ReservedStartAndStopJoined);
+        Assert.False(owner.Snapshot.IsSettled);
+    }
+
+    [Fact]
     public async Task StopBeforeReservationClosesDispatchPermanently()
     {
         var owner = Create();

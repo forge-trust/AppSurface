@@ -193,6 +193,7 @@ public sealed class LinuxRunWorkspaceTests
             Check(created, true);
             Reject(() => LinuxRunWorkspace.RequireSetupDirectoryMetadata(ready, ready, policy, layout, true));
             Reject(() => Check(created with { LinkCount = 0 }));
+            Reject(() => Check(created with { Mode = 0x81c0 }));
             Reject(() => Check(assigned, true));
             Reject(() => Check(created with { ChangeSeconds = 99 }, true));
         }

@@ -792,6 +792,27 @@ public sealed class EvidenceWorkerExecutionPortableTests
     }
 
     [Fact]
+    public void StageCancellationLeaseCannotBeReacquiredAfterReservationOrRelease()
+    {
+        var source = new CancellationTokenSource();
+        var lifetime = new EvidenceWorkerExecution.StageCancellationLifetime(source);
+        var token = lifetime.Token;
+        lifetime.AcquireStopLease();
+        Assert.Throws<InvalidOperationException>(() => lifetime.AcquireStopLease());
+
+        lifetime.ReleaseStage();
+        lifetime.ReleaseStage();
+        Assert.Throws<InvalidOperationException>(() => lifetime.AcquireStopLease());
+        Assert.Equal(token, lifetime.Token); // The stop still owns the original source.
+        Assert.False(token.IsCancellationRequested);
+
+        lifetime.CancelAndReleaseStopLease();
+        Assert.True(token.IsCancellationRequested);
+        Assert.Throws<ObjectDisposedException>(() => _ = lifetime.Token);
+        Assert.Throws<InvalidOperationException>(() => lifetime.AcquireStopLease());
+    }
+
+    [Fact]
     public void StageCancellationSourceRemainsLiveUntilTheStopCallbackReturns()
     {
         using var source = new CancellationTokenSource();

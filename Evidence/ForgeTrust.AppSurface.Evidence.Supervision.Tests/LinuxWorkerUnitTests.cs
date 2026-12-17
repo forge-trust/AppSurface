@@ -75,7 +75,8 @@ public sealed class LinuxWorkerUnitTests
     [InlineData("/run/canary=runtime/dotnet")]
     [InlineData("/run/canary$runtime/dotnet")]
     [InlineData("/run/canary%runtime/dotnet")]
-    public void RuntimeCannotBecomeAnEnvAssignmentOrSystemdExpansion(string runtimeHost)
+    [InlineData("/dotnet")]
+    public void RuntimeRequiresASafeNonRootParent(string runtimeHost)
     {
         using var output = BorrowedOutput();
         using var error = BorrowedError();
@@ -232,6 +233,9 @@ public sealed class LinuxWorkerUnitTests
         Assert.Same(error, recipe.StandardError);
         Assert.False(output.IsClosed);
         Assert.False(error.IsClosed);
+        using var closedOutput = BorrowedOutput();
+        closedOutput.Dispose();
+        AssertClosed(() => Create(closedOutput, error));
         error.Dispose();
         AssertClosed(() => Create(output, error));
     }

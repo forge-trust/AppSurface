@@ -161,6 +161,40 @@ class BuildTests(unittest.TestCase):
                     with self.assertRaises(binding.Rejected):
                         binding.validate_build(value, raw, HEAD, "None")
 
+    def test_build_and_helper_command_rows_reject_malformed_data_with_role_categories(self):
+        oversized = "/" + "é" * 4092 + "a/dotnet"
+        self.assertEqual(8193, len(oversized.encode("utf-8")))
+        mutations = (
+            ("extra-field", "fields", {"unexpected": True}),
+            ("wrong-phase", "terminal", {"phase": "wrong"}),
+            ("boolean-exit", "terminal", {"exit": False}),
+            ("non-list", "argv", {"argv": ("dotnet", "restore", "project")}),
+            ("short", "argv", {"argv": ["dotnet", "restore"]}),
+            ("long", "argv", {"argv": ["extra"] * 65}),
+            ("empty", "argv", {"argv": ["", "restore", "project"]}),
+            ("non-string", "argv", {"argv": [42, "restore", "project"]}),
+            ("control", "argv", {"argv": ["/usr/bin/dotnet\n", "restore", "project"]}),
+            ("utf8-over-limit", "argv", {"argv": [oversized, "restore", "project"]}),
+        )
+        for role in ("build", "helper"):
+            for index in (0, 1):
+                for mutation, category, changes in mutations:
+                    with self.subTest(role=role, index=index, mutation=mutation):
+                        value, raw = build_model()
+                        binding.validate_build(value, raw, HEAD, "None")
+                        receipt = value if role == "build" else value["helpers"]["peer"]
+                        receipt["commands"][index].update(changes)
+                        with self.assertRaisesRegex(binding.Rejected, f"^{role}-command-{category}$"):
+                            binding.validate_build(value, raw, HEAD, "None")
+
+    def test_build_and_helper_command_arguments_accept_utf8_byte_limit(self):
+        value, raw = build_model()
+        for receipt in (value, value["helpers"]["peer"]):
+            for command in receipt["commands"]:
+                command["argv"][0] = "/" + "é" * 4092 + "/dotnet"
+                self.assertEqual(8192, len(command["argv"][0].encode("utf-8")))
+        binding.validate_build(value, raw, HEAD, "None")
+
     def test_actual_two_phase_order_and_no_historical_command_inventory(self):
         for operation in ("reverse", "omit", "append"):
             with self.subTest(operation=operation):

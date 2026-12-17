@@ -81,6 +81,7 @@ public sealed class EvidenceWorkerHandshakeFramingTests
     [Theory]
     [InlineData(1, 0)]
     [InlineData(2, 12)]
+    [InlineData(3, 12)]
     public async Task FailedTransportCheckStopsAtTheCurrentReadBoundary(int rejectCheck, int bytesRead)
     {
         using var input = new MemoryStream("{\"ok\":true}\n"u8.ToArray());

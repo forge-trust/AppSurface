@@ -96,6 +96,14 @@ public sealed class LinuxProcessIdentityTests
     public void DuplicateAndCaseAliasedIdentityRowsReject(string extra) =>
         Reject(() => LinuxProcessData.ParseStatus([.. Status(), .. Bytes(extra)]));
 
+    [Fact]
+    public void StatusAllowsHorizontalPaddingButDoesNotCountItAsAnotherId()
+    {
+        var ids = LinuxProcessData.ParseStatus(Status(uids: " 65010\t65010 65010 65010 \t"));
+        Assert.True(ids.Uids.AllEqual(65010));
+        Reject(() => LinuxProcessData.ParseStatus(Status(uids: "65010 65010 65010 \t")));
+    }
+
     [Theory]
     [InlineData("65010 65010 65010")]
     [InlineData("65010 65010 65010 65010 65010")]
@@ -165,6 +173,7 @@ public sealed class LinuxProcessIdentityTests
         Reject(() => LinuxProcessData.ParseStat(Stat(start: start)));
 
     [Theory]
+    [InlineData("")]
     [InlineData("123\n")]
     [InlineData("123 \n")]
     [InlineData("123 (worker\n")]

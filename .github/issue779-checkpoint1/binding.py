@@ -322,6 +322,19 @@ def _scan_command_options(argv, flags, paired, category_prefix):
     return seen
 
 
+def _validate_command_row(row, expected_phase, category):
+    """Validate the shared command receipt shape and return its bounded argv."""
+    exact(row, ("phase", "argv", "exit", "timed_out", "joined", "log_path", "log_sha256", "log_bytes"),
+          category + "-fields")
+    require(row["phase"] == expected_phase and type(row["exit"]) is int and row["exit"] == 0
+            and row["timed_out"] is False and row["joined"] is True, category + "-terminal")
+    argv = row["argv"]
+    require(type(argv) is list and 3 <= len(argv) <= 64 and all(type(a) is str and a
+            and len(a.encode("utf-8")) <= 8192 and not any(ord(c) < 32 or ord(c) == 127 for c in a)
+            for a in argv), category + "-argv")
+    return argv
+
+
 def _validate_command_log(row, logs, category):
     """Validate one command's closed log receipt and reserve its absolute path.
 
@@ -361,14 +374,7 @@ def validate_build(value, capture_raw, expected_source, selector):
     require(type(rows) is list and len(rows) == 2, "build-command-count")
     logs = set()
     for row, phase, verb in zip(rows, ("locked-restore", "publish"), ("restore", "publish")):
-        exact(row, ("phase", "argv", "exit", "timed_out", "joined", "log_path", "log_sha256", "log_bytes"),
-              "build-command-fields")
-        require(row["phase"] == phase and type(row["exit"]) is int and row["exit"] == 0
-                and row["timed_out"] is False and row["joined"] is True, "build-command-terminal")
-        argv = row["argv"]
-        require(type(argv) is list and 3 <= len(argv) <= 64 and all(type(a) is str and a
-                and len(a.encode("utf-8")) <= 8192 and not any(ord(c) < 32 or ord(c) == 127 for c in a)
-                for a in argv), "build-command-argv")
+        argv = _validate_command_row(row, phase, "build-command")
         require(Path(argv[0]).name == "dotnet" and argv[1] == verb
                 and (argv[2] == QUALIFICATION_PROJECT or argv[2] == str(source / QUALIFICATION_PROJECT))
                 and "-warnaserror" in argv
@@ -408,14 +414,7 @@ def validate_helper_commands(helper_id, rows, source, output, logs):
     require(type(rows) is list and len(rows) == 2, "helper-command-count")
     project, _ = HELPER_PROJECTS[helper_id]
     for row, phase, verb in zip(rows, ("locked-restore", "publish"), ("restore", "publish")):
-        exact(row, ("phase", "argv", "exit", "timed_out", "joined", "log_path", "log_sha256", "log_bytes"), "helper-command-fields")
-        require(row["phase"] == "helper-" + helper_id + "-" + phase and type(row["exit"]) is int
-                and row["exit"] == 0 and row["timed_out"] is False and row["joined"] is True,
-                "helper-command-terminal")
-        argv = row["argv"]
-        require(type(argv) is list and 3 <= len(argv) <= 64
-                and all(type(a) is str and 0 < len(a.encode()) <= 8192
-                        and not any(ord(c) < 32 or ord(c) == 127 for c in a) for a in argv), "helper-command-argv")
+        argv = _validate_command_row(row, "helper-" + helper_id + "-" + phase, "helper-command")
         require(Path(argv[0]).is_absolute() and Path(argv[0]).name == "dotnet"
                 and argv[1] == verb and argv[2] in (project, str(source / project)), "helper-command-selection")
         flags = {"-warnaserror", "-p:UseSharedCompilation=false", "--nologo"}

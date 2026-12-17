@@ -872,6 +872,10 @@ public sealed class EvidenceNativeObservationFailureTests
         Assert.Equal(LinuxAccountUtilityStage.Start, latch.First!.UtilityStage);
         Assert.Equal(LinuxSystemdStartError.AccessDenied, latch.First.DBusCategory);
         Assert.Equal(EvidenceNativeObservationErrorKind.Io, latch.First.ErrorKind);
+        using var json = JsonDocument.Parse(latch.First.ToJson());
+        Assert.Equal("CreateUser", json.RootElement.GetProperty("operation").GetString());
+        Assert.Equal("AccessDenied", json.RootElement.GetProperty("dbus_category").GetString());
+        Assert.Equal(JsonValueKind.Null, json.RootElement.GetProperty("account_code").ValueKind);
     }
 
     [Fact]
@@ -1026,6 +1030,49 @@ public sealed class EvidenceNativeObservationFailureTests
         roots.Capture(EvidenceNativeObservationPhase.ServerCompletion, new Exception("later"), controls.First);
         Assert.Equal(EvidenceNativeObservationPhase.Plan, roots.First!.Phase);
         Assert.Null(roots.First.ControlFailure);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedOwnerDiagnosticCannotReplaceTheOriginalFailure(bool controlPhase)
+    {
+        var latch = new EvidenceNativeObservationFailureLatch();
+        var phase = controlPhase ? EvidenceNativeObservationPhase.ServerRun : EvidenceNativeObservationPhase.Custody;
+        var controlReads = 0;
+        var custodyReads = 0;
+        var original = new EvidenceAdmissionException("ASEVD402", "original-canary");
+
+        latch.CaptureFromOwners(phase, original,
+            () => { controlReads++; throw new IOException("control-canary"); },
+            () => { custodyReads++; throw new IOException("custody-canary"); });
+
+        var first = Assert.IsType<EvidenceNativeObservationFailure>(latch.First);
+        Assert.Equal(phase, first.Phase);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Admission, first.ErrorKind);
+        Assert.Equal("ASEVD402", first.DiagnosticCode);
+        Assert.Null(first.ControlFailure);
+        Assert.Null(first.CustodyFailure);
+        Assert.Equal(controlPhase ? 1 : 0, controlReads);
+        Assert.Equal(controlPhase ? 0 : 1, custodyReads);
+        Assert.DoesNotContain("canary", first.ToJson());
+
+        latch.Capture(EvidenceNativeObservationPhase.WorkerJoin, new IOException("later-canary"));
+        Assert.Same(first, latch.First);
+    }
+
+    [Fact]
+    public void UnrelatedPhaseDoesNotReadOwnerDiagnostics()
+    {
+        var latch = new EvidenceNativeObservationFailureLatch();
+        var reads = 0;
+        latch.CaptureFromOwners(EvidenceNativeObservationPhase.Plan, new TimeoutException(),
+            () => { reads++; return null; }, () => { reads++; return null; });
+
+        Assert.Equal(0, reads);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Timeout, latch.First!.ErrorKind);
+        Assert.Null(latch.First.ControlFailure);
+        Assert.Null(latch.First.CustodyFailure);
     }
 
     private sealed class CanaryException(string message, Exception inner) : Exception(message, inner);

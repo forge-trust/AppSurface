@@ -65,7 +65,6 @@ class HelperPublicationControls(unittest.TestCase):
         self.capture_raw = self._capture()
         self.output = self.root / "helper-output"
         self.calls = []
-        self.publisher_module = __import__("publish")
 
     def _capture(self):
         files = {}
@@ -99,12 +98,12 @@ class HelperPublicationControls(unittest.TestCase):
                 "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
                 "log_bytes": log.stat().st_size}
 
-    def invoke(self, selector):
-        with patch.object(helpers.binding, "verify_source") as verify, \
-             patch.object(self.publisher_module, "command", side_effect=self.fake_command):
+    def invoke(self, selector, *, command=None):
+        with patch.object(helpers.binding, "verify_source") as verify:
             value = helpers.publish_helpers(source_root=self.source,
                 capture_raw=self.capture_raw, selector=selector, sdk_root=self.sdk,
-                output=self.output, deadline=time.monotonic() + 30)
+                output=self.output, deadline=time.monotonic() + 30,
+                command=self.fake_command if command is None else command)
         return value, verify
 
     def test_fixed_helper_map_and_actual_command_rows_are_returned(self):
@@ -180,31 +179,20 @@ class HelperPublicationControls(unittest.TestCase):
 
     def test_failed_restore_is_terminal_and_no_helper_image_is_invented(self):
         def failed(argv, phase, log, source_root, environment, deadline):
-            log = Path(log)
-            log.write_bytes(b"restore failed\n")
-            log.chmod(0o600)
-            return {"phase": phase, "argv": argv, "exit": 9, "timed_out": False,
-                    "joined": True, "log_path": str(log),
-                    "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
-                    "log_bytes": log.stat().st_size}
+            row = self.fake_command(argv, phase, log, source_root, environment, deadline)
+            return {**row, "exit": 9}
 
-        with patch.object(helpers.binding, "verify_source"), \
-             patch.object(self.publisher_module, "command", side_effect=failed):
-            with self.assertRaisesRegex(binding.Rejected, "^helper-command-terminal$"):
-                helpers.publish_helpers(source_root=self.source,
-                    capture_raw=self.capture_raw, selector="None", sdk_root=self.sdk,
-                    output=self.output, deadline=time.monotonic() + 30)
+        with self.assertRaisesRegex(binding.Rejected, "^helper-command-terminal$"):
+            self.invoke("None", command=failed)
+        self.assertEqual([call[1] for call in self.calls], ["helper-peer-locked-restore"])
         self.assertFalse((self.output / "peer").exists())
 
     def test_existing_output_is_preserved_and_never_dispatched(self):
         self.output.mkdir(mode=0o700)
         sentinel = self.output / "sentinel"
         sentinel.write_bytes(b"owned")
-        with patch.object(helpers.binding, "verify_source"):
-            with self.assertRaisesRegex(binding.Rejected, "^helper-output-fresh$"):
-                helpers.publish_helpers(source_root=self.source,
-                    capture_raw=self.capture_raw, selector="None", sdk_root=self.sdk,
-                    output=self.output, deadline=time.monotonic() + 30)
+        with self.assertRaisesRegex(binding.Rejected, "^helper-output-fresh$"):
+            self.invoke("None")
         self.assertEqual(sentinel.read_bytes(), b"owned")
         self.assertEqual(self.calls, [])
 

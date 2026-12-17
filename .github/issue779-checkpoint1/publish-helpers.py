@@ -43,11 +43,15 @@ def _verify_command(row, expected_phase, expected_argv, deadline):
              and DIAGNOSTIC.search(raw) is None, "helper-command-log")
 
 
-def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, deadline):
+def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, deadline, command):
     """Publish the selector's actual helper images and return their inventories.
 
-    ``deadline`` is the caller's absolute monotonic deadline. The helper
-    selection is fixed in source: the ordinary None baseline uses the peer helper.
+    Pass the active publisher's ``command`` runner so helper builds share its
+    process supervision and log handling without importing the entrypoint again.
+    It takes argv, phase, log path, source root, environment and an absolute
+    monotonic deadline capped by ``deadline``, and returns a command receipt.
+
+    The ordinary None baseline selects the fixed peer helper.
     No command text, project path, target framework, or output path comes from a
     receipt. A caller still binds and verifies the returned map in its build
     receipt and independently qualifies the compact FDD runtime.
@@ -76,10 +80,6 @@ def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, dea
     _require(stat.S_ISDIR(sdk_stat.st_mode) and stat.S_ISREG(dotnet_stat.st_mode)
              and stat.S_IMODE(dotnet_stat.st_mode) == 0o755 and dotnet_stat.st_nlink == 1,
              "helper-sdk-root")
-
-    # Import late so the publisher owns the one shared process-group/EOF logger,
-    # while preserving this module's single-direction dependency in tests.
-    from publish import command
 
     os.mkdir(output, 0o700)
     os.chmod(output, 0o700)

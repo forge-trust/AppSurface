@@ -311,8 +311,9 @@ internal sealed partial class LinuxProtectedDeployment : IDisposable
     private readonly IReadOnlyDictionary<string, (LinuxProtectedNode Node, string Hash)> _files;
     private int _closed;
 
+    /// <summary>One Linux x64 rlimit sample, with the soft limit followed by the hard limit.</summary>
     [StructLayout(LayoutKind.Sequential)]
-    private struct LinuxResourceLimit
+    internal struct LinuxResourceLimit
     {
         internal ulong Current;
         internal ulong Maximum;
@@ -370,13 +371,27 @@ internal sealed partial class LinuxProtectedDeployment : IDisposable
     internal static void EnsureOpenFileDescriptorCapacity()
     {
         RequirePlatform();
-        if (GetResourceLimit(LinuxResourceNoFile, out var current) != 0) throw InvalidDeployment();
+        ApplyOpenFileLimit(GetResourceLimit, SetResourceLimit);
+    }
+
+    /// <summary>Reads a limit using the getrlimit convention. Only zero means success.</summary>
+    internal delegate int ReadLimit(int resource, out LinuxResourceLimit limit);
+
+    /// <summary>Requests a limit using the setrlimit convention. Only zero means success.</summary>
+    internal delegate int WriteLimit(int resource, in LinuxResourceLimit limit);
+
+    /// <summary>Applies and verifies the descriptor budget, preserving the original hard limit.</summary>
+    /// <remarks>Allows the syscall failure paths to be exercised without changing a test process's limits.
+    /// Protected launch always binds both calls directly to libc after checking the platform.</remarks>
+    internal static void ApplyOpenFileLimit(ReadLimit read, WriteLimit write)
+    {
+        if (read(LinuxResourceNoFile, out var current) != 0) throw InvalidDeployment();
         var requiredSoftLimit = RequiredOpenFileSoftLimitIncrease(current.Current, current.Maximum);
         if (requiredSoftLimit is not ulong required) return;
 
         current.Current = required;
-        if (SetResourceLimit(LinuxResourceNoFile, in current) != 0
-            || GetResourceLimit(LinuxResourceNoFile, out var measured) != 0
+        if (write(LinuxResourceNoFile, in current) != 0
+            || read(LinuxResourceNoFile, out var measured) != 0
             || measured.Current < required || measured.Maximum != current.Maximum)
             throw InvalidDeployment();
     }

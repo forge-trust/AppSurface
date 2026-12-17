@@ -16,6 +16,7 @@ internal static class ObservationCoverageSupplement
     internal const string ResultFileName = "result.json";
     private const int MaximumReceiptBytes = 4096;
     private const int MaximumResultBytes = 64 * 1024;
+    private const int FileBufferBytes = 64 * 1024;
     private const string BaselineSelector = "None";
     private const string ComposedTemporaryFileName = "coverage-composed.tmp";
     private const string RawReportDescription = "Canonical raw coverage report";
@@ -493,22 +494,6 @@ internal static class ObservationCoverageSupplement
         return null;
     }
 
-    private static async Task<byte[]> ReadBoundedRegularFileAsync(string path, int maximumBytes, CancellationToken cancellationToken)
-    {
-        RequireRegularUnlinkedFile(path);
-        var length = new FileInfo(path).Length;
-        if (length is <= 0 || length > maximumBytes)
-            throw new InvalidDataException("Observation coverage input file is empty or exceeds its size bound.");
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        if (stream.Length != length) throw new InvalidDataException("Observation coverage input changed while it was opened.");
-        var bytes = new byte[checked((int)length)];
-        await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
-        if (stream.ReadByte() != -1 || stream.Length != length)
-            throw new InvalidDataException("Observation coverage input changed while it was read.");
-        return bytes;
-    }
-
     // JsonElement.GetProperty accepts the last duplicate. Reject repeats before reading any values.
     private static void RequireExactFields(JsonElement item, string[] expected, string duplicateMessage,
         string unexpectedMessage)
@@ -617,38 +602,54 @@ internal static class ObservationCoverageSupplement
     private static bool IsLowercaseSha256(string value) => value.Length == 64
         && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
-    private static async Task<string> HashBoundedRegularFileAsync(string path, int maximumBytes, string description,
-        CancellationToken cancellationToken)
+    private static Task<byte[]> ReadBoundedRegularFileAsync(string path, int maximumBytes, CancellationToken cancellationToken) =>
+        WithBoundedRegularFileAsync(path, maximumBytes, "Observation coverage input file", static async (input, length, token) =>
+        {
+            var bytes = new byte[length];
+            await input.ReadExactlyAsync(bytes, token).ConfigureAwait(false);
+            return bytes;
+        }, cancellationToken);
+
+    private static Task<string> HashBoundedRegularFileAsync(string path, int maximumBytes, string description,
+        CancellationToken cancellationToken) =>
+        WithBoundedRegularFileAsync(path, maximumBytes, description, static async (input, remaining, token) =>
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[Math.Min(FileBufferBytes, remaining)];
+            while (remaining > 0)
+            {
+                var count = Math.Min(buffer.Length, remaining);
+                await input.ReadExactlyAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
+                hash.AppendData(buffer, 0, count);
+                remaining -= count;
+            }
+            return Convert.ToHexStringLower(hash.GetHashAndReset());
+        }, cancellationToken);
+
+    /// <summary>Opens a fresh handle for each verification. The reader must consume exactly the sampled length.</summary>
+    private static async Task<TResult> WithBoundedRegularFileAsync<TResult>(string path, int maximumBytes, string description,
+        Func<Stream, int, CancellationToken, Task<TResult>> read, CancellationToken cancellationToken)
     {
         RequireRegularUnlinkedFile(path, description);
         var length = new FileInfo(path).Length;
         if (length is <= 0 || length > maximumBytes)
             throw new InvalidDataException($"{description} is empty or exceeds its size bound.");
-        await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024,
+        await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileBufferBytes,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         if (input.Length != length) throw new InvalidDataException($"{description} changed while it was opened.");
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[64 * 1024];
-        var bytesRemaining = length;
-        while (bytesRemaining > 0)
+        TResult result;
+        try
         {
-            var bytesToRead = (int)Math.Min(buffer.Length, bytesRemaining);
-            try
-            {
-                await input.ReadExactlyAsync(buffer.AsMemory(0, bytesToRead), cancellationToken).ConfigureAwait(false);
-            }
-            catch (EndOfStreamException error)
-            {
-                throw new InvalidDataException($"{description} changed while it was read.", error);
-            }
-            hash.AppendData(buffer, 0, bytesToRead);
-            bytesRemaining -= bytesToRead;
+            result = await read(input, checked((int)length), cancellationToken).ConfigureAwait(false);
         }
-        var extraBytesRead = await input.ReadAsync(buffer.AsMemory(0, 1), cancellationToken).ConfigureAwait(false);
-        var finalLength = input.Length;
-        if (extraBytesRead != 0 || finalLength != length)
+        catch (EndOfStreamException error)
+        {
+            throw new InvalidDataException($"{description} changed while it was read.", error);
+        }
+        var extraBytesRead = await input.ReadAsync(new byte[1], cancellationToken).ConfigureAwait(false);
+        if (extraBytesRead != 0 || input.Length != length)
             throw new InvalidDataException($"{description} changed while it was read.");
-        return Convert.ToHexStringLower(hash.GetHashAndReset());
+        return result;
     }
 
     private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));

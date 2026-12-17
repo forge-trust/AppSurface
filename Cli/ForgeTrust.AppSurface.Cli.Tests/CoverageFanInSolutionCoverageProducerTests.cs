@@ -451,6 +451,21 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         Assert.Equal("Coverage timing reports cannot be linked or reparse points.", error.Message);
     }
 
+    [CoverageUnixFact]
+    public async Task CollectAsync_RejectsCanonicalReportThroughLinkedProjectDirectory()
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: coverage =>
+        {
+            var projectDirectory = Path.GetDirectoryName(ProjectReportPath(coverage, "beta"))!;
+            var moved = TestPathUtils.PathUnder(Path.GetDirectoryName(coverage)!, "moved-project");
+            Directory.Move(projectDirectory, moved);
+            Directory.CreateSymbolicLink(projectDirectory, moved);
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal("Coverage timing reports cannot be linked or reparse points.", error.Message);
+    }
+
     [Fact]
     public async Task CollectAsync_RejectsEmptyObservationInventory()
     {

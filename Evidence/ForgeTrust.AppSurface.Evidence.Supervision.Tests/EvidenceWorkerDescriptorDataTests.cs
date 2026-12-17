@@ -116,6 +116,22 @@ public sealed class EvidenceWorkerDescriptorDataTests
         Assert.Equal("ASEVD402", expired.Code);
     }
 
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(TimeSpan.TicksPerHour + 1)]
+    public void FinalReadyRejectsInvalidFreshAllowancesEvenWithoutAPreparationCap(long ticks)
+    {
+        var fresh = TimeSpan.FromTicks(ticks);
+        foreach (var original in new TimeSpan?[] { null, TimeSpan.FromSeconds(10) })
+        {
+            var clock = new BudgetClock();
+            var failure = Assert.Throws<EvidenceAdmissionException>(() =>
+                EvidenceLinuxWorkerSupervisor.BoundWorkerReadyAllowance(fresh, original, clock, 10, 11));
+            Assert.Equal("ASEVD402", failure.Code);
+        }
+    }
+
     [Fact]
     public void PhasedAllowanceCannotOutliveTheBrokerAfterDelayedAnnouncementsAndResponseTransit()
     {
