@@ -2,6 +2,25 @@ using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
+/// <summary>Names shared by the generated SDK drivers and the tasks that inspect their effective imports.</summary>
+internal static class PathPolicyMsBuild
+{
+    /// <summary>Environment property holding the validator assembly path for each SDK process.</summary>
+    internal const string ValidatorProperty = "PathPolicyValidator";
+
+    /// <summary>Unevaluated property reference used by the drivers' UsingTask elements.</summary>
+    internal const string ValidatorReference = "$(" + ValidatorProperty + ")";
+
+    /// <summary>Global property pointing to the batch's capture targets during traversal only.</summary>
+    internal const string CaptureImportProperty = "CustomAfterMicrosoftCommonTargets";
+
+    /// <summary>Unevaluated import expression used to detect an existing hook before installing ours.</summary>
+    internal const string CaptureImportReference = "$(" + CaptureImportProperty + ")";
+
+    /// <summary>Target invoked for each admitted owner after verifying its defining import.</summary>
+    internal const string CaptureTarget = "PathPolicyCapture";
+}
+
 /// <summary>Global settings shared by SDK discovery and compiler capture. Equal settings identify compatible builds.</summary>
 /// <param name="Configuration">Configuration of the isolated snapshot.</param>
 /// <param name="TargetFramework">Explicit inner build, or null during initial discovery and for file-based programs.</param>

@@ -10,6 +10,53 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class RepositoryPathPolicyTests
 {
+    [Theory]
+    [InlineData("Release")]
+    [InlineData("Debug")]
+    public async Task ScanConfigurationsAsync_CancelsAndJoinsThePeerOnFailure(string failingConfiguration)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var peerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peerSettled = false;
+        var failure = new InvalidOperationException("Compiler failed");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyVerifier.ScanConfigurationsAsync<int>(async (configuration, token) =>
+            {
+                if (configuration == failingConfiguration)
+                {
+                    await peerStarted.Task.WaitAsync(token);
+                    throw failure;
+                }
+
+                peerStarted.SetResult();
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    return 0;
+                }
+                finally
+                {
+                    await Task.Yield();
+                    peerSettled = true;
+                }
+            }, timeout.Token));
+
+        Assert.Same(failure, error);
+        Assert.True(peerSettled);
+        Assert.False(timeout.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task ScanConfigurationsAsync_SkipsBothScansWhenAlreadyCancelled()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            PathPolicyVerifier.ScanConfigurationsAsync<int>((_, _) => throw new InvalidOperationException("Unexpected scan"),
+                cancellation.Token));
+    }
+
     [Fact]
     public async Task Operation_UsesGitSnapshotsAndBoundPathSemanticsAcrossSourceKinds()
     {

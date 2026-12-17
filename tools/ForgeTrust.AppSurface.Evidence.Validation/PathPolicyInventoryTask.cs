@@ -74,7 +74,7 @@ public sealed class PathPolicyInventoryTask : ITask
     public bool Execute()
     {
         var request = JsonSerializer.Deserialize<PathPolicyInventoryRequest>(File.ReadAllText(Input))!;
-        using var collection = new ProjectCollection();
+        using var collection = CreateCollection(BuildEngine, batch: false);
         var inventories = new List<ProjectInventory>();
         foreach (var project in request.Projects)
         {
@@ -95,6 +95,21 @@ public sealed class PathPolicyInventoryTask : ITask
 
         File.WriteAllText(Output, JsonSerializer.Serialize(inventories));
         return true;
+    }
+
+    /// <summary>Retains the SDK's response-file globals for evaluation, with per-project settings taking precedence.</summary>
+    /// <param name="engine">The SDK driver that has already parsed any automatic response files.</param>
+    /// <param name="batch">Remove the traversal's explicit framework and capture hook for the unmodified discovery pass.</param>
+    /// <returns>A fresh collection owned by the calling task. No global properties are persisted to disk.</returns>
+    internal static ProjectCollection CreateCollection(IBuildEngine engine, bool batch)
+    {
+        var globals = new Dictionary<string, string>(((IBuildEngine6)engine).GetGlobalProperties(), StringComparer.OrdinalIgnoreCase);
+        if (batch)
+        {
+            globals.Remove("TargetFramework");
+            globals.Remove(PathPolicyMsBuild.CaptureImportProperty);
+        }
+        return new ProjectCollection(globals);
     }
 
     /// <summary>Inspects the default and explicit framework evaluations using a single pass's shared imports.</summary>
@@ -136,7 +151,7 @@ public sealed class PathPolicyInventoryTask : ITask
     // batch capture reads that path, only one caller's view of the dependency survives.
     private static bool SupportsBatchCapture(Project project) =>
         project.GetPropertyValue("UsingMicrosoftNETSdk") == "true"
-        && !project.Imports.Any(import => import.ImportingElement.Project == "$(CustomAfterMicrosoftCommonTargets)")
+        && !project.Imports.Any(import => import.ImportingElement.Project == PathPolicyMsBuild.CaptureImportReference)
         && !project.GetItems("ProjectReference").Any(OverridesReferenceProperties)
         && !HasCustomReferenceTarget(project);
 
@@ -190,15 +205,40 @@ internal sealed record PathPolicyBatchRequest(PathPolicyBuildSettings Settings, 
     /// <summary>Gets the absolute request file in a single traversal's scratch directory.</summary>
     internal static string InputFile(string directory) => PathUtils.PathUnder(directory, "batch.json");
 
-    /// <summary>Gets the absolute file listing owners that require individual compilation after restore.</summary>
-    internal static string ExclusionsFile(string directory) => PathUtils.PathUnder(directory, "excluded.json");
+    /// <summary>Gets the path to the hook installed by the traversal driver.</summary>
+    internal static string CaptureTargets(string directory) => PathUtils.PathUnder(directory, "capture.targets");
+
+    /// <summary>Gets the file where the filter reports the batch decision.</summary>
+    internal static string DecisionFile(string directory) => PathUtils.PathUnder(directory, "decision.json");
+}
+
+/// <summary>Result of checking one traversal after restore, before MSBuild can write compiler outputs.</summary>
+/// <param name="BatchOwners">Absolute paths admitted to the shared build. Empty for an interrupted traversal.</param>
+/// <param name="OwnersToIsolate">Callers removed from batch eligibility on replan. Empty for a completed traversal.</param>
+internal sealed record PathPolicyBatchDecision(string[] BatchOwners, string[] OwnersToIsolate)
+{
+    /// <summary>A singleton uses the individual compiler path, both before and after restore.</summary>
+    internal const int MinimumOwners = 2;
+
+    /// <summary>Whether restore found a dependency outside this traversal and stopped compilation.</summary>
+    internal bool RequiresReplan => OwnersToIsolate.Length > 0;
+
+    /// <summary>Admits compatible owners only when at least two can share a build. Others load individually on demand.</summary>
+    internal static PathPolicyBatchDecision Completed(string[] compatible) =>
+        new(compatible.Length >= MinimumOwners ? compatible : [], []);
+
+    /// <summary>Stops the entire build but isolates only the affected callers, keeping other owners eligible.</summary>
+    /// <exception cref="InvalidOperationException">No caller was identified, so replanning cannot make progress.</exception>
+    internal static PathPolicyBatchDecision Interrupted(string[] callers) =>
+        callers.Length > 0 ? new([], callers)
+            : throw new InvalidOperationException("The restored batch did not identify any owners to reschedule.");
 }
 
 /// <summary>Rechecks a proposed compiler batch after NuGet restore and before any owner builds.</summary>
 /// <remarks>
 /// Restore can enable new imports that change reference metadata or introduce targets. The traversal
-/// driver calls this task in its Build target so the fresh collection sees those imports. Owners left
-/// out of the shared build are recorded explicitly for individual capture by the validator.
+/// driver calls this task in its Build target so the fresh collection sees those imports. The decision
+/// identifies either the owners admitted to the build or the callers to isolate before replanning.
 /// </remarks>
 public sealed class PathPolicyBatchFilterTask : ITask
 {
@@ -208,7 +248,7 @@ public sealed class PathPolicyBatchFilterTask : ITask
     /// <inheritdoc />
     public ITaskHost HostObject { get; set; } = null!;
 
-    /// <summary>Gets or sets the run-owned directory containing batch.json and receiving excluded.json.</summary>
+    /// <summary>Gets or sets the run-owned directory containing batch.json and receiving decision.json.</summary>
     [Required]
     public string Directory { get; set; } = null!;
 
@@ -221,16 +261,26 @@ public sealed class PathPolicyBatchFilterTask : ITask
     public ITaskItem[] CompatibleProjects { get; private set; } = [];
 
     /// <summary>Checks both framework evaluations of each owner and its dependencies without running their targets.</summary>
-    /// <returns>True after writing the exclusions. Evaluation and I/O errors fail the build.</returns>
+    /// <returns>True after writing the batch decision. Evaluation and I/O errors fail the build.</returns>
     public bool Execute()
     {
         var request = JsonSerializer.Deserialize<PathPolicyBatchRequest>(File.ReadAllText(PathPolicyBatchRequest.InputFile(Directory)))!;
-        var dependencies = request.Dependencies.ToHashSet(PathPolicyProjectGraph.PathComparer);
+        var owners = Projects.Select(item => item.ItemSpec).ToArray();
         var settings = request.Settings with { TargetFramework = null };
-        using var collection = new ProjectCollection();
-        var graph = new PathPolicyProjectGraph(Projects.Select(item => item.ItemSpec).Concat(dependencies)
+        using var collection = PathPolicyInventoryTask.CreateCollection(BuildEngine, batch: true);
+        var graph = new PathPolicyProjectGraph(owners.Concat(request.Dependencies)
             .Select(path => PathPolicyInventoryTask.Evaluate(collection, path, settings, includeSources: false)));
+        var decision = DecideBatch(request, owners, graph, collection);
+        var admitted = decision.BatchOwners.ToHashSet(PathPolicyProjectGraph.PathComparer);
+        CompatibleProjects = Projects.Where(item => admitted.Contains(item.ItemSpec)).ToArray();
+        File.WriteAllText(PathPolicyBatchRequest.DecisionFile(Directory), JsonSerializer.Serialize(decision));
+        return true;
+    }
 
+    private PathPolicyBatchDecision DecideBatch(PathPolicyBatchRequest request, string[] owners,
+        PathPolicyProjectGraph graph, ProjectCollection collection)
+    {
+        var dependencies = request.Dependencies.ToHashSet(PathPolicyProjectGraph.PathComparer);
         // A new reference may point at an unexamined project or another owner in this batch.
         // Neither was checked as a dependency when the traversal was planned.
         var individual = graph.Projects.Values.Where(item => !item.CanBatch || item.Contexts is not [var context]
@@ -238,10 +288,26 @@ public sealed class PathPolicyBatchFilterTask : ITask
                 || context.ProjectReferences.Any(path => !dependencies.Contains(path)))
             .Select(item => item.ProjectPath).ToHashSet(PathPolicyProjectGraph.PathComparer);
         graph.ExpandConsumers(individual, CancellationToken.None);
-        var compatible = Projects.Where(item => !individual.Contains(item.ItemSpec)).ToArray();
-        CompatibleProjects = compatible.Length > 1 ? compatible : [];
-        var excluded = Projects.Except(CompatibleProjects).Select(item => item.ItemSpec);
-        File.WriteAllText(PathPolicyBatchRequest.ExclusionsFile(Directory), JsonSerializer.Serialize(excluded));
-        return true;
+        // A new dependency outside this traversal may enclose another owner's build outputs,
+        // including through further references. Do not compile even the surviving owners yet.
+        if (graph.FindDependencies(owners, CancellationToken.None).Any(path => !graph.Projects.ContainsKey(path)))
+            return PathPolicyBatchDecision.Interrupted(owners.Where(individual.Contains).ToArray());
+
+        var compatible = owners.Where(path => !individual.Contains(path)).ToArray();
+        if (compatible.Length < PathPolicyBatchDecision.MinimumOwners)
+            return PathPolicyBatchDecision.Completed(compatible);
+
+        var targets = PathPolicyBatchRequest.CaptureTargets(Directory);
+        var properties = request.Settings.CaptureProperties();
+        properties[PathPolicyMsBuild.CaptureImportProperty] = targets;
+        return PathPolicyBatchDecision.Completed(compatible.Where(path =>
+            ImportsCaptureTarget(collection.LoadProject(path, properties, toolsVersion: null), targets)).ToArray());
     }
+
+    // TreatAsLocalProperty can replace the global hook with a missing optional import.
+    // Check the actual target too, since a later import can redefine it.
+    private static bool ImportsCaptureTarget(Project project, string targets) =>
+        PathPolicyProjectGraph.PathComparer.Equals(project.GetPropertyValue(PathPolicyMsBuild.CaptureImportProperty), targets)
+        && project.Targets.TryGetValue(PathPolicyMsBuild.CaptureTarget, out var target)
+        && PathPolicyProjectGraph.PathComparer.Equals(target.Location.File, targets);
 }

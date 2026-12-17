@@ -483,9 +483,7 @@ internal static partial class PathPolicyVerifier
         ScanRequest request, CancellationToken cancellationToken)
     {
         var configBaseline = new PathPolicyConfigFixtureBaseline(request.Repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
-        // Independent trees, scratch paths and fixture feeds allow both SDKs to make progress
-        // together. Join both before cleanup and merge in configuration order for stable diagnostics.
-        var scans = await Task.WhenAll(Configurations.Select(ScanConfigurationAsync));
+        var scans = await ScanConfigurationsAsync(ScanConfigurationAsync, cancellationToken);
         var coveredPaths = scans.SelectMany(scan => scan.Covered);
         // Files may belong to a single configuration. An explicitly changed file or exception still needs an owner.
         var missing = request.RequiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
@@ -493,12 +491,13 @@ internal static partial class PathPolicyVerifier
             throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
         return (scans.SelectMany(scan => scan.Findings).ToList(), scans.SelectMany(scan => scan.Expanded).ToHashSet(StringComparer.Ordinal));
 
-        async Task<(List<Occurrence> Findings, HashSet<string> Expanded, HashSet<string> Covered)> ScanConfigurationAsync(string configuration)
+        async Task<(List<Occurrence> Findings, HashSet<string> Expanded, HashSet<string> Covered)> ScanConfigurationAsync(
+            string configuration, CancellationToken scanToken)
         {
             var result = new List<Occurrence>();
             var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
             var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(request.Root, configuration), request.Paths, request.Dotnet,
-                PathUtils.PathUnder(request.Scratch, configuration), cancellationToken, request.ExpandOwners, request.LateSourceCandidates, configuration,
+                PathUtils.PathUnder(request.Scratch, configuration), scanToken, request.ExpandOwners, request.LateSourceCandidates, configuration,
                 configBaseline);
             var covered = contexts.Select(context => context.Path).ToHashSet(StringComparer.Ordinal);
             foreach (var context in contexts)
@@ -510,14 +509,39 @@ internal static partial class PathPolicyVerifier
                 var rootedHelper = context.IsTest ? PathHelper.TestPathUnder : PathHelper.ProductionPathUnder;
                 var relativeHelper = context.IsTest && IsFixtureSource(context.Model)
                     ? PathHelper.TestRelativePath : rootedHelper;
-                foreach (var finding in PathPolicyRules.Scan(context.Model, cancellationToken))
+                foreach (var finding in PathPolicyRules.Scan(context.Model, scanToken))
                 {
                     var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
-                    result.Add(Occurrence.Create(context, finding, helper, cancellationToken));
+                    result.Add(Occurrence.Create(context, finding, helper, scanToken));
                 }
             }
             return (result, expandedPaths, covered);
         }
+    }
+
+    /// <summary>Runs isolated configuration scans concurrently and joins both before snapshot cleanup.</summary>
+    /// <typeparam name="T">The findings and source coverage produced by one configuration.</typeparam>
+    /// <param name="scan">Scans a configuration using the supplied token for SDK work and analysis.
+    /// Return ordinary policy violations as results. Throw only when the scan cannot complete.</param>
+    /// <param name="cancellationToken">Caller cancellation, shared by both scans.</param>
+    /// <returns>Results in configuration order. A failed scan cancels its peer and propagates the failure after both settle.</returns>
+    internal static async Task<T[]> ScanConfigurationsAsync<T>(Func<string, CancellationToken, Task<T>> scan,
+        CancellationToken cancellationToken)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        return await Task.WhenAll(Configurations.Select(async configuration =>
+        {
+            try
+            {
+                lifetime.Token.ThrowIfCancellationRequested();
+                return await scan(configuration, lifetime.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                await lifetime.CancelAsync().ConfigureAwait(false);
+                throw;
+            }
+        })).ConfigureAwait(false);
     }
 
     private static (string? DeclarationId, string NestedSymbolName) FindContainingMember(

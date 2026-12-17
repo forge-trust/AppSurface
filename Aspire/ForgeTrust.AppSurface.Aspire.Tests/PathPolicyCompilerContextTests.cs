@@ -15,6 +15,15 @@ public sealed class PathPolicyCompilerContextTests
           <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
         </Project>
         """;
+    private const string ProjectWithLateSource = """
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+          <ItemGroup><Compile Remove="Late.cs" /></ItemGroup>
+          <Target Name="AddLateCompileInput" BeforeTargets="CoreCompile">
+            <ItemGroup><Compile Include="Late.cs" /></ItemGroup>
+          </Target>
+        </Project>
+        """;
 
     [Fact]
     public void HistoricalBaseline_MatchesTheCheckedInCommit()
@@ -746,6 +755,33 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(3, stages.Individual);
     }
 
+    [Fact]
+    public async Task LoadAsync_PreservesDriverResponsePropertiesAndExplicitBuildSettings()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        // Supply the same globals to both SDK drivers without writing to the machine's MSBuild.rsp.
+        WriteFile(compilerScratch, "Directory.Build.rsp", "-p:IncludeLink=true -p:configuration=Debug");
+        WriteFile(snapshot, "Library/Library.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup Condition="'$(IncludeLink)' == 'true' and '$(Configuration)' == 'Release'">
+                <Compile Include="../Shared/Linked.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Shared/Linked.cs", "public class Linked { }");
+        WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Other/Source.cs", "public class Other { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["Shared/Linked.cs", "Other/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["Other", "Linked"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(1, ReadPathPolicyStages(compilerScratch).Batches);
+    }
+
     [Theory]
     [InlineData("First/Directory.Build.rsp")]
     [InlineData("First/MSBuild.rsp")]
@@ -1061,6 +1097,32 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public void BatchDecision_OnlyAdmitsOwnersThatCanShareABuild()
+    {
+        Assert.Empty(PathPolicyBatchDecision.Completed([]).BatchOwners);
+        var singleton = PathPolicyBatchDecision.Completed(["First.csproj"]);
+        Assert.Empty(singleton.BatchOwners);
+        Assert.Empty(singleton.OwnersToIsolate);
+        Assert.False(singleton.RequiresReplan);
+
+        var completed = PathPolicyBatchDecision.Completed(["First.csproj", "Second.csproj"]);
+        Assert.Equal(["First.csproj", "Second.csproj"], completed.BatchOwners);
+        Assert.Empty(completed.OwnersToIsolate);
+        Assert.False(completed.RequiresReplan);
+    }
+
+    [Fact]
+    public void BatchDecision_InterruptionSkipsTheBuildAndRequiresAtLeastOneCaller()
+    {
+        var interrupted = PathPolicyBatchDecision.Interrupted(["Caller.csproj"]);
+
+        Assert.True(interrupted.RequiresReplan);
+        Assert.Empty(interrupted.BatchOwners);
+        Assert.Equal(["Caller.csproj"], interrupted.OwnersToIsolate);
+        Assert.Throws<InvalidOperationException>(() => PathPolicyBatchDecision.Interrupted([]));
+    }
+
+    [Fact]
     public async Task LoadAsync_SeparatesOwnersWhenRestoreIntroducesAReferenceBetweenThem()
     {
         using var scratch = new ScratchDirectory();
@@ -1253,6 +1315,89 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(1, ReadPathPolicyStages(compilerScratch).Batches);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoadAsync_OrdersNestedOwnersAfterRestoreRevealsAnEnclosingDependency(bool transitive)
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "src/Parent.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/Parent.cs", "public class Parent { }");
+        WriteFile(snapshot, "src/nested/Child.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/nested/Child.cs", "public class Child { }");
+        WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Other/Source.cs", "public class Other { }");
+        WriteFile(snapshot, "Bridge/Bridge.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><ProjectReference Include="../src/Parent.csproj" /></ItemGroup>
+            </Project>
+            """);
+        var dependency = transitive ? "Bridge/Bridge.csproj" : "src/Parent.csproj";
+        WriteFile(snapshot, "zCaller/Caller.csproj", $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup Condition="Exists('$(BaseIntermediateOutputPath)project.assets.json')">
+                <ProjectReference Include="../{dependency}" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "zCaller/Source.cs", "public class Caller : Parent { }");
+
+        // Expanding the child alone leaves the parent unselected. The caller sorts after the child.
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["zCaller/Source.cs", "Other/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            expandOwners: ["src/nested/Child.csproj"]);
+
+        Assert.Equal(["Other", "Child", "Caller"], contexts.Select(GetDeclaredTypeName));
+        Assert.NotNull(contexts[^1].Model.Compilation.GetTypeByMetadataName("Parent"));
+        // The first traversal stops after restore. The child and Other can still build together.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 1, ForcedCaptures: 0),
+            ReadPathPolicyStages(compilerScratch));
+    }
+
+    [Fact]
+    public async Task LoadAsync_BatchesAnOwnerWithALateSourceOnceWithoutExpandingIt()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "App/App.csproj", ProjectWithLateSource);
+        WriteFile(snapshot, "App/Anchor.cs", "public class Anchor { }");
+        WriteFile(snapshot, "App/Late.cs", "public class Late { }");
+        WriteFile(snapshot, "App/Unrequested.cs", "public class Unrequested { }");
+        WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Other/Source.cs", "public class Other { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["App/Anchor.cs", "App/Late.cs", "Other/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["Anchor", "Late", "Other"], contexts.Select(GetDeclaredTypeName));
+        Assert.All(contexts, context => Assert.False(context.ExpandedOwner));
+        Assert.Same(contexts[0].Model.Compilation, contexts[1].Model.Compilation);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 0, ForcedCaptures: 0),
+            ReadPathPolicyStages(compilerScratch));
+    }
+
+    [Fact]
+    public async Task LoadAsync_OrdersAnEnclosingFallbackOwnerBeforeItsNestedProject()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        WriteFile(snapshot, "src/Parent.csproj", ProjectWithLateSource);
+        WriteFile(snapshot, "src/Late.cs", "public class Late { }");
+        WriteFile(snapshot, "src/nested/Child.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "src/nested/Child.cs", "public class Child { }");
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot, ["src/Late.cs"],
+            TestDotnetHost.ResolveExisting(), TestPathUtils.PathUnder(scratch.Root, "compiler"), CancellationToken.None,
+            expandOwners: ["src/nested/Child.csproj"]);
+
+        Assert.Equal(["Late", "Child"], contexts.Select(GetDeclaredTypeName));
+    }
+
     [Fact]
     public async Task LoadAsync_PreservesTheSdkBuildWhenTheParentReferencesItsNestedProject()
     {
@@ -1393,6 +1538,36 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public async Task LoadAsync_SeparatesOwnersThatReplaceTheCaptureImportWithAMissingFile()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = TestPathUtils.PathUnder(scratch.Root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        WriteFile(snapshot, "Custom/Owner.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="CustomAfterMicrosoftCommonTargets">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <CustomAfterMicrosoftCommonTargets>optional.targets</CustomAfterMicrosoftCommonTargets>
+              </PropertyGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Custom/Source.cs", "public class Custom { }");
+        foreach (var name in new[] { "First", "Second" })
+        {
+            WriteFile(snapshot, $"{name}/Owner.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"{name}/Source.cs", $"public class {name} {{ }}");
+        }
+
+        var contexts = await PathPolicyCompilation.LoadAsync(snapshot,
+            ["Custom/Source.cs", "First/Source.cs", "Second/Source.cs"],
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None);
+
+        Assert.Equal(["Custom", "First", "Second"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 1, ForcedCaptures: 0),
+            ReadPathPolicyStages(compilerScratch));
+    }
+
+    [Fact]
     public async Task LoadAsync_FailsTheEntireBatchIfOneSelectedProjectCannotCompile()
     {
         using var scratch = new ScratchDirectory();
@@ -1410,6 +1585,8 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Contains("SDK compiler-context acquisition failed for 'Broken/Owner.csproj|net10.0|Release'", error.Message,
             StringComparison.Ordinal);
         Assert.Contains("MissingBase", error.Message, StringComparison.Ordinal);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 0, ForcedCaptures: 0),
+            ReadPathPolicyStages(compilerScratch));
     }
 
     [Fact]
