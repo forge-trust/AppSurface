@@ -18,6 +18,7 @@ import re
 import stat
 import subprocess
 import time
+from typing import NamedTuple
 
 
 SDK_VERSION = "10.0.402"
@@ -125,9 +126,31 @@ def overlaps(first, second):
     return first == second or first in second.parents or second in first.parents
 
 
-def _identity(s):
-    return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_nlink,
-            s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+class _FileIdentity(NamedTuple):
+    """Compare every captured field unless an owned operation changes specific metadata."""
+
+    device: int
+    inode: int
+    mode: int
+    uid: int
+    gid: int
+    nlink: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    def same_parent_after_create(self, other: _FileIdentity) -> bool:
+        """Check the original directory and access controls after adding a child.
+
+        The opened and named parent must still match in full at the final check.
+        """
+        return (self.device == other.device and self.inode == other.inode
+                and self.mode == other.mode and self.uid == other.uid and self.gid == other.gid)
+
+
+def _identity(s) -> _FileIdentity:
+    return _FileIdentity(device=s.st_dev, inode=s.st_ino, mode=s.st_mode, uid=s.st_uid, gid=s.st_gid,
+                         nlink=s.st_nlink, size=s.st_size, mtime_ns=s.st_mtime_ns, ctime_ns=s.st_ctime_ns)
 
 
 def _remaining(deadline):
@@ -605,17 +628,17 @@ def prepare_publish_image(root, *, deadline):
     def normalize(fd, expected, mode):
         check()
         need(_identity(os.fstat(fd)) == expected, "before-chmod")
-        changed = stat.S_IMODE(expected[2]) != mode
+        changed = stat.S_IMODE(expected.mode) != mode
         if changed:
             os.fchmod(fd, mode)
-        after = os.fstat(fd)
+        after = _identity(os.fstat(fd))
         # fchmod may change mode and ctime only. Retain its actual new ctime
         # for every subsequent FD/named recheck, rather than ignoring it.
-        wanted = (expected[:2] + (stat.S_IFMT(expected[2]) | mode,) + expected[3:8] + (after.st_ctime_ns,)
-                  if changed else expected)
-        need(_identity(after) == wanted, "after-chmod")
+        if changed:
+            expected = expected._replace(mode=stat.S_IFMT(expected.mode) | mode, ctime_ns=after.ctime_ns)
+        need(after == expected, "after-chmod")
         check()
-        return _identity(after)
+        return after
 
     try:
         check()
@@ -682,7 +705,7 @@ def prepare_publish_image(root, *, deadline):
             try:
                 opened = leaf(fd, path[-1], expected)
                 try:
-                    mode = 0o755 if stat.S_IMODE(expected[2]) & 0o111 else 0o644
+                    mode = 0o755 if stat.S_IMODE(expected.mode) & 0o111 else 0o644
                     files[path] = normalize(opened, expected, mode)
                     need(_identity(named(fd, path[-1])) == files[path], "file-after-chmod")
                 finally:

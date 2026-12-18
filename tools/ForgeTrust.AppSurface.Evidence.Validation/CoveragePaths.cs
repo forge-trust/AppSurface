@@ -33,20 +33,31 @@ internal static class CoveragePaths
         return Path.EndsInDirectorySeparator(root) || candidate[root.Length] == Path.DirectorySeparatorChar;
     }
 
-    /// <summary>Rejects a path when any existing component is a symbolic link or reparse point.</summary>
-    /// <param name="path">The absolute path whose components are checked from the file system root.</param>
+    /// <summary>Checks an Observation replay path and every ancestor before reading or staging its files.</summary>
+    /// <param name="path">The path to an existing replay input or staging location.</param>
     /// <exception cref="InvalidDataException">A component is linked or a required component is missing.</exception>
-    internal static void RejectLinkChain(string path)
+    internal static void RejectObservationLinks(string path) => RejectLinkChain(path,
+        linked: "Observation coverage paths cannot contain symbolic links or reparse points.",
+        missing: "Observation coverage input path is missing.");
+
+    /// <summary>Checks a collection path and every ancestor during handoff, with collection diagnostics.</summary>
+    /// <param name="path">The path to an existing collection entry or destination.</param>
+    /// <exception cref="InvalidDataException">A component is linked or a required component is missing.</exception>
+    internal static void RejectCollectionLinks(string path) => RejectLinkChain(path,
+        linked: "Coverage collection paths cannot contain links.",
+        missing: "Coverage collection input is missing.");
+
+    private static void RejectLinkChain(string path, string linked, string missing)
     {
         try
         {
             for (var current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
                 if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
-                    throw new InvalidDataException("Observation coverage paths cannot contain symbolic links or reparse points.");
+                    throw new InvalidDataException(linked);
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
-            throw new InvalidDataException("Observation coverage input path is missing.", exception);
+            throw new InvalidDataException(missing, exception);
         }
     }
 }

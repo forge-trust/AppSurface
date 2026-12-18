@@ -117,6 +117,20 @@ class DependencyRetentionControls(unittest.TestCase):
             opened.assert_not_called()
         self.assertFalse(self.target.exists())
 
+    def test_parent_mode_change_after_leaf_creation_rejects_retention(self):
+        original_sync = os.fsync
+
+        def sync_and_change_parent(fd):
+            original_sync(fd)
+            self.output.chmod(0o500)
+
+        self.addCleanup(self.output.chmod, 0o700)
+        error = self.original_error()
+        with patch.object(driver.os, "fsync", side_effect=sync_and_change_parent):
+            self.assertFalse(driver.retain_dependency_failure(error, self.output))
+        self.assertEqual(0o500, self.output.stat().st_mode & 0o777)
+        self.assertEqual(error.failure_context, self.target.read_bytes())
+
     def test_symlink_target_and_its_outside_file_are_unchanged(self):
         outside = self.output / "outside"
         outside.write_bytes(b"outside private canary")

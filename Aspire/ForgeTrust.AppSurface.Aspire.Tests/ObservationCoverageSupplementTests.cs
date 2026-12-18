@@ -438,13 +438,7 @@ public sealed class ObservationCoverageSupplementTests
         var mergeCalled = false;
 
         var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ObservationCoverageSupplement.ComposeAsync(
-            inputDirectory: fixture.InputDirectory,
-            repositoryRoot: fixture.RepositoryRoot,
-            coverageDirectory: fixture.CoverageDirectory,
-            canonicalCoverageReports: fixture.RawReports,
-            identity: fixture.Identity,
-            replayContext: fixture.ReplayContext,
-            coverageCliPath: fixture.CandidateCli,
+            fixture.ReplayRequest, fixture.RawReports,
             merge: (_, _, _) => { mergeCalled = true; return Task.CompletedTask; },
             cancellationToken: cancellation.Token));
 
@@ -617,13 +611,7 @@ public sealed class ObservationCoverageSupplementTests
 
         var mergeCalled = false;
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => ObservationCoverageSupplement.ComposeAsync(
-            inputDirectory: fixture.InputDirectory,
-            repositoryRoot: fixture.RepositoryRoot,
-            coverageDirectory: fixture.CoverageDirectory,
-            canonicalCoverageReports: fixture.RawReports,
-            identity: identity,
-            replayContext: replayContext,
-            coverageCliPath: fixture.CandidateCli,
+            fixture.ReplayRequest with { Identity = identity, ReplayContext = replayContext }, fixture.RawReports,
             merge: (_, _, _) => { mergeCalled = true; return Task.CompletedTask; },
             cancellationToken: CancellationToken.None));
 
@@ -681,13 +669,14 @@ public sealed class ObservationCoverageSupplementTests
         }
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => ObservationCoverageSupplement.ComposeAsync(
-            inputDirectory: input,
-            repositoryRoot: repository,
-            coverageDirectory: output,
-            canonicalCoverageReports: fixture.RawReports,
-            identity: fixture.Identity,
-            replayContext: fixture.ReplayContext with { Workspace = workspace },
-            coverageCliPath: cli,
+            fixture.ReplayRequest with
+            {
+                InputDirectory = input,
+                RepositoryRoot = repository,
+                CoverageDirectory = output,
+                ReplayContext = fixture.ReplayContext with { Workspace = workspace },
+                CoverageCliPath = cli,
+            }, fixture.RawReports,
             merge: (_, _, _) => throw new Xunit.Sdk.XunitException("Invalid paths must reject before merge."),
             cancellationToken: CancellationToken.None));
 
@@ -766,11 +755,14 @@ public sealed class ObservationCoverageSupplementTests
     public async Task ComposeAsync_RejectsAlteredSupplementBytesBeforeCallingMerge()
     {
         using var fixture = new Fixture();
+        var request = fixture.ReplayRequest;
+        await ObservationCoverageSupplement.ValidateReplayInputsAsync(request, CancellationToken.None);
         await File.AppendAllTextAsync(fixture.InputReport, " ");
         var mergeCalled = false;
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ComposeAsync(
-            (_, _, _) => { mergeCalled = true; return Task.CompletedTask; }));
+        await Assert.ThrowsAsync<InvalidDataException>(() => ObservationCoverageSupplement.ComposeAsync(
+            request, fixture.RawReports, (_, _, _) => { mergeCalled = true; return Task.CompletedTask; },
+            CancellationToken.None));
 
         Assert.False(mergeCalled);
         Assert.Equal(fixture.BaselineReport, await File.ReadAllTextAsync(fixture.PrimaryReport));
@@ -1818,13 +1810,7 @@ public sealed class ObservationCoverageSupplementTests
         using var fixture = new Fixture();
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => ObservationCoverageSupplement.ComposeAsync(
-            inputDirectory: fixture.InputDirectory,
-            repositoryRoot: fixture.RepositoryRoot,
-            coverageDirectory: fixture.CoverageDirectory,
-            canonicalCoverageReports: null!,
-            identity: fixture.Identity,
-            replayContext: fixture.ReplayContext,
-            coverageCliPath: fixture.CandidateCli,
+            fixture.ReplayRequest, canonicalCoverageReports: null!,
             merge: (_, _, _) => throw new Xunit.Sdk.XunitException("A null shard inventory must not start merge."),
             cancellationToken: CancellationToken.None));
 
@@ -2173,6 +2159,8 @@ public sealed class ObservationCoverageSupplementTests
         internal SolutionCoverageIdentity Identity { get; }
         internal IReadOnlyDictionary<string, string?> Run { get; }
         internal ObservationCoverageSupplement.ReplayContext ReplayContext => new(Run, RepositoryRoot, "Linux", "true");
+        internal ObservationReplayRequest ReplayRequest => new(InputDirectory: InputDirectory, RepositoryRoot: RepositoryRoot,
+            CoverageDirectory: CoverageDirectory, Identity: Identity, ReplayContext: ReplayContext, CoverageCliPath: CandidateCli);
         internal string? ScratchRoot { get; private set; }
 
         internal IReadOnlyDictionary<string, string?> RunWith(string runId, string runAttempt = Attempt) => new Dictionary<string, string?>
@@ -2258,16 +2246,11 @@ public sealed class ObservationCoverageSupplementTests
         internal Task ComposeAsync(Func<string, IReadOnlyList<string>, CancellationToken, Task> merge,
             IReadOnlyDictionary<string, string?>? run = null, IReadOnlyList<string>? rawReports = null,
             string? repositoryRoot = null) =>
-            ObservationCoverageSupplement.ComposeAsync(
-                inputDirectory: InputDirectory,
-                repositoryRoot: repositoryRoot ?? RepositoryRoot,
-                coverageDirectory: CoverageDirectory,
-                canonicalCoverageReports: rawReports ?? RawReports,
-                identity: Identity,
-                replayContext: ReplayContext with { CurrentRun = run ?? Run },
-                coverageCliPath: CandidateCli,
-                merge: merge,
-                cancellationToken: CancellationToken.None);
+            ObservationCoverageSupplement.ComposeAsync(ReplayRequest with
+            {
+                RepositoryRoot = repositoryRoot ?? RepositoryRoot,
+                ReplayContext = ReplayContext with { CurrentRun = run ?? Run },
+            }, rawReports ?? RawReports, merge, CancellationToken.None);
 
         internal async Task AssertInputRejectedAsync(string diagnostic, IReadOnlyDictionary<string, string?>? run = null)
         {

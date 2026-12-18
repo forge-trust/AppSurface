@@ -60,9 +60,9 @@ internal static class SolutionCoverageHandoff
         identity.Validate();
         RequireRun(run);
         var input = Path.Join(Path.GetFullPath(collection), "coverage");
-        RejectLinks(input);
+        CoveragePaths.RejectCollectionLinks(input);
         var receiptPath = Path.Join(input, ReceiptName);
-        RejectLinks(receiptPath);
+        CoveragePaths.RejectCollectionLinks(receiptPath);
         if (Directory.Exists(receiptPath))
             throw new InvalidDataException("Coverage collection receipt must be a file.");
         if (new FileInfo(receiptPath).Length is <= 0 or > 16384)
@@ -94,36 +94,22 @@ internal static class SolutionCoverageHandoff
 
     private static void CopyDirectory(string source, string destination, CancellationToken cancellationToken)
     {
-        RejectLinks(source);
+        CoveragePaths.RejectCollectionLinks(source);
         Directory.CreateDirectory(destination);
-        RejectLinks(destination);
+        CoveragePaths.RejectCollectionLinks(destination);
         foreach (var entry in Directory.EnumerateFileSystemEntries(source))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            RejectLinks(entry);
+            CoveragePaths.RejectCollectionLinks(entry);
             var target = Path.Join(destination, Path.GetFileName(entry));
             if (Directory.Exists(entry)) CopyDirectory(entry, target, cancellationToken);
             else File.Copy(entry, target, overwrite: false);
         }
     }
 
-    private static void RejectLinks(string path)
-    {
-        try
-        {
-            for (var current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
-                if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
-                    throw new InvalidDataException("Coverage collection paths cannot contain links.");
-        }
-        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
-        {
-            throw new InvalidDataException("Coverage collection input is missing.", exception);
-        }
-    }
-
     private static async Task<string> DigestAsync(string path, CancellationToken cancellationToken)
     {
-        RejectLinks(path);
+        CoveragePaths.RejectCollectionLinks(path);
         if (Directory.Exists(path))
             throw new InvalidDataException("Coverage collection input must be a file.");
         await using var input = File.OpenRead(path);

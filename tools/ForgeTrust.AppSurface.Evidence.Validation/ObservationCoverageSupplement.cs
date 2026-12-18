@@ -7,6 +7,17 @@ using static ForgeTrust.AppSurface.Evidence.Validation.ObservationCoberturaReade
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
+/// <summary>Identifies the same replay for collection preflight and post-collection composition.</summary>
+/// <param name="InputDirectory">Absolute location of the downloaded same-attempt artifacts.</param>
+/// <param name="RepositoryRoot">Absolute checkout root matching the workflow workspace.</param>
+/// <param name="CoverageDirectory">Absolute collection output, disjoint from the replay inputs.</param>
+/// <param name="Identity">The checked-out commit, tree and SDK.</param>
+/// <param name="ReplayContext">The current runner and attempt, even for an earlier selected collection.</param>
+/// <param name="CoverageCliPath">Absolute path to the installed candidate CLI.</param>
+/// <remarks>Contains no validation result. Each pass must recheck the files on disk.</remarks>
+internal sealed record ObservationReplayRequest(string InputDirectory, string RepositoryRoot, string CoverageDirectory,
+    SolutionCoverageIdentity Identity, ObservationCoverageSupplement.ReplayContext ReplayContext, string CoverageCliPath);
+
 /// <summary>Validates and merges the same-attempt Observation coverage supplement used by CI collection.</summary>
 internal static class ObservationCoverageSupplement
 {
@@ -52,21 +63,18 @@ internal static class ObservationCoverageSupplement
     /// If composition and scratch cleanup both fail, the cleanup diagnostic takes priority and the
     /// inner aggregate retains both exceptions in cleanup-first order.
     /// </remarks>
-    internal static async Task ComposeAsync(string inputDirectory, string repositoryRoot, string coverageDirectory,
-        IReadOnlyList<string> canonicalCoverageReports,
-        SolutionCoverageIdentity identity, ReplayContext replayContext, string coverageCliPath,
+    internal static async Task ComposeAsync(ObservationReplayRequest request, IReadOnlyList<string> canonicalCoverageReports,
         Func<string, IReadOnlyList<string>, CancellationToken, Task> merge, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(merge);
-        var (observationInput, replay) = await ValidateReplayAsync(inputDirectory, repositoryRoot, coverageDirectory,
-            identity, replayContext, coverageCliPath, cancellationToken).ConfigureAwait(false);
-        var root = Path.GetFullPath(repositoryRoot);
-        var input = Path.GetFullPath(inputDirectory);
-        var coverage = Path.GetFullPath(coverageDirectory);
-        var run = replayContext.CurrentRun;
+        var (observationInput, replay) = await ValidateReplayAsync(request, cancellationToken).ConfigureAwait(false);
+        var root = Path.GetFullPath(request.RepositoryRoot);
+        var input = Path.GetFullPath(request.InputDirectory);
+        var coverage = Path.GetFullPath(request.CoverageDirectory);
+        var run = request.ReplayContext.CurrentRun;
 
         var primaryReport = PathUtils.PathUnder(coverage, ReportFileName);
-        CoveragePaths.RejectLinkChain(coverage);
+        CoveragePaths.RejectObservationLinks(coverage);
         RequireRegularUnlinkedFile(primaryReport);
         if (!Directory.Exists(coverage)) throw new InvalidDataException("Solution coverage output directory is missing.");
         var originalReport = PathUtils.PathUnder(coverage, "coverage-original.cobertura.xml");
@@ -96,7 +104,7 @@ internal static class ObservationCoverageSupplement
         }
 
         var projectsRoot = PathUtils.PathUnder(coverage, CoverageProjectShard.DirectoryName);
-        CoveragePaths.RejectLinkChain(projectsRoot);
+        CoveragePaths.RejectObservationLinks(projectsRoot);
         if (!Directory.Exists(projectsRoot)) throw new InvalidDataException("Canonical solution coverage project shards are missing.");
         var rawReports = ValidateCanonicalProjectReports(canonicalCoverageReports, projectsRoot);
         var rawReportFiles = new List<ValidatedFile>(rawReports.Count);
@@ -131,7 +139,7 @@ internal static class ObservationCoverageSupplement
             {
                 "coverage", "merge", "--source", mergeSource, "--output", mergeOutput, "--artifact-retention", "full",
             };
-            await merge(coverageCliPath, arguments, cancellationToken).ConfigureAwait(false);
+            await merge(request.CoverageCliPath, arguments, cancellationToken).ConfigureAwait(false);
 
             await VerifyBoundedHashAsync(originalReportFile, cancellationToken).ConfigureAwait(false);
             ValidateSelectorInventory(input, run);
@@ -162,18 +170,16 @@ internal static class ObservationCoverageSupplement
         }
     }
 
-    /// <summary>Validates the replay context and its bound inputs before collection or composition.</summary>
-    internal static async Task ValidateReplayInputsAsync(string inputDirectory, string repositoryRoot, string coverageDirectory,
-        SolutionCoverageIdentity identity, ReplayContext replayContext, string coverageCliPath, CancellationToken cancellationToken)
-    {
-        await ValidateReplayAsync(inputDirectory, repositoryRoot, coverageDirectory, identity, replayContext, coverageCliPath,
-            cancellationToken).ConfigureAwait(false);
-    }
+    /// <summary>Checks the replay before creating collection output. Composition reads the inputs again.</summary>
+    internal static Task ValidateReplayInputsAsync(ObservationReplayRequest request, CancellationToken cancellationToken) =>
+        ValidateReplayAsync(request, cancellationToken);
 
-    private static async Task<(ObservationInput Input, ValidatedCoverage Report)> ValidateReplayAsync(string inputDirectory,
-        string repositoryRoot, string coverageDirectory, SolutionCoverageIdentity identity, ReplayContext replayContext,
-        string coverageCliPath, CancellationToken cancellationToken)
+    private static async Task<(ObservationInput Input, ValidatedCoverage Report)> ValidateReplayAsync(
+        ObservationReplayRequest request, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(request);
+        var identity = request.Identity;
+        var replayContext = request.ReplayContext;
         ArgumentNullException.ThrowIfNull(identity);
         ArgumentNullException.ThrowIfNull(replayContext);
         var run = replayContext.CurrentRun;
@@ -184,24 +190,23 @@ internal static class ObservationCoverageSupplement
         if (replayContext.RunnerOs != "Linux" || replayContext.GitHubActions != "true")
             throw new InvalidDataException("Observation coverage intake requires a GitHub Linux workflow runner.");
         var githubWorkspace = replayContext.Workspace;
-        if (!Path.IsPathFullyQualified(repositoryRoot) || githubWorkspace is null
+        if (!Path.IsPathFullyQualified(request.RepositoryRoot) || githubWorkspace is null
             || !Path.IsPathFullyQualified(githubWorkspace)
-            || !Path.IsPathFullyQualified(inputDirectory) || !Path.IsPathFullyQualified(coverageDirectory)
-            || !Path.IsPathFullyQualified(coverageCliPath) || !File.Exists(coverageCliPath))
+            || !Path.IsPathFullyQualified(request.InputDirectory) || !Path.IsPathFullyQualified(request.CoverageDirectory)
+            || !Path.IsPathFullyQualified(request.CoverageCliPath) || !File.Exists(request.CoverageCliPath))
             throw new InvalidDataException("Observation coverage paths and the installed candidate CLI must be absolute.");
 
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repositoryRoot));
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(request.RepositoryRoot));
         var workspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(githubWorkspace));
-        var input = Path.GetFullPath(inputDirectory);
+        var input = Path.GetFullPath(request.InputDirectory);
         if (!Directory.Exists(root) || !string.Equals(root, workspace, StringComparison.Ordinal))
             throw new InvalidDataException("Observation coverage must be produced in the current GITHUB_WORKSPACE checkout.");
         ValidateRun(run);
-        EnsureDisjoint(input, Path.GetFullPath(coverageDirectory));
-        CoveragePaths.RejectLinkChain(input);
+        EnsureDisjoint(input, Path.GetFullPath(request.CoverageDirectory));
+        CoveragePaths.RejectObservationLinks(input);
         if (!Directory.Exists(input)) throw new InvalidDataException("Observation coverage input directory is missing.");
 
         return await ReadAndValidateInputAsync(input, root, identity, run, cancellationToken).ConfigureAwait(false);
-
     }
 
     /// <summary>Removes the owned staging directory without following a replacement link or losing a prior failure.</summary>
@@ -377,7 +382,7 @@ internal static class ObservationCoverageSupplement
 
     private static SelectorFiles ReadSelectorDirectory(string directory)
     {
-        CoveragePaths.RejectLinkChain(directory);
+        CoveragePaths.RejectObservationLinks(directory);
         if (!Directory.Exists(directory) || (File.GetAttributes(directory) & FileAttributes.Directory) == 0)
             throw new InvalidDataException("Observation selector input must be an unlinked directory.");
         var entries = Directory.EnumerateFileSystemEntries(directory).Take(4).ToArray();
@@ -399,7 +404,7 @@ internal static class ObservationCoverageSupplement
 
     private static void RequireRegularUnlinkedFile(string path, string description = "Solution coverage input")
     {
-        CoveragePaths.RejectLinkChain(path);
+        CoveragePaths.RejectObservationLinks(path);
         if (!File.Exists(path) || (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
             throw new InvalidDataException($"{description} must be a regular unlinked file.");
     }

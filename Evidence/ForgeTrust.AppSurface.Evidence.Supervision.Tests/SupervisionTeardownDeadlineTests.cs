@@ -89,24 +89,30 @@ public sealed class SupervisionTeardownDeadlineTests
         deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
         var token = deadline.Token;
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var timerDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callbackExited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timerDisposed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
-        clock.OnTimerDispose = () => timerDisposed.TrySetResult();
+        clock.OnTimerDispose = () => timerDisposed.TrySetResult(callbackExited.Task.IsCompleted);
         using var callback = token.Register(() =>
         {
             entered.TrySetResult();
-            release.Wait(TimeSpan.FromSeconds(5));
+            callbackExited.TrySetResult(release.Wait(TimeSpan.FromSeconds(5)));
         });
         var expiry = Task.Run(() => clock.Advance(TimeSpan.FromSeconds(10)));
         Task? dispose = null;
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            dispose = Task.Run(() => { disposing.TrySetResult(); deadline.Dispose(); });
-            await disposing.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            var completed = await Task.WhenAny(timerDisposed.Task, Task.Delay(100));
-            Assert.NotSame(timerDisposed.Task, completed);
+            dispose = Task.Run(deadline.Dispose);
+            // Repeated Begin is a no-op, even after expiry, until Dispose closes the schedule.
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                try { deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10)); }
+                catch (ObjectDisposedException) { return true; }
+                return false;
+            }, TimeSpan.FromSeconds(2)));
+            Assert.False(timerDisposed.Task.IsCompleted);
+            Assert.False(dispose.IsCompleted);
         }
         finally
         {
@@ -116,7 +122,8 @@ public sealed class SupervisionTeardownDeadlineTests
             else deadline.Dispose();
         }
         Assert.True(token.IsCancellationRequested);
-        Assert.True(timerDisposed.Task.IsCompleted);
+        Assert.True(await callbackExited.Task.WaitAsync(TimeSpan.FromSeconds(2)), "The release guard expired.");
+        Assert.True(await timerDisposed.Task.WaitAsync(TimeSpan.FromSeconds(2)), "Timer closed before callback exit.");
     }
 
     [Fact]

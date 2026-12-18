@@ -408,6 +408,20 @@ class PublishImagePreparationTests(unittest.TestCase):
         measured = binding.inventory(self.root, "data.bin", deadline=time.monotonic() + 5)
         self.assertEqual(set(measured["files"]), {"data.bin", "native", "nested/metadata.json"})
 
+    def test_mtime_change_during_chmod_rejects_publication(self):
+        original_chmod = os.fchmod
+        before = self.data.stat()
+
+        def chmod_and_touch(fd, mode):
+            original_chmod(fd, mode)
+            if os.path.samestat(before, os.fstat(fd)):
+                os.utime(self.data, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+
+        with mock.patch.object(binding.os, "fchmod", side_effect=chmod_and_touch):
+            with self.assertRaisesRegex(binding.Rejected, "^publication-mode-after-chmod$"):
+                self.prepare()
+        self.assertNotEqual(before.st_mtime_ns, self.data.stat().st_mtime_ns)
+
     def test_symlink_hardlink_and_fifo_reject_before_chmod(self):
         outside = self.parent / "outside"
         outside.write_bytes(b"outside sentinel")

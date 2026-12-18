@@ -1,6 +1,7 @@
 """Exercise detached shell helpers with synthetic inputs only."""
 
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,6 +12,42 @@ ROOT = Path(__file__).resolve().parent
 FRAGMENTS = ROOT / "procedures/fragments"
 
 
+def extract_one(text, pattern, description, group=0):
+    """Require one shell construct before copying it into a synthetic test."""
+    matches = list(re.finditer(pattern, text, re.MULTILINE | re.DOTALL))
+    if len(matches) != 1:
+        raise AssertionError(f"expected one {description}, found {len(matches)}")
+    return matches[0].group(group)
+
+
+def shell_function(text, name):
+    pattern = (
+        r"^[ \t]*" + re.escape(name) + r"[ \t]*\(\)[ \t]*\{[ \t]*(?:#[^\n]*)?\n"
+        r".*?^[ \t]*\}[ \t]*(?:#[^\n]*)?(?:\n|$)"
+    )
+    return extract_one(text, pattern, f"{name} function")
+
+
+def jq_filter(text, argument):
+    pattern = (
+        r"^[ \t]*bounded[ \t]+(?:/usr/bin/)?jq[ \t]+-se[ \t]+--arg[ \t]+"
+        + re.escape(argument) + r"\b[^\n']*'([^']*)'"
+    )
+    return extract_one(text, pattern, f"jq filter for {argument}", group=1)
+
+
+ROOT_LOOP = (
+    r"^[ \t]*for[ \t]+root[ \t]+in[ \t]+[^\n]*;[ \t]*do[ \t]*(?:#[^\n]*)?\n"
+    r".*?^[ \t]*done[ \t]*(?:#[^\n]*)?(?:\n|$)"
+)
+CHECKSUM_CAP = (
+    r"^[ \t]*checksum_cap[ \t]*=[^\n]*\n"
+    r"(?:[ \t]*(?:#[^\n]*)?\n)*"
+    r"[ \t]*if[ \t]+\(\(policy_extra\)\);[ \t]*then[ \t]*(?:#[^\n]*)?\n"
+    r".*?^[ \t]*fi[ \t]*(?:#[^\n]*)?(?:\n|$)"
+)
+
+
 def run_shell(script, *args):
     return subprocess.run(
         ["/bin/bash", "--noprofile", "--norc", "-c", script, "fragment-test", *args],
@@ -19,9 +56,28 @@ def run_shell(script, *args):
 
 
 class ShellFragmentHardeningTests(unittest.TestCase):
+    def test_extraction_requires_one_matching_construct(self):
+        function = "  example() {\n    :\n  }\n"
+        loop = "  for root in a b; do\n    :\n  done\n"
+        filter_command = "  bounded jq -se --arg root value 'length == 1' file\n"
+        cap = "  checksum_cap=$value\n  if ((policy_extra)); then\n    :\n  fi\n"
+        cases = (
+            (function, lambda text: shell_function(text, "example"), function),
+            (loop, lambda text: extract_one(text, ROOT_LOOP, "root loop"), loop),
+            (filter_command, lambda text: jq_filter(text, "root"), "length == 1"),
+            (cap, lambda text: extract_one(text, CHECKSUM_CAP, "checksum cap"), cap),
+        )
+        for source, extract, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(expected, extract("# unrelated comment\n" + source))
+                with self.assertRaisesRegex(AssertionError, "found 0"):
+                    extract("# " + source.splitlines()[0] + "\n")
+                with self.assertRaisesRegex(AssertionError, "found 2"):
+                    extract(source + source)
+
     def test_ownership_scan_failure_and_mutable_output_reject(self):
         fragment = (FRAGMENTS / "fixture-root-preflight.sh").read_text()
-        loop = fragment[fragment.index('for root in '):fragment.index('\nIFS=')]
+        loop = extract_one(fragment, ROOT_LOOP, "root loop")
         script = """
 set -euo pipefail
 source_root=a; payload_root=b; runtime_root=c
@@ -39,9 +95,9 @@ find() { :; }
     @unittest.skipUnless(shutil.which("jq"), "jq is required for the fragment's JSON checks")
     def test_marker_and_inventory_reject_multiple_documents(self):
         marker = (FRAGMENTS / "retainer-prefix.sh").read_text()
-        marker_filter = marker.split('bounded /usr/bin/jq -se', 1)[1].split("'", 2)[1]
+        marker_filter = jq_filter(marker, "g")
         inventory = (FRAGMENTS / "validate-node-inventory.sh").read_text()
-        inventory_filter = inventory.split('bounded jq -se', 1)[1].split("'", 2)[1]
+        inventory_filter = jq_filter(inventory, "root")
         records = (
             (marker_filter, ["--arg", "g", "abc"],
              b'{"schema":"issue779-native-dispatch-marker-v1","generation":"abc","fixture_parent_absent":true}'),
@@ -61,7 +117,7 @@ find() { :; }
 
     def test_file_size_measurement_must_succeed(self):
         fragment = (FRAGMENTS / "retainer-setup.sh").read_text()
-        function = fragment[fragment.index("file_fact()"):fragment.index("# Self source")]
+        function = shell_function(fragment, "file_fact")
         script = """
 set -euo pipefail
 protected_parent() { :; }
@@ -84,8 +140,7 @@ measurement=$1
 
     def test_checksum_cap_includes_root_and_optional_policy_row(self):
         fragment = (FRAGMENTS / "verify-tree.sh").read_text()
-        start = fragment.index(" checksum_cap=$")
-        expression = fragment[start:fragment.index("\n ancestor_nodes=", start)]
+        expression = extract_one(fragment, CHECKSUM_CAP, "checksum cap")
         script = 'set -euo pipefail; root=$1; policy_extra=$2; MAX_MANIFEST_BYTES=8388608; MAX_ROWS=32768\n'
         script += expression + '\nprintf "%s" "$checksum_cap"'
         for root in ("/a", "/long/" + "x" * 1000):

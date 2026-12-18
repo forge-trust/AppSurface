@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
@@ -238,15 +239,22 @@ internal sealed class LinuxAccountFailure
             dbus is { } category && Enum.IsDefined(category) ? category : null);
     }
 
-    /// <summary>Serializes exactly nine closed fields without native reads, raw error text or completion claims.</summary>
-    internal string ToJson() => "{\"preparation_stage\":\"" + PreparationStage + "\",\"utility_stage\":\"" + UtilityStage
-        + "\",\"operation\":" + Text(Operation) + ",\"error_kind\":\"" + ErrorKind
-        + "\",\"diagnostic_code\":" + Text(DiagnosticCode) + ",\"account_code\":" + Text(AccountCode)
-        + ",\"exec_main_code\":" + Number(ExecMainCode) + ",\"exec_main_status\":" + Number(ExecMainStatus)
-        + ",\"dbus_category\":" + Text(DBusCategory) + "}";
+    /// <summary>Creates a fresh account diagnostic for nesting, preserving missing samples as JSON nulls.</summary>
+    internal JsonObject ToJsonObject() => new()
+    {
+        ["preparation_stage"] = PreparationStage.ToString(),
+        ["utility_stage"] = UtilityStage.ToString(),
+        ["operation"] = Operation?.ToString(),
+        ["error_kind"] = ErrorKind.ToString(),
+        ["diagnostic_code"] = DiagnosticCode,
+        ["account_code"] = AccountCode?.ToString(),
+        ["exec_main_code"] = ExecMainCode,
+        ["exec_main_status"] = ExecMainStatus,
+        ["dbus_category"] = DBusCategory?.ToString(),
+    };
 
-    private static string Text(object? value) => value is null ? "null" : "\"" + value + "\"";
-    private static string Number(int? value) => value?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "null";
+    /// <summary>Serializes exactly nine closed fields without native reads, raw error text or completion claims.</summary>
+    internal string ToJson() => ToJsonObject().ToJsonString();
 }
 
 /// <summary>Best-effort first account-fault latch; later rollback faults never replace an earlier projection.</summary>
@@ -527,11 +535,18 @@ internal sealed class LinuxControlFailure
         SocketError.ConnectionAborted => LinuxControlFailureStage.ListenerNativeAcceptConnectionAborted,
         _ => LinuxControlFailureStage.ListenerNativeAcceptSocketOther,
     };
-    /// <summary>Serializes exactly four finite fields; this issues no authority or completion receipt.</summary>
-    internal string ToJson() => "{\"stage\":\"" + Stage + "\",\"operation\":"
-        + (Operation is { } operation ? "\"" + operation + "\"" : "null")
-        + ",\"error_kind\":\"" + ErrorKind + "\",\"diagnostic_code\":"
-        + (DiagnosticCode is null ? "null" : "\"" + DiagnosticCode + "\"") + "}";
+
+    /// <summary>Creates a fresh control diagnostic for nesting, including a null operation before parsing.</summary>
+    internal JsonObject ToJsonObject() => new()
+    {
+        ["stage"] = Stage.ToString(),
+        ["operation"] = Operation?.ToString(),
+        ["error_kind"] = ErrorKind.ToString(),
+        ["diagnostic_code"] = DiagnosticCode,
+    };
+
+    /// <summary>Serializes exactly four closed fields without issuing authority or a completion receipt.</summary>
+    internal string ToJson() => ToJsonObject().ToJsonString();
 }
 
 /// <summary>Best-effort sticky control-fault data; capture failures never replace actual lifecycle errors.</summary>
@@ -681,11 +696,18 @@ internal sealed class LinuxCustodyFailure
         return Capture(procedure, null, LinuxCustodyOperation.Unknown, normalized);
     }
 
-    /// <summary>Serializes exactly five closed fields; no native reads or raw supplied strings occur.</summary>
-    internal string ToJson() => "{\"procedure\":\"" + Procedure + "\",\"node_kind\":"
-        + (NodeKind is null ? "null" : "\"" + NodeKind + "\"") + ",\"operation\":\"" + Operation
-        + "\",\"error_kind\":\"" + ErrorKind + "\",\"diagnostic_code\":"
-        + (DiagnosticCode is null ? "null" : "\"" + DiagnosticCode + "\"") + "}";
+    /// <summary>Creates a fresh custody diagnostic for nesting, with a null node outside node operations.</summary>
+    internal JsonObject ToJsonObject() => new()
+    {
+        ["procedure"] = Procedure.ToString(),
+        ["node_kind"] = NodeKind?.ToString(),
+        ["operation"] = Operation.ToString(),
+        ["error_kind"] = ErrorKind.ToString(),
+        ["diagnostic_code"] = DiagnosticCode,
+    };
+
+    /// <summary>Serializes exactly five closed fields without native reads or raw supplied strings.</summary>
+    internal string ToJson() => ToJsonObject().ToJsonString();
 }
 
 /// <summary>Best-effort immutable first callback-fault data; cleanup cannot replace an earlier cause.</summary>
@@ -824,12 +846,16 @@ internal sealed class EvidenceNativeObservationFailure
 
     /// <summary>Returns exactly seven JSON fields, without LF; all values are closed and the packet is below 1 KiB.</summary>
     /// <remarks>This data serialization never reads native state, inspects inner errors or changes a failure outcome.</remarks>
-    internal string ToJson() => "{\"schema\":\"evidence-native-observation-failure-v4\",\"phase\":\"" + Phase
-        + "\",\"error_kind\":\"" + ErrorKind + "\",\"diagnostic_code\":"
-        + (DiagnosticCode is null ? "null" : "\"" + DiagnosticCode + "\"")
-        + ",\"account_failure\":" + (AccountFailure?.ToJson() ?? "null")
-        + ",\"control_failure\":" + (ControlFailure?.ToJson() ?? "null")
-        + ",\"custody_failure\":" + (CustodyFailure?.ToJson() ?? "null") + "}";
+    internal string ToJson() => new JsonObject
+    {
+        ["schema"] = "evidence-native-observation-failure-v4",
+        ["phase"] = Phase.ToString(),
+        ["error_kind"] = ErrorKind.ToString(),
+        ["diagnostic_code"] = DiagnosticCode,
+        ["account_failure"] = AccountFailure?.ToJsonObject(),
+        ["control_failure"] = ControlFailure?.ToJsonObject(),
+        ["custody_failure"] = CustodyFailure?.ToJsonObject(),
+    }.ToJsonString();
 }
 
 /// <summary>Sticky first-failure data latch. Later cleanup cannot replace an earlier execution fault.</summary>

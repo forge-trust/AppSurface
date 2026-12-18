@@ -253,9 +253,14 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var identity = await ReadIdentityAsync(root, proof, cancellationToken).ConfigureAwait(false);
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
+        ObservationReplayRequest? replay = null;
         if (_settings.ObservationCoverageDirectory is { } replayDirectory)
-            await ObservationCoverageSupplement.ValidateReplayInputsAsync(replayDirectory, root, coverage, identity,
-                workflow.CurrentReplayContext, _settings.CoverageCliPath!, cancellationToken).ConfigureAwait(false);
+        {
+            replay = new ObservationReplayRequest(InputDirectory: replayDirectory, RepositoryRoot: root,
+                CoverageDirectory: coverage, Identity: identity, ReplayContext: workflow.CurrentReplayContext,
+                CoverageCliPath: _settings.CoverageCliPath!);
+            await ObservationCoverageSupplement.ValidateReplayInputsAsync(replay, cancellationToken).ConfigureAwait(false);
+        }
         Directory.CreateDirectory(coverage);
         var collectionStart = Stopwatch.GetTimestamp();
         await RunCoverageCollectorAsync(root, coverage, proof, expected, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);
@@ -263,17 +268,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var timings = PathUtils.PathUnder(coverage, "timings.json");
         using var timingsDocument = ReadJson(timings, MaxTimingsJson, cancellationToken);
         var projects = ValidateCollectedCoverage(timingsDocument.RootElement, expected, report);
-        if (_settings.ObservationCoverageDirectory is { } observationCoverageDirectory)
+        if (replay is not null)
         {
             var canonicalCoverageReports = ResolveCanonicalReports(coverage, projects);
-            await ObservationCoverageSupplement.ComposeAsync(
-                inputDirectory: observationCoverageDirectory,
-                repositoryRoot: root,
-                coverageDirectory: coverage,
-                canonicalCoverageReports: canonicalCoverageReports,
-                identity: identity,
-                replayContext: workflow.CurrentReplayContext,
-                coverageCliPath: _settings.CoverageCliPath!,
+            await ObservationCoverageSupplement.ComposeAsync(replay, canonicalCoverageReports,
                 merge: (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof,
                     token, executable, ObservationMergeTimeout(Stopwatch.GetElapsedTime(collectionStart))),
                 cancellationToken: cancellationToken).ConfigureAwait(false);

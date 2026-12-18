@@ -175,7 +175,8 @@ def retain_dependency_failure(error, output):
             and before.st_uid == os.geteuid() and before.st_gid == os.getegid(), "dependency-output-owner")
         binding._remaining(deadline)
         parent_fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        binding.require(binding._identity(before) == binding._identity(os.fstat(parent_fd)),
+        parent_identity = binding._identity(before)
+        binding.require(parent_identity == binding._identity(os.fstat(parent_fd)),
                         "dependency-output-substitution")
         leaf = "os-audit-dependency.json"
         leaf_fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -194,7 +195,7 @@ def retain_dependency_failure(error, output):
             and opened.st_nlink == 1 and opened.st_size == len(raw)
             and binding._identity(opened) == binding._identity(os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)),
             "dependency-output-leaf")
-        binding.require(binding._identity(before)[:5] == binding._identity(os.fstat(parent_fd))[:5]
+        binding.require(parent_identity.same_parent_after_create(binding._identity(os.fstat(parent_fd)))
             and binding._identity(os.fstat(parent_fd)) == binding._identity(output.lstat()), "dependency-output-final")
         binding._remaining(deadline)
         success = True

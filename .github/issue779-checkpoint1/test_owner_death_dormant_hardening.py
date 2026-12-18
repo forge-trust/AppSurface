@@ -193,13 +193,19 @@ class ReceiptHardeningTests(unittest.TestCase):
         raw = b"[" * 2000 + b"]" * 2000 + b"\n"
         with self.assertRaisesRegex(ValueError, "n03-closed-data-rejected"):
             n03_parser.require_n03_result(raw, "a" * 40)
-        with self.assertRaisesRegex(ValueError, "receipt-json-depth"):
-            parser.decode_receipt(raw)
-        with mock.patch.object(parser, "read_receipt", return_value=raw), \
+        # Some Python decoders can read 2,000 levels. The receipt must still fail its object check.
+        with self.assertRaisesRegex(ValueError, "^receipt-(json-depth|shape)$"):
+            parser.validate(parser.decode_receipt(raw))
+
+    def test_decoder_recursion_error_uses_closed_depth_rejection(self):
+        with mock.patch.object(parser.json, "loads", side_effect=RecursionError), \
+             mock.patch.object(parser, "read_receipt", return_value=b"{}"), \
              mock.patch.object(sys, "argv", ["parser", "unused"]), \
              mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaisesRegex(ValueError, "^receipt-json-depth$"):
+                parser.decode_receipt(b"{}")
             self.assertEqual(2, parser.main())
-            self.assertIn("OWNER_DEATH_RECORD_REJECTED:receipt-json-depth", stderr.getvalue())
+            self.assertEqual("OWNER_DEATH_RECORD_REJECTED:receipt-json-depth\n", stderr.getvalue())
 
     def test_valid_n13_and_n14_receipts_still_validate(self):
         for case in ("N13", "N14"):

@@ -95,15 +95,20 @@ class ObservationCoverageTests(unittest.TestCase):
         destination = args[args.index("--output") + 1]
         formats = [args[index + 1] for index, arg in enumerate(args) if arg == "--format"]
         artifact = Path(destination)
-        if destination.endswith("/"):
+        worker = destination.endswith("/")
+        role = "worker" if worker else "supervisor"
+        self.assertEqual([str(self.inputs / "coverage-tool" / "coverlet"), str(self.inputs / "tool" / coverage.ENTRY),
+                          "--target", "/usr/bin/python3", "--targetargs", f"-B {coverage.SCRIPT} replay {role}"],
+                         args[:6])
+        if worker:
             self.assertEqual(["cobertura", "json"], formats)
-            role = "combined" if artifact.name == "worker" else "supervisor"
-            (artifact / "coverage.json").write_bytes(binding.canonical({"raw-branch-report": role}))
+            self.assertEqual(self.replay / "worker", artifact)
+            (artifact / "coverage.json").write_bytes(binding.canonical({"raw-branch-report": "combined"}))
             artifact /= "coverage.cobertura.xml"
         else:
             self.assertEqual(["json"], formats)
-            self.assertEqual("supervisor.json", artifact.name)
-        worker = artifact.parent.name == "worker"
+            self.assertEqual(self.replay / "supervisor.json", artifact)
+            self.assertNotIn("--merge-with", args)
         self.assertEqual("/tmp" if worker else str(self.replay / "hits"), kwargs["env"]["TMPDIR"])
         includes = [args[index + 1] for index, arg in enumerate(args) if arg == "--include"]
         excludes = [args[index + 1] for index, arg in enumerate(args) if arg == "--exclude-by-file"]
@@ -114,17 +119,16 @@ class ObservationCoverageTests(unittest.TestCase):
             namespace = "Supervision"
             types = SUPERVISOR_REPLAY_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT
         expected_includes = [f"{prefix}{namespace}.{name}*" for name in types]
-        qualification_worker = worker
-        if qualification_worker:
+        if worker:
             expected_includes.append(coverage.QUALIFICATION_WORKER_INCLUDE)
         self.assertEqual(expected_includes, includes,
                          "Replay instrumentation filters")
-        self.assertEqual(qualification_worker, "--include-test-assembly" in args)
+        self.assertEqual(worker, "--include-test-assembly" in args)
         self.assertEqual(worker, "--single-hit" in args)
         expected_excludes = ["**/obj/**/LibraryImports.g.cs", "**/LinuxEmptyObservationExecution.Entry.cs",
                              "**/LinuxProtectedDeployment.Platform.cs",
                              "**/Worker/EvidenceLinuxWorkerSupervisor.cs"]
-        if qualification_worker:
+        if worker:
             expected_excludes.append("**/EvidenceObservationWorkerExecution.Entry.cs")
         self.assertEqual(expected_excludes, excludes)
         if worker:
@@ -339,10 +343,12 @@ class ObservationCoverageTests(unittest.TestCase):
 
         self.assertEqual(3, command.call_count)
         native = command.call_args_list[1].args[0]
+        self.assertEqual(905, command.call_args_list[1].kwargs["timeout"])
         self.assertEqual([*coverage.ROOT_COMMAND, "/usr/bin/timeout", "--signal=KILL", "900",
                           "/usr/bin/python3", "-B"], native[:native.index(coverage.DRIVER)])
         self.assertEqual(["return-hits", str(hits), leaf, str(os.getuid()), str(os.getgid())],
                          command.call_args.args[0][-5:])
+        self.assertEqual(10, command.call_args.kwargs["timeout"])
 
     def test_replay_cannot_start_native_work_without_full_reserve(self):
         files = dict(self.build["tool"]["files"])
@@ -356,6 +362,45 @@ class ObservationCoverageTests(unittest.TestCase):
                 coverage.replay("supervisor")
         command.assert_called_once()
         self.assertIn("prepare", command.call_args.args[0])
+
+    def test_replay_reserve_rejects_equality_and_allows_time_above_each_boundary(self):
+        files = dict(self.build["tool"]["files"])
+        files[coverage.MODULE + ".dll"] = {"sha256": "instrumented-supervision"}
+        files[worker_hits.QUALIFICATION_MODULE + ".dll"] = {"sha256": "instrumented-qualification"}
+        hits = self.replay / "hits"
+        hits.mkdir(parents=True)
+        (hits / (coverage.MODULE + "_00000000-1111-2222-3333-444444444444")).touch()
+
+        for role, boundary, hard_stop in (("supervisor", 945, "900"), ("worker", 970, "915")):
+            instrumented_files = dict(files)
+            if role == "supervisor":
+                name = worker_hits.QUALIFICATION_MODULE + ".dll"
+                instrumented_files[name] = self.build["tool"]["files"][name]
+            for offset in (-1, 0, 1):
+                with (self.subTest(role=role, offset=offset),
+                      patch.object(coverage.time, "monotonic", return_value=1000),
+                      patch.dict(os.environ, {coverage.MEASURE_END: str(1000 + boundary + offset)}),
+                      patch.object(binding, "inventory", return_value={"directories": {}, "files": instrumented_files}),
+                      patch.object(coverage, "save"),
+                      patch.object(subprocess, "run") as command,
+                      patch.object(coverage, "replay_worker") as worker):
+                    if offset <= 0:
+                        with self.assertRaisesRegex(binding.Rejected, "coverage-replay-reserve"):
+                            coverage.replay(role)
+                        command.assert_called_once()
+                        worker.assert_not_called()
+                    else:
+                        coverage.replay(role)
+                        if role == "worker":
+                            native = worker.call_args.args[0]
+                            self.assertEqual([*coverage.ROOT_COMMAND, "/usr/bin/timeout", "--signal=KILL", hard_stop,
+                                              "/usr/bin/python3", "-B"], native)
+                            command.assert_called_once()
+                        else:
+                            native = command.call_args_list[1].args[0]
+                            self.assertEqual(hard_stop, native[len(coverage.ROOT_COMMAND) + 2])
+                            self.assertEqual(905, command.call_args_list[1].kwargs["timeout"])
+                            worker.assert_not_called()
 
     def test_worker_replay_requires_both_expected_instrumented_assemblies(self):
         original = self.build["tool"]
@@ -665,6 +710,7 @@ class WorkerHitTransferTests(unittest.TestCase):
             },
         }
         self.commands = []
+        self.timeouts = []
         self.original_read = binding.read
         patches = ExitStack()
         self.addCleanup(patches.close)
@@ -683,6 +729,7 @@ class WorkerHitTransferTests(unittest.TestCase):
 
     def observer(self, command, **kwargs):
         self.commands.append(command)
+        self.timeouts.append(kwargs["timeout"])
         kwargs["stdout"].write(binding.canonical(self.payload))
 
     def replay(self, selector="None"):
@@ -693,6 +740,7 @@ class WorkerHitTransferTests(unittest.TestCase):
         self.replay()
         self.assertEqual([coverage.WORKER_OBSERVER, "None", "plan", "native", "workflow", *self.leaves],
                          self.commands[0][2:])
+        self.assertEqual([920], self.timeouts)
         self.assertEqual(self.supervision_raw, (self.temp / self.leaves[0]).read_bytes())
         self.assertEqual(self.qualification_raw, (self.temp / self.leaves[1]).read_bytes())
         self.assertEqual(self.payload["result"], binding.decode((self.worker / "result.json").read_bytes()))

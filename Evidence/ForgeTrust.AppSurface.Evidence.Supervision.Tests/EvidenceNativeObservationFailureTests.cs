@@ -610,6 +610,58 @@ public sealed class EvidenceNativeObservationFailureTests
         Assert.Null(EvidenceNativeObservationFailure.FilterCode(code));
 
     [Fact]
+    public void AccountDiagnosticPreservesExactUtf8WithNumericExitData()
+    {
+        var account = LinuxAccountFailure.Capture(LinuxAccountPreparationStage.UtilityExecute,
+            LinuxAccountUtilityStage.TerminalCheck, LinuxRunAccountOperation.CreateUser,
+            new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed), execCode: 1, execStatus: 23);
+        var failure = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.AccountCreate,
+            new LinuxRunAccountException(LinuxRunAccountFailure.OperationFailed, account));
+
+        AssertDiagnosticBytes(failure, """
+            {"schema":"evidence-native-observation-failure-v4","phase":"AccountCreate","error_kind":"Accounts",
+            "diagnostic_code":null,"account_failure":{"preparation_stage":"UtilityExecute",
+            "utility_stage":"TerminalCheck","operation":"CreateUser","error_kind":"Accounts","diagnostic_code":null,
+            "account_code":"OperationFailed","exec_main_code":1,"exec_main_status":23,"dbus_category":null},
+            "control_failure":null,"custody_failure":null}
+            """);
+    }
+
+    [Fact]
+    public void ControlDiagnosticPreservesExactUtf8WithDistinctAdmissionCodes()
+    {
+        var control = LinuxControlFailure.Capture(LinuxControlFailureStage.ReadyAuthorization,
+            EvidenceControlOperation.Ready, new EvidenceAdmissionException("ASEVD402", "private detail"));
+        var failure = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.ServerRun,
+            new EvidenceAdmissionException("ASEVD410", "outer detail"), control);
+
+        AssertDiagnosticBytes(failure, """
+            {"schema":"evidence-native-observation-failure-v4","phase":"ServerRun","error_kind":"Admission",
+            "diagnostic_code":"ASEVD410","account_failure":null,"control_failure":{"stage":"ReadyAuthorization",
+            "operation":"Ready","error_kind":"Admission","diagnostic_code":"ASEVD402"},"custody_failure":null}
+            """);
+    }
+
+    [Fact]
+    public void CustodyDiagnosticPreservesExactUtf8WithOriginalNodeAndOperation()
+    {
+        var custody = LinuxCustodyFailure.Capture(SupervisionCustodyFailure.PreflightFailed,
+            LinuxCustodyNodeKind.Descriptor, LinuxCustodyOperation.HashRead, new IOException("private detail"));
+        var failure = EvidenceNativeObservationFailure.Capture(EvidenceNativeObservationPhase.Custody,
+            new EvidenceAdmissionException("ASEVD410", "outer detail"), custody: custody);
+
+        AssertDiagnosticBytes(failure, """
+            {"schema":"evidence-native-observation-failure-v4","phase":"Custody","error_kind":"Admission",
+            "diagnostic_code":"ASEVD410","account_failure":null,"control_failure":null,
+            "custody_failure":{"procedure":"PreflightFailed","node_kind":"Descriptor","operation":"HashRead",
+            "error_kind":"Io","diagnostic_code":null}}
+            """);
+    }
+
+    private static void AssertDiagnosticBytes(EvidenceNativeObservationFailure failure, string expected) =>
+        Assert.Equal(Encoding.UTF8.GetBytes(expected.ReplaceLineEndings(string.Empty)), Encoding.UTF8.GetBytes(failure.ToJson()));
+
+    [Fact]
     public void EveryClosedPhaseProducesExactlySevenBoundedFields()
     {
         foreach (var phase in Enum.GetValues<EvidenceNativeObservationPhase>())

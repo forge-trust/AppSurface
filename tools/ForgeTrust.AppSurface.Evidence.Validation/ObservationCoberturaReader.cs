@@ -342,7 +342,7 @@ internal static partial class ObservationCoberturaReader
         var existing = candidates.Where(File.Exists).Distinct(StringComparer.Ordinal).ToArray();
         if (existing.Length != 1 || !CoveragePaths.IsDescendant(repositoryRoot, existing[0]) || !isAllowed(existing[0]))
             throw new InvalidDataException(diagnostic);
-        CoveragePaths.RejectLinkChain(existing[0]);
+        CoveragePaths.RejectObservationLinks(existing[0]);
         return existing[0];
     }
 

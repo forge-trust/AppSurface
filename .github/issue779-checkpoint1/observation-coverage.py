@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 import xml.etree.ElementTree as ET
 
 import binding
@@ -75,6 +76,19 @@ MAX_REPORT = 16 * 1024 * 1024
 CAPTURE_SECONDS = 2520
 SETTLEMENT_SECONDS = 30
 COVERLET_FINALIZE_SECONDS = 30
+# The native driver runs for 900 seconds. Worker observation also transfers
+# the joined hits before exiting. The outer subprocesses need time to reap,
+# and each role needs time to transfer its hits before Coverlet can finish.
+NATIVE_HARD_STOP_SECONDS = 900
+WORKER_OBSERVER_OVERHEAD_SECONDS = 15
+WORKER_OBSERVER_SECONDS = NATIVE_HARD_STOP_SECONDS + WORKER_OBSERVER_OVERHEAD_SECONDS
+PROCESS_EXIT_SECONDS = 5
+SUPERVISOR_TRANSFER_SECONDS = 10
+WORKER_TRANSFER_SECONDS = 20
+SUPERVISOR_PROCESS_SECONDS = NATIVE_HARD_STOP_SECONDS + PROCESS_EXIT_SECONDS
+WORKER_PROCESS_SECONDS = WORKER_OBSERVER_SECONDS + PROCESS_EXIT_SECONDS
+SUPERVISOR_RESERVE_SECONDS = SUPERVISOR_PROCESS_SECONDS + SUPERVISOR_TRANSFER_SECONDS
+WORKER_RESERVE_SECONDS = WORKER_PROCESS_SECONDS + WORKER_TRANSFER_SECONDS
 MEASURE_END = "C1_REPLAY_MEASURE_END"
 ROOT_ENV = ("PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8",
             "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_CLI_HOME=/tmp", "XDG_RUNTIME_DIR=/tmp")
@@ -111,17 +125,15 @@ def capture():
         retain_pristine_fixture(evidence, pristine, build_raw, deadline)
 
     work.mkdir(mode=0o700)
-    hits = work / "hits"
-    hits.mkdir(mode=0o700)
-    report = work / "supervisor.json"
-    measure(inputs, "supervisor", "json", report, hits, MODULE, ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT,
-            pristine=pristine, selector=selector, end=end)
+    supervisor = prepare_supervisor_command(inputs, work)
+    measure(supervisor, pristine, selector, end)
     binding.verify_build(build, pristine, source, selector, deadline=min(end, time.monotonic() + 90))
-    report, replay_raw = measure_worker_replay(inputs, report, selector, pristine, end)
+    worker = prepare_worker_command(inputs, supervisor.report)
+    replay_raw = measure(worker, pristine, selector, end)
 
     deadline = min(end, time.monotonic() + 90)
     binding.verify_build(build, pristine, source, selector, deadline=deadline)
-    raw = binding.read(report, maximum=MAX_REPORT, deadline=deadline)
+    raw = binding.read(worker.report, maximum=MAX_REPORT, deadline=deadline)
     verify_report(raw, selector)
     identity = binding.decode(pristine)
     binding._remaining(deadline)
@@ -129,7 +141,7 @@ def capture():
     output.mkdir(mode=0o700)
     with (output / "result.json").open("xb") as stream:
         stream.write(replay_raw)
-    with (output / report.name).open("xb") as stream:
+    with (output / worker.report.name).open("xb") as stream:
         stream.write(raw)
     binding._remaining(deadline)
     save(output / "receipt.json", {
@@ -161,48 +173,67 @@ def retain_pristine_fixture(evidence, pristine, build_raw, deadline):
                    check=True, timeout=10, stdin=subprocess.DEVNULL)
 
 
-def measure_worker_replay(inputs, supervisor_report, selector, pristine, end):
-    """Merge one joined worker's closed instrumentation scope with its supervisor replay."""
+class _CoverletCommand(NamedTuple):
+    """Keep a role's arguments, primary report and tracker directory together."""
+
+    argv: list[str]
+    report: Path
+    temp: Path
+
+
+def _coverlet_target(inputs, role):
+    return [str(inputs / "coverage-tool" / "coverlet"), str(inputs / "tool" / ENTRY),
+            "--target", "/usr/bin/python3", "--targetargs", f"-B {SCRIPT} replay {role}"]
+
+
+def _supervision_filters(namespace, types, extra_exclusions=()):
+    """Exclude shared entry guards before selecting the role's Supervision types."""
+    for pattern in (*REPLAY_EXCLUDED_FILES, *extra_exclusions):
+        yield "--exclude-by-file"
+        yield pattern
+    for name in types:
+        yield "--include"
+        yield f"[{MODULE}]{namespace}.{name}*"
+
+
+def prepare_supervisor_command(inputs, work):
+    """Reserve private supervisor hits and write a JSON report for the worker merge."""
+    hits = work / "hits"
+    hits.mkdir(mode=0o700)
+    report = work / "supervisor.json"
+    argv = [*_coverlet_target(inputs, "supervisor"), "--format", "json", "--output", str(report),
+            *_supervision_filters(MODULE, ROOT_TYPES + ROOT_TYPES_REQUIRED_IN_NONE_REPORT)]
+    return _CoverletCommand(argv, report, hits)
+
+
+def prepare_worker_command(inputs, supervisor_report):
+    """Merge the joined supervisor report with one worker replay in a fresh directory."""
     worker = supervisor_report.parent / "worker"
     worker.mkdir(mode=0o700)
-    report = worker / "coverage.cobertura.xml"
-    options = ("--single-hit", "--merge-with", str(supervisor_report))
-    result = measure(inputs, "worker", "cobertura", report, Path("/tmp"), WORKER_NAMESPACE,
-                     (*WORKER_TYPES, WORKER_CONTROL), "--include-test-assembly", *options,
-                     pristine=pristine, selector=selector, end=end,
-                     additional_includes=(QUALIFICATION_WORKER_INCLUDE,),
-                     additional_excluded_files=WORKER_REPLAY_EXCLUDED_FILES)
-    return report, result
+    # The trailing slash lets Coverlet name both reports from the same measurement.
+    argv = [*_coverlet_target(inputs, "worker"), "--format", "cobertura", "--format", "json",
+            "--output", str(worker) + "/", "--include-test-assembly", "--single-hit",
+            "--merge-with", str(supervisor_report),
+            *_supervision_filters(WORKER_NAMESPACE, (*WORKER_TYPES, WORKER_CONTROL), WORKER_REPLAY_EXCLUDED_FILES),
+            "--include", QUALIFICATION_WORKER_INCLUDE]
+    return _CoverletCommand(argv, worker / "coverage.cobertura.xml", Path("/tmp"))
 
 
-def measure(inputs, role, format_name, report, temp, namespace, types, *options, pristine, selector, end,
-            additional_includes=(), additional_excluded_files=()):
-    formats, destination = ["--format", format_name], str(report)
-    if format_name == "cobertura":
-        # A directory lets Coverlet name both reports from the same measurement.
-        formats += ["--format", "json"]
-        destination = str(report.parent) + "/"
-    command = [str(inputs / "coverage-tool" / "coverlet"), str(inputs / "tool" / ENTRY),
-               "--target", "/usr/bin/python3", "--targetargs", f"-B {SCRIPT} replay {role}",
-               *formats, "--output", destination, *options]
-    for pattern in (*REPLAY_EXCLUDED_FILES, *additional_excluded_files):
-        command.extend(("--exclude-by-file", pattern))
-    for name in types:
-        command.extend(("--include", f"[{MODULE}]{namespace}.{name}*"))
-    for pattern in additional_includes:
-        command.extend(("--include", pattern))
+def measure(command: _CoverletCommand, pristine, selector, end):
+    """Run one prepared replay and verify its joined result before returning its bytes."""
+    work = command.report.parent
     started = time.monotonic()
     timeout = min(1200, end - started - SETTLEMENT_SECONDS)
     binding.require(timeout > 0, "coverage-capture-deadline")
-    environment = {**os.environ, "TMPDIR": str(temp), MEASURE_END: str(started + timeout)}
+    environment = {**os.environ, "TMPDIR": str(command.temp), MEASURE_END: str(started + timeout)}
     try:
-        subprocess.run(command, check=True, timeout=timeout, env=environment, stdin=subprocess.DEVNULL)
+        subprocess.run(command.argv, check=True, timeout=timeout, env=environment, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         # Killing Coverlet alone does not join its target. Only a complete, bound
         # result from this fresh role directory confirms the protected join.
-        wait_for_settlement(report.parent, pristine, selector, min(end, time.monotonic() + SETTLEMENT_SECONDS))
+        wait_for_settlement(work, pristine, selector, min(end, time.monotonic() + SETTLEMENT_SECONDS))
         raise
-    return verify_replay(report.parent, pristine, selector, end)
+    return verify_replay(work, pristine, selector, end)
 
 
 def wait_for_settlement(work, pristine, selector, deadline):
@@ -327,17 +358,17 @@ def replay(role):
     # Reserve the original native timeout, hit transfer and Coverlet's report
     # write and image restoration. Never shorten the native run.
     remaining = float(os.environ[MEASURE_END]) - time.monotonic()
-    native_seconds = 940 if role == "worker" else 915
-    binding.require(remaining > native_seconds + COVERLET_FINALIZE_SECONDS, "coverage-replay-reserve")
+    reserve = WORKER_RESERVE_SECONDS if role == "worker" else SUPERVISOR_RESERVE_SECONDS
+    binding.require(remaining > reserve + COVERLET_FINALIZE_SECONDS, "coverage-replay-reserve")
     # The timeout must be able to signal the privileged driver, even if sudo uses a separate session.
-    command = [*ROOT_COMMAND, "/usr/bin/timeout", "--signal=KILL",
-               "915" if role == "worker" else "900", "/usr/bin/python3", "-B"]
+    hard_stop = WORKER_OBSERVER_SECONDS if role == "worker" else NATIVE_HARD_STOP_SECONDS
+    command = [*ROOT_COMMAND, "/usr/bin/timeout", "--signal=KILL", str(hard_stop), "/usr/bin/python3", "-B"]
     if role == "worker":
         replay_worker(command, work, tool, plan, native, workflow, selector)
         return
     subprocess.run([*command, DRIVER, "run", "--plan", plan, "--output", native,
                     "--workflow-identity", workflow],
-                   check=True, timeout=905, stdin=subprocess.DEVNULL)
+                   check=True, timeout=SUPERVISOR_PROCESS_SECONDS, stdin=subprocess.DEVNULL)
     # The input tree stays runner-owned. Transfer only the single joined root
     # process's bounded hit file before the unprivileged Coverlet reads it.
     hits = work / "hits"
@@ -347,7 +378,7 @@ def replay(role):
     with (work / "result.json").open("xb") as result:
         subprocess.run([*SUDO, SCRIPT, "return-hits",
                         str(hits), matches[0], str(os.getuid()), str(os.getgid())],
-                       check=True, timeout=10, stdin=subprocess.DEVNULL, stdout=result)
+                       check=True, timeout=SUPERVISOR_TRANSFER_SECONDS, stdin=subprocess.DEVNULL, stdout=result)
 
 
 def replay_worker(root_command, work, tool, plan, native, workflow, selector):
@@ -359,7 +390,7 @@ def replay_worker(root_command, work, tool, plan, native, workflow, selector):
     receipt = work / "worker-hit-transfer.json"
     with receipt.open("xb") as transfer:
         subprocess.run([*root_command, WORKER_OBSERVER, selector, plan, native, workflow, *leaves.values()],
-                       check=True, timeout=920, stdin=subprocess.DEVNULL, stdout=transfer)
+                       check=True, timeout=WORKER_PROCESS_SECONDS, stdin=subprocess.DEVNULL, stdout=transfer)
     payload = binding.decode(binding.read(receipt, deadline=time.monotonic() + 5))
     binding.exact(payload, ("result", "hits", "hitsSha256"), "coverage-worker-transfer")
     binding.exact(payload["hits"], modules, "coverage-worker-hit-modules")

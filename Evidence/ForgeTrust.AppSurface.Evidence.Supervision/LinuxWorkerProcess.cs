@@ -421,13 +421,15 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
 
     private async Task FinalizeAsync()
     {
-        LinuxSystemdBackend? recovery = null;
-        var recoveryRejected = false;
+        // The reserved startup has joined. Only a dispatched worker has a unit to observe.
+        var reader = Volatile.Read(ref _dispatchAttempted) != 0
+            ? new RetainedUnitReader(_backend!, _recipe!, _owner)
+            : null;
         bool settled;
         try
         {
             settled = await FinalizeWorkerResourcesAsync(
-                dispatched: Volatile.Read(ref _dispatchAttempted) != 0,
+                dispatched: reader is not null,
                 waitForStoppedUnitAndGroup: WaitForStoppedUnitAndGroup,
                 monitor: _settlement.Monitor,
                 finalizeOutput: _pipes is { } pipes ? () => pipes.FinalizeWorkerOutputAsync(_settlement.ObserveOutput) : null,
@@ -439,27 +441,21 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         }
         finally
         {
-            try { recovery?.Dispose(); }
+            try { reader?.Dispose(); }
             catch { _settlement.Fail(); throw; }
         }
         _settlement.FinishJoins(settled);
 
-        async Task WaitForStoppedUnitAndGroup()
-        {
-            await WaitForStoppedUnitAndGroupAsync(_recipe!, _worker?.Pid, ct =>
-            {
-                _owner.RequireCleanup(ct);
-                return ReadRetainedUnitAsync(ct);
-            }, ct => LinuxCgroupProbe.Read(Unit, ct), _cleanupDeadline!.Token,
-                allowPreSpawnFailure: StopsJoined()).ConfigureAwait(false);
-        }
+        Task WaitForStoppedUnitAndGroup() =>
+            WaitForStoppedUnitAndGroupAsync(_recipe!, _worker?.Pid, reader!.ReadAsync,
+                ct => LinuxCgroupProbe.Read(Unit, ct), _cleanupDeadline!.Token, allowPreSpawnFailure: StopsJoined());
 
         async Task<(bool UnitJoined, bool GroupJoined)> SampleFinalStateAsync()
         {
             _owner.RequireCleanup(default);
-            if (Volatile.Read(ref _dispatchAttempted) == 0) return (true, true);
+            if (reader is null) return (true, true);
             // Keep the authenticated unit reference through the final terminal and cgroup observations.
-            var stopped = await ReadRetainedUnitAsync(_cleanupDeadline!.Token).ConfigureAwait(false);
+            var stopped = await reader.ReadAsync(_cleanupDeadline!.Token).ConfigureAwait(false);
             var unitJoined = IsStoppedOriginalMain(_recipe!, stopped, _worker?.Pid, StopsJoined());
             var finalGroup = LinuxCgroupProbe.Read(Unit, _cleanupDeadline!.Token);
             var groupJoined = LinuxAccountUtility.GroupEmpty(finalGroup);
@@ -468,53 +464,67 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
 
         bool CheckAfterBackendClose()
         {
-            var pending = _pending.Snapshot;
-            var pendingSettled = pending.IsSettled;
-            if (Volatile.Read(ref _dispatchAttempted) != 0) pendingSettled = StopsJoined();
+            var pendingSettled = reader is null ? _pending.Snapshot.IsSettled : StopsJoined();
             _owner.RequireCleanup(default);
             return pendingSettled;
         }
 
-        async Task<LinuxUnitProperties> ReadRetainedUnitAsync(CancellationToken token)
+        bool StopsJoined() => HasJoinedWorkerProcedures(_pending.Snapshot,
+            Volatile.Read(ref _successfulStops), _containmentUnavailable);
+    }
+
+    /// <summary>Retains one authenticated worker reference across sequential cleanup observations.</summary>
+    /// <remarks>
+    /// Borrows the starting connection. If it closes and loses its reference, authenticate the same
+    /// unit once and own that replacement until after final sampling. A failed recovery stays rejected.
+    /// </remarks>
+    private sealed class RetainedUnitReader(LinuxSystemdBackend original, LinuxWorkerUnit recipe,
+        LinuxOwnerActivation owner) : IDisposable
+    {
+        private LinuxSystemdBackend? _recovery;
+        private bool _recoveryRejected;
+
+        /// <summary>Reads the selected worker and requires job data under the original cleanup deadline.</summary>
+        internal async Task<LinuxUnitProperties> ReadAsync(CancellationToken token)
         {
-            _owner.RequireCleanup(token);
-            if (recoveryRejected) throw LinuxSystemdBackend.InvalidControl();
-            if (recovery is null && !_backend!.IsClosed)
+            owner.RequireCleanup(token);
+            if (_recoveryRejected) throw LinuxSystemdBackend.InvalidControl();
+            if (_recovery is null && !original.IsClosed)
             {
-                try { return RequireJobData(await _backend.ReadUnitAsync(Unit, token).ConfigureAwait(false)); }
+                try { return RequireJobData(await original.ReadUnitAsync(recipe.Unit, token).ConfigureAwait(false)); }
                 catch (Exception error) when (SupervisionCleanup.Recoverable(error)
-                    && !token.IsCancellationRequested && _backend.IsClosed)
-                { }
+                    && !token.IsCancellationRequested && original.IsClosed)
+                {
+                    // The read lost the starting connection. Only a verified replacement may retry it.
+                }
             }
-            if (recovery is null)
+            if (_recovery is null)
             {
-                // A closed start connection loses AddRef. Authenticate independently and hold a new
-                // reference through the final policy, job and kernel-group observations.
-                if (_backend!.FirstStartFailure?.DBusCategory is not null
+                if (original.FirstStartFailure?.DBusCategory is not null
                     and not LinuxSystemdStartError.NoReply) throw LinuxSystemdBackend.InvalidControl();
                 try
                 {
-                    recovery = await LinuxSystemdBackend.ConnectAsync(token).ConfigureAwait(false);
-                    await recovery.ReferenceWorkerAsync(_recipe!, token).ConfigureAwait(false);
+                    _recovery = await LinuxSystemdBackend.ConnectAsync(token).ConfigureAwait(false);
+                    await _recovery.ReferenceWorkerAsync(recipe, token).ConfigureAwait(false);
                 }
                 catch
                 {
-                    recoveryRejected = true;
+                    _recoveryRejected = true;
                     throw;
                 }
             }
-            _owner.RequireCleanup(token);
-            return RequireJobData(await recovery.ReadUnitAsync(Unit, token).ConfigureAwait(false));
+            owner.RequireCleanup(token);
+            return RequireJobData(await _recovery.ReadUnitAsync(recipe.Unit, token).ConfigureAwait(false));
         }
 
-        static LinuxUnitProperties RequireJobData(LinuxUnitProperties facts)
+        private static LinuxUnitProperties RequireJobData(LinuxUnitProperties facts)
         {
             if (facts.JobId is null || facts.JobPath is null) throw LinuxSystemdBackend.InvalidControl();
             return facts;
         }
 
-        bool StopsJoined() => HasJoinedWorkerProcedures(_pending.Snapshot,
-            Volatile.Read(ref _successfulStops), _containmentUnavailable);
+        /// <summary>Closes only the replacement connection, even when authentication failed.</summary>
+        public void Dispose() => _recovery?.Dispose();
     }
 
     /// <summary>Checks the original task joins and both successful stops, including after a failed start.</summary>
@@ -584,7 +594,10 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     /// <summary>Waits for matching stopped-unit metadata and an empty, unfrozen group.</summary>
     /// <param name="recipe">The originally selected worker unit and policy.</param>
     /// <param name="workerPid">The retained main PID, if startup reached identity capture.</param>
-    /// <param name="readUnit">Reads the same unit through the original start connection and owner check.</param>
+    /// <param name="readUnit">
+    /// Checks cleanup ownership and reads the same unit through the original connection or a replacement
+    /// authenticated for that unit after the original closes.
+    /// </param>
     /// <param name="readGroup">Reads the actual selected group only after the unit sample matches.</param>
     /// <param name="token">The original cleanup token used for reads and delays.</param>
     /// <param name="allowPreSpawnFailure">Whether the original start and both successful stops joined.</param>
