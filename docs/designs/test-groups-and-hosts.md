@@ -888,7 +888,259 @@ Built on merged main, uncommitted at the time of writing.
 - **Checked.** Track 1 pass criteria: a policy entry selects a group; the receipt records the ID and digest; an entry with both is rejected; `verify` rejects a run whose plan names a different group. Each has a test in `Cli.Tests`.
 - **Pilot with the new field.** The T3 pilot policy with `"filter": { "group": "lifecycle-cli" }` and `minimumTests: 171`: `evidence run` ended `TargetedComplete`, 171 discovered, executed and passed, plan and manifest at contract 1.2, receipt with `group` and `selectionSha256`; `evidence verify` accepted it.
 - **Released reader.** `0.2.0-preview.15` on that run: `explain` on the policy fails with `ASEVD205`, `verify` on the manifest fails with `ASEVD209`. Both exit 1.
-- **Not checked.** The repository final evidence run. A prepared host given a group plan (the prepared-host tests cover named 1.2 plans only). The packed named-profile package proof was not rerun after 1.2 was widened.
+- **Repository final evidence.** `task evidence` at `cbfcbb56` selected `installed-consumer`, `package-checks`, `packed-storage` and `solution-coverage`; all four passed and the local gate ended `TargetedComplete` (66 minutes, load average 38 falling to 11). It covers this OS only.
+- **Not checked.** A prepared host given a group plan (the prepared-host tests cover named 1.2 plans only). The packed named-profile package proof was not rerun after 1.2 was widened.
+
+### T2: timing trials for plain `dotnet test` (2026-12-15 to 16)
+
+`dotnet test ForgeTrust.AppSurface.slnx --no-build` (Debug) at `cbfcbb56`, six runs in the order hosts, single, single, hosts, hosts, single. "Single" adds `-p:TestSharding=false`. 14 cores. The load average was 3.4 before the solution build; other sessions still had a few `dotnet` processes running, so the machine was quiet, not idle.
+
+| Run | Arm | Wall time | Tests | Failed tests | Load at start (1 min) |
+|---|---|---|---|---|---|
+| 1 | hosts | 1,039 s | 28,856 | 2 | 18.0 |
+| 4 | hosts | 936 s | 28,856 | 0 | 6.0 |
+| 5 | hosts | 951 s | 28,856 | 2 | 6.5 |
+| 2 | single | 1,629 s | 28,856 | 1 | 11.3 |
+| 3 | single | 1,381 s | 28,856 | 0 | 13.2 |
+| 6 | single | 1,321 s | 28,856 | 0 | 5.9 |
+
+- **Median 951 s with hosts against 1,381 s without: 31% faster.** By pair in run order: 36%, 32%, 28%. The 50% target is not met.
+- **What bounds the host arm.** The run cannot finish before its longest host. The slowest `Cli.Tests` or `Aspire.Tests` host took 14 m 52 s, 13 m 16 s and 13 m 21 s in the three host runs, and five to seven hosts took over 10 minutes each. In the single arm `Cli.Tests` took 27 m 1 s, 22 m 50 s and 21 m 53 s. Reaching 50% (about 690 s) needs the longest host under about 11 minutes while the others run beside it.
+- **Counts match** in every run. The host arm prints 70 summaries, the single arm 61.
+- **Failed tests, 4 distinct, each passed 3 of 3 when rerun alone:**
+  - `CoverageArtifactObservationFaultTests.ObserveAsync_PreflightAndTerminalTreatCursorFaultsAsSecondary(fault: "invalid-scope")` (`Cli.Tests`): run 1, hosts.
+  - `AppSurfaceDocsSourceRouteRedirectTests.SourceShapedMarkdownRoutes_ShouldRedirectToCanonicalDocsRoute_AfterInitialHarvestCompletes` (`RazorWire.IntegrationTests`, no hosts): runs 1 and 5, both hosts.
+  - `PostgreSqlFixtureIntegrationTests.ProcessExit_PreservesFailedFreshDropForTheNextCleanupAttempt` (`PostgreSql.Testing.Tests`, no hosts): run 5, hosts.
+  - `PostgreSqlDurableWorkOperatorClientTests.OperatorFailures_ReturnTypedRecoveryProofAndRegistrationProblems` (`Durable.PostgreSql.Tests`, no hosts): run 2, single.
+- **Hosts had more failing runs: 2 of 3 against 1 of 3.** Three of the four failures were in projects that have no hosts, so if hosts are the cause it is through load on the machine. Three trials per arm cannot separate that from chance. The two tests that failed in the 2026-12-12 host run did not fail here.
+- **Every run exits 1 for an unrelated reason.** `tests/ForgeTrust.AppSurface.CoverageLeaseProbe` (an `Exe`) is picked up by the solution test run and its test host aborts on a missing assembly from `testhost.deps.json`, in both arms. Not checked on `main`.
+- Not done from T2: the `coverage run` arm (hosts are not built into it), the kernel-time profile, and a host cap at which the deadline-sensitive tests pass three runs in a row.
+
+**CPU profile of one more host run (2026-12-16).** 972 s, sampled every 5 s with `top`.
+
+| Minutes | Test host processes | User | Kernel | Idle |
+|---|---|---|---|---|
+| 0 to 9 | 13 to 16 | 51 to 56% | 41 to 49% | 0 to 3% |
+| 10 | 11 | 65% | 34% | 1% |
+| 11 to 16 | 3 to 8 | 27 to 61% | 8 to 42% | 14 to 65% |
+
+- **The machine has no idle CPU for the first ten minutes.** More hosts would not shorten that part; they would share the same 14 cores.
+- **Only the tail has slack.** From minute 11 the last few hosts run with a third to two thirds of the CPU idle. Rebalancing could recover part of those five minutes and no more.
+- **Kernel time is 41 to 49% of all CPU while saturated.** This is the unprofiled cost named in open question 2. Its source was not profiled here.
+- **The same two tests failed again in this run**: `AppSurfaceDocsSourceRouteRedirectTests.SourceShapedMarkdownRoutes_…` (now 3 of 4 host runs, 0 of 3 single runs) and `CoverageArtifactObservationFaultTests.ObserveAsync_PreflightAndTerminalTreatCursorFaultsAsSecondary` (2 of 4 host runs, 0 of 3 single). Both pass alone. This is a pattern under host load, not chance; the cause is not established.
+- Effect on the plan: do not split hosts further for plain `dotnet test`. The 50% question moves to `coverage run`, where a scheduler limits how many hosts run at once and the two hosted projects run in exclusive slots. That arm cannot be measured until hosts are built into it, so the plain `dotnet test` result does not gate T7.
+
+### T7: Track 2 layout (2026-12-15, proposed, not built)
+
+Written from a read of `CoverageRun.cs`, `CoverageRunDrivers.cs`, `CoverageMerge.cs`, `CoverageRunWatchdog.cs` and the fan-in code. Those files are also compiled into `Evidence/ForgeTrust.AppSurface.Evidence.Coverage`, so every change here also changes the Evidence fan-in. Building this still waits on T2.
+
+**What exists today**
+
+- Two drivers, one per run: `Collector` (default) and `Msbuild`. The collector runs with `Format=cobertura` and a results directory `projects/<slug>/collector-results/<id>`, and exactly one raw `coverage.cobertura.xml` is expected there.
+- A solution run builds the solution once and tests with `--no-build`. Nothing sets or reads a test project's output directory.
+- `timings.json` has one row per project. `SolutionCoverageProducer.ValidateTimings` and `CoverageFanInIndependentVerifier` require the row set to equal the solution's test projects and `artifacts.coverageFiles` to equal their count. `FindNativeReports` requires `invocationDirectory` to be the four-part `projects/<slug>/collector-results/<id>` with one raw report.
+- Projects are merged by ReportGenerator. Nothing reads Coverlet JSON, and nothing keeps branch identity.
+- `Cli.Tests` and `Aspire.Tests`, the two projects with `TestHosts`, are both on the exclusive list.
+- The watchdog tracks one operation per project.
+
+**Layout**
+
+| Concern | Decision |
+|---|---|
+| Declaring hosts | Add `TestHosts` to the `-getProperty` list `coverage run` already evaluates per project. |
+| Output per host | A copy of the project's build output per collecting host, made just before the host starts and deleted when it ends. Starting two collecting hosts on one output directory is an error. |
+| Per-host files | `projects/<slug>/hosts/<host>/dotnet-test.log` and `projects/<slug>/hosts/<host>/collector-results/<id>/`. JUnit files add the host to the name. |
+| Canonical per-project files | `projects/<slug>/coverage.cobertura.xml` and `coverage-project.json` (schema version 1) are unchanged. |
+| `timings.json` | One row per project, unchanged. An added `hosts` array holds name, seconds, exit code, log and listed count. `seconds` stays the project's wall time, so longest-first scheduling keeps working. `artifacts.coverageFiles` counts canonical files only. |
+| Merge within a project | The collector also writes Coverlet JSON. Line hits are summed across hosts; branch arms come from the JSON, keyed by line, offset and path; the branch figures and rates on the merged Cobertura are rewritten from that. All hosts must report the same classes and lines, or the project fails. |
+| Scheduling | A running host takes one `--parallelism` slot. The hosts of an exclusive project run together inside its exclusive slot, limited by a per-project host cap. The cap's default is T2's output. |
+| Partition check | Before any test starts: one unfiltered listing and one per host against the uninstrumented output. The per-host counts must sum to the unfiltered count, or the project stops with its own reason. |
+| Watchdog | One operation per host; the stall diagnostic and `coverage-watchdog.json` gain the host name. |
+| Off switch | An option that disables hosts, used as the baseline arm of the speed comparison. |
+
+**Departures from the approved design**
+
+- Caller filters: the design combines a caller's `--filter` with the host filter. Proposed instead: hosts step aside when a `--filter` test argument is present, as the MSBuild override does. The native fan-in passes a filter, and `FindNativeReports` needs the single raw report in the four-part path.
+- Hosts apply to the collector driver only. The `coverlet.msbuild` driver stays single-host.
+
+**Code placement**
+
+- The listing parser is in `Evidence.Cli` (`DotnetCliTestRunSource`), which depends on `Evidence.Coverage`. Code compiled into `Evidence.Coverage` cannot call it, so the parser moves down or the listing step lives in a file that only the CLI compiles.
+- The host filter text has two builders, `eng/msbuild/TestSharding.targets` and `coverage run`; T8's shared vectors cover both.
+
+**Spike results (2026-12-15)**
+
+Two `Cli.Tests` hosts at once (`coverage-native`, 44 tests; `coverage-workflow`, 84 tests), each on its own copy of the Debug output, and one host running both sets on a third copy as the reference. All 128 tests passed in both arrangements. Durations are not evidence; other sessions were running.
+
+- **`-p:OutDir=<copy>/` works.** `dotnet test <project> --no-build -p:OutDir=<copy>/` ran the copy's test assembly, so the project-mode arguments `coverage run` builds today keep working. The original output was unchanged afterwards (checked by hash on one assembly).
+- **The collector writes both formats.** With `Format=json,cobertura` each results directory held `coverage.json` and `coverage.cobertura.xml`.
+- **Every host reports the same shape.** 150,193 line keys and 64,098 branch-arm keys in the JSON, identical across both hosts and the reference; 19,576 branch lines in each Cobertura file.
+- **The JSON merge equals the single host.** Summing hits per line and per arm across the two hosts gives 9,625 covered lines and 4,284 covered arms, the same sets as the reference, with no difference in either direction.
+- **Cobertura alone would be wrong on 4 lines.** On 4 lines the two hosts cover different arms. Taking the larger covered count per line from the Cobertura files gives the wrong answer on all 4; the JSON union gives the reference's answer.
+- **Copies can be clones.** `cp -c` (a copy-on-write clone on APFS) made each 736 MB copy without reducing free disk space. Other file systems need a real copy or their own clone call.
+- Not covered: `Aspire.Tests`, more than two hosts, the Release configuration, Linux and Windows, writing the merged Cobertura file (only the merged numbers were compared), and the same run through `coverage run` itself.
+
+### T7: hosts built into `coverage run` (2026-12-16)
+
+Built before T2's `coverage run` arm, because that arm cannot be measured without it and the plain `dotnet test` profile showed the question belongs here.
+
+**What was built** (reference: [CLI README, test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts))
+
+- `coverage run` reads `TestHosts` and `TargetDir` in the per-project evaluation it already runs, lists the project's tests unfiltered and per host, and stops the project with `ASCOV141` unless the host listings add up to the project's listing test by test.
+- Each host runs `dotnet test --no-build --filter <host filter> -p:OutDir=<copy>/` with `Format=json,cobertura`, at most `--test-host-parallelism` at once (default: half the logical processors).
+- `CoverageHostReportMerge` sums line hits and branch-arm hits from the hosts' Coverlet JSON and rewrites the first host's Cobertura with the sums and recomputed rates. The merged file is written into the project's own `collector-results/<id>/` and then goes through the unchanged normalization, so the per-project files, the four-part `invocationDirectory` and the one-raw-report rule that the fan-in checks all stay as they were.
+- `timings.json` keeps one row per project and gains `hosts` (`host`, `seconds`, `exitCode`, `log`, `listedTests`). JUnit files are combined into the project's one file.
+- New options `--no-test-hosts` and `--test-host-parallelism`; new diagnostics `ASCOV140` (invalid `TestHosts`), `ASCOV141` (hosts do not partition the project), `ASCOV142` (host reports cannot be combined).
+
+**Departures from the layout above**
+
+- **The output copy stays inside the project directory** (`bin.host-<name>-<id>/Debug/net10.0/`), not under the coverage output. The first attempt renamed the last segment (`net10.0.host-<name>-<id>`); in the first full-solution run that failed 57 `Cli.Tests` tests (`CoverageDogfoodDiagnosticsTests`, `CoverageRunProcessContractTests`) that read the configuration and framework names from their base directory to find a sibling project's output. Renaming the first segment keeps the depth and both names. A crash can leave one behind.
+- **A host takes one `--parallelism` slot, as the layout said** (added after the first build, at the user's request). The run keeps one semaphore of `--parallelism` test-process slots; a one-host non-exclusive project holds one for its test run and each host of a non-exclusive project holds one while it lists or runs. Exclusive projects take none and are bound by `--test-host-parallelism`; so is the only project of a run (`--test-project X`), which has nothing to share the machine with. The `--parallelism` default went from 1 to 2 in the same change, at the user's request, so that a default run of several projects can use hosts. `scripts/coverage-solution.sh` still passes 1 unless `COVERAGE_PARALLELISM` is set. A project whose limit is one host stays in one host. The project scheduler still launches up to `--parallelism` projects; the slots decide which processes actually run.
+- **Hosts also step aside when tests build their own output and for multi-target projects.**
+- **The watchdog starts one operation per host**, with the host visible in the operation's log path. The stall diagnostic does not carry a separate host field.
+- **Hang diagnostics read the first failing host's results directory only.**
+- The listing parser was written again in `CoverageRunTestHosts.ParseListing` (a marker line, then four-space-indented names), because `Evidence.Coverage` cannot call `Evidence.Cli`.
+
+**Checks run**
+
+- New tests: 87 (merge, host rules, workflow with a fake `dotnet`), all pass. Existing `CoverageRun*`, script and command tests: 913 pass after one source-text assertion was satisfied again. `RepositoryPathPolicyTests`: 44 pass. Solution build: 0 warnings, 0 errors. `dotnet format --verify-no-changes` on the changed files: clean.
+- **Merge against real data.** Two `Cli.Tests` hosts (`coverage-native`, `coverage-workflow`) merged, compared with one host running both sets: all 449,128 Cobertura elements equal (every rate, covered count and `condition-coverage` string) once hit counts are reduced to covered or not. Merging the single host with itself as the only input reproduces its file exactly, hit counts included.
+- **`Aspire.Tests` under `coverage run`, script flags, one pair, load average 15 to 16 at start:**
+
+| Arm | Wall time | Tests | Failed | Lines covered | Branch arms covered |
+|---|---|---|---|---|---|
+| one host (`--no-test-hosts`) | 887 s | 1,974 | 0 | 23,400 of 41,776 | 9,973 of 21,447 |
+| 6 hosts | 423 s | 1,974 | 0 | 23,400 of 41,776 | 9,972 of 21,447 |
+
+  - **52% faster** in this pair. The longest host (`candidate-packaging`, 34 tests) took 418 s and sets the project's time.
+  - The two reports have the same 41,727 line keys and the same covered lines. One branch line differs: `EvidenceChildLifetimeSession.cs` line 327 has 3 of 4 arms with hosts and 4 of 4 without. Two runs of the same arrangement were not compared, so this is not shown to be run-to-run variation; an earlier hosted run without the script flags covered 9,991 arms.
+- **Found on the way.** With default verbosity a one-host `Aspire.Tests` run is killed by the no-progress watchdog at 600 s (`ASCOV121`), because one process prints nothing for 10 minutes. The script's `--logger "console;verbosity=normal"` avoids it.
+- Not checked: the Evidence `solution-coverage` producer and fan-in verifiers with hosts on (`task evidence` has not been rerun), Release, Linux and Windows, a file system without clones, the watchdog killing a stalled host, and hang diagnostics from a host.
+
+### T2: full solution under `coverage run` (2026-12-16)
+
+Command for both arms: `appsurface coverage run --solution ForgeTrust.AppSurface.slnx --no-build --no-restore --parallelism 2 --schedule longest-first --exclusive-test-project-file scripts/coverage-exclusive-projects.txt --logger "console;verbosity=normal" --test-results junit --slow-test-diagnostics`, with `--no-test-hosts` for the one-host arm. Debug, 61 projects, 14 logical processors.
+
+| Run | Start load | Wall time | Test cases | Failed tests | Cli.Tests | Aspire.Tests | Exclusive projects, summed |
+|---|---|---|---|---|---|---|---|
+| hosts, first build | 7 | 2,687 s | 28,943 | 57 (output-copy bug) | 846 s | 463 s | 2,146 s |
+| one host | 19 | 3,254 s | 28,943 | 0 | 1,396 s | 698 s | 2,827 s |
+| hosts, fixed build | 7 | 1,982 s | 28,945 | 2 | 579 s | 292 s | 1,577 s |
+| one host, fixed build | 3 | 2,873 s | 28,945 | 1 | 1,191 s | 568 s | 2,462 s |
+
+- **Result: 31% faster (2,873 s to 1,982 s), last two rows. The 50% target is not met.** One pair. The first two rows ran under other load and differ in build, so they are not a pair.
+- **Coverage, last two rows:** the same 204,578 line keys. 8 lines differ in covered or not (6 covered only with one host, 2 only with hosts) and 9 lines differ in branch text. Totals: 202,698 against 202,694 lines and 80,817 against 80,828 branch arms of 212,235 and 89,156. The differing lines include `PostgreSqlDurableRuntimeSchemaManager.cs` and `InMemoryRazorWireStreamHub.cs`, which are in projects that have no hosts, so at least part of this is run-to-run variation. Two runs of one arrangement were not compared.
+- **Failures.** Hosts: `CoverageArtifactObservationFaultTests.ObserveAsync_PreflightAndTerminalTreatCursorFaultsAsSecondary(fault: "invalid-path")` (also failed in 2 of 4 plain `dotnet test` host runs) and `DurableSchemaPreflightIntegrationTests.Cancelled_preflight_observes_backend_exit_while_writer_fence_remains_held(backendExits: True)`; both pass alone, cause not found. One host: a new test here that asserted how many fake hosts overlapped; the assertion was timing-dependent and has been replaced by the bound.
+- **Where the remaining time is.** Exclusive projects run one after another and are 1,577 s of the 1,982 s: `Cli.Tests` 579 s (four of five hosts take 500 to 575 s), `RazorWire.IntegrationTests` 426 s (no hosts), `Aspire.Tests` 292 s, `Durable.PostgreSql.Tests` and `AuthAspNetCoreDevAuthExample.Tests` the rest.
+- Not checked: `task evidence` with hosts on, Release, Linux and Windows.
+
+### More hosts, lone projects and the `--parallelism` default (2026-12-16)
+
+- **`RazorWire.IntegrationTests` got three hosts** (`docs`, `docs-source-routes`, `docs-consumer-layout`; the RazorWire collection stays in `default`). Every serial collection stays whole in one host, and a `TestHostContractTests` class enforces it with no process-local claims. Alone under `coverage run`: 496 s in one host, 219 s and 180 s with hosts, 335 tests and 0 failures each time. Covered lines 25,750, 25,747 and 25,714 of 67,116; the 36-line dip is unexplained.
+- **`Cli.Tests` was not split further.** With its five hosts running, CPU idle was 0 to 4% for 13 of 15 minutes and kernel time was 45 to 63%. The project is bound by the processor. That run took 917 s where the same project took 579 s and 621 s inside solution runs; the difference is unexplained. Two more tests failed in it and nowhere else (`CoverageRunWatchdogTests.WarnMode_ShouldDrainLatestWarningQueuedBehindActiveArtifactWrite`, `DurableDoctorConcurrencyTests.Caller_cancel_before_or_after_online_deadline_wins_at_cleanup(afterDeadline: True)`); cause not found.
+- **The only project of a run is bound by `--test-host-parallelism` alone**, and **`--parallelism` defaults to 2** (both at the user's request; see the T7 departures above).
+- **Matched full-solution pair on this build, same command as above:**
+
+| Arm | Start load | Wall time | Test cases | Failed | Cli.Tests | Aspire.Tests | RazorWire.IntegrationTests |
+|---|---|---|---|---|---|---|---|
+| hosts | 14 | 2,041 s | 28,948 | 0 | 621 s | 423 s | 217 s |
+| one host | 8 | 3,197 s | 28,948 | 0 | 1,320 s | 584 s | 507 s |
+
+  - **36% faster. The 50% target (about 1,600 s) is not met.** One pair.
+  - Coverage: the same 204,579 line keys; 18 lines differ in covered or not (13 covered only with hosts, 5 only with one host); 202,702 against 202,694 lines and 80,825 against 80,820 branch arms. Differing files include ones in projects without hosts.
+  - Remaining time with hosts: exclusive projects, one after another, 1,571 s; the non-exclusive projects about 470 s of wall time at `--parallelism 2` (874 s summed, led by `PackageIndex.Tests` 248 s and `Docs.Tests` 234 s).
+- Not checked: `task evidence` with hosts on, Release, Linux and Windows, a load-aware default for `--parallelism`.
+
+### Test reliability and setup cost in `Cli.Tests` (2026-12-17)
+
+Splitting `Cli.Tests` into hosts saturates the machine, and that exposed tests that depend on wall-clock time and
+tests that repeat expensive setup. This section records what changed and what was measured. All of it is test code;
+no product code changed.
+
+**`task evidence` with hosts.** The first run failed in `solution-coverage`: five `DurableDoctorConcurrencyTests`
+cases missed timing assertions under load. A rerun with no code change passed all four producers
+(`TargetedComplete`), so the fan-in verifiers accept coverage merged from several hosts. Both runs predate the
+changes below.
+
+**`--test-host-parallelism` for `Cli.Tests` alone.** 3, 4 and 5 gave 848 s, 756 s and 751 s. The CPU is saturated
+at 3, so more hosts do not help this project on a 14-CPU machine.
+
+**Five load-sensitive tests fixed.**
+
+| Test | Cause | Fix |
+| --- | --- | --- |
+| `DurableDoctorConcurrencyTests` (two deadline cases) | A real 1 s budget was also spent reaching the stage under test | A clock that stays at zero until that stage is entered, then runs on real time |
+| `Cancelled_preflight_observes_backend_exit...` | A 400 ms cancel timer started before the wait existed | The timer starts once the server shows the reader waiting |
+| `CoverageArtifactObservationFaultTests` | The fixed clock froze the date but not elapsed time | The clock freezes both |
+| `AppSurfaceDocsSourceRouteRedirectTests` | A 10 s readiness wait for a harvest that takes about 27 s | A 90 s ceiling |
+| `CoverageRunWatchdogTests` | 2 s to 10 s ceilings on thread-pool hand-offs | One 30 s ceiling for all 33 waits |
+
+They passed six times in a row while a full hosted `Cli.Tests` run held the load average between 11 and 62.
+
+**Durable fixtures on the template package.** Both fixtures now clone a migrated template through
+[`ForgeTrust.AppSurface.PostgreSql.Testing`](../../PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/README.md),
+by way of `DurableTemplateDatabase` in `Cli.Tests`.
+
+| Fixture | Before | After | Measured |
+| --- | --- | --- | --- |
+| Preflight (`DurableSchemaPreflightIntegrationTests`) | New container and 12 migrations per test | One server per process, one clone per test | 6 min 7 s for 114 tests, then 2 min 4 s for 115 |
+| Doctor (`DurableDoctorFixture`) | Shared server, 12 migrations per fixture | Shared server, one clone per fixture | About 33 s, then about 23 s, for 86 tests; load differed |
+
+The preflight tests use fixed, cluster-wide role names, so one fixture uses the shared server at a time. Disposal
+drops the clone and every role that did not exist when the fixture began; if that fails the server is discarded.
+`Fixtures_reuse_one_server_and_leave_no_roles_or_database_behind` covers reuse and cleanup. Every clone carries
+the template's store ID; no test in this project compares it across fixtures.
+
+**Three tests that looked slow.** In a hosted, instrumented solution run three `Cli.Tests` cases took 326 s,
+135 s and 65 s. Run alone they take 4 s, 1 s and 1 s, with or without coverage instrumentation. The large figures
+are time spent waiting for the file system while thousands of other tests use it, so they are not a cost these
+tests add to the run on their own. Each still did file work that no assertion needed, and that work is now gone.
+
+| Test | Before | After | Alone, before and after |
+| --- | --- | --- | --- |
+| `CoverageArtifactRepetitionTests` | 100 runs over 10 outputs, about 500 forced flushes | 12 runs over 4 outputs | 4 s, then 1 s |
+| `CoverageArtifactInventoryRemainingTests` (encoded metadata limit) | 2,800 long-path files to reach the 2 MiB limit | 8 files and a lowered limit | 1 s, then 0.07 s |
+| `EvidenceReceiptQuotaCapacityTests` (index pressure) | Two directories for each of about 370 filler rows | Directories for the one filler row that is asserted on | 0.8 s, then 0.5 s |
+
+- The repetition case still overwrites every output, gives every output every outcome, and pins a superseded run.
+  It fails when maintenance ignores pins, when maintenance ignores current runs, and when a new run does not
+  supersede its output's previous run.
+- The inventory test uses a new `maximumEncodedBytes` parameter on `CoverageArtifactInventory`. It defaults to the
+  production limit and cannot be raised or turned off. The test now pins both sides of the boundary: the exact
+  encoded size is accepted and one byte less is refused. It fails when the comparison is off by one. The trade-off
+  is that no test reaches the real 2 MiB figure with real files any more.
+- The quota test still fills the index to its real 16 MiB limit. It fails when index room is never made.
+
+Each failure was checked by breaking the product code and restoring it.
+
+**Measured inside `task evidence`.** Two passing runs, one before the fixture and test changes and one after, each
+with other sessions also using the machine, so treat the difference as one sample.
+
+| `Cli.Tests` under `solution-coverage` | Before | After |
+| --- | --- | --- |
+| Project wall time, five hosts | 871 s | 506 s |
+| Sum of test durations | 7,405 s | 4,466 s |
+| Preflight class | 696 s | 273 s |
+| Doctor classes | 712 s | 364 s |
+| Repetition test | 190 s | 38 s |
+| Inventory limit test | 70 s | 0.5 s |
+| Quota index test | 17 s | 5 s |
+
+The run after the changes passed all four producers in 2,304 s. The run before it failed: a stale scoped-route
+policy from the new `Cli.Tests` reference to the PostgreSQL testing package (regenerated), plus three failures that
+did not recur and are not traced: `FalseCleanupSettlementRetainsAuthorityUntilLaterActualSettlement`, a docs visual
+baseline mismatch, and the Durable template installed-artifact proof. Of four complete evidence runs with hosts,
+two passed.
+
+**Found, not done.**
+
+- Skoolit does not use the template package. It has its own implementation, and the package is still source only,
+  so it cannot be referenced from NuGet yet.
+- Other repeated setup in `Cli.Tests`, from a read-only investigation that has not been verified against the code:
+  evidence fan-in tests spawn `git` and `dotnet --version` many times per case, and 67 quota cases each rebuild the
+  same baseline. Per-test times from a loaded run overstate cost, as the table above shows, so measure alone first.
+- Two doctor tests returned a different exit classification under heavy load (`Failed` for `Unavailable`, and exit
+  4 for 1 on the caller-cancelled row of the installed-tool matrix). Neither is traced.
 
 ## GSTACK REVIEW REPORT
 

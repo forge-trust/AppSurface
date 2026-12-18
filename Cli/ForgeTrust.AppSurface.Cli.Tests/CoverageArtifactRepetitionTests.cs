@@ -4,22 +4,42 @@ using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
+/// <summary>
+/// Proves the artifact store stays correct when the same output directories are reused by run after run.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The case is the smallest one that exercises every assertion. Twelve runs over four outputs overwrite each
+/// output twice. With three outcomes and four outputs, each output sees every outcome, and both the current runs
+/// and the superseded runs include every outcome. One superseded run is pinned. More runs would repeat these
+/// states without reaching a new one: each registration and archive forces several disk flushes, and no store
+/// limit is crossed by run count at this size. Limits have their own tests, such as
+/// <see cref="CoverageArtifactStoreAdmissionTests"/>.
+/// </para>
+/// <para>
+/// Pitfall: keep <see cref="OutputCount"/> and the outcome count coprime. Otherwise an output only ever sees some
+/// of the outcomes and the mix described above is lost.
+/// </para>
+/// </remarks>
 public sealed class CoverageArtifactRepetitionTests
 {
+    private const int RunCount = 12;
+    private const int OutputCount = 4;
+
     [Fact]
-    public async Task OneHundredRunsAcrossTenOutputs_ConvergeAndPreserveProtectedArtifacts()
+    public async Task RepeatedRunsAcrossSharedOutputs_ConvergeAndPreserveProtectedArtifacts()
     {
         using var fixture = new RepetitionFixture();
-        var outcomes = new[] { "success", "failed", "interrupted" };
+        var outcomes = new[] { "failed", "interrupted", "success" };
         var runs = new List<CoverageArtifactCurrentRun>();
         var currentByOutput = new Dictionary<string, CoverageArtifactCurrentRun>(StringComparer.Ordinal);
         var outputHashes = new Dictionary<string, string>(StringComparer.Ordinal);
 
         using (var store = fixture.OpenStore())
         {
-            for (var i = 0; i < 100; i++)
+            for (var i = 0; i < RunCount; i++)
             {
-                var run = fixture.CreateRun(i % 10, outcomes[i % outcomes.Length]);
+                var run = fixture.CreateRun(i % OutputCount, outcomes[i % outcomes.Length]);
                 runs.Add(run);
                 currentByOutput[run.OutputPath] = run;
                 outputHashes[run.OutputPath] = fixture.HashOutput(run);
@@ -29,9 +49,15 @@ public sealed class CoverageArtifactRepetitionTests
                 Assert.True(archived.Complete);
                 Assert.Equal(run.ManifestBase.Outcome, archived.Outcome);
             }
-            Assert.Equal(100, store.GetStatus().RegisteredRuns);
-            Assert.Equal(10, store.GetStatus().CurrentRuns);
+            Assert.Equal(RunCount, store.GetStatus().RegisteredRuns);
+            Assert.Equal(OutputCount, store.GetStatus().CurrentRuns);
         }
+
+        var current = currentByOutput.Values.Select(run => run.ManifestBase.RunId).ToHashSet(StringComparer.Ordinal);
+        Assert.Equal(outcomes, currentByOutput.Values.Select(run => run.ManifestBase.Outcome).Distinct().Order());
+        Assert.Equal(outcomes, runs.Where(run => !current.Contains(run.ManifestBase.RunId))
+            .Select(run => run.ManifestBase.Outcome).Distinct().Order());
+        Assert.DoesNotContain(runs[1].ManifestBase.RunId, current);
 
         var pinned = runs[1];
         using (var store = fixture.OpenStore()) await store.PinAsync(pinned.ManifestBase.RunId, true, CancellationToken.None);
@@ -48,9 +74,9 @@ public sealed class CoverageArtifactRepetitionTests
             Assert.Equal(expectedEligible, removed.ToHashSet(StringComparer.Ordinal));
             Assert.Empty(await store.MaintainAsync(apply: false, CancellationToken.None));
 
-            Assert.Equal(100, store.GetStatus().RegisteredRuns);
-            Assert.Equal(10, store.GetStatus().CurrentRuns);
-            Assert.Equal(11, store.GetStatus().ArchivedRuns);
+            Assert.Equal(RunCount, store.GetStatus().RegisteredRuns);
+            Assert.Equal(OutputCount, store.GetStatus().CurrentRuns);
+            Assert.Equal(OutputCount + 1, store.GetStatus().ArchivedRuns);
             Assert.True(store.GetStatus().MetadataBytes > 0);
             var archiveIds = Directory.EnumerateDirectories(Path.Join(fixture.StoreRoot, "archives"))
                 .Select(path => Path.GetFileName(path)!).ToHashSet(StringComparer.Ordinal);

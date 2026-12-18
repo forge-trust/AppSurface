@@ -6,6 +6,7 @@ using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
+using ForgeTrust.AppSurface.PostgreSql.Testing;
 using ForgeTrust.AppSurface.Testing;
 using Npgsql;
 using Testcontainers.PostgreSql;
@@ -450,7 +451,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
 
     /// <summary>Checks cancellation and server exit before releasing the test's preceding writer.</summary>
     /// <remarks>
-    /// Keeps the 400 ms work cancellation and observes server exit in the existing ten-second window,
+    /// Starts the 400 ms work cancellation once the reader is waiting, and observes server exit in the existing ten-second window,
     /// within the same 30-second deadline started before the call. The writer is never released to make exit pass.
     /// </remarks>
     /// <param name="fixture">Owns the real database and independent session observer.</param>
@@ -469,9 +470,13 @@ public sealed class DurableSchemaPreflightIntegrationTests
 
         const string readerName = "issue845-cancelled-reader";
         using var completionDeadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        using var cancellation = new CancellationTokenSource();
         var read = fixture.RunAsync(RuntimeA, applicationName: readerName, cancellationToken: cancellation.Token);
         await fixture.WaitForWaitEventAsync(readerName, "advisory");
+
+        // Cancel once the server shows the reader waiting on the fence. A timer started before the call could fire
+        // before the wait exists on a busy machine, and then there is no session to observe.
+        cancellation.CancelAfter(TimeSpan.FromMilliseconds(400));
         var error = await Record.ExceptionAsync(async () => await read);
         Assert.NotNull(error);
         if (error is DurablePreflightException preflightError)
@@ -1076,7 +1081,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
     [InlineData("ALTER FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) OWNER TO appsurface", "function_owner", false)]
     [InlineData("ALTER ROLE preflight_runtime_b RENAME TO preflight_runtime_b_missing", "role_resolution", false)]
     [InlineData("ALTER ROLE preflight_migration_owner RENAME TO preflight_migration_owner_missing", "role_resolution", false)]
-    [InlineData("ALTER DATABASE appsurface_durable OWNER TO preflight_runtime_b", "runtime_ownership", true)]
+    [InlineData("ALTER DATABASE {database} OWNER TO preflight_runtime_b", "runtime_ownership", true)]
     [InlineData("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_b", "runtime_ownership", true)]
     [InlineData("CREATE SEQUENCE appsurface_durable.issue845_runtime_owned_sequence; ALTER SEQUENCE appsurface_durable.issue845_runtime_owned_sequence OWNER TO preflight_runtime_b", "runtime_ownership", true)]
     [InlineData("CREATE FUNCTION appsurface_durable.issue845_runtime_owned_function() RETURNS integer LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION appsurface_durable.issue845_runtime_owned_function() OWNER TO preflight_runtime_b", "runtime_ownership", true)]
@@ -1094,7 +1099,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
 
 
     [Theory]
-    [InlineData("ALTER DATABASE appsurface_durable OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
+    [InlineData("ALTER DATABASE {database} OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
     [InlineData("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
     [InlineData("CREATE SEQUENCE appsurface_durable.issue845_first_runtime_owned_sequence; ALTER SEQUENCE appsurface_durable.issue845_first_runtime_owned_sequence OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
     [InlineData("CREATE FUNCTION appsurface_durable.issue845_first_runtime_owned_function() RETURNS integer LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION appsurface_durable.issue845_first_runtime_owned_function() OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
@@ -1666,6 +1671,34 @@ public sealed class DurableSchemaPreflightIntegrationTests
             fixture, mutation, expectedCategory, RuntimeA, [RuntimeA, RuntimeB, Owner]);
     }
 
+    [Fact]
+    public async Task Fixtures_reuse_one_server_and_leave_no_roles_or_database_behind()
+    {
+        string firstServer;
+        string firstDatabase;
+        await using (var first = await Fixture.CreateAsync(pairCount: 1))
+        {
+            var connection = new NpgsqlConnectionStringBuilder(first.OwnerConnection);
+            firstServer = $"{connection.Host}:{connection.Port}";
+            firstDatabase = connection.Database!;
+            await first.MutateAsync(
+                "ALTER ROLE preflight_runtime_a RENAME TO preflight_runtime_a_renamed; " +
+                "CREATE ROLE preflight_left_behind NOLOGIN; " +
+                "ALTER DATABASE {database} OWNER TO preflight_left_behind");
+        }
+
+        await using var second = await Fixture.CreateAsync(pairCount: 1);
+        var secondConnection = new NpgsqlConnectionStringBuilder(second.OwnerConnection);
+
+        Assert.Equal(firstServer, $"{secondConnection.Host}:{secondConnection.Port}");
+        Assert.NotEqual(firstDatabase, secondConnection.Database);
+        Assert.Equal(0L, await second.CountAsync(
+            "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname IN ('preflight_runtime_a_renamed', 'preflight_left_behind')"));
+        Assert.Equal(0L, await second.CountAsync(
+            "SELECT count(*) FROM pg_catalog.pg_database WHERE datname = @name", firstDatabase));
+        Assert.Empty((await second.RunAsync(RuntimeA)).FailedChecks);
+    }
+
     internal static string CategoryOf(string failure) => failure.Split('[', 2)[0];
 
     private static DurablePreflightRequest CreateRequest()
@@ -1674,17 +1707,54 @@ public sealed class DurableSchemaPreflightIntegrationTests
         return new DurablePreflightRequest(DurableRoleManifest.Parse(Encoding.UTF8.GetBytes(json)), Owner);
     }
 
+    /// <summary>One preflight store: a private database and a fresh set of the fixed-name roles.</summary>
+    /// <remarks>
+    /// <para>
+    /// Fixtures share one PostgreSQL server per test process. Each gets a clone of a migrated template through
+    /// <see cref="DurableTemplateDatabase"/>, so neither the server start nor the migrations repeat per test.
+    /// The roles have fixed names and are cluster-wide, and the tests count sessions by application name, so
+    /// <see cref="ServerGate"/> lets one fixture use the server at a time; it is held from
+    /// <see cref="CreateAsync"/> until <see cref="DisposeAsync"/>.
+    /// </para>
+    /// <para>
+    /// Disposal drops the clone and then every role that did not exist when the fixture began, which also covers
+    /// roles a test renamed or added. If that cleanup fails, the server is discarded and the next fixture starts
+    /// a new one, so a test never sees another test's roles.
+    /// </para>
+    /// <para>
+    /// Pitfalls: the database name is generated, so statements that name the database use the
+    /// <c>{database}</c> token, which <see cref="MutateAsync"/> replaces. Creating a second fixture while one is
+    /// alive in the same test waits for the gate and then fails. Changes outside the clone and the roles, such
+    /// as <c>ALTER SYSTEM</c>, would leak to later tests; none exist today.
+    /// </para>
+    /// </remarks>
     private sealed class Fixture : IAsyncDisposable
     {
+        private static readonly SemaphoreSlim ServerGate = new(1, 1);
+        private static readonly TimeSpan ServerGateTimeout = TimeSpan.FromMinutes(10);
+        private static readonly PostgreSqlFixture TemplateDatabases = new();
+        private static PostgreSqlContainer? _sharedContainer;
         private readonly PostgreSqlContainer _container;
+        private readonly DurableTemplateDatabase _database;
+        private readonly long[] _rolesBefore;
         private readonly NpgsqlDataSource _ownerDataSource;
         private readonly TestDirectory _manifestDirectory;
         private readonly string _manifestPath;
         private readonly DurablePreflightRequest _request;
 
-        private Fixture(PostgreSqlContainer container, NpgsqlDataSource ownerDataSource, TestDirectory manifestDirectory, string manifestPath, DurablePreflightRequest request)
+        private Fixture(
+            PostgreSqlContainer container,
+            DurableTemplateDatabase database,
+            long[] rolesBefore,
+            NpgsqlDataSource ownerDataSource,
+            TestDirectory manifestDirectory,
+            string manifestPath,
+            DurablePreflightRequest request)
         {
             _container = container;
+            _database = database;
+            _rolesBefore = rolesBefore;
+            OwnerConnection = DatabaseConnection(container, database.Name);
             _ownerDataSource = ownerDataSource;
             _manifestDirectory = manifestDirectory;
             _manifestPath = manifestPath;
@@ -1693,7 +1763,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
 
         internal long AdvisoryLockKey => 4_707_181_168_775_217_740;
 
-        internal string OwnerConnection => _container.GetConnectionString();
+        internal string OwnerConnection { get; }
 
         internal DurablePreflightRequest Request => _request;
 
@@ -1732,18 +1802,38 @@ public sealed class DurableSchemaPreflightIntegrationTests
             Assert.InRange(unrelatedRoleCount, 0, 512);
             var repositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
             var recipe = TestPathUtils.PathUnder(repositoryRoot, "Durable", "configure-postgresql-roles.sql");
-            var container = new PostgreSqlBuilder(Image)
-                .WithDatabase("appsurface_durable")
-                .WithUsername("appsurface")
-                .WithPassword("appsurface-test-password")
-                .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
-                .WithResourceMapping(recipe, "/tmp")
-                .Build();
-            await container.StartAsync();
+            if (!await ServerGate.WaitAsync(ServerGateTimeout))
+            {
+                throw new TimeoutException("Another preflight fixture held the shared PostgreSQL server for too long.");
+            }
+
+            PostgreSqlContainer? container = null;
+            DurableTemplateDatabase? database = null;
+            NpgsqlDataSource? dataSource = null;
+            long[]? rolesBefore = null;
             try
             {
-                var dataSource = NpgsqlDataSource.Create(container.GetConnectionString());
-                await new PostgreSqlDurableRuntimeSchemaManager(dataSource).ApplyAsync();
+                container = _sharedContainer;
+                if (container is null)
+                {
+                    container = new PostgreSqlBuilder(Image)
+                        .WithDatabase("postgres")
+                        .WithUsername("appsurface")
+                        .WithPassword("appsurface-test-password")
+                        .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
+                        .WithResourceMapping(recipe, "/tmp")
+                        .Build();
+                    await container.StartAsync();
+                    _sharedContainer = container;
+                }
+
+                rolesBefore = await ReadRoleIdsAsync(container);
+                database = await DurableTemplateDatabase.CloneAsync(
+                    TemplateDatabases,
+                    container.GetConnectionString(),
+                    databaseNamePrefix: "preflight",
+                    templateNamePrefix: "preflight_schema");
+                dataSource = NpgsqlDataSource.Create(DatabaseConnection(container, database.Name));
                 var roles = new[] { Owner, "durable_retention" }
                     .Concat(Enumerable.Range(1, pairCount).SelectMany(index => new[] { DispatcherRole(index), RuntimeRole(index) }))
                     .Select(role => $"CREATE ROLE {role} LOGIN PASSWORD '{RolePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS");
@@ -1763,7 +1853,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
                     await noise.ExecuteNonQueryAsync();
                 }
                 var result = await container.ExecAsync([
-                    "psql", "-U", "appsurface", "-d", "appsurface_durable",
+                    "psql", "-U", "appsurface", "-d", database.Name,
                     "-v", $"migration_owner_role={Owner}",
                     "-v", "retention_operator_role=durable_retention",
                     "-v", $"role_pairs_json={json}",
@@ -1781,12 +1871,97 @@ public sealed class DurableSchemaPreflightIntegrationTests
                 var manifestPath = TestPathUtils.PathUnder(temp.Path, "role-pairs.json");
                 await File.WriteAllTextAsync(manifestPath, json, new UTF8Encoding(false));
                 var manifest = await DurableRoleManifest.ReadAsync(manifestPath, CancellationToken.None);
-                return new Fixture(container, dataSource, temp, manifestPath, new DurablePreflightRequest(manifest, Owner));
+                return new Fixture(container, database, rolesBefore, dataSource, temp, manifestPath, new DurablePreflightRequest(manifest, Owner));
             }
             catch
             {
-                await container.DisposeAsync();
+                try
+                {
+                    if (dataSource is not null)
+                    {
+                        await dataSource.DisposeAsync();
+                    }
+
+                    if (container is not null)
+                    {
+                        await ResetServerAsync(container, database, rolesBefore);
+                    }
+                }
+                finally
+                {
+                    ServerGate.Release();
+                }
+
                 throw;
+            }
+        }
+
+        private static string DatabaseConnection(PostgreSqlContainer container, string databaseName) =>
+            new NpgsqlConnectionStringBuilder(container.GetConnectionString()) { Database = databaseName }.ConnectionString;
+
+        private static async Task<long[]> ReadRoleIdsAsync(PostgreSqlContainer container)
+        {
+            await using var connection = new NpgsqlConnection(container.GetConnectionString());
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("SELECT oid::bigint FROM pg_catalog.pg_roles", connection);
+            await using var reader = await command.ExecuteReaderAsync();
+            var ids = new List<long>();
+            while (await reader.ReadAsync())
+            {
+                ids.Add(reader.GetInt64(0));
+            }
+
+            return [.. ids];
+        }
+
+        /// <summary>Drops the clone and the roles added since <paramref name="rolesBefore"/> was read.</summary>
+        /// <remarks>When the server cannot be returned to that state it is discarded, so the next fixture starts clean.</remarks>
+        private static async Task ResetServerAsync(
+            PostgreSqlContainer container,
+            DurableTemplateDatabase? database,
+            long[]? rolesBefore)
+        {
+            try
+            {
+                if (database is not null)
+                {
+                    await database.DropAsync();
+                }
+
+                if (rolesBefore is null)
+                {
+                    throw new InvalidOperationException("The roles present before the fixture were not recorded.");
+                }
+
+                await using var connection = new NpgsqlConnection(container.GetConnectionString());
+                await connection.OpenAsync();
+                var added = new List<string>();
+                await using (var read = new NpgsqlCommand(
+                    "SELECT pg_catalog.quote_ident(rolname) FROM pg_catalog.pg_roles WHERE NOT (oid::bigint = ANY(@before))",
+                    connection))
+                {
+                    read.Parameters.AddWithValue("before", rolesBefore);
+                    await using var reader = await read.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
+                    {
+                        added.Add(reader.GetString(0));
+                    }
+                }
+
+                if (added.Count > 0)
+                {
+                    await using var drop = new NpgsqlCommand($"DROP ROLE {string.Join(", ", added)}", connection);
+                    await drop.ExecuteNonQueryAsync();
+                }
+            }
+            catch (Exception error) when (error is NpgsqlException or PostgreSqlDatabaseCleanupException or InvalidOperationException or TimeoutException)
+            {
+                if (ReferenceEquals(_sharedContainer, container))
+                {
+                    _sharedContainer = null;
+                }
+
+                await container.DisposeAsync();
             }
         }
 
@@ -2154,17 +2329,39 @@ public sealed class DurableSchemaPreflightIntegrationTests
             Assert.True(await command.ExecuteScalarAsync() is true);
         }
 
+        /// <summary>Reads one count as the server administrator; <paramref name="name"/> binds <c>@name</c> when given.</summary>
+        internal async Task<long> CountAsync(string sql, string? name = null)
+        {
+            await using var command = _ownerDataSource.CreateCommand(sql);
+            if (name is not null)
+            {
+                command.Parameters.AddWithValue("name", name);
+            }
+
+            return (long)(await command.ExecuteScalarAsync())!;
+        }
+
+        /// <summary>Runs a statement as the server administrator in this fixture's database.</summary>
+        /// <param name="mutation">The SQL to run; <c>{database}</c> stands for the fixture's database name.</param>
         internal async Task MutateAsync(string mutation)
         {
-            await using var command = _ownerDataSource.CreateCommand(mutation);
+            await using var command = _ownerDataSource.CreateCommand(
+                mutation.Replace("{database}", _database.Name, StringComparison.Ordinal));
             await command.ExecuteNonQueryAsync();
         }
 
         public async ValueTask DisposeAsync()
         {
-            await _ownerDataSource.DisposeAsync();
-            await _container.DisposeAsync();
-            _manifestDirectory.Dispose();
+            try
+            {
+                await _ownerDataSource.DisposeAsync();
+                await ResetServerAsync(_container, _database, _rolesBefore);
+                _manifestDirectory.Dispose();
+            }
+            finally
+            {
+                ServerGate.Release();
+            }
         }
     }
 }

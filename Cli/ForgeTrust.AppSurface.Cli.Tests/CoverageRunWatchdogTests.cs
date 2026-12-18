@@ -11,6 +11,10 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class CoverageRunWatchdogTests
 {
+    // Ceiling for an event the test expects. A starved thread pool can delay a callback by seconds, so this is
+    // generous; it never slows a passing test.
+    private static readonly TimeSpan SignalLimit = TimeSpan.FromSeconds(30);
+
     [Theory]
     [InlineData("1ms", 1)]
     [InlineData("30s", 30_000)]
@@ -94,7 +98,7 @@ public sealed class CoverageRunWatchdogTests
         Task warning;
         try
         {
-            Assert.True(published.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(published.Wait(SignalLimit));
             await WaitForFileAsync(artifact);
             Assert.Empty(console.ReadErrorString());
             warning = WaitForErrorOccurrencesAsync(console, "Coverage watchdog warning", 1);
@@ -134,12 +138,12 @@ public sealed class CoverageRunWatchdogTests
             },
             artifactCommitWaitStarted: bindStarted.Set);
         using var operation = supervisor.Start("project", "tests/Bootstrap.Tests/Bootstrap.Tests.csproj");
-        Assert.True(staged.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(staged.Wait(SignalLimit));
 
         var bind = Task.Run(() => supervisor.BindOutputDirectory(output.Path));
         try
         {
-            Assert.True(bindStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(bindStarted.Wait(SignalLimit));
             Assert.False(bind.IsCompleted);
         }
         finally
@@ -147,7 +151,7 @@ public sealed class CoverageRunWatchdogTests
             release.Set();
         }
 
-        await bind.WaitAsync(TimeSpan.FromSeconds(5));
+        await bind.WaitAsync(SignalLimit);
 
         var artifact = Path.Join(output.Path, "coverage-watchdog.json");
         await WaitForFileAsync(artifact);
@@ -175,7 +179,7 @@ public sealed class CoverageRunWatchdogTests
             },
             artifactCommitTimeout: TimeSpan.FromMilliseconds(20));
         using var operation = supervisor.Start("project", "tests/Bootstrap.Tests/Bootstrap.Tests.csproj");
-        Assert.True(staged.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(staged.Wait(SignalLimit));
 
         supervisor.BindOutputDirectory(output.Path);
         release.Set();
@@ -253,12 +257,12 @@ public sealed class CoverageRunWatchdogTests
             artifactIncidentQueued: secondQueued.Set);
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/TwoWave.Tests/TwoWave.Tests.csproj");
-        Assert.True(firstStaged.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(firstStaged.Wait(SignalLimit));
 
         try
         {
             operation.ObserveBytes(1);
-            Assert.True(secondQueued.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(secondQueued.Wait(SignalLimit));
         }
         finally
         {
@@ -304,7 +308,7 @@ public sealed class CoverageRunWatchdogTests
         Task? disposal = null;
         try
         {
-            await staged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await staged.Task.WaitAsync(SignalLimit);
             operation.Dispose();
             disposal = supervisor.DisposeAsync().AsTask();
 
@@ -315,8 +319,8 @@ public sealed class CoverageRunWatchdogTests
         {
             operation.Dispose();
             release.Set();
-            await (disposal ?? supervisor.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(5));
-            await resourcesDisposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await (disposal ?? supervisor.DisposeAsync().AsTask()).WaitAsync(SignalLimit);
+            await resourcesDisposed.Task.WaitAsync(SignalLimit);
         }
 
         Assert.Empty(Directory.EnumerateFiles(output.Path, ".coverage-watchdog.json.*.tmp"));
@@ -364,7 +368,7 @@ public sealed class CoverageRunWatchdogTests
         Task? disposal = null;
         try
         {
-            await staged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await staged.Task.WaitAsync(SignalLimit);
             operation.Dispose();
             try
             {
@@ -386,8 +390,8 @@ public sealed class CoverageRunWatchdogTests
             operation.Dispose();
             release.Set();
             context.Release();
-            await (disposal ?? supervisor.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(5));
-            await resourcesDisposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await (disposal ?? supervisor.DisposeAsync().AsTask()).WaitAsync(SignalLimit);
+            await resourcesDisposed.Task.WaitAsync(SignalLimit);
         }
 
         Assert.Empty(Directory.EnumerateFiles(output.Path, ".coverage-watchdog.json.*.tmp"));
@@ -430,7 +434,7 @@ public sealed class CoverageRunWatchdogTests
         {
             error.ReleaseFirstWrite();
             context.Release();
-            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+            await disposal.WaitAsync(SignalLimit);
         }
     }
 
@@ -473,7 +477,7 @@ public sealed class CoverageRunWatchdogTests
         {
             lease.Complete();
             context.Release();
-            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+            await drain.WaitAsync(SignalLimit);
         }
     }
 
@@ -539,7 +543,7 @@ public sealed class CoverageRunWatchdogTests
             artifactWriteTimeout: TimeSpan.FromMilliseconds(20));
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/Artifact.Tests/Artifact.Tests.csproj");
-        Assert.True(staged.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(staged.Wait(SignalLimit));
 
         var exception = Assert.Throws<CommandException>(supervisor.ThrowIfFailed);
 
@@ -658,14 +662,14 @@ public sealed class CoverageRunWatchdogTests
         timeProvider.Release();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => Task.Delay(TimeSpan.FromSeconds(2), supervisor.CancellationToken));
-        await cleanupStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await cleanupStarted.Task.WaitAsync(SignalLimit);
         Assert.False(File.Exists(Path.Join(output.Path, "coverage-watchdog.json")));
 
         using var process = Process.Start(CreateLongRunningProcess())!;
         lease.Attach(process);
-        Assert.Same(process, await processKilled.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Same(process, await processKilled.Task.WaitAsync(SignalLimit));
         // Join the supervisor's cached drain instead of registering a concurrent exit waiter on its Process.
-        var drain = await supervisor.TerminateAndDrainProcessesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        var drain = await supervisor.TerminateAndDrainProcessesAsync().WaitAsync(SignalLimit);
         Assert.True(drain.Confirmed);
         Assert.Equal("complete", drain.Status);
         lease.Complete();
@@ -698,7 +702,7 @@ public sealed class CoverageRunWatchdogTests
         timeProvider.Release();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => Task.Delay(TimeSpan.FromSeconds(2), supervisor.CancellationToken));
-        await cleanupStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await cleanupStarted.Task.WaitAsync(SignalLimit);
 
         Assert.False(File.Exists(Path.Join(output.Path, "coverage-watchdog.json")));
         lease.Complete();
@@ -836,7 +840,7 @@ public sealed class CoverageRunWatchdogTests
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromSeconds(1));
 
         var first = sink.WriteOutputAsync("first");
-        await output.FirstWriteStarted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.FirstWriteStarted.WaitAsync(SignalLimit);
         var second = sink.WriteOutputAsync("second");
         output.ReleaseFirstWrite();
 
@@ -859,7 +863,7 @@ public sealed class CoverageRunWatchdogTests
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromSeconds(1));
 
         var first = sink.WriteOutputAsync("heartbeat-1", coalesceIfWritePending: true);
-        await output.FirstWriteStarted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.FirstWriteStarted.WaitAsync(SignalLimit);
         await sink.WriteOutputAsync("heartbeat-2", coalesceIfWritePending: true);
         await sink.WriteOutputAsync("heartbeat-3", coalesceIfWritePending: true);
         output.ReleaseFirstWrite();
@@ -880,7 +884,7 @@ public sealed class CoverageRunWatchdogTests
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
         var write = sink.WriteOutputAsync("bounded-output");
-        await output.FirstWriteStarted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.FirstWriteStarted.WaitAsync(SignalLimit);
 
         await write.WaitAsync(TimeSpan.FromSeconds(1));
 
@@ -902,7 +906,7 @@ public sealed class CoverageRunWatchdogTests
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
         var blocked = sink.WriteOutputAsync("blocked-output");
-        await output.FirstWriteStarted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.FirstWriteStarted.WaitAsync(SignalLimit);
 
         await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(TimeSpan.FromSeconds(1));
 
@@ -954,7 +958,7 @@ public sealed class CoverageRunWatchdogTests
         using var cancellation = new CancellationTokenSource();
 
         var blocked = sink.WriteOutputAsync("blocked");
-        await output.FirstWriteStarted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.FirstWriteStarted.WaitAsync(SignalLimit);
         var critical = sink.WriteCriticalErrorAsync("cancelled", cancellation.Token);
         cancellation.Cancel();
 
@@ -983,7 +987,7 @@ public sealed class CoverageRunWatchdogTests
         using var process = Process.Start(CreateLongRunningProcess())!;
 
         lease.Attach(process);
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await process.WaitForExitAsync().WaitAsync(SignalLimit);
 
         Assert.True(process.HasExited);
     }
@@ -1219,7 +1223,7 @@ public sealed class CoverageRunWatchdogTests
             supervisor.BindOutputDirectory(output.Path);
             using var operation = supervisor.Start("project");
 
-            await cleanupAttempted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await cleanupAttempted.Task.WaitAsync(SignalLimit);
             await WaitForErrorOccurrencesAsync(console, "ASCOV122", 1);
             await WaitForTraceAsync(trace, listener, "Coverage watchdog staging artifact cleanup failed");
 
@@ -1235,7 +1239,7 @@ public sealed class CoverageRunWatchdogTests
 
     private static async Task WaitForFileAsync(string path)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var timeout = new CancellationTokenSource(SignalLimit);
         while (!File.Exists(path))
         {
             await Task.Delay(10, timeout.Token);
@@ -1259,7 +1263,7 @@ public sealed class CoverageRunWatchdogTests
     {
         // A prior warning may still be writing its artifact when the rearmed incident is queued.
         // Allow that bounded write and the monitor's next turn under loaded CI scheduling.
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var timeout = new CancellationTokenSource(SignalLimit);
         while (true)
         {
             try
@@ -1281,7 +1285,7 @@ public sealed class CoverageRunWatchdogTests
 
     private static async Task WaitForErrorOccurrencesAsync(FakeInMemoryConsole console, string value, int count)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(SignalLimit);
         while (CountOccurrences(console.ReadErrorString(), value) < count)
         {
             await Task.Delay(10, timeout.Token);
@@ -1290,7 +1294,7 @@ public sealed class CoverageRunWatchdogTests
 
     private static async Task WaitForTraceAsync(StringWriter trace, TraceListener listener, string value)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(SignalLimit);
         while (true)
         {
             listener.Flush();
@@ -1316,7 +1320,7 @@ public sealed class CoverageRunWatchdogTests
 
     private static async Task WaitForOutputAsync(FakeInMemoryConsole console, string value)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(SignalLimit);
         while (!console.ReadOutputString().Contains(value, StringComparison.Ordinal))
         {
             await Task.Delay(10, timeout.Token);
@@ -1325,7 +1329,7 @@ public sealed class CoverageRunWatchdogTests
 
     private static async Task WaitForWriteCountAsync(ThrowingWriteStream stream, int count)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(SignalLimit);
         while (stream.WriteCount < count)
         {
             await Task.Delay(10, timeout.Token);
