@@ -40,14 +40,38 @@ trait value that is not listed in `TestHosts`, runs in the `default` host.
 The project runs in a single host, exactly as the stock SDK target would run it, when the caller:
 
 - filters tests (`--filter`) or lists them (`--list-tests`);
-- collects coverage or other data (`--collect`), which includes
-  [`appsurface coverage run`](../Cli/ForgeTrust.AppSurface.Cli/README.md) and the CI coverage jobs;
+- collects coverage or other data (`--collect`). Under
+  [`appsurface coverage run`](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run) the
+  MSBuild targets step aside and `coverage run` starts the hosts itself; see
+  [hosts under coverage run](#hosts-under-coverage-run);
 - requests blame or diagnostics (`--blame*`, `--diag`) or passes a runsettings file;
 - names a logger output file (a `LogFileName`, `LogFilePath` or `LogFilePrefix` logger argument);
 - passes `-p:TestSharding=false`.
 
 These runs already select a subset or expect one result file per project. A logger without a file
 name, such as `--logger trx`, stays sharded and writes one file per host.
+
+## Hosts under coverage run
+
+`appsurface coverage run` reads the same `TestHosts` property and the same traits, and starts the
+hosts itself. It has to, because coverage needs more than a filter per host:
+
+- Coverlet rewrites assemblies in place, so each host runs on its own copy of the build output.
+- Each host writes its own coverage report, and `coverage run` combines them into the one report
+  per project that the rest of the coverage tooling expects.
+- `coverage run` already decides how many test processes run at once. Hosts count against that
+  budget, where plain `dotnet test` starts every host of every project at once.
+
+It also checks the partition before running anything: the hosts' test listings must add up to the
+project's unfiltered listing, test by test.
+
+A host takes one `--parallelism` slot, the same slot a one-host project takes, so a non-exclusive
+project's hosts share the parallel budget with the other projects. The hosts of an exclusive
+project, and of the only project in a run, are bound by `--test-host-parallelism` alone. Hosts are used with the collector driver, when at least
+two may run at once, and never when the caller passes a test filter. The
+[CLI reference](../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) has the full
+list of conditions, the files written per host, the `timings.json` fields and the three diagnostics
+(`ASCOV140` to `ASCOV142`). `--no-test-hosts` turns hosts off for a run.
 
 ## When to add or change a host
 
@@ -125,3 +149,4 @@ repository's own policy does not do so yet.
 | --- | --- |
 | [`ForgeTrust.AppSurface.Cli.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj) | `coverage-workflow`, `coverage-native`, `coverage-state`, `evidence-reuse` |
 | [`ForgeTrust.AppSurface.Aspire.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj) | `path-policy-a`, `path-policy-b`, `native-consumer`, `packed-reuse`, `candidate-packaging` |
+| [`ForgeTrust.RazorWire.IntegrationTests`](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire.IntegrationTests/ForgeTrust.RazorWire.IntegrationTests.csproj) | `docs`, `docs-source-routes`, `docs-consumer-layout` |

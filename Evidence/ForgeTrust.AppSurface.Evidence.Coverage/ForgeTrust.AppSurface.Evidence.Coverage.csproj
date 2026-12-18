@@ -48,6 +48,8 @@
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageMerge.cs" Link="CoverageMerge.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageGate.cs" Link="CoverageGate.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunDrivers.cs" Link="CoverageRunDrivers.cs" />
+    <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunTestHosts.cs" Link="CoverageRunTestHosts.cs" />
+    <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageHostReportMerge.cs" Link="CoverageHostReportMerge.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunWatchdog.cs" Link="CoverageRunWatchdog.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunArtifactReader.cs" Link="CoverageRunArtifactReader.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunHangDiagnosticsReader.cs" Link="CoverageRunHangDiagnosticsReader.cs" />

@@ -7,6 +7,8 @@
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- Test hosts: see guides/test-sharding.md. Each whole serial collection stays in one host. -->
+    <TestHosts>docs;docs-source-routes;docs-consumer-layout</TestHosts>
   </PropertyGroup>
 
   <ItemGroup>

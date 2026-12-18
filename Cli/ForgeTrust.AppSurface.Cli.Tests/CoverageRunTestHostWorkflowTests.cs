@@ -1,0 +1,600 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Xml.Linq;
+using CliFx.Infrastructure;
+using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
+
+namespace ForgeTrust.AppSurface.Cli.Tests;
+
+public sealed class CoverageRunTestHostWorkflowTests
+{
+    [Fact]
+    public async Task RunAsync_RunsEachHostOnItsOwnOutputCopyAndPublishesOneProjectReport()
+    {
+        using var fixture = Fixture.Create();
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+
+        var result = await fixture.Workflow(runner).RunAsync(
+            fixture.Request(testResults: CoverageRunTestResultFormat.Junit) with { TestHostParallelism = 2 },
+            console,
+            CancellationToken.None);
+
+        Assert.True(result.Success);
+        var listings = runner.Commands.Where(command => command.Contains("--list-tests")).ToArray();
+        Assert.Equal(4, listings.Length);
+        Assert.Equal(
+            [null, "TestHost!=a&TestHost!=b", "TestHost=a", "TestHost=b"],
+            listings.Select(Filter).OrderBy(filter => filter, StringComparer.Ordinal));
+        var tests = runner.Commands.Where(command => command.Contains("--collect:XPlat Code Coverage")).ToArray();
+        Assert.Equal(3, tests.Length);
+        Assert.Equal(["TestHost!=a&TestHost!=b", "TestHost=a", "TestHost=b"], tests.Select(Filter).OrderBy(filter => filter, StringComparer.Ordinal));
+        foreach (var test in tests)
+        {
+            Assert.Contains("--no-build", test);
+            Assert.Contains("DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=json,cobertura", test);
+            var copy = Assert.Single(test, argument => argument.StartsWith("-p:OutDir=", StringComparison.Ordinal))["-p:OutDir=".Length..];
+            Assert.StartsWith(TestPathUtils.PathUnder(fixture.Root, "tests", "Sample.Tests", "bin.host-"), copy, StringComparison.Ordinal);
+            Assert.EndsWith($"{Path.DirectorySeparatorChar}Debug{Path.DirectorySeparatorChar}net10.0{Path.DirectorySeparatorChar}", copy, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(copy));
+            Assert.Contains(copy, runner.CopiesSeen);
+        }
+
+        Assert.Equal(3, tests.Select(test => test.Single(argument => argument.StartsWith("-p:OutDir=", StringComparison.Ordinal))).Distinct().Count());
+        Assert.Equal(["bin"], Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Root, "tests", "Sample.Tests")).Select(Path.GetFileName));
+
+        var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
+        var report = XDocument.Load(TestPathUtils.PathUnder(projectDirectory, "coverage.cobertura.xml")).Root!;
+        Assert.Equal("6", (string?)report.Descendants("line").First().Attribute("hits"));
+        Assert.Equal("1", (string?)report.Attribute("lines-covered"));
+        foreach (var host in new[] { "default", "a", "b" })
+        {
+            Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", host, "dotnet-test.log")));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", host, "list-tests.log")));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", host, "coverage.cobertura.xml")));
+        }
+
+        var log = File.ReadAllText(TestPathUtils.PathUnder(projectDirectory, "dotnet-test.log"));
+        Assert.Contains("--- test host default (exit 0, ", log, StringComparison.Ordinal);
+        Assert.Contains("2 tests listed) ---", log, StringComparison.Ordinal);
+        Assert.Contains("output of TestHost=a", log, StringComparison.Ordinal);
+
+        using var timings = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(fixture.Output, "timings.json")));
+        var row = timings.RootElement.GetProperty("projects")[0];
+        Assert.Equal(0, row.GetProperty("exitCode").GetInt32());
+        Assert.Matches("^projects/[^/]+/collector-results/[0-9a-f]{32}$", row.GetProperty("invocationDirectory").GetString());
+        var hosts = row.GetProperty("hosts").EnumerateArray().ToArray();
+        Assert.Equal(["default", "a", "b"], hosts.Select(host => host.GetProperty("host").GetString()));
+        Assert.Equal([2, 1, 1], hosts.Select(host => host.GetProperty("listedTests").GetInt32()));
+        Assert.All(hosts, host => Assert.Matches("^projects/[^/]+/hosts/[^/]+/dotnet-test.log$", host.GetProperty("log").GetString()));
+        Assert.Equal(1, timings.RootElement.GetProperty("artifacts").GetProperty("coverageFiles").GetInt32());
+
+        var junit = XDocument.Load(Assert.Single(Directory.GetFiles(fixture.Output, "junit-coverage-*.xml"))).Root!;
+        Assert.Equal(3, junit.Elements("testsuite").Count());
+        Assert.Contains("runs 3 hosts (default, a, b), at most 2 at once", console.ReadOutputString(), StringComparison.Ordinal);
+    }
+
+    public static TheoryData<string, string> StepAsideCases => new()
+    {
+        { "off", "--no-test-hosts" },
+        { "msbuild", "the msbuild coverage driver runs one host" },
+        { "one-host", "--test-host-parallelism 1 allows one test process" },
+        { "builds", "tests build their own output" },
+        { "filter", "a test argument already selects or lists tests" },
+    };
+
+    [Theory]
+    [MemberData(nameof(StepAsideCases))]
+    public async Task RunAsync_RunsOneHostWhenHostsDoNotApply(string scenario, string reason)
+    {
+        using var fixture = Fixture.Create();
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+        var request = fixture.Request();
+        request = scenario switch
+        {
+            "off" => request with { TestHosts = false },
+            "msbuild" => request with { CoverageDriver = CoverageRunDriver.Msbuild },
+            "one-host" => request with { TestHostParallelism = 1 },
+            "builds" => request with { NoBuild = false },
+            _ => request with { TestArguments = ["--filter", "Category=Fast"] },
+        };
+
+        var result = await fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.DoesNotContain(runner.Commands, command => command.Contains("--list-tests"));
+        var test = Assert.Single(runner.Commands, command => command[0] == "test");
+        Assert.DoesNotContain(test, argument => argument.StartsWith("-p:OutDir=", StringComparison.Ordinal));
+        Assert.DoesNotContain(test, argument => argument.Contains("json,cobertura", StringComparison.Ordinal));
+        Assert.Contains($"runs in one host ({reason}).", console.ReadOutputString(), StringComparison.Ordinal);
+        using var timings = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(fixture.Output, "timings.json")));
+        Assert.Equal(JsonValueKind.Null, timings.RootElement.GetProperty("projects")[0].GetProperty("hosts").ValueKind);
+    }
+
+    [Fact]
+    public async Task RunAsync_AnExclusiveProjectIsBoundByTestHostParallelismOnly()
+    {
+        using var fixture = Fixture.Create();
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+
+        var result = await fixture.Workflow(runner).RunAsync(
+            fixture.Request() with { Parallelism = 1, ExclusiveTestProjects = ["Sample.Tests.csproj"] },
+            console,
+            CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(3, runner.Commands.Count(command => command.Contains("--collect:XPlat Code Coverage")));
+        Assert.Contains("at most 3 at once", console.ReadOutputString(), StringComparison.Ordinal);
+
+        using var single = Fixture.Create();
+        var singleRunner = single.Runner();
+        using var singleConsole = new FakeInMemoryConsole();
+        await single.Workflow(singleRunner).RunAsync(
+            single.Request() with { Parallelism = 1, TestHostParallelism = 1, ExclusiveTestProjects = ["Sample.Tests.csproj"] },
+            singleConsole,
+            CancellationToken.None);
+        Assert.Contains("runs in one host (--test-host-parallelism 1 allows one test process).", singleConsole.ReadOutputString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunAsync_TheOnlyProjectOfARunIsBoundByTestHostParallelismOnly()
+    {
+        using var fixture = Fixture.Create();
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+
+        var result = await fixture.Workflow(runner).RunAsync(fixture.Request() with { Parallelism = 1 }, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(3, runner.Commands.Count(command => command.Contains("--collect:XPlat Code Coverage")));
+        Assert.Contains("runs 3 hosts (default, a, b), at most 3 at once", console.ReadOutputString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunAsync_ANonExclusiveProjectAmongSeveralStaysInOneHostWhenParallelismIsOne()
+    {
+        using var fixture = Fixture.Create();
+        var second = TestPathUtils.PathUnder(fixture.Root, "tests", "Other.Tests", "Other.Tests.csproj");
+        Directory.CreateDirectory(Path.GetDirectoryName(second)!);
+        File.WriteAllText(second, "<Project />");
+        var runner = fixture.Runner();
+        runner.ProjectsWithoutHosts.Add(second);
+        using var console = new FakeInMemoryConsole();
+
+        var result = await fixture.Workflow(runner).RunAsync(
+            fixture.Request() with { TestProjects = [fixture.Project, second], Parallelism = 1 },
+            console,
+            CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(2, runner.Commands.Count(command => command.Contains("--collect:XPlat Code Coverage")));
+        Assert.Contains(
+            "runs in one host (--parallelism or --test-host-parallelism allows one test process).",
+            console.ReadOutputString(),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunAsync_HostsOfNonExclusiveProjectsShareTheParallelismSlotsWithOtherProjects()
+    {
+        using var fixture = Fixture.Create();
+        var second = TestPathUtils.PathUnder(fixture.Root, "tests", "Other.Tests", "Other.Tests.csproj");
+        Directory.CreateDirectory(Path.GetDirectoryName(second)!);
+        File.WriteAllText(second, "<Project />");
+        var runner = fixture.Runner();
+        runner.TestDelay = TimeSpan.FromMilliseconds(40);
+        runner.ProjectsWithoutHosts.Add(second);
+        using var console = new FakeInMemoryConsole();
+
+        var result = await fixture.Workflow(runner).RunAsync(
+            fixture.Request() with { TestProjects = [fixture.Project, second], Parallelism = 2 },
+            console,
+            CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(4, runner.Commands.Count(command => command.Contains("--collect:XPlat Code Coverage")));
+        // The bound is the contract; how many actually overlap depends on timing.
+        Assert.InRange(runner.MostTestProcessesAtOnce, 1, 2);
+        Assert.Contains("runs 3 hosts (default, a, b), at most 2 at once", console.ReadOutputString(), StringComparison.Ordinal);
+    }
+
+    public static TheoryData<string, string> PlanFailures => new()
+    {
+        { "project-listing", "the project's tests could not be listed" },
+        { "host-listing", "host 'a' lists no tests, or its tests could not be listed" },
+        { "empty-host", "host 'b' lists no tests, or its tests could not be listed" },
+        { "twice", "host 'b' lists 'Ns.A' more often than the project does" },
+        { "missing", "no host lists 'Ns.Lost'" },
+    };
+
+    [Theory]
+    [MemberData(nameof(PlanFailures))]
+    public async Task RunAsync_StopsTheProjectBeforeAnyTestWhenHostsDoNotPartitionIt(string scenario, string expected)
+    {
+        using var fixture = Fixture.Create();
+        var runner = fixture.Runner();
+        switch (scenario)
+        {
+            case "project-listing":
+                runner.ListExitCodes[string.Empty] = 1;
+                break;
+            case "host-listing":
+                runner.Listings["TestHost=a"] = "garbage";
+                break;
+            case "empty-host":
+                runner.Listings["TestHost=b"] = "The following Tests are available:\n";
+                break;
+            case "twice":
+                runner.Listings["TestHost=b"] = "The following Tests are available:\n    Ns.A\n";
+                break;
+            default:
+                runner.Listings[string.Empty] = "The following Tests are available:\n    Ns.One\n    Ns.Two\n    Ns.A\n    Ns.B\n    Ns.Lost\n";
+                break;
+        }
+
+        using var console = new FakeInMemoryConsole();
+
+        var exception = await Assert.ThrowsAsync<CoverageExecutionException>(
+            () => fixture.Workflow(runner).RunAsync(fixture.Request(), console, CancellationToken.None));
+
+        Assert.Contains("ASCOV120", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(runner.Commands, command => command.Contains("--collect:XPlat Code Coverage"));
+        Assert.Contains("ASCOV141 Test hosts do not partition", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Contains(expected, console.ReadErrorString(), StringComparison.Ordinal);
+        var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
+        Assert.Contains("No test ran.", File.ReadAllText(TestPathUtils.PathUnder(projectDirectory, "dotnet-test.log")), StringComparison.Ordinal);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(projectDirectory, "coverage.cobertura.xml")));
+    }
+
+    [Fact]
+    public async Task RunAsync_ReportsAFailingHostAndStillCombinesCoverage()
+    {
+        using var fixture = Fixture.Create();
+        var runner = fixture.Runner();
+        runner.TestExitCodes["TestHost=a"] = 3;
+        using var console = new FakeInMemoryConsole();
+
+        var result = await fixture.Workflow(runner).RunAsync(fixture.Request(), console, CancellationToken.None);
+
+        Assert.False(result.Success);
+        var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "coverage.cobertura.xml")));
+        Assert.Contains("--- test host a (exit 3, ", File.ReadAllText(TestPathUtils.PathUnder(projectDirectory, "dotnet-test.log")), StringComparison.Ordinal);
+        using var timings = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(fixture.Output, "timings.json")));
+        var row = timings.RootElement.GetProperty("projects")[0];
+        Assert.Equal(3, row.GetProperty("exitCode").GetInt32());
+        Assert.Equal([0, 3, 0], row.GetProperty("hosts").EnumerateArray().Select(host => host.GetProperty("exitCode").GetInt32()));
+    }
+
+    public static TheoryData<string, string> ReportFailures => new()
+    {
+        { "no-cobertura", "host 'a': zero Cobertura files" },
+        { "no-json", "host 'a': 0 Coverlet JSON files" },
+        { "two-json", "host 'a': 2 Coverlet JSON files" },
+        { "different-shape", "test hosts: hosts 'default' and 'a' disagree" },
+        { "unreadable-json", "test hosts: host 'a': malformed Coverlet JSON" },
+    };
+
+    [Theory]
+    [MemberData(nameof(ReportFailures))]
+    public async Task RunAsync_PublishesNoProjectReportWhenAHostReportIsMissingOrDisagrees(string scenario, string expected)
+    {
+        using var fixture = Fixture.Create();
+        var runner = fixture.Runner();
+        runner.ReportScenarios["TestHost=a"] = scenario;
+        using var console = new FakeInMemoryConsole();
+
+        var exception = await Assert.ThrowsAsync<CoverageExecutionException>(
+            () => fixture.Workflow(runner).RunAsync(fixture.Request(), console, CancellationToken.None));
+
+        Assert.Contains("ASCOV115", exception.Message, StringComparison.Ordinal);
+        Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
+        var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(projectDirectory, "coverage.cobertura.xml")));
+        Assert.Equal(scenario is "different-shape" or "unreadable-json", console.ReadErrorString().Contains("ASCOV142", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RunAsync_RejectsInvalidTestHostsBeforeCreatingArtifacts()
+    {
+        using var fixture = Fixture.Create(hosts: "a;default");
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+
+        var exception = await Assert.ThrowsAnyAsync<Exception>(
+            () => fixture.Workflow(runner).RunAsync(fixture.Request(), console, CancellationToken.None));
+
+        Assert.Contains("ASCOV140", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("TestHosts must not list 'default'", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(runner.Commands, command => command[0] == "test");
+    }
+
+    [Fact]
+    public void CreateRequest_MapsTheTestHostOptions()
+    {
+        using var fixture = Fixture.Create();
+        var command = new CoverageRunCommand(fixture.Workflow(fixture.Runner()))
+        {
+            TestProjects = [fixture.Project],
+            OutputDirectory = fixture.Output,
+        };
+
+        var defaults = command.CreateRequest();
+        command.NoTestHosts = true;
+        command.TestHostParallelism = 4;
+        var changed = command.CreateRequest();
+        command.TestHostParallelism = -1;
+        var exception = Assert.ThrowsAny<Exception>(() => command.CreateRequest());
+
+        Assert.True(defaults.TestHosts);
+        Assert.Equal(0, defaults.TestHostParallelism);
+        Assert.False(changed.TestHosts);
+        Assert.Equal(4, changed.TestHostParallelism);
+        Assert.Contains("--test-host-parallelism must be zero or a positive integer", exception.Message, StringComparison.Ordinal);
+    }
+
+    private static string? Filter(IReadOnlyList<string> command)
+    {
+        var index = command.ToList().IndexOf("--filter");
+        return index < 0 ? null : command[index + 1];
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        private Fixture(string root, string hosts)
+        {
+            Root = root;
+            Hosts = hosts;
+            Project = TestPathUtils.PathUnder(root, "tests", "Sample.Tests", "Sample.Tests.csproj");
+            TargetDirectory = TestPathUtils.PathUnder(root, "tests", "Sample.Tests", "bin", "Debug", "net10.0") + Path.DirectorySeparatorChar;
+            Output = TestPathUtils.PathUnder(root, "coverage");
+            Directory.CreateDirectory(TargetDirectory);
+            File.WriteAllText(Project, "<Project />");
+            File.WriteAllText(TestPathUtils.PathUnder(TargetDirectory, "Sample.Tests.dll"), "assembly");
+        }
+
+        public string Root { get; }
+
+        public string Hosts { get; }
+
+        public string Project { get; }
+
+        public string TargetDirectory { get; }
+
+        public string Output { get; }
+
+        public static Fixture Create(string hosts = "a;b")
+        {
+            var root = TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-host-run-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            return new Fixture(root, hosts);
+        }
+
+        public HostProcessRunner Runner() => new(Hosts, TargetDirectory);
+
+        public CoverageRunWorkflow Workflow(HostProcessRunner runner) => new(runner, new FakeReportGenerator(), TimeProvider.System);
+
+        public CoverageRunRequest Request(CoverageRunTestResultFormat testResults = CoverageRunTestResultFormat.None) => new(
+            null,
+            [Project],
+            [],
+            Output,
+            "Debug",
+            3,
+            CoverageRunScheduleMode.InputOrder,
+            null,
+            [],
+            NoRestore: true,
+            Build: false,
+            NoBuild: true,
+            null,
+            "[*.Tests]*",
+            DryRun: false,
+            NoDiscoverExclusive: true,
+            [],
+            [],
+            [],
+            testResults,
+            SlowTestDiagnostics: false,
+            Clean: true,
+            "minimal",
+            TimeSpan.Zero,
+            TimeSpan.FromMinutes(5),
+            CoverageRunWatchdogMode.Off,
+            CoverageRunDriver.Collector,
+            RequireNonSandbox: false)
+        {
+            WorkingDirectory = Root,
+        };
+
+        public void Dispose()
+        {
+            if (Directory.Exists(Root))
+            {
+                Directory.Delete(Root, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Stands in for <c>dotnet</c>: answers project evaluation, test listings and collecting test runs the way
+    /// the SDK and Coverlet would for a project with one covered line.
+    /// </summary>
+    private sealed class HostProcessRunner(string hosts, string targetDirectory) : ICoverageRunProcessRunner
+    {
+        private readonly object _sync = new();
+        private readonly List<IReadOnlyList<string>> _commands = [];
+        private readonly List<string> _copiesSeen = [];
+        private int _running;
+
+        public Dictionary<string, string> Listings { get; } = new(StringComparer.Ordinal)
+        {
+            [string.Empty] = "The following Tests are available:\n    Ns.One\n    Ns.Two\n    Ns.A\n    Ns.B\n",
+            ["TestHost!=a&TestHost!=b"] = "The following Tests are available:\n    Ns.One\n    Ns.Two\n",
+            ["TestHost=a"] = "The following Tests are available:\n    Ns.A\n",
+            ["TestHost=b"] = "The following Tests are available:\n    Ns.B\n",
+        };
+
+        public Dictionary<string, int> ListExitCodes { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, int> TestExitCodes { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, string> ReportScenarios { get; } = new(StringComparer.Ordinal);
+
+        public HashSet<string> ProjectsWithoutHosts { get; } = new(StringComparer.Ordinal);
+
+        public TimeSpan TestDelay { get; set; }
+
+        public int MostTestProcessesAtOnce { get; private set; }
+
+        public IReadOnlyList<IReadOnlyList<string>> Commands
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return [.. _commands];
+                }
+            }
+        }
+
+        public IReadOnlyList<string> CopiesSeen
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return [.. _copiesSeen];
+                }
+            }
+        }
+
+        public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
+        {
+            request.Lease.Complete();
+            var arguments = request.Arguments;
+            lock (_sync)
+            {
+                _commands.Add(arguments.ToArray());
+            }
+
+            if (arguments[0] == "msbuild")
+            {
+                var json = JsonSerializer.Serialize(new
+                {
+                    Properties = new
+                    {
+                        TestingPlatformDotnetTestSupport = "false",
+                        TargetFramework = "net10.0",
+                        TargetFrameworks = "",
+                        TestHosts = ProjectsWithoutHosts.Contains(arguments[1]) ? string.Empty : hosts,
+                        TargetDir = targetDirectory,
+                    },
+                    Items = new { PackageReference = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } } },
+                });
+                return new CoverageRunProcessResult(0, json, StandardOutput: json);
+            }
+
+            if (arguments[0] != "test")
+            {
+                return new CoverageRunProcessResult(0, string.Empty);
+            }
+
+            var filter = Filter(arguments) ?? string.Empty;
+            if (arguments.Contains("--list-tests"))
+            {
+                await File.WriteAllTextAsync(request.OutputFile!, Listings[filter], cancellationToken);
+                return new CoverageRunProcessResult(ListExitCodes.GetValueOrDefault(filter), string.Empty);
+            }
+
+            lock (_sync)
+            {
+                _running++;
+                MostTestProcessesAtOnce = Math.Max(MostTestProcessesAtOnce, _running);
+            }
+
+            try
+            {
+                await Task.Delay(TestDelay == TimeSpan.Zero ? TimeSpan.FromMilliseconds(20) : TestDelay, cancellationToken);
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _running--;
+                }
+            }
+
+            await File.WriteAllTextAsync(request.OutputFile!, $"output of {filter}{Environment.NewLine}", cancellationToken);
+            var copy = arguments.FirstOrDefault(argument => argument.StartsWith("-p:OutDir=", StringComparison.Ordinal))?["-p:OutDir=".Length..];
+            if (copy is not null && File.Exists(TestPathUtils.PathUnder(copy, "Sample.Tests.dll")))
+            {
+                lock (_sync)
+                {
+                    _copiesSeen.Add(copy);
+                }
+            }
+
+            if (arguments.FirstOrDefault(argument => argument.StartsWith("/p:CoverletOutput=", StringComparison.Ordinal)) is { } coverletOutput)
+            {
+                await File.WriteAllTextAsync(coverletOutput["/p:CoverletOutput=".Length..] + ".cobertura.xml", "<coverage />", cancellationToken);
+            }
+
+            var scenario = ReportScenarios.GetValueOrDefault(filter);
+            var resultsIndex = arguments.ToList().IndexOf("--results-directory");
+            if (resultsIndex >= 0)
+            {
+                var directory = TestPathUtils.PathUnder(arguments[resultsIndex + 1], Guid.NewGuid().ToString("D"));
+                Directory.CreateDirectory(directory);
+                var hits = filter.Length == 0 ? 1 : filter.Contains("!=", StringComparison.Ordinal) ? 1 : filter.EndsWith('a') ? 2 : 3;
+                var method = scenario == "different-shape" ? "System.Void S.A::Other()" : "System.Void S.A::M()";
+                if (scenario != "no-cobertura")
+                {
+                    await File.WriteAllTextAsync(
+                        TestPathUtils.PathUnder(directory, "coverage.cobertura.xml"),
+                        "<coverage line-rate=\"0\" branch-rate=\"0\" lines-covered=\"0\" lines-valid=\"1\" branches-covered=\"0\" branches-valid=\"0\"><packages><package name=\"S\"><classes><class name=\"S.A\" filename=\"A.cs\"><methods><method name=\"M\" signature=\"()\"><lines><line number=\"1\" hits=\"0\" branch=\"False\" /></lines></method></methods><lines><line number=\"1\" hits=\"0\" branch=\"False\" /></lines></class></classes></package></packages></coverage>",
+                        cancellationToken);
+                }
+
+                if (scenario != "no-json")
+                {
+                    var json = scenario == "unreadable-json"
+                        ? "not json"
+                        : "{\"S.dll\":{\"/s/A.cs\":{\"S.A\":{\"" + method + "\":{\"Lines\":{\"1\":" + hits.ToString(CultureInfo.InvariantCulture) + "},\"Branches\":[]}}}}}";
+                    await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory, "coverage.json"), json, cancellationToken);
+                    if (scenario == "two-json")
+                    {
+                        Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "second"));
+                        await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory, "second", "coverage.json"), json, cancellationToken);
+                    }
+                }
+            }
+
+            foreach (var logger in arguments.Where(argument => argument.StartsWith("--logger:junit;LogFilePath=", StringComparison.Ordinal)))
+            {
+                await File.WriteAllTextAsync(
+                    logger["--logger:junit;LogFilePath=".Length..],
+                    $"<testsuites><testsuite name=\"{System.Security.SecurityElement.Escape(filter)}\" tests=\"1\"><testcase classname=\"Ns\" name=\"T\" time=\"0.1\" /></testsuite></testsuites>",
+                    cancellationToken);
+            }
+
+            return new CoverageRunProcessResult(TestExitCodes.GetValueOrDefault(filter), string.Empty);
+        }
+    }
+
+    private sealed class FakeReportGenerator : ICoverageRunReportGenerator
+    {
+        public async Task<CoverageRunMergeResult> MergeAsync(IReadOnlyList<string> coverageFiles, string outputDirectory, CancellationToken cancellationToken)
+        {
+            Directory.CreateDirectory(outputDirectory);
+            var cobertura = TestPathUtils.PathUnder(outputDirectory, "Cobertura.xml");
+            var summary = TestPathUtils.PathUnder(outputDirectory, "Summary.txt");
+            await File.WriteAllTextAsync(cobertura, await File.ReadAllTextAsync(coverageFiles[0], cancellationToken), cancellationToken);
+            await File.WriteAllTextAsync(summary, "summary", cancellationToken);
+            return new CoverageRunMergeResult(0, cobertura, summary);
+        }
+    }
+}

@@ -243,8 +243,8 @@ internal static class CoverageRunDriverPreflight
             project.FullPath,
             includePackageVersions ? "-getItem:PackageReference,PackageVersion" : "-getItem:PackageReference",
             includePackageVersions
-                ? "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration,ProjectAssetsFile,MSBuildProjectExtensionsPath,MSBuildProjectFullPath"
-                : "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration",
+                ? "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration,TestHosts,TargetDir,ProjectAssetsFile,MSBuildProjectExtensionsPath,MSBuildProjectFullPath"
+                : "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration,TestHosts,TargetDir",
             $"-property:Configuration={configuration}",
             "-nologo",
         };
@@ -685,7 +685,11 @@ internal static class CoverageRunDriverStrategy
     /// </summary>
     /// <param name="request">The validated coverage-run request.</param>
     /// <param name="arguments">Mutable <c>dotnet test</c> argument list to complete.</param>
-    public static void AppendCollectorRunSettings(CoverageRunRequest request, List<string> arguments)
+    /// <param name="includeJson">
+    /// Also writes Coverlet's JSON report. A test host needs it, because <see cref="CoverageHostReportMerge"/>
+    /// combines hosts by branch arm and Cobertura does not record arms.
+    /// </param>
+    public static void AppendCollectorRunSettings(CoverageRunRequest request, List<string> arguments, bool includeJson = false)
     {
         if (request.CoverageDriver != CoverageRunDriver.Collector)
         {
@@ -693,7 +697,15 @@ internal static class CoverageRunDriverStrategy
         }
 
         arguments.Add("--");
-        arguments.Add("DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura");
+        if (includeJson)
+        {
+            arguments.Add("DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=json,cobertura");
+        }
+        else
+        {
+            arguments.Add("DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura");
+        }
+
         if (!string.IsNullOrWhiteSpace(request.IncludeFilter))
         {
             arguments.Add($"DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Include={request.IncludeFilter}");
