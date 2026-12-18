@@ -1745,8 +1745,6 @@ public sealed class RazorWireMvcPlaywrightTests
 
 public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
 {
-    private static readonly SemaphoreSlim PlaywrightInstallLock = new(1, 1);
-    private static bool _playwrightInstalled;
     private static readonly Regex ListeningUrlRegex = new(@"Now listening on:\s*(https?://\S+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex EmptyUserCountRegex = new(
         "id=\"user-count\"[^>]*>\\s*0(?:\\s|<)",
@@ -1807,7 +1805,7 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await EnsurePlaywrightInstalledAsync();
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
 
         _playwright = await Playwright.CreateAsync();
         Browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
@@ -1841,35 +1839,6 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
         finally
         {
             await DisposeAppProcessAsync();
-        }
-    }
-
-    private static async Task EnsurePlaywrightInstalledAsync()
-    {
-        if (_playwrightInstalled)
-        {
-            return;
-        }
-
-        await PlaywrightInstallLock.WaitAsync();
-        try
-        {
-            if (_playwrightInstalled)
-            {
-                return;
-            }
-
-            var exitCode = Microsoft.Playwright.Program.Main(new[] { "install", "chromium" });
-            if (exitCode != 0)
-            {
-                throw new InvalidOperationException($"Playwright browser install failed with exit code {exitCode}.");
-            }
-
-            _playwrightInstalled = true;
-        }
-        finally
-        {
-            PlaywrightInstallLock.Release();
         }
     }
 

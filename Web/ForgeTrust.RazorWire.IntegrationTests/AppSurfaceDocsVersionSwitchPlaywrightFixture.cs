@@ -21,6 +21,8 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightFixture : IAsyncLifetim
     /// <inheritdoc />
     public async Task InitializeAsync()
     {
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
+
         var browserState = await Task.Run(async () =>
         {
             var playwright = await Playwright.CreateAsync();
