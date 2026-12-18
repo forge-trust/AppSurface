@@ -47,6 +47,9 @@ class AuditDependencyDiagnosticControls(unittest.TestCase):
                 values = {name: getattr(fact, name) for name in fields}
                 if stat.S_ISLNK(fact.st_mode):
                     values["st_mode"] = stat.S_IFLNK | 0o777
+                elif stat.S_ISDIR(fact.st_mode):
+                    # Model trusted parents even when the host uses a shared 01777 /tmp.
+                    values["st_mode"] = stat.S_IFDIR | 0o755
                 return SimpleNamespace(**values, st_uid=0, st_gid=0)
 
             owner = audit.Audit(time.monotonic() + 5)

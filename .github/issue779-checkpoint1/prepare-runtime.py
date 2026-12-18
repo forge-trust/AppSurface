@@ -84,10 +84,8 @@ def open_file(root_fd, parts):
             leaf = os.open(parts[-1], FILE_FLAGS, dir_fd=parent)
         return leaf
     except BaseException:
-        if leaf is not None:
-            with binding.closing_descriptors([leaf]):
-                raise
-        raise
+        with binding.closing_descriptors(() if leaf is None else (leaf,)):
+            raise
 
 
 def stat_at(root_fd, parts):
@@ -289,8 +287,8 @@ def copy_file(root_fd, temp_root, rel, expected, deadline):
     parts = tuple(rel.split("/"))
     before = stat_at(root_fd, parts)
     require(identity(before) == expected["identity"], "runtime-source-substitution")
-    source_fd = open_file(root_fd, parts)
     destination = temp_root.joinpath(*parts)
+    source_fd = open_file(root_fd, parts)
     owned = [source_fd]
     with binding.closing_descriptors(owned):
         require(identity(before) == identity(os.fstat(source_fd)), "runtime-source-substitution")

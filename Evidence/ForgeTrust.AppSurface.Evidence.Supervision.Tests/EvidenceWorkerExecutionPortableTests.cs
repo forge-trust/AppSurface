@@ -823,8 +823,8 @@ public sealed class EvidenceWorkerExecutionPortableTests
         finally
         {
             releaseDisposer.TrySetResult();
-            await firstCleanup.WaitAsync(TestGuard);
-            if (concurrentCleanup is not null) await concurrentCleanup.WaitAsync(TestGuard);
+            Task joined = concurrentCleanup is null ? firstCleanup : Task.WhenAll(firstCleanup, concurrentCleanup);
+            await joined.WaitAsync(TestGuard);
         }
 
         Assert.True(await firstCleanup.WaitAsync(TestGuard));
@@ -1248,14 +1248,12 @@ public sealed class EvidenceWorkerExecutionPortableTests
             clock.Advance(deadline);
             await cancellationStarted.Task.WaitAsync(TestGuard);
         }
-        finally
+        catch
         {
             releaseCollector.TrySetResult();
-            if (!cancellationStarted.Task.IsCompleted)
-            {
-                try { await collection.WaitAsync(TestGuard); }
-                catch (Exception error) when (error is not TimeoutException) { }
-            }
+            try { await collection.WaitAsync(TestGuard); }
+            catch (Exception error) when (error is not TimeoutException) { }
+            throw;
         }
 
         if (fatalCancellation)

@@ -104,6 +104,26 @@ class RuntimeCopyControls(unittest.TestCase):
         self.assertIs(failure, caught.exception)
         self.assertEqual([10, 11], [call.args[0] for call in close.call_args_list])
 
+    def test_leaf_open_failure_closes_only_parent_and_preserves_original_error(self):
+        failure = FileNotFoundError("leaf missing")
+        with patch.object(runtime, "open_dir", return_value=10), \
+                patch.object(runtime.os, "open", side_effect=failure), \
+                patch.object(runtime.os, "close", side_effect=OSError("parent close failed")) as close:
+            with self.assertRaises(FileNotFoundError) as caught:
+                runtime.open_file(9, ("leaf",))
+        self.assertIs(failure, caught.exception)
+        close.assert_called_once_with(10)
+
+    def test_copy_builds_destination_before_acquiring_the_source(self):
+        root_fd = os.open(self.sdk, runtime.DIR_FLAGS)
+        self.addCleanup(os.close, root_fd)
+        expected = runtime.read_regular(root_fd, ("dotnet",))
+        with patch.object(Path, "joinpath", side_effect=ValueError("invalid destination")), \
+                patch.object(runtime, "open_file") as acquire:
+            with self.assertRaisesRegex(ValueError, "invalid destination"):
+                runtime.copy_file(root_fd, self.root, "dotnet", expected, float("inf"))
+        acquire.assert_not_called()
+
     def test_copy_closes_target_even_when_source_close_fails(self):
         source = self.sdk / "dotnet"
         root_fd = os.open(self.sdk, runtime.DIR_FLAGS)
