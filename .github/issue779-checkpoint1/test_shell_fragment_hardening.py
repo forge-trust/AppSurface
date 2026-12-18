@@ -138,6 +138,34 @@ measurement=$1
                     result = run_shell(script, value, str(path))
                     self.assertEqual(expected, result.returncode, result.stderr)
 
+    def test_installed_retainer_requires_a_successful_bounded_size(self):
+        fragment = (FRAGMENTS / "retainer-setup.sh").read_text()
+        check = extract_one(fragment, r"^protected_parent .*?BASH_SOURCE.*?(?=^self_before=)",
+                            "installed script custody check")
+        script = """
+set -euo pipefail
+protected_parent() { :; }
+absolute() { :; }
+fail() { echo "$1" >&2; exit 77; }
+bounded() {
+ if [[ $3 == '%u:%g:%a:%h' ]]; then echo 0:0:500:1
+ elif [[ $3 != '%s' ]]; then exit 78
+ elif [[ $measurement == fail ]]; then return 1
+ else echo "$measurement"; fi
+}
+measurement=$1
+""" + check
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "retainer.sh"
+            path.write_text(script)
+            for value, expected in (("131072", 0), ("131073", 77), ("fail", 77), ("", 77), ("bad", 77)):
+                with self.subTest(value=value):
+                    result = subprocess.run(["/bin/bash", "--noprofile", "--norc", str(path), value],
+                                            capture_output=True, timeout=5)
+                    self.assertEqual(expected, result.returncode, result.stderr)
+                    if expected:
+                        self.assertEqual(b"installed-script-custody", result.stderr.strip())
+
     def test_checksum_cap_includes_root_and_optional_policy_row(self):
         fragment = (FRAGMENTS / "verify-tree.sh").read_text()
         expression = extract_one(fragment, CHECKSUM_CAP, "checksum cap")

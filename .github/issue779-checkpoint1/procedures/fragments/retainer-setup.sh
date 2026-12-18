@@ -60,7 +60,9 @@ file_fact() {
 }
 # Self source may be root0500 after external privileged-interpretation bootstrap.
 protected_parent "${BASH_SOURCE[0]%/*}"; absolute "${BASH_SOURCE[0]}"
-[[ -f ${BASH_SOURCE[0]} && ! -L ${BASH_SOURCE[0]} && $(bounded /usr/bin/stat -c '%u:%g:%a:%h' -- "${BASH_SOURCE[0]}") == 0:0:500:1 && $(bounded /usr/bin/stat -c %s -- "${BASH_SOURCE[0]}") -le 131072 ]] || fail installed-script-custody
+[[ -f ${BASH_SOURCE[0]} && ! -L ${BASH_SOURCE[0]} && $(bounded /usr/bin/stat -c '%u:%g:%a:%h' -- "${BASH_SOURCE[0]}") == 0:0:500:1 ]] || fail installed-script-custody
+self_bytes=$(bounded /usr/bin/stat -c %s -- "${BASH_SOURCE[0]}") || fail installed-script-custody
+[[ $self_bytes =~ ^[0-9]{1,6}$ ]] && ((10#$self_bytes<=131072)) || fail installed-script-custody
 self_before=$(identity "${BASH_SOURCE[0]}"); self_hash=$(bounded /usr/bin/sha256sum -- "${BASH_SOURCE[0]}")
 [[ ${self_hash:0:64} == "${v[reviewed-script-sha256]}" && $(identity "${BASH_SOURCE[0]}") == "$self_before" ]] || fail installed-script-pin
 control=/var/lib/appsurface-evidence-input-${v[generation]}/control

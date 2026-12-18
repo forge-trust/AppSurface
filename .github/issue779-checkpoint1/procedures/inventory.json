@@ -186,7 +186,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/retainer_source.py",
-      "ported_sha256": "790968364c6da30700539fdaec81732714d983a79224c382bf5756b5a1eb6d0b",
+      "ported_sha256": "b207a75b9d9a715c85c64021b4814ac1a464fc6a6557f5d84a8782c32bee7421",
       "sha256": "ef594fa0de2d737b6643eec6cc82062898cbb477690f48e97c79061330e913d9"
     },
     {
@@ -276,7 +276,7 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/fragments/retainer-setup.sh",
-      "ported_sha256": "1611249de893891470e6a26376126f3df3c34f3ad9301d53f451946376ae4b4e",
+      "ported_sha256": "44b54b603aec033b2bdbff58796e59246f892230db15fbbac9eb9322782e422b",
       "sha256": "8b75f968068599d12ad3d0b3ae84ffc3ce9da60213375019d4281cb92ff84c0f"
     },
     {

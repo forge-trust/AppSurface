@@ -285,7 +285,7 @@ cg1=0::/system.slice/issue779-native-tool-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1.ser
         )
         expected = (
             "b9c94b96ab6fe54ceeaa425e24e77ed2f270506eed2be222b7fd0dd527e6fade",
-            "7f4aafe6fc650bc5849a3df66f2ec2e41b6bce9e6a0ac4a2788c0837d76f0470",
+            "f79052752e7b3bca37b2d7ed797ab88ccfa69da4b8779c7dd6b305eb310d2aab",
         )
         self.assertEqual(len(scripts), len(expected))
         for raw, digest in zip(scripts, expected):
