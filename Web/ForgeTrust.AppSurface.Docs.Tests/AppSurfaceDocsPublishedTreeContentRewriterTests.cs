@@ -114,6 +114,36 @@ public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
         Assert.Same(html, rewritten);
     }
 
+    [Theory]
+    [InlineData("<img srcset=\"/host.png 1x, /branding/logo@2x.png 2x\">")]
+    [InlineData("<img srcset='/host.png 1x,/branding/logo@2x.png 2x'>")]
+    [InlineData("<img srcset=\"/host.png 1x, /branding/logo@2x.png?v=1 2x\">")]
+    public void RewriteHtml_ShouldRebaseLaterSrcSetCandidate_WhenOnlyItIsAServedMember(string html)
+    {
+        // Regression: the pre-scan read only the first srcset candidate, so the default /docs mount returned the page
+        // unchanged and the served second candidate kept loading from the host root.
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs",
+            isServedArchiveMember: static member => member == "branding/logo@2x.png");
+
+        Assert.Contains("/host.png 1x, /docs/branding/logo@2x.png", rewritten);
+        Assert.DoesNotContain(", /branding/", rewritten, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RewriteHtml_ShouldStayBytePreserving_WhenNoSrcSetCandidateIsAServedMember()
+    {
+        const string html = "<img srcset=\"/host.png 1x, /other@2x.png 2x, //cdn.example.com/x.png 3x, rel.png 4x, , /bare.png\">";
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs",
+            isServedArchiveMember: static _ => false);
+
+        Assert.Same(html, rewritten);
+    }
+
     [Fact]
     public void RewriteHtml_ShouldLeaveLegacyRootReferences_WhenNoServedMemberPredicateIsSupplied()
     {
@@ -158,7 +188,7 @@ public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
     }
 
     [Fact]
-    public void RewriteBrandHomeLinks_ShouldPointOnlyDocsBrandAnchorsAtHome()
+    public void RewriteHtml_ShouldPointOnlyDocsBrandAnchorsAtConfiguredHome()
     {
         const string html =
             """
@@ -170,48 +200,54 @@ public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
             <img class="docs-brand" src="/logo.svg">
             """;
 
-        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(html, "/");
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(html, "/docs", brandHomeHref: "/");
 
         Assert.Contains("<a href=\"/\" class=\"docs-brand\">Top</a>", rewritten);
-        Assert.Contains("<a class='docs-brand min-w-0' href='/'>Mobile</a>", rewritten);
+        Assert.Contains("<a class=\"docs-brand min-w-0\" href=\"/\">Mobile</a>", rewritten);
         Assert.Contains("<a href=\"/docs/v/1.2.3\" class=\"docs-brand-mark\">", rewritten);
         Assert.Contains("<a data-class=\"docs-brand\" href=\"/docs/v/1.2.3\">", rewritten);
         Assert.Contains("<a class=\"docs-brand\">No href</a>", rewritten);
         Assert.Contains("<img class=\"docs-brand\" src=\"/logo.svg\">", rewritten);
     }
 
+    [Fact]
+    public void RewriteHtml_ShouldPointBrandLinkHome_AfterRebasingTheMountedDocsEntry()
+    {
+        const string html = "<a href=\"/docs.html\" class=\"docs-brand\">Brand</a><a href=\"/docs.html\">Docs home</a>";
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs/v/1.2.3",
+            isServedArchiveMember: static _ => false,
+            brandHomeHref: "/");
+
+        Assert.Contains("<a href=\"/\" class=\"docs-brand\">Brand</a>", rewritten);
+        Assert.Contains("<a href=\"/docs/v/1.2.3\">Docs home</a>", rewritten);
+    }
+
     [Theory]
     [InlineData("/", "/site", "/site/")]
-    [InlineData("~/welcome", "/site", "/site/welcome")]
+    [InlineData("  ~/welcome  ", "/site", "/site/welcome")]
     [InlineData("/welcome", null, "/welcome")]
     [InlineData("/a&b", null, "/a&amp;b")]
-    public void RewriteBrandHomeLinks_ShouldResolveHomeAgainstPathBase(string home, string? pathBase, string expected)
+    public void RewriteHtml_ShouldResolveBrandHomeAgainstPathBase(string home, string? pathBase, string expected)
     {
-        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
             "<a class=\"docs-brand\" href=\"/docs\">Brand</a>",
-            home,
-            pathBase);
+            "/docs",
+            requestPathBase: pathBase,
+            brandHomeHref: home);
 
-        Assert.Equal($"<a class=\"docs-brand\" href=\"{expected}\">Brand</a>", rewritten);
+        Assert.Contains($"<a class=\"docs-brand\" href=\"{expected}\">Brand</a>", rewritten);
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData("  ")]
-    public void RewriteBrandHomeLinks_ShouldReturnSameDocument_WhenHomeIsNotConfigured(string? home)
+    [InlineData(null, "<a class=\"docs-brand\" href=\"/docs\">Brand</a>")]
+    [InlineData("  ", "<a class=\"docs-brand\" href=\"/docs\">Brand</a>")]
+    [InlineData("/", "<a href=\"/docs\">Docs</a>")]
+    public void RewriteHtml_ShouldReturnSameDocument_WhenNoBrandLinkNeedsRewriting(string? home, string html)
     {
-        const string html = "<a class=\"docs-brand\" href=\"/docs\">Brand</a>";
-
-        Assert.Same(html, AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(html, home));
-    }
-
-    [Fact]
-    public void RewriteBrandHomeLinks_ShouldReturnSameDocument_WhenNoBrandLinkIsPresent()
-    {
-        const string html = "<a href=\"/docs\">Docs</a>";
-
-        Assert.Same(html, AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(html, "/"));
-        Assert.Throws<ArgumentNullException>(() => AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(null!, "/"));
+        Assert.Same(html, AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(html, "/docs", brandHomeHref: home));
     }
 
     [Fact]
