@@ -20,6 +20,200 @@ public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
         Assert.DoesNotContain("href=\"/docs/releases/current\"", historical, StringComparison.Ordinal);
     }
 
+    // Regression: legacy CDN archives (no htmlUrlBase) link /docs.html and root members such as /css/site.gen.css.
+    // Hosts other than the standalone Docs app 404 those, and static export of the host failed RWEXPORT003/004.
+    private const string LegacyRootMemberHtml =
+        """
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <link rel="stylesheet" href="/css/site.gen.css?v=frozen" />
+          <link rel="icon" href="/branding/icon.svg" />
+          <script src="/_content/ForgeTrust.RazorWire/razorwire/razorwire.js"></script>
+        </head>
+        <body>
+          <a href="/docs.html">Docs home</a>
+          <a href="/docs/guide.html">Guide</a>
+          <a href="/">Site home</a>
+          <a href="https://example.com/css/site.gen.css">External</a>
+          <img src="/branding/logo.png" srcset="/branding/logo.png 1x, /branding/logo@2x.png 2x" />
+        </body>
+        </html>
+        """;
+
+    private static readonly HashSet<string> LegacyServedMembers = new(StringComparer.Ordinal)
+    {
+        "css/site.gen.css",
+        "branding/icon.svg",
+        "branding/logo.png",
+        "branding/logo@2x.png",
+        "docs.html",
+    };
+
+    [Fact]
+    public void RewriteHtml_ShouldRebaseLegacyRootMembersAndDocsEntry_ForExactMount()
+    {
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            LegacyRootMemberHtml,
+            "/docs/v/1.2.3",
+            isServedArchiveMember: LegacyServedMembers.Contains);
+
+        Assert.Contains("href=\"/docs/v/1.2.3/css/site.gen.css?v=frozen\"", rewritten);
+        Assert.Contains("href=\"/docs/v/1.2.3/branding/icon.svg\"", rewritten);
+        Assert.Contains("href=\"/docs/v/1.2.3\"", rewritten);
+        Assert.Contains("href=\"/docs/v/1.2.3/guide.html\"", rewritten);
+        Assert.Contains("srcset=\"/docs/v/1.2.3/branding/logo.png 1x, /docs/v/1.2.3/branding/logo@2x.png 2x\"", rewritten);
+        Assert.Contains("src=\"/docs/v/1.2.3/branding/logo.png\"", rewritten);
+        Assert.Contains("src=\"/_content/ForgeTrust.RazorWire/razorwire/razorwire.js\"", rewritten);
+        Assert.Contains("href=\"/\"", rewritten);
+        Assert.Contains("href=\"https://example.com/css/site.gen.css\"", rewritten);
+        Assert.DoesNotContain("href=\"/docs.html\"", rewritten, StringComparison.Ordinal);
+        Assert.DoesNotContain("href=\"/docs/v/1.2.3/docs.html\"", rewritten, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RewriteHtml_ShouldRebaseLegacyRootMembers_ForDefaultDocsMountWithPathBase()
+    {
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            LegacyRootMemberHtml,
+            "/docs",
+            requestPathBase: "/site",
+            isServedArchiveMember: LegacyServedMembers.Contains);
+
+        Assert.Contains("href=\"/site/docs/css/site.gen.css?v=frozen\"", rewritten);
+        Assert.Contains("href=\"/site/docs\"", rewritten);
+        Assert.Contains("href=\"/site/docs/guide.html\"", rewritten);
+    }
+
+    [Fact]
+    public void RewriteHtml_ShouldRebaseLegacyRootMembers_ForDefaultDocsMountWithoutOtherRewrites()
+    {
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            LegacyRootMemberHtml,
+            "/docs",
+            isServedArchiveMember: LegacyServedMembers.Contains);
+
+        Assert.Contains("href=\"/docs/css/site.gen.css?v=frozen\"", rewritten);
+        Assert.Contains("<a href=\"/docs\">Docs home</a>", rewritten);
+        Assert.Contains("href=\"/docs/guide.html\"", rewritten);
+    }
+
+    [Fact]
+    public void RewriteHtml_ShouldStayBytePreserving_WhenDefaultMountHasNoLegacyRootMembers()
+    {
+        const string html =
+            "<!DOCTYPE html><html><head><link href='/docs/search.css' rel=stylesheet>"
+            + "<script src=\"/_content/ForgeTrust.RazorWire/razorwire/razorwire.js\"></script></head>"
+            + "<body><a href=\"/docs/guide\">Guide</a><a href=\"/\">Home</a></body></html>";
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs",
+            isServedArchiveMember: static member => !member.StartsWith("_content/", StringComparison.Ordinal));
+
+        Assert.Same(html, rewritten);
+    }
+
+    [Fact]
+    public void RewriteHtml_ShouldLeaveLegacyRootReferences_WhenNoServedMemberPredicateIsSupplied()
+    {
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(LegacyRootMemberHtml, "/docs/v/1.2.3");
+
+        Assert.Contains("href=\"/css/site.gen.css?v=frozen\"", rewritten);
+        Assert.Contains("href=\"/docs.html\"", rewritten);
+        Assert.Contains("href=\"/docs/v/1.2.3/guide.html\"", rewritten);
+    }
+
+    [Fact]
+    public void RewriteHtml_ShouldIgnoreServedMemberPredicate_ForExportRootManifests()
+    {
+        var predicateCalls = 0;
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            LegacyRootMemberHtml,
+            "/docs/v/1.2.3",
+            htmlUsesExportRootUrls: true,
+            isServedArchiveMember: member =>
+            {
+                predicateCalls++;
+                return true;
+            });
+
+        Assert.Equal(0, predicateCalls);
+        Assert.Contains("href=\"/docs/v/1.2.3/docs.html\"", rewritten);
+        Assert.Contains("src=\"/docs/v/1.2.3/_content/ForgeTrust.RazorWire/razorwire/razorwire.js\"", rewritten);
+    }
+
+    [Fact]
+    public void RewriteHtml_ShouldNotRebaseRootReferences_ThatAreNotServedMembers()
+    {
+        const string html = "<a href=\"/about.html\">About</a><link href=\"//cdn.example.com/x.css\" rel=stylesheet>";
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs/v/1.2.3",
+            isServedArchiveMember: static _ => false);
+
+        Assert.Contains("href=\"/about.html\"", rewritten);
+        Assert.Contains("href=\"//cdn.example.com/x.css\"", rewritten);
+    }
+
+    [Fact]
+    public void RewriteBrandHomeLinks_ShouldPointOnlyDocsBrandAnchorsAtHome()
+    {
+        const string html =
+            """
+            <a href="/docs/v/1.2.3" class="docs-brand">Top</a>
+            <a class='docs-brand min-w-0' href='/docs/v/1.2.3'>Mobile</a>
+            <a href="/docs/v/1.2.3" class="docs-brand-mark">Not a brand link</a>
+            <a data-class="docs-brand" href="/docs/v/1.2.3">Lookalike attribute</a>
+            <a class="docs-brand">No href</a>
+            <img class="docs-brand" src="/logo.svg">
+            """;
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(html, "/");
+
+        Assert.Contains("<a href=\"/\" class=\"docs-brand\">Top</a>", rewritten);
+        Assert.Contains("<a class='docs-brand min-w-0' href='/'>Mobile</a>", rewritten);
+        Assert.Contains("<a href=\"/docs/v/1.2.3\" class=\"docs-brand-mark\">", rewritten);
+        Assert.Contains("<a data-class=\"docs-brand\" href=\"/docs/v/1.2.3\">", rewritten);
+        Assert.Contains("<a class=\"docs-brand\">No href</a>", rewritten);
+        Assert.Contains("<img class=\"docs-brand\" src=\"/logo.svg\">", rewritten);
+    }
+
+    [Theory]
+    [InlineData("/", "/site", "/site/")]
+    [InlineData("~/welcome", "/site", "/site/welcome")]
+    [InlineData("/welcome", null, "/welcome")]
+    [InlineData("/a&b", null, "/a&amp;b")]
+    public void RewriteBrandHomeLinks_ShouldResolveHomeAgainstPathBase(string home, string? pathBase, string expected)
+    {
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(
+            "<a class=\"docs-brand\" href=\"/docs\">Brand</a>",
+            home,
+            pathBase);
+
+        Assert.Equal($"<a class=\"docs-brand\" href=\"{expected}\">Brand</a>", rewritten);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("  ")]
+    public void RewriteBrandHomeLinks_ShouldReturnSameDocument_WhenHomeIsNotConfigured(string? home)
+    {
+        const string html = "<a class=\"docs-brand\" href=\"/docs\">Brand</a>";
+
+        Assert.Same(html, AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(html, home));
+    }
+
+    [Fact]
+    public void RewriteBrandHomeLinks_ShouldReturnSameDocument_WhenNoBrandLinkIsPresent()
+    {
+        const string html = "<a href=\"/docs\">Docs</a>";
+
+        Assert.Same(html, AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(html, "/"));
+        Assert.Throws<ArgumentNullException>(() => AppSurfaceDocsPublishedTreeContentRewriter.RewriteBrandHomeLinks(null!, "/"));
+    }
+
     [Fact]
     public void RewriteHtml_ShouldRebaseStableDocsLinks_AndPreserveArchiveLink()
     {
