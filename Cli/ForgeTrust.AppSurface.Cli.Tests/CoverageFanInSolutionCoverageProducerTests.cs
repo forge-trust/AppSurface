@@ -1923,22 +1923,38 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             var sourceCaptureSha256 = new string('c', 64);
             var result = JsonSerializer.SerializeToUtf8Bytes(new
             {
-                schema = "issue779-checkpoint1-result-v1", source = Commit, selector = "None",
-                source_capture_sha256 = sourceCaptureSha256, build_receipt_sha256 = new string('a', 64),
-                plan_sha256 = new string('b', 64), exit = 0, skipped = 0, native_acceptance = false,
+                schema = "issue779-checkpoint1-result-v1",
+                source = Commit,
+                selector = "None",
+                source_capture_sha256 = sourceCaptureSha256,
+                build_receipt_sha256 = new string('a', 64),
+                plan_sha256 = new string('b', 64),
+                exit = 0,
+                skipped = 0,
+                native_acceptance = false,
                 cases = new[] { "N01", "N02", "N03" }.Select(name => new
                 {
-                    @case = name, passed = true, skipped = false,
-                    procedure_sha256 = new string('d', 64), evidence_sha256 = new string('e', 64)
+                    @case = name,
+                    passed = true,
+                    skipped = false,
+                    procedure_sha256 = new string('d', 64),
+                    evidence_sha256 = new string('e', 64)
                 })
             });
             File.WriteAllBytes(TestPathUtils.PathUnder(selector, ObservationCoverageSupplement.ResultFileName), result);
             var receipt = new
             {
-                schemaVersion = 2, selector = "None", commit = Commit, tree = new string('b', 40),
-                sdk = ObservationCoverageSupplement.RequiredSdk, repository = "forge-trust/AppSurface",
-                runId = "123", runAttempt = attempt, sourceCaptureSha256,
-                replayResultSha256 = Hash(result), reportSha256 = Hash(File.ReadAllBytes(reportPath))
+                schemaVersion = 2,
+                selector = "None",
+                commit = Commit,
+                tree = new string('b', 40),
+                sdk = ObservationCoverageSupplement.RequiredSdk,
+                repository = "forge-trust/AppSurface",
+                runId = "123",
+                runAttempt = attempt,
+                sourceCaptureSha256,
+                replayResultSha256 = Hash(result),
+                reportSha256 = Hash(File.ReadAllBytes(reportPath))
             };
             File.WriteAllBytes(TestPathUtils.PathUnder(selector, ObservationCoverageSupplement.ReceiptFileName),
                 JsonSerializer.SerializeToUtf8Bytes(receipt));
