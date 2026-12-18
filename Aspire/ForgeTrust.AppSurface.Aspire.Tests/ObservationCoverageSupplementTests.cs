@@ -13,6 +13,33 @@ public sealed class ObservationCoverageSupplementTests
 {
     private const string ReportGeneratorDoctype = "<!DOCTYPE coverage SYSTEM \"http://cobertura.sourceforge.net/xml/coverage-04.dtd\">";
 
+    [Theory]
+    [InlineData("before open", "opened")]
+    [InlineData("truncated", "read")]
+    [InlineData("appended", "read")]
+    [InlineData("shortened after read", "read")]
+    public async Task ReadStableLengthAsync_RejectsReplayChangesBeforeReturningBytes(string change, string phase)
+    {
+        using var stream = new MemoryStream();
+        stream.SetLength(change == "before open" ? 1 : 2);
+        var started = false;
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            ObservationCoverageSupplement.ReadStableLengthAsync(stream, 2, "Replay", async (input, length, token) =>
+            {
+                started = true;
+                if (change == "truncated") input.SetLength(1);
+                var bytes = new byte[length];
+                await input.ReadExactlyAsync(bytes, token);
+                if (change == "appended") input.SetLength(3);
+                if (change == "shortened after read") input.SetLength(1);
+                return bytes;
+            }, CancellationToken.None));
+
+        Assert.Equal(change != "before open", started);
+        Assert.Equal($"Replay changed while it was {phase}.", error.Message);
+        if (change == "truncated") Assert.IsType<EndOfStreamException>(error.InnerException);
+    }
+
     [Fact]
     public void CoveragePaths_DistinguishDirectoryBoundariesFromSharedPrefixes()
     {

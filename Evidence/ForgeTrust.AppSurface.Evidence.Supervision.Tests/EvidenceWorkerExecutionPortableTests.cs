@@ -784,6 +784,32 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.False(execution.CollectionCompleted);
     }
 
+    [Theory]
+    [InlineData(2)]
+    [InlineData(1)]
+    public async Task CollectAsyncRejectsWhenJobTimeCannotCoverCollectionAndStopping(int deadlineSeconds)
+    {
+        var clock = new ManualClock();
+        var execution = CreateExecution(timeProvider: clock);
+        Assert.True(await execution.StopAndDisposeAsync().AsTask().WaitAsync(TestGuard));
+
+        // One second remains. The longer deadline exceeds the job budget, and the
+        // shorter one leaves no time for the protected stopping allowance.
+        clock.ElapseWithoutDeliveringTimers(JobAllowance - TimeSpan.FromSeconds(1));
+        var called = false;
+        var result = await execution.CollectAsync(TimeSpan.FromSeconds(deadlineSeconds), _ =>
+        {
+            called = true;
+            return ValueTask.FromResult("unreachable");
+        }).AsTask().WaitAsync(TestGuard);
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Rejected, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.False(called);
+        Assert.False(execution.CollectionCompleted);
+        Assert.True(execution.CleanupCompleted);
+    }
+
     [Fact]
     public async Task StopAndDisposeAsync_SharesReverseOrderCleanupAfterOwnedExit()
     {

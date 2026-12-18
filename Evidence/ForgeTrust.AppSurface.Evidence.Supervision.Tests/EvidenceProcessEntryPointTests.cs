@@ -90,12 +90,13 @@ public sealed class EvidenceProcessEntryPointTests
         var directory = Directory.CreateTempSubdirectory("asw-");
         try
         {
-            var requestPath = OperatingSystem.IsLinux()
-                ? TestPathUtils.PathUnder(directory.FullName, "request.json")
-                : $"/run/{directory.Name}/request.json";
-            Assert.False(File.Exists(requestPath) || Directory.Exists(requestPath));
-            var exitCode = await EvidenceProcessEntryPoint.RunAsync(
-                ["evidence", "supervise", "--request", requestPath], console);
+            var file = TestPathUtils.PathUnder(directory.FullName, "request.json");
+            Assert.False(File.Exists(file) || Directory.Exists(file));
+            // The role parser requires a leading slash even on unsupported Windows hosts.
+            var requestPath = OperatingSystem.IsWindows() ? new Uri(file).AbsolutePath : file;
+            string[] arguments = ["evidence", "supervise", "--request", requestPath];
+            Assert.Equal(EvidenceProcessRole.Supervisor, EvidenceProcessRoleParser.Parse(arguments).Role);
+            var exitCode = await EvidenceProcessEntryPoint.RunAsync(arguments, console);
 
             var error = console.ReadErrorString();
             Assert.Equal(1, exitCode);

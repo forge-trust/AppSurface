@@ -50,7 +50,7 @@ internal sealed partial class LinuxSystemdBackend
 {
     private LinuxSystemdStartFailure? _firstStartFailure;
     /// <summary>Gets only the first actual start exception's closed projection, including after transport disposal.</summary>
-    internal LinuxSystemdStartFailure? FirstStartFailure => Volatile.Read(ref _firstStartFailure);
+    public LinuxSystemdStartFailure? FirstStartFailure => Volatile.Read(ref _firstStartFailure);
 
     /// <summary>Maps exact error-name data only; unknown names become Other and no raw string is stored.</summary>
     internal static LinuxSystemdStartError ClassifyStartError(string? name) => name switch

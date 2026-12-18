@@ -182,13 +182,33 @@ internal static class SupervisionOperationJoin
     }
 }
 
+/// <summary>Unit observations needed to recover a lost worker reference during cleanup.</summary>
+/// <remarks>
+/// This surface can neither dispatch a worker nor approve custody. The worker owner supplies
+/// the authenticated starting connection and opens any replacement on the same pinned system bus.
+/// </remarks>
+internal interface IWorkerUnitConnection : IDisposable
+{
+    /// <summary>Gets whether the original unit reference has been lost.</summary>
+    bool IsClosed { get; }
+
+    /// <summary>Gets the first start diagnostic, if any. A definitive rejection forbids recovery.</summary>
+    LinuxSystemdStartFailure? FirstStartFailure { get; }
+
+    /// <summary>Retains the named unit and verifies its owner and launch recipe before any recovery read.</summary>
+    Task ReferenceWorkerAsync(LinuxWorkerUnit recipe, CancellationToken token);
+
+    /// <summary>Reads current facts about the named unit under the original cleanup deadline.</summary>
+    Task<LinuxUnitProperties> ReadUnitAsync(LinuxUnitName unit, CancellationToken token);
+}
+
 /// <summary>Explicit system-bus connection pinned to the root systemd manager.</summary>
 /// <remarks>
 /// Uses no environment-selected address, auto-reconnect, shell, or activatable manager name.
 /// This backend issues no admission. Its unit facts must be bound to kernel identity by the run owner.
 /// Workload creation and the single-use owner bootstrap are composed separately.
 /// </remarks>
-internal sealed partial class LinuxSystemdBackend : IDisposable
+internal sealed partial class LinuxSystemdBackend : IWorkerUnitConnection
 {
     private const string BusAddress = "unix:path=/run/dbus/system_bus_socket";
     private const string BusName = "org.freedesktop.DBus";
@@ -238,7 +258,7 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     }
 
     /// <summary>Reads the exact generated unit without using a shell or reusing a collected cgroup path.</summary>
-    internal async Task<LinuxUnitProperties> ReadUnitAsync(LinuxUnitName unit, CancellationToken token)
+    public async Task<LinuxUnitProperties> ReadUnitAsync(LinuxUnitName unit, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(unit);
         var path = await CallAsync(() => ManagerRequest("GetUnit", "s", unit.Value), "o",
@@ -263,10 +283,10 @@ internal sealed partial class LinuxSystemdBackend : IDisposable
     }
 
     /// <summary>Gets whether this connection has been irreversibly closed.</summary>
-    internal bool IsClosed => Volatile.Read(ref _closed) != 0;
+    public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
     /// <summary>Retains and verifies an existing worker on this authenticated connection until it closes.</summary>
-    internal async Task ReferenceWorkerAsync(LinuxWorkerUnit recipe, CancellationToken token)
+    public async Task ReferenceWorkerAsync(LinuxWorkerUnit recipe, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(recipe);
         _ = await CallAsync(() => ManagerRequest("RefUnit", "s", recipe.Unit.Value), "",

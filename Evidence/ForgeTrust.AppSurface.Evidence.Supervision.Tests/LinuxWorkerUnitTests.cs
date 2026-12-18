@@ -5,7 +5,7 @@ using Tmds.DBus.Protocol;
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
 /// <summary>Recipe data controls only; these do not dispatch D-Bus calls or establish protected ownership.</summary>
-public sealed class LinuxWorkerUnitTests
+public sealed partial class LinuxWorkerUnitTests
 {
     [Fact]
     public void FixedArgumentsAndPolicyCannotAddCallerWorkOrWritablePaths()

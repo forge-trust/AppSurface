@@ -423,7 +423,8 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     {
         // The reserved startup has joined. Only a dispatched worker has a unit to observe.
         var reader = Volatile.Read(ref _dispatchAttempted) != 0
-            ? new RetainedUnitReader(_backend!, _recipe!, _owner)
+            ? new RetainedUnitReader(_backend!, _recipe!, _owner.RequireCleanup,
+                static async ct => await LinuxSystemdBackend.ConnectAsync(ct).ConfigureAwait(false))
             : null;
         bool settled;
         try
@@ -478,16 +479,20 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
     /// Borrows the starting connection. If it closes and loses its reference, authenticate the same
     /// unit once and own that replacement until after final sampling. A failed recovery stays rejected.
     /// </remarks>
-    private sealed class RetainedUnitReader(LinuxSystemdBackend original, LinuxWorkerUnit recipe,
-        LinuxOwnerActivation owner) : IDisposable
+    /// <param name="original">Borrowed starting connection. Its owner remains responsible for disposal.</param>
+    /// <param name="recipe">The worker selected at dispatch, including its original owner and command.</param>
+    /// <param name="requireCleanup">Checks the live owner and the original cleanup budget.</param>
+    /// <param name="connect">Opens a separately authenticated connection only after loss of the original.</param>
+    internal sealed class RetainedUnitReader(IWorkerUnitConnection original, LinuxWorkerUnit recipe,
+        Action<CancellationToken> requireCleanup, Func<CancellationToken, Task<IWorkerUnitConnection>> connect) : IDisposable
     {
-        private LinuxSystemdBackend? _recovery;
+        private IWorkerUnitConnection? _recovery;
         private bool _recoveryRejected;
 
         /// <summary>Reads the selected worker and requires job data under the original cleanup deadline.</summary>
         internal async Task<LinuxUnitProperties> ReadAsync(CancellationToken token)
         {
-            owner.RequireCleanup(token);
+            requireCleanup(token);
             if (_recoveryRejected) throw LinuxSystemdBackend.InvalidControl();
             if (_recovery is null && !original.IsClosed)
             {
@@ -504,7 +509,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
                     and not LinuxSystemdStartError.NoReply) throw LinuxSystemdBackend.InvalidControl();
                 try
                 {
-                    _recovery = await LinuxSystemdBackend.ConnectAsync(token).ConfigureAwait(false);
+                    _recovery = await connect(token).ConfigureAwait(false);
                     await _recovery.ReferenceWorkerAsync(recipe, token).ConfigureAwait(false);
                 }
                 catch
@@ -513,7 +518,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
                     throw;
                 }
             }
-            owner.RequireCleanup(token);
+            requireCleanup(token);
             return RequireJobData(await _recovery.ReadUnitAsync(recipe.Unit, token).ConfigureAwait(false));
         }
 

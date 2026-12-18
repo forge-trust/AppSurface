@@ -82,6 +82,48 @@ public sealed class SupervisionTeardownDeadlineTests
     }
 
     [Fact]
+    public void FutureOriginalTimestampFailsClosedAndCancelsPreBeginBorrowers()
+    {
+        var clock = new ManualClock();
+        var deadline = new SupervisionTeardownDeadline(clock);
+        var borrower = deadline.Cancellation;
+        var future = (clock.GetTimestamp() + TimeSpan.FromSeconds(1).Ticks, TimeSpan.FromSeconds(10));
+
+        Reject(() => deadline.Begin(future, TimeSpan.FromSeconds(5)));
+
+        Assert.True(deadline.IsStarted);
+        Assert.True(borrower.IsCancellationRequested);
+        Assert.Equal(0, clock.CreatedTimers);
+        Reject(() => { _ = deadline.Cancellation; });
+        Reject(() => deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5)));
+        Reject(deadline.Dispose);
+        deadline.Dispose();
+    }
+
+    [Fact]
+    public void CancellationCallbackCannotDisposeItsOwnSchedule()
+    {
+        var clock = new ManualClock();
+        using var deadline = new SupervisionTeardownDeadline(clock);
+        deadline.Begin(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5));
+        var token = deadline.Token;
+        var rejected = false;
+        using var callback = token.Register(() =>
+        {
+            Reject(deadline.Dispose);
+            rejected = true;
+        });
+
+        clock.Advance(TimeSpan.FromSeconds(5));
+
+        Assert.True(rejected);
+        Assert.True(token.IsCancellationRequested);
+        Assert.Equal(0, clock.DisposedTimers);
+        deadline.Dispose();
+        Assert.Equal(1, clock.DisposedTimers);
+    }
+
+    [Fact]
     public async Task DisposeJoinsAnExpiryNotificationBeforeClosingTheSource()
     {
         var clock = new ManualClock();

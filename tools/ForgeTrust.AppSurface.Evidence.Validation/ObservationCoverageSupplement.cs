@@ -667,11 +667,25 @@ internal static class ObservationCoverageSupplement
             throw new InvalidDataException($"{description} is empty or exceeds its size bound.");
         await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileBufferBytes,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
+        return await ReadStableLengthAsync(input, checked((int)length), description, read, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Rejects length changes between sampling, opening and consuming one replay input.</summary>
+    /// <param name="input">Borrowed stream at offset zero. The caller retains ownership.</param>
+    /// <param name="length">Size already checked against the role-specific file limit before opening.</param>
+    /// <param name="description">Fixed artifact label used in diagnostics.</param>
+    /// <param name="read">Reads or hashes exactly the sampled bytes, leaving the stream at EOF.</param>
+    /// <param name="cancellationToken">Original collection cancellation, also applied to the EOF probe.</param>
+    /// <remarks>Use after file and size validation. This check alone cannot establish content identity.</remarks>
+    internal static async Task<TResult> ReadStableLengthAsync<TResult>(Stream input, int length, string description,
+        Func<Stream, int, CancellationToken, Task<TResult>> read, CancellationToken cancellationToken)
+    {
         if (input.Length != length) throw new InvalidDataException($"{description} changed while it was opened.");
         TResult result;
         try
         {
-            result = await read(input, checked((int)length), cancellationToken).ConfigureAwait(false);
+            result = await read(input, length, cancellationToken).ConfigureAwait(false);
         }
         catch (EndOfStreamException error)
         {
