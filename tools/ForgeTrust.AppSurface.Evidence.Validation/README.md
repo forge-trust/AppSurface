@@ -473,7 +473,7 @@ The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github
 starts full-solution collection after changed-path planning, alongside the native security matrix and
 packed Durable consumers. Docs export starts independently. The existing `build` job waits for collection,
 packed consumers and every selected native lane before producing and verifying the final coverage manifest.
-The [coverage routing script](../../.github/scripts/coverage-plan-routing.ps1) publishes six boolean decisions
+The [coverage routing script](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/coverage-plan-routing.ps1) publishes six boolean decisions
 from `selection.json`. The `requires_coverage` output selects coverage. The `requires_solution_coverage` and
 `requires_scoped_coverage` outputs distinguish full-solution collection from scoped collection in the receiving
 job. The `requires_native_coverage` output selects the native matrix. The `use_v3_fanin` output governs capture
