@@ -60,9 +60,7 @@
     </Content>
   </ItemGroup>
 
-  <Target Name="ValidateTailwindBuildPaths"
-          BeforeTargets="RunTailwindBuild"
-          Condition="'$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)')">
+  <Target Name="ValidateTailwindBuildPaths">
     <PropertyGroup>
       <_TailwindInputPathFull>$([System.IO.Path]::GetFullPath('$(TailwindInputPath)', '$(MSBuildProjectDirectory)'))</_TailwindInputPathFull>
       <_TailwindOutputPathFull>$([System.IO.Path]::GetFullPath('$(TailwindOutputPath)', '$(MSBuildProjectDirectory)'))</_TailwindOutputPathFull>
@@ -78,8 +76,7 @@
   </Target>
 
   <Target Name="BuildTailwindSourceTaskAssembly"
-          BeforeTargets="RunTailwindBuild"
-          Condition="'$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)') AND '$(_TailwindIsSourceTreeImport)' == 'true' AND '$(_TailwindTaskAssembly)' == '$(_TailwindTaskAssemblySource)'">
+          Condition="'$(_TailwindIsSourceTreeImport)' == 'true' AND '$(_TailwindTaskAssembly)' == '$(_TailwindTaskAssemblySource)'">
     <MSBuild Projects="$(_TailwindTaskAssemblySourceProject)"
              Targets="BuildTailwindTaskFiles"
              Properties="Configuration=$(Configuration);TargetFramework=$(_TailwindTaskTargetFramework)">
@@ -93,7 +90,8 @@
   </Target>
 
   <Target Name="RunTailwindBuild" AfterTargets="ResolveProjectReferences" BeforeTargets="PrepareResources;Compile"
-          Condition="'$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)')"
+          DependsOnTargets="ValidateTailwindBuildPaths;BuildTailwindSourceTaskAssembly"
+          Condition="'$(NoBuild)' != 'true' AND '$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)')"
           Inputs="$(TailwindInputPath);$(_TailwindVersionFile);$(_TailwindReleaseManifest);@(_TailwindTemplates);@(_TailwindConfigs)"
           Outputs="$(TailwindOutputPath)">
     <PropertyGroup>

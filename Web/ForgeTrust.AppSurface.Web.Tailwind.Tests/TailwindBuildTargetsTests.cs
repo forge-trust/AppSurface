@@ -87,6 +87,13 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         var taskOutput = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Web.Tailwind.Tasks",
             "tailwind-source-proof", "ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll");
         Assert.True(File.Exists(taskOutput), $"The source task did not build to {taskOutput}.");
+
+        File.Delete(marker);
+        await RunSourceTaskCommandAsync(repository, [
+            "msbuild", sourceProject, "-nologo", "-nodeReuse:false", "-target:RunTailwindBuild",
+            "-property:Configuration=Release", "-property:NoBuild=true", layout, pivot]);
+
+        Assert.False(File.Exists(marker), "No-build packaging must reuse Tailwind output without running the task.");
     }
 
     private static async Task RunSourceTaskCommandAsync(string repository, string[] arguments)
