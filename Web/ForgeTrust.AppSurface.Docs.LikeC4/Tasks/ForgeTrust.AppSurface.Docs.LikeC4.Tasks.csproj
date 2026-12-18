@@ -9,7 +9,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Docs.Tests" />
-    <ProjectReference Include="../../../ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj" />
+    <Compile Include="../../../ForgeTrust.AppSurface.Core/PathUtils.Lexical.cs" Link="PathUtils.Lexical.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -28,7 +28,7 @@
   <Target Name="GetAppSurfaceDocsLikeC4TaskFiles" DependsOnTargets="GetTargetPath"
           Returns="@(_AppSurfaceDocsLikeC4TaskFiles)">
     <ItemGroup>
-      <_AppSurfaceDocsLikeC4TaskFiles Include="$(TargetPath);$(TargetDir)ForgeTrust.AppSurface.Core.dll;$(ProjectDepsFilePath)" />
+      <_AppSurfaceDocsLikeC4TaskFiles Include="$(TargetPath);$(ProjectDepsFilePath)" />
     </ItemGroup>
   </Target>
 </Project>

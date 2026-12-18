@@ -137,15 +137,28 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
         string code, string problem, string cause, string fix) =>
         new(null, [new(code, DocHarvestDiagnosticSeverity.Error, problem, cause, fix)]);
 
-    private static ViewerSnapshot ReadManifest(string manifestPath)
+    private static byte[] ReadManifestBytes(string manifestPath)
     {
         using var stream = new FileStream(manifestPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-        if (stream.Length > MaximumManifestBytes)
+        var length = stream.Length;
+        if (length > MaximumManifestBytes)
         {
             throw new InvalidDataException("The generated LikeC4 manifest exceeds its size limit.");
         }
 
-        var manifest = JsonSerializer.Deserialize<GeneratedManifest>(stream, ManifestJson);
+        var bytes = new byte[(int)length];
+        stream.ReadExactly(bytes);
+        if (stream.ReadByte() != -1)
+        {
+            throw new InvalidDataException("The generated LikeC4 manifest changed while it was being read.");
+        }
+
+        return bytes;
+    }
+
+    private static ViewerSnapshot ReadManifest(string manifestPath, byte[] bytes)
+    {
+        var manifest = JsonSerializer.Deserialize<GeneratedManifest>(bytes, ManifestJson);
         if (manifest?.SchemaVersion != ManifestSchemaVersion)
         {
             throw new IncompatibleManifestException("manifest_schema", "The manifest uses an unsupported schema version.");
@@ -213,18 +226,26 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
     {
         private readonly object _gate = new();
         private ViewerSnapshot? _snapshot;
-        private (DateTime LastWrite, long Length) _stamp;
+        private byte[]? _bytes;
 
+        /// <summary>
+        /// Reads the current bounded manifest and reuses the parsed snapshot when its bytes are unchanged.
+        /// </summary>
+        /// <remarks>
+        /// Reading through one file handle keeps an atomic replacement from mixing generations. File
+        /// timestamps and lengths can match across replacements, so the bytes identify the snapshot.
+        /// Failed reads or parsing leave the previous cached snapshot intact for a later retry.
+        /// </remarks>
         internal ViewerSnapshot Read()
         {
             lock (_gate)
             {
-                var file = new FileInfo(path);
-                var stamp = (file.LastWriteTimeUtc, file.Length);
-                if (_snapshot is null || _stamp != stamp)
+                var bytes = ReadManifestBytes(path);
+                if (_snapshot is null || _bytes is null || !bytes.AsSpan().SequenceEqual(_bytes))
                 {
-                    _snapshot = ReadManifest(path);
-                    _stamp = stamp;
+                    var snapshot = ReadManifest(path, bytes);
+                    _snapshot = snapshot;
+                    _bytes = bytes;
                 }
 
                 return _snapshot;

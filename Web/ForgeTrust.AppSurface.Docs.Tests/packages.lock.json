@@ -445,10 +445,7 @@
         }
       },
       "forgetrust.appsurface.docs.likec4.tasks": {
-        "type": "Project",
-        "dependencies": {
-          "ForgeTrust.AppSurface.Core": "[0.1.0, )"
-        }
+        "type": "Project"
       },
       "forgetrust.appsurface.docs.standalone": {
         "type": "Project",

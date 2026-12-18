@@ -1,5 +1,7 @@
+extern alias LikeC4Tasks;
+
 using FakeItEasy;
-using ForgeTrust.AppSurface.Docs.LikeC4.Tasks;
+using BuildAppSurfaceDocsLikeC4Task = LikeC4Tasks::ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task;
 using Microsoft.Build.Framework;
 using TaskItem = Microsoft.Build.Utilities.TaskItem;
 

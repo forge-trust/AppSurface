@@ -235,6 +235,79 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         Assert.True(process.Disposed);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartAndReadHandoffAsync_PreservesStartupFailureWhenCleanupFails(bool loggingFails)
+    {
+        var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+        var cleanupFailure = new InvalidOperationException("stop failed");
+        var process = new FakeHandoffProcess(path) { HasExited = true, DisposeException = cleanupFailure };
+        var logger = new RecordingLogger { ThrowOnLog = loggingFails };
+        var launcher = new FakeHandoffLauncher(process, logger: logger);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            launcher.StartAndReadHandoffAsync(
+                CreateRequest(CreateHostArgs([], null), "Production", "preview"),
+                CancellationToken.None));
+
+        Assert.Contains("exited before it wrote", failure.Message, StringComparison.Ordinal);
+        Assert.True(process.Disposed);
+        var warning = Assert.Single(logger.Entries);
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.Same(cleanupFailure, warning.Exception);
+        Assert.Contains("dispose", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StartAndReadHandoffAsync_PreservesCallerCancellationWhenCleanupFails()
+    {
+        var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+        await WritePreviewReceiptAsync(path);
+        using var cancellation = new CancellationTokenSource();
+        var process = new FakeHandoffProcess(path)
+        {
+            OnReadRunId = cancellation.Cancel,
+            DisposeException = new InvalidOperationException("stop failed")
+        };
+        var launcher = new FakeHandoffLauncher(process);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            launcher.StartAndReadHandoffAsync(
+                CreateRequest(CreateHostArgs([], null), "Production", "preview"),
+                cancellation.Token));
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.True(process.Disposed);
+    }
+
+    [Fact]
+    public async Task StartAndReadHandoffAsync_PreservesStartupTimeoutWhenCleanupFails()
+    {
+        var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+        var process = new FakeHandoffProcess(path) { DisposeException = new InvalidOperationException("stop failed") };
+        var launcher = new FakeHandoffLauncher(process, async token =>
+        {
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Return the started process after the startup budget expires.
+            }
+        });
+
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() =>
+            launcher.StartAndReadHandoffAsync(
+                CreateRequest(CreateHostArgs([], TimeSpan.FromMilliseconds(100)), "Production", "preview"),
+                CancellationToken.None));
+
+        Assert.Contains("private Docs handoff", failure.Message, StringComparison.Ordinal);
+        Assert.IsAssignableFrom<OperationCanceledException>(failure.InnerException);
+        Assert.True(process.Disposed);
+    }
+
     [Fact]
     public async Task StartAndReadHandoffAsync_ObservesCancellationDuringReceiptValidation()
     {
@@ -429,8 +502,11 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
 
     private sealed class FakeHandoffLauncher(
         FakeHandoffProcess process,
-        Func<CancellationToken, Task>? onStart = null) : IAppSurfaceDocsProjectHostLauncher
+        Func<CancellationToken, Task>? onStart = null,
+        ILogger? logger = null) : IAppSurfaceDocsProjectHostLauncher
     {
+        public ILogger? Logger => logger;
+
         public async Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
             AppSurfaceDocsProjectHandoffRequest request,
             CancellationToken cancellationToken)
@@ -460,13 +536,38 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
 
         public bool HasExited { get; init; }
         public bool Disposed { get; private set; }
+        public Exception? DisposeException { get; init; }
 
         public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
         public ValueTask DisposeAsync()
         {
             Disposed = true;
-            return ValueTask.CompletedTask;
+            return DisposeException is { } exception ? ValueTask.FromException(exception) : ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class RecordingLogger : ILogger
+    {
+        public List<(LogLevel Level, Exception? Exception, string Message)> Entries { get; } = [];
+        public bool ThrowOnLog { get; init; }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Entries.Add((logLevel, exception, formatter(state, exception)));
+            if (ThrowOnLog)
+            {
+                throw new InvalidOperationException("logging failed");
+            }
         }
     }
 

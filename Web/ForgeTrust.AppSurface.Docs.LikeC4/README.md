@@ -52,13 +52,17 @@ appsurface docs preview --project ./DocsHost/DocsHost.csproj
 appsurface docs export --project ./DocsHost/DocsHost.csproj --output ./dist/docs --strict
 ```
 
+The MSBuild task is packaged with its task assembly and dependency manifest. Its path validation uses the shared lexical path utility compiled into the task.
+
 The build host needs Node.js 22.23.3 or newer and compatible npm. The first configured build restores the locked JavaScript dependencies. To prepare a cache for offline builds, run the same build once while connected and keep the prepared cache on a compatible build host. A cache from an incompatible platform or toolchain needs to be prepared again. The deployed host and static archive use generated assets.
 
 Use `AppSurfaceDocsLikeC4ToolchainCacheRoot` to select a durable cache on the build host. Concurrent builds on that host can share it. The default uses the platform cache location for the build user. `AppSurfaceDocsLikeC4NodePath` selects Node.js, and `AppSurfaceDocsLikeC4NpmPath` selects an npm executable or `npm-cli.js`. Relative npm paths containing a directory separator resolve from the consuming project directory. Bare executable and Windows shim names use PATH. A JavaScript filename such as `npm-cli.js` resolves from the consuming project directory. On Windows the standard npm launcher resolves to the JavaScript entry in its npm installation. Use `AppSurfaceDocsLikeC4Enabled=false` to skip generation for a project configuration that does not need diagrams.
 
 The generator holds SQLite write transactions in the Node process for the toolchain cache key and the output root. Keep both roots on host-local storage with working SQLite file locks. The persistent lock database files must remain in place while builds run. A paused generator retains its locks, and the operating system releases them when that process exits. Node 22 may emit an experimental SQLite warning.
 
-Each build registers its immutable generation and manifest snapshot. The output root's manifest.json points to the latest completed generation. Finish builds using the older directory-lock implementation before sharing the same roots with this version.
+Each build registers its immutable generation and manifest snapshot. The output root's manifest.json points to the latest completed generation. The generation contains the manifest and declared viewer assets. Compiler modules and temporary files remain in the staging workspace and are removed after generation. Earlier generations remain available to readers that already received their viewer IDs. Finish builds using the older directory-lock implementation before sharing the same roots with this version.
+
+Live Docs reads the bounded manifest contents when resolving a fence and reuses the parsed snapshot while those contents remain identical. A replacement with the same file size and timestamp is detected. Previously issued viewer IDs continue to resolve to their original assets while those files remain available.
 
 After upgrading the LikeC4 package, rebuild the consuming project. Live Docs requires an exact match between the module's package version and the version that produced the assets. Exact release archives keep their own bundled viewer. Published pages bind the viewer's script integrity and content security policy to that archive's verified digest.
 

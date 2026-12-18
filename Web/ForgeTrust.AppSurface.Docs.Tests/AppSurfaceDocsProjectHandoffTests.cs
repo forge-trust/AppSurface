@@ -8,7 +8,10 @@ using ForgeTrust.AppSurface.Docs.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.Extensions.Configuration;
@@ -190,6 +193,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             instances.GetSection("Broken"),
             new AppSurfaceDocsInstanceDeclaration.HarvestTestInputs([new FailedHandoffHarvester()]));
         builder.Services.AddAppSurfaceDocsProjectExportHandoff();
+        builder.Services.AddSingleton(CreateServer("http://127.0.0.1:5010"));
 
         await using var app = builder.Build();
         var endpoints = (IEndpointRouteBuilder)app;
@@ -231,6 +235,90 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
 
         Assert.True(handoff.ExecuteTask!.IsCompletedSuccessfully);
         Assert.False(File.Exists(destination));
+    }
+
+    [Theory]
+    [InlineData("preview", "http://127.0.0.1:5010", null, true)]
+    [InlineData("export", "https://[::1]:5011", null, true)]
+    [InlineData("preview", null, null, false)]
+    [InlineData("export", "http://127.0.0.1:5010", "http://0.0.0.0:5011", false)]
+    [InlineData("preview", "http://127.0.0.1:5010", "http://[::1]:5011", false)]
+    [InlineData("preview", "http://0.0.0.0:5010", null, false)]
+    [InlineData("export", "http://192.0.2.1:5010", null, false)]
+    [InlineData("preview", "http://127.0.0.1:0", null, false)]
+    [InlineData("export", "not-an-address", null, false)]
+    public async Task StartedAsync_PrivateHandoffRequiresOneBoundLoopbackAddress(
+        string mode,
+        string? firstAddress,
+        string? secondAddress,
+        bool shouldPublish)
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration(mode, destination);
+        var addresses = new[] { firstAddress, secondAddress }.OfType<string>().ToArray();
+        await using var services = BuildDocsServices(configuration, serverAddresses: addresses);
+
+        var error = await Record.ExceptionAsync(() => RunAfterApplicationStartedAsync(configuration, services));
+
+        if (shouldPublish)
+        {
+            Assert.Null(error);
+            Assert.True(File.Exists(destination));
+        }
+        else
+        {
+            var failure = Assert.IsType<InvalidOperationException>(error);
+            Assert.Contains("bound", failure.Message, StringComparison.Ordinal);
+            Assert.False(File.Exists(destination));
+        }
+    }
+
+    [Fact]
+    public async Task StartedAsync_WithoutServerAddressesFeature_ShouldFailClosed()
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration("preview", destination);
+        var services = new ServiceCollection();
+        var server = A.Fake<IServer>();
+        A.CallTo(() => server.Features).Returns(new FeatureCollection());
+        services.AddSingleton(server);
+        using var provider = services.BuildServiceProvider();
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RunAfterApplicationStartedAsync(configuration, provider));
+
+        Assert.Contains("exactly one bound server address", failure.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(destination));
+    }
+
+    [Theory]
+    [InlineData("preview")]
+    [InlineData("export")]
+    public async Task StartedAsync_WithMultipleActualListeners_ShouldRejectThePrivateHandoff(string mode)
+    {
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        var configuration = CreateConfiguration(mode, destination);
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
+        {
+            ContentRootPath = _root,
+            EnvironmentName = Environments.Development
+        });
+        builder.WebHost.UseUrls("http://127.0.0.1:0", "http://127.0.0.1:0");
+        await using var app = builder.Build();
+        await app.StartAsync();
+
+        var addresses = app.Services.GetRequiredService<IServer>()
+            .Features.Get<IServerAddressesFeature>()!.Addresses;
+        Assert.Equal(2, addresses.Count);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RunAfterApplicationStartedAsync(configuration, app.Services));
+
+        Assert.Contains("exactly one bound server address", failure.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(destination));
+        await app.StopAsync();
     }
 
     [Fact]
@@ -719,7 +807,8 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         IReadOnlyList<Endpoint>? endpoints = null,
         bool restrictiveFallback = false,
         IReadOnlyList<IDocHarvester>? harvesters = null,
-        bool registerInHandoffRegistry = true)
+        bool registerInHandoffRegistry = true,
+        IReadOnlyList<string>? serverAddresses = null)
     {
         Directory.CreateDirectory(SourceRoot);
         var services = new ServiceCollection();
@@ -736,6 +825,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         services.AddSingleton(configuration);
         services.AddSingleton<IHostEnvironment>(environment);
         services.AddSingleton<IWebHostEnvironment>(environment);
+        services.AddSingleton(CreateServer((serverAddresses ?? ["http://127.0.0.1:5010"]).ToArray()));
         services.AddLogging();
         if (fenceProvider is not null)
         {
@@ -779,6 +869,17 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         }
 
         return serviceProvider;
+    }
+
+    private static IServer CreateServer(params string[] addresses)
+    {
+        var addressFeature = A.Fake<IServerAddressesFeature>();
+        A.CallTo(() => addressFeature.Addresses).Returns(addresses.ToList());
+        var features = new FeatureCollection();
+        features.Set(addressFeature);
+        var server = A.Fake<IServer>();
+        A.CallTo(() => server.Features).Returns(features);
+        return server;
     }
 
     private static IEndpointRouteBuilder CreateEndpointRouteBuilder(IReadOnlyList<Endpoint> endpoints)

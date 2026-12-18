@@ -12,6 +12,12 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
 {
     private readonly CancellationTokenSource _cancellation = new();
 
+    /// <summary>Gets the maximum time allowed for the generator process.</summary>
+    /// <remarks>
+    /// Defaults to 30 minutes. Tests can initialize a shorter deadline to exercise timeout handling.
+    /// The process tree is terminated when the limit expires. Use <see cref="Timeout.InfiniteTimeSpan"/>
+    /// to disable the deadline.
+    /// </remarks>
     internal TimeSpan GenerationTimeout { get; init; } = TimeSpan.FromMinutes(30);
 
     /// <summary>Gets or sets the consuming project's directory.</summary>

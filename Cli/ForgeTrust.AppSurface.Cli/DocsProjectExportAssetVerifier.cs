@@ -8,8 +8,7 @@ namespace ForgeTrust.AppSurface.Cli;
 
 internal static class AppSurfaceDocsProjectExportAssetVerifier
 {
-    private const string ViewerRouteSegment = "/" + DocFenceModule.RouteSegment + "/";
-
+    /// <summary>Verifies that a project-backed export contains exactly the fence modules from its pinned snapshot.</summary>
     internal static async Task VerifyAsync(
         ExportContext context,
         IReadOnlyList<AppSurfaceDocsProjectHandoffAsset> assets,
@@ -19,14 +18,14 @@ internal static class AppSurfaceDocsProjectExportAssetVerifier
         var expectedRoutes = assets.Select(asset => asset.RoutePath).ToHashSet(StringComparer.Ordinal);
         foreach (var reference in context.References)
         {
-            RejectUninventoriedViewer(reference.Path, expectedRoutes);
+            RejectUninventoriedFenceModule(reference.Path, expectedRoutes);
         }
 
         foreach (var path in ReleaseArchiveManifestWriter.EnumerateArchiveFiles(context.OutputPath, cancellationToken))
         {
             var relativeRoute = "/" + Path.GetRelativePath(context.OutputPath, path)
                 .Replace(Path.DirectorySeparatorChar, '/');
-            RejectUninventoriedViewer(relativeRoute, expectedRoutes);
+            RejectUninventoriedFenceModule(relativeRoute, expectedRoutes);
         }
 
         foreach (var asset in assets)
@@ -34,7 +33,7 @@ internal static class AppSurfaceDocsProjectExportAssetVerifier
             cancellationToken.ThrowIfCancellationRequested();
             var path = PathUtils.PathUnder(context.OutputPath, asset.RoutePath.TrimStart('/').Split('/'));
             ExportOutputPathGuards.ValidateWritableArtifactPath(
-                context.OutputPath, path, "Docs viewer module", asset.RoutePath, "docs-viewer-verify");
+                context.OutputPath, path, "Docs fence module", asset.RoutePath, "docs-viewer-verify");
 
             try
             {
@@ -57,24 +56,23 @@ internal static class AppSurfaceDocsProjectExportAssetVerifier
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 throw new InvalidOperationException(
-                    $"The Docs export could not read the required viewer at '{asset.RoutePath}'. "
-                    + "Rebuild the consuming project and export again with its complete viewer output.",
+                    $"The Docs export could not read the required fence module at '{asset.RoutePath}'. "
+                    + "Rebuild the consuming project and export again with its complete module output.",
                     exception);
             }
 
             throw new InvalidOperationException(
-                $"The exported viewer at '{asset.RoutePath}' differs from the selected Docs snapshot. "
+                $"The exported fence module at '{asset.RoutePath}' differs from the selected Docs snapshot. "
                 + "Run export again with the project output from one completed build.");
         }
     }
 
-    private static void RejectUninventoriedViewer(string route, HashSet<string> expectedRoutes)
+    private static void RejectUninventoriedFenceModule(string route, HashSet<string> expectedRoutes)
     {
-        if (route.Contains(ViewerRouteSegment, StringComparison.OrdinalIgnoreCase)
-            && !expectedRoutes.Contains(route))
+        if (DocFenceArchiveModule.IsModulePath(route) && !expectedRoutes.Contains(route))
         {
             throw new InvalidOperationException(
-                $"The export contains a viewer at '{route}' outside the selected Docs snapshot. "
+                $"The export contains a fence module at '{route}' outside the selected Docs snapshot. "
                 + "Export to a clean output directory from one completed project build.");
         }
     }

@@ -75,15 +75,16 @@ public sealed class DocsProjectExportAssetVerifierTests : IDisposable
         Assert.Contains("clean output directory", error.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task AcceptsRegularCrawledAssetsForADocsInstanceWithoutViewers()
+    [Theory]
+    [InlineData("/product/docs/theme.css")]
+    [InlineData("/product/assets/_fence-assets/theme.css")]
+    public async Task AcceptsRegularCrawledAssetsForADocsInstanceWithoutViewers(string route)
     {
-        const string allowed = "/product/docs/theme.css";
         var context = Export();
         context.References.Add(new ExportReference(
             "/product/docs", ExportReferenceKind.LinkHref, ExportReferenceRole.StaticAsset,
-            allowed, allowed, allowed, "", ""));
-        var path = TestPathUtils.PathUnder(_root.FullName, "product", "docs", "theme.css");
+            route, route, route, "", ""));
+        var path = TestPathUtils.PathUnder(_root.FullName, route.TrimStart('/').Split('/'));
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await File.WriteAllTextAsync(path, "body { color: black; }");
 

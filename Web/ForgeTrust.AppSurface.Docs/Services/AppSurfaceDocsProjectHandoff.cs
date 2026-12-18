@@ -5,6 +5,8 @@ using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
@@ -27,7 +29,8 @@ public static class AppSurfaceDocsProjectHandoffServiceCollectionExtensions
     /// instance. Preview receipts contain the configured live Docs root. Export receipts additionally pin route,
     /// concept, health, and mounted module asset metadata. Export admission checks every matchable Docs reader and
     /// generated-asset endpoint. Explicit anonymous metadata permits an endpoint, while any effective host policy
-    /// causes admission to fail closed without changing live endpoint authorization.
+    /// causes admission to fail closed without changing live endpoint authorization. Both modes require exactly one
+    /// bound HTTP or HTTPS loopback address from the host's server after application startup.
     /// </remarks>
     public static IServiceCollection AddAppSurfaceDocsProjectExportHandoff(this IServiceCollection services)
     {
@@ -115,6 +118,7 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         var destination = ResolvePrivateDestination(
             _configuration[PathConfigurationKey],
             _configuration[RunIdConfigurationKey]);
+        ValidatePrivateListeningAddress();
         var runtime = _services.GetRequiredService<AppSurfaceDocsInstanceRegistry>()
             .GetRequiredRuntime(_configuration[InstanceConfigurationKey]);
 
@@ -168,6 +172,30 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         }
 
         await WriteAtomicallyAsync(destination.Path, document, cancellationToken);
+    }
+
+    private void ValidatePrivateListeningAddress()
+    {
+        // The server feature contains the complete set of bound addresses after startup.
+        var addresses = _services.GetService<IServer>()?.Features.Get<IServerAddressesFeature>()?.Addresses.ToArray();
+        if (addresses is null || addresses.Length != 1)
+        {
+            throw new InvalidOperationException(
+                "The private Docs project handoff requires exactly one bound server address.");
+        }
+
+        if (!Uri.TryCreate(addresses[0], UriKind.Absolute, out var address)
+            || address.Scheme is not ("http" or "https")
+            || !address.IsLoopback
+            || address.Port == 0
+            || address.UserInfo.Length != 0
+            || address.AbsolutePath != "/"
+            || address.Query.Length != 0
+            || address.Fragment.Length != 0)
+        {
+            throw new InvalidOperationException(
+                "The private Docs project handoff requires a bound HTTP or HTTPS loopback address.");
+        }
     }
 
     private async Task WaitForApplicationStartedAsync(CancellationToken cancellationToken)

@@ -203,40 +203,25 @@ print(verify_generated_output(*arguments))
 PY
 }
 
+verify_restore_graph() {
+  python3 -B - "$repository_root/scripts" "$assets_file_path" "$package_version" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv.pop(1))
+from verify_docs_likec4_package_consumer import verify_restore_graph
+
+verify_restore_graph(*sys.argv[1:])
+PY
+}
+
 dotnet restore "$consumer_project_path" \
   --configfile "$nuget_config_path" \
   --force-evaluate
+verify_restore_graph
 dotnet restore "$consumer_project_path" \
   --configfile "$nuget_config_path" \
   --locked-mode
-python3 - "$assets_file_path" "$package_version" <<'PY'
-import json
-import sys
-
-assets_path, expected_version = sys.argv[1:]
-expected = {
-    "forgetrust.appsurface.docs": "ForgeTrust.AppSurface.Docs",
-    "forgetrust.appsurface.docs.likec4": "ForgeTrust.AppSurface.Docs.LikeC4",
-}
-with open(assets_path, encoding="utf-8") as source:
-    assets = json.load(source)
-libraries = assets.get("libraries", {})
-for normalized_id, package_id in expected.items():
-    matches = [
-        name for name, metadata in libraries.items()
-        if name.lower().startswith(normalized_id + "/") and metadata.get("type") == "package"
-    ]
-    if matches != [f"{package_id}/{expected_version}"]:
-        raise SystemExit(
-            f"Expected exactly {package_id}/{expected_version} from the packed feed, found {matches}"
-        )
-project_references = [
-    name for name, metadata in libraries.items()
-    if metadata.get("type") == "project" and name.lower().startswith("forgetrust.appsurface")
-]
-if project_references:
-    raise SystemExit(f"The package consumer unexpectedly resolved AppSurface project references: {project_references}")
-PY
+verify_restore_graph
 
 dotnet build "$consumer_project_path" \
   --configuration Release \
@@ -317,25 +302,14 @@ static_export_receipt="$(verify_static_export "$static_export_directory" "$stati
 
 python3 -B - "$repository_root/scripts" "$assets_file_path" "$package_version" "$docs_package" "$likec4_package" "$cli_package" "$report_path" "$work_directory/appsurface-version.txt" "$normal_generation_receipt" "$explicit_generation_receipt" "$toolchain_ready_marker" "$static_export_receipt" <<'PY'
 import hashlib
-import json
 import os
 import sys
 
 sys.path.insert(0, sys.argv.pop(1))
-from verify_docs_likec4_package_consumer import verify_cli_display_version
+from verify_docs_likec4_package_consumer import verify_cli_display_version, verify_restore_graph
 
 assets_path, version, docs_path, likec4_path, cli_path, report_path, cli_version_path, normal_receipt, explicit_receipt, toolchain_marker, static_receipt = sys.argv[1:]
-with open(assets_path, encoding="utf-8") as source:
-    assets = json.load(source)
-libraries = assets.get("libraries", {})
-expected = ("ForgeTrust.AppSurface.Docs", "ForgeTrust.AppSurface.Docs.LikeC4")
-resolved = sorted(
-    identity for identity, metadata in libraries.items()
-    if metadata.get("type") == "package" and identity.split("/", 1)[0] in expected
-)
-expected_resolved = sorted(f"{package_id}/{version}" for package_id in expected)
-if resolved != expected_resolved:
-    raise SystemExit(f"Final restore graph does not match candidate package versions: {resolved}")
+expected_resolved = verify_restore_graph(assets_path, version)
 
 def sha512(path):
     digest = hashlib.sha512()

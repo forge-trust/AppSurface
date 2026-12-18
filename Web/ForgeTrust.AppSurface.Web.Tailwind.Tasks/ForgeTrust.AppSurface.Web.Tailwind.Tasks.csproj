@@ -30,4 +30,11 @@
       <Private>false</Private>
     </Reference>
   </ItemGroup>
+
+  <!-- Source-tree imports need the built files from this project's evaluated output layout. -->
+  <Target Name="BuildTailwindTaskFiles" DependsOnTargets="Build" Returns="@(_TailwindBuiltTaskFiles)">
+    <ItemGroup>
+      <_TailwindBuiltTaskFiles Include="$(TargetDir)*.dll;$(ProjectDepsFilePath)" />
+    </ItemGroup>
+  </Target>
 </Project>

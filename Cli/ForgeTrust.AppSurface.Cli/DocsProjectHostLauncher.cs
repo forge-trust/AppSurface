@@ -9,6 +9,9 @@ namespace ForgeTrust.AppSurface.Cli;
 
 internal interface IAppSurfaceDocsProjectHostLauncher
 {
+    /// <summary>Gets the logger for secondary startup cleanup failures, when available.</summary>
+    ILogger? Logger => null;
+
     /// <summary>Starts a consuming project for the requested private Docs handoff.</summary>
     /// <remarks>
     /// Implementations require a preview or export handoff mode and return only after the consuming process has
@@ -108,9 +111,9 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
     /// Use this operation for project-backed preview and export. It skips the HTTP readiness probe because the private
     /// handoff is the readiness signal, and it measures <see cref="AppSurfaceDocsHostArgs.StartupTimeout"/> from before
     /// launch through receipt validation. On success, the returned session owns the process and must be disposed by the
-    /// caller. On an invalid receipt, timeout, or cancellation, this operation disposes the child before rethrowing so a
-    /// process cannot outlive a failed handoff. The launcher and receipt reader use the same typed strict-harvest
-    /// option from the request's host arguments.
+    /// caller. On an invalid receipt, timeout, or cancellation, this operation attempts to dispose the child before
+    /// rethrowing the original failure. Cleanup failures are logged when possible. The launcher and receipt reader use
+    /// the same typed strict-harvest option from the request's host arguments.
     /// </remarks>
     /// <param name="launcher">The existing project-launch seam used to publish and start the selected project.</param>
     /// <param name="request">The launch environment, handoff mode, host arguments, and strictness settings.</param>
@@ -161,7 +164,23 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
                            && !cancellationToken.IsCancellationRequested;
             if (process is not null)
             {
-                await process.DisposeAsync();
+                try
+                {
+                    await process.DisposeAsync();
+                }
+                catch (Exception cleanupException)
+                {
+                    try
+                    {
+                        launcher.Logger?.LogWarning(
+                            cleanupException,
+                            "Could not dispose the Docs project host after startup failed.");
+                    }
+                    catch (Exception)
+                    {
+                        // Logging must not replace the original startup failure either.
+                    }
+                }
             }
 
             if (timedOut && budget is { } expiredBudget)
@@ -198,6 +217,9 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
     private const string DotNetEnvironment = "DOTNET_ENVIRONMENT";
     private readonly ExportSourceResolver _sourceResolver;
     private readonly ILogger _logger;
+
+    /// <inheritdoc />
+    ILogger IAppSurfaceDocsProjectHostLauncher.Logger => _logger;
 
     internal AppSurfaceDocsProjectHostLauncher(ExportSourceResolver sourceResolver, ILogger logger)
     {

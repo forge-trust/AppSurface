@@ -145,6 +145,34 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
             .GetAssetAsync(DefaultInstance, "old-viewer", new CancellationToken(true)).AsTask());
     }
 
+    [Fact]
+    public async Task ReloadsAnEqualLengthManifestWithTheSameTimestampAndRetainsIssuedAssets()
+    {
+        var path = WriteManifest("public", "old-viewer", "export const source = 'old';");
+        var replacement = WriteManifest("replacement", "new-viewer", "export const source = 'new';");
+        var directory = Path.GetDirectoryName(path)!;
+        File.Copy(
+            TestPathUtils.PathUnder(Path.GetDirectoryName(replacement)!, "new-viewer.js"),
+            TestPathUtils.PathUnder(directory, "new-viewer.js"));
+
+        using var services = CreateDefaultServices(path);
+        var provider = services.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
+        Assert.Equal("old-viewer", Render(provider).Viewer?.AssetId);
+
+        var timestamp = File.GetLastWriteTimeUtc(path);
+        var length = new FileInfo(path).Length;
+        File.SetLastWriteTimeUtc(replacement, timestamp);
+        File.Move(replacement, path, overwrite: true);
+        Assert.Equal(length, new FileInfo(path).Length);
+        Assert.Equal(timestamp, File.GetLastWriteTimeUtc(path));
+
+        Assert.Equal("new-viewer", Render(provider).Viewer?.AssetId);
+        var previous = await provider.GetAssetAsync(DefaultInstance, "old-viewer", CancellationToken.None);
+        Assert.NotNull(previous);
+        using var reader = new StreamReader(previous.Content);
+        Assert.Equal("export const source = 'old';", await reader.ReadToEndAsync());
+    }
+
     private static ServiceProvider CreateDefaultServices(string manifestPath)
     {
         var services = new ServiceCollection();

@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Xml.Linq;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Web.Tailwind.Internal;
 using TailwindBuildTask = TailwindTasks::ForgeTrust.AppSurface.Web.Tailwind.Tasks.RunTailwindBuildTask;
 
@@ -50,6 +52,52 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         Assert.Contains("TailwindReleaseManifestPath=\"$(_TailwindReleaseManifest)\"", targets, StringComparison.Ordinal);
         Assert.Contains("$(_TailwindVersionFile);$(_TailwindReleaseManifest)", targets, StringComparison.Ordinal);
         Assert.DoesNotContain("TailwindRuntimeBinaryResolutionEnabled", targets, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SourceTargets_LoadTheTailwindTaskFromIsolatedBuildOutputs()
+    {
+        SkipWhenWindows();
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var taskProject = TestPathUtils.PathUnder(
+            repository, "Web", "ForgeTrust.AppSurface.Web.Tailwind.Tasks", "ForgeTrust.AppSurface.Web.Tailwind.Tasks.csproj");
+        var sourceProject = TestPathUtils.PathUnder(_tempRoot, "TailwindConsumer.csproj");
+        var input = TestPathUtils.PathUnder(_tempRoot, "wwwroot", "css", "app.css");
+        var marker = TestPathUtils.PathUnder(_tempRoot, "tailwind-invoked.txt");
+        var cli = await CreateExecutableStubAsync(_tempRoot, marker, exitCode: 0);
+        Directory.CreateDirectory(Path.GetDirectoryName(input)!);
+        await File.WriteAllTextAsync(input, "@import \"tailwindcss\";");
+        new XDocument(new XElement("Project",
+            new XAttribute("Sdk", "Microsoft.NET.Sdk"),
+            new XElement("PropertyGroup",
+                new XElement("TargetFramework", "net10.0"),
+                new XElement("TailwindCliPath", cli)),
+            new XElement("Import", new XAttribute("Project", GetTailwindTargetsPath()))))
+            .Save(sourceProject);
+
+        var artifactsPath = TestPathUtils.PathUnder(_tempRoot, "isolated-artifacts");
+        var layout = $"-property:ArtifactsPath={artifactsPath}";
+        const string pivot = "-property:ArtifactsPivots=tailwind-source-proof";
+        await RunSourceTaskCommandAsync(repository, ["restore", taskProject, "--locked-mode", layout, pivot]);
+        await RunSourceTaskCommandAsync(repository, [
+            "msbuild", sourceProject, "-nologo", "-nodeReuse:false", "-target:RunTailwindBuild",
+            "-property:Configuration=Release", layout, pivot]);
+
+        Assert.True(File.Exists(marker), "The source-built MSBuild task did not run the supplied Tailwind CLI.");
+        var taskOutput = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Web.Tailwind.Tasks",
+            "tailwind-source-proof", "ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll");
+        Assert.True(File.Exists(taskOutput), $"The source task did not build to {taskOutput}.");
+    }
+
+    private static async Task RunSourceTaskCommandAsync(string repository, string[] arguments)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var result = await Cli.Wrap("dotnet")
+            .WithWorkingDirectory(repository)
+            .WithArguments(arguments)
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(timeout.Token);
+        Assert.True(result.ExitCode == 0, $"dotnet exited with {result.ExitCode}.{Environment.NewLine}{result.StandardOutput}{Environment.NewLine}{result.StandardError}");
     }
 
     [Theory]

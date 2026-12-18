@@ -39,7 +39,7 @@
     <ProjectReference Include="..\ForgeTrust.AppSurface.Docs\ForgeTrust.AppSurface.Docs.csproj" />
     <ProjectReference Include="..\ForgeTrust.AppSurface.Docs.Standalone\ForgeTrust.AppSurface.Docs.Standalone.csproj" />
     <ProjectReference Include="../ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj" />
-    <ProjectReference Include="../ForgeTrust.AppSurface.Docs.LikeC4/Tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.csproj" />
+    <ProjectReference Include="../ForgeTrust.AppSurface.Docs.LikeC4/Tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.csproj" Aliases="LikeC4Tasks" />
   </ItemGroup>
 
   <ItemGroup>

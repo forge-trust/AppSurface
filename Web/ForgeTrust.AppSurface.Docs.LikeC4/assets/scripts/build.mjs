@@ -444,9 +444,10 @@ function isHash(value) {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 }
 
-async function currentManifestIsValid(manifestPath, request, inputHash, toolchainHash) {
+async function readValidatedManifest(manifestPath, request, inputHash, toolchainHash) {
   try {
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+    const contents = await readFile(manifestPath)
+    const manifest = JSON.parse(contents.toString('utf8'))
     if (manifest.schemaVersion !== manifestSchemaVersion
       || manifest.packageId !== 'ForgeTrust.AppSurface.Docs.LikeC4'
       || manifest.packageVersion !== request.packageVersion
@@ -460,7 +461,7 @@ async function currentManifestIsValid(manifestPath, request, inputHash, toolchai
       || manifest.projects.length !== request.projects.length
       || !Array.isArray(manifest.files)
       || manifest.files.length !== 1) {
-      return false
+      return null
     }
 
     const file = manifest.files[0]
@@ -469,7 +470,7 @@ async function currentManifestIsValid(manifestPath, request, inputHash, toolchai
       || !isHash(file.sha256)
       || !Number.isSafeInteger(file.size)
       || file.size < 1) {
-      return false
+      return null
     }
 
     const requestedProjectNames = new Set(request.projects.map(project => project.name))
@@ -478,7 +479,7 @@ async function currentManifestIsValid(manifestPath, request, inputHash, toolchai
         || project.assetId !== file.assetId
         || !Array.isArray(project.views)
         || project.views.length === 0) {
-        return false
+        return null
       }
 
       const viewIds = new Set()
@@ -486,7 +487,7 @@ async function currentManifestIsValid(manifestPath, request, inputHash, toolchai
         if (!view || typeof view.id !== 'string' || view.id.trim() === ''
           || !supportedViewTypes.has(view.type)
           || viewIds.has(view.id)) {
-          return false
+          return null
         }
         viewIds.add(view.id)
       }
@@ -494,9 +495,10 @@ async function currentManifestIsValid(manifestPath, request, inputHash, toolchai
 
     const generationRoot = path.join(path.dirname(manifestPath), manifest.generationDirectory)
     const assetBytes = await readFile(path.resolve(generationRoot, file.path))
-    return assetBytes.length === file.size && sha256(assetBytes) === file.sha256
+    if (assetBytes.length !== file.size || sha256(assetBytes) !== file.sha256) return null
+    return { manifest, contents }
   } catch {
-    return false
+    return null
   }
 }
 
@@ -579,16 +581,39 @@ async function writeViewerEntry(stagingDirectory, projects, generationVersion) {
   return entryPath
 }
 
-// A reusable generation must already contain the exact immutable manifest.
-async function readMatchingManifestSnapshot(outputRoot, manifestPath) {
-  const contents = await readFile(manifestPath, 'utf8')
-  const manifest = JSON.parse(contents)
+// Compare the snapshot with the same manifest bytes that were validated.
+async function hasMatchingManifestSnapshot(outputRoot, { manifest, contents }) {
   const snapshotPath = path.join(outputRoot, manifest.generationDirectory, 'manifest.json')
   try {
-    return await readFile(snapshotPath, 'utf8') === contents ? manifest : null
+    return (await readFile(snapshotPath)).equals(contents)
   } catch (error) {
-    if (error.code === 'ENOENT') return null
+    if (error.code === 'ENOENT') return false
     throw error
+  }
+}
+
+// Promote only the declared assets and manifest. Compiler inputs stay in the workspace.
+async function publishGeneration(outputRoot, workspace, manifest) {
+  const publication = path.join(workspace, '.publication')
+  await mkdir(publication)
+  for (const file of manifest.files) {
+    const destination = path.join(publication, file.path)
+    await mkdir(path.dirname(destination), { recursive: true })
+    await rename(path.join(workspace, file.path), destination)
+  }
+
+  const contents = `${JSON.stringify(manifest, null, 2)}\n`
+  await writeFile(path.join(publication, 'manifest.json'), contents)
+  const generationRoot = path.join(outputRoot, manifest.generationDirectory)
+  await mkdir(path.dirname(generationRoot), { recursive: true })
+  await rename(publication, generationRoot)
+
+  const temporaryManifestPath = path.join(outputRoot, `.manifest-${randomUUID()}.json`)
+  try {
+    await writeFile(temporaryManifestPath, contents)
+    await rename(temporaryManifestPath, path.join(outputRoot, generatedManifestName))
+  } finally {
+    await rm(temporaryManifestPath, { force: true })
   }
 }
 
@@ -598,18 +623,15 @@ async function generate(request, toolchain) {
 
   return withFileLock(path.join(request.outputRoot, '.build-lock.sqlite'), async () => {
     const inputHash = await computeInputHash(request, toolchain.toolchainHash)
-    if (await currentManifestIsValid(manifestPath, request, inputHash, toolchain.toolchainHash)) {
-      const manifest = await readMatchingManifestSnapshot(request.outputRoot, manifestPath)
-      if (manifest) {
-        console.log('LikeC4 inputs and generated assets are unchanged.')
-        return manifest
-      }
+    const current = await readValidatedManifest(manifestPath, request, inputHash, toolchain.toolchainHash)
+    if (current && await hasMatchingManifestSnapshot(request.outputRoot, current)) {
+      console.log('LikeC4 inputs and generated assets are unchanged.')
+      return current.manifest
     }
 
     const generationVersion = `g-${inputHash.slice(0, 32)}-${randomBytes(12).toString('hex')}`
     const stagingDirectory = path.join(request.outputRoot, '.staging', randomUUID())
     const generationDirectory = `generations/${generationVersion}`
-    const generationRoot = path.join(request.outputRoot, generationDirectory)
     const assetId = generationVersion
     const assetPath = `assets/${assetId}.js`
     await mkdir(stagingDirectory, { recursive: true })
@@ -662,24 +684,12 @@ async function generate(request, toolchain) {
         generatedUtc: new Date().toISOString(),
       }
 
-      const manifestContents = `${JSON.stringify(manifest, null, 2)}\n`
-      await writeFile(path.join(stagingDirectory, 'manifest.json'), manifestContents)
-      await mkdir(path.dirname(generationRoot), { recursive: true })
-      await rename(stagingDirectory, generationRoot)
-      const temporaryManifestPath = path.join(request.outputRoot, `.manifest-${randomUUID()}.json`)
-      try {
-        await writeFile(temporaryManifestPath, manifestContents)
-        await rename(temporaryManifestPath, manifestPath)
-      } catch (error) {
-        await rm(temporaryManifestPath, { force: true })
-        throw error
-      }
+      await publishGeneration(request.outputRoot, stagingDirectory, manifest)
 
       console.log(`Generated LikeC4 viewer ${generationVersion} for ${projects.length} project(s).`)
       return manifest
-    } catch (error) {
+    } finally {
       await rm(stagingDirectory, { recursive: true, force: true })
-      throw error
     }
   })
 }
@@ -706,9 +716,10 @@ if (invokedFile && invokedFile === await realpath(fileURLToPath(import.meta.url)
 export {
   acquireFileLock,
   computeInputHash,
-  currentManifestIsValid,
+  readValidatedManifest,
   isToolchainReady,
   listWorkspaceFiles,
+  publishGeneration,
   removeIncompleteToolchain,
   resolveNpmInvocation,
   verifyToolchainVersions,

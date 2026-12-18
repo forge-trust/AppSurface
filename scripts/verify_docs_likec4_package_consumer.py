@@ -6,6 +6,51 @@ from html.parser import HTMLParser
 import hashlib
 import json
 import pathlib
+from urllib.parse import unquote, urlsplit
+
+
+_CONSUMER_PACKAGES = (
+    "ForgeTrust.AppSurface.Docs",
+    "ForgeTrust.AppSurface.Docs.LikeC4",
+)
+
+
+def verify_restore_graph(assets_path: str | pathlib.Path, expected_version: str) -> list[str]:
+    """Require the candidate packages and no project references in the restored consumer graph.
+
+    Return the exact resolved package identities in report order.
+    """
+    with pathlib.Path(assets_path).open(encoding="utf-8") as source:
+        assets = json.load(source)
+    libraries = assets.get("libraries")
+    targets = assets.get("targets")
+    if not isinstance(libraries, dict) or not libraries or not isinstance(targets, dict) or not targets:
+        raise SystemExit("The consumer restore graph has no libraries or targets")
+
+    expected = sorted(f"{package_id}/{expected_version}" for package_id in _CONSUMER_PACKAGES)
+    package_ids = {package_id.casefold() for package_id in _CONSUMER_PACKAGES}
+    for section_name, section in [("libraries", libraries), *targets.items()]:
+        if not isinstance(section, dict):
+            raise SystemExit(f"The consumer restore graph has an invalid {section_name} section")
+        project_references = [
+            identity for identity, metadata in section.items()
+            if not isinstance(metadata, dict) or metadata.get("type") == "project"
+        ]
+        if project_references:
+            raise SystemExit(f"The consumer restore graph contains project references or invalid entries: {project_references}")
+        candidates = {
+            identity: metadata for identity, metadata in section.items()
+            if identity.split("/", 1)[0].casefold() in package_ids
+        }
+        resolved = sorted(candidates)
+        if resolved != expected or any(metadata.get("type") != "package" for metadata in candidates.values()):
+            raise SystemExit(f"Expected exactly {expected} in restore graph {section_name}, found {resolved}")
+
+    restore = assets.get("project", {}).get("restore", {})
+    for framework in restore.get("frameworks", {}).values():
+        if framework.get("projectReferences"):
+            raise SystemExit("The consumer restore graph contains local project references")
+    return expected
 
 
 def _validate_manifest_relative_path(relative_path: pathlib.PurePath, escape_message: str) -> None:
@@ -165,7 +210,7 @@ class _ExportMarkup(HTMLParser):
         values = dict(attrs)
         if values.get("data-appsurfacedocs-fence-provider") == "likec4" and values.get("data-appsurfacedocs-fence-payload"):
             self.mount_count += 1
-        source = values.get("src", "")
+        source = values.get("src") or ""
         if tag == "script" and "/_fence-assets/likec4/" in source:
             self.viewer_paths.append(source)
 
@@ -193,9 +238,11 @@ def verify_static_export(export_root: str | pathlib.Path, release_prefix: str) -
     artifact_parts = pathlib.Path(canonical_artifact)
     artifact_escape_message = f"The architecture page canonical artifact escapes the export tree: {canonical_artifact}"
     document_path = _resolve_under_root(root, artifact_parts, artifact_escape_message)
+    static_document_url = "/" + artifact_parts.as_posix().lstrip("/")
+    if not static_document_url.startswith(f"{prefix}/docs/") or artifact_parts.suffix.lower() != ".html":
+        raise SystemExit(f"The canonical architecture URL escaped its release docs prefix: {static_document_url}")
     if not document_path.is_file() or document_path.stat().st_size == 0:
         raise SystemExit(f"The strict package CLI export did not write the canonical architecture page: {document_path}")
-    static_document_url = "/" + artifact_parts.as_posix().lstrip("/")
 
     markup = _ExportMarkup()
     markup.feed(document_path.read_text(encoding="utf-8"))
@@ -206,7 +253,15 @@ def verify_static_export(export_root: str | pathlib.Path, release_prefix: str) -
     for viewer_path in markup.viewer_paths:
         if not viewer_path.startswith(f"{prefix}/docs/_fence-assets/likec4/"):
             raise SystemExit(f"The static viewer reference escaped its release prefix: {viewer_path}")
-        asset_path = root.joinpath(*viewer_path.lstrip("/").split("?", 1)[0].split("/"))
+        viewer_url = urlsplit(viewer_path)
+        decoded_path = unquote(viewer_url.path)
+        if viewer_url.scheme or viewer_url.netloc or "\\" in decoded_path:
+            raise SystemExit(f"The static viewer reference escaped the export tree: {viewer_path}")
+        asset_path = _resolve_under_root(
+            root,
+            pathlib.PurePosixPath(decoded_path.lstrip("/")),
+            f"The static viewer reference escaped the export tree: {viewer_path}",
+        )
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
             raise SystemExit(f"The static viewer reference has no nonempty exported bundle: {asset_path}")
     return f"{document_path}\t{static_document_url}\t{markup.mount_count}\t{','.join(markup.viewer_paths)}"

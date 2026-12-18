@@ -58,23 +58,7 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
             await WaitForDiagramAsync(sidebar);
             await WaitForDiagramAsync(counter);
 
-            var diagramVariant = sidebar.GetByRole(AriaRole.Radio, new LocatorGetByRoleOptions
-            {
-                Name = "Diagram",
-                Exact = true
-            });
-            var sequenceVariant = sidebar.GetByRole(AriaRole.Radio, new LocatorGetByRoleOptions
-            {
-                Name = "Sequence",
-                Exact = true
-            });
-            Assert.True(await sequenceVariant.IsCheckedAsync());
-            await GetVariantLabel(sidebar, "Diagram").ClickAsync();
-            Assert.True(await diagramVariant.IsCheckedAsync());
-            await ExerciseDiagramControlsAsync(sidebar);
-            await GetVariantLabel(sidebar, "Sequence").ClickAsync();
-            Assert.True(await sequenceVariant.IsCheckedAsync());
-            await AssertSequenceInstancesAreIndependentAsync(sidebar, counter);
+            await ExerciseDiagramAndSequenceInteractionsAsync(sidebar, counter);
 
             Assert.Empty(liveRequests);
             Assert.Empty(liveErrors);
@@ -115,23 +99,7 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         await WaitForDiagramAsync(staticSidebar);
         await WaitForDiagramAsync(staticCounter);
 
-        var staticDiagramVariant = staticSidebar.GetByRole(AriaRole.Radio, new LocatorGetByRoleOptions
-        {
-            Name = "Diagram",
-            Exact = true
-        });
-        var staticSequenceVariant = staticSidebar.GetByRole(AriaRole.Radio, new LocatorGetByRoleOptions
-        {
-            Name = "Sequence",
-            Exact = true
-        });
-        Assert.True(await staticSequenceVariant.IsCheckedAsync());
-        await GetVariantLabel(staticSidebar, "Diagram").ClickAsync();
-        Assert.True(await staticDiagramVariant.IsCheckedAsync());
-        await ExerciseDiagramControlsAsync(staticSidebar);
-        await GetVariantLabel(staticSidebar, "Sequence").ClickAsync();
-        Assert.True(await staticSequenceVariant.IsCheckedAsync());
-        await AssertSequenceInstancesAreIndependentAsync(staticSidebar, staticCounter);
+        await ExerciseDiagramAndSequenceInteractionsAsync(staticSidebar, staticCounter);
 
         var moduleScripts = staticPage.Locator(
             "script[type='module'][data-appsurfacedocs-fence-provider='likec4'][data-appsurfacedocs-fence-asset]");
@@ -207,6 +175,27 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
             State = WaitForSelectorState.Visible,
             Timeout = 60_000
         });
+    }
+
+    private static async Task ExerciseDiagramAndSequenceInteractionsAsync(ILocator sidebar, ILocator counter)
+    {
+        var diagramVariant = sidebar.GetByRole(AriaRole.Radio, new LocatorGetByRoleOptions
+        {
+            Name = "Diagram",
+            Exact = true
+        });
+        var sequenceVariant = sidebar.GetByRole(AriaRole.Radio, new LocatorGetByRoleOptions
+        {
+            Name = "Sequence",
+            Exact = true
+        });
+        Assert.True(await sequenceVariant.IsCheckedAsync());
+        await GetVariantLabel(sidebar, "Diagram").ClickAsync();
+        Assert.True(await diagramVariant.IsCheckedAsync());
+        await ExerciseDiagramControlsAsync(sidebar);
+        await GetVariantLabel(sidebar, "Sequence").ClickAsync();
+        Assert.True(await sequenceVariant.IsCheckedAsync());
+        await AssertSequenceInstancesAreIndependentAsync(sidebar, counter);
     }
 
     private static async Task AssertSequenceInstancesAreIndependentAsync(ILocator first, ILocator second)

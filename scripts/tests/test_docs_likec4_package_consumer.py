@@ -61,14 +61,14 @@ def write_static_export(root: Path, prefix: str, viewer_prefix: str | None = Non
                 "entries": [
                     {
                         "sourcePath": "architecture.md",
-                        "canonicalArtifactPath": "routes/architecture.html",
+                        "canonicalArtifactPath": f"{prefix.lstrip('/')}/docs/architecture.html",
                     }
                 ],
             }
         ),
         encoding="utf-8",
     )
-    page_path = root / "routes" / "architecture.html"
+    page_path = root.joinpath(*prefix.lstrip("/").split("/"), "docs", "architecture.html")
     page_path.parent.mkdir(parents=True)
     viewer_path = f"{viewer_prefix or prefix}/docs/_fence-assets/likec4/viewer.mjs"
     mounts = "".join(
@@ -84,6 +84,95 @@ def write_static_export(root: Path, prefix: str, viewer_prefix: str | None = Non
     asset_path.parent.mkdir(parents=True, exist_ok=True)
     asset_path.write_bytes(b"viewer bundle")
     return viewer_path
+
+
+def write_restore_graph(path: Path) -> dict:
+    packages = {
+        f"ForgeTrust.AppSurface.Docs/{PRERELEASE_VERSION}": {"type": "package"},
+        f"ForgeTrust.AppSurface.Docs.LikeC4/{PRERELEASE_VERSION}": {"type": "package"},
+    }
+    graph = {
+        "libraries": packages.copy(),
+        "targets": {"net10.0": packages.copy()},
+        "project": {"restore": {"frameworks": {"net10.0": {"projectReferences": {}}}}},
+    }
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    return graph
+
+
+class RestoreGraphTests(unittest.TestCase):
+    def test_accepts_exact_candidate_identities_in_all_targets(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-restore-") as directory:
+            assets_path = Path(directory) / "project.assets.json"
+            graph = write_restore_graph(assets_path)
+            graph["targets"]["net10.0/osx-arm64"] = graph["targets"]["net10.0"].copy()
+            assets_path.write_text(json.dumps(graph), encoding="utf-8")
+
+            self.assertEqual(
+                [
+                    f"ForgeTrust.AppSurface.Docs.LikeC4/{PRERELEASE_VERSION}",
+                    f"ForgeTrust.AppSurface.Docs/{PRERELEASE_VERSION}",
+                ],
+                verifier.verify_restore_graph(assets_path, PRERELEASE_VERSION),
+            )
+
+    def test_rejects_wrong_versions_and_duplicate_case_variants_in_each_section(self):
+        for section in ("libraries", "target"):
+            for replacement in (
+                "ForgeTrust.AppSurface.Docs/2.4.6",
+                f"forgetrust.appsurface.docs/{PRERELEASE_VERSION}",
+            ):
+                with self.subTest(section=section, replacement=replacement):
+                    with tempfile.TemporaryDirectory(prefix="likec4-restore-identity-") as directory:
+                        assets_path = Path(directory) / "project.assets.json"
+                        graph = write_restore_graph(assets_path)
+                        entries = graph["libraries"] if section == "libraries" else graph["targets"]["net10.0"]
+                        entries[replacement] = {"type": "package"}
+                        assets_path.write_text(json.dumps(graph), encoding="utf-8")
+                        with self.assertRaisesRegex(SystemExit, "Expected exactly"):
+                            verifier.verify_restore_graph(assets_path, PRERELEASE_VERSION)
+
+    def test_rejects_local_projects_in_graph_and_restore_metadata(self):
+        for section in ("libraries", "target", "restore"):
+            with self.subTest(section=section):
+                with tempfile.TemporaryDirectory(prefix="likec4-restore-project-") as directory:
+                    assets_path = Path(directory) / "project.assets.json"
+                    graph = write_restore_graph(assets_path)
+                    if section == "restore":
+                        graph["project"]["restore"]["frameworks"]["net10.0"]["projectReferences"]["../local.csproj"] = {}
+                    else:
+                        entries = graph["libraries"] if section == "libraries" else graph["targets"]["net10.0"]
+                        entries["Unrelated.Local/1.0.0"] = {"type": "project"}
+                    assets_path.write_text(json.dumps(graph), encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "project references"):
+                        verifier.verify_restore_graph(assets_path, PRERELEASE_VERSION)
+
+    def test_rejects_candidate_with_non_package_type(self):
+        for section in ("libraries", "target"):
+            with self.subTest(section=section):
+                with tempfile.TemporaryDirectory(prefix="likec4-restore-type-") as directory:
+                    assets_path = Path(directory) / "project.assets.json"
+                    graph = write_restore_graph(assets_path)
+                    entries = graph["libraries"] if section == "libraries" else graph["targets"]["net10.0"]
+                    entries[f"ForgeTrust.AppSurface.Docs/{PRERELEASE_VERSION}"] = {"type": "reference"}
+                    assets_path.write_text(json.dumps(graph), encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "Expected exactly"):
+                        verifier.verify_restore_graph(assets_path, PRERELEASE_VERSION)
+
+    def test_rejects_missing_candidate_in_any_target_or_empty_graph(self):
+        for section in ("libraries", "target", "targets"):
+            with self.subTest(section=section):
+                with tempfile.TemporaryDirectory(prefix="likec4-restore-missing-") as directory:
+                    assets_path = Path(directory) / "project.assets.json"
+                    graph = write_restore_graph(assets_path)
+                    if section == "targets":
+                        graph["targets"] = {}
+                    else:
+                        entries = graph["libraries"] if section == "libraries" else graph["targets"]["net10.0"]
+                        entries.pop(f"ForgeTrust.AppSurface.Docs/{PRERELEASE_VERSION}")
+                    assets_path.write_text(json.dumps(graph), encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "Expected exactly|no libraries or targets"):
+                        verifier.verify_restore_graph(assets_path, PRERELEASE_VERSION)
 
 
 class GeneratedManifestTests(unittest.TestCase):
@@ -307,8 +396,9 @@ class StaticExportTests(unittest.TestCase):
             receipt = verifier.verify_static_export(export_root, prefix)
 
             document_path, document_url, mount_count, viewer_paths = receipt.split("\t", 3)
-            self.assertEqual(str(export_root.resolve() / "routes" / "architecture.html"), document_path)
-            self.assertEqual("/routes/architecture.html", document_url)
+            expected_url = f"{prefix}/docs/architecture.html"
+            self.assertEqual(str(export_root.resolve().joinpath(*expected_url.lstrip("/").split("/"))), document_path)
+            self.assertEqual(expected_url, document_url)
             self.assertEqual("7", mount_count)
             self.assertEqual(viewer_path, viewer_paths)
 
@@ -325,6 +415,24 @@ class StaticExportTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "canonical artifact escapes the export tree"):
                 verifier.verify_static_export(export_root, prefix)
 
+    def test_rejects_canonical_artifact_outside_release_docs_prefix(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-static-canonical-prefix-") as directory:
+            export_root = Path(directory)
+            prefix = f"/product/docs/releases/{PRERELEASE_VERSION}"
+            write_static_export(export_root, prefix)
+            route_manifest_path = export_root / ".appsurface-docs-route-manifest.json"
+            route_manifest = json.loads(route_manifest_path.read_text(encoding="utf-8"))
+            for artifact in (
+                "routes/architecture.html",
+                f"product/docs/releases/{PRERELEASE_VERSION}-other/docs/architecture.html",
+                f"product/docs/releases/{PRERELEASE_VERSION}/docs-other/architecture.html",
+            ):
+                with self.subTest(artifact=artifact):
+                    route_manifest["entries"][0]["canonicalArtifactPath"] = artifact
+                    route_manifest_path.write_text(json.dumps(route_manifest), encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "canonical architecture URL escaped"):
+                        verifier.verify_static_export(export_root, prefix)
+
     def test_rejects_symlinked_canonical_artifact_escape(self):
         with tempfile.TemporaryDirectory(prefix="likec4-static-artifact-symlink-") as directory:
             export_root = Path(directory) / "export"
@@ -333,7 +441,7 @@ class StaticExportTests(unittest.TestCase):
             write_static_export(export_root, prefix)
             outside_page = Path(directory) / "outside.html"
             outside_page.write_text("outside", encoding="utf-8")
-            canonical_page = export_root / "routes" / "architecture.html"
+            canonical_page = export_root.joinpath(*prefix.lstrip("/").split("/"), "docs", "architecture.html")
             canonical_page.unlink()
             canonical_page.symlink_to(outside_page)
 
@@ -348,6 +456,40 @@ class StaticExportTests(unittest.TestCase):
 
             with self.assertRaisesRegex(SystemExit, "escaped its release prefix"):
                 verifier.verify_static_export(export_root, prefix)
+
+    def test_rejects_viewer_traversal_and_symlink_outside_export(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-static-viewer-escape-") as directory:
+            export_root = Path(directory) / "export"
+            export_root.mkdir()
+            prefix = f"/product/docs/releases/{PRERELEASE_VERSION}"
+            viewer_path = write_static_export(export_root, prefix)
+            page_path = export_root.joinpath(*prefix.lstrip("/").split("/"), "docs", "architecture.html")
+            page = page_path.read_text(encoding="utf-8")
+            asset_path = export_root.joinpath(*viewer_path.lstrip("/").split("/"))
+            outside_asset = Path(directory) / "outside.mjs"
+            outside_asset.write_bytes(b"outside")
+            asset_path.unlink()
+            asset_path.symlink_to(outside_asset)
+            with self.assertRaisesRegex(SystemExit, "viewer reference escaped the export tree"):
+                verifier.verify_static_export(export_root, prefix)
+
+            for segment in ("../outside.mjs", "%2e%2e/outside.mjs", "..%5coutside.mjs"):
+                with self.subTest(segment=segment):
+                    unsafe_viewer = viewer_path.replace("viewer.mjs", segment)
+                    page_path.write_text(page.replace(viewer_path, unsafe_viewer), encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "viewer reference escaped the export tree"):
+                        verifier.verify_static_export(export_root, prefix)
+
+    def test_accepts_viewer_query_and_fragment(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-static-viewer-query-") as directory:
+            export_root = Path(directory)
+            prefix = f"/product/docs/releases/{PRERELEASE_VERSION}"
+            viewer_path = write_static_export(export_root, prefix)
+            page_path = export_root.joinpath(*prefix.lstrip("/").split("/"), "docs", "architecture.html")
+            page = page_path.read_text(encoding="utf-8")
+            page_path.write_text(page.replace(viewer_path, viewer_path + "?v=1#viewer"), encoding="utf-8")
+
+            self.assertTrue(verifier.verify_static_export(export_root, prefix).endswith("?v=1#viewer"))
 
 
 class CliDisplayVersionTests(unittest.TestCase):

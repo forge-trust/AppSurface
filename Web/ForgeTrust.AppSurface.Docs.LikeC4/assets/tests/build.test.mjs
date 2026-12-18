@@ -3,16 +3,17 @@ import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
   acquireFileLock,
   computeInputHash,
-  currentManifestIsValid,
+  readValidatedManifest,
   isToolchainReady,
   listWorkspaceFiles,
+  publishGeneration,
   removeIncompleteToolchain,
   resolveNpmInvocation,
   verifyToolchainVersions,
@@ -276,6 +277,43 @@ test('reports a missing LikeC4 CLI entry while rejecting a warm toolchain', asyn
   assert.deepEqual(diagnostics, [`LikeC4 CLI entry is missing at '${cliEntryPath}'.`])
 })
 
+test('publishes only the manifest and declared assets while retaining earlier generations', async t => {
+  const root = await temporaryDirectory(t)
+  const output = path.join(root, 'output')
+  const workspace = path.join(root, 'workspace')
+  await mkdir(output)
+  await mkdir(path.join(workspace, 'assets'), { recursive: true })
+  await writeFile(path.join(workspace, 'project-0.mjs'), 'compiler module')
+  await writeFile(path.join(workspace, 'project-0.json'), '{}')
+  await writeFile(path.join(workspace, 'viewer-entry.mjs'), 'compiler entry')
+  await writeFile(path.join(workspace, 'assets', 'first.js'), 'first viewer')
+
+  const first = { generationDirectory: 'generations/first', files: [{ path: 'assets/first.js' }] }
+  await publishGeneration(output, workspace, first)
+  const firstRoot = path.join(output, first.generationDirectory)
+  const firstContents = await readFile(path.join(firstRoot, 'manifest.json'), 'utf8')
+  assert.equal(await readFile(path.join(output, 'manifest.json'), 'utf8'), firstContents)
+  assert.deepEqual((await readdir(firstRoot)).sort(), ['assets', 'manifest.json'])
+  assert.deepEqual(await readdir(path.join(firstRoot, 'assets')), ['first.js'])
+
+  const nextWorkspace = path.join(root, 'next-workspace')
+  await mkdir(path.join(nextWorkspace, 'assets'), { recursive: true })
+  await writeFile(path.join(nextWorkspace, 'assets', 'second.js'), 'second viewer')
+  const second = { generationDirectory: 'generations/second', files: [{ path: 'assets/second.js' }] }
+  await publishGeneration(output, nextWorkspace, second)
+
+  assert.equal(await readFile(path.join(firstRoot, 'assets', 'first.js'), 'utf8'), 'first viewer')
+  assert.equal(await readFile(path.join(firstRoot, 'manifest.json'), 'utf8'), firstContents)
+  assert.deepEqual(JSON.parse(await readFile(path.join(output, 'manifest.json'), 'utf8')), second)
+
+  const failedWorkspace = path.join(root, 'failed-workspace')
+  await mkdir(failedWorkspace)
+  await assert.rejects(publishGeneration(output, failedWorkspace, {
+    generationDirectory: 'generations/missing', files: [{ path: 'assets/missing.js' }],
+  }), { code: 'ENOENT' })
+  assert.deepEqual(JSON.parse(await readFile(path.join(output, 'manifest.json'), 'utf8')), second)
+})
+
 test('rejects incomplete cached project metadata for otherwise current inputs', async t => {
   const root = await temporaryDirectory(t)
   const manifestPath = path.join(root, 'manifest.json')
@@ -316,10 +354,10 @@ test('rejects incomplete cached project metadata for otherwise current inputs', 
   }
 
   await writeFile(manifestPath, JSON.stringify(manifest))
-  assert.equal(await currentManifestIsValid(manifestPath, request, inputHash, toolchainHash), true)
+  assert.deepEqual((await readValidatedManifest(manifestPath, request, inputHash, toolchainHash))?.manifest, manifest)
 
   await writeFile(manifestPath, JSON.stringify({ ...manifest, schemaVersion: 2 }))
-  assert.equal(await currentManifestIsValid(manifestPath, request, inputHash, toolchainHash), false)
+  assert.equal(await readValidatedManifest(manifestPath, request, inputHash, toolchainHash), null)
 
   const incompleteProjects = [
     { description: 'empty project list', projects: [] },
@@ -359,8 +397,8 @@ test('rejects incomplete cached project metadata for otherwise current inputs', 
   for (const { description, projects } of incompleteProjects) {
     await writeFile(manifestPath, JSON.stringify({ ...manifest, projects }))
     assert.equal(
-      await currentManifestIsValid(manifestPath, request, inputHash, toolchainHash),
-      false,
+      await readValidatedManifest(manifestPath, request, inputHash, toolchainHash),
+      null,
       description,
     )
   }

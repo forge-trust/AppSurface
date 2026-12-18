@@ -197,7 +197,7 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
             }
 
             var taskEvaluation = await RunMsBuildAsync(taskProject,
-                ["-getProperty:TargetPath,TargetDir,ProjectDepsFilePath,IncludeProjectNameInArtifactsPaths", .. properties]);
+                ["-getProperty:TargetPath,ProjectDepsFilePath,IncludeProjectNameInArtifactsPaths", .. properties]);
             using var taskProperties = JsonDocument.Parse(taskEvaluation);
             var evaluated = taskProperties.RootElement.GetProperty("Properties");
             if (useArtifacts)
@@ -208,7 +208,6 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
             var expected = new[]
             {
                 evaluated.GetProperty("TargetPath").GetString(),
-                TestPathUtils.PathUnder(evaluated.GetProperty("TargetDir").GetString()!, "ForgeTrust.AppSurface.Core.dll"),
                 evaluated.GetProperty("ProjectDepsFilePath").GetString()
             };
             var packageEvaluation = await RunMsBuildAsync(integrationProject,

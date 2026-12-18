@@ -21,7 +21,9 @@
     <TailwindDownloadCacheRoot Condition="'$(TailwindDownloadCacheRoot)' == '' AND '$(HOME)' != ''">$(HOME)/.cache/forgetrust/appsurface/tailwind</TailwindDownloadCacheRoot>
     <TailwindDownloadCacheRoot Condition="'$(TailwindDownloadCacheRoot)' == '' AND '$(USERPROFILE)' != ''">$(USERPROFILE)/.cache/forgetrust/appsurface/tailwind</TailwindDownloadCacheRoot>
     <_TailwindTaskTargetFramework>net10.0</_TailwindTaskTargetFramework>
-    <_TailwindTaskAssemblySource>$(MSBuildThisFileDirectory)..\..\ForgeTrust.AppSurface.Web.Tailwind.Tasks\bin\$(Configuration)\$(_TailwindTaskTargetFramework)\ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll</_TailwindTaskAssemblySource>
+    <!-- UsingTask is registered at evaluation. Stage the referenced project's evaluated build outputs there before the task runs. -->
+    <_TailwindTaskStageDirectory Condition="'$(_TailwindIsSourceTreeImport)' == 'true'">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(MSBuildProjectExtensionsPath)', 'appsurface-tailwind-tasks', '$(MSBuildProjectName)', '$(Configuration)', '$(TargetFramework)', '$(RuntimeIdentifier)'))</_TailwindTaskStageDirectory>
+    <_TailwindTaskAssemblySource Condition="'$(_TailwindTaskStageDirectory)' != ''">$([MSBuild]::NormalizePath('$(_TailwindTaskStageDirectory)', 'ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll'))</_TailwindTaskAssemblySource>
     <_TailwindTaskAssemblySourceDisplay Condition="Exists('$(_TailwindTaskAssemblySourceProject)')">$(_TailwindTaskAssemblySource)</_TailwindTaskAssemblySourceDisplay>
     <_TailwindTaskAssembly Condition="Exists('$(_TailwindTaskAssemblyPackage)')">$(_TailwindTaskAssemblyPackage)</_TailwindTaskAssembly>
     <_TailwindTaskAssembly Condition="'$(_TailwindTaskAssembly)' == '' and Exists('$(_TailwindTaskAssemblySourceProject)')">$(_TailwindTaskAssemblySource)</_TailwindTaskAssembly>
@@ -77,10 +79,17 @@
 
   <Target Name="BuildTailwindSourceTaskAssembly"
           BeforeTargets="RunTailwindBuild"
-          Condition="'$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)') AND '$(_TailwindTaskAssembly)' == '$(_TailwindTaskAssemblySource)' AND !Exists('$(_TailwindTaskAssemblySource)')">
+          Condition="'$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)') AND '$(_TailwindIsSourceTreeImport)' == 'true' AND '$(_TailwindTaskAssembly)' == '$(_TailwindTaskAssemblySource)'">
     <MSBuild Projects="$(_TailwindTaskAssemblySourceProject)"
-             Targets="Build"
-             Properties="Configuration=$(Configuration);TargetFramework=$(_TailwindTaskTargetFramework)" />
+             Targets="BuildTailwindTaskFiles"
+             Properties="Configuration=$(Configuration);TargetFramework=$(_TailwindTaskTargetFramework)">
+      <Output TaskParameter="TargetOutputs" ItemName="_TailwindSourceTaskFiles" />
+    </MSBuild>
+    <Copy SourceFiles="@(_TailwindSourceTaskFiles)"
+          DestinationFolder="$(_TailwindTaskStageDirectory)"
+          SkipUnchangedFiles="true">
+      <Output TaskParameter="CopiedFiles" ItemName="FileWrites" />
+    </Copy>
   </Target>
 
   <Target Name="RunTailwindBuild" AfterTargets="ResolveProjectReferences" BeforeTargets="PrepareResources;Compile"

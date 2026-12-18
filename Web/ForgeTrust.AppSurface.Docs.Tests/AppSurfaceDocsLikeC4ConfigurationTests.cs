@@ -1,7 +1,9 @@
+extern alias LikeC4Tasks;
+
 using System.Diagnostics;
 using System.Security;
 using System.Text.Json;
-using ForgeTrust.AppSurface.Docs.LikeC4.Tasks;
+using BuildAppSurfaceDocsLikeC4Task = LikeC4Tasks::ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
@@ -65,7 +67,6 @@ public sealed class AppSurfaceDocsLikeC4ConfigurationTests
             // The stand-in copies the real task into its configuration-specific output.
             // This exercises the imported targets without building the repository graph.
             var taskAssembly = SecurityElement.Escape(typeof(BuildAppSurfaceDocsLikeC4Task).Assembly.Location);
-            var coreAssembly = SecurityElement.Escape(typeof(ForgeTrust.AppSurface.Core.PathUtils).Assembly.Location);
             File.WriteAllText(TestPathUtils.PathUnder(tasks, $"{taskName}.csproj"), $"""
                 <Project>
                   <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
@@ -73,7 +74,7 @@ public sealed class AppSurfaceDocsLikeC4ConfigurationTests
                   <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
                   <Target Name="Build">
                     <MakeDir Directories="$(TargetDir)" />
-                    <Copy SourceFiles="{taskAssembly};{coreAssembly}" DestinationFolder="$(TargetDir)" />
+                    <Copy SourceFiles="{taskAssembly}" DestinationFolder="$(TargetDir)" />
                     <WriteLinesToFile File="$(ProjectDepsFilePath)"
                       Lines="&#123;&quot;runtimeTarget&quot;:&#123;&quot;name&quot;:&quot;.NETCoreApp,Version=v10.0&quot;&#125;,&quot;targets&quot;:&#123;&quot;.NETCoreApp,Version=v10.0&quot;:&#123;&#125;&#125;,&quot;libraries&quot;:&#123;&#125;&#125;"
                       Overwrite="true" />
@@ -85,7 +86,7 @@ public sealed class AppSurfaceDocsLikeC4ConfigurationTests
                            Text="Reference AdditionalProperties were not passed." />
                     <Error Condition="'$(ProbeProperty)' != ''" Text="Reference property was not removed." />
                     <ItemGroup>
-                      <_TaskFiles Include="$(TargetPath);$(TargetDir)ForgeTrust.AppSurface.Core.dll;$(ProjectDepsFilePath)" />
+                      <_TaskFiles Include="$(TargetPath);$(ProjectDepsFilePath)" />
                     </ItemGroup>
                   </Target>
                 </Project>
