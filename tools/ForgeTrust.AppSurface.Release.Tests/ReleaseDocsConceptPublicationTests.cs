@@ -689,9 +689,9 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         bool legacyRouteManifest = false, bool includePolicyMarkup = false, bool includeRecoveryPages = false,
         bool noSelectedLocale = false, bool includeRefreshMarkup = false)
     {
-        var verificationRoot = Path.Combine(_root, "verification" + (invalidInput is null ? string.Empty : "-" + invalidInput));
+        var verificationRoot = TestPathUtils.PathUnder(_root, "verification" + (invalidInput is null ? string.Empty : "-" + invalidInput));
         Directory.CreateDirectory(verificationRoot);
-        Directory.CreateDirectory(Path.Combine(verificationRoot, "bridges"));
+        Directory.CreateDirectory(TestPathUtils.PathUnder(verificationRoot, "bridges"));
         var releases = new Dictionary<string, ReleaseEntry>(StringComparer.Ordinal);
         releases.Add("1.0.0", await CreateReleaseAsync(verificationRoot, "1.0.0", "guides/start", "export/start.html",
             "Start guide", includeSidecar: true, invalidSidecar: invalidInput is "sidecar" or "sidecar-schema", privateContent: false,
@@ -722,7 +722,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                     }
                 }
             }, WebJson);
-        var mapPath = Path.Combine(verificationRoot, "bridges", "concepts.json");
+        var mapPath = TestPathUtils.PathUnder(verificationRoot, "bridges", "concepts.json");
         if (!noSelectedLocale) await File.WriteAllBytesAsync(mapPath, mapBytes);
         var mapPin = invalidInput == "bridge-digest" ? new string('0', 64) : Sha256(mapBytes);
 
@@ -744,7 +744,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                 CatalogRelease(new ReleaseEntry("3.0.0", "releases/3.0.0", new string('3', 64)), "Public", null, null), WebJson));
             catalog = JsonSerializer.SerializeToUtf8Bytes(catalogNode, WebJson);
         }
-        await File.WriteAllBytesAsync(Path.Combine(verificationRoot, "versions.json"), catalog);
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(verificationRoot, "versions.json"), catalog);
         return new Fixture(verificationRoot, releases);
     }
 
@@ -754,8 +754,9 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         bool includeRecoveryPages = false, bool noSelectedLocale = false, bool includeRefreshMarkup = false)
     {
         if (legacyRouteManifest) artifact = "guides/quick-start.html";
-        var exactTreePath = Path.Combine(root, "releases", version);
-        Directory.CreateDirectory(Path.Combine(exactTreePath, Path.GetDirectoryName(artifact)!));
+        var exactTreePath = TestPathUtils.PathUnder(root, "releases", version);
+        var artifactPath = TestPathUtils.PathUnder(exactTreePath, artifact);
+        Directory.CreateDirectory(Path.GetDirectoryName(artifactPath)!);
         var htmlContent = privateContent
             ? "private-release-content"
             : "Readable exact-version guide with a UTF-8 detail: café.";
@@ -784,7 +785,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + refreshMarkup + policyMarkup + "</head>"
             + "<body><main><h1" + (includePolicyMarkup ? " style=\"color: red\" nonce=\"heading-nonce\"" : string.Empty) + ">" + title
             + "</h1><p>" + htmlContent + "</p>" + legacyAssetBody + "</main></body></html>";
-        await File.WriteAllTextAsync(Path.Combine(exactTreePath, artifact), html, new UTF8Encoding(false));
+        await File.WriteAllTextAsync(artifactPath, html, new UTF8Encoding(false));
         if (includePolicyMarkup)
         {
             var viewer = TestPathUtils.PathUnder(exactTreePath, "docs", "_fence-assets", "likec4", "viewer.js");
@@ -800,17 +801,17 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
 
         if (legacyRouteManifest)
         {
-            await File.WriteAllTextAsync(Path.Combine(exactTreePath, "theme.css"), "main { color: black; }");
-            var imagePath = Path.Combine(exactTreePath, "images", "logo.svg");
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "theme.css"), "main { color: black; }");
+            var imagePath = TestPathUtils.PathUnder(exactTreePath, "images", "logo.svg");
             Directory.CreateDirectory(Path.GetDirectoryName(imagePath)!);
             await File.WriteAllTextAsync(imagePath, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>");
         }
         if (includeSearchIndex)
         {
             var searchIndex = """{"documents":[{"path":"/docs/guides/quick-start.html","canonical":"/docs/guides/quick-start.html"},{"path":"/other/path","nested":[{"path":"/docs/assets/related.html"},{"path":"relative/path"}]},{"path":7}]}""";
-            await File.WriteAllTextAsync(Path.Combine(exactTreePath, "search-index.json"), searchIndex, new UTF8Encoding(false));
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "search-index.json"), searchIndex, new UTF8Encoding(false));
             var searchPage = "<!doctype html><html><head><title>Search</title></head><body><h1>Search</h1></body></html>";
-            await File.WriteAllTextAsync(Path.Combine(exactTreePath, "search.html"), searchPage, new UTF8Encoding(false));
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "search.html"), searchPage, new UTF8Encoding(false));
         }
         if (includeRecoveryPages)
         {
@@ -820,7 +821,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                 ("export/guides/section.html", "<html><head><title>Section</title></head><body><h1>Section</h1></body></html>")
             })
             {
-                var path = Path.Combine(exactTreePath, extraArtifact.Replace('/', Path.DirectorySeparatorChar));
+                var path = TestPathUtils.PathUnder(exactTreePath, extraArtifact.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 await File.WriteAllTextAsync(path, content, new UTF8Encoding(false));
             }
@@ -857,7 +858,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                         RouteEntry(route, artifact)
                     }
             }, WebJson);
-        await File.WriteAllBytesAsync(Path.Combine(exactTreePath, RouteManifestName), routeManifest);
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(exactTreePath, RouteManifestName), routeManifest);
 
         if (includeSidecar)
         {
@@ -880,7 +881,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                             ? new object[] { new { canonicalRoutePath = route, locale = "fr", conceptId = (string?)null, title, anchorIds = new[] { "overview" }, sectionLanding = false } }
                             : new object[] { new { canonicalRoutePath = route, locale = "en", conceptId = (string?)"setup", title, anchorIds = new[] { "overview" }, sectionLanding = false } }
                 }, WebJson);
-            await File.WriteAllBytesAsync(Path.Combine(exactTreePath, ConceptIndexName), sidecar);
+            await File.WriteAllBytesAsync(TestPathUtils.PathUnder(exactTreePath, ConceptIndexName), sidecar);
         }
 
         var files = Directory.EnumerateFiles(exactTreePath, "*", SearchOption.AllDirectories)
@@ -903,7 +904,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             schema = "appsurface-docs-release-manifest-v1",
             files
         }, WebJson);
-        await File.WriteAllBytesAsync(Path.Combine(exactTreePath, ReleaseManifestName), releaseManifest);
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(exactTreePath, ReleaseManifestName), releaseManifest);
         return new ReleaseEntry(version, $"releases/{version}", Sha256(releaseManifest));
     }
 
