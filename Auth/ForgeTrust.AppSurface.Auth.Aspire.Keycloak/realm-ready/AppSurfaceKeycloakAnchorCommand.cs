@@ -9,6 +9,8 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// <summary>Runs the worker anchor's owner fence and, when configured, sealed credential custody.</summary>
 internal static class AppSurfaceKeycloakAnchorCommand
 {
+    private const int OwnerFenceExitCode = 71;
+
     /// <summary>The maximum size of the anchor's private JSON declaration.</summary>
     internal const int MaximumAnchorDeclarationBytes = KeycloakWorkerProtocol.MaximumSerializedMemoryAnchorInputBytes;
 
@@ -107,18 +109,22 @@ internal static class AppSurfaceKeycloakAnchorCommand
         Action<int>? exitProcess = null,
         TcpListener? ownerListener = null)
     {
+        const int TimerArmed = 0;
+        const int TimerExpired = 1;
+        const int TimerDisarmed = 2;
+
         using var ownerCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var initialFenceState = 0;
+        var initialFenceTimerState = TimerArmed;
         void ExpireInitialFence()
         {
-            if (Interlocked.CompareExchange(ref initialFenceState, 1, 0) != 0) return;
+            if (Interlocked.CompareExchange(ref initialFenceTimerState, TimerExpired, TimerArmed) != TimerArmed) return;
             if (exitProcess is null)
             {
-                Environment.Exit(71);
+                Environment.Exit(OwnerFenceExitCode);
                 return;
             }
 
-            exitProcess(71);
+            exitProcess(OwnerFenceExitCode);
             ownerCancellation.Cancel();
         }
 
@@ -133,15 +139,16 @@ internal static class AppSurfaceKeycloakAnchorCommand
             await using var heartbeat = await heartbeatTask;
             if (prepareBeforeAcknowledgement is not null)
                 await prepareBeforeAcknowledgement(ownerCancellation.Token);
-            if (Interlocked.CompareExchange(ref initialFenceState, 2, 0) != 0) throw new TimeoutException();
+            if (Interlocked.CompareExchange(ref initialFenceTimerState, TimerDisarmed, TimerArmed) != TimerArmed)
+                throw new TimeoutException();
             await heartbeat.AcknowledgeAsync(ownerCancellation.Token);
             await heartbeat.WaitForLossAsync(ownerCancellation.Token);
             standardError.WriteLine("AppSurface Keycloak owner connection lost; namespace fencing.");
-            return 71;
+            return OwnerFenceExitCode;
         }
-        catch (OperationCanceledException) when (Volatile.Read(ref initialFenceState) == 1)
+        catch (OperationCanceledException) when (Volatile.Read(ref initialFenceTimerState) == TimerExpired)
         {
-            return 71;
+            return OwnerFenceExitCode;
         }
     }
 

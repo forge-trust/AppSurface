@@ -316,40 +316,15 @@ public sealed class AppSurfaceKeycloakReadinessProbeTests
         Assert.Contains("HTTP 500", exception.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task CheckOnceAsync_WhenAuthorizationResponseExceedsBodyLimit_DoesNotMaterializeIt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CheckOnceAsync_WhenAuthorizationResponseExceedsBodyLimit_ReadsOnlyThePrefix(bool declareLength)
     {
         using var directory = new TempDirectory();
         var options = CreateOptions(directory.Path);
         AppSurfaceKeycloakRealmGenerator.WriteRealmImport(options);
-        using var client = new HttpClient(new StubHandler(request =>
-        {
-            if (request.RequestUri?.AbsolutePath.EndsWith("/.well-known/openid-configuration", StringComparison.Ordinal) == true)
-            {
-                return Json("""{"issuer":"https://localhost:8080/realms/appsurface-dev"}""");
-            }
-
-            AssertAuthorizationRequest(request);
-            return new HttpResponseMessage(HttpStatusCode.Redirect)
-            {
-                Content = new LargeBodyContent(),
-                Headers = { Location = new Uri("http://localhost:5059/signin-appsurface-oidc?code=local") },
-            };
-        }));
-        var probe = new AppSurfaceKeycloakReadinessProbe(options, client);
-
-        var result = await probe.CheckOnceAsync();
-
-        Assert.Equal("appsurface-dev", result.Realm);
-    }
-
-    [Fact]
-    public async Task CheckOnceAsync_WhenUnknownLengthAuthorizationResponseExceedsBodyLimit_RemainsBounded()
-    {
-        using var directory = new TempDirectory();
-        var options = CreateOptions(directory.Path);
-        AppSurfaceKeycloakRealmGenerator.WriteRealmImport(options);
-        var content = new UnknownLengthLargeBodyContent();
+        var content = new LargeStreamingBodyContent(declareLength);
         using var client = new HttpClient(new StubHandler(request =>
         {
             if (request.RequestUri?.AbsolutePath.EndsWith("/.well-known/openid-configuration", StringComparison.Ordinal) == true)
@@ -650,19 +625,7 @@ public sealed class AppSurfaceKeycloakReadinessProbeTests
             Task.FromResult(_respond(request));
     }
 
-    private sealed class LargeBodyContent : HttpContent
-    {
-        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
-            throw new InvalidOperationException("The oversized authorization body should not be materialized.");
-
-        protected override bool TryComputeLength(out long length)
-        {
-            length = 16 * 1024 + 1;
-            return true;
-        }
-    }
-
-    private sealed class UnknownLengthLargeBodyContent : HttpContent
+    private sealed class LargeStreamingBodyContent(bool declareLength) : HttpContent
     {
         private readonly byte[] _body = new byte[(16 * 1024) + 1];
 
@@ -673,8 +636,8 @@ public sealed class AppSurfaceKeycloakReadinessProbeTests
 
         protected override bool TryComputeLength(out long length)
         {
-            length = 0;
-            return false;
+            length = declareLength ? _body.Length : 0;
+            return declareLength;
         }
 
         protected override Task<Stream> CreateContentReadStreamAsync() =>

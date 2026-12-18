@@ -22,14 +22,9 @@ try
     var config = JsonSerializer.Deserialize<PublicConfiguration>(await File.ReadAllBytesAsync(configPath), jsonOptions)
         ?? throw new InvalidDataException();
 
-    var authority = Required(config.Authority);
-    var clientId = Required(config.ClientId);
-    var realm = Required(config.Realm);
-    var expectedRunId = Required(config.ExpectedRunId);
-    var keycloakHost = Required(config.KeycloakHost);
-    var keycloakPort = config.KeycloakPort;
-    var certificatePath = Required(config.CertificatePath);
-    var fixture = SupervisedFixtureIdentity.Resolve(realm, clientId);
+    var (authority, expectedRunId, keycloakPort, certificatePath, fixture) = config.ReadIdentity();
+    var clientId = fixture.ClientId;
+    var realm = fixture.Realm;
     var expectedClientMode = fixture.IsPublicClient ? "Public" : "Confidential";
     var clientMode = config.ClientMode ?? (fixture.Kind == SupervisedFixture.Sample ? expectedClientMode : null);
     var expectedAppSubject = fixture.ApplicationSubject;
@@ -42,10 +37,7 @@ try
     var callbackPath = config.CallbackPath ?? expectedCallbackPath;
     var signedOutCallbackPath = config.SignedOutCallbackPath ?? expectedSignedOutCallbackPath;
 
-    if (!Guid.TryParseExact(expectedRunId, "N", out _)
-        || keycloakHost != "localhost"
-        || keycloakPort is < 1024 or > 65535
-        || !IsLoopbackWebAddress(webBaseAddress, keycloakPort)
+    if (!IsLoopbackWebAddress(webBaseAddress, keycloakPort)
         || !IsListenAddress(listenUrl, webBaseAddress)
         || (publicWeb is null
             ? !SupervisedFixtureIdentity.IsLocalIssuer(authority, keycloakPort, realm)
@@ -306,15 +298,15 @@ static bool IsValidatedSeedIdentity(AuthenticateResult ticket, ClaimsPrincipal p
 
 static string? ProjectedApplicationSubject(ClaimsPrincipal principal)
 {
-    var literal = principal.FindAll("appsurface.subject_id").ToArray();
-    var nested = principal.FindAll("appsurface").ToArray();
+    var literal = principal.FindAll(SupervisedFixtureIdentity.ApplicationSubjectClaim).ToArray();
+    var nested = principal.FindAll(SupervisedFixtureIdentity.ApplicationSubjectClaimNamespace).ToArray();
     if (literal.Length > 1 || nested.Length > 1 || literal.Length != 0 && nested.Length != 0) return null;
     if (literal.Length == 1) return literal[0].Value;
     if (nested.Length != 1) return null;
     try
     {
         using var json = JsonDocument.Parse(nested[0].Value);
-        return json.RootElement.TryGetProperty("subject_id", out var value)
+        return json.RootElement.TryGetProperty(SupervisedFixtureIdentity.ApplicationSubjectClaimProperty, out var value)
             && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     }
     catch (JsonException) { return null; }
@@ -375,15 +367,8 @@ static string RenderProof(WebState state)
         + "<a data-testid=logout href=/logout>Sign out</a></main></html>";
 }
 
-sealed class PublicConfiguration
+sealed class PublicConfiguration : SupervisedFixtureConfiguration
 {
-    public string? Authority { get; init; }
-    public string? ClientId { get; init; }
-    public string? Realm { get; init; }
-    public string? ExpectedRunId { get; init; }
-    public string? KeycloakHost { get; init; }
-    public int KeycloakPort { get; init; }
-    public string? CertificatePath { get; init; }
     public string? ClientMode { get; init; }
     public string? ReferencePath { get; init; }
     public string? WebBaseAddress { get; init; }

@@ -214,7 +214,6 @@ public sealed class RepositoryPathPolicyTests
                 </Project>
                 """,
             ["scripts/verify-config-compatibility.sh"] = runner,
-            ["tests/config-key-compatibility/old-build/Directory.Build.targets"] = baselineOverlay,
             ["tests/config-key-compatibility/package-family.tsv"] = inventory,
             [packageProject] = """
                 <Project Sdk="Microsoft.NET.Sdk">
@@ -247,6 +246,7 @@ public sealed class RepositoryPathPolicyTests
         await repository.CreateBranchAsync("config-package-modes", new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["tests/config-key-compatibility/baseline-commit.txt"] = repository.BaseCommit + "\n",
+            ["tests/config-key-compatibility/old-build/Directory.Build.targets"] = baselineOverlay,
             [packageSource] = basePackageApi.Replace("BaseOnly", "HeadOnly", StringComparison.Ordinal),
             [candidateSource] = baseCandidateSource.Replace("BaseOnly", "HeadOnly", StringComparison.Ordinal),
         });

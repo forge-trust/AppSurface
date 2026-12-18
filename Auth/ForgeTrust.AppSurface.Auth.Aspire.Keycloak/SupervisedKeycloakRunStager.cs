@@ -30,8 +30,11 @@ internal sealed class SupervisedKeycloakRunStager(
     internal string RunDirectory { get; } = PathUtils.PathUnder(runRoot, ownerId);
 
     /// <summary>Creates private staging and copies the packaged binary closure needed for the volume observers.</summary>
+    /// <remarks>Acquires the directory identity before copying so shutdown can verify partially staged inputs.</remarks>
+    /// <param name="workerSource">The published worker payload directory.</param>
+    /// <param name="ct">The caller's staging cancellation token.</param>
     [SupportedOSPlatform("macos")]
-    internal void StageWorker(string workerSource)
+    internal async Task StageWorkerAsync(string workerSource, CancellationToken ct)
     {
         Directory.CreateDirectory(runRoot, QualifiedLeaseDirectory.PrivateDirectoryMode);
         _runDirectoryId = QualifiedLeaseDirectory.TryCreatePrivateRunDirectory(runRoot, ownerId);
@@ -44,7 +47,7 @@ internal sealed class SupervisedKeycloakRunStager(
         {
             Directory.CreateDirectory(directory.HostPath(RunDirectory), QualifiedLeaseDirectory.PrivateDirectoryMode);
         }
-        CopyPayload(workerSource, Worker.HostPath(RunDirectory));
+        await CopyPayloadAsync(workerSource, Worker.HostPath(RunDirectory), ct);
     }
 
     /// <summary>Verifies the exact run directory before cleanup.</summary>
@@ -73,6 +76,53 @@ internal sealed class SupervisedKeycloakRunStager(
         AppSurfaceKeycloakCredentialSnapshot bindings,
         IEnumerable<WorkloadPlan> workloadPlans,
         PublicConfiguration publicConfiguration, bool historicalServerUser,
+        Func<CancellationToken, Task>? observePublicInputRejection, CancellationToken ct)
+    {
+        var prepared = await PrepareInputsAsync(bindings, workloadPlans, publicConfiguration,
+            observePublicInputRejection, ct);
+
+        ct.ThrowIfCancellationRequested();
+        WriteOwnerFile(Desired, registration.DesiredJson.Span);
+        CreateCertificate();
+        if (prepared.AnchorBytes is { } anchorBytes) WriteOwnerFile(AnchorInput, anchorBytes);
+        WriteOwnerFile(Bootstrap, prepared.BootstrapBytes);
+        if (historicalServerUser)
+            PrepareHistoricalServerMount();
+        WriteOwnerFile(WorkerBindings, prepared.WorkerBindingsBytes);
+        WriteOwnerJson(PublicConfig, prepared.PublicDocument);
+        foreach (var (plan, inputs) in prepared.Workloads)
+        {
+            ct.ThrowIfCancellationRequested();
+            var declaration = plan.Declaration;
+            var target = plan.Payload.HostPath(RunDirectory);
+            Directory.CreateDirectory(target);
+            await CopyPayloadAsync(declaration.PayloadDirectory, target, ct);
+            if (!File.Exists(PayloadPathUnder(target, declaration.AssemblyName))) throw StagingFailure();
+            var coreAssembly = PathUtils.PathUnder(target, WorkerCoreAssembly.Name);
+            if (File.Exists(coreAssembly))
+            {
+                using var staged = File.OpenRead(coreAssembly);
+                using var packaged = File.OpenRead(WorkerCoreAssembly.HostPath(RunDirectory));
+                if (!await HaveSameAssemblyBytesAsync(staged, packaged, ct))
+                    throw StagingFailure();
+            }
+
+            if (plan.PrivateInput is { } privateInput)
+            {
+                Directory.CreateDirectory(privateInput.Mount.HostPath(RunDirectory),
+                    QualifiedLeaseDirectory.PrivateDirectoryMode);
+                WriteOwnerJson(privateInput, inputs);
+            }
+        }
+
+        return prepared.Secrets;
+    }
+
+    /// <summary>Resolves and validates the run's input documents in memory before staging them.</summary>
+    private async Task<PreparedInputs> PrepareInputsAsync(
+        AppSurfaceKeycloakCredentialSnapshot bindings,
+        IEnumerable<WorkloadPlan> workloadPlans,
+        PublicConfiguration publicConfiguration,
         Func<CancellationToken, Task>? observePublicInputRejection, CancellationToken ct)
     {
         var options = registration.Options;
@@ -130,51 +180,27 @@ internal sealed class SupervisedKeycloakRunStager(
             throw;
         }
 
-        var desired = registration.Desired.ToReconcileDesired();
-        var desiredBytes = SerializeBoundedJson(desired, KeycloakWorkerProtocol.MaximumSerializedRealmDeclarationBytes);
         var anchorBytes = client is null ? null : SerializeBoundedJson(
-            new KeycloakMemoryAnchorInput(ownerId, desired.Authority, desired.ClientId, client),
+            new KeycloakMemoryAnchorInput(ownerId, registration.Projection.Authority, registration.Projection.ClientId, client),
             KeycloakWorkerProtocol.MaximumSerializedMemoryAnchorInputBytes);
-        var workerBindingsBytes = SerializeBoundedJson(new KeycloakWorkerBindings(
-            registration.TransportOrigin.OriginalString + "/", user, password,
-            ClientSecret: null, CaptureRoot: null, CaptureRunId: null, BrokerSecrets: providers.ToImmutable())
-        {
-            ClientCredentialReferenceFile = client is null ? null : ClientReference.ContainerPath,
-            ExpectedCaptureRunId = client is null ? null : ownerId
-        }, KeycloakWorkerProtocol.MaximumSerializedWorkerBindingsBytes);
+        var workerBindingsBytes = SerializeBoundedJson(KeycloakWorkerBindings.ForSupervised(
+            registration.TransportOrigin.OriginalString + "/", user, password, providers.ToImmutable(),
+            client is null ? null : ClientReference.ContainerPath, ownerId),
+            KeycloakWorkerProtocol.MaximumSerializedWorkerBindingsBytes);
         var publicDocument = publicConfiguration.ToDocument();
-
-        WriteOwnerFile(Desired, desiredBytes);
-        CreateCertificate();
-        if (anchorBytes is not null) WriteOwnerFile(AnchorInput, anchorBytes);
         var serverConfig = $"bootstrap-admin-username={EscapeKeycloakConfigValue(user)}\nbootstrap-admin-password={EscapeKeycloakConfigValue(password)}\n";
-        WriteOwnerFile(Bootstrap, Encoding.UTF8.GetBytes(serverConfig));
-        if (historicalServerUser)
-            PrepareHistoricalServerMount();
-        WriteOwnerFile(WorkerBindings, workerBindingsBytes);
-        WriteOwnerJson(PublicConfig, publicDocument);
-        foreach (var (plan, inputs) in workloads)
-        {
-            var declaration = plan.Declaration;
-            var target = plan.Payload.HostPath(RunDirectory);
-            Directory.CreateDirectory(target);
-            CopyPayload(declaration.PayloadDirectory, target);
-            if (!File.Exists(PayloadPathUnder(target, declaration.AssemblyName))) throw StagingFailure();
-            var pure = PathUtils.PathUnder(target, WorkerCoreAssembly.Name);
-            if (File.Exists(pure) && !File.ReadAllBytes(pure).AsSpan().SequenceEqual(
-                    File.ReadAllBytes(WorkerCoreAssembly.HostPath(RunDirectory))))
-                throw StagingFailure();
-
-            if (plan.PrivateInput is { } privateInput)
-            {
-                Directory.CreateDirectory(privateInput.Mount.HostPath(RunDirectory),
-                    QualifiedLeaseDirectory.PrivateDirectoryMode);
-                WriteOwnerJson(privateInput, inputs);
-            }
-        }
-
-        return secrets;
+        return new(anchorBytes, Encoding.UTF8.GetBytes(serverConfig), workerBindingsBytes,
+            publicDocument, workloads, secrets);
     }
+
+    /// <summary>Holds the validated documents and resolved workload inputs for this staging operation.</summary>
+    private sealed record PreparedInputs(
+        byte[]? AnchorBytes,
+        byte[] BootstrapBytes,
+        byte[] WorkerBindingsBytes,
+        IReadOnlyDictionary<string, object?> PublicDocument,
+        IReadOnlyList<(WorkloadPlan Plan, Dictionary<string, string> PrivateInputs)> Workloads,
+        IReadOnlyList<string> Secrets);
 
     /// <summary>Escapes the supported value for both the properties file and Keycloak's expression parser.</summary>
     internal static string EscapeKeycloakConfigValue(string value)
@@ -273,7 +299,7 @@ internal sealed class SupervisedKeycloakRunStager(
 
     /// <summary>Creates a host file as owner read/write, flushes it, then makes it owner read-only.</summary>
     /// <remarks>The historical server mount explicitly widens selected files for its distinct container UID.</remarks>
-    private void WriteOwnerFile(MountedFile file, byte[] bytes)
+    private void WriteOwnerFile(MountedFile file, ReadOnlySpan<byte> bytes)
     {
         if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
         var path = file.HostPath(RunDirectory);
@@ -297,9 +323,14 @@ internal sealed class SupervisedKeycloakRunStager(
             throw AppSurfaceKeycloakCredentialBindings.Invalid();
     }
 
-    /// <summary>Copies a bounded payload into freshly staged storage, preserving native names and refusing links and existing targets.</summary>
-    internal static void CopyPayload(string source, string destination)
+    /// <summary>Copies a payload of at most 4,096 entries, preserving native names and refusing links and existing targets.</summary>
+    /// <remarks>Cancellation can leave a partial payload in the owned run directory. The coordinator verifies shutdown before cleaning private inputs.</remarks>
+    /// <param name="source">The source payload directory.</param>
+    /// <param name="destination">The owned destination directory.</param>
+    /// <param name="ct">Cancellation to observe during enumeration and file copies.</param>
+    internal static async Task CopyPayloadAsync(string source, string destination, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (new DirectoryInfo(source).LinkTarget is not null) throw new IOException();
         var pending = new Stack<string>();
         pending.Push(source);
@@ -309,6 +340,7 @@ internal sealed class SupervisedKeycloakRunStager(
         {
             foreach (var child in Directory.EnumerateFileSystemEntries(directory))
             {
+                ct.ThrowIfCancellationRequested();
                 if (++entries > 4096) throw new IOException();
                 if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) != 0) throw new IOException();
                 if (Directory.Exists(child)) pending.Push(child);
@@ -318,14 +350,15 @@ internal sealed class SupervisedKeycloakRunStager(
         if (files.Count == 0) throw new IOException();
         foreach (var file in files)
         {
+            ct.ThrowIfCancellationRequested();
             if (new FileInfo(file).LinkTarget is not null) throw new IOException();
             var target = PayloadPathUnder(destination, Path.GetRelativePath(source, file));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            CopyRegularFile(file, target);
+            await CopyRegularFileAsync(file, target, ct);
         }
     }
 
-    private static void CopyRegularFile(string source, string target)
+    private static async Task CopyRegularFileAsync(string source, string target, CancellationToken ct)
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
             throw new PlatformNotSupportedException();
@@ -341,8 +374,43 @@ internal sealed class SupervisedKeycloakRunStager(
             Access = FileAccess.Write,
             Share = FileShare.None
         });
-        input.CopyTo(output);
+        await CopyFileContentsAsync(input, output, ct);
+    }
+
+    /// <summary>Streams one staged file with cancellation and flushes completed content to disk.</summary>
+    /// <param name="input">The validated source stream.</param>
+    /// <param name="output">The exclusively created destination file.</param>
+    /// <param name="ct">Cancellation to observe during the transfer and around the synchronous disk flush.</param>
+    internal static async Task CopyFileContentsAsync(Stream input, FileStream output, CancellationToken ct)
+    {
+        await input.CopyToAsync(output, ct);
+        ct.ThrowIfCancellationRequested();
         output.Flush(flushToDisk: true);
+        ct.ThrowIfCancellationRequested();
+    }
+
+    /// <summary>Compares the complete staged and packaged assemblies byte for byte with fixed-size buffers.</summary>
+    /// <param name="staged">A readable, seekable stream positioned at the start of the staged assembly.</param>
+    /// <param name="packaged">A readable, seekable stream positioned at the start of the packaged assembly.</param>
+    /// <param name="ct">The staging cancellation token.</param>
+    /// <returns>Whether the streams have the same length and contents.</returns>
+    internal static async Task<bool> HaveSameAssemblyBytesAsync(Stream staged, Stream packaged, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (staged.Length != packaged.Length) return false;
+
+        const int chunkSize = 64 * 1024;
+        var stagedBytes = new byte[chunkSize];
+        var packagedBytes = new byte[chunkSize];
+        while (true)
+        {
+            var stagedRead = await staged.ReadAtLeastAsync(stagedBytes, chunkSize, throwOnEndOfStream: false, cancellationToken: ct);
+            var packagedRead = await packaged.ReadAtLeastAsync(packagedBytes, chunkSize, throwOnEndOfStream: false, cancellationToken: ct);
+            ct.ThrowIfCancellationRequested();
+            if (!stagedBytes.AsSpan(0, stagedRead).SequenceEqual(packagedBytes.AsSpan(0, packagedRead)))
+                return false;
+            if (stagedRead < chunkSize) return true;
+        }
     }
 
     private static AppSurfaceKeycloakException StagingFailure() => ForSupervisedExecution(OwnershipUnavailable);

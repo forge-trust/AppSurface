@@ -18,8 +18,6 @@ import uuid
 from memory_fixture import (
     Docker,
     SDK,
-    STOP_LIMIT,
-    commit_active_marker_clear,
     container_create_args,
     container_ids_by_exact_name,
     durable_new,
@@ -29,6 +27,7 @@ from memory_fixture import (
     stop_owned,
     verify_stopped,
 )
+from replay_environment import STOP_BOUND_SECONDS, commit_active_marker_clear
 
 CASES = ("success", "root-exit", "sigterm", "parent-crash", "create-crash", "start-crash", "inventory-failure", "restart-race", "clear-deadline", "clear-commit", "members", "member-root-exit", "member-parent-crash")
 
@@ -117,7 +116,7 @@ def clear_verified(root, docker, config, identifier, deadline, recovery=False):
     if config["scenario"] == "clear-commit" and not recovery:
         injected_failure = TimeoutError("injected expiry during clear commit")
     completed = commit_active_marker_clear(root / "active.json", marker, deadline, injected_failure=injected_failure)
-    return completed - (deadline - STOP_LIMIT)
+    return completed - (deadline - STOP_BOUND_SECONDS)
 
 
 def controller(config_path, recovery=False, expected_owner=None):
@@ -132,7 +131,7 @@ def controller(config_path, recovery=False, expected_owner=None):
             if docker.daemon() != marker["daemonId"]:
                 return 74
             identifier = inspect_profile(docker.inspect(config["name"]), config)["Id"]
-            deadline = time.monotonic() + STOP_LIMIT
+            deadline = time.monotonic() + STOP_BOUND_SECONDS
             try:
                 stopped = verify_stopped(docker, config, identifier, deadline)
             except RuntimeError:
@@ -174,7 +173,7 @@ def controller(config_path, recovery=False, expected_owner=None):
         if config["scenario"] in ("parent-crash", "member-parent-crash"):
             os._exit(93)
         start = time.monotonic()
-        deadline = start + STOP_LIMIT
+        deadline = start + STOP_BOUND_SECONDS
         try:
             stop_owned(docker, config, identifier, deadline)
             verify_members_stopped(docker, config, identifier, deadline)
@@ -273,6 +272,7 @@ def main():
                 raise AssertionError(name)
 
         process = None
+        recovery = None
         identifier = None
         error = None
         maximum_stop = None
@@ -344,7 +344,7 @@ def main():
                             docker.run("start", identifier)
                             check("explicit-restart-observed-before-final-recheck", docker.inspect(identifier)["State"]["Running"])
                             durable_new(root / "recheck.release", {"restarted": True})
-                    process.wait(timeout=STOP_LIMIT)
+                    process.wait(timeout=STOP_BOUND_SECONDS)
                     check("bounded-parent-exit", process.returncode in (0, 41, 43, 93))
                 uncertain = scenario in ("parent-crash", "member-parent-crash", "create-crash", "start-crash", "inventory-failure", "restart-race", "clear-deadline", "clear-commit")
                 if uncertain:
@@ -356,7 +356,7 @@ def main():
                         failed_outcome = json.loads((root / "outcome.json").read_text())
                         host_stop_seconds = failed_outcome["stopSeconds"]
                         host_clean = failed_outcome["clean"]
-                        check("failed-host-stop-bounded-and-not-clean", host_stop_seconds < STOP_LIMIT and not host_clean)
+                        check("failed-host-stop-bounded-and-not-clean", host_stop_seconds < STOP_BOUND_SECONDS and not host_clean)
                     wrong = subprocess.run([*controller_command, "recover", str(config_path), uuid.uuid4().hex],
                                            capture_output=True, timeout=5, cwd=isolated)
                     check("wrong-owner-recovery-rejected", wrong.returncode == 73 and (root / "active.json").read_bytes() == marker_before)
@@ -367,14 +367,14 @@ def main():
                               and (root / "active.json").read_bytes() == marker_before
                               and docker.inspect(identifier)["State"]["Running"])
                     # Fixture cleanup is separate from recovery authority: stop only the validated task-owned container.
-                    stop_owned(docker, config, identifier, time.monotonic() + STOP_LIMIT)
+                    stop_owned(docker, config, identifier, time.monotonic() + STOP_BOUND_SECONDS)
                     for barrier in ("preclean.ready", "preclean.release"):
                         (root / barrier).unlink(missing_ok=True)
                     recovery = subprocess.Popen([*controller_command, "recover", str(config_path), run_id],
                                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=isolated)
                     await_file(root / "preclean.ready", recovery)
                     observe_preclean(root, docker, config, identifier, check)
-                    recovery.wait(timeout=STOP_LIMIT)
+                    recovery.wait(timeout=STOP_BOUND_SECONDS)
                     check("recovery-only-completed", recovery.returncode == 0 and json.loads((root / "recovery.json").read_text())["workloadsStarted"] is False)
                     maximum_stop = json.loads((root / "recovery.json").read_text())["stopSeconds"]
                 else:
@@ -384,7 +384,7 @@ def main():
                     check("clean-requires-independent-stopped-observation", outcome["clean"])
                     maximum_stop = outcome["stopSeconds"]
                     check("signal-or-required-failure-exits-nonzero", process.returncode == (41 if scenario in ("sigterm", "root-exit", "member-root-exit") else 0))
-                check("whole-stop-bound", maximum_stop < STOP_LIMIT)
+                check("whole-stop-bound", maximum_stop < STOP_BOUND_SECONDS)
                 check("active-cleared-after-observation", not (root / "active.json").exists())
                 check("owner-lock-file-preserved", (root / "owner.lock").exists())
                 check("empty-cache-remains-empty", not any((root / "empty-nuget").iterdir()))
@@ -396,9 +396,10 @@ def main():
         except Exception as failure:
             error = type(failure).__name__ + ": " + str(failure)[:240]
         finally:
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
+            for child in (process, recovery):
+                if child is not None and child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
             # On failure preserve active state and stopped container records, rather than claiming recovery.
             if identifier is None and (root / "active.json").exists():
                 try:
@@ -406,13 +407,15 @@ def main():
                     if candidate:
                         identifier = inspect_profile(docker.inspect(candidate), config, candidate)["Id"]
                 except Exception:
+                    # Failed discovery leaves the active marker and fixture files available for recovery.
                     pass
             if identifier is not None:
                 try:
                     names = container_ids_by_exact_name(docker, config["name"])
                     if names == identifier:
-                        stop_owned(docker, config, identifier, time.monotonic() + STOP_LIMIT)
+                        stop_owned(docker, config, identifier, time.monotonic() + STOP_BOUND_SECONDS)
                 except Exception:
+                    # Failed ownership or stop verification must not authorize cleanup or marker clearing.
                     pass
             for name in ("controller.log", "outcome.json", "recovery.json", "created.json", "preclean.ready", "preclean.release", "active.json", "member-intents.json", "worker-created.json", "web-created.json"):
                 if (root / name).exists():
@@ -427,7 +430,8 @@ def main():
         if error:
             break
     receipt = {"schema": 1, "kind": "supervised-container-boundary-primitive", "passed": all(case["passed"] for case in results),
-               "image": SDK, "imageId": image["Id"], "daemonId": daemon, "stopBoundSeconds": STOP_LIMIT,
+               "image": SDK, "imageId": image["Id"], "daemonId": daemon,
+               "stopBoundSeconds": float(STOP_BOUND_SECONDS),
                "sourceSha256": source_hashes["run-supervised-boundary.py"], "sourceHashes": source_hashes,
                "cases": results,
                "noClaim": ["Aspire integration", "credential transport across container boundary", "packaged worker closure", "browser acceptance", "production API acceptance"]}

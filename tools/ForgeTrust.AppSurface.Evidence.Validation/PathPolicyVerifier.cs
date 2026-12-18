@@ -99,7 +99,7 @@ internal static partial class PathPolicyVerifier
                 await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
             var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
-            var (head, expandedHeadPaths) = await ScanAsync(repository, headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken,
+            var (head, expandedHeadPaths) = await ScanAsync(headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken,
                 (configuration, artifacts) => CreateProjectSettings(headTree.Commit, configuration, artifacts),
                 lateSourceCandidates: requiredPaths);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
@@ -117,7 +117,7 @@ internal static partial class PathPolicyVerifier
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
                 await MaterializeSnapshotsAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
-                (before, _) = await ScanAsync(repository, baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken,
+                (before, _) = await ScanAsync(baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken,
                     (configuration, artifacts) => CreateProjectSettings(baseTree.Commit, configuration, artifacts));
             }
 
@@ -143,20 +143,9 @@ internal static partial class PathPolicyVerifier
             ValidationConsole.Out.WriteLine("C# path policy passed.");
             return 0;
 
-            PathPolicyProjectSettings CreateProjectSettings(string commit, string configuration, string artifacts)
-            {
-                Task<PathPolicyCompatibilityInputs>? prepared = null;
-                return new(docsOverlayPath, ResolveRestoreArgumentsAsync);
-
-                async Task<IReadOnlyList<string>?> ResolveRestoreArgumentsAsync(string project, CancellationToken token)
-                {
-                    if (!PathPolicyCompatibilityInputs.AppliesTo(project))
-                        return null;
-                    var inputs = await (prepared ??= PathPolicyCompatibilityInputs.PrepareAsync(
-                        repository, compatibilityRunnerRoot, commit, configuration, artifacts, dotnet, token)).ConfigureAwait(false);
-                    return inputs.GetRestoreArguments(project);
-                }
-            }
+            PathPolicyProjectSettings CreateProjectSettings(string commit, string configuration, string artifacts) =>
+                new(docsOverlayPath, compatibilityInputs: token => PathPolicyCompatibilityInputs.PrepareAsync(
+                    repository, compatibilityRunnerRoot, commit, configuration, artifacts, dotnet, token));
         }
         finally
         {
@@ -411,7 +400,7 @@ internal static partial class PathPolicyVerifier
         }
     }
 
-    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(string repository, string root, IReadOnlyCollection<string> paths,
+    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(string root, IReadOnlyCollection<string> paths,
         IReadOnlyCollection<string> requiredPaths, IReadOnlyCollection<string> expandOwners, string dotnet, string scratch,
         CancellationToken cancellationToken, Func<string, string, PathPolicyProjectSettings> createProjectSettings,
         IReadOnlyCollection<string>? lateSourceCandidates = null)
@@ -419,14 +408,12 @@ internal static partial class PathPolicyVerifier
         var result = new List<Occurrence>();
         var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
         var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
-        var configBaseline = new PathPolicyConfigFixtureBaseline(repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
         foreach (var configuration in Configurations)
         {
             var configurationScratch = PathUtils.PathUnder(scratch, configuration);
             var projectSettings = createProjectSettings(configuration, configurationScratch);
             var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(root, configuration), paths, dotnet,
-                configurationScratch, cancellationToken, expandOwners, lateSourceCandidates, configuration,
-                configBaseline, projectSettings);
+                configurationScratch, cancellationToken, expandOwners, lateSourceCandidates, configuration, projectSettings);
             coveredPaths.UnionWith(contexts.Select(context => context.Path));
             foreach (var context in contexts)
             {

@@ -1,7 +1,40 @@
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
+[Collection("auth-aspire-keycloak-apphost-environment")]
 public sealed class AppSurfaceKeycloakSupervisedOptionsTests
 {
+    [Fact]
+    public void SnapshotUsesConfiguredRootsWhenTheAmbientTemporaryDirectoryCannotBeResolved()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        using var directory = new TempDirectory();
+        var options = new AppSurfaceKeycloakSupervisedOptions
+        {
+            LeaseRoot = TestPathUtils.PathUnder(directory.Path, "leases"),
+            RunRoot = TestPathUtils.PathUnder(directory.Path, "runs"),
+        };
+        var unresolvedTemp = TestPathUtils.PathUnder(directory.Path, "symlink-loop");
+        Directory.CreateSymbolicLink(unresolvedTemp, unresolvedTemp);
+        var previousTemp = Environment.GetEnvironmentVariable("TMPDIR");
+        try
+        {
+            Environment.SetEnvironmentVariable("TMPDIR", unresolvedTemp);
+            Assert.ThrowsAny<IOException>(() => AppSurfaceKeycloakSupervisedOptions.GetDefaultRunRoot());
+
+            var snapshot = options.Snapshot();
+
+            Assert.NotSame(options, snapshot);
+            Assert.Equal(options.LeaseRoot, snapshot.LeaseRoot);
+            Assert.Equal(options.RunRoot, snapshot.RunRoot);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TMPDIR", previousTemp);
+        }
+    }
+
     [Theory]
     [InlineData(false, "nested-temp")]
     [InlineData(true, "nested-temp")]

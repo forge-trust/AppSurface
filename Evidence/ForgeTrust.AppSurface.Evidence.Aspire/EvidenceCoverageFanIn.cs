@@ -332,22 +332,19 @@ public static partial class EvidenceCoverageFanIn
     }
     private static Exception Reject(string message, Exception? inner = null) => new InvalidDataException(message, inner);
 
-    private static void VerifySolution(JsonElement timings, EvidenceCoverageFanInRequest r)
+    private static void VerifySolution(JsonElement timings, EvidenceCoverageFanInRequest request)
     {
-        if (timings.GetProperty("configuration").GetString() != r.Configuration
-            || timings.GetProperty("coverageDriver").GetString() != "collector"
-            || timings.GetProperty("merge").GetProperty("exitCode").GetInt32() != 0
-            || timings.GetProperty("artifacts").GetProperty("coverageFiles").GetInt32() != r.ExpectedTestProjects.Count)
-            throw Reject("Primary solution timing summary failed.");
-        var projects = timings.GetProperty("projects").EnumerateArray().ToArray();
-        if (projects.Length != r.ExpectedTestProjects.Count) throw Reject("Primary solution project inventory is incomplete.");
-        var actual = projects.Select(x => x.GetProperty("project").GetString()!).ToArray();
-        if (actual.Distinct(StringComparer.Ordinal).Count() != actual.Length || !actual.ToHashSet(StringComparer.Ordinal).SetEquals(r.ExpectedTestProjects))
-            throw Reject("Primary solution project inventory differs.");
-        if (projects.Any(x => x.GetProperty("exitCode").GetInt32() != 0
-            || x.GetProperty("executionStatus").GetString() != "completed"
-            || x.GetProperty("coverageArtifactStatus").GetString() != "produced"))
-            throw Reject("Primary solution project did not complete successfully.");
+        var failure = CoverageTimingInventory.GetFailure(timings, request.ExpectedTestProjects.ToArray(),
+            request.Configuration, "collector");
+        if (failure is null) return;
+
+        throw Reject(failure switch
+        {
+            CoverageTimingInventory.Failure.Summary => "Primary solution timing summary failed.",
+            CoverageTimingInventory.Failure.ProjectCount => "Primary solution project inventory is incomplete.",
+            CoverageTimingInventory.Failure.ProjectInventory => "Primary solution project inventory differs.",
+            _ => "Primary solution project did not complete successfully.",
+        });
     }
 
     private static void VerifyNormalization(XDocument raw, XDocument normalized, string root)

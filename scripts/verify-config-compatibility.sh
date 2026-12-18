@@ -59,8 +59,10 @@ if ((print_baseline_commit)); then
 fi
 
 package_ids=()
+package_id_keys=()
 package_projects=()
 candidate_version_properties=()
+candidate_version_property_keys=()
 inventory_path="$repo_root/tests/config-key-compatibility/package-family.tsv"
 if [[ ! -f "$inventory_path" || -L "$inventory_path" ]]; then
   echo "Compatibility package inventory is missing or not a regular file: $inventory_path" >&2
@@ -83,19 +85,24 @@ while IFS= read -r row || [[ -n "$row" ]]; do
     echo "Compatibility package inventory contains an invalid field." >&2
     exit 2
   fi
+  # Compare NuGet IDs and MSBuild properties case-insensitively while retaining their declared spelling.
+  package_id_key=$(printf '%s' "$package_id" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  version_property_key=$(printf '%s' "$version_property" | LC_ALL=C tr '[:upper:]' '[:lower:]')
   if ((${#package_ids[@]} > 0)); then
     for existing_index in "${!package_ids[@]}"; do
-      if [[ "${package_ids[existing_index]}" == "$package_id" ||
+      if [[ "${package_id_keys[existing_index]}" == "$package_id_key" ||
           "${package_projects[existing_index]}" == "$project_path" ||
-          "${candidate_version_properties[existing_index]}" == "$version_property" ]]; then
+          "${candidate_version_property_keys[existing_index]}" == "$version_property_key" ]]; then
         echo "Compatibility package inventory contains a duplicate ID, project, or version property." >&2
         exit 2
       fi
     done
   fi
   package_ids+=("$package_id")
+  package_id_keys+=("$package_id_key")
   package_projects+=("$project_path")
   candidate_version_properties+=("$version_property")
+  candidate_version_property_keys+=("$version_property_key")
 done < "$inventory_path"
 
 if ((${#package_ids[@]} == 0)); then
@@ -119,9 +126,9 @@ pack_family() {
 }
 
 apply_previous_overlay() {
-  # The historical Config project omitted references used by its source.
-  local previous_source=$1 fixture_source=$2
-  cp "$fixture_source/tests/config-key-compatibility/old-build/Directory.Build.targets" "$previous_source/Directory.Build.targets"
+  # Keep the historical build overlay with the runner, even when comparing a base that predates it.
+  local previous_source=$1
+  cp "$repo_root/tests/config-key-compatibility/old-build/Directory.Build.targets" "$previous_source/Directory.Build.targets"
 }
 
 if [[ -n "$compiler_inputs" || -n "$snapshot_commit" ]]; then
@@ -145,7 +152,7 @@ if [[ -n "$compiler_inputs" || -n "$snapshot_commit" ]]; then
 
   git --no-replace-objects -C "$source_repository" archive "$old_commit" | tar -xf - -C "$compiler_inputs/previous-source"
   git --no-replace-objects -C "$source_repository" archive "$snapshot_commit" | tar -xf - -C "$compiler_inputs/candidate-source"
-  apply_previous_overlay "$compiler_inputs/previous-source" "$compiler_inputs/candidate-source"
+  apply_previous_overlay "$compiler_inputs/previous-source"
   candidate_version="0.2.0-pathpolicy.$snapshot_commit"
   pack_family "$compiler_inputs/previous-source" "$old_package_version" "$compiler_inputs/previous" --force-evaluate
   pack_family "$compiler_inputs/candidate-source" "$candidate_version" "$compiler_inputs/candidate" --locked-mode
@@ -202,7 +209,7 @@ if [[ "$(git -C "$archive_root" rev-parse HEAD)" != "$old_commit" ]]; then
   exit 2
 fi
 
-apply_previous_overlay "$archive_root" "$repo_root"
+apply_previous_overlay "$archive_root"
 echo "Building previous package family from $old_commit"
 pack_family "$archive_root" "$old_package_version" "$package_root" --force-evaluate
 
@@ -219,16 +226,17 @@ fixture_obj="$run_root/obj"
 fixture_bin="$run_root/bin"
 mkdir -p "$fixture_obj" "$fixture_bin"
 
+fixture_properties=(
+  "-p:AppSurfacePackageVersion=$old_package_version"
+  "-p:BaseIntermediateOutputPath=$fixture_obj/"
+  "-p:MSBuildProjectExtensionsPath=$fixture_obj/"
+)
 "$dotnet_host" restore "$fixture_source" --disable-build-servers -m:1 \
   --source "$package_root" \
   --source https://api.nuget.org/v3/index.json \
-  -p:AppSurfacePackageVersion="$old_package_version" \
-  -p:BaseIntermediateOutputPath="$fixture_obj/" \
-  -p:MSBuildProjectExtensionsPath="$fixture_obj/"
+  "${fixture_properties[@]}"
 "$dotnet_host" build "$fixture_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
-  -p:AppSurfacePackageVersion="$old_package_version" \
-  -p:BaseIntermediateOutputPath="$fixture_obj/" \
-  -p:MSBuildProjectExtensionsPath="$fixture_obj/" \
+  "${fixture_properties[@]}" \
   -p:OutputPath="$fixture_bin/"
 
 baseline_output="$fixture_root/baseline-result.txt"
@@ -242,19 +250,19 @@ plugin_source="$repo_root/tests/config-key-compatibility/previous-provider-plugi
 plugin_obj="$run_root/plugin-obj"
 plugin_bin="$run_root/plugin-bin"
 mkdir -p "$plugin_obj" "$plugin_bin"
+plugin_properties=(
+  "-p:AppSurfacePackageVersion=$old_package_version"
+  "-p:NuGetLockFilePath=$plugin_obj/packages.lock.json"
+  "-p:BaseIntermediateOutputPath=$plugin_obj/"
+  "-p:MSBuildProjectExtensionsPath=$plugin_obj/"
+)
 "$dotnet_host" restore "$plugin_source" --disable-build-servers -m:1 \
   --source "$package_root" \
   --source https://api.nuget.org/v3/index.json \
-  -p:AppSurfacePackageVersion="$old_package_version" \
-  -p:NuGetLockFilePath="$plugin_obj/packages.lock.json" \
   -p:RestoreLockedMode=false \
-  -p:BaseIntermediateOutputPath="$plugin_obj/" \
-  -p:MSBuildProjectExtensionsPath="$plugin_obj/"
+  "${plugin_properties[@]}"
 "$dotnet_host" build "$plugin_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
-  -p:AppSurfacePackageVersion="$old_package_version" \
-  -p:NuGetLockFilePath="$plugin_obj/packages.lock.json" \
-  -p:BaseIntermediateOutputPath="$plugin_obj/" \
-  -p:MSBuildProjectExtensionsPath="$plugin_obj/" \
+  "${plugin_properties[@]}" \
   -p:OutputPath="$plugin_bin/"
 plugin_path="$plugin_bin/PreviousProviderPlugin.dll"
 if [[ ! -f "$plugin_path" ]]; then
@@ -268,7 +276,7 @@ echo "PREVIOUS CHECKOUT: $archive_root"
 echo "PREVIOUS PROVIDER PLUGIN: $plugin_path"
 
 if [[ -z "$candidate_root" ]]; then
-  echo "CANDIDATE FOUNDATION PENDING: provide --candidate-packages DIR after the four candidate packages build."
+  echo "CANDIDATE FOUNDATION PENDING: provide --candidate-packages DIR after the candidate packages build."
   exit 0
 fi
 
@@ -312,68 +320,45 @@ candidate_bin="$run_root/candidate-bin"
 mkdir -p "$candidate_obj" "$candidate_bin"
 candidate_source="$repo_root/tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj"
 candidate_restore_log="$fixture_root/candidate-restore.log"
-candidate_version_args=()
+candidate_properties=(
+  "-p:NuGetLockFilePath=$candidate_obj/packages.lock.json"
+  "-p:BaseIntermediateOutputPath=$candidate_obj/"
+  "-p:MSBuildProjectExtensionsPath=$candidate_obj/"
+)
 for property in "${candidate_version_properties[@]}"; do
-  candidate_version_args+=("-p:$property=$candidate_version")
+  candidate_properties+=("-p:$property=$candidate_version")
 done
 "$dotnet_host" restore "$candidate_source" --disable-build-servers -m:1 \
   --source "$candidate_root" \
   --source "$package_root" \
   --source https://api.nuget.org/v3/index.json \
-  "${candidate_version_args[@]}" \
-  -p:NuGetLockFilePath="$candidate_obj/packages.lock.json" \
   -p:RestoreLockedMode=false \
-  -p:BaseIntermediateOutputPath="$candidate_obj/" \
-  -p:MSBuildProjectExtensionsPath="$candidate_obj/" 2>&1 | tee "$candidate_restore_log"
+  "${candidate_properties[@]}" 2>&1 | tee "$candidate_restore_log"
 "$dotnet_host" build "$candidate_source" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
-  "${candidate_version_args[@]}" \
-  -p:NuGetLockFilePath="$candidate_obj/packages.lock.json" \
-  -p:BaseIntermediateOutputPath="$candidate_obj/" \
-  -p:MSBuildProjectExtensionsPath="$candidate_obj/" \
+  "${candidate_properties[@]}" \
   -p:OutputPath="$candidate_bin/"
 
-extract_package_assembly() {
-  local package_file=$1 assembly_name=$2 extract_root=$3
-  local target="$extract_root/$assembly_name.dll"
-  if [[ ! -f "$target" ]]; then
-    mkdir -p "$extract_root"
-    unzip -oq "$package_file" "lib/net10.0/$assembly_name.dll" -d "$extract_root"
-    mv "$extract_root/lib/net10.0/$assembly_name.dll" "$target"
-    rmdir -p "$extract_root/lib/net10.0" 2>/dev/null || true
-  fi
-  printf '%s' "$target"
-}
-
-old_assembly_root="$run_root/old-package-assemblies"
-old_core_dll=$(extract_package_assembly "$(package_path "$package_root" ForgeTrust.AppSurface.Core "$old_package_version")" ForgeTrust.AppSurface.Core "$old_assembly_root/core")
-old_config_dll=$(extract_package_assembly "$(package_path "$package_root" ForgeTrust.AppSurface.Config "$old_package_version")" ForgeTrust.AppSurface.Config "$old_assembly_root/config")
-old_local_dll=$(extract_package_assembly "$(package_path "$package_root" ForgeTrust.AppSurface.Config.LocalSecrets "$old_package_version")" ForgeTrust.AppSurface.Config.LocalSecrets "$old_assembly_root/local")
-old_google_dll=$(extract_package_assembly "$(package_path "$package_root" ForgeTrust.AppSurface.Config.GoogleSecretManager "$old_package_version")" ForgeTrust.AppSurface.Config.GoogleSecretManager "$old_assembly_root/google")
 candidate_bootstrap="$candidate_bin/CandidateBootstrap.dll"
 
 run_bootstrap() {
-  local label=$1 mode=$2 assembly_path=$3
-  local output="$fixture_root/$label.txt"
-  "$dotnet_host" "$candidate_bootstrap" "$mode" "$assembly_path" | tee "$output"
+  local receipt=$1 mode=$2 assembly_path=$3
+  "$dotnet_host" "$candidate_bootstrap" "$mode" "$assembly_path" > "$receipt" 2>&1
 }
 
-guarded_output=$(run_bootstrap guarded guarded "$plugin_path" 2>&1)
-printf '%s\n' "$guarded_output" > "$fixture_root/guarded-old-plugin.txt"
+run_bootstrap "$fixture_root/guarded-old-plugin.txt" guarded "$plugin_path"
 if ! grep -Eq '^GUARDED REJECTED: Code: config-package-version-mismatch$' "$fixture_root/guarded-old-plugin.txt"; then
   echo "Guarded old-plugin execution did not produce the normative package mismatch diagnostic." >&2
   exit 1
 fi
 
-unguarded_output=$(run_bootstrap unguarded unguarded "$plugin_path" 2>&1)
-printf '%s\n' "$unguarded_output" > "$fixture_root/unguarded-old-plugin.txt"
+run_bootstrap "$fixture_root/unguarded-old-plugin.txt" unguarded "$plugin_path"
 if ! grep -Eq '^UNGUARDED RUNTIME FAILURE: (TypeLoadException|FileLoadException|FileNotFoundException|ReflectionTypeLoadException)$' "$fixture_root/unguarded-old-plugin.txt"; then
   echo "Unguarded old-plugin control did not demonstrate an actual runtime loader failure." >&2
   exit 1
 fi
 
 for boundary in startup dependencies host-builder; do
-  output=$(run_bootstrap "$boundary" "$boundary" "$plugin_path" 2>&1)
-  printf '%s\n' "$output" > "$fixture_root/$boundary.txt"
+  run_bootstrap "$fixture_root/$boundary.txt" "$boundary" "$plugin_path"
   if ! grep -Eq 'REJECTED: Code: config-package-version-mismatch$' "$fixture_root/$boundary.txt" \
       || ! grep -Eq '^CALLBACKS: root-factory=0 dependency-registration=0$' "$fixture_root/$boundary.txt"; then
     echo "$boundary did not reject the old plugin before module callbacks." >&2
@@ -381,15 +366,22 @@ for boundary in startup dependencies host-builder; do
   fi
 done
 
-for matrix in \
-  "mixed-old-core:$old_core_dll" \
-  "mixed-old-config:$old_config_dll" \
-  "mixed-old-local-secrets:$old_local_dll" \
-  "mixed-old-google:$old_google_dll"; do
-  label=${matrix%%:*}
-  assembly=${matrix#*:}
-  output=$(run_bootstrap "$label" guarded-package "$assembly" 2>&1)
-  printf '%s\n' "$output" > "$fixture_root/$label.txt"
+for id in "${package_ids[@]}"; do
+  # Each probe loads only its own historical assembly from the exact packed archive.
+  package_file=$(package_path "$package_root" "$id" "$old_package_version")
+  assembly_root="$run_root/old-package-assemblies/$id"
+  assembly="$assembly_root/$id.dll"
+  mkdir -p "$assembly_root"
+  if ! unzip -p "$package_file" "lib/net10.0/$id.dll" > "$assembly" || [[ ! -s "$assembly" ]]; then
+    echo "Unable to extract historical $id assembly from $package_file." >&2
+    exit 1
+  fi
+
+  label="mixed-old-$id"
+  if ! run_bootstrap "$fixture_root/$label.txt" guarded-package "$assembly"; then
+    echo "$label failed to run the historical package guard." >&2
+    exit 1
+  fi
   if ! grep -Eq '^GUARDED REJECTED: Code: config-package-version-mismatch$' "$fixture_root/$label.txt"; then
     echo "$label did not produce the normative package mismatch diagnostic." >&2
     exit 1
@@ -400,6 +392,6 @@ cat <<EOF
 RUNTIME GUARD PASS: old plugin was loaded as metadata, rejected by ConfigPackageCompatibility.ValidateAssemblies before GetTypes/activation, and produced config-package-version-mismatch.
 STARTUP BOUNDARIES PASS: RunAsync(string[]), early RegisterDependencies, and CreateHostBuilder rejected the old plugin with zero root-factory and dependency callbacks.
 UNGUARDED CONTROL PASS: old plugin produced an actual loader failure when activation was attempted without the guard.
-MIXED FAMILY PASS: old Core, Config, LocalSecrets, and Google assemblies each rejected independently by own-identity validation, with no old plugin loaded.
+MIXED FAMILY PASS: each historical package assembly was rejected independently by own-identity validation, with no old plugin loaded.
 CANDIDATE BOOTSTRAP: $candidate_bootstrap
 EOF

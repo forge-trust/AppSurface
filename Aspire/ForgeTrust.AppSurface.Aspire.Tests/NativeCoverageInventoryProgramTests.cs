@@ -36,22 +36,27 @@ public sealed class NativeCoverageInventoryProgramTests
         Assert.Equal(4_000_000, accountingLimits.GetProperty("maximumAdmittedRecords").GetInt32());
         Assert.Equal(10_000, accountingLimits.GetProperty("maximumStagedFiles").GetInt32());
         var matrix = root.GetProperty("matrix").GetProperty("include").EnumerateArray().ToArray();
-        Assert.Equal(expectedCount, matrix.Length);
+        Assert.Equal(expectedCount - 1, matrix.Length);
         Assert.Equal(
             includeKeycloak
                 ? new[] { "linux", "windows", "darwin", "darwin-arm64-keycloak", "linux-arm64-keycloak" }
                 : new[] { "linux", "windows", "darwin" },
             producers.Select(producer => producer.GetProperty("id").GetString()));
         var matrixById = matrix.ToDictionary(item => item.GetProperty("producerId").GetString()!, StringComparer.Ordinal);
-        foreach (var producer in producers)
+        Assert.DoesNotContain("linux", matrixById.Keys);
+        string[] sharedFields = ["runner", "nativePlatform", "osArchitecture", "processArchitecture", "testProjects", "filter", "keycloak"];
+        Assert.All(producers, producer => Assert.Equal(
+            sharedFields.Append("id").Order(StringComparer.Ordinal),
+            producer.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal)));
+        Assert.All(matrix, entry => Assert.Equal(
+            sharedFields.Append("producerId").Order(StringComparer.Ordinal),
+            entry.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal)));
+        foreach (var producer in producers.Where(producer => producer.GetProperty("id").GetString() != "linux"))
         {
             var transported = matrixById[producer.GetProperty("id").GetString()!];
-            Assert.Equal(
-                producer.GetProperty("testProjects").EnumerateArray().Select(project => project.GetString()),
-                transported.GetProperty("testProjects").EnumerateArray().Select(project => project.GetString()));
-            Assert.Equal(producer.GetProperty("filter").GetString(), transported.GetProperty("filter").GetString());
-            Assert.Equal(producer.GetProperty("runner").GetString(), transported.GetProperty("runner").GetString());
-            Assert.Equal(producer.GetProperty("keycloak").GetBoolean(), transported.GetProperty("keycloak").GetBoolean());
+            foreach (var field in sharedFields)
+                Assert.True(JsonElement.DeepEquals(producer.GetProperty(field), transported.GetProperty(field)),
+                    $"The matrix entry for {producer.GetProperty("id").GetString()} must match the inventory's {field}.");
         }
 
         var workflowDirectory = TestPathUtils.PathUnder(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), ".github", "workflows");
@@ -64,7 +69,8 @@ public sealed class NativeCoverageInventoryProgramTests
         {
             Assert.False(producer.GetProperty("keycloak").GetBoolean());
             Assert.Equal(baselineProjects, producer.GetProperty("testProjects").EnumerateArray().Select(project => project.GetString()));
-            Assert.Equal(baselineFilter, producer.GetProperty("filter").GetString());
+            var id = producer.GetProperty("id").GetString();
+            Assert.Equal(id == "linux" ? "solution" : baselineFilter, producer.GetProperty("filter").GetString());
         });
 
         if (includeKeycloak)

@@ -25,6 +25,7 @@ public sealed class CoverageAsyncOperandDecodingTests
     [Theory]
     [InlineData(0x72)] // ldstr expects a user string.
     [InlineData(0x28)] // call expects a method.
+    [InlineData(0x29)] // calli expects a standalone signature.
     [InlineData(0x7e)] // ldsfld expects a field.
     [InlineData(0x74)] // castclass expects a type.
     [InlineData(0xd0)] // ldtoken accepts a type or member.
@@ -36,6 +37,7 @@ public sealed class CoverageAsyncOperandDecodingTests
 
     [Theory]
     [InlineData(new byte[] { 0xfe, 0x0c, 1, 0 }, new byte[] { 0xfe, 0x0c, 2, 0 })]
+    [InlineData(new byte[] { 0x20, 1, 0, 0, 0 }, new byte[] { 0x20, 2, 0, 0, 0 })] // ldc.i4 uses a raw four-byte value.
     [InlineData(new byte[] { 0x21, 1, 0, 0, 0, 0, 0, 0, 0 }, new byte[] { 0x21, 2, 0, 0, 0, 0, 0, 0, 0 })]
     [InlineData(new byte[] { 0x45, 1, 0, 0, 0, 1, 0, 0, 0 }, new byte[] { 0x45, 1, 0, 0, 0, 2, 0, 0, 0 })]
     public void OperandValueChangesTheIdentityOfAWellFormedInstruction(byte[] first, byte[] second)

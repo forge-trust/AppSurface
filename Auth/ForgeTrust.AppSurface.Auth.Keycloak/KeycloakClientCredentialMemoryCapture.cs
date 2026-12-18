@@ -90,7 +90,7 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
         ArgumentNullException.ThrowIfNull(native);
         ArgumentNullException.ThrowIfNull(clock);
 
-        if (!KeycloakClientCredentialReference.IsValidRunId(runId))
+        if (!KeycloakWorkerProtocol.IsOwnerId(runId))
             throw new ArgumentException("The run identifier is invalid.", nameof(runId));
         if (!authority.IsAbsoluteUri) throw new ArgumentException("The authority must be absolute.", nameof(authority));
         var normalizedAuthority = KeycloakClientCredentialReference.NormalizeAuthority(authority.AbsoluteUri);
@@ -339,14 +339,9 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
         var interruptions = 0;
         while (offset < bytes.Length)
         {
-            var read = native.Read(descriptor, bytes, offset, bytes.Length - offset);
-            if (read < 0 && native.LastError == Interrupted)
-            {
-                if (++interruptions > MaximumInterruptedCalls)
-                    throw new InvalidDataException("Sealed credential frame read was interrupted.");
-                continue;
-            }
-            if (read <= 0 || read > bytes.Length - offset)
+            var remaining = bytes.Length - offset;
+            var read = ReadWithInterruptRetries(native, descriptor, bytes, offset, remaining, ref interruptions);
+            if (read <= 0 || read > remaining)
                 throw new InvalidDataException("Sealed credential frame was incomplete.");
             offset += read;
         }
@@ -356,16 +351,21 @@ internal sealed class KeycloakClientCredentialMemoryCapture : IDisposable
     {
         var byteBuffer = new byte[1];
         var interruptions = 0;
+        return ReadWithInterruptRetries(native, descriptor, byteBuffer, 0, 1, ref interruptions);
+    }
+
+    /// <summary>Retries interrupted native reads against the caller's frame or EOF probe budget.</summary>
+    /// <remarks>Returns the first non-interrupted result so each caller can enforce its own length requirement.</remarks>
+    private static int ReadWithInterruptRetries(
+        IMemoryNative native, int descriptor, byte[] bytes, int offset, int count, ref int interruptions)
+    {
         while (true)
         {
-            var read = native.Read(descriptor, byteBuffer, 0, 1);
-            if (read < 0 && native.LastError == Interrupted)
-            {
-                if (++interruptions > MaximumInterruptedCalls)
-                    throw new InvalidDataException("Sealed credential frame read was interrupted.");
-                continue;
-            }
-            return read;
+            var read = native.Read(descriptor, bytes, offset, count);
+            if (read >= 0 || native.LastError != Interrupted)
+                return read;
+            if (++interruptions > MaximumInterruptedCalls)
+                throw new InvalidDataException("Sealed credential frame read was interrupted.");
         }
     }
 

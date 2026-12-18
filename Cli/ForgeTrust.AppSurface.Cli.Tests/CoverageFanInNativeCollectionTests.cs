@@ -443,7 +443,7 @@ public sealed class CoverageFanInNativeCollectionTests
         var policy = fixture.Policy with
         {
             Supplements = [fixture.Policy.Supplements[0] with
-            { Filter = NativeCoverageCaptureInputs.UnfilteredScope, TestProjects = [Fixture.Projects[1]] }]
+            { Filter = "solution", TestProjects = [Fixture.Projects[1]] }]
         };
         // Use the adapter layout: capture/ must not overlap the selected timings directory.
         var output = TestPathUtils.PathUnder(Path.GetDirectoryName(fixture.Repository)!, "adapter");

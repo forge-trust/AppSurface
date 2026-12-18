@@ -78,6 +78,9 @@ declared issuer and SNI over loopback, and the seed always addresses `https://lo
 administration. The test-only web accepts the public application host from the proxy, with its loopback HTTP
 `/state` endpoint available to the startup observer.
 
-`ThemeCssPath` is a host-side browser harness input for the isolated theme fixture. The browser finds the
-stylesheet linked on the exact authority, reads it before and after the edit, and records only the assertions.
-The driver independently verifies the read-only mount and container identity across the edit.
+For the isolated theme fixture, the driver sends the browser harness a `ThemeEdit` object with `CssPath`,
+`InitialMarker`, and `EditedMarker`. The path points to the staged stylesheet beneath the private theme
+directory, and the distinct markers identify the before and after CSS comments. The browser verifies the path,
+finds the matching stylesheet on the exact authority, fetches it before and after writing the edit, and records
+only the assertions. The driver independently verifies the edited file, read-only mount, and unchanged container
+identity. Replay archived inputs with their matching browser harness.

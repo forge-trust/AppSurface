@@ -452,6 +452,25 @@ public sealed class AppSurfaceKeycloakLinuxArm64WorkerTests
     }
 
     [LinuxArm64Fact]
+    public async Task VolumeInitializationRejectsMismatchedIncarnationWithoutChangingTheEmptyVolume()
+    {
+        using var volume = new TempDirectory();
+        var prior = KeycloakVolumeIncarnation.ReadOwnership(volume.Path);
+        var initialMode = File.GetUnixFileMode(volume.Path);
+        var mismatched = prior.Incarnation with { DeviceMinor = prior.Incarnation.DeviceMinor ^ 1u };
+
+        var result = await RunVolumeCommandAsync(volume.Path, KeycloakWorkerProtocol.InitializeVolume, "1000",
+            JsonSerializer.Serialize(mismatched));
+
+        Assert.Equal(1, result.Exit);
+        Assert.Empty(result.Output);
+        Assert.Empty(result.Error);
+        Assert.Equal(prior, KeycloakVolumeIncarnation.ReadOwnership(volume.Path));
+        Assert.Equal(initialMode, File.GetUnixFileMode(volume.Path));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(volume.Path));
+    }
+
+    [LinuxArm64Fact]
     public async Task EmptyVolumeInitializationEitherSetsQualifiedOwnershipOrLeavesItIntact()
     {
         using var volume = new TempDirectory();

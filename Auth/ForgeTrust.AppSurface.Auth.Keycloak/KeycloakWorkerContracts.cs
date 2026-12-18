@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
@@ -97,7 +98,8 @@ internal static class KeycloakWorkerProtocol
     /// <summary>Starts the credential-free owner-fence worker mode.</summary>
     internal const string OwnerFence = "--appsurface-keycloak-owner-fence";
 
-    /// <summary>Initializes ownership of a new, empty Keycloak volume.</summary>
+    /// <summary>Initializes an empty volume with a UID and the supervised observer's JSON root identity.</summary>
+    /// <remarks>The legacy fixture retains the UID-only form.</remarks>
     internal const string InitializeVolume = "--appsurface-keycloak-initialize-volume";
 
     /// <summary>Reads the Keycloak volume incarnation.</summary>
@@ -105,6 +107,18 @@ internal static class KeycloakWorkerProtocol
 
     /// <summary>Reads Keycloak volume and database ownership metadata.</summary>
     internal const string VolumeOwnership = "--appsurface-keycloak-volume-ownership";
+
+    /// <summary>Defines the JSON contract for writing and reading observer output and the initializer's root argument.</summary>
+    /// <remarks>
+    /// The host and worker must reject missing constructor arguments and duplicate or unknown properties.
+    /// Durable recovery markers have their own compatibility policy.
+    /// </remarks>
+    internal static readonly JsonSerializerOptions VolumeMetadataJson = new()
+    {
+        RespectRequiredConstructorParameters = true,
+        AllowDuplicateProperties = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
 
     /// <summary>Names the environment variable containing the PEM for the expected server certificate.</summary>
     internal const string CertificateFileEnvironmentVariable = "APPSURFACE_KEYCLOAK_CA_CERTIFICATE_FILE";
@@ -133,6 +147,7 @@ internal static class KeycloakWorkerProtocol
     internal static bool IsOwnerHeartbeatPort(int port) => port is >= MinimumOwnerHeartbeatPort and <= MaximumOwnerHeartbeatPort;
 
     /// <summary>Checks for an exact, unpadded GUID <c>N</c> owner identifier without normalizing its case.</summary>
+    /// <remarks>The heartbeat wire format and both credential custody profiles use the same identifier text.</remarks>
     internal static bool IsOwnerId(string? ownerId) =>
         ownerId is { Length: OwnerIdLength } && Guid.TryParseExact(ownerId, "N", out _);
 
@@ -208,8 +223,78 @@ internal sealed record KeycloakWorkerBindings(
     public string? ClientCredentialReferenceFile { get; init; }
     public string? ExpectedCaptureRunId { get; init; }
 
+    /// <summary>Creates the supervised wire declaration with a sealed-memory reference file for confidential clients.</summary>
+    /// <remarks>A public client passes no reference file. The run ID is written only when the file is present.</remarks>
+    internal static KeycloakWorkerBindings ForSupervised(
+        string baseAddress, string adminUsername, string adminPassword,
+        ImmutableDictionary<string, string> brokerSecrets, string? clientReferenceFile, string runId) =>
+        new(baseAddress, adminUsername, adminPassword, null, null, null, brokerSecrets)
+        {
+            ClientCredentialReferenceFile = clientReferenceFile,
+            ExpectedCaptureRunId = clientReferenceFile is null ? null : runId
+        };
+
+    /// <summary>Rejects a partial legacy capture identity during worker configuration.</summary>
+    internal void ValidateCapturePair()
+    {
+        if ((CaptureRoot is null) != (CaptureRunId is null)) throw new InvalidDataException();
+    }
+
+    /// <summary>Selects the sole credential source allowed by the client mode and wire fields without reading it.</summary>
+    /// <remarks>Reference identity and custody are verified by the worker when it reads the selected source.</remarks>
+    internal KeycloakClientCredentialSource SelectClientSource(bool confidential) =>
+        (confidential, ClientSecret, CaptureRoot, CaptureRunId, ClientCredentialReference, ClientCredentialReferenceFile) switch
+        {
+            (false, null, null, null, null, null) => new KeycloakClientCredentialSource.None(),
+            (true, { } secret, null, null, null, null) => new KeycloakClientCredentialSource.Inline(secret),
+            (true, null, { } root, { } runId, null, null) => new KeycloakClientCredentialSource.Capture(root, runId),
+            (true, null, null, null, { } reference, null) => new KeycloakClientCredentialSource.Reference(reference, ExpectedCaptureRunId),
+            (true, null, null, null, null, { } file) => new KeycloakClientCredentialSource.ReferenceFile(file, ExpectedCaptureRunId),
+            _ => throw new InvalidDataException()
+        };
+
     /// <summary>Returns the fixed contract type name without exposing credentials or capture metadata.</summary>
     public override string ToString() => nameof(KeycloakWorkerBindings);
+}
+
+/// <summary>Identifies a selected wire source without performing credential I/O.</summary>
+/// <remarks>These values can contain secrets or private metadata and must never print their contents.</remarks>
+internal abstract class KeycloakClientCredentialSource
+{
+    private KeycloakClientCredentialSource() { }
+
+    /// <summary>Returns a fixed value without exposing source contents.</summary>
+    public sealed override string ToString() => nameof(KeycloakClientCredentialSource);
+
+    /// <summary>No credential is supplied for a public client.</summary>
+    internal sealed class None : KeycloakClientCredentialSource { }
+
+    /// <summary>Legacy inline credential.</summary>
+    internal sealed class Inline(string secret) : KeycloakClientCredentialSource
+    {
+        internal string Secret { get; } = secret;
+    }
+
+    /// <summary>Legacy capture directory and run identity.</summary>
+    internal sealed class Capture(string root, string runId) : KeycloakClientCredentialSource
+    {
+        internal string Root { get; } = root;
+        internal string RunId { get; } = runId;
+    }
+
+    /// <summary>Inline credential reference metadata.</summary>
+    internal sealed class Reference(KeycloakClientCredentialReference reference, string? expectedRunId) : KeycloakClientCredentialSource
+    {
+        internal KeycloakClientCredentialReference Value { get; } = reference;
+        internal string? ExpectedRunId { get; } = expectedRunId;
+    }
+
+    /// <summary>Path to protected credential reference metadata.</summary>
+    internal sealed class ReferenceFile(string path, string? expectedRunId) : KeycloakClientCredentialSource
+    {
+        internal string Path { get; } = path;
+        internal string? ExpectedRunId { get; } = expectedRunId;
+    }
 }
 
 /// <summary>Metadata-only volume owner response emitted by the realm-ready worker.</summary>

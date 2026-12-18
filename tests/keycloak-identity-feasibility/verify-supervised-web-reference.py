@@ -8,7 +8,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from replay_environment import (SUPERVISED_FIXTURE_SHARED_SOURCES, is_successful_preparation,
+from replay_environment import (SUPERVISED_FIXTURE_SHARED_SOURCES, fixture_identity_rejection_cases,
+                                is_successful_preparation,
                                 publish_offline_fixture, read_json_receipt, render_msbuild_project,
                                 render_msbuild_references, require_fixture_rejection, stage_and_verify_sdk_pin,
                                 stage_source_file)
@@ -81,6 +82,15 @@ def verify_reference_boundary(dotnet: Path, composition: dict, root: Path) -> No
     local_alias = 'https://127.0.0.1:18443/realms/sample'
     neutral_issuer = 'https://localhost:18443/realms/appsurface-dev'
     skoolit_issuer = 'https://auth-dev.getskoolit.com/realms/skoolit'
+    receipt_field_names = {
+        'authority': 'issuer', 'expectedRunId': 'expectedRunId', 'clientId': 'clientId', 'realm': 'realm',
+    }
+    shared_rejections = (
+        (name, overrides,
+         {receipt_key: overrides[key] for key, receipt_key in receipt_field_names.items() if key in overrides},
+         'configuration', 'InvalidDataException')
+        for name, overrides in fixture_identity_rejection_cases()
+    )
     identity_cases = (
         ('local-alias', {'authority': local_alias}, {'issuer': local_alias},
          'credential-reference', 'InvalidDataException'),
@@ -101,10 +111,7 @@ def verify_reference_boundary(dotnet: Path, composition: dict, root: Path) -> No
         ('wrong-issuer', {
             'authority': skoolit_issuer, 'publicWebOrigin': 'https://app-dev.getskoolit.com',
         }, {}, 'configuration', 'InvalidDataException'),
-        ('mismatched-realm-client', {
-            'authority': 'https://localhost:18443/realms/skoolit',
-            'clientId': 'sample-web', 'realm': 'skoolit',
-        }, {}, 'configuration', 'InvalidDataException'),
+        *shared_rejections,
     )
     for name, config_overrides, receipt_overrides, expected_stage, error_type in identity_cases:
         identity_configuration = {**web_configuration, **config_overrides}

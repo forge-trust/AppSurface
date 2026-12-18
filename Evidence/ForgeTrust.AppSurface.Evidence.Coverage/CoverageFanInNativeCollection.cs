@@ -7,12 +7,12 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
 internal static partial class CoverageFanInEngine
 {
-    /// <summary>Resolves the selected producer's projects, using the primary inventory when no override is declared.</summary>
-    private static string[] ProducerProjects(CoverageFanInEngineRequest request)
+    /// <summary>Reads projects from the resolved supplement, falling back to the primary inventory when no override is declared.</summary>
+    private static string[] ProducerProjects(CoverageFanInExpected expected, JsonElement? supplement)
     {
-        return Producer(request) is { } producer
+        return supplement is { } producer
             && producer.TryGetProperty("testProjects", out var projects) && projects.ValueKind == JsonValueKind.Array
-            ? projects.EnumerateArray().Select(item => item.GetString()!).ToArray() : request.Expected.TestProjects;
+            ? projects.EnumerateArray().Select(item => item.GetString()!).ToArray() : expected.TestProjects;
     }
 
     private static string CollectorName(int index) => "collector-" + index.ToString("D4", CultureInfo.InvariantCulture) + ".cobertura.xml";
@@ -49,14 +49,13 @@ internal static partial class CoverageFanInEngine
         return (document, files);
     }
 
-    /// <summary>Loads exact project-indexed original bytes. Transport hashes cannot replace independent coverage semantics.</summary>
-    private static Dictionary<string, byte[]> LoadNativeSet(CoverageFanInEngineRequest request, CoverageFanInIO io,
-        string directory, XDocument document, string sourceRoot, JsonElement files,
+    /// <summary>Loads exact project-indexed original bytes against the projects resolved from the verified producer declaration.</summary>
+    private static Dictionary<string, byte[]> LoadNativeSet(CoverageFanInExpected policy, string[] projects,
+        CoverageFanInIO io, string directory, XDocument document, string sourceRoot, JsonElement files,
         IReadOnlyList<string> compilerSymbolFiles)
     {
-        var projects = ProducerProjects(request);
         if (projects.Length < 1) throw new InvalidDataException("Indexed native capture requires a nonempty project inventory.");
-        var expected = CaptureManifestFileNames(false, projects.Length, compilerSymbolFiles).ToArray();
+        var expected = CaptureManifestFileNames(CoverageFanInCaptureForm.IndexedNative, projects.Length, compilerSymbolFiles).ToArray();
         ExactProperties(files, expected);
         var auxiliary = expected.Where(name => name != CoverageName).ToDictionary(name => name,
             name => io.Read(Path.Join(directory, name), xml: name.EndsWith(".xml", StringComparison.Ordinal)), StringComparer.Ordinal);
@@ -67,7 +66,7 @@ internal static partial class CoverageFanInEngine
             || inventory.GetProperty("reports").GetArrayLength() != projects.Length)
             throw new InvalidDataException("Native collector inventory differs.");
         CoverageFanInIndependentVerifier.VerifyPrimaryInventory(Parse(auxiliary[CaptureTimingsName]), projects,
-            request.Expected.Configuration, request.Expected.Instrumentation.GetProperty("driver").GetString()!);
+            policy.Configuration, policy.Instrumentation.GetProperty("driver").GetString()!);
         var documents = new List<(XDocument Document, string SourceRoot)>();
         var index = 0;
         foreach (var entry in inventory.GetProperty("reports").EnumerateArray())

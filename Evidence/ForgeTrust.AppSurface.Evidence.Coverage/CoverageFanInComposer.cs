@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
@@ -17,7 +16,6 @@ internal static class CoverageFanInComposer
 {
     private const string InvalidCoverageDataMessage = "Coverage report data is invalid.";
     private const string InvalidCoveragePathMessage = "Coverage path is invalid.";
-    private const string InvalidPrimaryTimingsMessage = "Primary coverage timings are invalid.";
     private const string OutputVersion = "appsurface-verified-fanin-v1";
 
     private static readonly Regex BranchCoveragePattern = new(
@@ -148,96 +146,6 @@ internal static class CoverageFanInComposer
             new XElement("sources", new XElement("source", portableRoot.Prefix)));
 
         return document;
-    }
-
-    /// <summary>
-    /// Requires timings to prove successful execution of the exact declared primary test inventory.
-    /// </summary>
-    /// <param name="timings">Parsed primary coverage timings document.</param>
-    /// <param name="expectedProjects">Complete explicit project inventory expected from the primary run.</param>
-    /// <param name="configuration">Expected build configuration.</param>
-    /// <param name="driver">Expected coverage driver.</param>
-    /// <exception cref="InvalidDataException">The timings do not attest a complete successful run.</exception>
-    internal static void ValidatePrimaryTimings(
-        JsonElement timings,
-        IReadOnlyList<string> expectedProjects,
-        string configuration,
-        string driver)
-    {
-        if (timings.ValueKind != JsonValueKind.Object
-            || expectedProjects is null
-            || expectedProjects.Count == 0
-            || string.IsNullOrEmpty(configuration)
-            || string.IsNullOrEmpty(driver))
-        {
-            throw InvalidPrimaryTimings();
-        }
-
-        var expected = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var project in expectedProjects)
-        {
-            if (string.IsNullOrEmpty(project) || !expected.Add(project))
-            {
-                throw InvalidPrimaryTimings();
-            }
-        }
-
-        if (!TryGetUniqueProperty(timings, "configuration", out var configurationValue)
-            || configurationValue.ValueKind != JsonValueKind.String
-            || !string.Equals(configurationValue.GetString(), configuration, StringComparison.Ordinal)
-            || !TryGetUniqueProperty(timings, "coverageDriver", out var driverValue)
-            || driverValue.ValueKind != JsonValueKind.String
-            || !string.Equals(driverValue.GetString(), driver, StringComparison.Ordinal)
-            || !TryGetUniqueProperty(timings, "merge", out var merge)
-            || merge.ValueKind != JsonValueKind.Object
-            || !TryGetUniqueProperty(merge, "exitCode", out var mergeExitCode)
-            || mergeExitCode.ValueKind != JsonValueKind.Number
-            || !mergeExitCode.TryGetInt32(out var mergeExitCodeValue)
-            || mergeExitCodeValue != 0
-            || !TryGetUniqueProperty(timings, "artifacts", out var artifacts)
-            || artifacts.ValueKind != JsonValueKind.Object
-            || !TryGetUniqueProperty(artifacts, "coverageFiles", out var coverageFiles)
-            || coverageFiles.ValueKind != JsonValueKind.Number
-            || !coverageFiles.TryGetInt32(out var coverageFileCount)
-            || coverageFileCount != expected.Count
-            || !TryGetUniqueProperty(timings, "projects", out var projects)
-            || projects.ValueKind != JsonValueKind.Array)
-        {
-            throw InvalidPrimaryTimings();
-        }
-
-        var actual = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var project in projects.EnumerateArray())
-        {
-            if (project.ValueKind != JsonValueKind.Object
-                || !TryGetUniqueProperty(project, "project", out var projectPath)
-                || projectPath.ValueKind != JsonValueKind.String
-                || string.IsNullOrEmpty(projectPath.GetString())
-                || !TryGetUniqueProperty(project, "exitCode", out var projectExitCode)
-                || projectExitCode.ValueKind != JsonValueKind.Number
-                || !projectExitCode.TryGetInt32(out var projectExitCodeValue)
-                || projectExitCodeValue != 0
-                || !TryGetUniqueProperty(project, "executionStatus", out var executionStatus)
-                || executionStatus.ValueKind != JsonValueKind.String
-                || !string.Equals(executionStatus.GetString(), "completed", StringComparison.Ordinal)
-                || !TryGetUniqueProperty(project, "coverageArtifactStatus", out var artifactStatus)
-                || artifactStatus.ValueKind != JsonValueKind.String
-                || !string.Equals(artifactStatus.GetString(), "produced", StringComparison.Ordinal))
-            {
-                throw InvalidPrimaryTimings();
-            }
-
-            var name = projectPath.GetString()!;
-            if (!expected.Contains(name) || !actual.Add(name))
-            {
-                throw InvalidPrimaryTimings();
-            }
-        }
-
-        if (actual.Count != expected.Count)
-        {
-            throw InvalidPrimaryTimings();
-        }
     }
 
     private static XDocument WriteComposition(Dictionary<ClassIdentity, ClassAccumulator> classes)
@@ -587,29 +495,6 @@ internal static class CoverageFanInComposer
         return value is >= 'A' and <= 'Z' or >= 'a' and <= 'z';
     }
 
-    private static bool TryGetUniqueProperty(JsonElement element, string name, out JsonElement value)
-    {
-        value = default;
-        var found = false;
-        foreach (var property in element.EnumerateObject())
-        {
-            if (!property.NameEquals(name))
-            {
-                continue;
-            }
-
-            if (found)
-            {
-                return false;
-            }
-
-            found = true;
-            value = property.Value;
-        }
-
-        return found;
-    }
-
     private static InvalidDataException InvalidCoverageData()
     {
         return new InvalidDataException(InvalidCoverageDataMessage);
@@ -618,11 +503,6 @@ internal static class CoverageFanInComposer
     private static InvalidDataException InvalidCoveragePath()
     {
         return new InvalidDataException(InvalidCoveragePathMessage);
-    }
-
-    private static InvalidDataException InvalidPrimaryTimings()
-    {
-        return new InvalidDataException(InvalidPrimaryTimingsMessage);
     }
 
     private enum RootKind

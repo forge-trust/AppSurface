@@ -44,6 +44,46 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             UnverifiedStop: unverifiedStop,
             Storage: storage));
 
+    [Fact]
+    public async Task PersistentVolumeRejectsMissingRootGidBeforeSelectingHistoricalOwnership()
+    {
+        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
+
+        using var directory = new TempDirectory();
+        var physicalRoot = PhysicalTempRoot(directory.Path);
+        using var lifetime = new CancellationTokenSource();
+        var scenario = new WorkflowScenario(WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: "uid1000");
+        var fixture = new SyntheticDockerFixture(scenario, lifetime, keycloakPort: 0, tlsListener: null);
+        var docker = new SupervisedDocker(DockerEndpoint(), async (ct, args) =>
+        {
+            var output = await fixture.Docker.RunAsync(ct, args);
+            if (args[0] != "logs") return output;
+
+            var metadata = JsonNode.Parse(output)!.AsObject();
+            Assert.True(metadata.Remove(nameof(KeycloakWorkerVolumeOwnership.Gid)));
+            return metadata.ToJsonString();
+        });
+        var volume = Assert.IsType<SupervisedVolume>(await docker.VolumeAsync(VolumeName, lifetime.Token));
+        var owner = Guid.NewGuid().ToString("N");
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        using var lease = SupervisedVolumeLease.Acquire(TestPathUtils.PathUnder(physicalRoot, "leases"), DaemonId, VolumeName);
+        var active = SupervisedKeycloakOwnership.ActiveRecord.CreateReservation(
+            owner, DaemonId, VolumeName, physicalRoot, process.Id, process.StartTime.ToUniversalTime().Ticks);
+        var ownership = new SupervisedKeycloakOwnership(docker, new AppSurfaceKeycloakSupervisedOptions().RuntimeImage, lease, active);
+        ownership.Reserve();
+
+        await Assert.ThrowsAsync<JsonException>(() =>
+            ownership.PreparePersistentVolumeAsync(volume, inspectHistoricalOwnership: true, lifetime.Token));
+
+        var observer = Assert.Single(fixture.Containers.Values);
+        Assert.Equal(KeycloakWorkerProtocol.VolumeOwnership, observer.CreateArguments[^1]);
+        Assert.DoesNotContain(fixture.Commands, command => command[0] == "rm");
+        using var marker = JsonDocument.Parse(lease.ReadActive());
+        Assert.Equal(JsonValueKind.Null, marker.RootElement.GetProperty("Volume").ValueKind);
+        var recordedObserver = Assert.Single(marker.RootElement.GetProperty("Containers").EnumerateArray());
+        Assert.Equal(observer.Id, recordedObserver.GetProperty("Id").GetString());
+    }
+
     [Theory]
     [InlineData("image")]
     [InlineData("image-id")]
@@ -301,8 +341,10 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         }
 
         internal bool KeepsSeedRunning => Failure is WorkloadFailure.SeedTimeout or WorkloadFailure.SeedCancelled;
-        internal bool HasServer => FaultOutcome.LastCreated >= LastCreatedWorkload.Server;
-        internal bool HasWorker => FaultOutcome.LastCreated >= LastCreatedWorkload.Worker;
+        internal bool HasServer => FaultOutcome.LastCreated is LastCreatedWorkload.Server
+            or LastCreatedWorkload.Worker or LastCreatedWorkload.Seed or LastCreatedWorkload.Web;
+        internal bool HasWorker => FaultOutcome.LastCreated is LastCreatedWorkload.Worker
+            or LastCreatedWorkload.Seed or LastCreatedWorkload.Web;
         internal bool RejectsSecretBeforeSeed => Failure is WorkloadFailure.SeedSecretInArguments
             or WorkloadFailure.SeedSecretInEnvironmentName or WorkloadFailure.SeedSecretInEnvironmentValue;
         internal bool ExpectsObservation => Storage is not null;
@@ -314,11 +356,12 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             {
                 var lastCreated = FaultOutcome.LastCreated;
                 var roles = new List<string>();
-                if (lastCreated >= LastCreatedWorkload.Anchor) roles.Add("anchor");
+                if (lastCreated is LastCreatedWorkload.Anchor or LastCreatedWorkload.Server or LastCreatedWorkload.Worker
+                    or LastCreatedWorkload.Seed or LastCreatedWorkload.Web) roles.Add("anchor");
                 if (HasServer) roles.Add("keycloak");
                 if (ExpectsInitializer) roles.Add("initialize");
                 if (HasWorker) roles.Add("worker");
-                if (lastCreated >= LastCreatedWorkload.Seed)
+                if (lastCreated is LastCreatedWorkload.Seed or LastCreatedWorkload.Web)
                 {
                     roles.Add("seed-workload");
                     if (PublicThemeAndSeeds) roles.Add("second-seed");
@@ -348,10 +391,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             var expected = scenario.Expected;
 
             using var directory = new TempDirectory();
-            var physicalRoot = Directory.ResolveLinkTarget("/var", returnFinalTarget: true) is { } varDirectory
-                && directory.Path.StartsWith("/var/", StringComparison.Ordinal)
-                ? varDirectory.FullName + directory.Path["/var".Length..]
-                : directory.Path;
+            var physicalRoot = PhysicalTempRoot(directory.Path);
             var payload = TestPathUtils.PathUnder(physicalRoot, "payload");
             Directory.CreateDirectory(payload);
             File.WriteAllText(TestPathUtils.PathUnder(payload, "App.dll"), "synthetic workload payload");
@@ -441,6 +481,11 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             var resource = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", registration, bindings, docker,
                 httpClient: usePinnedTransport ? null : () => http);
             var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(resource.SupervisedRun);
+            if (!scenario.AttachLifecycleObservation)
+            {
+                Assert.Equal("Pending", run.DiagnosticCode);
+                transport.BeforeResponse = () => Assert.Equal("Pending", run.DiagnosticCode);
+            }
             run.InjectUnverifiedStop = scenario.UnverifiedStop;
             var seed = new AppSurfaceKeycloakSupervisedWorkload("seed-workload", payload, "App.dll", []);
             const string seedCredentialValue = "qualified-seed-only-fixture-value";
@@ -639,10 +684,114 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Assert.Equal(dockerFixture.OwnerId, run.OwnerId);
             lock (dockerFixture.ContainersLock)
             {
+                AssertCreatedRoles();
+                AssertServerConfiguration();
+                AssertContainerOwnership();
+                AssertWorkerCommand();
+                AssertWebWorkload();
+            }
+
+            var observed = dockerFixture.Commands.ToArray();
+            if (failure == WorkloadFailure.ServerProfileMismatch)
+            {
+                var server = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "keycloak");
+                Assert.DoesNotContain(scenario.OmittedServerCreateFlag!, server.CreateArguments);
+                Assert.DoesNotContain(observed, command => command[0] == "start" && command[1] == server.Id);
+            }
+            AssertVolumeCommands();
+            AssertShutdownCommands();
+            AssertPublicWorkload();
+            var leaseName = storage is null ? "disposable-" + dockerFixture.OwnerId : VolumeName;
+            var leaseKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(DaemonId + "\n" + leaseName))).ToLowerInvariant();
+            var markerPath = TestPathUtils.PathUnder(execution.LeaseRoot, leaseKey, "active.json");
+            Assert.Equal(expected.RetainMarker, File.Exists(markerPath));
+            if (anchorStartUncertain)
+            {
+                using var marker = JsonDocument.Parse(File.ReadAllText(markerPath));
+                Assert.True(marker.RootElement.GetProperty("LaunchUncertain").GetBoolean());
+                Assert.False(marker.RootElement.GetProperty("OwnerFenceEstablished").GetBoolean());
+            }
+            if (transportUnavailable) Assert.True(transport.Calls >= 2);
+
+            void AssertVolumeCommands()
+            {
+                if (scenario.ExpectsObservation)
+                {
+                    var observationNamePrefix = $"appsurface-owned-{run.OwnerId}-observe-";
+                    var volumeObservers = observed.Where(command => command[0] == "create"
+                        && ValueAfter(command, "--name").StartsWith(observationNamePrefix, StringComparison.Ordinal)).ToArray();
+                    Assert.NotEmpty(volumeObservers);
+                    Assert.All(volumeObservers, command =>
+                        Assert.True(Guid.TryParseExact(ValueAfter(command, "--name").AsSpan(observationNamePrefix.Length), "N", out _)));
+                    Assert.Equal(scenario.ExpectsInitializer ? KeycloakWorkerProtocol.VolumeIncarnation
+                        : KeycloakWorkerProtocol.VolumeOwnership, volumeObservers[0][^1]);
+                    Assert.All(volumeObservers.Skip(1), command => Assert.Equal(KeycloakWorkerProtocol.VolumeIncarnation, command[^1]));
+                }
+                var initializers = dockerFixture.Containers.Values.Where(container => container.Role == "initialize").ToArray();
+                if (scenario.ExpectsInitializer)
+                {
+                    var initializer = Assert.Single(initializers);
+                    var assemblyIndex = Array.IndexOf(initializer.CreateArguments, SupervisedKeycloakRunLayout.WorkerAssembly.ContainerPath);
+                    Assert.True(assemblyIndex >= 0, "The initializer must launch the packaged worker.");
+                    Assert.Equal(new[] { KeycloakWorkerProtocol.InitializeVolume, SupervisedKeycloakContainerProfile.UserId(),
+                        JsonSerializer.Serialize(SyntheticDockerFixture.Stamp) }, initializer.CreateArguments[(assemblyIndex + 1)..]);
+                    Assert.Equal(SyntheticDockerFixture.Stamp, JsonSerializer.Deserialize<KeycloakVolumeIncarnation>(
+                        initializer.CreateArguments[^1], KeycloakWorkerProtocol.VolumeMetadataJson));
+                    var createIndex = Array.IndexOf(observed, initializer.CreateArguments);
+                    var startIndex = Array.FindIndex(observed, command => command[0] == "start" && command[1] == initializer.Id);
+                    Assert.True(createIndex >= 0 && startIndex > createIndex);
+                    Assert.Contains(observed.Take(createIndex), command => command[0] == "logs"
+                        && dockerFixture.Containers[command[1]].Role == "observation");
+                }
+                else Assert.Empty(initializers);
+            }
+
+            void AssertShutdownCommands()
+            {
+                Assert.Contains(observed, command => command[0] == "create" && command.Contains("appsurface.run=" + dockerFixture.OwnerId, StringComparer.Ordinal)
+                    && command.Contains("appsurface.supervised=1", StringComparer.Ordinal));
+                Assert.Contains(observed, command => command[0] == "ps");
+                Assert.Contains(observed, command => command[0] == "inspect");
+                Assert.Contains(observed, command => command[0] == "stop" && command[^1] == dockerFixture.AnchorId);
+                Assert.Equal(scenario.KeepsSeedRunning, dockerFixture.SeedWasRunningAtFence);
+                Assert.Equal(scenario.DelayedWebStop, dockerFixture.ObservedWebStillStopping);
+                Assert.DoesNotContain(observed.SelectMany(command => command),
+                    argument => argument.Contains(SyntheticAdminPassword, StringComparison.Ordinal));
+                var firstRemove = Array.FindIndex(observed, command => command[0] == "rm"
+                    && dockerFixture.Containers[command[1]].Role is not ("observation" or "initialize"));
+                var stopIndex = Array.FindIndex(observed, command => command[0] == "stop");
+                if (expected.RetainMarker) Assert.Equal(-1, firstRemove);
+                else Assert.True(firstRemove > stopIndex);
+                string[] expectedRemoved;
+                lock (dockerFixture.ContainersLock) expectedRemoved = scenario.ExpectsCleanup ? dockerFixture.Containers.Keys.Order(StringComparer.Ordinal).ToArray() : [];
+                Assert.Equal(expectedRemoved, observed.Where(command => command[0] == "rm")
+                    .Select(command => command[1]).Order(StringComparer.Ordinal).ToArray());
+            }
+
+            void AssertPublicWorkload()
+            {
+                if (publicThemeAndSeeds)
+                {
+                    Assert.Equal(3, transport.Calls);
+                    Assert.Equal(1, seedResolutions);
+                    var order = observed.Where(command => command[0] == "start")
+                        .Select(command => dockerFixture.Containers[command[1]].Role).ToArray();
+                    Assert.Equal(new[] { "anchor", "keycloak", "worker", "seed-workload", "second-seed", "web-workload" }, order);
+                    Assert.DoesNotContain(observed.SelectMany(command => command), argument => argument.Contains(seedCredentialValue, StringComparison.Ordinal));
+                    Assert.False(Directory.Exists(TestPathUtils.PathUnder(run.RunDirectory, "private-workloads")));
+                }
+            }
+
+            void AssertCreatedRoles()
+            {
                 var roles = dockerFixture.Containers.Values.Select(container => container.Role).ToArray();
                 Assert.Equal(scenario.ExpectedRoles.Order(StringComparer.Ordinal),
                     roles.Where(role => role != "observation").Order(StringComparer.Ordinal));
                 if (scenario.ExpectsObservation) Assert.Contains("observation", roles);
+            }
+
+            void AssertServerConfiguration()
+            {
                 if (scenario.HasServer)
                 {
                     var server = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "keycloak");
@@ -681,6 +830,10 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         Assert.Contains("--spi-theme--cache-templates=false", server.CreateArguments);
                     }
                 }
+            }
+
+            void AssertContainerOwnership()
+            {
                 Assert.All(dockerFixture.Containers.Values, container =>
                 {
                     Assert.StartsWith($"appsurface-owned-{run.OwnerId}-", container.Name, StringComparison.Ordinal);
@@ -698,6 +851,10 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         Assert.Contains("--network", member.CreateArguments);
                         Assert.Equal(expectedNamespace, ValueAfter(member.CreateArguments, "--network"));
                     });
+            }
+
+            void AssertWorkerCommand()
+            {
                 if (scenario.HasWorker)
                 {
                     var worker = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "worker");
@@ -707,6 +864,10 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         ["--appsurface-keycloak-reconcile", "/proof/public/desired.json", "/proof/private/bindings.json", "/proof/state/worker-result.json"];
                     Assert.Equal(expectedArgs, worker.CreateArguments[(assemblyIndex + 1)..]);
                 }
+            }
+
+            void AssertWebWorkload()
+            {
                 if (expected.LastCreated == LastCreatedWorkload.Web)
                 {
                     var web = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "web-workload");
@@ -719,65 +880,6 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         argument => argument.StartsWith("HOME=", StringComparison.Ordinal)));
                 }
             }
-
-            var observed = dockerFixture.Commands.ToArray();
-            if (failure == WorkloadFailure.ServerProfileMismatch)
-            {
-                var server = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "keycloak");
-                Assert.DoesNotContain(scenario.OmittedServerCreateFlag!, server.CreateArguments);
-                Assert.DoesNotContain(observed, command => command[0] == "start" && command[1] == server.Id);
-            }
-            if (scenario.ExpectsObservation)
-            {
-                var observationNamePrefix = $"appsurface-owned-{run.OwnerId}-observe-";
-                var volumeObservers = observed.Where(command => command[0] == "create"
-                    && ValueAfter(command, "--name").StartsWith(observationNamePrefix, StringComparison.Ordinal)).ToArray();
-                Assert.NotEmpty(volumeObservers);
-                Assert.All(volumeObservers, command =>
-                    Assert.True(Guid.TryParseExact(ValueAfter(command, "--name").AsSpan(observationNamePrefix.Length), "N", out _)));
-                Assert.Equal(scenario.ExpectsInitializer ? KeycloakWorkerProtocol.VolumeIncarnation
-                    : KeycloakWorkerProtocol.VolumeOwnership, volumeObservers[0][^1]);
-                Assert.All(volumeObservers.Skip(1), command => Assert.Equal(KeycloakWorkerProtocol.VolumeIncarnation, command[^1]));
-            }
-            Assert.Contains(observed, command => command[0] == "create" && command.Contains("appsurface.run=" + dockerFixture.OwnerId, StringComparer.Ordinal)
-                && command.Contains("appsurface.supervised=1", StringComparer.Ordinal));
-            Assert.Contains(observed, command => command[0] == "ps");
-            Assert.Contains(observed, command => command[0] == "inspect");
-            Assert.Contains(observed, command => command[0] == "stop" && command[^1] == dockerFixture.AnchorId);
-            Assert.Equal(scenario.KeepsSeedRunning, dockerFixture.SeedWasRunningAtFence);
-            Assert.Equal(scenario.DelayedWebStop, dockerFixture.ObservedWebStillStopping);
-            Assert.DoesNotContain(observed.SelectMany(command => command),
-                argument => argument.Contains(SyntheticAdminPassword, StringComparison.Ordinal));
-            var firstRemove = Array.FindIndex(observed, command => command[0] == "rm"
-                && dockerFixture.Containers[command[1]].Role is not ("observation" or "initialize"));
-            var stopIndex = Array.FindIndex(observed, command => command[0] == "stop");
-            if (expected.RetainMarker) Assert.Equal(-1, firstRemove);
-            else Assert.True(firstRemove > stopIndex);
-            string[] expectedRemoved;
-            lock (dockerFixture.ContainersLock) expectedRemoved = scenario.ExpectsCleanup ? dockerFixture.Containers.Keys.Order(StringComparer.Ordinal).ToArray() : [];
-            Assert.Equal(expectedRemoved, observed.Where(command => command[0] == "rm")
-                .Select(command => command[1]).Order(StringComparer.Ordinal).ToArray());
-            if (publicThemeAndSeeds)
-            {
-                Assert.Equal(3, transport.Calls);
-                Assert.Equal(1, seedResolutions);
-                var order = observed.Where(command => command[0] == "start")
-                    .Select(command => dockerFixture.Containers[command[1]].Role).ToArray();
-                Assert.Equal(new[] { "anchor", "keycloak", "worker", "seed-workload", "second-seed", "web-workload" }, order);
-                Assert.DoesNotContain(observed.SelectMany(command => command), argument => argument.Contains(seedCredentialValue, StringComparison.Ordinal));
-                Assert.False(Directory.Exists(TestPathUtils.PathUnder(run.RunDirectory, "private-workloads")));
-            }
-            var leaseName = storage is null ? "disposable-" + dockerFixture.OwnerId : VolumeName;
-            var leaseKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(DaemonId + "\n" + leaseName))).ToLowerInvariant();
-            var markerPath = TestPathUtils.PathUnder(execution.LeaseRoot, leaseKey, "active.json");
-            Assert.Equal(expected.RetainMarker, File.Exists(markerPath));
-            if (anchorStartUncertain)
-            {
-                using var marker = JsonDocument.Parse(File.ReadAllText(markerPath));
-                Assert.True(marker.RootElement.GetProperty("LaunchUncertain").GetBoolean());
-                Assert.False(marker.RootElement.GetProperty("OwnerFenceEstablished").GetBoolean());
-            }
-            if (transportUnavailable) Assert.True(transport.Calls >= 2);
 
             async Task<AppSurfaceKeycloakSupervisedResult> CompleteOrdinaryRunAsync()
             {
@@ -1011,7 +1113,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         private readonly bool _publicThemeAndSeeds;
         private readonly TaskCompletionSource _disconnectOwner = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _anchorStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private static readonly KeycloakVolumeIncarnation Stamp = new(1, 2, 3, 4, 5);
+        internal static readonly KeycloakVolumeIncarnation Stamp = new(1, 2, 3, 4, 5);
         private bool _volumeExists;
         private int _nextId = 1;
         private string? _ownerId;
@@ -1268,6 +1370,12 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), token);
     }
 
+    private static string PhysicalTempRoot(string path) =>
+        Directory.ResolveLinkTarget("/var", returnFinalTarget: true) is { } varDirectory
+        && path.StartsWith("/var/", StringComparison.Ordinal)
+            ? varDirectory.FullName + path["/var".Length..]
+            : path;
+
     private static string DockerEndpoint()
     {
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -1353,10 +1461,12 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         private int _calls;
 
         internal int Calls => _calls;
+        internal Action? BeforeResponse { get; set; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            BeforeResponse?.Invoke();
             var observedAttempt = Interlocked.Increment(ref _calls);
             if (transientFailure && observedAttempt == 1)
                 throw new HttpRequestException("Synthetic listener startup.");

@@ -12,12 +12,10 @@ import time
 from typing import Optional
 
 from replay_environment import FIXTURE_SDK_IMAGE as SDK
-from replay_environment import (commit_active_marker_clear, docker_endpoint, is_stopped_container_state,
-                                is_stopped_process_census, parse_single_inspect, publish_bytes_exclusive,
-                                sync_directory)
+from replay_environment import (docker_endpoint, is_stopped_container_state, is_stopped_process_census,
+                                parse_single_inspect, publish_bytes_exclusive, stop_time_remaining)
 
 LABEL = "issue888-supervised"
-STOP_LIMIT = 30.0
 MEMORY_FIXTURE_ROOT_PARENT = Path("/private/tmp")
 # The runtime, stopped observer, and cleanup share these receipt names.
 MEMORY_FIXTURE_RUN_PREFIX = "i888-memory-run-"
@@ -52,10 +50,8 @@ def durable_new(path, value) -> bytes:
 
 
 def remaining(deadline, maximum=8):
-    value = min(maximum, deadline - time.monotonic())
-    if value <= 0:
-        raise TimeoutError("shared stop deadline exhausted")
-    return value
+    """Bound a fixture command by the original stop deadline and its command cap."""
+    return stop_time_remaining(deadline, maximum=maximum, now=time.monotonic())
 
 
 def run_stopped_observer(path: Path, deadline: float):

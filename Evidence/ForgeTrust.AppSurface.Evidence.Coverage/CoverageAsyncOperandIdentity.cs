@@ -66,14 +66,13 @@ internal sealed class CoverageAsyncOperandIdentity(MetadataReader metadata) : IS
                     il = il[1..];
                 }
                 if (!OperandTypes.TryGetValue(opcode, out var kind)) return null;
-                var length = OperandLength(kind, il);
+                var (length, resolveMetadata) = GetOperandLayout(kind, il);
                 if (length < 0 || length > il.Length) return null;
                 Append(shape, opcode.ToString("X4", CultureInfo.InvariantCulture));
-                if (kind is OperandType.InlineString or OperandType.InlineField or OperandType.InlineMethod
-                    or OperandType.InlineType or OperandType.InlineTok or OperandType.InlineSig)
+                if (resolveMetadata)
                 {
                     var token = MetadataTokens.Handle(BinaryPrimitives.ReadInt32LittleEndian(il));
-                    Append(shape, Operand(token, kind));
+                    Append(shape, ResolveMetadataOperand(token, kind));
                 }
                 else if (length != 0)
                     Append(shape, Convert.ToHexString(il[..length]));
@@ -87,17 +86,17 @@ internal sealed class CoverageAsyncOperandIdentity(MetadataReader metadata) : IS
         }
     }
 
-    private static int OperandLength(OperandType kind, ReadOnlySpan<byte> data) => kind switch
+    private static (int Length, bool ResolveMetadata) GetOperandLayout(OperandType kind, ReadOnlySpan<byte> data) => kind switch
     {
-        OperandType.InlineNone => 0,
-        OperandType.ShortInlineBrTarget or OperandType.ShortInlineI or OperandType.ShortInlineVar => 1,
-        OperandType.InlineVar => 2,
-        OperandType.InlineI8 or OperandType.InlineR => 8,
-        OperandType.InlineSwitch => SwitchLength(data),
-        OperandType.InlineBrTarget or OperandType.InlineI or OperandType.ShortInlineR or OperandType.InlineField
-            or OperandType.InlineMethod or OperandType.InlineSig or OperandType.InlineString
-            or OperandType.InlineTok or OperandType.InlineType => 4,
-        _ => -1
+        OperandType.InlineNone => (0, false),
+        OperandType.ShortInlineBrTarget or OperandType.ShortInlineI or OperandType.ShortInlineVar => (1, false),
+        OperandType.InlineVar => (2, false),
+        OperandType.InlineI8 or OperandType.InlineR => (8, false),
+        OperandType.InlineSwitch => (SwitchLength(data), false),
+        OperandType.InlineBrTarget or OperandType.InlineI or OperandType.ShortInlineR => (4, false),
+        OperandType.InlineField or OperandType.InlineMethod or OperandType.InlineSig or OperandType.InlineString
+            or OperandType.InlineTok or OperandType.InlineType => (sizeof(int), true),
+        _ => (-1, false)
     };
 
     private static int SwitchLength(ReadOnlySpan<byte> data)
@@ -107,7 +106,7 @@ internal sealed class CoverageAsyncOperandIdentity(MetadataReader metadata) : IS
         return count >= 0 && count <= (data.Length - sizeof(int)) / sizeof(int) ? sizeof(int) * (count + 1) : -1;
     }
 
-    private string Operand(Handle token, OperandType kind)
+    private string ResolveMetadataOperand(Handle token, OperandType kind)
     {
         if (token.IsNil) throw new BadImageFormatException();
         return kind switch

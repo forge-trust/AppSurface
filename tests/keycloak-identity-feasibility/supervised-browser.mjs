@@ -121,12 +121,11 @@ function optionalString(source, key) {
     return value;
 }
 
-function requiredLocalUrl(value, protocol, baseOnly) {
+function requiredLocalUrl(value, protocol) {
     let url;
     try { url = new URL(value); } catch { fail('InvalidInput'); }
     if (url.protocol !== protocol || url.hostname !== 'localhost' || url.username || url.password
-        || url.search || url.hash || !url.port || (baseOnly && url.pathname !== '/')
-        || (!baseOnly && !/^\/realms\/[^/]+\/?$/.test(url.pathname))) fail('InvalidInput');
+        || url.search || url.hash || !url.port || url.pathname !== '/') fail('InvalidInput');
     const port = Number(url.port);
     if (!Number.isInteger(port) || port < 1 || port > 65535) fail('InvalidInput');
     return { url, origin: url.origin, host: url.host, port };
@@ -155,7 +154,6 @@ function requiredPath(value) {
 }
 
 function validateThemeCssPath(value) {
-    if (value === null) return null;
     if (!path.isAbsolute(value) || path.resolve(value) !== value
         || path.relative(path.resolve(path.dirname(value), '../../..'), value) !== path.join('login', 'resources', 'css', 'acceptance.css'))
         fail('InvalidInput');
@@ -173,6 +171,25 @@ function validateThemeCssPath(value) {
     }
     fs.accessSync(value, fs.constants.R_OK | fs.constants.W_OK);
     return value;
+}
+
+function readThemeEdit(publicConfig) {
+    if (getCaseInsensitive(publicConfig, 'ThemeCssPath') !== undefined) fail('InvalidInput');
+    const declaration = getCaseInsensitive(publicConfig, 'ThemeEdit');
+    if (declaration === undefined) return null;
+
+    const initialMarker = requiredString(declaration, 'InitialMarker');
+    const editedMarker = requiredString(declaration, 'EditedMarker');
+    const marker = /^[a-z0-9-]{1,64}$/u;
+    if (initialMarker === editedMarker || !marker.test(initialMarker) || !marker.test(editedMarker)) fail('InvalidInput');
+
+    const cssPath = validateThemeCssPath(requiredString(declaration, 'CssPath'));
+    return {
+        cssPath,
+        servedSuffix: path.posix.join('/css', path.basename(cssPath)),
+        initialComment: `/* ${initialMarker} */`,
+        editedComment: `/* ${editedMarker} */`
+    };
 }
 
 function loadPlaywrightClosure() {
@@ -264,10 +281,10 @@ function readInputs() {
     userPassword = requiredString(privateInput, 'UserPassword');
     privateInput = null;
 
-    let web = requiredLocalUrl(requiredString(publicConfig, 'WebBaseAddress'), 'http:', true);
+    let web = requiredLocalUrl(requiredString(publicConfig, 'WebBaseAddress'), 'http:');
     const authority = requiredAuthority(requiredString(publicConfig, 'Authority'), getCaseInsensitive(publicConfig, 'KeycloakPort'));
     const publicWeb = optionalString(publicConfig, 'PublicWebOrigin');
-    const themeCssPath = validateThemeCssPath(optionalString(publicConfig, 'ThemeCssPath'));
+    const themeEdit = readThemeEdit(publicConfig);
 
     const clientId = requiredString(publicConfig, 'ClientId');
     const realm = authority.url.pathname.slice('/realms/'.length);
@@ -313,7 +330,7 @@ function readInputs() {
         logoutPath: authorityPath + '/protocol/openid-connect/logout',
         enginePath: resolvedEnginePath,
         spki: [spki],
-        themeCssPath,
+        themeEdit,
         evidencePath: path.resolve(evidencePath)
     };
     fs.mkdirSync(settings.evidencePath, { recursive: true, mode: 0o700 });
@@ -549,6 +566,41 @@ async function visitLoginChallenge(page, authorizationChecks) {
         && authorizationChecks.every(item => item.client && item.callback && item.code && item.pkce));
 }
 
+function isApprovedThemeResponse(response, origin, marker) {
+    if (!response.ok || response.status !== 200) return false;
+    const url = new URL(response.url);
+    return url.protocol === 'https:' && url.origin === origin && response.text.includes(marker);
+}
+
+async function proveLiveTheme(page, theme, origin, signal) {
+    const sourceTheme = fs.readFileSync(theme.cssPath, 'utf8');
+    check('theme-source-starts-with-first-marker', sourceTheme.includes(theme.initialComment));
+    const stylesheets = await page.locator('link[rel=stylesheet]').evaluateAll(nodes => nodes.map(node => node.href));
+    const matches = stylesheets.filter(href => {
+        const url = new URL(href);
+        return url.origin === origin && url.pathname.endsWith(theme.servedSuffix);
+    });
+    check('live-theme-stylesheet-linked-on-approved-authority', matches.length === 1);
+    const stylesheet = matches[0];
+    let themeFetch = 0;
+    async function servedTheme() {
+        return page.evaluate(async ({ href, revision }) => {
+            const url = new URL(href);
+            url.searchParams.set('issue888-revision', revision);
+            const response = await fetch(url.href, { cache: 'no-store', credentials: 'omit' });
+            return { ok: response.ok, status: response.status, url: response.url, text: await response.text() };
+        }, { href: stylesheet, revision: String(++themeFetch) });
+    }
+    const firstTheme = await servedTheme();
+    check('theme-initial-stylesheet-served-over-approved-https',
+        isApprovedThemeResponse(firstTheme, origin, theme.initialComment));
+    signal.throwIfAborted();
+    fs.writeFileSync(theme.cssPath, theme.editedComment + '\n');
+    const secondTheme = await servedTheme();
+    check('theme-edited-stylesheet-served-live-without-restart',
+        isApprovedThemeResponse(secondTheme, origin, theme.editedComment));
+}
+
 async function browserFlow(allowedOrigins) {
     stage = 'certificate-negative-control';
     const untrusted = await launch('untrusted-certificate-control', false);
@@ -622,35 +674,10 @@ async function browserFlow(allowedOrigins) {
     stage = 'keycloak-login-challenge';
     await visitLoginChallenge(page, authorizationChecks);
 
-    if (settings.themeCssPath) {
+    const theme = settings.themeEdit;
+    if (theme) {
         stage = 'live-theme-edit';
-        const sourceTheme = fs.readFileSync(settings.themeCssPath, 'utf8');
-        check('theme-source-starts-with-first-marker', sourceTheme.includes('issue888-theme-first'));
-        const stylesheets = await page.locator('link[rel=stylesheet]').evaluateAll(nodes => nodes.map(node => node.href));
-        const matches = stylesheets.filter(href => {
-            const url = new URL(href);
-            return url.origin === settings.authority.origin && url.pathname.endsWith('/css/acceptance.css');
-        });
-        check('live-theme-stylesheet-linked-on-approved-authority', matches.length === 1);
-        const stylesheet = matches[0];
-        let themeFetch = 0;
-        async function servedTheme() {
-            return page.evaluate(async ({ href, revision }) => {
-                const url = new URL(href);
-                url.searchParams.set('issue888-revision', revision);
-                const response = await fetch(url.href, { cache: 'no-store', credentials: 'omit' });
-                return { ok: response.ok, status: response.status, url: response.url, text: await response.text() };
-            }, { href: stylesheet, revision: String(++themeFetch) });
-        }
-        const firstTheme = await servedTheme();
-        check('theme-initial-stylesheet-served-over-approved-https', firstTheme.ok && firstTheme.status === 200
-            && new URL(firstTheme.url).origin === settings.authority.origin
-            && new URL(firstTheme.url).protocol === 'https:' && firstTheme.text.includes('issue888-theme-first'));
-        fs.writeFileSync(settings.themeCssPath, '/* issue888-theme-second */\n');
-        const secondTheme = await servedTheme();
-        check('theme-edited-stylesheet-served-live-without-restart', secondTheme.ok && secondTheme.status === 200
-            && new URL(secondTheme.url).origin === settings.authority.origin
-            && new URL(secondTheme.url).protocol === 'https:' && secondTheme.text.includes('issue888-theme-second'));
+        await proveLiveTheme(page, theme, settings.authority.origin, abort.signal);
     }
 
     stage = 'dom-login';

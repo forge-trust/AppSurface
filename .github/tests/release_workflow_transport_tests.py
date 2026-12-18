@@ -2,7 +2,6 @@
 """Exercise the release docs installer from a checkout of an older tag."""
 
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -47,7 +46,10 @@ class ReleaseWorkflowTransportTests(unittest.TestCase):
 
             installer = upstream / INSTALLER
             installer.parent.mkdir(parents=True)
-            shutil.copyfile(ROOT / INSTALLER, installer)
+            installer.write_text(
+                'export FIXTURE_INSTALLER_SOURCE=workflow-commit\n' + (ROOT / INSTALLER).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
             git(upstream, "add", INSTALLER.as_posix())
             git(upstream, "commit", "-qm", "Workflow revision with the installer")
             workflow_commit = git(upstream, "rev-parse", "HEAD").stdout.strip()
@@ -61,12 +63,18 @@ class ReleaseWorkflowTransportTests(unittest.TestCase):
 
             dnx_called = root / "dnx-called"
             dnx = root / "dnx"
-            dnx.write_text('#!/bin/bash\ntouch "$FIXTURE_DNX_CALLED"\nexit "$FIXTURE_DNX_EXIT"\n', encoding="utf-8")
+            dnx.write_text(
+                '#!/bin/bash\n'
+                'printf "%s\\n" "$FIXTURE_INSTALLER_SOURCE" > "$FIXTURE_DNX_CALLED"\n'
+                'exit "$FIXTURE_DNX_EXIT"\n',
+                encoding="utf-8",
+            )
             dnx.chmod(0o700)
             env.update(
                 GITHUB_WORKFLOW_SHA=workflow_commit,
                 PATH=f"{root}{os.pathsep}{env['PATH']}",
                 FIXTURE_DNX_CALLED=str(dnx_called),
+                FIXTURE_INSTALLER_SOURCE="",
             )
 
             for expected_exit in (0, 23):
@@ -77,7 +85,12 @@ class ReleaseWorkflowTransportTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, expected_exit, result.stderr)
                     self.assertTrue(dnx_called.is_file())
+                    installer_source = dnx_called.read_text(encoding="utf-8")
                     dnx_called.unlink()
+                    self.assertEqual(
+                        installer_source, "workflow-commit\n",
+                        "The release step did not execute the installer from the workflow commit.",
+                    )
                     self.assertEqual(git(checkout, "rev-parse", "HEAD").stdout.strip(), tagged_commit)
                     self.assertEqual(git(checkout, "status", "--porcelain").stdout, "")
 

@@ -1,30 +1,37 @@
 #!/usr/bin/env python3
 """Qualify the normal public adapter caller, persistent restarts, contention and guarded recovery."""
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 import fcntl
+from http.client import HTTPException
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import secrets
+from select import PIPE_BUF
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
-from typing import Callable, Literal, Optional, TextIO, Union
+from typing import BinaryIO, Callable, Iterator, Literal, Optional, TextIO, Union
 import urllib.request
 import uuid
 
 from replay_environment import (NORMAL_REPLAY_APPHOST_DLL, NORMAL_REPLAY_CLOSURE_DIRECTORIES,
-                                NORMAL_REPLAY_RUN_PREFIX, NORMAL_REPLAY_VOLUME_PREFIX, JsonReceiptSnapshot,
-                                docker_endpoint, dotnet_host,
+                                NORMAL_REPLAY_RUN_PREFIX, NORMAL_REPLAY_VOLUME_PREFIX, STOP_BOUND_SECONDS,
+                                JsonReceiptSnapshot,
+                                classify_run_bind_source, docker_endpoint, dotnet_host,
                                 is_full_container_id, is_stopped_container_state, is_stopped_process_census,
                                 is_successful_preparation,
-                                keycloak_fixture_image, parse_owned_container_inspect, read_json_receipt,
+                                keycloak_fixture_image, parse_owned_container_inspect, publish_bytes_exclusive, read_json_receipt,
+                                qualified_volume_mountpoint,
+                                stop_deadline_expired, stop_time_remaining as shared_stop_time_remaining,
                                 supervised_lease_directory, verify_empty_cache,
                                 verify_prepared_closure)
 
@@ -45,12 +52,13 @@ class StartupOutcome(Enum):
 
 @dataclass(frozen=True)
 class CaseExpectation:
-    """Expected startup boundary and host result for one replay case."""
+    """Expected startup boundary, host result, and optional tunnel proof for one replay case."""
 
     startup: StartupOutcome = StartupOutcome.WEB_READY
     exit_code: int = 0
     diagnostic: Optional[str] = None
     retains_owner: bool = False
+    tunnel_proof: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,14 +71,67 @@ class AcceptanceProfile:
     measure_cold_login: bool = False
 
 
+@dataclass(frozen=True)
+class FixtureIdentity:
+    """Expected realm and browser client settings for the selected replay fixture."""
+
+    realm: str
+    client_id: str
+    callback_path: str
+    signed_out_callback_path: str
+    public_client: bool
+
+
+@dataclass(frozen=True)
+class LeaseTarget:
+    """The expected physical volume and daemon-qualified lease directory for a launch."""
+
+    lease_root: Path
+    daemon_id: str
+    volume_name: str
+
+    @property
+    def directory(self) -> Path:
+        """Resolve the lease directory from this launch's daemon and physical volume."""
+        return supervised_lease_directory(self.lease_root, self.daemon_id, self.volume_name)
+
+
+@dataclass(frozen=True)
+class TunnelTheme:
+    """Bind staged stylesheet bytes to the browser edit and final driver observation."""
+
+    stylesheet: Path
+    initial_marker: str
+    edited_marker: str
+
+    def browser_input(self) -> dict[str, str]:
+        """Project the public stylesheet declaration for the copied browser harness."""
+        return {'CssPath': str(self.stylesheet), 'InitialMarker': self.initial_marker,
+                'EditedMarker': self.edited_marker}
+
+
+@dataclass(frozen=True)
+class PrecleanAcceptance:
+    """Capture the mount and server identity expectations for one acceptance launch."""
+
+    confidential_client: bool
+    historical_uid: bool
+    require_historical_server_user: bool
+    theme_directory: Optional[str]
+
+
 @dataclass
 class HostRun:
-    """Owns one launched host process and its observed shutdown state."""
+    """Owns a launched host, its lease target, and its observed shutdown state."""
 
     case: Path
     inputs: dict
     process: subprocess.Popen
     log: TextIO
+    lease: LeaseTarget
+    expectation: CaseExpectation = CaseExpectation()
+    theme: Optional[TunnelTheme] = None
+    preclean_acceptance: Optional[PrecleanAcceptance] = None
     stopped_observation: Optional[dict] = None
     seed_receipt: Optional[JsonReceiptSnapshot] = field(default=None, init=False)
     browser_run: Optional[dict] = field(default=None, init=False)
@@ -105,8 +166,20 @@ class HostRun:
         return fields
 
 
+@dataclass(frozen=True)
+class StartupObservation:
+    """Record what startup established before the scenario proceeds to browser checks or shutdown."""
+
+    registration: Optional[dict]
+    web_ready: bool
+    baseline: Optional[dict]
+    post_seed_verified: bool
+    rejection_started: Optional[float]
+    worker_seconds: Optional[float]
+    first_identity: Optional[tuple[str, str]]
+
+
 DEFAULT_CASES = ('success', 'restart', 'public-secret', 'seed-failure', 'uncertain-stop')
-STOP_BOUND_SECONDS = 30
 BROWSER_WATCHDOG_SECONDS = 75
 BROWSER_TERMINATE_GRACE_SECONDS = 10
 BROWSER_KILL_GRACE_SECONDS = 1
@@ -151,7 +224,7 @@ CASE_EXPECTATIONS = {
     'legacy-repeat': CaseExpectation(),
     'legacy-moved': CaseExpectation(StartupOutcome.MISSING_VOLUME, 1, 'ASKEYC028'),
     'legacy-explicit': CaseExpectation(),
-    'skoolit-tunnel': CaseExpectation(),
+    'skoolit-tunnel': CaseExpectation(tunnel_proof=True),
 }
 KEYCLOAK_IMAGE = keycloak_fixture_image(tagged=False)
 KEYCLOAK_IMAGE_TAGGED = keycloak_fixture_image(tagged=True)
@@ -186,13 +259,26 @@ def has_aspire_free_references(envelope: dict) -> bool:
     return True
 
 
-def run_browser(browser_root: Path, case: Path, evidence: Path) -> dict:
+@contextmanager
+def private_json_input(values: dict[str, str]) -> Iterator[BinaryIO]:
+    """Stage a bounded fixture input in an anonymous pipe before spawning its sole reader."""
+    payload = json.dumps(values).encode('utf-8')
+    if len(payload) > PIPE_BUF:
+        raise ValueError('fixture credential input exceeds the pipe budget')
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, 'rb') as reader:
+        with os.fdopen(write_fd, 'wb') as writer:
+            writer.write(payload)
+        yield reader
+
+
+def run_browser(browser_root: Path, case: Path, evidence: Path, browser_input: dict[str, str]) -> dict:
     """Run the harness under one watchdog and preserve its available artifacts before validation."""
     output = case / 'browser'
     output.mkdir()
     args = [
         'node', str(browser_root / 'supervised-browser.mjs'), str(case / 'browser.json'),
-        str(case / 'browser-private.json'),
+        '/dev/stdin',
         str(browser_root / 'engine/chrome-headless-shell-mac-arm64/chrome-headless-shell'), str(output),
     ]
     observation = {'pid': None, 'exit': None, 'timedOut': False, 'artifactsCopied': False}
@@ -200,8 +286,9 @@ def run_browser(browser_root: Path, case: Path, evidence: Path) -> dict:
     kill_at = deadline - BROWSER_KILL_GRACE_SECONDS
     terminate_at = kill_at - BROWSER_TERMINATE_GRACE_SECONDS
     try:
-        process = subprocess.Popen(args, cwd=browser_root, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with private_json_input(browser_input) as stdin:
+            process = subprocess.Popen(args, cwd=browser_root, stdin=stdin,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         observation['pid'] = process.pid
         observation['exit'] = wait_for_browser_exit(process, terminate_at)
         if observation['exit'] is None:
@@ -253,6 +340,60 @@ def read_passing_browser_receipt(path: Path, *, cold: bool, tunnel: bool) -> Opt
     return receipt
 
 
+def check_acceptance_host_trace(
+    trace: str, host_directory: Path, dotnet: Path, check: Callable[[str, bool], None],
+) -> None:
+    """Require the staged AppHost and qualify the pinned .NET host's recorded probes and search paths."""
+    host_directory = host_directory.resolve()
+    sdk = dotnet.parent.resolve()
+    allowed = (host_directory, sdk / 'host', sdk / 'shared')
+    separators = {
+        'APP_CONTEXT_BASE_DIRECTORY': None,
+        'APP_CONTEXT_DEPS_FILES': ';',
+        'APP_PATHS': os.pathsep,
+        'FX_DEPS_FILE': None,
+        'NATIVE_DLL_SEARCH_DIRECTORIES': os.pathsep,
+        'PLATFORM_RESOURCE_ROOTS': os.pathsep,
+        'PROBING_DIRECTORIES': os.pathsep,
+        'TRUSTED_PLATFORM_ASSEMBLIES': os.pathsep,
+    }
+    properties = {}
+    probe_paths = set()
+    launches = set()
+    for line in trace.splitlines():
+        line = line.lstrip()
+        if line.startswith('Property '):
+            name, _, value = line.removeprefix('Property ').partition(' = ')
+            if name in separators:
+                separator = separators[name]
+                paths = {Path(p) for p in (value.split(separator) if separator else (value,)) if p}
+                properties.setdefault(name, set()).update(paths)
+                probe_paths.update(paths)
+        elif line.startswith(('probe type=', 'Using probe config:')) and 'dir=[' in line:
+            probe_paths.add(Path(line.partition('dir=[')[2].rpartition(']')[0]))
+        elif line.startswith('Probed ') and "'" in line:
+            probe_paths.add(Path(line.partition("'")[2].rpartition("'")[0]))
+        elif line.startswith(('Additional probe dir: ', 'Skipped file existence check: ')):
+            probe_paths.add(Path(line.split(': ', 1)[1]))
+        elif line.startswith('Adding tpa entry: '):
+            probe_paths.add(Path(line.removeprefix('Adding tpa entry: ').partition(', AssemblyVersion:')[0]))
+        elif line.startswith('Launch host: '):
+            runner, app_separator, remainder = line.removeprefix('Launch host: ').partition(', app: ')
+            application, argument_separator, _ = remainder.partition(', argc: ')
+            if app_separator and argument_separator:
+                launches.add((Path(runner), Path(application)))
+
+    check('host-probes-copied-closure',
+          properties.get('APP_CONTEXT_BASE_DIRECTORY') == {host_directory}
+          and launches == {(sdk / 'dotnet', host_directory / NORMAL_REPLAY_APPHOST_DLL)})
+    # Check containment before resolving links so foreign paths never need to be accessed.
+    check('host-no-checkout-or-shared-cache-probes',
+          'PROBING_DIRECTORIES' in properties and bool(properties.get('TRUSTED_PLATFORM_ASSEMBLIES'))
+          and all(path.is_absolute() and '..' not in path.parts
+                  and any(path.is_relative_to(root) and path.resolve().is_relative_to(root) for root in allowed)
+                  for path in probe_paths))
+
+
 def observe_copied_browser_processes(browser_root: Path) -> Optional[bool]:
     """Return whether the process census found no users of the copied browser tree."""
     try:
@@ -280,16 +421,20 @@ def public_input_rejected_before_publication(case, host_result, diagnostic):
             and not (Path(run_directory)/'public/config.json').exists())
 
 
-def add_tunnel_theme_input(scenario, case, inputs):
-    if scenario != 'skoolit-tunnel':
-        return
-    theme = case/'theme'
-    css = theme/'login/resources/css/acceptance.css'
-    css.parent.mkdir(parents=True)
-    (theme/'login/theme.properties').write_text('parent=keycloak\nstyles=css/acceptance.css\n')
-    css.write_text('/* issue888-theme-first */\n')
-    inputs['ThemeDirectory'] = str(theme)
+def add_tunnel_theme_input(expectation: CaseExpectation, case: Path, inputs: dict) -> Optional[TunnelTheme]:
+    """Stage the tunnel stylesheet and declare its read-only mount for the AppHost."""
+    if not expectation.tunnel_proof:
+        return None
+    directory = case / 'theme'
+    resources = directory / 'login/resources'
+    theme = TunnelTheme(resources / 'css/acceptance.css', 'issue888-theme-first', 'issue888-theme-second')
+    theme.stylesheet.parent.mkdir(parents=True)
+    relative_stylesheet = theme.stylesheet.relative_to(resources).as_posix()
+    (directory / 'login/theme.properties').write_text(f'parent=keycloak\nstyles={relative_stylesheet}\n')
+    theme.stylesheet.write_text(f'/* {theme.initial_marker} */\n')
+    inputs['ThemeDirectory'] = str(directory)
     inputs['ThemeImageReference'] = KEYCLOAK_IMAGE_TAGGED
+    return theme
 
 
 def read_failure_host_result(path):
@@ -334,6 +479,204 @@ def observe_live_keycloak(active_marker, *, owner_id, daemon_id, volume_name, in
     return container_id, item
 
 
+def record_check(checks: list[dict], name: str, value: bool) -> None:
+    """Record the assertion outcome before raising on failure."""
+    checks.append({'name': name, 'passed': bool(value)})
+    if not value:
+        raise AssertionError(name)
+
+
+def theme_mount_matches(mount: dict, source: str) -> bool:
+    """Match the launch's theme directory in native and Docker Desktop path forms."""
+    return mount.get('RW') is False and mount.get('Source') in (source, '/host_mnt' + source)
+
+
+def verify_acceptance_preclean_container(
+    resource: dict,
+    inspected: dict,
+    expectations: PrecleanAcceptance,
+    *,
+    run_directory: Path,
+    owner_fence_established: object,
+    volume_name: str,
+    volume_mountpoint: str,
+    check: Callable[[str, bool], None],
+) -> None:
+    """Check the mounts and role-specific profile of one stopped acceptance container."""
+    role = resource['Role']
+    theme_directory = expectations.theme_directory
+    mounts = inspected.get('Mounts')
+    if not isinstance(mounts, list) or any(
+            not isinstance(mount, dict)
+            or not all(isinstance(mount.get(field), str) for field in ('Type', 'Source', 'Destination'))
+            for mount in mounts):
+        raise ValueError('container inspect has an invalid mount inventory')
+
+    def allowed_mount(mount):
+        if mount['Type'] == 'volume':
+            return mount.get('Name') == volume_name
+        if mount['Type'] != 'bind':
+            return False
+        if role == 'keycloak' and theme_directory and mount['Destination'] == '/opt/keycloak/themes/acceptance':
+            return theme_mount_matches(mount, theme_directory)
+        return classify_run_bind_source(mount['Source'], run_directory, volume_mountpoint) is not None
+
+    check('preclean-no-checkout-mounts', all(allowed_mount(mount) for mount in mounts))
+    if role == 'keycloak':
+        check('pinned-keycloak-image', inspected['Config'].get('Image') in (KEYCLOAK_IMAGE, KEYCLOAK_IMAGE_TAGGED))
+        if expectations.require_historical_server_user:
+            server_mount, = [mount for mount in mounts if mount['Destination'] == '/proof/server']
+            check('recorded-historical-server-user-and-private-mount',
+                  resource.get('HistoricalServerUser') and inspected['Config'].get('User') == '1000:0'
+                  and server_mount.get('RW') is False
+                  and Path(server_mount['Source']) == run_directory / 'private-server')
+    elif expectations.historical_uid:
+        check('server-inputs-not-mounted-in-other-workloads', all(
+            not mount['Source'].endswith('/private-server') for mount in mounts))
+    if role == 'anchor':
+        check('owner-fence-established', owner_fence_established is True)
+        check('anchor-private-mount-only-for-confidential',
+              any(mount['Destination'] == '/proof/private' for mount in mounts) == expectations.confidential_client)
+
+
+def observe_stopped_owner(
+    host_run: HostRun,
+    *,
+    stopped_command: Callable[..., subprocess.CompletedProcess[str]],
+    checks: list[dict],
+) -> dict:
+    """Verify one host's launch-time lease and stopped inventory before cleanup release.
+
+    The caller supplies a command bounded by the host's remaining stop time. A recorded
+    ID is always checked for absence when available. Acceptance uses the launch's policy
+    to require recorded IDs for absent containers and verify the inspected profiles.
+    """
+    check = partial(record_check, checks)
+    acceptance = host_run.preclean_acceptance
+    registration = json.loads((host_run.case / 'registration.json').read_text())
+    run_directory = Path(registration['RunDirectory'])
+    directory = host_run.lease.directory
+    volume_name = host_run.lease.volume_name
+    check('private-inputs-present-before-clean', any(run_directory.glob('private-*/*')))
+    with (directory / 'owner.lock').open('r+b') as contender:
+        try:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError('lease released before preclean')
+    owner_id = registration['OwnerId']
+    try:
+        marker = read_active_marker_for_owner(
+            directory / 'active.json', owner_id=owner_id, daemon_id=host_run.lease.daemon_id,
+            volume_name=volume_name,
+        )
+    except ValueError as error:
+        checks.append({'name': 'preclean-exact-owner', 'passed': False})
+        raise AssertionError('preclean-exact-owner') from error
+    check('preclean-exact-owner', True)
+    volume_identity = marker.get('Volume')
+    root_identity = volume_identity.get('Root') if isinstance(volume_identity, dict) else None
+    if (not isinstance(volume_identity, dict) or volume_identity.get('Name') != volume_name
+            or not isinstance(root_identity, dict) or type(root_identity.get('Inode')) is not int
+            or root_identity['Inode'] <= 0):
+        raise ValueError('active lease marker lacks the stopped volume identity')
+    volume_mountpoint = qualified_volume_mountpoint(volume_identity, volume_name)
+    stopped = []
+    for resource in marker['Containers']:
+        name = resource.get('Name')
+        role = resource.get('Role')
+        if (not isinstance(name, str) or not name.strip()
+                or not isinstance(role, str) or not role.strip() or 'Id' not in resource):
+            raise ValueError('active lease marker has an incomplete container record')
+        recorded_id = resource['Id']
+        if recorded_id is not None and not is_full_container_id(recorded_id):
+            raise ValueError('active lease marker has an invalid container ID')
+        observed_id = stopped_command(
+            'ps', '-aq', '--no-trunc', '--filter', 'name=^/' + name + '$'
+        ).stdout.strip()
+        if not observed_id:
+            if recorded_id is not None or acceptance is not None:
+                check('preclean-recorded-container-absent',
+                      recorded_id is not None and not stopped_command(
+                          'ps', '-aq', '--no-trunc', '--filter', 'id=' + recorded_id
+                      ).stdout.strip())
+            continue
+        check('preclean-exact-id', is_full_container_id(observed_id)
+              and (recorded_id is None or recorded_id == observed_id))
+        try:
+            item = parse_owned_container_inspect(
+                stopped_command('inspect', observed_id).stdout, container_id=observed_id, owner_id=owner_id,
+            )
+        except ValueError:
+            checks.append({'name': 'preclean-stopped-owned', 'passed': False})
+            raise
+        check('preclean-stopped-owned', is_stopped_container_state(item['State']))
+        top = stopped_command('top', observed_id, allowed=(0, 1))
+        check('preclean-stopped-census', is_stopped_process_census(top))
+        if acceptance is not None:
+            verify_acceptance_preclean_container(
+                resource, item, acceptance, run_directory=run_directory,
+                owner_fence_established=marker.get('OwnerFenceEstablished'), volume_name=volume_name,
+                volume_mountpoint=volume_mountpoint, check=check,
+            )
+        stopped.append({'role': role, 'id': observed_id, 'pid': 0})
+    owner_census = stopped_command(
+        'ps', '-aq', '--no-trunc', '--filter', 'label=appsurface.run=' + owner_id,
+    ).stdout.split()
+    stopped_ids = {item['id'] for item in stopped}
+    check('preclean-exact-owner-census', len(owner_census) == len(stopped_ids) == len(stopped)
+          and set(owner_census) == stopped_ids)
+    return {
+        'leaseHeld': True, 'activeHeld': True, 'stopped': stopped, 'volumeIdentity': volume_identity,
+    }
+
+
+def assert_acceptance_declaration(
+    baseline: dict,
+    *,
+    identity: FixtureIdentity,
+    web_port: int,
+    scenario: str,
+    expectation: CaseExpectation,
+    check: Callable[[str, bool], None],
+) -> None:
+    """Check the real worker's observed declaration against the selected acceptance fixture."""
+    client = baseline['client']
+    ports = [web_port] if identity.public_client else [web_port, 5000, 5055]
+    origins = {f'http://{host}:{port}' for host in ('localhost', '127.0.0.1') for port in ports}
+    if not identity.public_client:
+        origins.add('https://app-dev.getskoolit.com')
+    check('fixture-mode-and-ids', baseline['realm']['realm'] == identity.realm and client['clientId'] == identity.client_id
+          and client['publicClient'] == identity.public_client)
+    if expectation.tunnel_proof:
+        check('theme-selected-by-real-keycloak', baseline['realm']['loginTheme'] == 'acceptance')
+    check('exact-callback-origin-logout', set(client['redirectUris']) == {origin + identity.callback_path for origin in origins}
+          and set(client['logout'].split('##')) == {origin + identity.signed_out_callback_path for origin in origins}
+          and set(client['webOrigins']) == origins)
+    check('no-alternate-client-grants', client['standardFlowEnabled'] is True
+          and not any(client[key] for key in ('implicitFlowEnabled', 'directAccessGrantsEnabled', 'serviceAccountsEnabled')))
+    if not identity.public_client:
+        subject = baseline['mappers']['skoolit app user id']
+        provider = baseline['mappers']['skoolit identity provider alias']
+        check('skoolit-exact-consumer-mappers',
+              subject['protocolMapper'] == 'oidc-usermodel-attribute-mapper'
+              and subject['config']['user.attribute'] == 'skoolit_app_user_id'
+              and subject['config']['claim.name'] == 'appsurface.subject_id'
+              and provider['protocolMapper'] == 'oidc-usersessionmodel-note-mapper'
+              and provider['config']['user.session.note'] == provider['config']['claim.name'] == 'identity_provider')
+    brokers = baseline['brokers']
+    if scenario == 'skoolit-google':
+        google = brokers['google']
+        check('google-configured-local-readback', google['providerId'] == 'google' and google['enabled']
+              and google['config']['clientId'] == 'synthetic-proof-client' and len(brokers) == 1)
+        overrides = google['config'].get('managedEndpointOverridesSet')
+        check('google-managed-endpoint-overrides-absent', isinstance(overrides, dict)
+              and all(overrides.get(key) is False for key in readback.MANAGED_GOOGLE_ENDPOINTS))
+    else:
+        check('google-absent-or-explicitly-removed', not brokers)
+
+
 def verify_post_seed_readback(
     baseline: dict,
     observed: dict,
@@ -360,6 +703,178 @@ def verify_post_seed_readback(
           managed_state == expected and (managed_state != baseline) == drift)
     return {'before': baseline, 'after': managed_state, 'seed': seed,
             'seedCode': receipt.value['code'], 'seedReceiptSha256': receipt.sha256}
+
+
+def stop_time_remaining(deadline: float, *, maximum: Optional[float] = None, now: Optional[float] = None) -> float:
+    """Return time left for this replay's stop operations with its boundary diagnostic."""
+    return shared_stop_time_remaining(deadline, maximum=maximum, now=now,
+                                      message='normal replay stop deadline exhausted')
+
+
+def publish_checkpoint_release(path: Path, value: str, *, deadline: Optional[float] = None) -> None:
+    """Publish an observed checkpoint atomically, checking the stop deadline when one applies."""
+    if deadline is not None:
+        stop_time_remaining(deadline)
+    pending = path.with_suffix('.pending')
+    pending.write_text(value)
+    if deadline is not None:
+        stop_time_remaining(deadline)
+    pending.replace(path)
+
+
+def wait_for_host(
+    host_run: HostRun,
+    *,
+    docker_command: Callable[..., subprocess.CompletedProcess[str]],
+    checks: list[dict],
+) -> None:
+    """Wait for exit and release preclean only after independently observing a stopped owner.
+
+    The Docker callback accepts a per-command timeout and allowed return codes. Discovery
+    before preclean has its own wait limit. Once stopping is observed, commands and release
+    use the remaining time on the host's original stop deadline.
+    """
+    def stopped_command(*args, allowed=(0,)):
+        timeout = stop_time_remaining(limit, maximum=8)
+        return docker_command(*args, timeout=timeout, allowed=allowed)
+
+    host_run.stop_stage = 'wait-for-host'
+    case = host_run.case
+    limit = host_run.stop_deadline
+    if limit is None:
+        limit = time.monotonic() + 150
+    while host_run.process.poll() is None:
+        now = time.monotonic()
+        if stop_deadline_expired(limit, now=now):
+            raise TimeoutError('owned host did not terminate')
+        if host_run.stopped_observation is None and (case / 'preclean.ready').exists():
+            # The AppHost independently bounds shutdowns it starts itself.
+            host_run.start_stop(now)
+            limit = min(limit, host_run.stop_deadline)
+            host_run.stop_stage = 'observe-stopped'
+            observation = observe_stopped_owner(host_run, stopped_command=stopped_command, checks=checks)
+            publish_checkpoint_release(case / 'preclean.release', 'independently-observed-stopped', deadline=limit)
+            host_run.stopped_observation = observation
+            host_run.stop_stage = 'wait-for-host'
+        now = time.monotonic()
+        if not stop_deadline_expired(limit, now=now):
+            time.sleep(stop_time_remaining(limit, maximum=.05, now=now))
+
+
+def collect_failure_shutdown(
+    host_runs: list[HostRun],
+    reported_cases: set[str],
+    *,
+    docker_command: Callable[..., subprocess.CompletedProcess[str]],
+    checks: list[dict],
+    browser_root: Path,
+) -> list[dict]:
+    """Settle launched hosts in order and return the shutdown evidence missing from case receipts.
+
+    Signal a running host only if this call starts its stop. Keep shutdown and result-read
+    diagnostics in the returned records so the caller can preserve the original replay fault.
+    """
+    records = []
+    for host_run in host_runs:
+        was_running = host_run.process.poll() is None
+        stop_error = None
+        if was_running:
+            host_run.stop_stage = 'signal-host'
+            try:
+                if host_run.start_stop(time.monotonic()):
+                    host_run.process.terminate()
+                wait_for_host(host_run, docker_command=docker_command, checks=checks)
+            except (OSError, ValueError, AssertionError, RuntimeError, subprocess.TimeoutExpired) as error:
+                stop_error = {'stage': host_run.stop_stage, 'type': type(error).__name__}
+        host_run.log.close()
+        if not was_running and host_run.case.name in reported_cases:
+            continue
+        stop_seconds = host_run.stop_elapsed(time.monotonic()) if was_running else None
+        result, result_error = read_failure_host_result(host_run.case / 'host-result.json')
+        if (stop_seconds is None and host_run.stopped_observation is None and result is None
+                and result_error is None and stop_error is None and host_run.browser_run is None):
+            continue
+        exit_code = host_run.process.poll()
+        if host_run.browser_run is not None and 'copiedProcessesAbsent' not in host_run.browser_run:
+            host_run.browser_run['copiedProcessesAbsent'] = observe_copied_browser_processes(browser_root)
+        entry = {
+            'case': host_run.case.name, 'seconds': stop_seconds,
+            **host_run.receipt_fields(exit_code, result),
+        }
+        if stop_error is not None:
+            entry['stopError'] = stop_error
+        if result_error is not None:
+            entry['resultReadError'] = result_error
+        records.append(entry)
+    return records
+
+
+def observe_startup(
+    host_run: HostRun,
+    *,
+    launch_time: float,
+    timing: dict,
+    record_acceptance_timing: bool,
+    first_identity: Optional[tuple[str, str]],
+    observe_worker: Callable[..., tuple[dict, Optional[float], Optional[tuple[str, str]]]],
+    observe_seeds: Callable[..., None],
+    check: Callable[[str, bool], None],
+) -> StartupObservation:
+    """Follow the startup checkpoints until web is ready, the host exits, or preclean begins."""
+    case = host_run.case
+    inputs = host_run.inputs
+    deadline = time.monotonic() + 160
+    registration = None
+    web_ready = False
+    baseline = rejection_started = worker_seconds = None
+    post_seed_verified = False
+    needs_readback = inputs['HoldForManagedReadback']
+    drift = host_run.expectation.startup is StartupOutcome.DRIFT_REJECTED
+    expect_web = host_run.expectation.startup is StartupOutcome.WEB_READY
+    registration_path = case / 'registration.json'
+
+    while host_run.process.poll() is None:
+        if (record_acceptance_timing and 'keycloakStarted' not in timing
+                and (case / 'lifecycle-keycloak-started.json').exists()):
+            timing['keycloakStarted'] = time.monotonic() - launch_time
+        if registration is None and registration_path.exists():
+            registration = json.loads(registration_path.read_text())
+            check('registration-effect-free', registration['staged'] is False)
+        if (case / 'preclean.ready').exists():
+            break
+        if needs_readback and registration:
+            data = Path(registration['RunDirectory'])
+            if baseline is None and (case / 'lifecycle-worker-completed.json').exists():
+                timing['workerCompleted'] = time.monotonic() - launch_time
+                baseline, worker_seconds, first_identity = observe_worker(
+                    host_run, registration, data, inputs['Scenario'], timing, first_identity,
+                )
+                publish_checkpoint_release(case / 'worker-completed.release', 'unchanged')
+            if not post_seed_verified and (case / 'lifecycle-seeds-completed.json').exists():
+                observe_seeds(host_run, data, baseline, inputs['Scenario'],
+                              drift=drift, timing=timing, launch_time=launch_time)
+                if drift:
+                    rejection_started = time.monotonic()
+                publish_checkpoint_release(case / 'seeds-completed.release', 'drift' if drift else 'unchanged')
+                post_seed_verified = True
+        if expect_web and registration and (not needs_readback or post_seed_verified):
+            try:
+                with urllib.request.urlopen(f"http://localhost:{inputs['WebPort']}/state", timeout=1) as response:
+                    state = json.load(response)
+                if isinstance(state, dict) and state.get('authenticated') is False:
+                    web_ready = True
+                    break
+            except (OSError, HTTPException, json.JSONDecodeError):
+                # The endpoint can refuse connections or return incomplete responses during startup.
+                pass
+        if time.monotonic() > deadline:
+            raise TimeoutError('normal supervised startup')
+        time.sleep(.1)
+
+    return StartupObservation(
+        registration=registration, web_ready=web_ready, baseline=baseline, post_seed_verified=post_seed_verified,
+        rejection_started=rejection_started, worker_seconds=worker_seconds, first_identity=first_identity,
+    )
 
 
 def main():
@@ -389,48 +904,58 @@ def main():
     endpoint = docker_endpoint(a.docker_endpoint)
     fixture = acceptance.fixture if acceptance else 'sample'
     neutral = fixture == 'neutral'
-    realm = 'appsurface-dev' if neutral else fixture
-    client_id = 'appsurface-web' if neutral else fixture + '-web'
-    callback = '/signin-appsurface-oidc' if neutral else '/signin-oidc'
-    signed_out_callback = '/signout-callback-appsurface-oidc' if neutral else '/signout-callback-oidc'
+    identity = FixtureIdentity(
+        realm='appsurface-dev' if neutral else fixture,
+        client_id='appsurface-web' if neutral else fixture + '-web',
+        callback_path='/signin-appsurface-oidc' if neutral else '/signin-oidc',
+        signed_out_callback_path='/signout-callback-appsurface-oidc' if neutral else '/signout-callback-oidc',
+        public_client=neutral,
+    )
     root = Path(tempfile.mkdtemp(prefix=NORMAL_REPLAY_RUN_PREFIX, dir='/private/tmp'))
     leases=root/'leases';leases.mkdir()
     nuget=root/'nuget';nuget.mkdir()
-    volume = NORMAL_REPLAY_VOLUME_PREFIX + uuid.uuid4().hex
+    initial_volume = NORMAL_REPLAY_VOLUME_PREFIX + uuid.uuid4().hex
     docker=['docker','--host',endpoint]
     fixture_secrets = {name: secrets.token_urlsafe(32) for name in ('admin', 'client', 'user', 'broker')}
     cases=[];checks=[];fault=None
     children = []
-    failure_shutdown = []
     bootstrap = None
+    module = None
     phase_times = {}
-    legacy_project = moved_project = None
-    for kind in NORMAL_REPLAY_CLOSURE_DIRECTORIES:
-        verify_prepared_closure(closure/kind, prepared[kind+'Manifest'])
-    verify_empty_cache(nuget)
-    def check(name,value):
-        checks.append({'name':name,'passed':bool(value)})
-        if not value:raise AssertionError(name)
+    daemon = None
+    lease_target = None
+    check = partial(record_check, checks)
     def command(args,timeout=8,allowed=(0,),**options):
         r=subprocess.run(args,capture_output=True,text=True,timeout=timeout,**options)
         if r.returncode not in allowed:raise RuntimeError('tool unavailable: '+args[0])
         return r
-    daemon=command(docker+['info','--format','{{.ID}}']).stdout.strip()
-    lease_directory = supervised_lease_directory(leases, daemon, volume)
+    def docker_command(*args, **options):
+        return command(docker + list(args), **options)
+
     def port():
         with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
-    def launch(scenario,expected=None, project=None, label=None):
-        case=root/((label or scenario)+'-'+str(len(cases)));case.mkdir();private=case/'private';private.mkdir()
-        for name, value in fixture_secrets.items():
-            if not neutral or name != 'client': (private/name).write_text(value)
+    def launch(scenario, lease: LeaseTarget, *, expectation: CaseExpectation = CaseExpectation(),
+               expected=None, project=None, label=None):
+        case = root / ((label or scenario) + '-' + str(len(cases)))
+        case.mkdir()
+        apphost_input = {name: value for name, value in fixture_secrets.items() if not neutral or name != 'client'}
         inputs = {
-            'LeaseRoot': str(leases), 'VolumeName': volume, 'KeycloakPort': port(), 'WebPort': port(),
+            'LeaseRoot': str(lease.lease_root), 'VolumeName': lease.volume_name, 'KeycloakPort': port(), 'WebPort': port(),
             'Payload': str(closure / 'payload'), 'ExpectedOwner': expected, 'Scenario': scenario,
+            'Fixture': fixture,
             'HoldForManagedReadback': scenario in MANAGED_READBACK_CASES,
         }
         if project is not None:
             inputs['ProjectDirectory'] = str(project)
-        add_tunnel_theme_input(scenario, case, inputs)
+        theme = add_tunnel_theme_input(expectation, case, inputs)
+        preclean_acceptance = None
+        if acceptance is not None:
+            preclean_acceptance = PrecleanAcceptance(
+                confidential_client=not neutral,
+                historical_uid=historical_uid,
+                require_historical_server_user=historical_uid and bool(bootstrap),
+                theme_directory=inputs.get('ThemeDirectory'),
+            )
         (case/'input.json').write_text(json.dumps(inputs))
         base_env = {key: os.environ[key] for key in ('PATH', 'HOME', 'TMPDIR', 'USER', 'LOGNAME') if key in os.environ}
         env=dict(base_env,DOTNET_ROOT=str(dotnet.parent),DOTNET_ENVIRONMENT='Testing',NUGET_PACKAGES=str(nuget),NUGET_HTTP_CACHE_PATH=str(root/'http'),NUGET_SCRATCH=str(root/'scratch'),
@@ -438,192 +963,46 @@ def main():
             DcpPublisher__CliPath=str(closure/'dcp/dcp'),DcpPublisher__ExtensionsPath=str(closure/'dcp'))
         if acceptance:
             env.update(DOTNET_HOST_TRACE='1', DOTNET_HOST_TRACEFILE=str(case/'host.trace'))
-        log=(case/'host.log').open('x')
-        proc = subprocess.Popen([dotnet, str(closure / 'host' / NORMAL_REPLAY_APPHOST_DLL), str(case), scenario],
-                                cwd=closure / 'host', env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        host_run = HostRun(case, inputs, proc, log)
+        log = (case / 'host.log').open('x')
+        try:
+            with private_json_input(apphost_input) as stdin:
+                proc = subprocess.Popen(
+                    [dotnet, str(closure / 'host' / NORMAL_REPLAY_APPHOST_DLL), str(case), inputs['Scenario'],
+                     '--fixture-credentials-stdin'],
+                    cwd=closure / 'host', env=env, stdout=log, stderr=subprocess.STDOUT, stdin=stdin,
+                )
+        except BaseException:
+            log.close()
+            raise
+        host_run = HostRun(case, inputs, proc, log, lease, expectation=expectation,
+                           theme=theme, preclean_acceptance=preclean_acceptance)
         children.append(host_run)
         return host_run
-    def stop_time_remaining(deadline):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError('normal replay stop deadline exhausted')
-        return remaining
-    def release(path, value, *, deadline=None):
-        if deadline is not None:
-            stop_time_remaining(deadline)
-        pending = path.with_suffix('.pending')
-        pending.write_text(value)
-        if deadline is not None:
-            stop_time_remaining(deadline)
-        pending.replace(path)
-    def theme_mount_matches(mount, source):
-        return mount.get('RW') is False and mount.get('Source') in (source, '/host_mnt'+source)
-    def live_keycloak(registration, assertion):
+    def live_keycloak(host_run, registration, assertion):
         try:
             return observe_live_keycloak(
-                lease_directory / 'active.json', owner_id=registration['OwnerId'], daemon_id=daemon,
-                volume_name=volume,
-                inspect_container=lambda container_id: command(docker + ['inspect', container_id]).stdout,
+                host_run.lease.directory / 'active.json', owner_id=registration['OwnerId'],
+                daemon_id=host_run.lease.daemon_id, volume_name=host_run.lease.volume_name,
+                inspect_container=lambda container_id: docker_command('inspect', container_id).stdout,
             )
         except ValueError:
             checks.append({'name': assertion, 'passed': False})
             raise
-    def verify_acceptance_preclean_container(resource, inspected, *, run_directory, theme_directory, owner_fence_established):
-        """Check the mounts and role-specific profile of one stopped acceptance container."""
-        role = resource['Role']
-        mounts = inspected.get('Mounts')
-        if not isinstance(mounts, list) or any(
-                not isinstance(mount, dict)
-                or not all(isinstance(mount.get(field), str) for field in ('Type', 'Source', 'Destination'))
-                for mount in mounts):
-            raise ValueError('container inspect has an invalid mount inventory')
-
-        def allowed_mount(mount):
-            if mount['Type'] == 'volume':
-                return mount.get('Name') == volume
-            if mount['Type'] != 'bind':
-                return False
-            if role == 'keycloak' and theme_directory and mount['Destination'] == '/opt/keycloak/themes/acceptance':
-                return theme_mount_matches(mount, theme_directory)
-            return (Path(mount['Source']).is_relative_to(run_directory)
-                    or mount['Source'] == '/var/lib/docker/volumes/' + volume + '/_data')
-
-        check('preclean-no-checkout-mounts', all(allowed_mount(mount) for mount in mounts))
-        if role == 'keycloak':
-            check('pinned-keycloak-image', inspected['Config'].get('Image') in (KEYCLOAK_IMAGE, KEYCLOAK_IMAGE_TAGGED))
-            if historical_uid and bootstrap:
-                server_mount, = [mount for mount in mounts if mount['Destination'] == '/proof/server']
-                check('recorded-historical-server-user-and-private-mount',
-                      resource.get('HistoricalServerUser') and inspected['Config'].get('User') == '1000:0'
-                      and server_mount.get('RW') is False
-                      and Path(server_mount['Source']) == run_directory / 'private-server')
-        elif historical_uid:
-            check('server-inputs-not-mounted-in-other-workloads', all(
-                not mount['Source'].endswith('/private-server') for mount in mounts))
-        if role == 'anchor':
-            check('owner-fence-established', owner_fence_established is True)
-            check('anchor-private-mount-only-for-confidential',
-                  any(mount['Destination'] == '/proof/private' for mount in mounts) != neutral)
-
-    def observe_stopped_owner(host_run, deadline):
-        """Return the stopped owner inventory after all preclean checks succeed."""
-        def stopped_command(*args, allowed=(0,)):
-            return command(docker + list(args), timeout=min(8, stop_time_remaining(deadline)), allowed=allowed)
-
-        registration = json.loads((host_run.case / 'registration.json').read_text())
-        run_directory = Path(registration['RunDirectory'])
-        directory = lease_directory
-        check('private-inputs-present-before-clean', any(run_directory.glob('private-*/*')))
-        with (directory/'owner.lock').open('r+b') as contender:
-            try:fcntl.flock(contender,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:pass
-            else:raise AssertionError('lease released before preclean')
-        owner_id = registration['OwnerId']
-        try:
-            marker = read_active_marker_for_owner(
-                directory / 'active.json', owner_id=owner_id, daemon_id=daemon, volume_name=volume,
-            )
-        except ValueError as error:
-            checks.append({'name': 'preclean-exact-owner', 'passed': False})
-            raise AssertionError('preclean-exact-owner') from error
-        check('preclean-exact-owner', True)
-        volume_identity = marker.get('Volume')
-        root_identity = volume_identity.get('Root') if isinstance(volume_identity, dict) else None
-        if (not isinstance(volume_identity, dict) or volume_identity.get('Name') != volume
-                or not all(isinstance(volume_identity.get(field), str) and volume_identity[field].strip()
-                           for field in ('CreatedAt', 'Mountpoint'))
-                or not isinstance(root_identity, dict) or type(root_identity.get('Inode')) is not int
-                or root_identity['Inode'] <= 0):
-            raise ValueError('active lease marker lacks the stopped volume identity')
-        stopped = []
-        for resource in marker['Containers']:
-            name = resource.get('Name')
-            role = resource.get('Role')
-            if (not isinstance(name, str) or not name.strip()
-                    or not isinstance(role, str) or not role.strip() or 'Id' not in resource):
-                raise ValueError('active lease marker has an incomplete container record')
-            recorded_id = resource['Id']
-            if recorded_id is not None and not is_full_container_id(recorded_id):
-                raise ValueError('active lease marker has an invalid container ID')
-            observed_id = stopped_command(
-                'ps', '-aq', '--no-trunc', '--filter', 'name=^/' + name + '$'
-            ).stdout.strip()
-            if not observed_id:
-                if recorded_id is not None or acceptance:
-                    check('preclean-recorded-container-absent',
-                          recorded_id is not None and not stopped_command(
-                              'ps', '-aq', '--no-trunc', '--filter', 'id=' + recorded_id
-                          ).stdout.strip())
-                continue
-            check('preclean-exact-id', is_full_container_id(observed_id)
-                  and (recorded_id is None or recorded_id == observed_id))
-            try:
-                item = parse_owned_container_inspect(
-                    stopped_command('inspect', observed_id).stdout, container_id=observed_id, owner_id=owner_id,
-                )
-            except ValueError:
-                checks.append({'name': 'preclean-stopped-owned', 'passed': False})
-                raise
-            check('preclean-stopped-owned', is_stopped_container_state(item['State']))
-            top = stopped_command('top', observed_id, allowed=(0, 1))
-            check('preclean-stopped-census', is_stopped_process_census(top))
-            if acceptance:
-                verify_acceptance_preclean_container(
-                    resource, item, run_directory=run_directory, theme_directory=host_run.inputs.get('ThemeDirectory'),
-                    owner_fence_established=marker.get('OwnerFenceEstablished'),
-                )
-            stopped.append({'role': role, 'id': observed_id, 'pid': 0})
-        owner_census = stopped_command(
-            'ps', '-aq', '--no-trunc', '--filter', 'label=appsurface.run=' + owner_id,
-        ).stdout.split()
-        stopped_ids = {item['id'] for item in stopped}
-        check('preclean-exact-owner-census', len(owner_census) == len(stopped_ids) == len(stopped)
-              and set(owner_census) == stopped_ids)
-        return {
-            'leaseHeld': True, 'activeHeld': True, 'stopped': stopped, 'volumeIdentity': volume_identity,
-        }
-
-    def wait_for_host(host_run):
-        host_run.stop_stage = 'wait-for-host'
-        case = host_run.case
-        limit = host_run.stop_deadline
-        if limit is None:
-            limit = time.monotonic() + 150
-        while host_run.process.poll() is None:
-            now = time.monotonic()
-            if now >= limit:
-                raise TimeoutError('owned host did not terminate')
-            if host_run.stopped_observation is None and (case / 'preclean.ready').exists():
-                # The AppHost independently bounds shutdowns it starts itself.
-                host_run.start_stop(now)
-                limit = min(limit, host_run.stop_deadline)
-                host_run.stop_stage = 'observe-stopped'
-                observation = observe_stopped_owner(host_run, limit)
-                release(case / 'preclean.release', 'independently-observed-stopped', deadline=limit)
-                host_run.stopped_observation = observation
-                host_run.stop_stage = 'wait-for-host'
-            delay = min(.05, limit - time.monotonic())
-            if delay > 0:
-                time.sleep(delay)
     def finish(host_run, expect):
         case = host_run.case
-        wait_for_host(host_run)
+        wait_for_host(host_run, docker_command=docker_command, checks=checks)
         host_run.log.close()
         check('host-exit:'+case.name,host_run.process.returncode==expect)
         if (case / 'stop.request').exists():
             deadline = host_run.stop_deadline
-            check('external-stop-under30:' + case.name, deadline is not None and time.monotonic() < deadline)
+            check('external-stop-under30:' + case.name, deadline is not None and not stop_deadline_expired(deadline))
         text=(case/'host.log').read_text();safe=text
         for value in fixture_secrets.values():
             safe = safe.replace(value, '[REDACTED]')
         (a.evidence/(case.name+'.log')).write_text(safe);check('secret-free-host-log',safe==text)
         result=json.loads((case/'host-result.json').read_text()) if (case/'host-result.json').exists() else None
         if acceptance:
-            trace = (case/'host.trace').read_text()
-            check('host-probes-copied-closure', str(closure/'host') in trace)
-            check('host-no-checkout-or-shared-cache-probes',
-                  not any(hint in trace for hint in ('/.codex/worktrees/', '/.nuget/packages/', '/.config/developer-caches/')))
+            check_acceptance_host_trace((case / 'host.trace').read_text(), closure / 'host', dotnet, check)
         if result:
             check('stop-under30:'+case.name,result['StopSeconds'] < STOP_BOUND_SECONDS)
             registration=json.loads((case/'registration.json').read_text())
@@ -634,43 +1013,9 @@ def main():
         cases.append(entry)
         return entry
 
-    def assert_acceptance_declaration(baseline, inputs, scenario):
-        client = baseline['client']
-        ports = [inputs['WebPort']] if neutral else [inputs['WebPort'], 5000, 5055]
-        origins = {f'http://{host}:{port}' for host in ('localhost', '127.0.0.1') for port in ports}
-        if not neutral: origins.add('https://app-dev.getskoolit.com')
-        check('fixture-mode-and-ids', baseline['realm']['realm'] == realm and client['clientId'] == client_id
-              and client['publicClient'] == neutral)
-        if scenario == 'skoolit-tunnel':
-            check('theme-selected-by-real-keycloak', baseline['realm']['loginTheme'] == 'acceptance')
-        check('exact-callback-origin-logout', set(client['redirectUris']) == {origin + callback for origin in origins}
-              and set(client['logout'].split('##')) == {origin + signed_out_callback for origin in origins}
-              and set(client['webOrigins']) == origins)
-        check('no-alternate-client-grants', client['standardFlowEnabled'] is True
-              and not any(client[key] for key in ('implicitFlowEnabled', 'directAccessGrantsEnabled', 'serviceAccountsEnabled')))
-        if not neutral:
-            subject = baseline['mappers']['skoolit app user id']
-            provider = baseline['mappers']['skoolit identity provider alias']
-            check('skoolit-exact-consumer-mappers',
-                  subject['protocolMapper'] == 'oidc-usermodel-attribute-mapper'
-                  and subject['config']['user.attribute'] == 'skoolit_app_user_id'
-                  and subject['config']['claim.name'] == 'appsurface.subject_id'
-                  and provider['protocolMapper'] == 'oidc-usersessionmodel-note-mapper'
-                  and provider['config']['user.session.note'] == provider['config']['claim.name'] == 'identity_provider')
-        brokers = baseline['brokers']
-        if scenario == 'skoolit-google':
-            google = brokers['google']
-            check('google-configured-local-readback', google['providerId'] == 'google' and google['enabled']
-                  and google['config']['clientId'] == 'synthetic-proof-client' and len(brokers) == 1)
-            overrides = google['config'].get('managedEndpointOverridesSet')
-            check('google-managed-endpoint-overrides-absent', isinstance(overrides, dict)
-                  and all(overrides.get(key) is False for key in readback.MANAGED_GOOGLE_ENDPOINTS))
-        else:
-            check('google-absent-or-explicitly-removed', not brokers)
-
     def read_state(inputs, data, *, seed=False):
         return readback.observe(inputs['KeycloakPort'], data/'public/server.crt', fixture_secrets['admin'],
-                                realm_name=realm, client_id=client_id, seed=seed,
+                                realm_name=identity.realm, client_id=identity.client_id, seed=seed,
                                 legacy_users=legacy)
 
     def observe_worker_checkpoint(host_run, registration, data, scenario, timing, first_identity):
@@ -690,7 +1035,10 @@ def main():
                   and baseline['brokers']['google']['enabled'] is True)
             return baseline, None, first_identity
 
-        assert_acceptance_declaration(baseline, inputs, scenario)
+        assert_acceptance_declaration(
+            baseline, identity=identity, web_port=inputs['WebPort'], scenario=scenario,
+            expectation=host_run.expectation, check=check,
+        )
         worker_seconds = qualified_worker_reconciliation_seconds(envelope)
         timing['reconciliation'] = {
             key: worker[key] for key in ('Writes', 'Readbacks', 'Retries', 'UnknownWrites')
@@ -712,14 +1060,14 @@ def main():
                   cases_identity == (old['realm']['id'], old['client']['id'])
                   and baseline['legacyUsers'] == old['legacyUsers'])
             if historical_uid:
-                server, _ = live_keycloak(registration, 'exact-live-migrated-keycloak')
+                server, _ = live_keycloak(host_run, registration, 'exact-live-migrated-keycloak')
                 check('exact-live-migrated-keycloak', True)
                 actual = module.observe_data_ownership(
-                    lambda *args: command(docker + list(args)).stdout.strip(), server)
+                    lambda *args: docker_command(*args).stdout.strip(), server)
                 check('uid1000-volume-and-database-identity-preserved', actual == bootstrap['ownership'])
                 check('private-host-run-ancestor', data.stat().st_mode & 0o077 == 0)
                 timing['preservedOwnership'] = actual
-        if scenario == 'skoolit-tunnel':
+        if host_run.expectation.tunnel_proof:
             admin = json.loads((data / 'private-worker/bindings.json').read_text())['BaseAddress']
             declaration = json.loads((data / 'public/desired.json').read_text())
             check('public-issuer-with-owned-loopback-admin-transport',
@@ -738,14 +1086,15 @@ def main():
         observed = read_state(host_run.inputs, data, seed=acceptance is not None)
         projection = json.dumps(verify_post_seed_readback(
             baseline, observed, seed_receipt, scenario=scenario,
-            acceptance_realm=realm if acceptance else None, check=check,
+            acceptance_realm=identity.realm if acceptance else None, check=check,
         ), indent=2)
         check('secret-free-readback', not any(value in projection for value in fixture_secrets.values()))
         name = scenario + '-managed-readback.json' if acceptance else 'managed-readback.json'
         (a.evidence / name).write_text(projection + '\n')
 
-    def theme_container(registration, inputs):
-        native, item = live_keycloak(registration, 'theme-server-identity')
+    def theme_container(host_run, registration):
+        inputs = host_run.inputs
+        native, item = live_keycloak(host_run, registration, 'theme-server-identity')
         check('theme-server-identity', item['Config'].get('Image') in (KEYCLOAK_IMAGE, KEYCLOAK_IMAGE_TAGGED))
         mount, = [mount for mount in item['Mounts'] if mount['Destination'] == '/opt/keycloak/themes/acceptance']
         check('theme-directory-mounted-read-only', theme_mount_matches(mount, inputs['ThemeDirectory']))
@@ -756,7 +1105,7 @@ def main():
         timing['webReady'] = time.monotonic() - launch_time
         inputs = host_run.inputs
         scenario = inputs['Scenario']
-        tunnel = scenario == 'skoolit-tunnel'
+        tunnel = host_run.expectation.tunnel_proof
         data = Path(registration['RunDirectory'])
         if host_run.seed_receipt is None:
             host_run.seed_receipt = read_json_receipt(data/'state/seed-result.json')
@@ -768,17 +1117,16 @@ def main():
         public = json.loads((data / 'public/config.json').read_text())
         public['CertificatePath'] = str(data / 'public/server.crt')
         public['ExpectedSubject'] = subject
+        theme = host_run.theme
         if tunnel:
-            theme_before = theme_container(registration, inputs)
-            css = Path(inputs['ThemeDirectory'])/'login/resources/css/acceptance.css'
-            public['ThemeCssPath'] = str(css)
+            check('tunnel-theme-prepared', theme is not None)
+            theme_before = theme_container(host_run, registration)
+            public['ThemeEdit'] = theme.browser_input()
         (host_run.case / 'browser.json').write_text(json.dumps(public))
-        (host_run.case / 'browser-private.json').write_text(json.dumps({
-            'Username': 'seeded-user', 'UserPassword': fixture_secrets['user'],
-        }))
+        browser_input = {'Username': 'seeded-user', 'UserPassword': fixture_secrets['user']}
         browser_evidence = a.evidence / (host_run.case.name + '-browser')
         timing['browserStarted'] = time.monotonic() - launch_time
-        browser = host_run.browser_run = run_browser(closure / 'browser', host_run.case, browser_evidence)
+        browser = host_run.browser_run = run_browser(closure / 'browser', host_run.case, browser_evidence, browser_input)
         check('browser-within-watchdog', not browser['timedOut'])
         check('browser-exited-successfully', browser['exit'] == 0)
         check('browser-artifacts-copied', browser['artifactsCopied'])
@@ -792,9 +1140,9 @@ def main():
                   <= timing['browserStarted'] < timing['loginVerified'] < timing['loginLogoutVerified'])
             timing['firstLoginVerifiedUnix'] = driver_started_at + launch_time - driver_started + timing['loginVerified']
         if tunnel:
-            theme_after = theme_container(registration, inputs)
+            theme_after = theme_container(host_run, registration)
             check('theme-changed-without-keycloak-restart', theme_before == theme_after
-                  and css.read_text().strip() == '/* issue888-theme-second */')
+                  and theme.stylesheet.read_text().strip() == f'/* {theme.edited_marker} */')
             check('two-exact-public-origins-routed-to-loopback',
                   {route['origin'] for route in receipt['localRoutes'] if route['transport'] == 'CONNECT'}
                   == {'https://app-dev.getskoolit.com', 'https://auth-dev.getskoolit.com'}
@@ -806,8 +1154,8 @@ def main():
             check('copied-browser-processes-absent', browser['copiedProcessesAbsent'] is True)
         return first_subject
 
-    def discover_legacy(project, label, *, keep_import):
-        host_run = launch('legacy-name', project=project, label=label)
+    def discover_legacy(project, label, discovery_lease: LeaseTarget, *, keep_import):
+        host_run = launch('legacy-name', discovery_lease, project=project, label=label)
         host_run.process.wait(timeout=15)
         host_run.log.close()
         check('historical-default-generated-volume', host_run.process.returncode == 0
@@ -820,9 +1168,24 @@ def main():
         return result['volume'], realm_file
 
     def absent(names):
-        existing = set(command(docker+['volume', 'ls', '--format', '{{.Name}}']).stdout.splitlines())
+        existing = set(docker_command('volume', 'ls', '--format', '{{.Name}}').stdout.splitlines())
         return existing.isdisjoint(names)
-    try:
+
+    def verify_closure(assertion_prefix: str) -> None:
+        """Verify the prepared inventory and record the result under the current phase."""
+        for kind in NORMAL_REPLAY_CLOSURE_DIRECTORIES:
+            assertion = f'{assertion_prefix}-{kind}-closure'
+            try:
+                verify_prepared_closure(closure / kind, prepared[kind + 'Manifest'])
+            except (OSError, ValueError):
+                checks.append({'name': assertion, 'passed': False})
+                raise
+            check(assertion, True)
+
+    def run_scenarios():
+        """Execute the selected cases, retaining partial bootstrap state for failure receipts."""
+        nonlocal bootstrap, module, lease_target
+        legacy_project = moved_project = None
         first_subject = first_identity = first_volume = None
         if acceptance:
             scenarios = acceptance.scenarios
@@ -832,46 +1195,52 @@ def main():
             scenarios = ('success',)
         else:
             scenarios = DEFAULT_CASES
+        legacy_moved_lease = None
         if legacy:
             legacy_project = root/'original'
             moved_project = root/'moved'
             legacy_project.mkdir()
             moved_project.mkdir()
-            volume, historical_import = discover_legacy(legacy_project, 'legacy-original-name', keep_import=True)
-            moved_volume, _ = discover_legacy(moved_project, 'legacy-moved-name', keep_import=False)
+            volume, historical_import = discover_legacy(
+                legacy_project, 'legacy-original-name', lease_target, keep_import=True)
+            moved_volume, _ = discover_legacy(moved_project, 'legacy-moved-name', lease_target, keep_import=False)
             check('aspire-name-changes-on-move', volume != moved_volume)
             check('exact-proof-volume-names-absent-at-start', absent({volume, moved_volume}))
-            lease_directory = supervised_lease_directory(leases, daemon, volume)
+            lease_target = LeaseTarget(leases, daemon, volume)
+            legacy_moved_lease = LeaseTarget(leases, daemon, moved_volume)
         for scenario in scenarios:
             launch_time = time.monotonic()
             timing = {}
             expected_case = CASE_EXPECTATIONS[scenario]
             expect_web = expected_case.startup is StartupOutcome.WEB_READY
-            marker_before = (lease_directory/'active.json').exists()
-            project = moved_project if scenario == 'legacy-moved' else legacy_project
-            host_run=launch(scenario, project=project)
+            if scenario == 'legacy-moved':
+                assert legacy_moved_lease is not None
+                case_lease, project = legacy_moved_lease, moved_project
+            else:
+                case_lease, project = lease_target, legacy_project
+            active_marker = case_lease.directory / 'active.json'
+            marker_before = active_marker.exists()
+            host_run = launch(scenario, case_lease, expectation=expected_case, project=project)
             case=host_run.case
-            inputs=host_run.inputs
             if expected_case.startup is StartupOutcome.MISSING_VOLUME:
                 result = finish(host_run, expected_case.exit_code)
                 registration = json.loads((case/'registration.json').read_text())
-                missing = volume if scenario == 'legacy-missing' else moved_volume
-                missing_lease = supervised_lease_directory(leases, daemon, missing)
                 check('missing-generated-name-does-not-create-or-stage',
-                      absent({missing}) and result['result']['Code'] == expected_case.diagnostic
+                      absent({host_run.lease.volume_name}) and result['result']['Code'] == expected_case.diagnostic
                       and not result['result']['ActiveRetained'] and result['preclean'] is None
-                      and not missing_lease.exists() and not Path(registration['RunDirectory']).exists()
+                      and not host_run.lease.directory.exists() and not Path(registration['RunDirectory']).exists()
                       and not list(case.glob('lifecycle-*')))
                 if scenario == 'legacy-missing':
                     check('missing-volume-leaves-no-lease-artifacts', not list(leases.iterdir()))
                     module = importlib.util.module_from_spec(_legacy_spec)
                     _legacy_spec.loader.exec_module(module)
-                    bootstrap = module.prime(docker, root, closure, volume, uuid.uuid4().hex, historical_import,
+                    bootstrap = module.prime(docker, root, closure, host_run.lease.volume_name, uuid.uuid4().hex, historical_import,
                                              port(), fixture_secrets['admin'], lambda p, cert, password: readback.observe(
-                                                 p, cert, password, realm_name=realm, client_id=client_id, legacy_users=True),
+                                                 p, cert, password, realm_name=identity.realm,
+                                                 client_id=identity.client_id, legacy_users=True),
                                              historical_uid=historical_uid)
                     check('legacy-bootstrap-stopped-before-clean', bootstrap['activeCleared']
-                          and bootstrap['stopSeconds'] < 30)
+                          and bootstrap['stopSeconds'] < STOP_BOUND_SECONDS)
                     (a.evidence/'legacy-bootstrap.json').write_text(json.dumps(bootstrap, indent=2)+'\n')
                 continue
             if expected_case.startup is StartupOutcome.PREFLIGHT_REJECTED:
@@ -879,67 +1248,36 @@ def main():
                 check('pregraph-binding-or-issuer-rejection',
                       json.loads((case/'registration-rejection.json').read_text())['Code'] == expected_case.diagnostic
                       and not (case/'registration.json').exists() and not list(case.glob('lifecycle-*'))
-                      and not marker_before and not (lease_directory/'active.json').exists())
+                      and not marker_before and not active_marker.exists())
                 check('pregraph-no-preclean-needed', result['result'] is None and result['preclean'] is None)
                 continue
-            deadline=time.monotonic()+160
-            web=False;registration=None
-            baseline = rejection_started = None
-            post_seed_verified = False
-            worker_seconds = None
-            needs_readback = inputs['HoldForManagedReadback']
-            drift = expected_case.startup is StartupOutcome.DRIFT_REJECTED
-            while host_run.process.poll() is None:
-                if acceptance and 'keycloakStarted' not in timing and (case/'lifecycle-keycloak-started.json').exists():
-                    timing['keycloakStarted'] = time.monotonic() - launch_time
-                if (case/'registration.json').exists() and registration is None:
-                    registration=json.loads((case/'registration.json').read_text());check('registration-effect-free',registration['staged'] is False)
-                if (case/'preclean.ready').exists():break
-                if needs_readback and registration:
-                    data = Path(registration['RunDirectory'])
-                    if baseline is None and (case / 'lifecycle-worker-completed.json').exists():
-                        timing['workerCompleted'] = time.monotonic() - launch_time
-                        baseline, worker_seconds, first_identity = observe_worker_checkpoint(
-                            host_run, registration, data, scenario, timing, first_identity,
-                        )
-                        release(case / 'worker-completed.release', 'unchanged')
-                    if not post_seed_verified and (case / 'lifecycle-seeds-completed.json').exists():
-                        observe_seed_checkpoint(
-                            host_run, data, baseline, scenario,
-                            drift=drift, timing=timing, launch_time=launch_time,
-                        )
-                        if drift:
-                            rejection_started = time.monotonic()
-                        release(case / 'seeds-completed.release', 'drift' if drift else 'unchanged')
-                        post_seed_verified = True
-                if expect_web and registration and (not needs_readback or post_seed_verified):
-                    try:
-                        with urllib.request.urlopen('http://localhost:'+str(inputs['WebPort'])+'/state',timeout=1) as response:state=json.load(response)
-                        if state['authenticated'] is False:web=True;break
-                    except Exception:pass
-                if time.monotonic()>deadline:raise TimeoutError('normal supervised startup')
-                time.sleep(.1)
+            startup = observe_startup(
+                host_run, launch_time=launch_time, timing=timing,
+                record_acceptance_timing=acceptance is not None, first_identity=first_identity,
+                observe_worker=observe_worker_checkpoint, observe_seeds=observe_seed_checkpoint, check=check,
+            )
+            first_identity = startup.first_identity
+            registration = startup.registration
             if expect_web:
-                if not web:
+                if not startup.web_ready:
                     finish(host_run,1)
-                check('real-web-started:'+scenario,web)
+                check('real-web-started:'+scenario,startup.web_ready)
                 first_subject = run_browser_proof(host_run, registration, timing, launch_time, first_subject)
                 if scenario in ('legacy-repeat', 'legacy-explicit'):
                     opposite = 'legacy-explicit' if scenario == 'legacy-repeat' else 'legacy-repeat'
-                    active = lease_directory/'active.json'
-                    marker = active.read_bytes()
-                    contender = launch(opposite, project=legacy_project, label=opposite+'-contender')
+                    marker = active_marker.read_bytes()
+                    contender = launch(opposite, host_run.lease, project=legacy_project, label=opposite+'-contender')
                     blocked = finish(contender, 1)
                     contending_run = json.loads((contender.case/'registration.json').read_text())['RunDirectory']
                     check('legacy-and-explicit-share-the-owner-lease',
                           not Path(contending_run).exists() and not list(contender.case.glob('lifecycle-*'))
                           and not blocked['result']['ActiveRetained'] and blocked['preclean'] is None
-                          and active.read_bytes() == marker)
+                          and active_marker.read_bytes() == marker)
                 # Same physical volume, separate AppHost. It must fail without reaching bootstrap or web effects.
                 if scenario=='success' and not a.pilot:
-                    other=launch('contention');finish(other,1)
+                    other=launch('contention', host_run.lease);finish(other,1)
                     check('contender-did-not-stage',not Path(json.loads((other.case/'registration.json').read_text())['RunDirectory']).exists())
-                    live=launch('recover-live',registration['OwnerId']);finish(live,33)
+                    live=launch('recover-live', host_run.lease, expected=registration['OwnerId']);finish(live,33)
                     check('live-recovery-did-not-build-graph',not (live.case/'registration.json').exists())
                 host_run.start_stop(time.monotonic())
                 (case/'stop.request').write_text('stop')
@@ -959,10 +1297,10 @@ def main():
                 check('required-seed-failure-withholds-web',
                       not (case/'lifecycle-real-web-intent.json').exists())
             if acceptance:
-                result['reconciliationSeconds'] = worker_seconds
+                result['reconciliationSeconds'] = startup.worker_seconds
                 phase_times[scenario] = timing
                 check('owned-stop-verified-before-clean', result['preclean'] is not None and not result['result']['ActiveRetained']
-                      and not (lease_directory/'active.json').exists())
+                      and not active_marker.exists())
                 volume_identity = result['preclean']['volumeIdentity']
                 if first_volume is None: first_volume = volume_identity
                 check('same-physical-volume-incarnation', volume_identity is not None and first_volume == volume_identity)
@@ -970,66 +1308,45 @@ def main():
                     check('same-as-primed-volume', volume_identity['Name'] == bootstrap['volume']
                           and volume_identity['CreatedAt'] == bootstrap['createdAt']
                           and volume_identity['Root']['Inode'] == bootstrap['ownership']['root']['inode'])
-            if drift:
-                check('post-seed-rejection-latched', rejection_started is not None and post_seed_verified
+            if expected_case.startup is StartupOutcome.DRIFT_REJECTED:
+                check('post-seed-rejection-latched', startup.rejection_started is not None and startup.post_seed_verified
                       and result['result']['Code'] == expected_case.diagnostic and result['preclean'] is not None)
-                check('drift-rejection-under30', time.monotonic() - rejection_started < 30)
+                check('drift-rejection-under30', time.monotonic() - startup.rejection_started < 30)
                 check('web-never-launched', not (case/'lifecycle-real-web-intent.json').exists())
             if a.post_seed:
-                check('post-seed-observation-complete', baseline is not None and post_seed_verified)
+                check('post-seed-observation-complete', startup.baseline is not None and startup.post_seed_verified)
             if expected_case.retains_owner:
                 check('uncertain-stop-retains-active',result['result']['ActiveRetained'])
                 owner=registration['OwnerId']
-                other=launch('blocked-restart');finish(other,1)
+                other=launch('blocked-restart', host_run.lease);finish(other,1)
                 check('blocked-restart-did-not-stage',not Path(json.loads((other.case/'registration.json').read_text())['RunDirectory']).exists())
                 for recovery,expected in [('recover-wrong',uuid.uuid4().hex),('recover-correct',owner),('recover-stale',owner)]:
-                    recovery_run=launch(recovery,expected)
+                    recovery_run=launch(recovery, host_run.lease, expected=expected)
                     finish(recovery_run,0 if recovery=='recover-correct' else 33)
+
+    try:
+        # A valid preparation owns the evidence directory even if setup cannot proceed.
+        verify_closure('prepared')
+        verify_empty_cache(nuget)
+        observed_daemon = docker_command('info', '--format', '{{.ID}}').stdout.strip()
+        if not observed_daemon:
+            raise ValueError('Docker daemon identity unavailable')
+        daemon = observed_daemon
+        lease_target = LeaseTarget(leases, daemon, initial_volume)
+        run_scenarios()
         check('runtime-cache-empty',not any(nuget.iterdir()))
-        for kind in NORMAL_REPLAY_CLOSURE_DIRECTORIES:
-            assertion = 'unchanged-' + kind + '-closure'
-            try:
-                verify_prepared_closure(closure/kind, prepared[kind+'Manifest'])
-            except (OSError, ValueError):
-                checks.append({'name': assertion, 'passed': False})
-                raise
-            check(assertion, True)
+        verify_closure('unchanged')
     except Exception as error:fault=type(error).__name__+': '+str(error)[:140]
     finally:
-        reported_cases = {entry['scenario'] for entry in cases}
-        for host_run in children:
-            was_running = host_run.process.poll() is None
-            stop_error = None
-            if was_running:
-                # Keep the deadline of a stop already in progress. Signal only when starting a stop here.
-                host_run.stop_stage = 'signal-host'
-                try:
-                    if host_run.start_stop(time.monotonic()):
-                        host_run.process.terminate()
-                    wait_for_host(host_run)
-                except (OSError, ValueError, AssertionError, RuntimeError, subprocess.TimeoutExpired) as error:
-                    stop_error = {'stage': host_run.stop_stage, 'type': type(error).__name__}
-            host_run.log.close()
-            if not was_running and host_run.case.name in reported_cases:
-                continue
-            stop_seconds = host_run.stop_elapsed(time.monotonic()) if was_running else None
-            result, result_error = read_failure_host_result(host_run.case / 'host-result.json')
-            if (stop_seconds is None and host_run.stopped_observation is None and result is None
-                    and result_error is None and stop_error is None and host_run.browser_run is None):
-                continue
-            exit_code = host_run.process.poll()
-            if host_run.browser_run is not None and 'copiedProcessesAbsent' not in host_run.browser_run:
-                host_run.browser_run['copiedProcessesAbsent'] = observe_copied_browser_processes(closure / 'browser')
-            entry = {
-                'case': host_run.case.name, 'seconds': stop_seconds,
-                **host_run.receipt_fields(exit_code, result),
-            }
-            if stop_error is not None:
-                entry['stopError'] = stop_error
-            if result_error is not None:
-                entry['resultReadError'] = result_error
-            failure_shutdown.append(entry)
-    receipt={'schema':1,'passed':fault is None,'fault':fault,'cases':cases,'assertions':checks,'root':str(root),'volume':volume,'daemon':daemon,'dockerEndpoint':endpoint,'preparationSha256':preparation.sha256}
+        failure_shutdown = collect_failure_shutdown(
+            children, {entry['scenario'] for entry in cases},
+            docker_command=docker_command, checks=checks, browser_root=closure / 'browser',
+        )
+    receipt = {
+        'schema': 1, 'passed': fault is None, 'fault': fault, 'cases': cases, 'assertions': checks,
+        'root': str(root), 'volume': lease_target.volume_name if lease_target else initial_volume,
+        'daemon': daemon, 'dockerEndpoint': endpoint, 'preparationSha256': preparation.sha256,
+    }
     if acceptance:
         receipt.update(fixture=a.acceptance,driverDirectory=str(Path(__file__).resolve().parent),
                        preparationPath=str(a.preparation.resolve()),closurePath=str(closure),phaseTimes=phase_times)
@@ -1037,7 +1354,9 @@ def main():
         receipt['legacyBootstrap'] = {key:bootstrap[key] for key in ('volume','label','createdAt','activeCleared')}
     if failure_shutdown:
         receipt['driverFailureShutdown'] = failure_shutdown
-    (a.evidence/'receipt.json').write_text(json.dumps(receipt,indent=2)+'\n');print(json.dumps({'passed':receipt['passed'],'fault':fault,'cases':len(cases),'checks':len(checks)}))
+    contents = (json.dumps(receipt, indent=2) + '\n').encode('utf-8')
+    publish_bytes_exclusive(a.evidence / 'receipt.json', contents)
+    print(json.dumps({'passed': receipt['passed'], 'fault': fault, 'cases': len(cases), 'checks': len(checks)}))
     return 0 if fault is None else 1
 
 if __name__=='__main__':raise SystemExit(main())

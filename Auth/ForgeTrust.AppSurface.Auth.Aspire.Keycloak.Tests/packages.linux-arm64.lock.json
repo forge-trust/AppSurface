@@ -645,8 +645,7 @@
         "dependencies": {
           "Aspire.Hosting.AppHost": "[13.6.5, )",
           "ForgeTrust.AppSurface.Aspire": "[0.1.0, )",
-          "ForgeTrust.AppSurface.Auth.Aspire.Keycloak": "[0.1.0, )",
-          "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker": "[0.1.0, )"
+          "ForgeTrust.AppSurface.Auth.Aspire.Keycloak": "[0.1.0, )"
         }
       },
       "authaspirekeycloakcandidatefixture": {

@@ -636,6 +636,28 @@ public sealed class EvidenceChildProtocolCoverageTests
     }
 
     [Fact]
+    public async Task SocketOperationAbortedAfterListenerCancellationSettlesCleanly()
+    {
+        var waitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var session = EvidenceChildLifetimeSession.Start("listener-cancel-" + Guid.NewGuid().ToString("N"),
+            waitForConnectionForTests: async (_, token) =>
+            {
+                var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var registration = token.Register(() => cancelled.TrySetResult());
+                waitStarted.TrySetResult();
+                await cancelled.Task;
+                throw new SocketException((int)SocketError.OperationAborted);
+            });
+
+        await waitStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(session.IsSettled);
+        Assert.False(session.IsUnknown);
+    }
+
+    [Fact]
     public async Task UnexpectedListenerWaitFailureIsRethrownOnlyAfterAcceptTaskJoins()
     {
         var expected = new ChildListenerProbeException();

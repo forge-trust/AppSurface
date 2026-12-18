@@ -202,8 +202,11 @@ internal sealed class SupervisedVolumeLease : IDisposable
         return _expectedActive = ReadActiveSnapshot();
     }
 
-    private void VerifyActiveUnchanged()
+    /// <summary>Verifies the held lease and the exact identity and contents of its committed active marker.</summary>
+    /// <exception cref="QualifiedOwnershipFailure">The lease or marker cannot be verified against the captured snapshot.</exception>
+    internal void VerifyActiveUnchanged()
     {
+        ThrowIfDisposed();
         _directory.VerifyAnchor();
         if (_expectedActive is not { } expected)
             throw new QualifiedOwnershipFailure("MarkerChanged");

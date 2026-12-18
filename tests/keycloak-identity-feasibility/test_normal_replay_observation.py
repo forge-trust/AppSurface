@@ -1,4 +1,4 @@
-"""Protect marker-bound observations of the live replay Keycloak container."""
+"""Protect the replay's marker-bound container and AppHost trace observations."""
 
 import importlib.util
 import json
@@ -6,6 +6,8 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock
+
+from replay_environment import prepared_file_manifest
 
 
 def load_driver():
@@ -112,6 +114,104 @@ class LiveKeycloakObservationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.observe(self.marker(), item)
                 self.inspect.assert_called_once_with(self.container_id)
+
+
+class AcceptanceHostTraceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.driver = load_driver()
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.host = self.root / "copied closure" / "host"
+        self.host.mkdir(parents=True)
+        self.dotnet = self.root / "pinned sdk" / "dotnet"
+        self.framework = self.dotnet.parent / "shared/Microsoft.NETCore.App/10.0.13"
+        self.assembly = self.host / self.driver.NORMAL_REPLAY_APPHOST_DLL
+        self.lines = [
+            f"  probe type=framework dir=[{self.framework}] fx_level=1",
+            f"    Probed deps dir and matched '{self.assembly}'",
+            f"Property APP_CONTEXT_BASE_DIRECTORY = {self.host}/",
+            "Property PROBING_DIRECTORIES = ",
+            f"Property TRUSTED_PLATFORM_ASSEMBLIES = {self.assembly}:{self.framework}/System.Runtime.dll:",
+            f"Launch host: {self.dotnet}, app: {self.assembly}, argc: 1, args: --help,",
+        ]
+
+    def assertions(self, lines):
+        check = Mock()
+        self.driver.check_acceptance_host_trace("\n".join(lines), self.host, self.dotnet, check)
+        return dict(call.args for call in check.call_args_list)
+
+    def test_accepts_only_the_staged_host_and_selected_runtime(self):
+        self.assertEqual({
+            "host-probes-copied-closure": True,
+            "host-no-checkout-or-shared-cache-probes": True,
+        }, self.assertions(self.lines))
+
+    def test_rejects_an_external_probe_even_when_the_copied_host_was_loaded(self):
+        checkout = self.root / "checkouts" / "local development"
+        neighbor = self.host.with_name("host-sibling")
+        cases = [
+            f"    Probed deps dir and matched '{checkout}/Other.dll'",
+            f"  probe type=lookup dir=[{checkout}]",
+            f"Property PROBING_DIRECTORIES = {checkout}:",
+            f"Property TRUSTED_PLATFORM_ASSEMBLIES = {neighbor}/Other.dll:",
+        ]
+        for line in cases:
+            with self.subTest(line=line):
+                result = self.assertions([*self.lines, line])
+                self.assertTrue(result["host-probes-copied-closure"])
+                self.assertFalse(result["host-no-checkout-or-shared-cache-probes"])
+
+    def test_rejects_a_probe_under_the_staged_host_that_follows_a_foreign_link(self):
+        foreign = self.root / "other"
+        foreign.mkdir()
+        link = self.host / "outside"
+        link.symlink_to(foreign, target_is_directory=True)
+        result = self.assertions([*self.lines, f"Additional probe dir: {link}"])
+        self.assertFalse(result["host-no-checkout-or-shared-cache-probes"])
+
+    def test_requires_the_apphost_launch_and_probe_directory_property(self):
+        result = self.assertions(self.lines[:3])
+        self.assertFalse(result["host-probes-copied-closure"])
+        self.assertFalse(result["host-no-checkout-or-shared-cache-probes"])
+
+
+class PreparedClosureObservationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.driver = load_driver()
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name) / "host"
+        self.root.mkdir()
+        self.assembly = self.root / "Host.dll"
+        self.assembly.write_bytes(b"prepared assembly")
+        self.manifest = prepared_file_manifest(self.root)
+
+    def test_accepts_only_the_original_names_and_bytes(self):
+        self.assertEqual(self.manifest, self.driver.verify_prepared_closure(self.root, self.manifest))
+        self.assembly.write_bytes(b"changed assembly")
+        with self.assertRaisesRegex(ValueError, "prepared closure changed"):
+            self.driver.verify_prepared_closure(self.root, self.manifest)
+        self.assembly.write_bytes(b"prepared assembly")
+        self.assembly.rename(self.root / "Renamed.dll")
+        with self.assertRaisesRegex(ValueError, "prepared closure changed"):
+            self.driver.verify_prepared_closure(self.root, self.manifest)
+
+    def test_rejects_extra_files_and_links_even_when_original_bytes_match(self):
+        extra = self.root / "extra.dll"
+        extra.write_bytes(b"extra assembly")
+        with self.assertRaisesRegex(ValueError, "prepared closure changed"):
+            self.driver.verify_prepared_closure(self.root, self.manifest)
+        extra.unlink()
+        extra.symlink_to(self.assembly)
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            self.driver.verify_prepared_closure(self.root, self.manifest)
 
 
 if __name__ == "__main__":

@@ -14,42 +14,52 @@ internal static partial class CoverageFanInEngine
     /// <remarks>The capture's custody checks still qualify the file before reading it.</remarks>
     private static string CaptureMemberPath(string directory, string name) => Path.Join(directory, name);
 
-    private static Dictionary<string, byte[]> Capture(
-        CoverageFanInEngineRequest r, string[] projects, CoverageFanInIO io, InvocationState state)
+    /// <summary>Enforces the shared timing contract with the fresh primary capture diagnostic.</summary>
+    /// <param name="timings">Parsed primary coverage timings.</param>
+    /// <param name="expectedProjects">Exact project paths in the capture plan.</param>
+    /// <param name="configuration">Expected build configuration.</param>
+    /// <param name="driver">Expected coverage driver.</param>
+    /// <exception cref="InvalidDataException">The timings do not attest a complete successful run.</exception>
+    internal static void ValidatePrimaryTimings(
+        JsonElement timings, IReadOnlyList<string> expectedProjects, string configuration, string driver)
     {
-        if (r.ImportDirectory is not null)
+        if (CoverageTimingInventory.GetFailure(timings, expectedProjects, configuration, driver) is not null)
+            throw new InvalidDataException("Primary coverage timings are invalid.");
+    }
+
+    private static Dictionary<string, byte[]> Capture(
+        CoverageFanInEngineRequest r, CapturePlan plan, CoverageFanInIO io, InvocationState state)
+    {
+        if (plan.Form == CoverageFanInCaptureForm.Import)
         {
-            var imported = LoadBundle(r, io, r.ImportDirectory, r.ProducerId, localCustody: false);
-            if (imported.Manifest.GetProperty("sourceRoot").GetString() != r.OriginalSourceRoot)
+            var imported = LoadBundle(r, io, r.ImportDirectory!, r.ProducerId, localCustody: false);
+            if (imported.Manifest.SourceRoot != r.OriginalSourceRoot)
                 throw new InvalidDataException("Original source-root mapping differs.");
             state.Imported = true;
-            state.Observation = imported.Manifest.GetProperty("observation").GetString();
+            state.Observation = imported.Manifest.Observation;
             var importedFiles = new Dictionary<string, byte[]>(imported.AuxiliaryFiles, StringComparer.Ordinal)
             {
                 [CoverageName] = imported.CoverageBytes,
-                [ManifestName] = io.Read(CaptureMemberPath(r.ImportDirectory, ManifestName))
+                [ManifestName] = imported.Manifest.Bytes
             };
             return importedFiles;
         }
         XDocument document;
         Dictionary<string, byte[]> auxiliaryFiles;
-        if (r.RawCoveragePaths is not null)
+        switch (plan.Form)
         {
-            (document, auxiliaryFiles) = CaptureNativeSet(r, projects, io);
-        }
-        else
-        {
-            if (r.ProducerId == "primary")
-            {
+            case CoverageFanInCaptureForm.IndexedNative:
+                (document, auxiliaryFiles) = CaptureNativeSet(r, plan.Projects, io);
+                break;
+            case CoverageFanInCaptureForm.Primary:
                 document = io.Xml(io.Read(r.CoveragePath!, xml: true), allowInertGeneratorDoctype: true);
                 var timings = io.Read(r.TimingsPath!);
-                CoverageFanInComposer.ValidatePrimaryTimings(Parse(timings), projects, r.Expected.Configuration,
+                ValidatePrimaryTimings(Parse(timings), plan.Projects, r.Expected.Configuration,
                     r.Expected.Instrumentation.GetProperty("driver").GetString()!);
                 auxiliaryFiles = new(StringComparer.Ordinal) { [CaptureTimingsName] = timings };
-            }
-            else
-            {
-                if (projects.Length != 1)
+                break;
+            case CoverageFanInCaptureForm.LegacyNative:
+                if (plan.Projects.Length != 1)
                     throw new InvalidDataException("Multiple native projects require indexed originals and timings.");
                 // The former normalized selector remains a bounded XML compatibility input.
                 // It cannot change the original collector's ownership or measured facts.
@@ -61,7 +71,9 @@ internal static partial class CoverageFanInEngine
                 document = CoverageFanInComposer.Compose(originals);
                 CoverageFanInIndependentVerifier.VerifyNativeCollection(originals, document);
                 auxiliaryFiles = new(StringComparer.Ordinal) { [LegacyCollectorName] = original };
-            }
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(plan), "Unexpected capture form.");
         }
         if (r.CompilerSymbolAssemblies is { Count: > 0 } assemblies)
         {
@@ -99,20 +111,26 @@ internal static partial class CoverageFanInEngine
         return auxiliaryFiles;
     }
 
-    private static IEnumerable<string> CaptureManifestFileNames(bool primary, int? indexedProjects, IReadOnlyList<string> symbols)
+    private static IEnumerable<string> CaptureManifestFileNames(
+        CoverageFanInCaptureForm form, int projectCount, IReadOnlyList<string> symbols)
     {
-        IEnumerable<string> coverageFiles = indexedProjects is { } count
-            ? new[] { CoverageName, CollectorInventoryName, CaptureTimingsName }.Concat(Enumerable.Range(0, count).Select(CollectorName))
-            : new[] { CoverageName, primary ? CaptureTimingsName : LegacyCollectorName };
+        IEnumerable<string> coverageFiles = form switch
+        {
+            CoverageFanInCaptureForm.Primary => [CoverageName, CaptureTimingsName],
+            CoverageFanInCaptureForm.IndexedNative => new[] { CoverageName, CollectorInventoryName, CaptureTimingsName }
+                .Concat(Enumerable.Range(0, projectCount).Select(CollectorName)),
+            CoverageFanInCaptureForm.LegacyNative => [CoverageName, LegacyCollectorName],
+            _ => throw new ArgumentOutOfRangeException(nameof(form))
+        };
         return coverageFiles.Concat(symbols);
     }
 
-    private static void ValidateCapturePayloadFileCount(CoverageFanInEngineRequest request, int? indexedProjects)
+    private static void ValidateCapturePayloadFileCount(
+        CoverageFanInEngineRequest request, CoverageFanInCaptureForm form, int projectCount)
     {
         var symbols = CoverageFanInCompilerSymbols.FileNames(request.CompilerSymbolAssemblies?.Count ?? 0);
         // The manifest is a payload file but cannot list itself. Publication reserves the completion marker separately.
-        var payloadFiles = CaptureManifestFileNames(request.ProducerId == "primary", indexedProjects, symbols)
-            .Append(ManifestName).Count();
+        var payloadFiles = CaptureManifestFileNames(form, projectCount, symbols).Append(ManifestName).Count();
         if (payloadFiles > CoverageFanInPublication.MaximumPayloadFiles)
         {
             throw new CoverageFanInEvidenceException("limit-exceeded", "payload",
@@ -132,7 +150,7 @@ internal static partial class CoverageFanInEngine
             bundles.Add(LoadBundle(r, io, path, id));
         }
         if (remaining.Count != 0) throw new InvalidDataException("Supplementary inventory incomplete.");
-        return bundles.Take(1).Concat(bundles.Skip(1).OrderBy(x => x.Manifest.GetProperty("producerId").GetString(), StringComparer.Ordinal)).ToList();
+        return bundles.Take(1).Concat(bundles.Skip(1).OrderBy(x => x.Manifest.ProducerId, StringComparer.Ordinal)).ToList();
     }
 
     private static CoverageFanInBundle LoadBundle(CoverageFanInEngineRequest r, CoverageFanInIO io, string directory,
@@ -149,7 +167,8 @@ internal static partial class CoverageFanInEngine
             || manifest.GetProperty("policyDigest").GetString() != r.Expected.Digest
             || !Same(manifest.GetProperty("policy"), r.Expected.Policy)
             || !Same(manifest.GetProperty("source"), r.Expected.Source) || !Same(manifest.GetProperty("run"), r.Expected.Run)
-            || manifest.GetProperty("observation").GetString() is not ("CollectedExecution" or "TrustedProducer"))
+            || manifest.GetProperty("observation").GetString() is not { } observation
+            || observation is not ("CollectedExecution" or "TrustedProducer"))
             throw new InvalidDataException("Capture identity, policy or observation differs.");
         var sourceRoot = manifest.GetProperty("sourceRoot").GetString();
         if (string.IsNullOrWhiteSpace(sourceRoot) || !(sourceRoot.StartsWith('/') || sourceRoot.StartsWith(@"\\", StringComparison.Ordinal)
@@ -166,14 +185,15 @@ internal static partial class CoverageFanInEngine
         CoverageFanInCompilerSymbols.ValidateRetainedInventory(r.Expected, producerId, compilerSymbolFiles);
         var document = io.Xml(coverage);
         Dictionary<string, byte[]> auxiliaryFiles;
-        var bundleRequest = r with { ProducerId = producerId };
+        var projects = ProducerProjects(r.Expected, supplement);
         if (producerId != "primary" && files.TryGetProperty(CollectorInventoryName, out _))
-            auxiliaryFiles = LoadNativeSet(bundleRequest, io, directory, document, sourceRoot, files, compilerSymbolFiles);
+            auxiliaryFiles = LoadNativeSet(r.Expected, projects, io, directory, document, sourceRoot, files, compilerSymbolFiles);
         else
         {
             var auxiliaryName = producerId == "primary" ? CaptureTimingsName : LegacyCollectorName;
-            ExactProperties(files, CaptureManifestFileNames(producerId == "primary", null, compilerSymbolFiles).ToArray());
-            if (producerId != "primary" && ProducerProjects(bundleRequest).Length != 1)
+            var form = producerId == "primary" ? CoverageFanInCaptureForm.Primary : CoverageFanInCaptureForm.LegacyNative;
+            ExactProperties(files, CaptureManifestFileNames(form, 0, compilerSymbolFiles).ToArray());
+            if (producerId != "primary" && projects.Length != 1)
                 throw new InvalidDataException("Single-report capture cannot satisfy multiple native projects.");
             auxiliaryFiles = new(StringComparer.Ordinal)
             { [auxiliaryName] = io.Read(CaptureMemberPath(directory, auxiliaryName), xml: producerId != "primary") };
@@ -186,7 +206,7 @@ internal static partial class CoverageFanInEngine
         if (producerId == "primary")
         {
             CoverageFanInIndependentVerifier.VerifyPrimaryInventory(Parse(auxiliaryFiles[CaptureTimingsName]),
-                r.Expected.TestProjects, r.Expected.Configuration, r.Expected.Instrumentation.GetProperty("driver").GetString()!);
+                projects, r.Expected.Configuration, r.Expected.Instrumentation.GetProperty("driver").GetString()!);
             // Portable capture has the same measurable-point admission as a fresh producer.
             // Matching transport hashes cannot make malformed coverage a successful capture.
             _ = CoverageFanInComposer.Compose([(document, sourceRoot)]);
@@ -208,7 +228,8 @@ internal static partial class CoverageFanInEngine
             if (File.Exists(Path.Join(directory, CoverageFanInIO.CompletionName))) names.Add(CoverageFanInIO.CompletionName);
             io.ExactInventory(directory, names);
         }
-        return new(Full(directory), manifest, CoverageFanInIO.Hash(manifestBytes), document, coverage, auxiliaryFiles)
+        var captureManifest = new CoverageFanInCaptureManifest(producerId, sourceRoot, observation, manifestBytes);
+        return new(Full(directory), captureManifest, CoverageFanInIO.Hash(manifestBytes), document, coverage, auxiliaryFiles)
         {
             CompilerMethods = CoverageFanInCompilerSymbols.ReadMethods(compilerSymbolFiles.Length / 2, auxiliaryFiles, sourceRoot)
         };

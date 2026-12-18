@@ -123,12 +123,9 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
     {
         using var directory = new TempDirectory();
         var output = TestPathUtils.PathUnder(directory.Path, "bin");
-        Directory.CreateDirectory(output);
+        WriteWorkerPayload(output);
         var adapterPath = TestPathUtils.PathUnder(output, "Adapter.dll");
         File.WriteAllText(adapterPath, string.Empty);
-        var workerName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
-        foreach (var extension in new[] { "dll", "deps.json", "runtimeconfig.json" })
-            File.WriteAllText(TestPathUtils.PathUnder(output, $"{workerName}.{extension}"), string.Empty);
 
         Assert.Equal(output, AppSurfaceKeycloakRealmReadyWorker.Resolve(adapterPath).Directory);
         var error = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory(adapterPath));
@@ -150,18 +147,46 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
             ? TestPathUtils.PathUnder(directory.Path, "tools", "net10.0", "any", "realm-ready")
             : TestPathUtils.PathUnder(outputDirectory, "appsurface-keycloak-realm-ready");
         Directory.CreateDirectory(outputDirectory);
-        Directory.CreateDirectory(workerDirectory);
+        WriteWorkerPayload(workerDirectory);
         var assemblyPath = TestPathUtils.PathUnder(outputDirectory, $"{assemblyName}.dll");
         File.WriteAllText(assemblyPath, string.Empty);
-        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerAssemblyName}.dll"), string.Empty);
-        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerAssemblyName}.deps.json"), string.Empty);
-        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerAssemblyName}.runtimeconfig.json"), string.Empty);
 
         var worker = AppSurfaceKeycloakRealmReadyWorker.Resolve(assemblyPath);
 
         Assert.Equal(workerDirectory, worker.Directory);
         Assert.Equal(workerDirectory, AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory(assemblyPath));
         Assert.Equal(TestPathUtils.PathUnder(workerDirectory, $"{workerAssemblyName}.dll"), worker.AssemblyPath);
+    }
+
+    [Theory]
+    [InlineData("consumer", "bin", true)]
+    [InlineData("consumer", "bin", false)]
+    [InlineData("lib", "net10.0", true)]
+    [InlineData("lib", "net9.0", false)]
+    public void WorkerResolver_PrefersTheColocatedWorkerAndQualifiesPackageFallback(
+        string parent, string output, bool colocatedPayload)
+    {
+        using var directory = new TempDirectory();
+        var adapterDirectory = TestPathUtils.PathUnder(directory.Path, parent, output);
+        Directory.CreateDirectory(adapterDirectory);
+        var adapter = TestPathUtils.PathUnder(adapterDirectory, "Adapter.dll");
+        File.WriteAllText(adapter, string.Empty);
+        WriteWorkerPayload(TestPathUtils.PathUnder(directory.Path, "tools", "net10.0", "any", "realm-ready"));
+
+        if (colocatedPayload)
+        {
+            var workerDirectory = TestPathUtils.PathUnder(adapterDirectory, "appsurface-keycloak-realm-ready");
+            WriteWorkerPayload(workerDirectory);
+            Assert.Equal(workerDirectory, AppSurfaceKeycloakRealmReadyWorker.Resolve(adapter).Directory);
+            Assert.Equal(workerDirectory, AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory(adapter));
+        }
+        else
+        {
+            var error = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmReadyWorker.Resolve(adapter));
+            Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable, error.Code);
+            error = Assert.Throws<AppSurfaceKeycloakException>(() => AppSurfaceKeycloakRealmReadyWorker.ResolveSupervisedDirectory(adapter));
+            Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.RealmReadyWorkerUnavailable, error.Code);
+        }
     }
 
     [Theory]
@@ -173,12 +198,8 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
     {
         using var directory = new TempDirectory();
         var workerDirectory = TestPathUtils.PathUnder(directory.Path, "appsurface-keycloak-realm-ready");
-        Directory.CreateDirectory(workerDirectory);
+        WriteWorkerPayload(workerDirectory, missingExtension);
         var assemblyName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
-        foreach (var extension in new[] { "dll", "deps.json", "runtimeconfig.json" }.Where(extension => extension != missingExtension))
-        {
-            File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{assemblyName}.{extension}"), string.Empty);
-        }
 
         if (missingExtension is not null)
         {
@@ -202,11 +223,7 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
         Directory.CreateDirectory(unrelatedHostFxr);
         File.WriteAllText(executable, "fixture apphost");
         var workerDirectory = TestPathUtils.PathUnder(directory.Path, "appsurface-keycloak-realm-ready");
-        Directory.CreateDirectory(workerDirectory);
-        var workerName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
-        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerName}.dll"), string.Empty);
-        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerName}.deps.json"), string.Empty);
-        File.WriteAllText(TestPathUtils.PathUnder(workerDirectory, $"{workerName}.runtimeconfig.json"), string.Empty);
+        WriteWorkerPayload(workerDirectory);
 
         var worker = AppSurfaceKeycloakRealmReadyWorker.ResolveBundledFromAppHost(executable, executable);
 
@@ -228,6 +245,17 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
             Enumerable.Range(0, 8).Select(_ => Task.Run(keycloak.RealmReady)));
 
         Assert.All(workers, worker => Assert.Same(workers[0], worker));
+    }
+
+    private static void WriteWorkerPayload(string path, string? missingExtension = null)
+    {
+        Directory.CreateDirectory(path);
+        var assemblyName = AppSurfaceKeycloakRealmReadyWorker.WorkerAssemblyName;
+        foreach (var extension in new[] { "dll", "deps.json", "runtimeconfig.json" })
+        {
+            if (extension != missingExtension)
+                File.WriteAllText(TestPathUtils.PathUnder(path, $"{assemblyName}.{extension}"), string.Empty);
+        }
     }
 
     private static IDistributedApplicationBuilder CreateLocalBuilder() =>

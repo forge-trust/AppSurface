@@ -48,17 +48,35 @@ class NormalReplayFixturePinTests(unittest.TestCase):
         self.assertEqual(FIXTURE_SDK_IMAGE, memory_fixture.SDK)
         self.assertEqual(FIXTURE_SDK_IMAGE, self.legacy.RUNTIME_IMAGE)
 
-    def test_tunnel_theme_input_carries_the_tagged_pin(self):
+    def test_only_tunnel_case_requires_tunnel_proof(self):
+        tunnel_cases = {scenario for scenario, expectation in self.runner.CASE_EXPECTATIONS.items()
+                        if expectation.tunnel_proof}
+        self.assertEqual({"skoolit-tunnel"}, tunnel_cases)
+
+    def test_tunnel_theme_input_binds_the_browser_edit_to_the_staged_stylesheet(self):
         with tempfile.TemporaryDirectory() as scratch:
             case = Path(scratch)
             inputs = {}
-            self.runner.add_tunnel_theme_input("skoolit-tunnel", case, inputs)
-            self.assertEqual(str(case / "theme"), inputs["ThemeDirectory"])
+            theme = self.runner.add_tunnel_theme_input(self.runner.CASE_EXPECTATIONS["skoolit-tunnel"], case, inputs)
+            directory = case / "theme"
+            self.assertEqual(str(directory), inputs["ThemeDirectory"])
             self.assertEqual(keycloak_fixture_image(tagged=True), inputs["ThemeImageReference"])
 
-            other_inputs = {}
-            self.runner.add_tunnel_theme_input("skoolit-fresh", case, other_inputs)
-            self.assertEqual({}, other_inputs)
+            properties = dict(line.split("=", 1) for line in (directory / "login/theme.properties").read_text().splitlines())
+            declaration = theme.browser_input()
+            stylesheet = directory / "login/resources" / properties["styles"]
+            self.assertEqual(stylesheet, Path(declaration["CssPath"]))
+            self.assertEqual(f'/* {declaration["InitialMarker"]} */\n', stylesheet.read_text())
+            self.assertEqual(theme.edited_marker, declaration["EditedMarker"])
+            self.assertNotEqual(declaration["InitialMarker"], declaration["EditedMarker"])
+
+            for scenario in ("skoolit-fresh", "skoolit-unapproved-issuer"):
+                with self.subTest(scenario=scenario):
+                    other_inputs = {}
+                    self.assertIsNone(self.runner.add_tunnel_theme_input(
+                        self.runner.CASE_EXPECTATIONS[scenario], case, other_inputs,
+                    ))
+                    self.assertEqual({}, other_inputs)
 
 
 if __name__ == "__main__":

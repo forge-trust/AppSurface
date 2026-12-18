@@ -8,6 +8,27 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 
 public sealed class RealmClientCaptureTests
 {
+    [Fact]
+    public void CredentialValidationPrecedesIdentityAndFilesystemChecks()
+    {
+        var root = TestPathUtils.PathUnder(System.IO.Path.GetTempPath(), "missing-capture-" + Guid.NewGuid().ToString("N"));
+        (string Value, string Diagnostic)[] cases =
+        [
+            ("", "Capture credential is invalid."),
+            ("credential\n", "Capture credential is invalid."),
+            ("\ud800", "Capture credential is not valid UTF-8.")
+        ];
+
+        foreach (var (value, diagnostic) in cases)
+        {
+            var error = Assert.Throws<InvalidDataException>(() => RealmClientCapture.Capture(
+                root, "invalid-run", value, "https://identity.example/realms/demo", null));
+            Assert.Equal(diagnostic, error.Message);
+        }
+
+        Assert.False(Directory.Exists(root));
+    }
+
     [Theory]
     [InlineData("invalid-run", null, null, "Invalid capture run.")]
     [InlineData(" 0123456789abcdef0123456789abcdef", null, null, "Invalid capture run.")]

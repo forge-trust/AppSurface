@@ -55,7 +55,7 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 
 The `path-policy` operation compares committed `HEAD` with the unique merge base of the selected `--base` ref and `HEAD`. It does not include staged, unstaged, or untracked changes. Fetch the base ref when local history is incomplete. PR CI checks out the immutable event head with full history and passes `--event-file` and `--event-name pull_request` instead of `--base`. The job invokes the same built validator DLL after a locked restore and Release build.
 
-When a Config compatibility fixture needs a compiler context, path policy invokes the committed compatibility preparation script. It prepares separate Debug and Release feeds for each snapshot as needed. Each feed uses that configuration for the packages built from the fixture's pinned historical commit and the packages built from the snapshot under analysis. The runner and verifier read [the Config package inventory](../../tests/config-key-compatibility/package-family.tsv) from the committed PR head, even when compiling the base snapshot. The validator embeds that same file for standalone compiler capture so pack order, package IDs, and candidate version properties come from the same inventory. The verifier checks the manifest's snapshot and build configuration, then verifies the versions and hashes for every declared package in both families. It supplies the SDK with an isolated feed, cache, and fixture lock path in a single restore decision. Other compiler contexts use the standard restore rules for their authored projects. CI checks out the historical commit explicitly because it can be outside the PR's history. If the commit is missing locally, fetch the exact SHA printed by `bash scripts/verify-config-compatibility.sh --print-baseline-commit` before retrying.
+When a Config compatibility fixture needs a compiler context, path policy invokes the committed compatibility preparation script. It prepares separate Debug and Release feeds for each snapshot as needed. Each feed uses that configuration for the packages built from the fixture's pinned historical commit and the packages built from the snapshot under analysis. The runner and verifier read the Config package inventory at `tests/config-key-compatibility/package-family.tsv` from the committed PR head, even when compiling the base snapshot. Config compiler captures require the verified inputs from that preparation and fail if the restore resolver supplies none. The verifier checks the manifest's snapshot and build configuration, then verifies the versions and hashes for every declared package in both families. It supplies the SDK with an isolated feed, cache, and fixture lock path in a single restore decision. Other compiler contexts use the standard restore rules for their authored projects. CI checks out the historical commit explicitly because it can be outside the PR's history. If the commit is missing locally, fetch the exact SHA printed by `bash scripts/verify-config-compatibility.sh --print-baseline-commit` before retrying.
 
 When committed HEAD contains the Docs MSBuild overlay, owner discovery and compiler capture reference the Docs project in the snapshot being analyzed. The overlay also applies when compiling a base that predates it. Without the overlay, compiler capture uses the Docs package and its first-party dependencies built from the snapshot in a private feed. The verifier uses separate project settings for each build configuration and passes the same committed overlay path to each. The optional overlay path supplies the same MSBuild argument to both stages and selects the source reference in place of the private feed. Restore overrides are resolved only for compiler capture. With the overlay, Docs fixtures use the ordinary lockfile rules. The separate packed consumer proofs supply `AppSurfacePackageVersion` and exercise the packaged dependency graph. The standalone file-based Console sample compiles with its pinned package directives and without repository-level build imports or central package management.
 
@@ -431,7 +431,7 @@ and checks its ID and the accepted patch hash in the verified diff metadata. Onl
 pass the policy ID to Dogfood.
 The checked-in `build.yml` PR-native path explicitly selects v3 with
 `--native-coverage-contract-version 3`, paired with the full pinned event PR base in AppSurface's 40-digit
-lowercase SHA-1 format and the selected [evidence attempt](#rerunning-failed-coverage-jobs) capture set. One closed shared producer inventory defines the three Linux, Windows and macOS CLI baseline captures plus the two optional Keycloak ARM64 captures. It supplies the workflow matrix and expected IDs/cardinality, as well as Dogfood project/filter policy. The installed CLI must accept the fan-in and
+lowercase SHA-1 format and the selected [evidence attempt](#rerunning-failed-coverage-jobs) capture set. One closed shared producer inventory defines the three Linux, Windows and macOS CLI baseline captures plus the two optional Keycloak ARM64 captures. It supplies the expected producer IDs and count, as well as Dogfood project and filter policy. The solution-collection job publishes the baseline Linux capture, and the workflow matrix runs the other selected producers. The installed CLI must accept the fan-in and
 then verify it independently in read-only mode. The validator checks and retains the typed primary and
 composed patch applicability with its bound diff and acceptance proof under the producer evidence. The
 acceptance receipt must use the same schema version as the verified CLI result. For v3, the retained diff
@@ -473,12 +473,13 @@ The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github
 starts full-solution collection after changed-path planning, alongside the native security matrix and
 packed Durable consumers. Docs export starts independently. The existing `build` job waits for collection,
 packed consumers and every selected native lane before producing and verifying the final coverage manifest.
-The planning job publishes four routing decisions from `selection.json`. The `requires_coverage` and
-`requires_native_coverage` outputs select solution coverage and the native matrix. The `use_v3_fanin` output
-governs capture version, artifact download, final qualification, and report upload. The
-`include_keycloak_native_coverage` output selects the two Keycloak ARM64 producers and compiler-symbol
-collection. The receiving job recollects the event's changed paths from its checkout and compares all four
-decisions before importing coverage.
+The [coverage routing script](../../.github/scripts/coverage-plan-routing.ps1) publishes six boolean decisions
+from `selection.json`. The `requires_coverage` output selects coverage. The `requires_solution_coverage` and
+`requires_scoped_coverage` outputs distinguish full-solution collection from scoped collection in the receiving
+job. The `requires_native_coverage` output selects the native matrix. The `use_v3_fanin` output governs capture
+version, artifact download, final qualification, and report upload. The `include_keycloak_native_coverage`
+output selects both Keycloak ARM64 producers and compiler-symbol collection. The receiving job replans from
+its own checkout and uses the same script to compare all six decisions before importing coverage.
 The workflow's `COVERAGE_COLLECTION_DIRECTORY_NAME` sets the collection directory beneath each runner's
 temporary directory. The receiving job resolves its native capture input path on the runner before download.
 The stable `Coverage evidence gate` names the first dependency whose result blocks the gate.
@@ -521,8 +522,9 @@ when the Keycloak profile is selected. The final fan-in receives that imported d
 
 `run --scope coverage --coverage-collection <downloaded-directory>` imports that collection into fresh
 producer output. The schema-v1 receipt binds source commit/tree, SDK, Release configuration, repository,
-run and evidence attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import rejects linked
-paths, overlapping or occupied output, missing inputs, directories in place of files, malformed receipts,
+run and evidence attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import reads either
+receipt schema within a 16 KiB limit and retains the exact validated bytes after verifying the copied inputs.
+Import rejects linked paths, overlapping or occupied output, missing inputs, directories in place of files, malformed receipts,
 changed identities and altered report/timing bytes. Overlap checks reject case aliases conservatively on
 every host, including case-sensitive filesystems. Missing-file and JSON decoding errors raise
 `InvalidDataException` with the original I/O or JSON exception for diagnostics. The producer revalidates

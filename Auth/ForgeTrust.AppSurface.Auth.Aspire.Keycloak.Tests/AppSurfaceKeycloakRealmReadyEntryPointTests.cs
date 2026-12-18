@@ -196,7 +196,9 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
             _ => throw new InvalidOperationException("database reader must not run"));
 
         Assert.Equal<int?>(0, result);
-        Assert.Equal(expected, JsonSerializer.Deserialize<KeycloakVolumeIncarnation>(output.ToString()));
+        Assert.Equal(JsonSerializer.Serialize(expected), output.ToString().TrimEnd());
+        Assert.Equal(expected, JsonSerializer.Deserialize<KeycloakVolumeIncarnation>(
+            output.ToString(), KeycloakWorkerProtocol.VolumeMetadataJson));
         Assert.Empty(error.ToString());
 
         using var failedOutput = new StringWriter();
@@ -243,7 +245,8 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Equal<int?>(0, result);
         Assert.Equal(new[] { "root-ownership", "pinned-database" }, reads);
         Assert.Empty(error.ToString());
-        var ownership = JsonSerializer.Deserialize<KeycloakWorkerVolumeOwnership>(output.ToString());
+        var ownership = JsonSerializer.Deserialize<KeycloakWorkerVolumeOwnership>(
+            output.ToString(), KeycloakWorkerProtocol.VolumeMetadataJson);
         Assert.NotNull(ownership);
         Assert.Equal(expected, ownership.Incarnation);
         Assert.Equal(1001u, ownership.Uid);
@@ -304,11 +307,31 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
                 Assert.Equal(files.Root, root);
                 Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
                     | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute, mode);
-            });
+            },
+            expectedRoot: expected);
 
         Assert.Equal(0, result);
         Assert.Equal(new[] { "empty-check", "identity-before", "chown", "mode", "identity-after" }, events);
         Assert.Empty(Directory.EnumerateFileSystemEntries(files.Root));
+    }
+
+    [Fact]
+    public void VolumeInitializationCoreRefusesADifferentMountedRootBeforeAnyWrite()
+    {
+        var observed = new KeycloakVolumeIncarnation(8, 9, 10, 11, 12);
+        var expected = observed with { Inode = 13 };
+        var reads = 0;
+
+        var result = AppSurfaceKeycloakVolumeCommands.InitializeVolumeCore(
+            "/fixture-volume", 1001,
+            _ => false,
+            _ => { reads++; return observed; },
+            (_, _, _) => throw new InvalidOperationException("A mismatched root must not change owner."),
+            (_, _) => throw new InvalidOperationException("A mismatched root must not change mode."),
+            expectedRoot: expected);
+
+        Assert.Equal(1, result);
+        Assert.Equal(1, reads);
     }
 
     [Fact]
@@ -425,7 +448,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var calls = 0;
 
         var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
-            "/fixture-volume", requestedUid, error, (_, _) => { calls++; return 0; });
+            "/fixture-volume", requestedUid, error, (_, _, _) => { calls++; return 0; });
 
         Assert.Equal(1, result);
         Assert.Equal(0, calls);
@@ -435,22 +458,77 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void VolumeInitializationDispatchesTheExactUidAndRedactsNativeFailures(bool fail)
+    public void VolumeInitializationDispatchesTheExactUidForLegacyFixturesAndRedactsNativeFailures(bool fail)
     {
         using var files = new TestFiles();
         using var error = new StringWriter();
-        (string Root, uint Uid)? observed = null;
+        (string Root, uint Uid, KeycloakVolumeIncarnation? ExpectedRoot)? observed = null;
 
-        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(files.Root, "1001", error, (root, uid) =>
+        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(files.Root, "1001", error, (root, uid, expectedRoot) =>
         {
-            observed = (root, uid);
+            observed = (root, uid, expectedRoot);
             if (fail) throw new IOException("fixture-only native detail");
             return 0;
         });
 
-        Assert.Equal((files.Root, 1001u), observed);
+        Assert.Equal((files.Root, 1001u, (KeycloakVolumeIncarnation?)null), observed);
         Assert.Equal(fail ? 1 : 0, result);
         Assert.Equal(fail ? "AppSurface Keycloak new-volume initialization failed." : "", error.ToString().Trim());
+    }
+
+    [Fact]
+    public void VolumeInitializationDispatchesTheFullRecordedRootIdentity()
+    {
+        using var error = new StringWriter();
+        const string path = "/fixture-volume";
+        var expected = new KeycloakVolumeIncarnation(uint.MaxValue, 9, ulong.MaxValue, long.MaxValue, 999_999_999);
+        (string Root, uint Uid, KeycloakVolumeIncarnation? ExpectedRoot)? observed = null;
+
+        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
+            path, "1001", error, (root, uid, expectedRoot) =>
+            {
+                observed = (root, uid, expectedRoot);
+                return 0;
+            }, JsonSerializer.Serialize(expected));
+
+        Assert.Equal(0, result);
+        Assert.Equal((path, 1001u, expected), observed);
+        Assert.Empty(error.ToString());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"DeviceMajor":8,"DeviceMinor":9,"Inode":10,"BirthSeconds":11}""")]
+    [InlineData("""{"DeviceMajor":8,"DeviceMinor":9,"Inode":10,"BirthSeconds":11,"BirthNanoseconds":12,"Inode":13}""")]
+    [InlineData("""{"DeviceMajor":8,"DeviceMinor":9,"Inode":10,"BirthSeconds":11,"BirthNanoseconds":12,"Unknown":13}""")]
+    public void VolumeInitializationRefusesInvalidIdentityBeforeCallingInitializer(string identity)
+    {
+        using var error = new StringWriter();
+
+        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
+            "/fixture-volume", "1001", error,
+            (_, _, _) => throw new InvalidOperationException("Invalid identity must not reach the initializer."),
+            expectedRootJson: identity);
+
+        Assert.Equal(1, result);
+        Assert.Empty(error.ToString());
+    }
+
+    [Fact]
+    public void VolumeInitializationRefusesOversizedIdentityBeforeCallingInitializer()
+    {
+        using var error = new StringWriter();
+        var identity = JsonSerializer.Serialize(new KeycloakVolumeIncarnation(8, 9, 10, 11, 12));
+
+        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
+            "/fixture-volume", "1001", error,
+            (_, _, _) => throw new InvalidOperationException("Oversized identity must not reach the initializer."),
+            expectedRootJson: identity.PadRight(257));
+
+        Assert.Equal(1, result);
+        Assert.Empty(error.ToString());
     }
 
     [Fact]

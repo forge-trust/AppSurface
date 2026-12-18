@@ -30,6 +30,8 @@ internal sealed record RealmReconcileDesired(string Realm, string ClientId, stri
 internal sealed record RealmReconcileCredentials(string AdminUsername, string AdminPassword, string? ClientSecret)
 {
     public ImmutableDictionary<string, string>? BrokerSecrets { get; init; }
+
+    public override string ToString() => nameof(RealmReconcileCredentials);
 }
 /// <summary>The reconciliation outcome and its readback evidence.</summary>
 /// <remarks>
@@ -49,55 +51,83 @@ internal sealed record RealmReconcileResult(bool Ready, string Code, string Stag
 /// <remarks>Owns declared generic fields, never application users, volume ownership or downstream readiness.</remarks>
 internal static class RealmReconciler
 {
-    /// <summary>Checks the immutable nonsecret declaration without transport or resolving credentials.</summary>
-    /// <returns><see langword="false"/> for a rejected declaration and <see langword="true"/> for a valid one.</returns>
-    internal static bool IsValidDeclaration(RealmReconcileDesired desired)
+    /// <summary>Validates and encodes the immutable nonsecret declaration without transport or credentials.</summary>
+    /// <param name="desired">The declaration in the reconciliation worker's wire shape.</param>
+    /// <param name="utf8Json">The exact bounded UTF-8 JSON on success; empty on rejection.</param>
+    /// <returns><see langword="true"/> when the declaration satisfies the semantic and serialized size limits.</returns>
+    internal static bool TrySerializeDeclaration(RealmReconcileDesired desired, out ReadOnlyMemory<byte> utf8Json)
     {
         try
         {
-            _ = ValidateDeclaration(desired);
+            _ = ValidateDeclaration(desired, out utf8Json);
             return true;
         }
         catch (Failure)
         {
+            utf8Json = default;
             return false;
         }
     }
 
-    /// <summary>Validates declaration-only semantics and returns the permitted HTTPS loopback transport origin.</summary>
-    private static Uri ValidateDeclaration(RealmReconcileDesired desired)
+    /// <summary>Validates declaration-only semantics and size, yielding the wire bytes and the permitted transport origin.</summary>
+    private static Uri ValidateDeclaration(RealmReconcileDesired desired, out ReadOnlyMemory<byte> utf8Json)
     {
         var approvedOrigins = ParseApprovedHttpsOrigins(desired.ApprovedHttpsOrigins);
         if (!Id(desired.Realm) || !Id(desired.ClientId) || !Uri.TryCreate(desired.Authority, UriKind.Absolute, out var authority)
             || !ValidAuthority(authority, desired.Realm, approvedOrigins)
             || !TryOrigin(desired.TransportOrigin ?? authority.GetLeftPart(UriPartial.Authority), out var expectedTransport)
-            || !ValidOrigin(expectedTransport, true)
+            || !KeycloakEndpointPolicy.IsLoopbackHttpsOrigin(expectedTransport)
             || authority.IsLoopback && !SameOrigin(authority, expectedTransport)
             || desired.LoginThemeName is { } theme && !Id(theme)
-            || !Values(desired.RedirectUris, 32, Endpoint) || !Values(desired.PostLogoutRedirectUris, 32, Endpoint)
-            || desired.RedirectUris.Concat(desired.PostLogoutRedirectUris).Any(value => Uri.TryCreate(value, UriKind.Absolute, out var callback)
-                && callback.Scheme == "https" && !callback.IsLoopback && !IsApprovedOrigin(callback, approvedOrigins))
-            || !Values(desired.WebOrigins, 32, static value => TryOrigin(value, out _))
-            || desired.WebOrigins.Any(value => Uri.TryCreate(value, UriKind.Absolute, out var webOrigin)
-                && !webOrigin.IsLoopback && !IsApprovedOrigin(webOrigin, approvedOrigins))
-            || desired.RedirectUris.IsEmpty || desired.PostLogoutRedirectUris.IsEmpty
-            || desired.Mappers.IsDefault || desired.Brokers.IsDefault || desired.RemoveMappers.IsDefault || desired.RemoveBrokers.IsDefault
-            || desired.Mappers.Length > 128 || desired.Brokers.Length > KeycloakWorkerProtocol.MaximumProviderProfiles
-            || desired.Mappers.Any(mapper => !MapperName(mapper.Name) || !Id(mapper.Claim) || mapper.Value is null || mapper.Value.Length > 256
-                || (mapper.UserAttribute is not null && !Id(mapper.UserAttribute)) || (mapper.SessionNote is not null && !Id(mapper.SessionNote))
-                || (mapper.UserAttribute is not null && mapper.SessionNote is not null))
-            || desired.Brokers.Any(broker => !Id(broker.Alias) || broker.ProviderId is not ("oidc" or "google")
-                || broker.DisplayName is { } display && (string.IsNullOrWhiteSpace(display) || display.Length > 128 || display.Any(char.IsControl))
-                || broker.ProviderId == "oidc" && (broker.Enabled || broker.ClientId is not null)
-                || broker.ProviderId == "google" && (!broker.Enabled || !ClientIdentifier(broker.ClientId)))
-            || !Values(desired.RemoveMappers, 128, MapperName) || !Values(desired.RemoveBrokers, 16, Id)
-            || desired.Mappers.Select(x => x.Name).Distinct(StringComparer.Ordinal).Count() != desired.Mappers.Length
-            || desired.Brokers.Select(x => x.Alias).Distinct(StringComparer.Ordinal).Count() != desired.Brokers.Length
-            || desired.Mappers.Any(x => desired.RemoveMappers.Contains(x.Name)) || desired.Brokers.Any(x => desired.RemoveBrokers.Contains(x.Alias))
-            || JsonSerializer.SerializeToUtf8Bytes(desired).Length > KeycloakWorkerProtocol.MaximumSerializedRealmDeclarationBytes)
+            || !IsValidBrowserEndpoints(desired, approvedOrigins)
+            || !IsValidManagedCollections(desired))
+            throw new Failure("InvalidConfiguration");
+
+        utf8Json = JsonSerializer.SerializeToUtf8Bytes(desired);
+        if (utf8Json.Length > KeycloakWorkerProtocol.MaximumSerializedRealmDeclarationBytes)
             throw new Failure("InvalidConfiguration");
 
         return expectedTransport;
+    }
+
+    private static bool IsValidBrowserEndpoints(RealmReconcileDesired desired, Uri[] approvedOrigins) =>
+        Values(desired.RedirectUris, 32, Endpoint) && Values(desired.PostLogoutRedirectUris, 32, Endpoint)
+        && !desired.RedirectUris.Concat(desired.PostLogoutRedirectUris).Any(value => Uri.TryCreate(value, UriKind.Absolute, out var callback)
+            && callback.Scheme == "https" && !callback.IsLoopback && !IsApprovedOrigin(callback, approvedOrigins))
+        && Values(desired.WebOrigins, 32, static value => TryOrigin(value, out _))
+        && !desired.WebOrigins.Any(value => Uri.TryCreate(value, UriKind.Absolute, out var webOrigin)
+            && !webOrigin.IsLoopback && !IsApprovedOrigin(webOrigin, approvedOrigins))
+        && !desired.RedirectUris.IsEmpty && !desired.PostLogoutRedirectUris.IsEmpty;
+
+    private static bool IsValidManagedCollections(RealmReconcileDesired desired) =>
+        !desired.Mappers.IsDefault && !desired.Brokers.IsDefault && !desired.RemoveMappers.IsDefault && !desired.RemoveBrokers.IsDefault
+        && desired.Mappers.Length <= 128 && desired.Brokers.Length <= KeycloakWorkerProtocol.MaximumProviderProfiles
+        && !desired.Mappers.Any(static mapper => mapper is null || !IsValidMapper(mapper))
+        && !desired.Brokers.Any(static broker => broker is null || !IsValidBroker(broker))
+        && Values(desired.RemoveMappers, 128, MapperName) && Values(desired.RemoveBrokers, 16, Id)
+        && desired.Mappers.Select(x => x.Name).Distinct(StringComparer.Ordinal).Count() == desired.Mappers.Length
+        && desired.Brokers.Select(x => x.Alias).Distinct(StringComparer.Ordinal).Count() == desired.Brokers.Length
+        && !desired.Mappers.Any(x => desired.RemoveMappers.Contains(x.Name)) && !desired.Brokers.Any(x => desired.RemoveBrokers.Contains(x.Alias));
+
+    private static bool IsValidMapper(RealmReconcileMapper mapper) =>
+        MapperName(mapper.Name)
+        && Id(mapper.Claim)
+        && mapper.Value is { Length: <= 256 }
+        && (mapper.UserAttribute is null || Id(mapper.UserAttribute))
+        && (mapper.SessionNote is null || Id(mapper.SessionNote))
+        && (mapper.UserAttribute is null || mapper.SessionNote is null);
+
+    private static bool IsValidBroker(RealmReconcileBroker broker)
+    {
+        if (!Id(broker.Alias) || broker.ProviderId is not ("oidc" or "google"))
+            return false;
+        if (broker.DisplayName is { } display
+            && (string.IsNullOrWhiteSpace(display) || display.Length > 128 || display.Any(char.IsControl)))
+            return false;
+
+        return broker.ProviderId == "oidc"
+            ? !broker.Enabled && broker.ClientId is null
+            : broker.Enabled && ClientIdentifier(broker.ClientId);
     }
 
     private static Uri[] ParseApprovedHttpsOrigins(ImmutableArray<string> values)
@@ -110,7 +140,7 @@ internal static class RealmReconciler
         {
             var value = values[index];
             if (!Uri.TryCreate(value, UriKind.Absolute, out var origin) || value.Contains('*')
-                || !IsDefaultPortHttpsOrigin(origin) || origin.IsLoopback)
+                || !KeycloakEndpointPolicy.IsDefaultPortHttpsOrigin(origin) || origin.IsLoopback)
                 throw new Failure("InvalidConfiguration");
             _ = ReadIdnHost(origin);
             origins[index] = origin;
@@ -124,23 +154,7 @@ internal static class RealmReconciler
     private static bool MapperName(string? value) => value is { Length: > 0 and <= 128 } && value == value.Trim() && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ' ');
     private static bool ClientIdentifier(string? value) => value is { Length: > 0 and <= 512 } && !string.IsNullOrWhiteSpace(value) && value.All(c => !char.IsControl(c));
     private static bool TryOrigin(string value, out Uri origin) =>
-        Uri.TryCreate(value, UriKind.Absolute, out origin!) && IsWebOrigin(origin);
-
-    /// <summary>Checks the supplied URI for the supported web-origin shape before any authority projection.</summary>
-    /// <remarks>Callers separately check external origin approval and transport restrictions.</remarks>
-    internal static bool IsWebOrigin(Uri? uri) => uri is { IsAbsoluteUri: true }
-        && !uri.OriginalString.Contains('*') && ValidOrigin(uri, transport: false);
-
-    private static bool ValidOrigin(Uri uri, bool transport) => (uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback)
-        && HasOriginShape(uri)
-        && (!transport || uri.Scheme == "https" && uri.IsLoopback);
-    private static bool HasOriginShape(Uri uri) =>
-        uri.AbsolutePath == "/" && uri.Query.Length == 0 && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0;
-
-    /// <summary>Checks for an absolute HTTPS origin on the default port with no path beyond the root, credentials, query, or fragment.</summary>
-    /// <remarks>Callers also apply their own allowlist and host restrictions.</remarks>
-    internal static bool IsDefaultPortHttpsOrigin(Uri uri) =>
-        uri.IsAbsoluteUri && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && HasOriginShape(uri);
+        Uri.TryCreate(value, UriKind.Absolute, out origin!) && KeycloakEndpointPolicy.IsWebOrigin(origin);
 
     private static bool SameOrigin(Uri left, Uri right) => left.Scheme == right.Scheme
         && ReadIdnHost(left).Equals(ReadIdnHost(right), StringComparison.OrdinalIgnoreCase)
@@ -162,13 +176,8 @@ internal static class RealmReconciler
     private static bool IsApprovedOrigin(Uri uri, Uri[] approvedOrigins) =>
         approvedOrigins.Any(origin => SameOrigin(uri, origin));
 
-    /// <summary>Checks the absolute HTTPS issuer path for a realm and rejects credentials, queries, and fragments.</summary>
-    /// <remarks>Callers apply the host, port, and origin policy for their own transport.</remarks>
-    internal static bool HasHttpsRealmIssuerShape(Uri issuer, string realm) =>
-        issuer.IsAbsoluteUri && issuer.Scheme == Uri.UriSchemeHttps && issuer.UserInfo.Length == 0
-        && issuer.Query.Length == 0 && issuer.Fragment.Length == 0 && issuer.AbsolutePath == "/realms/" + realm;
-
-    private static bool ValidAuthority(Uri uri, string realm, Uri[] approvedOrigins) => HasHttpsRealmIssuerShape(uri, realm)
+    private static bool ValidAuthority(Uri uri, string realm, Uri[] approvedOrigins) =>
+        KeycloakEndpointPolicy.HasHttpsRealmIssuerShape(uri, realm)
         && (uri.IsLoopback || IsApprovedOrigin(uri, approvedOrigins));
     private static bool Endpoint(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.UserInfo.Length == 0
         && uri.Fragment.Length == 0 && uri.Query.Length == 0 && !value.Contains('*') && (uri.Scheme == "https" || uri.Scheme == "http" && uri.IsLoopback);
@@ -221,13 +230,11 @@ internal static class RealmReconciler
             ("tokenUrl", "https://provider.invalid/token"),
             ("userInfoUrl", "https://provider.invalid/userinfo")
         ];
-        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private readonly AdminApi adminApi = new(http, credentials, token);
         private string stage = "validation";
-        private string? bearer, realmId, clientInternalId;
+        private string? realmId, clientInternalId;
         private string? desiredDeclarationSha256;
         private string Admin => "admin/realms/" + Uri.EscapeDataString(desired.Realm);
-        private int writes, retries, unknownWrites, readbacks;
-        private bool unknownPending;
 
         /// <summary>Derives the receipt's effect and recovery guidance from the session and the terminal outcome.</summary>
         /// <param name="completion">How the reconciliation attempt ended.</param>
@@ -236,8 +243,8 @@ internal static class RealmReconciler
         internal RealmReconcileResult Result(Completion completion, string code, bool outcomeUnknown = false)
         {
             var ready = completion == Completion.Ready;
-            var unknown = unknownPending || outcomeUnknown;
-            var effect = unknown ? "Unknown" : writes == 0 ? "None" : "Observed";
+            var unknown = adminApi.UnknownPending || outcomeUnknown;
+            var effect = unknown ? "Unknown" : adminApi.Writes == 0 ? "None" : "Observed";
             var recovery = completion switch
             {
                 Completion.Unexpected => "OwnerAction",
@@ -245,7 +252,7 @@ internal static class RealmReconciler
                 Completion.Rejected => "CorrectInput",
                 _ => "NoRetry"
             };
-            return new RealmReconcileResult(ready, code, stage, writes, retries, unknownWrites, readbacks,
+            return new RealmReconcileResult(ready, code, stage, adminApi.Writes, adminApi.Retries, adminApi.UnknownWrites, adminApi.Readbacks,
                 desiredDeclarationSha256, realmId, clientInternalId, effect, recovery)
             {
                 ProviderAssurance = ready && desired.Brokers.Any(x => x.ProviderId == "google" && x.Enabled)
@@ -255,9 +262,9 @@ internal static class RealmReconciler
 
         internal void Validate()
         {
-            if (http.BaseAddress is not { } address || !ValidOrigin(address, true))
+            if (http.BaseAddress is not { } address || !KeycloakEndpointPolicy.IsLoopbackHttpsOrigin(address))
                 throw new Failure("InvalidConfiguration");
-            var expectedTransport = ValidateDeclaration(desired);
+            var expectedTransport = ValidateDeclaration(desired, out _);
             if (!SameOrigin(address, expectedTransport))
                 throw new Failure("InvalidConfiguration");
             var googleAliases = desired.Brokers.Where(x => x.ProviderId == "google").Select(x => x.Alias).ToHashSet(StringComparer.Ordinal);
@@ -277,30 +284,16 @@ internal static class RealmReconciler
         {
             token.ThrowIfCancellationRequested();
             stage = "administrator-authentication";
-            using var form = new FormUrlEncodedContent(new Dictionary<string, string>
-            {
-                ["grant_type"] = "password",
-                ["client_id"] = "admin-cli",
-                ["username"] = credentials.AdminUsername,
-                ["password"] = credentials.AdminPassword
-            });
-            using var authentication = new HttpRequestMessage(HttpMethod.Post, "realms/master/protocol/openid-connect/token") { Content = form };
-            using (var reply = await http.SendAsync(authentication, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
-            {
-                if (reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) throw new Failure("AuthorizationDenied");
-                if (!reply.IsSuccessStatusCode) throw new Failure("AuthenticationRejected");
-                bearer = Text(await JsonAsync(reply).ConfigureAwait(false), "access_token");
-                if (string.IsNullOrEmpty(bearer)) throw new Failure("AuthenticationRejected");
-            }
+            await adminApi.AuthenticateAsync().ConfigureAwait(false);
             stage = "realm-reconcile";
             var realmFields = RealmFields();
-            var realm = await ReadAsync(Admin, true).ConfigureAwait(false);
+            var realm = await adminApi.ReadAsync(Admin, true).ConfigureAwait(false);
 
             // For a create, only absence permits a retry. Retain a confirmed create's observation for client reconciliation.
             // For an update, only readback of the selected realm can confirm the write or permit a retry.
             async Task<WriteReadback> ConfirmRealmWriteAsync(string? expectedId)
             {
-                var observed = await ReadAsync(Admin, true).ConfigureAwait(false);
+                var observed = await adminApi.ReadAsync(Admin, true).ConfigureAwait(false);
                 if (!TryQualifyUpsertReadback(observed, NonBlankText(observed, "id"), expectedId, out var disposition))
                     return disposition;
 
@@ -312,14 +305,14 @@ internal static class RealmReconciler
 
             if (realm is null)
             {
-                await WriteAsync(HttpMethod.Post, "admin/realms", realmFields, () => ConfirmRealmWriteAsync(null)).ConfigureAwait(false);
-                realm ??= await ReadAsync(Admin).ConfigureAwait(false);
+                await adminApi.WriteAsync(HttpMethod.Post, "admin/realms", realmFields, () => ConfirmRealmWriteAsync(null)).ConfigureAwait(false);
+                realm ??= await adminApi.ReadAsync(Admin).ConfigureAwait(false);
             }
             var selectedRealmId = Text(realm, "id");
             if (string.IsNullOrWhiteSpace(selectedRealmId)) throw new Failure("ReadbackMismatch");
             realmId = selectedRealmId;
             if (!ManagedFieldsMatch(realm, realmFields))
-                await WriteAsync(HttpMethod.Put, Admin, realmFields, () => ConfirmRealmWriteAsync(selectedRealmId)).ConfigureAwait(false);
+                await adminApi.WriteAsync(HttpMethod.Put, Admin, realmFields, () => ConfirmRealmWriteAsync(selectedRealmId)).ConfigureAwait(false);
             stage = "client-reconcile";
             var clientFields = ClientFields();
             var client = await FindClientAsync().ConfigureAwait(false);
@@ -327,19 +320,19 @@ internal static class RealmReconciler
                 throw new Failure("DowngradeDenied");
             if (client is null)
             {
-                await WriteAsync(HttpMethod.Post, Admin + "/clients", ClientPatch(clientFields, null),
+                await adminApi.WriteAsync(HttpMethod.Post, Admin + "/clients", ClientPatch(clientFields, null),
                     () => ConfirmClientWriteAsync(clientFields)).ConfigureAwait(false);
                 client = await FindClientAsync().ConfigureAwait(false) ?? throw new Failure("ReadbackMismatch");
             }
             var selectedId = NonBlankText(client, "id") ?? throw new Failure("ReadbackMismatch");
             clientInternalId = selectedId;
             if (!await ClientMatchesAsync(client, clientFields, selectedId).ConfigureAwait(false))
-                await WriteAsync(HttpMethod.Put, Admin + "/clients/" + Uri.EscapeDataString(selectedId), ClientPatch(clientFields, client),
+                await adminApi.WriteAsync(HttpMethod.Put, Admin + "/clients/" + Uri.EscapeDataString(selectedId), ClientPatch(clientFields, client),
                     () => ConfirmClientWriteAsync(clientFields, selectedId)).ConfigureAwait(false);
             await ReconcileMappersAsync().ConfigureAwait(false);
             await ReconcileBrokersAsync().ConfigureAwait(false);
             stage = "effective-readback";
-            var verifiedRealm = await ReadAsync(Admin).ConfigureAwait(false);
+            var verifiedRealm = await adminApi.ReadAsync(Admin).ConfigureAwait(false);
             if (Text(verifiedRealm, "id") != selectedRealmId || !ManagedFieldsMatch(verifiedRealm, realmFields))
                 throw new Failure("ReadbackMismatch");
             var verifiedClient = await FindClientAsync().ConfigureAwait(false);
@@ -418,7 +411,7 @@ internal static class RealmReconciler
                 .SequenceEqual(expected.Select(value => value!.GetValue<string>()).Order(StringComparer.Ordinal));
         private async Task<JsonNode?> FindClientAsync()
         {
-            var clients = (await ReadAsync(Admin + "/clients?clientId=" + Uri.EscapeDataString(desired.ClientId)).ConfigureAwait(false))!.AsArray();
+            var clients = (await adminApi.ReadAsync(Admin + "/clients?clientId=" + Uri.EscapeDataString(desired.ClientId)).ConfigureAwait(false))!.AsArray();
             if (clients.Count > 1) throw new Failure("AmbiguousIdentity");
             return clients.SingleOrDefault();
         }
@@ -436,7 +429,7 @@ internal static class RealmReconciler
         }
         private async Task<bool> SecretMatchesAsync(string internalId)
         {
-            var value = await ReadAsync(Admin + "/clients/" + Uri.EscapeDataString(internalId) + "/client-secret").ConfigureAwait(false);
+            var value = await adminApi.ReadAsync(Admin + "/clients/" + Uri.EscapeDataString(internalId) + "/client-secret").ConfigureAwait(false);
             var comparison = CompareSecretReadback(Text(value, "value"), credentials.ClientSecret!, allowMaskedValue: false);
             if (comparison == SecretReadback.Unavailable) throw new Failure("CredentialReadbackUnavailable");
             return comparison == SecretReadback.Match;
@@ -630,7 +623,7 @@ internal static class RealmReconciler
         {
             stage = "mapper-reconcile";
             var collection = MapperCollection;
-            var nodes = (await ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
+            var nodes = (await adminApi.ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
             foreach (var mapper in desired.Mappers)
             {
                 var current = collection.Find(nodes, mapper.Name);
@@ -649,7 +642,7 @@ internal static class RealmReconciler
         {
             stage = "broker-reconcile";
             var collection = BrokerCollection;
-            var nodes = (await ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
+            var nodes = (await adminApi.ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
             foreach (var broker in desired.Brokers)
             {
                 var current = collection.Find(nodes, broker.Alias);
@@ -687,9 +680,9 @@ internal static class RealmReconciler
         {
             var method = expectedAddress is null ? HttpMethod.Post : HttpMethod.Put;
             var path = expectedAddress is null ? collection.Path : collection.ItemPath(expectedAddress);
-            return WriteAsync(method, path, patch, async () =>
+            return adminApi.WriteAsync(method, path, patch, async () =>
             {
-                var refreshed = (await ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
+                var refreshed = (await adminApi.ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
                 var observed = collection.Find(refreshed, lookupValue);
                 return ConfirmManagedWrite(observed, fields, collection, expectedAddress, confirmCredential);
             });
@@ -708,9 +701,9 @@ internal static class RealmReconciler
                 if (!Owned(current)) throw new Failure("UnmanagedCollision");
                 var deleteId = collection.RequireAddress(current);
 
-                await WriteAsync(HttpMethod.Delete, collection.ItemPath(deleteId), null, async () =>
+                await adminApi.WriteAsync(HttpMethod.Delete, collection.ItemPath(deleteId), null, async () =>
                 {
-                    var refreshed = (await ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
+                    var refreshed = (await adminApi.ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
                     var observed = collection.Find(refreshed, name);
                     if (observed is null) return WriteReadback.Confirmed;
                     return Owned(observed) && collection.AddressOf(observed) == deleteId
@@ -723,8 +716,8 @@ internal static class RealmReconciler
         {
             var mapperCollection = MapperCollection;
             var brokerCollection = BrokerCollection;
-            var mappers = (await ReadAsync(mapperCollection.Path).ConfigureAwait(false))!.AsArray();
-            var brokers = (await ReadAsync(brokerCollection.Path).ConfigureAwait(false))!.AsArray();
+            var mappers = (await adminApi.ReadAsync(mapperCollection.Path).ConfigureAwait(false))!.AsArray();
+            var brokers = (await adminApi.ReadAsync(brokerCollection.Path).ConfigureAwait(false))!.AsArray();
             if (desired.Mappers.Any(mapper => !ManagedItemMatches(mapperCollection.Find(mappers, mapper.Name), MapperFields(mapper)))
                 || desired.Brokers.Any(broker => !BrokerMatches(brokerCollection.Find(brokers, broker.Alias), broker, BrokerFields(broker)))
                 || desired.RemoveMappers.Any(name => mapperCollection.Find(mappers, name) is not null)
@@ -734,7 +727,7 @@ internal static class RealmReconciler
         {
             using var metadataRequest = new HttpRequestMessage(HttpMethod.Get, "realms/" + desired.Realm + "/.well-known/openid-configuration");
             using var metadata = await http.SendAsync(metadataRequest, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-            if (!metadata.IsSuccessStatusCode || Text(await JsonAsync(metadata).ConfigureAwait(false), "issuer") != desired.Authority) throw new Failure("IssuerMismatch");
+            if (!metadata.IsSuccessStatusCode || Text(await JsonAsync(metadata, token).ConfigureAwait(false), "issuer") != desired.Authority) throw new Failure("IssuerMismatch");
             var verifierBytes = RandomNumberGenerator.GetBytes(32);
             var verifier = Base64Url.EncodeToString(verifierBytes);
             var challengeBytes = SHA256.HashData(Encoding.ASCII.GetBytes(verifier));
@@ -747,95 +740,127 @@ internal static class RealmReconciler
                 + "&code_challenge_method=S256";
             using var challenge = await http.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
             if (challenge.StatusCode != HttpStatusCode.OK) throw new Failure("ChallengeRejected");
-            var body = await ReadCompleteBodyAsync(challenge, KeycloakResponseBody.AuthorizationChallengeLimit).ConfigureAwait(false);
+            var body = await ReadCompleteBodyAsync(challenge, KeycloakResponseBody.AuthorizationChallengeLimit, token).ConfigureAwait(false);
             if (!body.Contains("kc-form-login", StringComparison.Ordinal)) throw new Failure("ChallengeRejected");
         }
 
-        private async Task<JsonNode?> ReadAsync(string path, bool absent = false)
-        {
-            while (true)
-            {
-                token.ThrowIfCancellationRequested();
-                using var request = Request(HttpMethod.Get, path, null);
-                HttpResponseMessage reply;
-                try { reply = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
-                catch (HttpRequestException) { await RetryAsync(null).ConfigureAwait(false); continue; }
-                RetryConditionHeaderValue? retryAfter;
-                using (reply)
-                {
-                    readbacks++;
-                    if (absent && reply.StatusCode == HttpStatusCode.NotFound) return null;
-                    if (reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                        throw new Failure("AuthorizationDenied");
-                    if (reply.IsSuccessStatusCode) return await JsonAsync(reply).ConfigureAwait(false);
-                    if (!Transient(reply.StatusCode)) throw new Failure("ReadbackRejected");
-                    retryAfter = reply.Headers.RetryAfter;
-                }
-                await RetryAsync(retryAfter).ConfigureAwait(false);
-            }
-        }
-        private HttpRequestMessage Request(HttpMethod method, string path, JsonNode? body)
-        {
-            var request = new HttpRequestMessage(method, path);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
-            if (body is not null) request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-            return request;
-        }
-        private async Task WriteAsync(HttpMethod method, string path, JsonNode? body, Func<Task<WriteReadback>> confirm)
-        {
-            while (true)
-            {
-                token.ThrowIfCancellationRequested();
-                using var request = Request(method, path, body);
-                HttpResponseMessage? reply = null;
-                writes++;
-                unknownPending = true;
-                try { reply = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
-                catch (HttpRequestException) { }
-                RetryConditionHeaderValue? retryAfter;
-                using (reply)
-                {
-                    if (reply is not null && !Transient(reply.StatusCode))
-                    {
-                        unknownPending = false;
-                        if (reply.IsSuccessStatusCode) return;
-                        throw new Failure(reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
-                            ? "AuthorizationDenied" : "WriteRejected");
-                    }
-                    unknownWrites++;
-                    retryAfter = reply?.Headers.RetryAfter;
-                }
-
-                // Every uncertain write is observed before any repeat. A failed or masked observation keeps uncertainty.
-                WriteReadback readback;
-                try { readback = await confirm().ConfigureAwait(false); }
-                catch (Exception) { throw new Failure("UnknownWriteOutcome", outcomeUnknown: true); }
-                if (readback is not (WriteReadback.Confirmed or WriteReadback.RetryVerified))
-                    throw new Failure("UnknownWriteOutcome", outcomeUnknown: true);
-
-                unknownPending = false;
-                if (readback == WriteReadback.Confirmed) return;
-                await RetryAsync(retryAfter).ConfigureAwait(false);
-            }
-        }
-        /// <summary>Admits a retry under the session budget using the previous response's captured retry hint.</summary>
-        private async Task RetryAsync(RetryConditionHeaderValue? retryAfter)
-        {
-            if (retries >= 2) throw new Failure("RetryExhausted");
-            var delay = TimeSpan.FromMilliseconds(retries == 0 ? 500 : 1000);
-            var requested = retryAfter?.Delta;
-            if (retryAfter?.Date is { } date) requested = date - DateTimeOffset.UtcNow;
-            if (requested > delay || clock.Elapsed + delay >= KeycloakWorkerProtocol.ReconciliationTimeout) throw new Failure("RetryBudgetRejected");
-            retries++;
-            await Task.Delay(delay, token).ConfigureAwait(false);
-        }
-        private static bool Transient(HttpStatusCode status) => status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests || (int)status >= 500;
-        private async Task<JsonNode> JsonAsync(HttpResponseMessage response) =>
-            JsonNode.Parse(await ReadCompleteBodyAsync(response, MaximumResponseBytes).ConfigureAwait(false))
+        private static async Task<JsonNode> JsonAsync(HttpResponseMessage response, CancellationToken token) =>
+            JsonNode.Parse(await ReadCompleteBodyAsync(response, MaximumResponseBytes, token).ConfigureAwait(false))
                 ?? throw new Failure("InvalidResponse");
-        private async Task<string> ReadCompleteBodyAsync(HttpResponseMessage response, int limit) =>
+        private static async Task<string> ReadCompleteBodyAsync(HttpResponseMessage response, int limit, CancellationToken token) =>
             await KeycloakResponseBody.ReadAsync(response.Content, limit, requireComplete: true, token).ConfigureAwait(false)
                 ?? throw new Failure("ResponseLimit");
+
+        /// <summary>Owns administrator authentication, the shared retry budget, and transport receipts.</summary>
+        private sealed class AdminApi(HttpClient http, RealmReconcileCredentials credentials, CancellationToken token)
+        {
+            private readonly Stopwatch clock = Stopwatch.StartNew();
+            private string? bearer;
+            internal int Writes { get; private set; }
+            internal int Retries { get; private set; }
+            internal int UnknownWrites { get; private set; }
+            internal int Readbacks { get; private set; }
+            internal bool UnknownPending { get; private set; }
+
+            internal async Task AuthenticateAsync()
+            {
+                using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["grant_type"] = "password",
+                    ["client_id"] = "admin-cli",
+                    ["username"] = credentials.AdminUsername,
+                    ["password"] = credentials.AdminPassword
+                });
+                using var authentication = new HttpRequestMessage(HttpMethod.Post, "realms/master/protocol/openid-connect/token") { Content = form };
+                using (var reply = await http.SendAsync(authentication, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
+                {
+                    if (reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) throw new Failure("AuthorizationDenied");
+                    if (!reply.IsSuccessStatusCode) throw new Failure("AuthenticationRejected");
+                    bearer = Text(await JsonAsync(reply, token).ConfigureAwait(false), "access_token");
+                    if (string.IsNullOrEmpty(bearer)) throw new Failure("AuthenticationRejected");
+                }
+            }
+
+            internal async Task<JsonNode?> ReadAsync(string path, bool absent = false)
+            {
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    using var request = Request(HttpMethod.Get, path, null);
+                    HttpResponseMessage reply;
+                    try { reply = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
+                    catch (HttpRequestException) { await RetryAsync(null).ConfigureAwait(false); continue; }
+                    RetryConditionHeaderValue? retryAfter;
+                    using (reply)
+                    {
+                        Readbacks++;
+                        if (absent && reply.StatusCode == HttpStatusCode.NotFound) return null;
+                        if (reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                            throw new Failure("AuthorizationDenied");
+                        if (reply.IsSuccessStatusCode) return await JsonAsync(reply, token).ConfigureAwait(false);
+                        if (!Transient(reply.StatusCode)) throw new Failure("ReadbackRejected");
+                        retryAfter = reply.Headers.RetryAfter;
+                    }
+                    await RetryAsync(retryAfter).ConfigureAwait(false);
+                }
+            }
+            private HttpRequestMessage Request(HttpMethod method, string path, JsonNode? body)
+            {
+                var request = new HttpRequestMessage(method, path);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                if (body is not null) request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+                return request;
+            }
+            internal async Task WriteAsync(HttpMethod method, string path, JsonNode? body, Func<Task<WriteReadback>> confirm)
+            {
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    using var request = Request(method, path, body);
+                    HttpResponseMessage? reply = null;
+                    Writes++;
+                    UnknownPending = true;
+                    try { reply = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
+                    catch (HttpRequestException) { }
+                    RetryConditionHeaderValue? retryAfter;
+                    using (reply)
+                    {
+                        if (reply is not null && !Transient(reply.StatusCode))
+                        {
+                            UnknownPending = false;
+                            if (reply.IsSuccessStatusCode) return;
+                            throw new Failure(reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                                ? "AuthorizationDenied" : "WriteRejected");
+                        }
+                        UnknownWrites++;
+                        retryAfter = reply?.Headers.RetryAfter;
+                    }
+
+                    // Every uncertain write is observed before any repeat. A failed or masked observation keeps uncertainty.
+                    WriteReadback readback;
+                    try { readback = await confirm().ConfigureAwait(false); }
+                    catch (Exception) { throw new Failure("UnknownWriteOutcome", outcomeUnknown: true); }
+                    if (readback is not (WriteReadback.Confirmed or WriteReadback.RetryVerified))
+                        throw new Failure("UnknownWriteOutcome", outcomeUnknown: true);
+
+                    UnknownPending = false;
+                    if (readback == WriteReadback.Confirmed) return;
+                    await RetryAsync(retryAfter).ConfigureAwait(false);
+                }
+            }
+            /// <summary>Admits a retry under the session budget using the previous response's captured retry hint.</summary>
+            private async Task RetryAsync(RetryConditionHeaderValue? retryAfter)
+            {
+                if (Retries >= 2) throw new Failure("RetryExhausted");
+                var delay = TimeSpan.FromMilliseconds(Retries == 0 ? 500 : 1000);
+                var requested = retryAfter?.Delta;
+                if (retryAfter?.Date is { } date) requested = date - DateTimeOffset.UtcNow;
+                if (requested > delay || clock.Elapsed + delay >= KeycloakWorkerProtocol.ReconciliationTimeout) throw new Failure("RetryBudgetRejected");
+                Retries++;
+                await Task.Delay(delay, token).ConfigureAwait(false);
+            }
+            private static bool Transient(HttpStatusCode status) => status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests || (int)status >= 500;
+        }
 
         private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
     }

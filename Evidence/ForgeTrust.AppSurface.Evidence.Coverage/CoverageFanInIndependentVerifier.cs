@@ -103,23 +103,42 @@ internal static partial class CoverageFanInIndependentVerifier
         {
             Require(expectedProjects is { Count: > 0 } && expectedProjects.All(x => !string.IsNullOrWhiteSpace(x)), InventoryError);
             Require(expectedProjects.Distinct(StringComparer.Ordinal).Count() == expectedProjects.Count, InventoryError);
-            Require(String(timings, "configuration") == configuration && String(timings, "coverageDriver") == driver, InventoryError);
-            Require(Int(Property(timings, "merge"), "exitCode") == 0, InventoryError);
-            Require(Int(Property(timings, "artifacts"), "coverageFiles") == expectedProjects.Count, InventoryError);
-            var entries = Property(timings, "projects");
-            Require(entries.ValueKind == JsonValueKind.Array && entries.GetArrayLength() == expectedProjects.Count, InventoryError);
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var entry in entries.EnumerateArray())
+            Require(!string.IsNullOrEmpty(configuration) && !string.IsNullOrEmpty(driver), InventoryError);
+            Require(InventoryString(timings, "configuration") == configuration
+                && InventoryString(timings, "coverageDriver") == driver, InventoryError);
+            Require(InventoryInt(InventoryField(timings, "merge", JsonValueKind.Object), "exitCode") == 0
+                && InventoryInt(InventoryField(timings, "artifacts", JsonValueKind.Object), "coverageFiles") == expectedProjects.Count,
+                InventoryError);
+            var projects = InventoryField(timings, "projects", JsonValueKind.Array);
+            Require(projects.GetArrayLength() == expectedProjects.Count, InventoryError);
+            var observed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in projects.EnumerateArray())
             {
-                var project = String(entry, "project");
-                Require(seen.Add(project), InventoryError);
-                Require(Int(entry, "exitCode") == 0 && String(entry, "executionStatus") == "completed"
-                    && String(entry, "coverageArtifactStatus") == "produced", InventoryError);
+                Require(observed.Add(InventoryString(entry, "project")), InventoryError);
+                Require(InventoryInt(entry, "exitCode") == 0
+                    && InventoryString(entry, "executionStatus") == CoverageTimingExecutionStatusNames.Completed
+                    && InventoryString(entry, "coverageArtifactStatus") == "produced", InventoryError);
             }
-            Require(seen.SetEquals(expectedProjects), InventoryError);
+            Require(observed.SetEquals(expectedProjects), InventoryError);
         }
         catch (InvalidDataException) { throw; }
         catch (Exception ex) when (IsMalformedInput(ex)) { throw new InvalidDataException(InventoryError); }
+    }
+
+    private static JsonElement InventoryField(JsonElement element, string name, JsonValueKind kind)
+    {
+        Require(CoverageTimingInventory.TryGetUniqueProperty(element, name, kind, out var value), InventoryError);
+        return value;
+    }
+
+    private static string InventoryString(JsonElement element, string name) =>
+        InventoryField(element, name, JsonValueKind.String).GetString()!;
+
+    private static int InventoryInt(JsonElement element, string name)
+    {
+        var value = InventoryField(element, name, JsonValueKind.Number);
+        Require(value.TryGetInt32(out var result), InventoryError);
+        return result;
     }
 
     /// <summary>Recomputes both gate reports, including patch metrics from the exact retained diff text.</summary>

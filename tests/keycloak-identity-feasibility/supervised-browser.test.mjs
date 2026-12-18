@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { rootCertificates } from 'node:tls';
@@ -53,6 +54,7 @@ async function prepareDriver(t, playwrightSource, publicFields = {}) {
     ]);
     return {
         args: ['--unhandled-rejections=strict', script, publicInput, privateInput, script, evidence],
+        publicInput,
         receipt: path.join(evidence, 'receipt.json')
     };
 }
@@ -95,15 +97,52 @@ const inputCases = [
     ['loopback authority cannot use the tunnel web origin', { ...skoolitFields, PublicWebOrigin: tunnelWebOrigin }, false]
 ];
 
+async function assertInputValidation(fixture, accepted) {
+    const child = spawn(process.execPath, fixture.args, { signal: AbortSignal.timeout(8000), stdio: 'ignore' });
+    assert.deepEqual(await once(child, 'close'), [1, null]);
+    const receipt = JSON.parse(await readFile(fixture.receipt, 'utf8'));
+    assert.equal(receipt.stage, 'input-validation');
+    assert.equal(receipt.errorType, accepted ? 'PlaywrightClosureUnavailable' : 'InvalidInput');
+}
+
 for (const [name, fields, accepted] of inputCases) {
     test(`input validation: ${name}`, { timeout: 15_000 }, async t => {
         // An incomplete Playwright closure stops the driver after input validation and before any socket opens.
         const fixture = await prepareDriver(t, 'module.exports = {};', fields);
-        const child = spawn(process.execPath, fixture.args, { signal: AbortSignal.timeout(8000), stdio: 'ignore' });
-        assert.deepEqual(await once(child, 'close'), [1, null]);
-        const receipt = JSON.parse(await readFile(fixture.receipt, 'utf8'));
-        assert.equal(receipt.stage, 'input-validation');
-        assert.equal(receipt.errorType, accepted ? 'PlaywrightClosureUnavailable' : 'InvalidInput');
+        await assertInputValidation(fixture, accepted);
+    });
+}
+
+for (const [name, override, linked, accepted] of [
+    ['explicit edit for the staged stylesheet', {}, false, true],
+    ['missing edited marker', { EditedMarker: undefined }, false, false],
+    ['matching markers', { EditedMarker: 'before-edit' }, false, false],
+    ['marker with comment delimiters', { EditedMarker: 'after*/body' }, false, false],
+    ['symlinked stylesheet', {}, true, false]
+]) {
+    test(`theme input validation: ${name}`, { timeout: 15_000 }, async t => {
+        const fixture = await prepareDriver(t, 'module.exports = {};', {
+            ...skoolitFields, Authority: 'https://auth-dev.getskoolit.com/realms/skoolit',
+            KeycloakPort: 8443, PublicWebOrigin: tunnelWebOrigin
+        });
+        const theme = path.join(path.dirname(fixture.publicInput), 'theme');
+        await mkdir(theme, { mode: 0o700 });
+        const resources = path.join(theme, 'login', 'resources', 'css');
+        await mkdir(resources, { recursive: true });
+        const cssPath = path.join(resources, 'acceptance.css');
+        if (linked) {
+            const target = path.join(theme, 'other.css');
+            await writeFile(target, '/* before-edit */\n');
+            await symlink(target, cssPath);
+        } else {
+            await writeFile(cssPath, '/* before-edit */\n');
+        }
+
+        const config = JSON.parse(await readFile(fixture.publicInput, 'utf8'));
+        config.ThemeEdit = { CssPath: cssPath, InitialMarker: 'before-edit', EditedMarker: 'after-edit', ...override };
+        await writeFile(fixture.publicInput, JSON.stringify(config));
+        await assertInputValidation(fixture, accepted);
+        assert.equal(await readFile(cssPath, 'utf8'), '/* before-edit */\n');
     });
 }
 
@@ -459,8 +498,9 @@ module.exports.chromium = {
 // Drive both login challenges and logout with a controlled request history.
 const fakeLoginFlow = String.raw`
 const { EventEmitter } = require('node:events');
-const web = 'http://localhost:5000';
-const protocol = 'https://localhost:8443/realms/sample/protocol/openid-connect';
+const config = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'));
+const web = new URL(config.WebBaseAddress).origin;
+const protocol = config.Authority + '/protocol/openid-connect';
 const authorize = protocol + '/auth?' + new URLSearchParams({
     client_id: 'sample-web', redirect_uri: web + '/signin-oidc', response_type: 'code',
     code_challenge_method: 'S256', code_challenge: 'fixture-challenge'
@@ -559,10 +599,152 @@ module.exports.chromium = {
 };
 `;
 
+// Hold the first stylesheet fetch until the positive context starts closing.
+// The parent releases that close only after checking the stylesheet on disk.
+const cancelledThemePlaywright = fakeLoginFlow + String.raw`
+const fs = require('node:fs');
+const connect = module.exports.chromium.connect;
+let resolveFetch;
+let fetchCount = 0;
+module.exports.chromium.connect = async endpoint => {
+    const browser = await connect(endpoint);
+    if (endpoint !== '2') return browser;
+
+    const newContext = browser.newContext.bind(browser);
+    browser.newContext = async (...args) => {
+        const context = await newContext(...args);
+        const newPage = context.newPage.bind(context);
+        context.newPage = async (...pageArgs) => {
+            const page = await newPage(...pageArgs);
+            const locator = page.locator.bind(page);
+            page.locator = selector => selector === 'link[rel=stylesheet]'
+                ? { evaluateAll: async () => ['https://localhost:8443/resources/fixture/css/acceptance.css'] }
+                : locator(selector);
+            page.evaluate = async (_, { href, revision }) => {
+                const url = new URL(href);
+                url.searchParams.set('issue888-revision', revision);
+                const response = () => ({
+                    ok: true, status: 200, url: url.href, text: fs.readFileSync(process.env.FIXTURE_THEME_CSS_PATH, 'utf8')
+                });
+                if (++fetchCount > 1) return response();
+                return new Promise(resolve => {
+                    resolveFetch = () => resolve(response());
+                    process.send('theme-fetch-pending');
+                });
+            };
+            return page;
+        };
+        context.close = () => new Promise(resolve => {
+            process.once('message', resolve);
+            resolveFetch();
+            setImmediate(() => process.send('theme-fetch-resolved-during-close'));
+        });
+        return context;
+    };
+    return browser;
+};
+`;
+
+test('cancellation during the initial theme fetch leaves the stylesheet untouched', { timeout: 15_000 }, async t => {
+    const fixture = await prepareDriver(t, cancelledThemePlaywright);
+    const theme = path.join(path.dirname(fixture.publicInput), 'theme');
+    const resources = path.join(theme, 'login', 'resources', 'css');
+    await mkdir(theme, { mode: 0o700 });
+    await mkdir(resources, { recursive: true });
+    const cssPath = path.join(resources, 'acceptance.css');
+    const originalCss = Buffer.from('/* before-edit */\nbody { color: navy; }\n');
+    await writeFile(cssPath, originalCss);
+    const config = JSON.parse(await readFile(fixture.publicInput, 'utf8'));
+    config.ThemeEdit = { CssPath: cssPath, InitialMarker: 'before-edit', EditedMarker: 'after-edit' };
+    await writeFile(fixture.publicInput, JSON.stringify(config));
+
+    const child = spawn(process.execPath, fixture.args, {
+        env: { ...process.env, FIXTURE_THEME_CSS_PATH: cssPath },
+        signal: AbortSignal.timeout(12_000), stdio: ['ignore', 'pipe', 'pipe', 'ipc']
+    });
+    let output = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+    let errors = '';
+    child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
+    const closed = once(child, 'close');
+    const nextMessage = () => Promise.race([
+        once(child, 'message'),
+        closed.then(async ([code, signal]) => {
+            const receipt = await readFile(fixture.receipt, 'utf8').catch(() => 'no receipt');
+            throw new Error(`driver closed early: ${code}, ${signal}; ${output}; ${errors}; ${receipt}`);
+        })
+    ]);
+    let signalled = false;
+    try {
+        assert.deepEqual(await nextMessage(), ['theme-fetch-pending', undefined]);
+        const resolved = nextMessage();
+        signalled = child.kill('SIGTERM');
+        assert.ok(signalled);
+        assert.deepEqual(await resolved, ['theme-fetch-resolved-during-close', undefined]);
+        assert.deepEqual(await readFile(cssPath), originalCss);
+    } finally {
+        if (child.connected) child.send('release-context-close', () => {});
+        if (!signalled) child.kill('SIGKILL');
+        await closed;
+    }
+
+    assert.deepEqual(await closed, [1, null], errors);
+    assert.deepEqual(await readFile(cssPath), originalCss);
+    const receipt = JSON.parse(await readFile(fixture.receipt, 'utf8'));
+    assert.equal(receipt.status, 'failed');
+    assert.equal(receipt.errorType, 'Cancelled');
+    assert.equal(receipt.resourcesClosed, true);
+});
+
+// Exercise the driver's actual proxy so its route evidence comes from connected upstreams.
+const routedLoginFlow = fakeLoginFlow + String.raw`
+const http = require('node:http');
+const launchServer = module.exports.chromium.launchServer;
+module.exports.chromium.launchServer = async options => {
+    const proxy = new URL(options.proxy.server);
+    const web = new URL(config.WebBaseAddress);
+    const authority = new URL(config.Authority);
+    await new Promise((resolve, reject) => {
+        const request = http.get({ hostname: proxy.hostname, port: proxy.port,
+            path: web.origin + '/fixture', headers: { Host: web.host }, agent: false }, response => {
+            response.resume();
+            response.once('error', reject);
+            response.once('end', () => response.statusCode === 200 ? resolve() : reject(new Error('web proxy failed')));
+        });
+        request.once('error', reject);
+    });
+    await new Promise((resolve, reject) => {
+        const request = http.request({ hostname: proxy.hostname, port: proxy.port, method: 'CONNECT',
+            path: authority.host, headers: { Host: authority.host }, agent: false });
+        request.once('connect', (response, socket) => {
+            socket.destroy();
+            if (response.statusCode === 200) resolve();
+            else reject(new Error('authority proxy failed'));
+        });
+        request.once('error', reject);
+        request.end();
+    });
+    return launchServer(options);
+};
+`;
+
+async function startRouteTarget(t) {
+    const server = http.createServer((_request, response) => response.end('fixture'));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+    return server.address().port;
+}
+
 for (const secondAuthorization of ['missing', 'background', 'navigation']) {
     test(`post-logout authorization evidence: ${secondAuthorization}`,
         { timeout: 15_000 }, async t => {
-            const fixture = await prepareDriver(t, fakeLoginFlow);
+            const port = await startRouteTarget(t);
+            const webOrigin = `http://localhost:${port}`;
+            const authorityOrigin = `https://localhost:${port}`;
+            const fixture = await prepareDriver(t, routedLoginFlow, {
+                WebBaseAddress: webOrigin + '/', Authority: authorityOrigin + '/realms/sample'
+            });
             const child = spawn(process.execPath, fixture.args, {
                 env: { ...process.env, FIXTURE_SECOND_AUTHORIZATION: secondAuthorization },
                 signal: AbortSignal.timeout(10_000),
@@ -575,10 +757,27 @@ for (const secondAuthorization of ['missing', 'background', 'navigation']) {
             const receipt = JSON.parse(await readFile(fixture.receipt, 'utf8'));
             if (!navigationObserved) {
                 assert.equal(exitCode, 1);
+                assert.equal(receipt.status, 'failed');
                 assert.equal(receipt.stage, 'post-logout-login-challenge');
                 assert.equal(receipt.errorType, 'AssertionFailed');
+            } else {
+                assert.equal(exitCode, 0, JSON.stringify(receipt));
+                assert.equal(receipt.status, 'passed');
+                assert.equal(receipt.errorType, null);
             }
             assert.equal(receipt.resourcesClosed, true);
+            assert.deepEqual(receipt.closure, { proxyClosed: true, trackedSockets: 0 });
+            assert.deepEqual(receipt.browserProcesses, [
+                { role: 'untrusted-certificate-control', pid: 12001, terminal: true },
+                { role: 'spki-pinned-positive-flow', pid: 12002, terminal: true }
+            ]);
+            const expectedRoutes = [
+                { origin: webOrigin, transport: 'HTTP', localAddress: '127.0.0.1', localPort: port, workloadPort: port },
+                { origin: authorityOrigin, transport: 'CONNECT', localAddress: '127.0.0.1', localPort: port, workloadPort: port }
+            ];
+            assert.deepEqual(receipt.localRoutes, [...expectedRoutes, ...expectedRoutes]);
+            assert.deepEqual(receipt.assertions.filter(item => item.name === 'all-proxy-routes-target-observed-loopback-ports')
+                .map(item => item.passed), navigationObserved ? [true] : []);
             assert.ok(receipt.assertions.some(item => item.name === 'logout-clears-authenticated-state' && item.passed));
             assert.deepEqual(receipt.assertions
                 .filter(item => item.name === 'authorize-client-callback-code-pkce-s256')

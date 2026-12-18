@@ -145,10 +145,11 @@ public sealed class AppSurfaceKeycloakOptions
     /// <summary>
     /// Validates all local Keycloak proof options and populates default redirect URIs when needed.
     /// </summary>
-    public void Validate() => _ = ValidateCore(out _);
+    public void Validate() => _ = ValidateCore(out _, out _);
 
     private KeycloakDesiredConfiguration ValidateCore(
         out AppSurfaceKeycloakThemeRegistrationState? theme,
+        out ReadOnlyMemory<byte> desiredJson,
         AppSurfaceKeycloakSupervisedOptions? capturedExecution = null)
     {
         ValidateRealm();
@@ -205,7 +206,7 @@ public sealed class AppSurfaceKeycloakOptions
         try
         {
             var desired = CreateDesiredConfigurationCore();
-            desired.Validate();
+            desiredJson = desired.ValidateAndSerialize();
             return desired;
         }
         catch (ArgumentException) { throw Invalid("identity configuration", "the declared issuer, origins, mappers or providers are invalid."); }
@@ -228,7 +229,7 @@ public sealed class AppSurfaceKeycloakOptions
 
     /// <summary>Builds the validated immutable nonsecret declaration used by reconciliation and readiness.</summary>
     /// <returns>The same canonical realm/client/mapper/provider policy represented by these options.</returns>
-    public KeycloakDesiredConfiguration CreateDesiredConfiguration() => ValidateCore(out _);
+    public KeycloakDesiredConfiguration CreateDesiredConfiguration() => ValidateCore(out _, out _);
 
     private KeycloakDesiredConfiguration CreateDesiredConfigurationCore() => new(
         Realm, ClientId, Authority ?? new Uri(AppSurfaceKeycloakDefaults.Authority(Realm, KeycloakPort)), ClientMode,
@@ -246,8 +247,8 @@ public sealed class AppSurfaceKeycloakOptions
     internal AppSurfaceKeycloakRegistrationSnapshot CreateRegistrationSnapshot()
     {
         var options = CopyOptions();
-        var desired = options.ValidateCore(out var theme, options.SupervisedExecution);
-        return new(options, desired, options.CreateProjection(desired), theme);
+        var desired = options.ValidateCore(out var theme, out var desiredJson, options.SupervisedExecution);
+        return new(options, desired, options.CreateProjection(desired), theme, desiredJson);
     }
 
     private AppSurfaceKeycloakOptions CopyOptions()
@@ -374,7 +375,7 @@ public sealed class AppSurfaceKeycloakOptions
     /// <summary>Matches exact authority text from an approved default-port HTTPS origin.</summary>
     /// <remarks>Callers validate their own URI paths. Authority text has no trailing slash.</remarks>
     internal bool IsApprovedHttpsAuthority(string authority) =>
-        ApprovedHttpsOrigins.Any(origin => origin is not null && RealmReconciler.IsDefaultPortHttpsOrigin(origin)
+        ApprovedHttpsOrigins.Any(origin => origin is not null && KeycloakEndpointPolicy.IsDefaultPortHttpsOrigin(origin)
             && string.Equals(origin.GetLeftPart(UriPartial.Authority), authority, StringComparison.Ordinal));
 
     private static bool IsLoopbackHttpUri(Uri uri) =>
@@ -416,11 +417,17 @@ public sealed class AppSurfaceKeycloakOptions
 
 /// <summary>Owns the copied options and the projections produced by a single registration validation.</summary>
 /// <remarks>Consumers can edit the theme files after registration. The recorded manifest describes the registration-time source.</remarks>
+/// <param name="Options">The registration's copy of the consumer's options.</param>
+/// <param name="Desired">The validated identity configuration for the host adapter.</param>
+/// <param name="Projection">The allowlisted OIDC configuration for the paired web app.</param>
+/// <param name="Theme">The validated theme registration, when configured.</param>
+/// <param name="DesiredJson">The validated worker declaration bytes staged as-is for supervised runs.</param>
 internal sealed record AppSurfaceKeycloakRegistrationSnapshot(
     AppSurfaceKeycloakOptions Options,
     KeycloakDesiredConfiguration Desired,
     AppSurfaceKeycloakConfigurationProjection Projection,
-    AppSurfaceKeycloakThemeRegistrationState? Theme)
+    AppSurfaceKeycloakThemeRegistrationState? Theme,
+    ReadOnlyMemory<byte> DesiredJson)
 {
     /// <summary>Gets the validated loopback transport origin with its explicit port in the original URI text.</summary>
     internal Uri TransportOrigin => Desired.TransportOrigin

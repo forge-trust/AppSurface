@@ -12,19 +12,15 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-import warnings
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+import worker_consumer_proof
 from replay_environment import (NORMAL_REPLAY_APPHOST_ASSEMBLY, NORMAL_REPLAY_APPHOST_DLL, SDK_VERSION,
-                                docker_endpoint, dotnet_host, parse_single_inspect, prepare_offline_nuget,
-                                prepared_file_manifest, read_json_receipt, render_msbuild_references,
-                                require_fixture_rejection, run_offline_build,
-                                sdk_pin_version, stage_and_verify_sdk_pin, supervised_lease_directory,
-                                verify_prepared_closure)
+                                prepare_offline_nuget, prepared_file_manifest, sdk_pin_version)
 from worker_payload import (PURE_LIBRARY, WORKER_DLL, WORKER_ENTRYPOINT_FILES, WORKER_OUTPUT_DIRECTORY,
                             WORKER_PREFIX, WORKER_RUNTIME_CONFIG, read_worker_payload_entries,
-                            verify_staged_worker_payload, worker_payload_manifest, worker_payload_target, write_worker_payload)
+                            verify_staged_worker_payload, worker_payload_manifest, write_worker_payload)
 
 
 SDK_PIN_PATH = Path(__file__).resolve().parents[2] / "global.json"
@@ -258,6 +254,51 @@ class NormalPreparationStagingTests(unittest.TestCase):
                 self.assertIn(missing, str(error.exception))
                 self.assertEqual([], list(self.fresh.iterdir()))
 
+    def test_lifecycle_probe_refuses_existing_destinations_before_build(self):
+        cases = (("dll", False), ("deps.json", False), ("runtimeconfig.json", False), ("runtimeconfig.json", True))
+        for index, (suffix, is_link) in enumerate(cases):
+            with self.subTest(suffix=suffix, is_link=is_link):
+                root = self.root / f"lifecycle-{index}"
+                payload = root / "payload"
+                payload.mkdir(parents=True)
+                existing = payload / f"LifecycleProbe.{suffix}"
+                if is_link:
+                    existing.symlink_to(payload / "absent")
+                else:
+                    existing.write_bytes(b"verified composition input")
+
+                with patch.object(self.preparer, "run_offline_build") as build:
+                    with self.assertRaisesRegex(ValueError, "payload already contains") as error:
+                        self.preparer.stage_lifecycle_probe(root / "dotnet", root, root)
+
+                self.assertIn(existing.name, str(error.exception))
+                build.assert_not_called()
+                self.assertEqual([existing], list(payload.iterdir()))
+                if is_link:
+                    self.assertEqual(payload / "absent", existing.readlink())
+                else:
+                    self.assertEqual(b"verified composition input", existing.read_bytes())
+
+    def test_lifecycle_probe_refuses_a_destination_created_during_build(self):
+        payload = self.root / "payload"
+        payload.mkdir()
+        destination = payload / "LifecycleProbe.dll"
+
+        def compile_probe(_dotnet, project, **_kwargs):
+            output = project.parent / "bin/Release/net10.0"
+            output.mkdir(parents=True)
+            (output / destination.name).write_bytes(b"compiled lifecycle probe")
+            destination.write_bytes(b"created during build")
+            return SimpleNamespace(failed_stage=None)
+
+        with patch.object(self.preparer, "run_offline_build", side_effect=compile_probe):
+            with self.assertRaises(FileExistsError) as error:
+                self.preparer.stage_lifecycle_probe(self.root / "dotnet", self.root, self.root)
+
+        self.assertEqual(destination, Path(error.exception.filename))
+        self.assertEqual(b"created during build", destination.read_bytes())
+        self.assertEqual([destination], list(payload.iterdir()))
+
     def test_invalid_composition_receipt_stops_before_preparation(self):
         receipt_path = self.root / "composition.json"
         for index, invalid in enumerate(({"passed": False}, {"passed": 1}, {"schema": 2}, {"schema": True})):
@@ -385,6 +426,8 @@ class NormalPreparationStagingTests(unittest.TestCase):
             hashlib.sha256(compiled_sources["lifecycle probe"]).hexdigest(),
             receipt["lifecycleProbe"]["sourceSha256"],
         )
+        self.assertEqual(receipt["lifecycleProbe"],
+                         json.loads((evidence / "lifecycle-probe-manifest.json").read_text()))
         self.assertNotEqual(
             receipt["sourceSha256"], hashlib.sha256((prepared / "source/Program.cs").read_bytes()).hexdigest()
         )
@@ -428,6 +471,32 @@ class NormalPreparationStagingTests(unittest.TestCase):
 
 
 class WorkerConsumerSdkTests(unittest.TestCase):
+    def test_standalone_upgrade_packs_without_resolving_build_outputs(self):
+        proof = worker_consumer_proof
+        dotnet = Path(sys.executable).resolve()
+        build_names = (f"{proof.PACKAGE}.props", f"{proof.PACKAGE}.targets", "RealmReadyWorkerPayload.targets")
+
+        def pack_only(command, **_kwargs):
+            self.assertEqual("pack", command[1])
+            feed = command[command.index("-o") + 1]
+            feed.mkdir()
+            with ZipFile(feed / f"{proof.PACKAGE}.test.nupkg", "w") as archive:
+                for name in build_names:
+                    archive.writestr(f"buildTransitive/{name}", b"packed build file")
+            return CompletedProcess(command, 0)
+
+        with patch.object(sys, "argv", ["verify-worker-consumer", "--dotnet", str(dotnet)]), \
+                patch.object(proof, "stage_and_verify_sdk_pin"), \
+                patch.object(proof, "resolve_adapter_outputs") as resolve, \
+                patch.object(proof.subprocess, "run", side_effect=pack_only) as run, \
+                patch.object(proof, "verify_upgrade") as upgrade:
+            proof.main()
+
+        run.assert_called_once()
+        resolve.assert_not_called()
+        upgrade.assert_called_once_with(dotnet, dict.fromkeys(build_names, b"packed build file"),
+                                        sdk_pin=(SDK_PIN_PATH).read_bytes())
+
     def test_upgrade_stages_the_sdk_pin_before_sdk_selection(self):
         path = Path(__file__).with_name("verify-worker-consumer.py")
         spec = importlib.util.spec_from_file_location("verify_worker_consumer", path)
@@ -443,7 +512,7 @@ class WorkerConsumerSdkTests(unittest.TestCase):
             return CompletedProcess(command, 0, stdout="99.0.100\n")
 
         with patch.object(sys, "argv", [str(path), "--dotnet", str(dotnet)]), \
-                patch.object(upgrade.subprocess, "run", side_effect=select_newer_sdk) as run:
+                patch("replay_environment.subprocess.run", side_effect=select_newer_sdk) as run:
             with self.assertRaisesRegex(ValueError, "replay SDK must be " + sdk_pin_version(sdk_pin)):
                 upgrade.main()
             self.assertEqual(1, run.call_count)
@@ -465,7 +534,7 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
             replacement = root / "replacement.nupkg"
             worker_member = WORKER_PREFIX + PURE_LIBRARY
             adapter_member = f"lib/net10.0/{smoke.ADAPTER}.dll"
-            build_names = (f"{smoke.ADAPTER}.props", f"{smoke.ADAPTER}.targets")
+            build_names = (f"{smoke.ADAPTER}.props", f"{smoke.ADAPTER}.targets", "RealmReadyWorkerPayload.targets")
             worker_publish = root / "worker-publish"
             worker_publish.mkdir()
             names = (PURE_LIBRARY, *WORKER_ENTRYPOINT_FILES)
@@ -487,19 +556,23 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
             template.write_bytes(b"original project")
             program.write_bytes(b"original program")
             read = ZipFile.read
+            build_reads = []
             staged_layouts = []
             sdk_pin_bytes = b"fixture SDK pin"
 
             def replace_after_worker_read(package, member):
                 data = read(package, member)
-                if getattr(member, "filename", member) == worker_member:
+                name = getattr(member, "filename", member)
+                if name == worker_member:
                     replacement.replace(candidate)
+                if name.startswith("buildTransitive/"):
+                    build_reads.append(name)
                 return data
 
-            def stage_layout(_dotnet, _rid, package, payload, common_files, layout_root, *, sdk_pin, self_extract):
+            def stage_layout(_dotnet, _rid, payload, common_files, layout_root, *, sdk_pin, self_extract):
                 self.assertEqual(sdk_pin_bytes, sdk_pin)
                 consumer = layout_root / "consumer"
-                manifest = smoke.stage_consumer(package, payload, common_files, consumer)
+                manifest = smoke.stage_consumer(payload, common_files, consumer)
                 staged_layouts.append((self_extract, consumer, manifest))
                 if not self_extract:
                     for original in (core, template, program):
@@ -507,11 +580,13 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
 
             with patch.object(smoke, "FIXTURE", fixture), patch.object(ZipFile, "read", new=replace_after_worker_read), \
                     patch.object(smoke, "prove_publish", side_effect=stage_layout):
-                smoke.prove_archive_layouts(
+                upgrade_build_files = smoke.prove_archive_layouts(
                     root / "dotnet", "osx-arm64", candidate, core, worker_publish, root, sdk_pin=sdk_pin_bytes
                 )
 
             self.assertFalse(replacement.exists())
+            self.assertCountEqual([f"buildTransitive/{name}" for name in build_names], build_reads)
+            self.assertEqual(dict.fromkeys(build_names, b"original build file"), upgrade_build_files)
             self.assertEqual([False, True], [layout[0] for layout in staged_layouts])
             for self_extract, consumer, manifest in staged_layouts:
                 with self.subTest(self_extract=self_extract):
@@ -524,6 +599,37 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
                         self.assertEqual(b"original build file", (consumer / "adapter" / "buildTransitive" / name).read_bytes())
                     verify_staged_worker_payload(consumer / "adapter" / WORKER_PREFIX, expected_payload)
                     self.assertEqual(prepared_file_manifest(worker_publish), manifest)
+
+    def test_combined_proof_passes_the_initial_sdk_pin_to_the_upgrade(self):
+        smoke = self.smoke
+        dotnet = Path(sys.executable).resolve()
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch)
+            fixture = repo / "tests" / "keycloak-identity-feasibility" / "packed-worker-single-file"
+            sdk_pin_path = repo / "global.json"
+            sdk_pin_path.write_bytes(REPLAY_SDK_PIN)
+            build_files = {f"{smoke.ADAPTER}.targets": b"packed targets"}
+
+            def pack(_dotnet, _repo, root):
+                sdk_pin_path.write_text('{"sdk":{"version":"99.0.100"}}')
+                return root / "adapter.nupkg"
+
+            with patch.object(sys, "argv", ["smoke", "--dotnet", str(dotnet)]), \
+                    patch.object(smoke, "FIXTURE", fixture), \
+                    patch.object(smoke.platform, "system", return_value="Darwin"), \
+                    patch.object(smoke.platform, "machine", return_value="arm64"), \
+                    patch.object(smoke, "verify_sdk_version") as verify_sdk, \
+                    patch.object(smoke, "pack_adapter", side_effect=pack) as pack_adapter, \
+                    patch.object(smoke, "resolve_adapter_outputs", return_value=(Path("Core.dll"), Path("worker"))) as resolve, \
+                    patch.object(smoke, "prove_archive_layouts", return_value=build_files) as layouts, \
+                    patch.object(smoke, "verify_upgrade") as upgrade:
+                smoke.main()
+
+            verify_sdk.assert_called_once_with(dotnet, repo, sdk_pin_version(REPLAY_SDK_PIN))
+            self.assertEqual(1, pack_adapter.call_count)
+            resolve.assert_called_once_with(dotnet, repo, pack_adapter.call_args.args[2])
+            self.assertEqual(REPLAY_SDK_PIN, layouts.call_args.kwargs["sdk_pin"])
+            upgrade.assert_called_once_with(dotnet, build_files, sdk_pin=REPLAY_SDK_PIN)
 
     def test_probe_environment_uses_pinned_runtime_and_private_paths_despite_host_overrides(self):
         smoke = self.smoke
@@ -560,7 +666,7 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
             root = Path(scratch).resolve()
             dotnet = root / "dotnet"
 
-            def stage_fixture(_package, _payload, _common_files, consumer):
+            def stage_fixture(_payload, _common_files, consumer):
                 consumer.mkdir(parents=True)
                 return {}
 
@@ -577,7 +683,7 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
                     with patch.object(smoke, "stage_consumer", side_effect=stage_fixture), \
                             patch.object(smoke.subprocess, "run", side_effect=select_newer_sdk) as run:
                         with self.assertRaisesRegex(ValueError, "replay SDK must be " + sdk_pin_version(sdk_pin)):
-                            smoke.prove_publish(dotnet, "osx-arm64", None, {}, {}, layout_root,
+                            smoke.prove_publish(dotnet, "osx-arm64", {}, {}, layout_root,
                                                 sdk_pin=sdk_pin, self_extract=self_extract)
                     self.assertEqual(1, run.call_count)
 
@@ -589,7 +695,7 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
             root = Path(scratch).resolve()
             dotnet = root / "dotnet"
 
-            def stage_fixture(_package, _payload, _common_files, consumer):
+            def stage_fixture(_payload, _common_files, consumer):
                 consumer.mkdir(parents=True)
                 return {}
 
@@ -617,10 +723,31 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
                     with patch.object(smoke, "stage_consumer", side_effect=stage_fixture), \
                             patch.object(smoke.subprocess, "run", side_effect=run) as invocations:
                         with self.assertRaisesRegex(ValueError, "private NuGet cache is not empty"):
-                            smoke.prove_publish(dotnet, "osx-arm64", None, {}, {}, root / layout,
+                            smoke.prove_publish(dotnet, "osx-arm64", {}, {}, root / layout,
                                                 sdk_pin=sdk_pin, self_extract=self_extract)
                         self.assertEqual(["--version", "restore", "publish"],
                                          [call.args[0][1] for call in invocations.call_args_list])
+
+    def test_unverified_assets_stop_single_file_build_or_publish_before_sdk_launch(self):
+        smoke = self.smoke
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            dotnet = root / "dotnet"
+            consumer = root / "consumer"
+            consumer.mkdir()
+            nuget = prepare_offline_nuget(dotnet, consumer, root / "packages")
+            assets = consumer / "obj/project.assets.json"
+            assets.parent.mkdir()
+            assets.write_text(json.dumps({
+                "libraries": {}, "packageFolders": {str(nuget.packages): {}},
+                "project": {"restore": {"sources": {str(root / "unexpected-feed"): {}}}},
+            }))
+
+            for stage in ("build", "publish"):
+                with self.subTest(stage=stage), patch.object(smoke.subprocess, "run") as invocations:
+                    with self.assertRaisesRegex(ValueError, "unexpected package sources"):
+                        smoke.run_verified_sdk_step(dotnet, [stage, "--no-restore"], consumer, nuget)
+                    invocations.assert_not_called()
 
     def test_assets_change_during_muxer_build_stops_before_muxer_install(self):
         smoke = self.smoke
@@ -632,6 +759,10 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
             nuget = prepare_offline_nuget(dotnet, consumer, root / "packages")
             obj = consumer / "obj"
             obj.mkdir()
+
+            (obj / "project.assets.json").write_text(json.dumps({
+                "libraries": {}, "packageFolders": {str(nuget.packages): {}}, "project": {"restore": {}},
+            }))
 
             def run(command, *, cwd, **_kwargs):
                 self.assertEqual([dotnet, "build"], command[:2])
@@ -782,6 +913,41 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
             self.write_package(feed / (name + ".1.nupkg"), {"lib/net10.0/" + name + ".dll": b"original candidate"})
         return feed / "ForgeTrust.AppSurface.Auth.Keycloak.1.nupkg"
 
+    def test_restored_package_archive_uses_first_installed_directory(self):
+        first, second = self.root.parent / "first", self.root.parent / "second"
+        first.mkdir()
+        second.mkdir()
+        library = "Fixture.Runtime/1.0.0"
+        libraries = {library: {"path": "fixture.runtime/1.0.0"}}
+        folders = self.preparer.restore_package_folders({"packageFolders": {str(first): {}, str(second): {}}})
+        relative = Path("fixture.runtime/1.0.0")
+        archive_name = "fixture.runtime.1.0.0.nupkg"
+        later = second / relative / archive_name
+        later.parent.mkdir(parents=True)
+        later.write_bytes(b"later archive")
+        self.assertEqual(later, self.preparer.restored_package_archive(library, libraries, folders))
+
+        earlier = first / relative / archive_name
+        earlier.parent.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "archive is missing or invalid") as error:
+            self.preparer.restored_package_archive(library, libraries, folders)
+        self.assertIn(str(earlier), str(error.exception))
+        earlier.write_bytes(b"first archive")
+        self.assertEqual(earlier, self.preparer.restored_package_archive(library, libraries, folders))
+
+    def test_restored_package_locations_must_be_valid(self):
+        for folders in (None, {}, {"relative": {}}):
+            with self.subTest(folders=folders), self.assertRaisesRegex(ValueError, "packageFolders|package folder"):
+                self.preparer.restore_package_folders({"packageFolders": folders})
+        missing = self.root / "missing"
+        self.assertEqual([missing], self.preparer.restore_package_folders({"packageFolders": {str(missing): {}}}))
+        library = "Fixture.Runtime/1.0.0"
+        for relative in (None, "../1.0.0", "/fixture.runtime/1.0.0", "fixture.runtime/..", "fixture.runtime\\1.0.0"):
+            with self.subTest(relative=relative), self.assertRaisesRegex(ValueError, "invalid package path"):
+                self.preparer.restored_package_archive(library, {library: {"path": relative}}, [self.root])
+        with self.assertRaisesRegex(ValueError, "package directory is missing"):
+            self.preparer.restored_package_archive(library, {library: {"path": "fixture.runtime/1.0.0"}}, [missing])
+
     def test_composition_rejects_an_incomplete_or_mismatched_worker_pair_before_build(self):
         for case, pure_worker_bytes in (("missing", None), ("mismatched", b"different candidate")):
             with self.subTest(case=case):
@@ -827,6 +993,10 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
         self.write_package(replacement_adapter, {worker: b"replacement worker"})
 
         cache = scratch / "cache"
+        first_cache = scratch / "first-cache"
+        first_cache.mkdir()
+        environment_cache = scratch / "unrelated-environment-cache"
+        environment_cache.mkdir()
         dependency = cache / "fixture.runtime/1.0.0/fixture.runtime.1.0.0.nupkg"
         dependency.parent.mkdir(parents=True)
         replacement_dependency = scratch / "replacement-dependency.nupkg"
@@ -868,6 +1038,7 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
 
         assets = {
             "targets": {"net10.0/osx-arm64": rid_target},
+            "packageFolders": {str(first_cache): {}, str(cache): {}},
             "libraries": {
                 rid_library: {"path": "fixture.runtime.rid/1.0.0"},
                 library: {"path": "fixture.runtime/1.0.0"},
@@ -879,7 +1050,7 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
         missing_argv = ["prepare", "--packages", str(feed), "--version", "1", "--evidence", str(missing_evidence),
                         "--sdk", str(self.dotnet.parent), "--playwright-modules", str(modules),
                         "--chromium-engine", str(engine)]
-        with patch.object(sys, "argv", missing_argv), patch.dict(os.environ, {"NUGET_PACKAGES": str(cache)}), \
+        with patch.object(sys, "argv", missing_argv), patch.dict(os.environ, {"NUGET_PACKAGES": str(environment_cache)}), \
                 patch.object(Path, "read_text", read_assets), \
                 patch.object(self.preparer.tempfile, "mkdtemp", return_value=str(missing_prepared)), \
                 patch.object(self.preparer, "dotnet_host", return_value=self.dotnet), \
@@ -956,7 +1127,7 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
         evidence = scratch / "preparation-evidence"
         argv = ["prepare", "--packages", str(feed), "--version", "1", "--evidence", str(evidence),
                 "--sdk", str(self.dotnet.parent), "--playwright-modules", str(modules), "--chromium-engine", str(engine)]
-        with patch.object(sys, "argv", argv), patch.dict(os.environ, {"NUGET_PACKAGES": str(cache)}), \
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {"NUGET_PACKAGES": str(environment_cache)}), \
                 patch.object(Path, "read_text", read_assets), patch.object(Path, "write_bytes", replace_after_staging), \
                 patch.object(Path, "read_bytes", read_source), \
                 patch.object(self.preparer.tempfile, "mkdtemp", return_value=str(prepared)), \
@@ -989,534 +1160,6 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
         self.assertEqual(pure_sha256, receipt["workerClosure"][PURE_LIBRARY])
         self.assertEqual({"package": pure.name, "member": "lib/net10.0/" + PURE_LIBRARY, "sha256": pure_sha256},
                          receipt["extractedAssemblies"][PURE_LIBRARY])
-
-
-class ReplayCaseExpectationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        path = Path(__file__).with_name("run-normal-supervised.py")
-        spec = importlib.util.spec_from_file_location("run_normal_supervised", path)
-        cls.driver = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.driver)
-
-    def test_every_selected_case_has_one_expectation(self):
-        driver = self.driver
-        selected = set(driver.DEFAULT_CASES) | set(driver.POST_SEED_CASES)
-        for name, profile in driver.ACCEPTANCE_PROFILES.items():
-            with self.subTest(profile=name):
-                self.assertEqual(len(profile.scenarios), len(set(profile.scenarios)))
-            selected.update(profile.scenarios)
-        self.assertEqual(selected, set(driver.CASE_EXPECTATIONS))
-        self.assertIn("success", driver.DEFAULT_CASES)
-        self.assertEqual(driver.MANAGED_READBACK_CASES, selected.difference(driver.DEFAULT_CASES))
-
-    def test_acceptance_profiles_preserve_fixture_modes_and_case_order(self):
-        legacy_scenarios = ("legacy-missing", "legacy-repeat", "legacy-moved", "legacy-explicit")
-        self.assertEqual({
-            "neutral": (("neutral-fresh", "neutral-repeat"), "neutral", None, False),
-            "skoolit": (
-                ("skoolit-fresh", "skoolit-repeat", "skoolit-google", "skoolit-google-removed",
-                 "skoolit-seed-failure", "skoolit-google-id-only", "skoolit-google-secret-only",
-                 "skoolit-unapproved-issuer"),
-                "skoolit", None, False,
-            ),
-            "cold": (("neutral-fresh",), "neutral", None, True),
-            "legacy": (legacy_scenarios, "neutral", "generated", False),
-            "legacy-uid1000": (legacy_scenarios, "neutral", "uid1000", False),
-            "tunnel": (("skoolit-tunnel", "skoolit-unapproved-issuer"), "skoolit", None, False),
-        }, {
-            name: (profile.scenarios, profile.fixture, profile.legacy_volume, profile.measure_cold_login)
-            for name, profile in self.driver.ACCEPTANCE_PROFILES.items()
-        })
-
-    def test_startup_evidence_and_host_exit_are_independent(self):
-        driver = self.driver
-        expected = {
-            "neutral-fresh": (driver.StartupOutcome.WEB_READY, 0, None, False),
-            "uncertain-stop": (driver.StartupOutcome.WEB_READY, 1, None, True),
-            "public-secret": (driver.StartupOutcome.PUBLIC_INPUT_REJECTED, 1, "ASKEYC028", False),
-            "skoolit-seed-failure": (driver.StartupOutcome.SEED_FAILED, 1, None, False),
-            "skoolit-google-id-only": (driver.StartupOutcome.PREFLIGHT_REJECTED, 44, "ASKEYC027", False),
-            "skoolit-google-secret-only": (driver.StartupOutcome.PREFLIGHT_REJECTED, 44, "ASKEYC027", False),
-            "skoolit-unapproved-issuer": (driver.StartupOutcome.PREFLIGHT_REJECTED, 44, "ASKEYC001", False),
-            "legacy-missing": (driver.StartupOutcome.MISSING_VOLUME, 1, "ASKEYC028", False),
-            "legacy-moved": (driver.StartupOutcome.MISSING_VOLUME, 1, "ASKEYC028", False),
-            "drift-client": (driver.StartupOutcome.DRIFT_REJECTED, 1, "ASKEYC031", False),
-            "drift-mapper": (driver.StartupOutcome.DRIFT_REJECTED, 1, "ASKEYC031", False),
-            "drift-broker": (driver.StartupOutcome.DRIFT_REJECTED, 1, "ASKEYC031", False),
-        }
-        for name, (startup, exit_code, diagnostic, retains_owner) in expected.items():
-            with self.subTest(name=name):
-                self.assertEqual(
-                    driver.CaseExpectation(startup, exit_code, diagnostic, retains_owner),
-                    driver.CASE_EXPECTATIONS[name],
-                )
-
-    def test_public_input_rejection_requires_host_code_and_same_run_observation(self):
-        driver = self.driver
-        diagnostic = driver.CASE_EXPECTATIONS["public-secret"].diagnostic
-        verify = driver.public_input_rejected_before_publication
-        host_result = {"Code": "ASKEYC028"}
-        with tempfile.TemporaryDirectory() as temporary:
-            case = Path(temporary)
-            run_directory = case / "owned-run"
-            public_config = run_directory / "public" / "config.json"
-            observation = case / "lifecycle-public-input-rejected.json"
-            self.assertFalse(verify(case, host_result, diagnostic))
-            (case / "registration.json").write_text(json.dumps({"RunDirectory": str(run_directory)}))
-            self.assertFalse(verify(case, host_result, diagnostic))
-            public_config.parent.mkdir(parents=True)
-            self.assertFalse(verify(case, host_result, diagnostic))
-            observation.write_text(str(case / "another-run"))
-            self.assertFalse(verify(case, host_result, diagnostic))
-            observation.write_text(str(run_directory))
-            self.assertFalse(verify(case, None, diagnostic))
-            self.assertFalse(verify(case, {"Code": "ASKEYC027"}, diagnostic))
-            self.assertTrue(verify(case, host_result, diagnostic))
-            public_config.write_text("{}")
-            self.assertFalse(verify(case, host_result, diagnostic))
-
-
-class WorkerPayloadTargetTests(unittest.TestCase):
-    def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name).resolve()
-        self.payload = self.root / "payload"
-        self.payload.mkdir()
-
-    def test_accepts_a_nested_payload_file(self):
-        target = worker_payload_target(self.payload, "runtimes/worker.dll")
-        self.assertEqual(self.payload / "runtimes" / "worker.dll", target)
-
-    def test_writes_nested_payload_files(self):
-        write_worker_payload(self.payload, {"runtimes/linux-x64/worker.dll": b"worker"})
-
-        self.assertEqual(b"worker", (self.payload / "runtimes/linux-x64/worker.dll").read_bytes())
-
-    def test_composition_payload_rejects_conflicting_existing_bytes(self):
-        candidate = self.payload / PURE_LIBRARY
-        candidate.write_bytes(b"composition candidate")
-
-        with self.assertRaisesRegex(ValueError, "worker/pure candidate mismatch"):
-            write_worker_payload(
-                self.payload,
-                {PURE_LIBRARY: b"different worker payload"},
-                reject_existing_mismatch=True,
-            )
-
-        self.assertEqual(b"composition candidate", candidate.read_bytes())
-
-    def test_rejects_invalid_payload_paths(self):
-        for name in ("", str(self.root / "worker.dll"), "../worker.dll"):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "unsafe package entry"):
-                worker_payload_target(self.payload, name)
-
-    def test_rejects_a_destination_outside_the_payload(self):
-        link = self.payload / "linked"
-        link.symlink_to(self.root, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "unsafe package entry"):
-            worker_payload_target(self.payload, "linked/worker.dll")
-
-    def test_reads_only_nested_worker_files(self):
-        archive = self.root / "adapter.nupkg"
-        with ZipFile(archive, "w") as package:
-            package.writestr("lib/net10.0/unrelated.dll", b"unrelated")
-            package.writestr(WORKER_PREFIX + "runtimes/", b"")
-            package.writestr(WORKER_PREFIX + "runtimes/worker.dll", b"worker")
-        with ZipFile(archive) as package:
-            self.assertEqual({"runtimes/worker.dll": b"worker"}, read_worker_payload_entries(package))
-
-    def test_staged_worker_payload_must_match_archive_names_and_bytes(self):
-        payload = {"Data.bin": b"same", "data.bin": b"same"}
-        staged = self.root / "staged"
-        staged.mkdir()
-        (staged / "Data.bin").write_bytes(b"same")
-        with self.assertRaisesRegex(ValueError, "differs from archive"):
-            verify_staged_worker_payload(staged, payload)
-        (staged / "data.bin").write_bytes(b"same")
-        if (staged / "Data.bin").samefile(staged / "data.bin"):
-            with self.assertRaisesRegex(ValueError, "differs from archive"):
-                verify_staged_worker_payload(staged, payload)
-        else:
-            verify_staged_worker_payload(staged, payload)
-
-    def test_staged_worker_payload_requires_a_regular_file_tree(self):
-        with self.assertRaisesRegex(ValueError, "must be a directory"):
-            verify_staged_worker_payload(self.root / "missing", {})
-
-        staged = self.root / "staged"
-        staged.mkdir()
-        (staged / "worker.dll").write_bytes(b"wrong")
-        with self.assertRaisesRegex(ValueError, "differs from archive"):
-            verify_staged_worker_payload(staged, {"worker.dll": b"right"})
-
-    def test_duplicate_archive_entries_fail(self):
-        archive = self.root / "adapter.nupkg"
-        member = WORKER_PREFIX + "worker.dll"
-        with ZipFile(archive, "w") as package, warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            package.writestr(member, b"first")
-            package.writestr(member, b"second")
-        with ZipFile(archive) as package, self.assertRaisesRegex(ValueError, "duplicate worker payload entry"):
-            read_worker_payload_entries(package)
-
-
-class ReplayEnvironmentTests(unittest.TestCase):
-    def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name).resolve()
-
-    def test_fixture_verifiers_stage_the_sdk_pin_and_reject_an_unexpected_version_before_restore(self):
-        dotnet = self.root / "dotnet"
-        sdk_pin = SDK_PIN_PATH.read_bytes()
-        cases = (
-            ("seed-receipt", "verify_worker_receipt", ()),
-            ("web-reference", "verify_reference_boundary", ({
-                "schema": 1, "passed": True, "root": str(self.root),
-                "extractedAssemblies": {}, "workerClosure": {},
-            },)),
-        )
-        for role, verify_name, arguments in cases:
-            with self.subTest(role=role):
-                script = Path(__file__).with_name(f"verify-supervised-{role}.py")
-                spec = importlib.util.spec_from_file_location(script.stem, script)
-                verifier = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(verifier)
-                build_root = self.root / role
-                build_root.mkdir()
-
-                def select_unexpected_sdk(command, *, cwd, **_kwargs):
-                    self.assertEqual([dotnet, "--version"], command)
-                    self.assertEqual(build_root, cwd)
-                    self.assertEqual(sdk_pin, (cwd / "global.json").read_bytes())
-                    self.assertFalse((cwd / "cache").exists())
-                    return CompletedProcess(command, 0, stdout="99.0.100\n")
-
-                with patch("replay_environment.subprocess.run", side_effect=select_unexpected_sdk) as run, \
-                        patch("replay_environment.run_offline_build") as build:
-                    with self.assertRaisesRegex(ValueError, "replay SDK must be " + sdk_pin_version(sdk_pin)):
-                        getattr(verifier, verify_name)(dotnet, *arguments, build_root)
-                    run.assert_called_once()
-                    build.assert_not_called()
-
-    def test_fixture_rejection_requires_the_expected_exit_and_exact_diagnostic(self):
-        diagnostic = {
-            "status": "failed", "stage": "required-worker-readiness", "errorType": "InvalidDataException",
-        }
-        expected = {"exit_code": 32, "stage": "required-worker-readiness", "error_type": "InvalidDataException"}
-        canonical = json.dumps(diagnostic)
-        require_fixture_rejection("worker receipt", CompletedProcess([], 32, "", canonical), **expected)
-
-        for name, exit_code, stdout, stderr in (
-            ("wrong exit", 0, "", canonical),
-            ("nonempty stdout", 32, "unexpected output", canonical),
-            ("malformed stderr", 32, "", "not JSON"),
-            ("wrong shape", 32, "", "[]"),
-            ("wrong status", 32, "", json.dumps({**diagnostic, "status": "cancelled"})),
-            ("wrong stage", 32, "", json.dumps({**diagnostic, "stage": "configuration"})),
-            ("wrong exception", 32, "", json.dumps({**diagnostic, "errorType": "IOException"})),
-            ("additional field", 32, "", json.dumps({**diagnostic, "message": "unexpected detail"})),
-        ):
-            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, f"^{name}:"):
-                require_fixture_rejection(name, CompletedProcess([], exit_code, stdout, stderr), **expected)
-
-    def test_msbuild_reference_serializer_round_trips_ampersands_and_copy_local_metadata(self):
-        reference_path = self.root / "assemblies & tools" / "Identity & Access.dll"
-
-        for copy_local in (True, False):
-            with self.subTest(copy_local=copy_local):
-                xml = "<Project>" + render_msbuild_references([reference_path], copy_local=copy_local) + "</Project>"
-                reference = ElementTree.fromstring(xml).find("Reference")
-
-                self.assertEqual(reference_path.stem, reference.attrib["Include"])
-                self.assertEqual(str(reference_path), reference.findtext("HintPath"))
-                self.assertEqual("false" if not copy_local else None, reference.findtext("Private"))
-
-    def test_docker_inspect_requires_exactly_one_object(self):
-        self.assertEqual({"Id": "fixture"}, parse_single_inspect('[{"Id":"fixture"}]'))
-        for response in ("not-json", "{}", "[]", "[null]", "[{},{}]"):
-            with self.subTest(response=response), self.assertRaises(ValueError):
-                parse_single_inspect(response)
-
-    def test_sdk_is_portable_and_receipt_binding_is_checked(self):
-        sdk = self.root / "alternate tools"
-        (sdk / "sdk" / SDK_VERSION).mkdir(parents=True)
-        dotnet = sdk / "dotnet"
-        dotnet.touch(mode=0o700)
-        self.assertEqual(dotnet, dotnet_host(sdk))
-        self.assertEqual(dotnet, dotnet_host(None, str(sdk)))
-        with self.assertRaisesRegex(ValueError, "differs"):
-            dotnet_host(self.root, str(sdk))
-
-    def test_qualified_replay_rejects_a_different_checkout_pin_before_sdk_selection(self):
-        pin = json.dumps({"sdk": {"version": "10.0.999", "rollForward": "disable"}}).encode()
-        with patch("replay_environment.subprocess.run") as run:
-            with self.assertRaisesRegex(ValueError, f"replay SDK must be {SDK_VERSION}"):
-                stage_and_verify_sdk_pin(self.root / "dotnet", self.root, pin, required_version=SDK_VERSION)
-        run.assert_not_called()
-        self.assertFalse((self.root / "global.json").exists())
-
-    def test_cleanup_keeps_the_recorded_socket(self):
-        system_socket = "unix:///var/run/docker.sock"
-        self.assertEqual(system_socket, docker_endpoint(recorded=system_socket))
-        with self.assertRaisesRegex(ValueError, "differs"):
-            docker_endpoint(docker_endpoint(), system_socket)
-
-    def test_supervised_lease_path_matches_adapter_key(self):
-        lease_root = self.root / "leases"
-        expected = lease_root / "2099a0aa6e223c2d86d4afe856c3355487051289362f5623f8773822b823584b"
-        self.assertEqual(expected, supervised_lease_directory(lease_root, "fixture-daemon", "fixture-volume"))
-
-    def test_json_receipt_snapshot_keeps_digest_of_bytes_read_before_replacement(self):
-        receipt_path = self.root / "receipt.json"
-        original = b'{"root":"/original"}\n'
-        replacement = b'{"root":"/replacement"}\n'
-        receipt_path.write_bytes(original)
-        read_calls = []
-        original_read_bytes = Path.read_bytes
-
-        def read_then_replace(path):
-            raw = original_read_bytes(path)
-            if path == receipt_path:
-                read_calls.append(path)
-                path.write_bytes(replacement)
-            return raw
-
-        with patch.object(Path, "read_bytes", read_then_replace):
-            snapshot = read_json_receipt(receipt_path)
-
-        self.assertEqual(1, len(read_calls))
-        self.assertEqual({"root": "/original"}, snapshot.value)
-        self.assertEqual(hashlib.sha256(original).hexdigest(), snapshot.sha256)
-        self.assertEqual(replacement, receipt_path.read_bytes())
-
-    def test_offline_restore_checks_inputs_and_the_cache(self):
-        packages = self.root / "packages"
-        nuget = prepare_offline_nuget(self.root / "dotnet", self.root, packages)
-        assets = self.root / "project.assets.json"
-        restored = {"libraries": {}, "packageFolders": {str(packages): {}}, "project": {"restore": {}}}
-        assets.write_text(json.dumps(restored))
-        nuget.verify_assets(assets)
-        (packages / "unexpected").touch()
-        with self.assertRaisesRegex(ValueError, "cache is not empty"):
-            nuget.verify_assets(assets)
-        restored["libraries"]["unexpected/1.0"] = {}
-        assets.write_text(json.dumps(restored))
-        with self.assertRaisesRegex(ValueError, "resolved package libraries"):
-            nuget.verify_assets(assets)
-
-    def test_offline_nuget_config_isolates_the_feed_and_cache_folders(self):
-        packages = self.root / "cache/nuget"
-        feed = self.root / "local & offline feed"
-        feed.mkdir()
-        overrides = {
-            "rEsToReSoUrCeS": str(self.root / "unexpected"),
-            "RestoreAdditionalProjectSources": str(self.root / "extra"),
-            "RestoreFallbackFolders": str(self.root / "fallback"),
-            "RestoreAdditionalProjectFallbackFolders": str(self.root / "extra-fallback"),
-            "RestoreConfigFile": str(self.root / "other.config"),
-            "RestorePackagesPath": str(self.root / "other-packages"),
-        }
-        with patch.dict("os.environ", overrides):
-            nuget = prepare_offline_nuget(self.root / "dotnet", self.root, packages, feed=feed)
-
-        config = ElementTree.parse(nuget.config_path)
-        sources = config.find("packageSources")
-        self.assertEqual(["clear", "add"], [source.tag for source in sources])
-        self.assertEqual(str(feed), sources.find("add").get("value"))
-        self.assertIsNotNone(config.find("fallbackPackageFolders/clear"))
-        self.assertTrue(overrides.keys().isdisjoint(nuget.environment))
-        for key, path in (("NUGET_PACKAGES", packages), ("NUGET_HTTP_CACHE_PATH", packages.parent / "http-cache"),
-                          ("NUGET_SCRATCH", packages.parent / "scratch")):
-            self.assertEqual(str(path), nuget.environment[key])
-            self.assertEqual([], list(path.iterdir()))
-
-    def test_offline_restore_requires_effective_source_metadata(self):
-        nuget = prepare_offline_nuget(self.root / "dotnet", self.root, self.root / "packages")
-        assets = self.root / "project.assets.json"
-        assets.write_text('{"libraries":{}}')
-        with self.assertRaisesRegex(ValueError, "metadata is missing"):
-            nuget.verify_assets(assets)
-        assets.write_text(json.dumps({"libraries": {}, "project": {"restore": {"sources": {str(self.root / "extra"): {}}}}}))
-        with self.assertRaisesRegex(ValueError, "unexpected package sources"):
-            nuget.verify_assets(assets)
-
-    def test_offline_restore_allows_only_its_declared_local_feed(self):
-        packages = self.root / "packages"
-        feed = self.root / "feed"
-        feed.mkdir()
-        nuget = prepare_offline_nuget(self.root / "dotnet", self.root, packages, feed=feed)
-        (packages / "fixture").mkdir()
-        assets = self.root / "project.assets.json"
-        sources = {str(feed): {}}
-        restored = {"libraries": {"fixture/1.0.0": {}}, "packageFolders": {str(packages): {}},
-                    "project": {"restore": {"sources": sources}}}
-        assets.write_text(json.dumps(restored))
-        nuget.verify_assets(assets)
-        extra_source = str(self.root / "extra")
-        sources[extra_source] = {}
-        assets.write_text(json.dumps(restored))
-        with self.assertRaisesRegex(ValueError, "unexpected package sources"):
-            nuget.verify_assets(assets)
-
-        del sources[extra_source]
-        assets.write_text(json.dumps(restored))
-        moved_feed = feed.rename(self.root / "moved-feed")
-        feed.symlink_to(moved_feed, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "feed path changed"):
-            nuget.verify_assets(assets)
-
-    def test_offline_restore_requires_the_exact_private_package_folder(self):
-        packages = self.root / "packages"
-        nuget = prepare_offline_nuget(self.root / "dotnet", self.root, packages)
-        assets = self.root / "project.assets.json"
-        data = {"libraries": {}, "packageFolders": {str(packages): {}}, "project": {"restore": {}}}
-        assets.write_text(json.dumps(data))
-        nuget.verify_assets(assets)
-        other = str(self.root / "other")
-        for label, folders in (("missing", None), ("empty", {}), ("wrong", {other: {}}),
-                               ("extra", {str(packages): {}, other: {}})):
-            with self.subTest(package_folders=label):
-                data.pop("packageFolders", None)
-                if folders is not None:
-                    data["packageFolders"] = folders
-                assets.write_text(json.dumps(data))
-                with self.assertRaisesRegex(ValueError, "unexpected package folders"):
-                    nuget.verify_assets(assets)
-
-    def test_offline_build_requires_both_log_paths_before_restore(self):
-        cache = self.root / "offline"
-        project = self.root / "Fixture.csproj"
-        restore_log = self.root / "restore.log"
-        output_log = self.root / "build.log"
-
-        invalid_log_arguments = (
-            ({"output_log": output_log}, TypeError, "restore_log"),
-            ({"restore_log": restore_log}, TypeError, "output_log"),
-            ({"restore_log": None, "output_log": output_log}, ValueError, "provide both the restore log path"),
-            ({"restore_log": restore_log, "output_log": None}, ValueError, "provide both the restore log path"),
-        )
-        for log_arguments, error, message in invalid_log_arguments:
-            with self.subTest(log_arguments=log_arguments):
-                with patch("replay_environment.subprocess.run") as run:
-                    with self.assertRaisesRegex(error, message):
-                        run_offline_build(self.root / "dotnet", project, cache_root=cache, **log_arguments)
-                run.assert_not_called()
-                self.assertFalse(cache.exists())
-                self.assertFalse(project.with_name("NuGet.Config").exists())
-                self.assertFalse(restore_log.exists())
-                self.assertFalse(output_log.exists())
-
-    def test_offline_build_stops_after_a_failed_restore(self):
-        cache = self.root / "offline"
-        project = self.root / "Fixture.csproj"
-        restore_log = self.root / "0.log"
-        publish_log = self.root / "1.log"
-        with patch("replay_environment.subprocess.run", return_value=CompletedProcess([], 1)) as run:
-            result = run_offline_build(self.root / "dotnet", project, cache_root=cache,
-                                       restore_log=restore_log, output_log=publish_log, publish_to=self.root / "publish")
-        run.assert_called_once()
-        self.assertEqual([("restore", 1)], [(step.stage, step.exit_code) for step in result.commands])
-        self.assertEqual("restore", result.failed_stage)
-        self.assertIsNone(result.verification_failure)
-        self.assertEqual(str(cache / "nuget"), run.call_args.kwargs["env"]["NUGET_PACKAGES"])
-        self.assertEqual(120, run.call_args.kwargs["timeout"])
-        self.assertTrue(restore_log.is_file())
-        self.assertFalse(publish_log.exists())
-
-    def test_offline_build_rejects_unverified_assets_before_build_or_publish(self):
-        for stage in ("build", "publish"):
-            with self.subTest(stage=stage):
-                directory = self.root / stage
-                assets = directory / "obj/project.assets.json"
-                assets.parent.mkdir(parents=True)
-                assets.write_text(json.dumps({
-                    "libraries": {},
-                    "packageFolders": {str(directory / "cache/nuget"): {}},
-                    "project": {"restore": {"sources": {str(directory / "unexpected-feed"): {}}}},
-                }))
-                restore_log, output_log = directory / "restore.log", directory / f"{stage}.log"
-                with patch("replay_environment.subprocess.run", return_value=CompletedProcess([], 0)) as run:
-                    result = run_offline_build(
-                        self.root / "dotnet", directory / "Fixture.csproj", cache_root=directory / "cache",
-                        restore_log=restore_log, output_log=output_log,
-                        publish_to=directory / "published" if stage == "publish" else None,
-                    )
-
-                run.assert_called_once()
-                self.assertEqual("restore", run.call_args.args[0][1])
-                self.assertEqual([("restore", 0)], [(step.stage, step.exit_code) for step in result.commands])
-                self.assertEqual("verify-restore", result.verification_failure)
-                self.assertEqual("verify-restore", result.failed_stage)
-                self.assertIn("unexpected package sources", restore_log.read_text())
-                self.assertFalse(output_log.exists())
-
-    def test_offline_build_rejects_an_extra_package_folder_before_build_or_publish(self):
-        for stage in ("build", "publish"):
-            with self.subTest(stage=stage):
-                directory = self.root / stage
-                assets = directory / "obj/project.assets.json"
-                assets.parent.mkdir(parents=True)
-                cache = directory / "offline"
-                assets.write_text(json.dumps({
-                    "libraries": {}, "project": {"restore": {}},
-                    "packageFolders": {str(cache / "nuget"): {}, str(directory / "extra-cache"): {}},
-                }))
-                restore_log, output_log = directory / "restore.log", directory / f"{stage}.log"
-                with patch("replay_environment.subprocess.run", return_value=CompletedProcess([], 0)) as run:
-                    result = run_offline_build(
-                        self.root / "dotnet", directory / "Fixture.csproj", cache_root=cache,
-                        restore_log=restore_log, output_log=output_log,
-                        publish_to=directory / "published" if stage == "publish" else None,
-                    )
-                run.assert_called_once()
-                self.assertEqual([("restore", 0)], [(step.stage, step.exit_code) for step in result.commands])
-                self.assertEqual("verify-restore", result.verification_failure)
-                self.assertIn("unexpected package folders", restore_log.read_text())
-                self.assertFalse(output_log.exists())
-
-    def test_offline_build_rechecks_the_empty_cache_after_a_successful_publish(self):
-        assets = self.root / "obj/project.assets.json"
-        assets.parent.mkdir()
-        cache = self.root / "offline"
-        assets.write_text(json.dumps({
-            "libraries": {}, "packageFolders": {str(cache / "nuget"): {}}, "project": {"restore": {}},
-        }))
-        restore_log, publish_log = self.root / "restore.log", self.root / "publish.log"
-
-        def run(command, **kwargs):
-            if command[1] == "publish":
-                (cache / "nuget" / "unexpected-package").mkdir()
-            return CompletedProcess(command, 0)
-
-        with patch("replay_environment.subprocess.run", side_effect=run):
-            result = run_offline_build(
-                self.root / "dotnet", self.root / "Fixture.csproj", cache_root=cache,
-                restore_log=restore_log, output_log=publish_log, publish_to=self.root / "published",
-            )
-        self.assertEqual([("restore", 0), ("publish", 0)], [(step.stage, step.exit_code) for step in result.commands])
-        self.assertEqual("verify-publish", result.verification_failure)
-        self.assertEqual("verify-publish", result.failed_stage)
-        self.assertIn("private NuGet cache is not empty", publish_log.read_text())
-
-    def test_prepared_closure_checks_the_recorded_bytes(self):
-        member = self.root / "worker.dll"
-        member.write_bytes(b"worker")
-        manifest = {member.name: hashlib.sha256(b"worker").hexdigest()}
-        verify_prepared_closure(self.root, manifest)
-        member.write_bytes(b"changed")
-        with self.assertRaisesRegex(ValueError, "prepared closure changed"):
-            verify_prepared_closure(self.root, manifest)
-
-    def test_prepared_closure_rejects_an_extra_file(self):
-        member = self.root / "worker.dll"
-        member.write_bytes(b"worker")
-        manifest = {member.name: hashlib.sha256(b"worker").hexdigest()}
-        (self.root / "extra.txt").touch()
-        with self.assertRaisesRegex(ValueError, "prepared closure changed"):
-            verify_prepared_closure(self.root, manifest)
 
 
 class WorkerAnchorReceiptTests(unittest.TestCase):

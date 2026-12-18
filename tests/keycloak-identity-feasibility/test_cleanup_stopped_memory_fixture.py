@@ -11,6 +11,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import replay_environment
+
 
 def load_cleanup_module():
     path = Path(__file__).with_name("cleanup-stopped-memory-fixture.py")
@@ -113,7 +115,8 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
             observation.write_text(json.dumps({"config": {"root": str(copied / "unqualified")}}))
 
             with patch.object(boundary, "__file__", str(copied / "memory_fixture.py")):
-                result = boundary.run_stopped_observer(observation, time.monotonic() + boundary.STOP_LIMIT)
+                result = boundary.run_stopped_observer(
+                    observation, time.monotonic() + replay_environment.STOP_BOUND_SECONDS)
 
         self.assertNotEqual(0, result.returncode)
         self.assertIn("ValueError: unqualified observation root", result.stderr)
@@ -180,6 +183,60 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
                 self.assertFalse(evidence.exists())
                 self.assertTrue(private_input.is_file())
                 self.assertEqual(marker_before, (root / "active.json").read_bytes())
+
+    def test_shuffled_observation_removes_dependents_before_anchor(self):
+        cleanup = self.cleanup
+        with tempfile.TemporaryDirectory(prefix="i888-memory-run-") as temporary:
+            root = Path(temporary).resolve()
+            private_input, _, _, receipt, evidence = self.create_fixture(root)
+            observation_path = root / "stopped-observation.json"
+            observation = json.loads(observation_path.read_text())
+            members = observation["resources"]
+            observation["resources"] = [members[index] for index in (2, 0, 3, 1)]
+            observation_path.write_text(json.dumps(observation))
+            stopped = self.stopped_observation(root)
+            stopped["states"].reverse()
+            events = []
+            deadlines = []
+            docker = Mock()
+
+            def observe(command, **_kwargs):
+                events.append(("independent-stop",))
+                deadlines.append(float(command[-1]))
+                return CompletedProcess(command, 0, json.dumps(stopped), "")
+
+            def verify(_docker, member, identifier, deadline):
+                events.append(("verify-stopped", identifier))
+                deadlines.append(deadline)
+
+            def run(*command, **kwargs):
+                deadlines.append(kwargs["deadline"])
+                if command[0] == "rm":
+                    events.append(command)
+                else:
+                    self.assertEqual("ps", command[0])
+                return CompletedProcess(command, 0, "", "")
+
+            docker.run.side_effect = run
+            argv = ["cleanup-stopped-memory-fixture.py", "--receipt", str(receipt),
+                    "--evidence", str(evidence)]
+            with patch("sys.argv", argv), patch.object(cleanup.os, "umask"), \
+                    patch.object(cleanup.boundary, "MEMORY_FIXTURE_ROOT_PARENT", root.parent), \
+                    patch.object(cleanup.boundary, "Docker", return_value=docker), \
+                    patch.object(cleanup.boundary, "verify_stopped", side_effect=verify), \
+                    patch.object(cleanup.boundary.subprocess, "run", side_effect=observe):
+                cleanup.main()
+
+            self.assertEqual([("independent-stop",),
+                              ("verify-stopped", "container-3"), ("rm", "container-3"),
+                              ("verify-stopped", "container-2"), ("rm", "container-2"),
+                              ("verify-stopped", "container-1"), ("rm", "container-1"),
+                              ("verify-stopped", "container-0"), ("rm", "container-0")], events)
+            self.assertEqual(1, len(set(deadlines)))
+            self.assertFalse(private_input.exists())
+            result = json.loads((evidence / "receipt.json").read_text())
+            self.assertTrue(result["passed"])
+            self.assertEqual(["container-0", "container-1", "container-2", "container-3"], result["resourcesRemoved"])
 
     def test_missing_or_replaced_owner_lock_fails_closed_before_observation(self):
         cleanup = self.cleanup
@@ -266,7 +323,8 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
                     with patch.object(boundary, "MEMORY_FIXTURE_ROOT_PARENT", root.parent), \
                             patch.object(boundary, "Docker", return_value=docker):
                         with self.assertRaisesRegex(RuntimeError, "fixture owner lock changed"):
-                            boundary.observe_stop(observation, time.monotonic() + boundary.STOP_LIMIT)
+                            boundary.observe_stop(
+                                observation, time.monotonic() + replay_environment.STOP_BOUND_SECONDS)
 
             docker.run.assert_not_called()
 
@@ -333,7 +391,7 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
                 with self.assertRaisesRegex(TimeoutError, "shared stop deadline exhausted"):
                     cleanup.main()
 
-            self.assertEqual(str(100.0 + cleanup.boundary.STOP_LIMIT), observe.call_args.args[0][-1])
+            self.assertEqual(str(100.0 + replay_environment.STOP_BOUND_SECONDS), observe.call_args.args[0][-1])
             self.assertEqual(15.0, observe.call_args.kwargs["timeout"])
             self.assertFalse(private_input.exists())
             self.assertEqual({"ownerId": "a" * 32, "daemonId": "fixture-daemon",

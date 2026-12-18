@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
+from typing import Literal, TextIO
 import uuid
 from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
@@ -29,6 +31,60 @@ KEYCLOAK_FIXTURE_REPOSITORY = 'quay.io/keycloak/keycloak'
 KEYCLOAK_FIXTURE_RELEASE = '26.7.2'
 KEYCLOAK_FIXTURE_DIGEST = 'sha256:831330513f55695572286e521f94fcd3c7e285250ed5b848090265a33192f669'
 MSBUILD_REFERENCE_PLACEHOLDER = '<!-- MSBUILD_REFERENCES -->'
+STOP_BOUND_SECONDS = 30
+
+
+def qualified_volume_mountpoint(identity: dict, volume_name: str) -> str:
+    """Return the exact Docker mountpoint from a qualified volume identity."""
+    if (not isinstance(identity, dict) or identity.get('Name') != volume_name
+            or not isinstance(identity.get('CreatedAt'), str) or not identity['CreatedAt'].strip()):
+        raise ValueError('volume identity is incomplete or has a different name')
+    mountpoint = identity.get('Mountpoint')
+    if (not isinstance(mountpoint, str) or not mountpoint.startswith('/')
+            or any(character in mountpoint for character in ('\n', '\r', '\0', ','))):
+        raise ValueError('volume identity has an invalid mountpoint')
+    return mountpoint
+
+
+def classify_run_bind_source(source: object, run_directory: Path,
+                             volume_mountpoint: str | None) -> Literal['run', 'volume'] | None:
+    """Classify a Docker bind by its lexical run path or exact recorded volume mountpoint.
+
+    The caller qualifies the run directory and volume mountpoint. Cleanup separately verifies
+    live volume metadata before acting on a volume-backed bind.
+    """
+    if not isinstance(source, str):
+        return None
+    path = Path(source)
+    if path.is_absolute() and '..' not in path.parts and path.is_relative_to(run_directory):
+        return 'run'
+    if source == volume_mountpoint:
+        return 'volume'
+    return None
+
+
+def stop_deadline_expired(deadline: float, *, now: float | None = None) -> bool:
+    """Return whether the original monotonic stop deadline has been reached."""
+    if now is None:
+        now = time.monotonic()
+    return now >= deadline
+
+
+def stop_time_remaining(deadline: float, *, maximum: float | None = None, now: float | None = None,
+                        message: str = 'shared stop deadline exhausted') -> float:
+    """Return raw time left for a stop operation, capped when requested.
+
+    Pass an existing monotonic sample to check the same observation without moving the boundary.
+    An expired deadline raises with the caller's diagnostic before another operation is started.
+    """
+    if now is None:
+        now = time.monotonic()
+    remaining = deadline - now
+    if maximum is not None:
+        remaining = min(maximum, remaining)
+    if remaining <= 0:
+        raise TimeoutError(message)
+    return remaining
 
 
 @dataclass(frozen=True)
@@ -43,6 +99,24 @@ def read_json_receipt(path: Path) -> JsonReceiptSnapshot:
     """Read a receipt once so its parsed value and digest share one byte snapshot."""
     raw = path.read_bytes()
     return JsonReceiptSnapshot(json.loads(raw), hashlib.sha256(raw).hexdigest())
+
+
+def fixture_identity_rejection_cases() -> tuple[tuple[str, dict[str, str | int]], ...]:
+    """Return invalid public identity inputs that both supervised fixtures must reject during configuration."""
+    return (
+        ('malformed-run-id', {'expectedRunId': 'not-a-run-id'}),
+        ('formatted-run-id', {'expectedRunId': '01234567-89ab-cdef-0123-456789abcdef'}),
+        ('unexpected-transport-host', {
+            'authority': 'https://127.0.0.1:18443/realms/sample', 'keycloakHost': '127.0.0.1',
+        }),
+        ('transport-port-below-range', {
+            'authority': 'https://localhost:1023/realms/sample', 'keycloakPort': 1023,
+        }),
+        ('transport-port-above-range', {'keycloakPort': 65536}),
+        ('mismatched-realm-client', {
+            'authority': 'https://localhost:18443/realms/skoolit', 'clientId': 'sample-web', 'realm': 'skoolit',
+        }),
+    )
 
 
 def require_fixture_rejection(case: str, result: subprocess.CompletedProcess[str], *,
@@ -119,31 +193,48 @@ def sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def publish_bytes_exclusive(path: Path, contents: bytes) -> None:
-    """Publish exact bytes once and sync the directory without replacing an existing path."""
+@contextmanager
+def _staged_bytes(path: Path, contents: bytes) -> Iterator[Path]:
+    """Stage flushed bytes next to their destination and remove any uncommitted file."""
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    stream = temporary.open('xb')
     try:
-        with temporary.open('xb') as stream:
+        with stream:
             stream.write(contents)
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(temporary, path)
-        temporary.unlink()
-        sync_directory(path.parent)
+        yield temporary
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def commit_active_marker_clear(path: Path, expected: dict, deadline: float, *,
-                               expected_bytes: bytes | None = None,
-                               injected_failure: BaseException | None = None) -> float:
-    """Clear a qualified active marker and return its post-sync monotonic completion time.
+def publish_bytes_exclusive(path: Path, contents: bytes) -> None:
+    """Publish exact bytes once and sync the directory without replacing an existing path."""
+    with _staged_bytes(path, contents) as temporary:
+        os.link(temporary, path)
+        temporary.unlink()
+        sync_directory(path.parent)
 
-    The caller holds the owner lease and supplies the expected owner/resource record. An optional
-    byte snapshot further binds the check to the exact marker published by that caller. If the
-    unlink cannot be committed within the deadline, restore the original bytes only when the path
-    is still absent.
+
+def publish_active_marker(path: Path, record: dict, *, previous_bytes: bytes | None) -> bytes:
+    """Publish a marker under its owner lease and return the exact bytes written.
+
+    Pass None for exclusive creation. Each update requires the snapshot returned by the
+    last publication so a changed or missing marker halts the transition.
     """
+    contents = json.dumps(record).encode('utf-8')
+    if previous_bytes is None:
+        publish_bytes_exclusive(path, contents)
+    else:
+        with _staged_bytes(path, contents) as temporary:
+            if path.read_bytes() != previous_bytes:
+                raise RuntimeError('active record changed')
+            temporary.replace(path)
+    return contents
+
+
+def require_active_marker(path: Path, expected: dict, *, expected_bytes: bytes | None = None) -> bytes:
+    """Verify the owner and resource record under its lease and return the exact bytes read."""
     original = path.read_bytes()
     try:
         actual = json.loads(original)
@@ -151,7 +242,21 @@ def commit_active_marker_clear(path: Path, expected: dict, deadline: float, *,
         raise RuntimeError('active record changed') from error
     if actual != expected or expected_bytes is not None and original != expected_bytes:
         raise RuntimeError('active record changed')
-    if time.monotonic() >= deadline:
+    return original
+
+
+def commit_active_marker_clear(path: Path, expected: dict, deadline: float | None, *,
+                               expected_bytes: bytes | None = None,
+                               injected_failure: BaseException | None = None) -> float:
+    """Clear a qualified active marker and return its post-sync monotonic completion time.
+
+    The caller holds the owner lease and supplies the expected owner/resource record. An optional
+    byte snapshot further binds the check to the exact marker published by that caller. Pass None
+    for a cleanup commit outside an already verified stopped-observation deadline. On commit
+    failure, restore the original bytes only when the path is still absent.
+    """
+    original = require_active_marker(path, expected, expected_bytes=expected_bytes)
+    if deadline is not None and stop_deadline_expired(deadline):
         raise TimeoutError('shared stop deadline exhausted')
 
     path.unlink()
@@ -160,7 +265,7 @@ def commit_active_marker_clear(path: Path, expected: dict, deadline: float, *,
         if injected_failure is not None:
             raise injected_failure
         completed = time.monotonic()
-        if completed >= deadline:
+        if deadline is not None and stop_deadline_expired(deadline, now=completed):
             raise TimeoutError('shared stop deadline exhausted')
         return completed
     except BaseException:
@@ -420,18 +525,87 @@ def prepare_offline_nuget(dotnet: Path, directory: Path, packages: Path, *,
     return OfflineNuGetConfiguration(config, env, packages, feed)
 
 
+@dataclass(frozen=True)
+class _VerifiedSdkStep:
+    """The actual SDK result, if launched, and any independent restore-asset rejection."""
+
+    process: subprocess.CompletedProcess[str] | None
+    seconds: float
+    verification_error: OSError | ValueError | None = None
+
+
+# Each pair specifies asset verification before launch and after a successful exit.
+_SDK_ASSET_VERIFICATION = {
+    'restore': (False, True),
+    'build': (True, True),
+    'publish': (True, True),
+    'clean': (False, False),
+}
+
+
+def _run_verified_sdk_step(
+    command: Sequence[str | Path], directory: Path, nuget: OfflineNuGetConfiguration,
+    *, timeout: int, stdout: TextIO | int | None = None,
+) -> _VerifiedSdkStep:
+    """Apply the replay SDK asset policy around a command, preserving its actual exit status."""
+    if len(command) < 2:
+        raise ValueError('provide an SDK command')
+    stage = str(command[1])
+    if stage not in _SDK_ASSET_VERIFICATION:
+        raise ValueError(f'unsupported replay SDK command: {stage}')
+    verify_before, verify_after = _SDK_ASSET_VERIFICATION[stage]
+    assets = directory / 'obj/project.assets.json'
+    if verify_before:
+        try:
+            nuget.verify_assets(assets)
+        except (OSError, ValueError) as error:
+            return _VerifiedSdkStep(None, 0.0, error)
+
+    started = time.monotonic()
+    result = subprocess.run(command, cwd=directory, env=nuget.environment, stdout=stdout,
+                            stderr=subprocess.STDOUT if stdout is not None else None,
+                            text=True, timeout=timeout)
+    seconds = time.monotonic() - started
+    if result.returncode == 0 and verify_after:
+        try:
+            nuget.verify_assets(assets)
+        except (OSError, ValueError) as error:
+            return _VerifiedSdkStep(result, seconds, error)
+    return _VerifiedSdkStep(result, seconds)
+
+
+def run_consumer_sdk_step(
+    dotnet: Path, arguments: Sequence[str | Path], consumer: Path, nuget: OfflineNuGetConfiguration,
+    *, capture_output: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run an isolated package-consumer command and verify the assets it uses or produces.
+
+    Build and publish verify existing assets before launch. Successful restore, build, and
+    publish verify assets again before callers use their outputs. Clean can run without
+    assets. Unsupported commands are rejected before launch. SDK failures retain their exit
+    status and any captured diagnostics so callers can check an expected rejection.
+    """
+    step = _run_verified_sdk_step(
+        [dotnet, *arguments, '-m:1', '-nr:false'], consumer, nuget,
+        timeout=60, stdout=subprocess.PIPE if capture_output else None,
+    )
+    if step.verification_error is not None:
+        raise step.verification_error
+    assert step.process is not None
+    return step.process
+
+
 def run_offline_build(dotnet: Path, project: Path, *, cache_root: Path, restore_log: Path, output_log: Path,
                       publish_to: Path | None = None) -> OfflineBuildResult:
     """Verify private restore assets before building or publishing, then verify the final state.
 
     Require the restore log and the build or publish log before preparing the private caches.
     SDK exit codes are recorded as returned. A verification rejection stops preparation, records
-    its stage separately in the result, and saves the reason in the preceding command's log.
+    its stage separately in the result, and saves the reason in that step's log.
     """
     if not isinstance(restore_log, Path) or not isinstance(output_log, Path):
         raise ValueError('provide both the restore log path and the build or publish log path')
     nuget = prepare_offline_nuget(dotnet, project.parent, cache_root / 'nuget')
-    assets = project.parent / 'obj/project.assets.json'
     stage = 'build' if publish_to is None else 'publish'
     build = [str(dotnet), stage, str(project), '--no-restore', '-c', 'Release',
              '-m:1', '-nr:false', '-p:UseSharedCompilation=false']
@@ -442,19 +616,17 @@ def run_offline_build(dotnet: Path, project: Path, *, cache_root: Path, restore_
     commands = [('restore', restore, restore_log), (stage, build, output_log)]
     outcomes = []
     for stage, command, log_path in commands:
-        started = time.monotonic()
         with log_path.open('x') as log:
-            result = subprocess.run(command, cwd=project.parent, env=nuget.environment, stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=120)
-            outcomes.append(OfflineBuildStep(stage, command, result.returncode, time.monotonic() - started))
-            if result.returncode:
-                break
-            try:
-                nuget.verify_assets(assets)
-            except (OSError, ValueError) as error:
+            step = _run_verified_sdk_step(command, project.parent, nuget, timeout=120, stdout=log)
+            if step.process is not None:
+                outcomes.append(OfflineBuildStep(stage, command, step.process.returncode, step.seconds))
+            if step.verification_error is not None:
                 verification = f'verify-{stage}'
-                log.write(f'\n{verification} failed: {error}\n')
+                log.write(f'\n{verification} failed: {step.verification_error}\n')
                 return OfflineBuildResult(tuple(outcomes), verification_failure=verification)
+            assert step.process is not None
+            if step.process.returncode:
+                break
     return OfflineBuildResult(tuple(outcomes))
 
 

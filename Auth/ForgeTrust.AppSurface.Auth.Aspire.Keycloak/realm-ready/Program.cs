@@ -120,7 +120,7 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
                 using var http = CreateRealmHttpClient(getEnvironmentVariable, Timeout.InfiniteTimeSpan);
                 var (desired, bindings) = AppSurfaceKeycloakWorkerInputs.ReadReconciliationInputs(inputs.DesiredPath, inputs.BindingsPath);
                 http.BaseAddress = new Uri(bindings.BaseAddress);
-                if ((bindings.CaptureRoot is null) != (bindings.CaptureRunId is null)) throw new InvalidDataException();
+                bindings.ValidateCapturePair();
                 stage = "client-capture";
                 var clientSecret = ResolveClientCredential(desired, bindings, readCredentialReference);
                 stage = "reconciliation";
@@ -177,21 +177,20 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
         private static string? ResolveClientCredential(RealmReconcileDesired desired, KeycloakWorkerBindings bindings,
             Func<KeycloakClientCredentialReference, string>? readCredentialReference = null)
         {
-            return (desired.Confidential, bindings.ClientSecret, bindings.CaptureRoot, bindings.CaptureRunId,
-                bindings.ClientCredentialReference, bindings.ClientCredentialReferenceFile) switch
+            return bindings.SelectClientSource(desired.Confidential) switch
             {
-                (false, null, null, null, null, null) => null,
-                (true, { } secret, null, null, null, null) => secret,
-                (true, null, { } root, { } runId, null, null) => RealmClientCapture.Read(root, runId),
-                (true, null, null, null, { } reference, null) => ReadVerifiedReference(reference),
-                (true, null, null, null, null, { } referenceFile) => ReadVerifiedReference(LoadReference(referenceFile)),
+                KeycloakClientCredentialSource.None => null,
+                KeycloakClientCredentialSource.Inline inline => inline.Secret,
+                KeycloakClientCredentialSource.Capture capture => RealmClientCapture.Read(capture.Root, capture.RunId),
+                KeycloakClientCredentialSource.Reference reference => ReadVerifiedReference(reference.Value, reference.ExpectedRunId),
+                KeycloakClientCredentialSource.ReferenceFile file => ReadVerifiedReference(LoadReference(file.Path), file.ExpectedRunId),
                 _ => throw new InvalidDataException()
             };
 
-            string ReadVerifiedReference(KeycloakClientCredentialReference reference)
+            string ReadVerifiedReference(KeycloakClientCredentialReference reference, string? expectedRunId)
             {
                 if (reference.MemoryIdentity is null || reference.Authority.AbsoluteUri != new Uri(desired.Authority).AbsoluteUri
-                    || reference.ClientId != desired.ClientId || reference.RunId != bindings.ExpectedCaptureRunId)
+                    || reference.ClientId != desired.ClientId || reference.RunId != expectedRunId)
                     throw new InvalidDataException();
                 return (readCredentialReference ?? (static value => value.Read()))(reference);
             }

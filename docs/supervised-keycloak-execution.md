@@ -2,7 +2,7 @@
 
 This page describes the current local candidate for running a required seed and one web workload with AppSurface Keycloak. The candidate entry point is the normal `AddAppSurfaceKeycloak` overload with typed credentials and `SupervisedExecution`; it is not a publication or supported-platform declaration. Both `ForgeTrust.AppSurface.Auth.Keycloak` and `ForgeTrust.AppSurface.Auth.Aspire.Keycloak` remain publication-held pending explicit coordinated release authorization. No real downstream consumer adoption, external identity-provider/broker adoption, or tunnel adoption is established by this profile.
 
-The approved [#888 identity-readiness plan](plans/issue-888-keycloak-identity-readiness.md) and the [owner-lifetime custody and supervised-composition checkpoint](plans/issue-888-keycloak-identity-readiness.md#feasibility-results) remain the decision and evidence records. The owner-lifetime checkpoint covers its recorded composition proof; it does not establish the outcome of the separate normal adapter and persistent-volume matrix. The [normal adapter checkpoint](plans/issue-888-keycloak-identity-readiness.md#feasibility-results) records its final eleven-case result on **November 17, 2026** and the remaining parent-crash and acceptance gates. The [supervised-boundary amendment](plans/issue-888-keycloak-identity-readiness.md#feasibility-results) authorizes exploring this execution boundary, not publication or downstream adoption.
+The [approved #888 plan](plans/issue-888-keycloak-identity-readiness.md) records the supervised-boundary decision, reviewer concerns, and acceptance gates. Its [feasibility results](plans/issue-888-keycloak-identity-readiness.md#feasibility-results) give the source commit, measured outcomes, and retained evidence.
 
 ## Candidate boundary
 
@@ -95,6 +95,8 @@ return result.ExitCode;
 
 Call `RunAsync` with the `DistributedApplication` built from the same builder and return its `ExitCode` from the AppHost entry point. It starts the app and remains active until cancellation, host shutdown, or a required failure. It then owns teardown and returns a process-level result. Do not replace this call with `app.RunAsync()` when the caller needs the supervised teardown result. `ActiveRetained` is true when this run's marker remains or its absence cannot be verified after a reservation attempt. `OwnerId` identifies the run. Guarded recovery also requires the matching owner marker and stopped-state proof.
 
+Poll the supervised run's `DiagnosticCode` for readiness. It reports `Pending` through startup, `Ready` after startup succeeds, or the first latched failure code. Once `RunAsync` finishes, it reports the terminal result code.
+
 ## Defaults and constraints
 
 [`AppSurfaceKeycloakSupervisedOptions`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedOptions.cs) supplies these defaults:
@@ -159,9 +161,8 @@ Required seeds must preserve the generic realm, client, mapper and broker settin
 worker. Consumer acceptance can compare those settings after the seeds and before releasing the web workload.
 The normal adapter fixture exercises that comparison against Keycloak's Admin API using a separate read-only
 observer. The proof measures state at those two points and does not grant authority to repair seed changes.
-See the [post-seed and recovery checkpoint](plans/issue-888-keycloak-identity-readiness.md#feasibility-results).
-The [normal adapter browser checkpoint](plans/issue-888-keycloak-identity-readiness.md#feasibility-results) exercises this ordering
-with the neutral public client and the confidential Skoolit configuration on loopback.
+The acceptance fixtures exercise this ordering on loopback with a neutral public client and a confidential
+Skoolit configuration.
 
 ## Legacy volume migration
 
@@ -185,8 +186,12 @@ that normal stop and guarded recovery verify the same identity. The caller must 
 working typed administrator credentials. This path applies to the qualified pinned image and root ownership
 pair. See the [volume-root identity contract](local-keycloak-volume-identity.md).
 
-The initializer and observer both require Docker's successful wait result to agree with a final inspect of the
-exact helper showing an exited container, zero PID, and exit code zero. A normal run removes the helper's entry
+For a newly created volume, the adapter passes the [recorded root identity](local-keycloak-volume-identity.md)
+from the read-only observer to the writable initializer. The initializer checks the mounted root against
+that identity before changing its owner or permissions and checks the identity again after the writes.
+A mismatch stops startup before Keycloak launches. The initializer and observer both require Docker's
+successful wait result to agree with a final inspect of the exact helper showing an exited container,
+zero PID, and exit code zero. A normal run removes the helper's entry
 from the active marker after Docker acknowledges removal. Unconfirmed removal keeps the entry available for verification.
 
 ## Local theme edits and approved HTTPS issuers
@@ -208,13 +213,15 @@ to its `/realms/<realm>` URI, and declare the corresponding exact callback, sign
 Keycloak advertises the configured browser issuer. The reconciler and administrator probes use the owned
 `https://localhost:<KeycloakPort>` transport with the generated leaf pin. Configure the web workload and browser
 with the local route and trust needed to reach the exact issuer. Origin approval is a URI declaration and supplies
-neither a route nor a trust certificate. See the [combined fixture proof](plans/issue-888-keycloak-identity-readiness.md#feasibility-results).
+neither a route nor a trust certificate.
 
 ## Shutdown and guarded recovery
 
 Normal shutdown through `RunAsync` starts one fixed **30-second shared deadline** before requesting workflow cancellation. The same deadline covers cancellation callbacks, closing the heartbeat connection, fencing the namespace, verifying stopped ownership and volume identity, removing verified stopped containers and private inputs, and clearing the active marker last. Cleanup requires verified stopped state. If cancellation or the workflow is still settling when the deadline expires, shutdown fails and the lease stays held until that work settles, with the active marker retained.
 
 Aspire host stop and disposal share that deadline. Disposal starts only after the host stop call finishes. If the host sequence is still running at the deadline, `RunAsync` fails without clearing the active marker or cleaning up the owned containers and private inputs.
+
+The adapter verifies the active marker's file identity and exact bytes after the stopped observation and before dispatching each container or private-directory removal. A mismatch fails shutdown with `ASKEYC034` and preserves the marker and remaining inputs.
 
 Private-directory cleanup checks the deadline before listing the directories and before each deletion. A synchronous filesystem call already in progress can outlast the timer. The owner lease stays held through the call, and an overrun fails shutdown with the active marker retained.
 
@@ -233,8 +240,7 @@ reference. AppHost records `OwnerFenceEstablished` only after receiving the ackn
 which terminates members of its PID namespace, including detached session children. A twelve-second initial timer
 covers pre-acknowledgement capture/publication; an atomic transition arbitrates timer expiry versus protocol handoff.
 These bounds start at worker entry/listener setup; the external proof measures whole namespace stop from AppHost loss.
-See the [AppHost-loss checkpoint](plans/issue-888-keycloak-identity-readiness.md#feasibility-results) for actual results and remaining
-qualification limits. Do not infer that a retained marker means the containers have already stopped.
+A retained marker can coexist with running containers; verify their state before recovery.
 
 The rendered container command, including generated options and environment entries, must fit 128 arguments and
 64 KiB of UTF-8 argument text. The AppHost validates the command locally before persisting `LaunchUncertain` and

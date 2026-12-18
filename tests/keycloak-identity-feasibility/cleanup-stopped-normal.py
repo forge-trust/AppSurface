@@ -6,14 +6,17 @@ from itertools import chain
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import time
 
 from replay_environment import (NORMAL_REPLAY_RUN_PREFIX, NORMAL_REPLAY_VOLUME_PREFIX, CleanupProgress,
-                                docker_endpoint, is_full_container_id, is_stopped_container_state,
-                                parse_owned_container_inspect, parse_single_inspect, read_json_receipt,
+                                STOP_BOUND_SECONDS,
+                                classify_run_bind_source, docker_endpoint, is_full_container_id, is_stopped_container_state,
+                                parse_owned_container_inspect, parse_single_inspect, publish_bytes_exclusive,
+                                qualified_volume_mountpoint, read_json_receipt,
                                 supervised_lease_directory)
 
 FIXTURE_ROOT_PARENT = Path('/private/tmp')
@@ -41,17 +44,29 @@ def recorded_volume_identity(receipt, marker):
             raise ValueError('conflicting recorded volume identities')
         expected = identity
 
-    if expected is not None and (not isinstance(expected, dict) or any(
-        not isinstance(expected.get(field), str) or not expected[field].strip()
-        for field in VOLUME_METADATA_FIELDS
-    )):
-        raise ValueError('recorded volume identity is incomplete')
     return expected
 
 
-def inspect_stopped_containers(command, records, volume):
+def verify_live_volume(command, volume, expected, legacy):
+    """Check the current volume against the recorded identity before authorizing removal."""
+    if volume not in command('volume', 'ls', '--format', '{{.Name}}').splitlines():
+        return False
+    observed = parse_single_inspect(command('volume', 'inspect', volume))
+    if (observed['Name'] != volume or observed['Driver'] != 'local' or observed['Scope'] != 'local'
+            or observed.get('Options') not in [None, {}]):
+        raise ValueError('volume profile changed')
+    if legacy and (observed['CreatedAt'] != legacy['createdAt']
+                   or (observed.get('Labels') or {}).get('appsurface.issue888.legacy') != legacy['label']):
+        raise ValueError('legacy fixture volume identity changed')
+    if expected is None and not legacy:
+        raise ValueError('fixture volume identity was not recorded')
+    if expected is not None and any(observed.get(field) != expected[field] for field in VOLUME_METADATA_FIELDS):
+        raise ValueError('volume metadata changed')
+    return True
+
+
+def inspect_stopped_containers(command, records, volume, volume_mountpoint, require_volume_bind):
     """Return a complete stopped inventory before the caller can remove any containers."""
-    volume_data = Path('/var/lib/docker/volumes') / volume / '_data'
     observations = []
     for owner, data in records:
         container_ids = command('ps', '-aq', '--no-trunc', '--filter', f'label=appsurface.run={owner}').split()
@@ -74,9 +89,11 @@ def inspect_stopped_containers(command, records, volume):
                     if mount['Name'] != volume:
                         raise ValueError('foreign volume')
                 elif mount['Type'] == 'bind':
-                    source = Path(mount['Source'])
-                    if not source.is_relative_to(data) and source != volume_data:
+                    bind_source = classify_run_bind_source(mount.get('Source'), data, volume_mountpoint)
+                    if bind_source is None:
                         raise ValueError('foreign bind mount')
+                    if bind_source == 'volume':
+                        require_volume_bind()
                 else:
                     raise ValueError('unexpected mount')
             observations.append({'id': container_id, 'owner': owner, 'state': state['Status'], 'pid': 0})
@@ -97,6 +114,19 @@ def cleanup_locked_fixture(receipt, marker, command, require_lease, progress):
     root = Path(receipt['root'])
     volume = receipt['volume']
     legacy = receipt.get('legacyBootstrap')
+    expected = recorded_volume_identity(receipt, marker)
+    volume_mountpoint = qualified_volume_mountpoint(expected, volume) if expected is not None else None
+    if legacy and expected is None:
+        # Older bootstrap receipts recorded only the label and creation time.
+        volume_mountpoint = f'/var/lib/docker/volumes/{volume}/_data'
+    volume_bind_verified = False
+
+    def require_volume_bind():
+        nonlocal volume_bind_verified
+        if not volume_bind_verified:
+            if not verify_live_volume(command, volume, expected, legacy):
+                raise ValueError('volume-backed bind has no live volume')
+            volume_bind_verified = True
 
     def remove_private(path, action, **kwargs):
         progress.remove('remove-private-input', path.relative_to(root).as_posix(), action, path, **kwargs)
@@ -120,26 +150,14 @@ def cleanup_locked_fixture(receipt, marker, command, require_lease, progress):
 
     if legacy and command('ps', '-aq', '--no-trunc', '--filter', 'label=appsurface.issue888.legacy=' + legacy['label']):
         raise ValueError('legacy bootstrap still has a container')
-    observations = inspect_stopped_containers(command, records, volume)
+    observations = inspect_stopped_containers(command, records, volume, volume_mountpoint, require_volume_bind)
     for item in observations:
         progress.remove('remove-container', item['id'], command, 'rm', item['id'], receipt_entry=item)
 
     progress.step = {'operation': 'verify-volume', 'target': volume}
     if command('ps', '-aq', '--no-trunc', '--filter', 'volume=' + volume):
         raise ValueError('volume still attached')
-    if volume in command('volume', 'ls', '--format', '{{.Name}}').splitlines():
-        observed = parse_single_inspect(command('volume', 'inspect', volume))
-        if (observed['Name'] != volume or observed['Driver'] != 'local' or observed['Scope'] != 'local'
-                or observed.get('Options') not in [None, {}]):
-            raise ValueError('volume profile changed')
-        if legacy and (observed['CreatedAt'] != legacy['createdAt']
-                       or observed['Labels'].get('appsurface.issue888.legacy') != legacy['label']):
-            raise ValueError('legacy fixture volume identity changed')
-        expected = recorded_volume_identity(receipt, marker)
-        if expected is None and not legacy:
-            raise ValueError('fixture volume identity was not recorded')
-        if expected is not None and any(observed.get(field) != expected[field] for field in VOLUME_METADATA_FIELDS):
-            raise ValueError('volume metadata changed')
+    if verify_live_volume(command, volume, expected, legacy):
         progress.remove('remove-volume', volume, command, 'volume', 'rm', volume)
 
     for _, data in records:
@@ -174,6 +192,9 @@ def main():
     a=p.parse_args();os.umask(0o077)
     receipt = read_json_receipt(a.receipt)
     r = receipt.value
+    daemon = r.get('daemon')
+    if not isinstance(daemon, str) or not daemon.strip():
+        raise ValueError('fixture receipt has no confirmed Docker daemon identity')
     root = Path(r['root'])
     volume = r['volume']
     if (root.parent != FIXTURE_ROOT_PARENT or root.resolve() != root or root.is_symlink()
@@ -181,7 +202,8 @@ def main():
         raise ValueError('unqualified fixture root')
     legacy = r.get('legacyBootstrap')
     if legacy:
-        if (not r['passed'] or r.get('fixture') not in ('legacy', 'legacy-uid1000') or legacy['volume'] != volume
+        if (not isinstance(volume, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', volume)
+                or not r['passed'] or r.get('fixture') not in ('legacy', 'legacy-uid1000') or legacy['volume'] != volume
                 or not all(isinstance(legacy.get(field), str) and legacy[field].strip()
                            for field in ('createdAt', 'label'))
                 or not legacy['activeCleared'] or (root/'legacy-bootstrap/active.json').exists()):
@@ -190,7 +212,7 @@ def main():
           or len(volume.removeprefix(NORMAL_REPLAY_VOLUME_PREFIX)) != 32):
         raise ValueError('unqualified fixture volume')
     a.evidence.mkdir(parents=True,exist_ok=False)
-    started=time.monotonic();deadline=started+30
+    started=time.monotonic();deadline=started+STOP_BOUND_SECONDS
     docker=['docker','--host',docker_endpoint(a.docker_endpoint, r.get('dockerEndpoint'))]
     def command(*args):
         remaining=deadline-time.monotonic()
@@ -198,8 +220,9 @@ def main():
         c=subprocess.run([*docker,*args],capture_output=True,text=True,timeout=min(8,remaining))
         if c.returncode:raise RuntimeError('fixture inventory unavailable')
         return c.stdout.strip()
-    if command('info','--format','{{.ID}}')!=r['daemon']:raise ValueError('daemon changed')
-    lease_directory = supervised_lease_directory(root / 'leases', r['daemon'], volume)
+    if command('info', '--format', '{{.ID}}') != daemon:
+        raise ValueError('daemon changed')
+    lease_directory = supervised_lease_directory(root / 'leases', daemon, volume)
     lock = lease_directory / 'owner.lock'
     active = lease_directory / 'active.json'
 
@@ -241,9 +264,8 @@ def main():
     def write_receipt():
         result.update(cleanup_receipt_fields(progress))
         result['seconds'] = time.monotonic() - started
-        pending = a.evidence / 'receipt.json.pending'
-        pending.write_text(json.dumps(result, indent=2) + '\n')
-        pending.replace(a.evidence / 'receipt.json')
+        contents = (json.dumps(result, indent=2) + '\n').encode('utf-8')
+        publish_bytes_exclusive(a.evidence / 'receipt.json', contents)
 
     try:
         if held is not None:

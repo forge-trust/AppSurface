@@ -1,6 +1,6 @@
 # Keycloak identity readiness for local AppHosts
 
-[AppSurface #888](https://github.com/forge-trust/AppSurface/issues/888) follows the approved Approach B design. A finite Aspire-free worker verifies the managed identity configuration. The Aspire adapter owns the local lifecycle and uses the same protected client capture for the worker and the web app. The required seed owns application identities. The web app waits for seed completion and subsequent identity readback.
+[AppSurface #888](https://github.com/forge-trust/AppSurface/issues/888) follows the approved Approach B design. A finite Aspire-free worker verifies the managed identity configuration. The Aspire adapter owns the local lifecycle and uses the same protected client capture for the worker and the web app. The required seed owns application identities and completes before the adapter launches the web app. The adoption proof compares managed state after seeding and before releasing web startup.
 
 The November 15 lifecycle experiment found that the supported Aspire stop result could not establish that arbitrary host-project descendants had stopped. Andrew approved the package-supervised boundary for the seed and web workloads with the original 30-second stop bound and stop-before-clean requirement. The [supervised execution guide](../supervised-keycloak-execution.md) describes the resulting contract and its limits.
 
@@ -13,7 +13,7 @@ The November 15 lifecycle experiment found that the supported Aspire stop result
 | R3-3 | The recorded concerns were regenerated from the completed design review. The original verdict remains in the local feasibility archive. |
 | R3-4 | Run guarded recovery before graph construction, using the exact expected owner. A successful one-shot request clears its verified marker and exits with `workloads_started=false`. A stale or uncertain request fails closed. |
 | R3-5 | Capture the confidential-client credential once per run and deliver the same protected value to the worker and real web app. Verify custody with packaged components and real login. |
-| R3-6 | A privileged seed must respect the managed-field contract. The adapter verifies drift after seeding. Maintainer and consumer acceptance of this contract is required before API commitment. |
+| R3-6 | A privileged seed must respect the managed-field contract. The [adoption proof](../supervised-keycloak-execution.md#defaults-and-constraints) checks managed state after seeding through an independent read-only observer. Maintainer and consumer acceptance of the seed contract is required before API commitment. |
 | R3-7 | Apply `AllowedEnvironmentNames` during local registration. Preserve the default local policy and the refusal in Aspire Publish mode. |
 
 Andrew is the named AppSurface maintainer, Skoolit consumer maintainer, and release owner. Role identification and planning approval are recorded. Acceptance of the daemon-and-volume lease scope, local registration and legacy migration changes, and seed contract remains required before API commitment. Coordinated publication, published-package-only replay, and actual Skoolit adoption under #608 are separate gates.

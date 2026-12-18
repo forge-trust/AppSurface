@@ -1,11 +1,12 @@
 using System.Collections.Immutable;
+using System.Text.Json;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 
 // Test card: protects the public, non-secret immutable identity declaration and its canonical validation boundary.
 // fails_when: incomplete/default collections, unsupported values, ambiguous declarations, or widened limits are accepted.
-// seam: public Validate plus the intentionally exposed internal ToReconcileDesired mapping; no reflection or transport.
+// seam: public Validate and the serialized worker declaration; no reflection or transport.
 // no_claim: these tests do not prove Keycloak mutation, browser login, external-provider acceptance, or publication.
 public sealed class KeycloakDesiredConfigurationTests
 {
@@ -19,7 +20,7 @@ public sealed class KeycloakDesiredConfigurationTests
         var configuration = Valid();
 
         configuration.Validate();
-        var desired = configuration.ToReconcileDesired();
+        var desired = DecodeDeclaration(configuration);
 
         Assert.False(desired.Confidential);
         Assert.Equal(configuration.Realm, desired.Realm);
@@ -63,7 +64,7 @@ public sealed class KeycloakDesiredConfigurationTests
         };
 
         configuration.Validate();
-        var desired = configuration.ToReconcileDesired();
+        var desired = DecodeDeclaration(configuration);
 
         Assert.True(desired.Confidential);
         Assert.Equal(configuration.Realm, desired.Realm);
@@ -99,7 +100,7 @@ public sealed class KeycloakDesiredConfigurationTests
         };
 
         configuration.Validate();
-        var desired = configuration.ToReconcileDesired();
+        var desired = DecodeDeclaration(configuration);
 
         Assert.Equal(configuration.Authority.AbsoluteUri, desired.Authority);
         Assert.Equal(configuration.RedirectUris.Single().AbsoluteUri, Assert.Single(desired.RedirectUris));
@@ -128,11 +129,34 @@ public sealed class KeycloakDesiredConfigurationTests
     {
         var configuration = Valid() with { AllowPublicDowngrade = true };
 
-        var desired = configuration.ToReconcileDesired();
+        var desired = DecodeDeclaration(configuration);
 
         Assert.True(desired.AllowPublicDowngrade);
         Assert.False(desired.Confidential);
     }
+
+    [Fact]
+    public void SerializedDeclarationAcceptsTheExactByteLimitAndRejectsOneMoreByte()
+    {
+        var redirects = Enumerable.Range(0, 32).Select(index => new Uri($"http://localhost:5000/callback/{index}/"))
+            .ToImmutableArray();
+        var configuration = Valid() with { RedirectUris = redirects };
+        const int limit = KeycloakWorkerProtocol.MaximumSerializedRealmDeclarationBytes;
+        var remaining = limit - configuration.ValidateAndSerialize().Length;
+        var bytesPerRedirect = remaining / redirects.Length;
+        var extra = remaining % redirects.Length;
+        redirects = redirects.Select((uri, index) =>
+            new Uri(uri.AbsoluteUri + new string('a', bytesPerRedirect + (index < extra ? 1 : 0))))
+            .ToImmutableArray();
+        var exact = configuration with { RedirectUris = redirects };
+
+        Assert.Equal(limit, exact.ValidateAndSerialize().Length);
+        var oversized = exact with { RedirectUris = redirects.SetItem(0, new Uri(redirects[0].AbsoluteUri + "a")) };
+        Assert.Equal("configuration", Assert.Throws<ArgumentException>(oversized.Validate).ParamName);
+    }
+
+    private static RealmReconcileDesired DecodeDeclaration(KeycloakDesiredConfiguration configuration) =>
+        JsonSerializer.Deserialize<RealmReconcileDesired>(configuration.ValidateAndSerialize().Span)!;
 
     // protects: unknown enum values fail safely before reconciliation projection.
     // fails_when: an undefined numeric enum value is interpreted as either supported client mode.

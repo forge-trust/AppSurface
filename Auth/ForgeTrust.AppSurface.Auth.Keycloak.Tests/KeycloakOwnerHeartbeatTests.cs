@@ -336,17 +336,62 @@ public sealed class KeycloakOwnerHeartbeatTests
     public async Task PartialHeartbeatTimesOutAndEndsMonitoring()
     {
         var owner = Guid.NewGuid().ToString("N");
-        var (heartbeat, client, _) = await ConnectOwnerAsync(owner, TimeSpan.FromMilliseconds(600));
+        var timeout = TimeSpan.FromSeconds(30);
+        var clock = new ManualTimeProvider();
+        var (heartbeat, client, _) = await ConnectOwnerAsync(owner, timeout, clock);
         await using (heartbeat)
         using (client)
         {
+            var stream = client.GetStream();
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
+            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(stream));
 
-            var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None);
-            await client.GetStream().WriteAsync(Frame(owner).AsMemory(0, 4));
-            await monitoring.WaitAsync(TimeSpan.FromSeconds(3));
+            const int prefixLength = 4;
+            var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None, consumed =>
+            {
+                if (consumed == prefixLength)
+                    clock.ExpireNextTimer();
+            });
+            await stream.WriteAsync(Frame(owner).AsMemory(0, prefixLength));
+
+            await monitoring.WaitAsync(TestTimeout);
+            Assert.Equal(timeout.Ticks, clock.GetTimestamp());
+            Assert.Equal(0, await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(TestTimeout));
         }
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("failure")]
+    [InlineData("cancellation")]
+    public async Task AbandonedReadRetainsItsBufferUntilItSettles(string outcome)
+    {
+        var frame = new byte[] { 1, 2, 3, 4 };
+        var read = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var cleanup = KeycloakOwnerHeartbeat.ClearFrameAfterReadAsync(read.Task, frame);
+        Assert.False(cleanup.IsCompleted);
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, frame);
+
+        // A read that lost the wait race can still write into the buffer.
+        frame[3] = 5;
+        switch (outcome)
+        {
+            case "success":
+                read.SetResult(1);
+                break;
+            case "failure":
+                read.SetException(new IOException("fixture read failure"));
+                break;
+            case "cancellation":
+                read.SetCanceled();
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(outcome));
+        }
+
+        await cleanup;
+        Assert.All(frame, value => Assert.Equal((byte)0, value));
     }
 
     [Fact]
@@ -541,10 +586,12 @@ public sealed class KeycloakOwnerHeartbeatTests
 
     private static async Task<(KeycloakOwnerHeartbeat Heartbeat, TcpClient Client, int Port)> ConnectOwnerAsync(
         string owner,
-        TimeSpan timeout)
+        TimeSpan timeout,
+        TimeProvider? timeProvider = null)
     {
         using var listener = StartLoopbackListener(out var port);
-        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, owner, timeout, CancellationToken.None);
+        var accepting = KeycloakOwnerHeartbeat.AcceptAsync(listener, owner, timeout, CancellationToken.None,
+            timeProvider: timeProvider);
         var client = new TcpClient();
         try
         {
@@ -581,8 +628,22 @@ public sealed class KeycloakOwnerHeartbeatTests
     private sealed class ManualTimeProvider : TimeProvider
     {
         private long _ticks;
+        private int _expireNextTimer;
+
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Interlocked.Read(ref _ticks);
         internal void Advance(TimeSpan amount) => Interlocked.Add(ref _ticks, amount.Ticks);
+        internal void ExpireNextTimer() => Interlocked.Exchange(ref _expireNextTimer, 1);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            // Expire the pending read only after it registers its timer, so the test needs no scheduling delay.
+            if (Interlocked.Exchange(ref _expireNextTimer, 0) != 0)
+            {
+                Advance(dueTime);
+                dueTime = TimeSpan.Zero;
+            }
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
     }
 }

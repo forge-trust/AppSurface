@@ -107,29 +107,29 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
     }
 
     [Theory]
-    [InlineData("missing")]
-    [InlineData("owner-mismatch")]
-    [InlineData("launch-uncertain")]
-    [InlineData("missing-launch-uncertain")]
-    [InlineData("duplicate-launch-uncertain")]
-    [InlineData("owner-alive")]
-    [InlineData("owner-invalid-pid")]
-    [InlineData("owner-invalid-birth")]
-    [InlineData("owner-invalid-role")]
-    [InlineData("marker-invalid-json")]
-    [InlineData("missing-roster")]
-    [InlineData("incomplete-roster")]
-    [InlineData("anchor-without-fence")]
-    [InlineData("invalid-container-init-flag")]
-    [InlineData("invalid-container-server-flag")]
-    [InlineData("invalid-container-historical-user")]
-    [InlineData("null-container-mounts")]
-    [InlineData("null-container-ports")]
-    [InlineData("wrong-run-root")]
-    [InlineData("volume-missing")]
-    [InlineData("volume-unrecorded")]
-    [InlineData("staging-incomplete")]
-    public async Task RecoveryRejectsStaleOrUnsafeRecordsWithoutWorkloadsOrClear(string condition)
+    [InlineData("missing", "NoActiveMarker")]
+    [InlineData("owner-mismatch", "OwnerMismatch")]
+    [InlineData("launch-uncertain", "IneligibleMarker")]
+    [InlineData("missing-launch-uncertain", "MalformedMetadata")]
+    [InlineData("duplicate-launch-uncertain", "MalformedMetadata")]
+    [InlineData("owner-alive", "OwnerStillRunning")]
+    [InlineData("owner-invalid-pid", "IneligibleMarker")]
+    [InlineData("owner-invalid-birth", "IneligibleMarker")]
+    [InlineData("owner-invalid-role", "IneligibleMarker")]
+    [InlineData("marker-invalid-json", "MalformedMetadata")]
+    [InlineData("missing-roster", "IneligibleMarker")]
+    [InlineData("incomplete-roster", "IneligibleMarker")]
+    [InlineData("anchor-without-fence", "IneligibleMarker")]
+    [InlineData("invalid-container-init-flag", "IneligibleMarker")]
+    [InlineData("invalid-container-server-flag", "IneligibleMarker")]
+    [InlineData("invalid-container-historical-user", "IneligibleMarker")]
+    [InlineData("null-container-mounts", "IneligibleMarker")]
+    [InlineData("null-container-ports", "IneligibleMarker")]
+    [InlineData("wrong-run-root", "OwnerMismatch")]
+    [InlineData("volume-missing", "VolumeMissing")]
+    [InlineData("volume-unrecorded", "IneligibleMarker")]
+    [InlineData("staging-incomplete", "IneligibleMarker")]
+    public async Task RecoveryRejectsStaleOrUnsafeRecordsWithoutWorkloadsOrClear(string condition, string expectedReason)
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
 
@@ -213,12 +213,6 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 return Task.FromResult(args[0] == "info" ? daemon : string.Empty);
             });
 
-            var expectedReason = condition switch
-            {
-                "volume-missing" => "VolumeMissing",
-                "null-container-mounts" or "null-container-ports" => "IneligibleMarker",
-                _ => null
-            };
             await AssertRecoveryRejectedAsync(() =>
                 AppSurfaceKeycloakSupervisedRun.VerifyStoppedAndClearAsync(options, volume, owner, beforeClear: null, docker: docker),
                 expectedReason);
@@ -260,6 +254,8 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
     [InlineData("helper-final-exit-nonzero")]
     [InlineData("observer-empty-metadata")]
     [InlineData("observer-malformed-metadata")]
+    [InlineData("observer-missing-birth-nanoseconds")]
+    [InlineData("observer-duplicate-inode")]
     [InlineData("observer-absent-before-remove")]
     [InlineData("observer-remove-unacknowledged")]
     [InlineData("changed-volume-during-observation")]
@@ -293,10 +289,12 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
             var runPath = TestPathUtils.PathUnder(root, owner);
             Directory.CreateDirectory(runPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             using var process = Process.GetCurrentProcess();
-            var original = JsonSerializer.SerializeToUtf8Bytes(RecoveryMarkerFixture.Create(
+            var recordBytes = JsonSerializer.SerializeToUtf8Bytes(RecoveryMarkerFixture.Create(
                 owner, daemon, volume, runPath, process.Id,
                 process.StartTime.ToUniversalTime().Ticks - TimeSpan.TicksPerSecond,
                 mountpoint, new KeycloakVolumeIncarnation(1, 2, 3, 4, 5)));
+            // A fresh serialization loses this whitespace. Recovery must restore the bytes it read.
+            byte[] original = [.. " \n"u8, .. recordBytes, .. "\n "u8];
             string activeMarkerPath;
             using (var lease = SupervisedVolumeLease.Acquire(options.LeaseRoot, daemon, volume))
             {
@@ -392,6 +390,10 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                     case "logs":
                         if (variant == "observer-empty-metadata") return Task.FromResult("null");
                         if (variant == "observer-malformed-metadata") return Task.FromResult("{");
+                        if (variant == "observer-missing-birth-nanoseconds")
+                            return Task.FromResult("""{"DeviceMajor":1,"DeviceMinor":2,"Inode":3,"BirthSeconds":4}""");
+                        if (variant == "observer-duplicate-inode")
+                            return Task.FromResult("""{"DeviceMajor":1,"DeviceMinor":2,"Inode":3,"Inode":3,"BirthSeconds":4,"BirthNanoseconds":5}""");
                         if (variant == "observer-absent-before-remove") observedName = null;
                         return Task.FromResult(JsonSerializer.Serialize(new
                         {
@@ -441,7 +443,7 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 "changed-root" => "VolumeChanged",
                 "marker-changed-before-clear" => "MarkerChanged",
                 "observer-remove-unacknowledged" => "InventoryUnavailable",
-                "observer-malformed-metadata" => "MalformedMetadata",
+                "observer-malformed-metadata" or "observer-missing-birth-nanoseconds" or "observer-duplicate-inode" => "MalformedMetadata",
                 "helper-final-created" or "helper-final-exit-missing" or "helper-final-exit-nonzero" => "StoppedInventoryUnverified",
                 _ => "StoppedInventoryUnverified"
             });
@@ -455,7 +457,8 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 Assert.True(actions.IndexOf("wait") < actions.LastIndexOf("inspect"));
             }
             var observerFailedBeforeRemoval = variant is "observer-nonzero" or "observer-empty-metadata"
-                or "observer-malformed-metadata" or "observer-absent-before-remove" or "changed-volume-during-observation"
+                or "observer-malformed-metadata" or "observer-missing-birth-nanoseconds" or "observer-duplicate-inode"
+                or "observer-absent-before-remove" or "changed-volume-during-observation"
                 or "helper-final-created" or "helper-final-exit-missing" or "helper-final-exit-nonzero";
             if (observerFailedBeforeRemoval) Assert.DoesNotContain("rm", actions);
             else

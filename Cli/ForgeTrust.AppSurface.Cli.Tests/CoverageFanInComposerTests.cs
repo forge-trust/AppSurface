@@ -436,7 +436,7 @@ public sealed class CoverageFanInComposerTests
             (expectedProjects[1], 0, "completed", "produced"),
         ]));
 
-        CoverageFanInComposer.ValidatePrimaryTimings(document.RootElement, expectedProjects, "Release", "collector");
+        CoverageFanInEngine.ValidatePrimaryTimings(document.RootElement, expectedProjects, "Release", "collector");
     }
 
     [Theory]
@@ -507,7 +507,7 @@ public sealed class CoverageFanInComposerTests
             driver));
 
         Assert.Throws<InvalidDataException>(() =>
-            CoverageFanInComposer.ValidatePrimaryTimings(document.RootElement, expectedProjects, "Release", "collector"));
+            CoverageFanInEngine.ValidatePrimaryTimings(document.RootElement, expectedProjects, "Release", "collector"));
     }
 
     [Fact]
@@ -527,7 +527,13 @@ public sealed class CoverageFanInComposerTests
             """);
 
         Assert.Throws<InvalidDataException>(() =>
-            CoverageFanInComposer.ValidatePrimaryTimings(
+            CoverageFanInEngine.ValidatePrimaryTimings(
+                document.RootElement,
+                ["tests/A.Tests.csproj"],
+                "Release",
+                "collector"));
+        Assert.Throws<InvalidDataException>(() =>
+            CoverageFanInIndependentVerifier.VerifyPrimaryInventory(
                 document.RootElement,
                 ["tests/A.Tests.csproj"],
                 "Release",
@@ -580,7 +586,7 @@ public sealed class CoverageFanInComposerTests
         }
 
         Assert.Throws<InvalidDataException>(() =>
-            CoverageFanInComposer.ValidatePrimaryTimings(timings, expectedProjects, configuration, driver));
+            CoverageFanInEngine.ValidatePrimaryTimings(timings, expectedProjects, configuration, driver));
     }
 
     [Theory]
@@ -611,7 +617,7 @@ public sealed class CoverageFanInComposerTests
         if (current is System.Text.Json.Nodes.JsonArray) current[int.Parse(parts[^1])] = System.Text.Json.Nodes.JsonNode.Parse(jsonValue);
         else current[parts[^1]] = System.Text.Json.Nodes.JsonNode.Parse(jsonValue);
         using var document = JsonDocument.Parse(node.ToJsonString());
-        Assert.Throws<InvalidDataException>(() => CoverageFanInComposer.ValidatePrimaryTimings(
+        Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.ValidatePrimaryTimings(
             document.RootElement, expected, "Release", "collector"));
         Assert.Equal(["tests/A.Tests.csproj"], expected);
     }
@@ -627,7 +633,7 @@ public sealed class CoverageFanInComposerTests
         var node = System.Text.Json.Nodes.JsonNode.Parse(CreateTimings([("tests/A.Tests.csproj", 0, "completed", "produced")]))!.AsObject();
         node.Remove(field);
         using var document = JsonDocument.Parse(node.ToJsonString());
-        Assert.Throws<InvalidDataException>(() => CoverageFanInComposer.ValidatePrimaryTimings(
+        Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.ValidatePrimaryTimings(
             document.RootElement, ["tests/A.Tests.csproj"], "Release", "collector"));
     }
 

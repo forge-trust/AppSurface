@@ -31,6 +31,14 @@ collector_package=coverlet.collector
 qualified_collector_version=10.0.1
 fixture_accounting_scope_id=fixture-operation-budget-v1
 
+mutate_json() {
+  local path="$1"
+  local filter="$2"
+  local replacement="$path.mutated"
+  jq "$filter" "$path" > "$replacement"
+  mv "$replacement" "$path"
+}
+
 write_proof() {
   local output_path="$1"
   local operation="$2"
@@ -174,55 +182,46 @@ JSON
 
   case "$scenario" in
     missing-inventory-profile)
-      jq 'del(.reportProfileId)' "$root/native-inventory.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native-inventory.json"
+      mutate_json "$root/native-inventory.json" 'del(.reportProfileId)'
       ;;
     missing-inventory-collector)
-      jq 'del(.collector.version)' "$root/native-inventory.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native-inventory.json"
+      mutate_json "$root/native-inventory.json" 'del(.collector.version)'
       ;;
     missing-inventory-accounting-scope)
-      jq 'del(.accountingScopeId)' "$root/native-inventory.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native-inventory.json"
+      mutate_json "$root/native-inventory.json" 'del(.accountingScopeId)'
       ;;
     missing-inventory-accounting-limit)
-      jq 'del(.accountingLimits.maximumStagedFiles)' "$root/native-inventory.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native-inventory.json"
+      mutate_json "$root/native-inventory.json" 'del(.accountingLimits.maximumStagedFiles)'
       ;;
     invalid-inventory-accounting-limit)
-      jq '.accountingLimits.maximumStagedFiles = 1.5' "$root/native-inventory.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native-inventory.json"
+      mutate_json "$root/native-inventory.json" '.accountingLimits.maximumStagedFiles = 1.5'
       ;;
     extra-manifest)
       mkdir -p "$root/native captures/extra/capture"
       cp "$root/native captures/linux/capture/manifest.json" "$root/native captures/extra/capture/manifest.json"
       ;;
     unexpected-producer)
-      jq '.producerId = "unexpected /private/tmp/untrusted-producer"' "$root/native captures/linux/capture/manifest.json" > "$root/unexpected.json"
-      mv "$root/unexpected.json" "$root/native captures/linux/capture/manifest.json"
+      mutate_json "$root/native captures/linux/capture/manifest.json" \
+        '.producerId = "unexpected /private/tmp/untrusted-producer"'
       ;;
     wrong-manifest-filter)
-      jq '.filter = "FullyQualifiedName~NativeCoverageFixtureTests"' "$root/native captures/darwin-arm64-keycloak/capture/manifest.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/darwin-arm64-keycloak/capture/manifest.json"
+      mutate_json "$root/native captures/darwin-arm64-keycloak/capture/manifest.json" \
+        '.filter = "FullyQualifiedName~NativeCoverageFixtureTests"'
       ;;
     wrong-manifest-platform)
-      jq '.platform = "Darwin"' "$root/native captures/linux-arm64-keycloak/capture/manifest.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/linux-arm64-keycloak/capture/manifest.json"
+      mutate_json "$root/native captures/linux-arm64-keycloak/capture/manifest.json" '.platform = "Darwin"'
       ;;
     wrong-proof-run-id)
-      jq '.run.id = "999999999"' "$root/native captures/linux/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/linux/shadow-proof.json"
+      mutate_json "$root/native captures/linux/shadow-proof.json" '.run.id = "999999999"'
       ;;
     wrong-proof-collector-version)
-      jq '.collector.verifiedVersion = "99.0.0-fixture"' "$root/native captures/linux/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/linux/shadow-proof.json"
+      mutate_json "$root/native captures/linux/shadow-proof.json" '.collector.verifiedVersion = "99.0.0-fixture"'
       ;;
     swapped-darwin-proof)
       cp "$root/native captures/darwin-arm64-keycloak/shadow-proof.json" "$root/native captures/darwin/shadow-proof.json"
       ;;
     wrong-capture-binding-producer)
-      jq '.captureBinding.producerId = "darwin-arm64-keycloak"' "$root/native captures/darwin/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/darwin/shadow-proof.json"
+      mutate_json "$root/native captures/darwin/shadow-proof.json" '.captureBinding.producerId = "darwin-arm64-keycloak"'
       ;;
     changed-capture-manifest-bytes)
       printf '\n' >> "$root/native captures/linux-arm64-keycloak/capture/manifest.json"
@@ -231,53 +230,42 @@ JSON
       cp "$root/native captures/darwin-arm64-keycloak/darwin-rss.json" "$root/native captures/darwin/darwin-rss.json"
       ;;
     wrong-darwin-rss-producer)
-      jq '.captureBinding.producerId = "darwin"' "$root/native captures/darwin-arm64-keycloak/darwin-rss.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/darwin-arm64-keycloak/darwin-rss.json"
+      mutate_json "$root/native captures/darwin-arm64-keycloak/darwin-rss.json" '.captureBinding.producerId = "darwin"'
       ;;
     wrong-darwin-rss-manifest)
-      jq '.captureBinding.manifestSha256 = "0000000000000000000000000000000000000000000000000000000000000000"' \
-        "$root/native captures/darwin-arm64-keycloak/darwin-rss.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/darwin-arm64-keycloak/darwin-rss.json"
+      mutate_json "$root/native captures/darwin-arm64-keycloak/darwin-rss.json" \
+        '.captureBinding.manifestSha256 = "0000000000000000000000000000000000000000000000000000000000000000"'
       ;;
     wrong-fanin-proof-profile)
-      jq '.reportProfileId = "coverlet-collector-cobertura-v1"' "$root/fanin proof/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/fanin proof/shadow-proof.json"
+      mutate_json "$root/fanin proof/shadow-proof.json" '.reportProfileId = "coverlet-collector-cobertura-v1"'
       ;;
     accepted-rephrased-accounting-scope)
-      jq '.accounting.scope = "Counts streams, distinct Git blobs, retained inputs, and staged publication."' \
-        "$root/native captures/linux-arm64-keycloak/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/linux-arm64-keycloak/shadow-proof.json"
+      mutate_json "$root/native captures/linux-arm64-keycloak/shadow-proof.json" \
+        '.accounting.scope = "Counts streams, distinct Git blobs, retained inputs, and staged publication."'
       ;;
     missing-fanin-accounting-scope-id)
-      jq 'del(.accounting.scopeId)' "$root/fanin proof/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/fanin proof/shadow-proof.json"
+      mutate_json "$root/fanin proof/shadow-proof.json" 'del(.accounting.scopeId)'
       ;;
     wrong-native-accounting-scope-id)
-      jq '.accounting.scopeId = "unrecognized-scope"' "$root/native captures/linux-arm64-keycloak/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/linux-arm64-keycloak/shadow-proof.json"
+      mutate_json "$root/native captures/linux-arm64-keycloak/shadow-proof.json" \
+        '.accounting.scopeId = "unrecognized-scope"'
       ;;
     accepted-accounting-at-limits)
-      jq '.accounting.maximumAdmittedRecords = 4000000 | .accounting.maximumStagedFiles = 10000' \
-        "$root/fanin proof/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/fanin proof/shadow-proof.json"
+      mutate_json "$root/fanin proof/shadow-proof.json" \
+        '.accounting.maximumAdmittedRecords = 4000000 | .accounting.maximumStagedFiles = 10000'
       ;;
     accounting-record-limit)
-      jq '.accounting.maximumAdmittedRecords = 4000001' "$root/native captures/linux/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/linux/shadow-proof.json"
+      mutate_json "$root/native captures/linux/shadow-proof.json" '.accounting.maximumAdmittedRecords = 4000001'
       ;;
     accounting-staged-file-limit)
-      jq '.accounting.maximumStagedFiles = 10001' "$root/fanin proof/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/fanin proof/shadow-proof.json"
+      mutate_json "$root/fanin proof/shadow-proof.json" '.accounting.maximumStagedFiles = 10001'
       ;;
     accounting-planned-limit)
-      jq '.accountingLimits.maximumStagedFiles = 1000' "$root/native-inventory.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native-inventory.json"
-      jq '.accounting.maximumStagedFiles = 1001' "$root/fanin proof/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/fanin proof/shadow-proof.json"
+      mutate_json "$root/native-inventory.json" '.accountingLimits.maximumStagedFiles = 1000'
+      mutate_json "$root/fanin proof/shadow-proof.json" '.accounting.maximumStagedFiles = 1001'
       ;;
     arm64-process-architecture)
-      jq '.host.processArchitecture = "X64"' "$root/native captures/linux-arm64-keycloak/shadow-proof.json" > "$root/mutated.json"
-      mv "$root/mutated.json" "$root/native captures/linux-arm64-keycloak/shadow-proof.json"
+      mutate_json "$root/native captures/linux-arm64-keycloak/shadow-proof.json" '.host.processArchitecture = "X64"'
       ;;
     missing-native-proof)
       ;;
@@ -336,110 +324,42 @@ assert_rejected() {
   printf 'PASS rejected: %s\n' "$scenario"
 }
 
-expected_rejection_diagnostic() {
-  case "$1" in
-    missing-inventory-profile)
-      printf '%s' 'Native producer inventory is missing a valid v3 report profile.'
-      ;;
-    missing-inventory-collector)
-      printf '%s' 'Native producer inventory is missing a valid v3 collector pin.'
-      ;;
-    missing-inventory-accounting-scope)
-      printf '%s' 'Native producer inventory is missing a valid v3 accounting scope ID.'
-      ;;
-    missing-inventory-accounting-limit|invalid-inventory-accounting-limit)
-      printf '%s' 'Native producer inventory is missing valid v3 accounting limits.'
-      ;;
-    extra-manifest)
-      printf '%s' 'Native capture manifest count does not match inventory cardinality.'
-      ;;
-    unexpected-producer)
-      printf '%s' 'Native producer set does not match the inventory.'
-      ;;
-    wrong-manifest-profile)
-      printf '%s' "Native producer 'linux': v3 capture manifest validation failed."
-      ;;
-    wrong-manifest-filter)
-      printf '%s' "Native producer 'darwin-arm64-keycloak': v3 capture manifest validation failed."
-      ;;
-    wrong-manifest-platform)
-      printf '%s' "Native producer 'linux-arm64-keycloak': v3 capture manifest validation failed."
-      ;;
-    wrong-proof-run-id|wrong-proof-collector-version)
-      printf '%s' "Native producer 'linux': v3 native proof identity/completion validation failed."
-      ;;
-    swapped-darwin-proof|wrong-capture-binding-producer)
-      printf '%s' "Native producer 'darwin': Native proof capture binding does not match the producer and manifest."
-      ;;
-    changed-capture-manifest-bytes)
-      printf '%s' "Native producer 'linux-arm64-keycloak': Native proof capture binding does not match the producer and manifest."
-      ;;
-    missing-fanin-accounting-scope-id|accounting-staged-file-limit|accounting-planned-limit)
-      printf '%s' 'v3 fanin proof accounting validation failed.'
-      ;;
-    wrong-native-accounting-scope-id)
-      printf '%s' "Native producer 'linux-arm64-keycloak': v3 native proof accounting validation failed."
-      ;;
-    accounting-record-limit)
-      printf '%s' "Native producer 'linux': v3 native proof accounting validation failed."
-      ;;
-    arm64-process-architecture)
-      printf '%s' "Native producer 'linux-arm64-keycloak': Native proof architecture does not match the inventory."
-      ;;
-    missing-native-proof)
-      printf '%s' "Native producer 'linux': Required v3 native proof is missing."
-      ;;
-    missing-darwin-rss|swapped-darwin-rss)
-      printf '%s' "Native producer 'darwin': Darwin native RSS evidence is missing, invalid, or does not match the capture."
-      ;;
-    wrong-darwin-rss-producer|wrong-darwin-rss-manifest)
-      printf '%s' "Native producer 'darwin-arm64-keycloak': Darwin native RSS evidence is missing, invalid, or does not match the capture."
-      ;;
-    wrong-fanin-operation|wrong-fanin-proof-profile)
-      printf '%s' 'v3 fanin proof identity/completion validation failed.'
-      ;;
-    *)
-      echo "No expected diagnostic is defined for fixture '$1'." >&2
-      return 1
-      ;;
-  esac
-}
-
 for scenario in accepted-baseline accepted-arm64 accepted-alternate-collector-pin \
   accepted-rephrased-accounting-scope accepted-accounting-at-limits; do
   fixture="$(make_fixture "$scenario")"
   assert_accepted "$scenario" "$fixture"
 done
 
-for scenario in \
-  missing-inventory-profile \
-  missing-inventory-collector \
-  missing-inventory-accounting-scope \
-  missing-inventory-accounting-limit \
-  invalid-inventory-accounting-limit \
-  extra-manifest \
-  unexpected-producer \
-  wrong-manifest-profile \
-  wrong-manifest-filter \
-  wrong-manifest-platform \
-  wrong-proof-run-id \
-  wrong-proof-collector-version \
-  swapped-darwin-proof \
-  wrong-capture-binding-producer \
-  changed-capture-manifest-bytes \
-  swapped-darwin-rss \
-  wrong-darwin-rss-producer \
-  wrong-darwin-rss-manifest \
-  wrong-fanin-proof-profile \
-  missing-fanin-accounting-scope-id \
-  wrong-native-accounting-scope-id \
-  accounting-record-limit \
-  accounting-staged-file-limit \
-  accounting-planned-limit \
-  arm64-process-architecture \
-  missing-native-proof \
-  missing-darwin-rss \
-  wrong-fanin-operation; do
+while IFS='|' read -r scenario expected_diagnostic; do
   fixture="$(make_fixture "$scenario")"
-  assert_rejected "$scenario" "$fixture" "$(expected_rejection_diagnostic "$scenario")"
-done
+  assert_rejected "$scenario" "$fixture" "$expected_diagnostic"
+done <<'REJECTIONS'
+missing-inventory-profile|Native producer inventory is missing a valid v3 report profile.
+missing-inventory-collector|Native producer inventory is missing a valid v3 collector pin.
+missing-inventory-accounting-scope|Native producer inventory is missing a valid v3 accounting scope ID.
+missing-inventory-accounting-limit|Native producer inventory is missing valid v3 accounting limits.
+invalid-inventory-accounting-limit|Native producer inventory is missing valid v3 accounting limits.
+extra-manifest|Native capture manifest count does not match inventory cardinality.
+unexpected-producer|Native producer set does not match the inventory.
+wrong-manifest-profile|Native producer 'linux': v3 capture manifest validation failed.
+wrong-manifest-filter|Native producer 'darwin-arm64-keycloak': v3 capture manifest validation failed.
+wrong-manifest-platform|Native producer 'linux-arm64-keycloak': v3 capture manifest validation failed.
+wrong-proof-run-id|Native producer 'linux': v3 native proof identity/completion validation failed.
+wrong-proof-collector-version|Native producer 'linux': v3 native proof identity/completion validation failed.
+swapped-darwin-proof|Native producer 'darwin': Native proof capture binding does not match the producer and manifest.
+wrong-capture-binding-producer|Native producer 'darwin': Native proof capture binding does not match the producer and manifest.
+changed-capture-manifest-bytes|Native producer 'linux-arm64-keycloak': Native proof capture binding does not match the producer and manifest.
+swapped-darwin-rss|Native producer 'darwin': Darwin native RSS evidence is missing, invalid, or does not match the capture.
+wrong-darwin-rss-producer|Native producer 'darwin-arm64-keycloak': Darwin native RSS evidence is missing, invalid, or does not match the capture.
+wrong-darwin-rss-manifest|Native producer 'darwin-arm64-keycloak': Darwin native RSS evidence is missing, invalid, or does not match the capture.
+wrong-fanin-proof-profile|v3 fanin proof identity/completion validation failed.
+missing-fanin-accounting-scope-id|v3 fanin proof accounting validation failed.
+wrong-native-accounting-scope-id|Native producer 'linux-arm64-keycloak': v3 native proof accounting validation failed.
+accounting-record-limit|Native producer 'linux': v3 native proof accounting validation failed.
+accounting-staged-file-limit|v3 fanin proof accounting validation failed.
+accounting-planned-limit|v3 fanin proof accounting validation failed.
+arm64-process-architecture|Native producer 'linux-arm64-keycloak': Native proof architecture does not match the inventory.
+missing-native-proof|Native producer 'linux': Required v3 native proof is missing.
+missing-darwin-rss|Native producer 'darwin': Darwin native RSS evidence is missing, invalid, or does not match the capture.
+wrong-fanin-operation|v3 fanin proof identity/completion validation failed.
+REJECTIONS

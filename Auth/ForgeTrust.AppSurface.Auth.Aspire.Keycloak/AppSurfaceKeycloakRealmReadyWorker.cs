@@ -38,21 +38,9 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
             throw AppSurfaceKeycloakException.WorkerUnavailable();
         }
 
-        var packageRootDirectory = new DirectoryInfo(assemblyDirectory);
-        packageRootDirectory = packageRootDirectory.Parent ?? packageRootDirectory;
-        packageRootDirectory = packageRootDirectory.Parent ?? packageRootDirectory;
-        var packageRoot = packageRootDirectory.FullName;
-        var packageWorkerDirectory = PathUtils.PathUnder(packageRoot, WorkerPackageDirectory);
-        var packageWorker = FindPayload(packageWorkerDirectory);
-        if (packageWorker is not null)
+        if ((FindConsumerOutputPayload(assemblyDirectory) ?? FindPackagePayload(assemblyDirectory)) is { } dedicatedWorker)
         {
-            return packageWorker;
-        }
-
-        var consumerOutputWorker = FindConsumerOutputPayload(assemblyDirectory);
-        if (consumerOutputWorker is not null)
-        {
-            return consumerOutputWorker;
+            return dedicatedWorker;
         }
 
         if (allowFlatOutput && FindPayload(assemblyDirectory) is { } projectReferenceWorker)
@@ -103,6 +91,16 @@ internal static partial class AppSurfaceKeycloakRealmReadyWorker
             throw AppSurfaceKeycloakException.WorkerUnavailable();
 
         return ResolveBundled(executableDirectory);
+    }
+
+    /// <summary>Finds the packaged worker for an adapter loaded from its shipped lib/framework directory.</summary>
+    private static AppSurfaceKeycloakRealmReadyWorkerPayload? FindPackagePayload(string directory)
+    {
+        var framework = new DirectoryInfo(directory);
+        if (framework.Name != AdapterTargetFramework || framework.Parent is not { Name: "lib", Parent: { } root })
+            return null;
+
+        return FindPayload(PathUtils.PathUnder(root.FullName, WorkerPackageDirectory));
     }
 
     private static AppSurfaceKeycloakRealmReadyWorkerPayload? FindConsumerOutputPayload(string directory) =>

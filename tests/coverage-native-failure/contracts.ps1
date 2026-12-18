@@ -7,6 +7,8 @@ $coreProject = 'Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/ForgeTrust.AppSur
 $adapterNamespace = 'Fixture.Keycloak.Adapter.Tests'
 $coreNamespace = 'ForgeTrust.AppSurface.Auth.Keycloak.Tests'
 $inventory = @{
+    projectExecutionStatuses = @('pending', 'running', 'completed', 'terminated', 'skipped-after-terminal')
+    terminatedProjectExecutionStatus = 'terminated'
     producers = @(
         @{ id = 'darwin'; keycloak = $false; testProjects = @($project) }
         @{ id = 'darwin-arm64-keycloak'; keycloak = $true; testProjects = @($project, $coreProject) }
@@ -56,6 +58,12 @@ try {
         Set-Content -LiteralPath $timings
     foreach ($producer in @('darwin-arm64-keycloak', 'linux-arm64-keycloak')) {
         Assert-Summary $producer 'completed' 17
+    }
+
+    foreach ($status in @('pending', 'running', 'skipped-after-terminal')) {
+        @{ projects = @(@{ project = $project; executionStatus = $status; exitCode = $null }) } |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $timings
+        Assert-Summary 'linux-arm64-keycloak' $status $null
     }
 
     $junit = 'junit-coverage-1-ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests-0123abcd.xml'
@@ -206,6 +214,41 @@ try {
         producers = $inventory.producers
         keycloakFailureSummaryNamespaces = @{ $project = @('Fixture.*') }
     } 'has an invalid failure-summary namespace'
+
+    $statusError = 'invalid execution status declaration'
+    foreach ($invalidCase in @(
+        @{ statuses = $null }
+        @{ statuses = 'completed' }
+        @{ statuses = @() }
+        @{ statuses = @('completed', 'completed') }
+        @{ statuses = @('Completed') }
+        @{ statuses = @('bad status') }
+        @{ statuses = @(42) }
+    )) {
+        $invalidInventory = $inventoryJson | ConvertFrom-Json -AsHashtable
+        $invalidInventory.projectExecutionStatuses = $invalidCase.statuses
+        Assert-InventoryRejected 'linux-arm64-keycloak' $invalidInventory $statusError
+    }
+    $invalidInventory = $inventoryJson | ConvertFrom-Json -AsHashtable
+    $invalidInventory.terminatedProjectExecutionStatus = 'unknown'
+    Assert-InventoryRejected 'linux-arm64-keycloak' $invalidInventory $statusError
+
+    # A changed trusted inventory governs both the allowlist and terminated selection.
+    $alternateInventory = $inventoryJson | ConvertFrom-Json -AsHashtable
+    $alternateInventory.projectExecutionStatuses = @('pending', 'running', 'completed', 'aborted', 'skipped-after-terminal', 'extra')
+    $alternateInventory.terminatedProjectExecutionStatus = 'aborted'
+    $inventoryJson = $alternateInventory | ConvertTo-Json -Compress -Depth 5
+    @{ projects = @(
+        @{ project = $project; executionStatus = 'completed'; exitCode = 0 }
+        @{ project = $coreProject; executionStatus = 'aborted'; exitCode = $null }
+    ) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $timings
+    Assert-Summary 'darwin-arm64-keycloak' 'aborted' $null -expectedProject $coreProject
+    @{ projects = @(@{ project = $project; executionStatus = 'extra'; exitCode = $null }) } |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $timings
+    Assert-Summary 'linux-arm64-keycloak' 'extra' $null
+    @{ projects = @(@{ project = $project; executionStatus = 'terminated'; exitCode = $null }) } |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $timings
+    Assert-Summary 'linux-arm64-keycloak' 'unavailable' $null
 
     Write-Output 'Passed Keycloak native failure summary checks.'
 } finally {

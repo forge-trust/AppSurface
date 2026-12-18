@@ -36,6 +36,7 @@ class CleanupEvidenceReservationTests(unittest.TestCase):
             receipt.write_text(json.dumps({
                 "root": str(root),
                 "volume": "appsurface-issue888-normal-" + "0" * 32,
+                "daemon": "fixture-daemon",
             }))
             evidence = root / "occupied-evidence"
             evidence.mkdir()
@@ -77,7 +78,7 @@ class CleanupEvidenceReservationTests(unittest.TestCase):
                     return CompletedProcess(args, 0, "fixture-daemon", "")
                 if args[3] == "ps" or args[3:5] == ["volume", "ls"]:
                     return CompletedProcess(args, 0, "", "")
-                self.fail(f"unexpected fixture command: {args[3:]}")
+                raise AssertionError(f"unexpected fixture command: {args[3:]}")
 
             argv = ["cleanup-stopped-normal.py", "--receipt", str(receipt), "--evidence", str(evidence)]
             with patch("sys.argv", argv), patch.object(self.cleanup.os, "umask"), \
@@ -150,7 +151,7 @@ class CleanupLeaseTests(unittest.TestCase):
             self.removals.append(command)
             output = ""
         else:
-            self.fail(f"unexpected fixture command: {command}")
+            raise AssertionError(f"unexpected fixture command: {command}")
         return CompletedProcess(args, 0, output, "")
 
     def run_cleanup(self, docker=None):
@@ -159,6 +160,37 @@ class CleanupLeaseTests(unittest.TestCase):
                 patch.object(self.cleanup, "FIXTURE_ROOT_PARENT", self.root.parent), \
                 patch.object(self.cleanup.subprocess, "run", side_effect=docker or self.docker):
             self.cleanup.main()
+
+    def test_receipt_published_after_reservation_is_preserved(self):
+        published = self.evidence / "receipt.json"
+        original = b'{"passed":false,"fixture":"existing"}'
+
+        def inventory(args, **kwargs):
+            if args[3] == "info":
+                published.write_bytes(original)
+            if args[3:5] == ["volume", "ls"]:
+                return CompletedProcess(args, 0, "", "")
+            return self.docker(args, **kwargs)
+
+        with self.assertRaises(FileExistsError):
+            self.run_cleanup(inventory)
+
+        self.assertEqual(original, published.read_bytes())
+        self.assertEqual([published], list(self.evidence.iterdir()))
+        self.assertEqual([], self.removals)
+
+    def test_recorded_daemon_must_match_live_daemon_before_cleanup(self):
+        commands = []
+
+        def inventory(args, **_kwargs):
+            commands.append(args[3:])
+            return CompletedProcess(args, 0, "different-daemon", "")
+
+        with self.assertRaisesRegex(ValueError, "daemon changed"):
+            self.run_cleanup(inventory)
+
+        self.assertEqual([["info", "--format", "{{.ID}}"]], commands)
+        self.assertEqual([], self.removals)
 
     def test_marker_published_before_lease_acquisition_blocks_removal(self):
         marker_bytes = json.dumps({"OwnerProcess": {"Pid": os.getpid()}}).encode()
@@ -465,6 +497,60 @@ class CleanupLeaseTests(unittest.TestCase):
 
         self.assertEqual([], self.removals)
         self.assertFalse((self.evidence / "receipt.json").exists())
+
+    def bind_inventory(self, source, *, volume_present=True, replace_on_recheck=False):
+        owner = "2" * 32
+        run = self.root / owner
+        run.mkdir()
+        case = self.root / "case"
+        case.mkdir()
+        (case / "registration.json").write_text(json.dumps({"OwnerId": owner, "RunDirectory": str(run)}))
+        inspections = 0
+
+        def inventory(args, **kwargs):
+            nonlocal inspections
+            command = args[3:]
+            if command == ["ps", "-aq", "--no-trunc", "--filter", f"label=appsurface.run={owner}"]:
+                return CompletedProcess(args, 0, self.FIRST_CONTAINER_ID, "")
+            if command[0] == "inspect":
+                details = {
+                    "Id": self.FIRST_CONTAINER_ID,
+                    "Name": f"/appsurface-owned-{owner}-worker",
+                    "Config": {"Labels": {"appsurface.run": owner}},
+                    "State": {"Running": False, "Paused": False, "Restarting": False, "Pid": 0, "Status": "exited"},
+                    "HostConfig": {"Privileged": False, "RestartPolicy": {"Name": "no"}},
+                    "Mounts": [{"Type": "bind", "Source": source}],
+                }
+                return CompletedProcess(args, 0, json.dumps([details]), "")
+            if command[:2] == ["volume", "ls"] and not volume_present:
+                return CompletedProcess(args, 0, "", "")
+            if command[:2] == ["volume", "inspect"]:
+                inspections += 1
+                if replace_on_recheck and inspections > 1:
+                    self.inspected_volume["CreatedAt"] = "replacement"
+            return self.docker(args, **kwargs)
+
+        return inventory
+
+    def test_matching_nondefault_volume_bind_is_verified_before_removal(self):
+        self.run_cleanup(self.bind_inventory(self.identity["Mountpoint"]))
+
+        self.assertEqual([["rm", self.FIRST_CONTAINER_ID], ["volume", "rm", self.volume]], self.removals)
+
+    def test_differing_volume_bind_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "foreign bind mount"):
+            self.run_cleanup(self.bind_inventory(f"/var/lib/docker/volumes/{self.volume}/_data"))
+        self.assertEqual([], self.removals)
+
+    def test_absent_volume_cannot_authorize_external_bind(self):
+        with self.assertRaisesRegex(ValueError, "volume-backed bind has no live volume"):
+            self.run_cleanup(self.bind_inventory(self.identity["Mountpoint"], volume_present=False))
+        self.assertEqual([], self.removals)
+
+    def test_volume_identity_is_rechecked_before_volume_removal(self):
+        with self.assertRaisesRegex(ValueError, "volume metadata changed"):
+            self.run_cleanup(self.bind_inventory(self.identity["Mountpoint"], replace_on_recheck=True))
+        self.assertEqual([["rm", self.FIRST_CONTAINER_ID]], self.removals)
 
     def test_retains_volume_without_a_recorded_identity(self):
         self.write_receipt([{"preclean": None}])

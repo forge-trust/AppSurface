@@ -1,7 +1,6 @@
 """Prime one exact generated-name fixture volume using the historical realm import."""
 
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -9,8 +8,10 @@ import subprocess
 import time
 
 from replay_environment import FIXTURE_SDK_IMAGE as RUNTIME_IMAGE
-from replay_environment import (commit_active_marker_clear, is_stopped_container_state,
-                                is_stopped_process_census, keycloak_fixture_image, parse_single_inspect)
+from replay_environment import (STOP_BOUND_SECONDS, commit_active_marker_clear, is_stopped_container_state,
+                                is_stopped_process_census, keycloak_fixture_image, parse_single_inspect,
+                                publish_active_marker, require_active_marker, stop_deadline_expired,
+                                stop_time_remaining)
 from worker_payload import WORKER_DLL, WORKER_OUTPUT_DIRECTORY
 
 KEYCLOAK_IMAGE = keycloak_fixture_image(tagged=False)
@@ -34,9 +35,8 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
 
     def cli(*args, expected=0, seconds=8):
         if deadline is not None:
-            seconds = min(seconds, deadline - time.monotonic())
-            if seconds <= 0:
-                raise TimeoutError('legacy bootstrap stopped verification exceeded 30 seconds')
+            seconds = stop_time_remaining(
+                deadline, maximum=seconds, message='legacy bootstrap stopped verification exceeded 30 seconds')
         process = subprocess.run([*docker, *args], capture_output=True, text=True, timeout=seconds)
         if process.returncode != expected:
             raise RuntimeError('legacy bootstrap Docker operation failed: ' + args[0])
@@ -62,14 +62,7 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
 
     def save():
         nonlocal marker_bytes_snapshot
-        temporary = marker.with_suffix('.tmp')
-        marker_bytes = json.dumps(marker_record()).encode('utf-8')
-        with temporary.open('wb') as file:
-            file.write(marker_bytes)
-            file.flush()
-            os.fsync(file.fileno())
-        temporary.replace(marker)
-        marker_bytes_snapshot = marker_bytes
+        marker_bytes_snapshot = publish_active_marker(marker, marker_record(), previous_bytes=marker_bytes_snapshot)
 
     def create(role, image, arguments, command):
         name = 'appsurface-legacy-' + volume_label + '-' + role
@@ -152,7 +145,7 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
                     raise IOError('historical Keycloak did not create the database as UID 1000')
         finally:
             stop_started = time.monotonic()
-            deadline = stop_started + 30
+            deadline = stop_started + STOP_BOUND_SECONDS
             stopped = []
             for container in reversed(containers):
                 identifier = container['id']
@@ -170,18 +163,27 @@ def prime(docker, root, closure, volume, volume_label, import_path, port, admin_
                 raise IOError('legacy inputs or active marker changed before stopped observation')
             expected_marker = marker_record()
             expected_marker_bytes = marker_bytes_snapshot
-            if (expected_marker_bytes is None
-                    or json.loads(expected_marker_bytes) != expected_marker
-                    or marker.read_bytes() != expected_marker_bytes):
-                raise IOError('legacy active marker no longer matches its owner and resources')
+            if expected_marker_bytes is None:
+                raise RuntimeError('active record was not published')
+
+            def require_cleanup_marker():
+                require_active_marker(marker, expected_marker, expected_bytes=expected_marker_bytes)
+                if stop_deadline_expired(deadline):
+                    raise TimeoutError('legacy bootstrap cleanup deadline')
+
             for item in stopped:
+                require_cleanup_marker()
                 cli('rm', item['id'])
             if historical_uid:
+                require_cleanup_marker()
                 private.chmod(0o700)
                 import_path.parent.chmod(0o700)
             for path in private.iterdir():
+                require_cleanup_marker()
                 path.unlink()
+            require_cleanup_marker()
             private.rmdir()
+            require_cleanup_marker()
             import_path.unlink()
             completed = commit_active_marker_clear(
                 marker, expected_marker, deadline, expected_bytes=expected_marker_bytes)

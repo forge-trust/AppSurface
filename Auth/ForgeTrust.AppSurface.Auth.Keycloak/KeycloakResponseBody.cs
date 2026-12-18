@@ -17,12 +17,25 @@ internal static class KeycloakResponseBody
     /// </param>
     /// <param name="cancellationToken">Cancellation for opening and reading the response stream.</param>
     /// <returns>
-    /// The decoded body or prefix, or null if the declared length exceeds the budget or a complete read detects overflow.
+    /// The decoded body or prefix, or null if a complete read exceeds the budget, including by declared length.
     /// </returns>
     internal static async Task<string?> ReadAsync(HttpContent content, int maxBytes, bool requireComplete,
         CancellationToken cancellationToken)
     {
-        if (content.Headers.ContentLength > maxBytes)
+        var bytes = await ReadBytesAsync(content, maxBytes, requireComplete, cancellationToken).ConfigureAwait(false);
+        return bytes is null ? null : Encoding.UTF8.GetString(bytes.Value.Span);
+    }
+
+    /// <summary>Reads bounded response bytes for callers that must validate the original encoding.</summary>
+    /// <param name="content">The content of a response requested with header-only completion.</param>
+    /// <param name="maxBytes">The maximum number of bytes to retain.</param>
+    /// <param name="requireComplete">Whether to reject overflow instead of returning a prefix.</param>
+    /// <param name="cancellationToken">Cancellation for opening and reading the response stream.</param>
+    /// <returns>The bytes or prefix, or null if a complete read exceeds the budget.</returns>
+    internal static async Task<ReadOnlyMemory<byte>?> ReadBytesAsync(HttpContent content, int maxBytes, bool requireComplete,
+        CancellationToken cancellationToken)
+    {
+        if (requireComplete && content.Headers.ContentLength > maxBytes)
             return null;
 
         await using var input = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -41,6 +54,6 @@ internal static class KeycloakResponseBody
             body.Write(buffer, 0, count);
         }
 
-        return Encoding.UTF8.GetString(body.GetBuffer(), 0, (int)body.Length);
+        return body.GetBuffer().AsMemory(0, (int)body.Length);
     }
 }

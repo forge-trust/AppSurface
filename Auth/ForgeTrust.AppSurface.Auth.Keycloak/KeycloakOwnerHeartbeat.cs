@@ -24,14 +24,16 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
     private readonly NetworkStream _stream;
     private readonly byte[] _expectedFrame;
     private readonly TimeSpan _operationTimeout;
+    private readonly TimeProvider _clock;
     private int _state;
 
-    private KeycloakOwnerHeartbeat(TcpClient client, byte[] expectedFrame, TimeSpan operationTimeout)
+    private KeycloakOwnerHeartbeat(TcpClient client, byte[] expectedFrame, TimeSpan operationTimeout, TimeProvider clock)
     {
         _client = client;
         _stream = client.GetStream();
         _expectedFrame = expectedFrame;
         _operationTimeout = operationTimeout;
+        _clock = clock;
     }
 
     /// <summary>Accepts one owner connection and validates its first fixed-size heartbeat frame.</summary>
@@ -39,7 +41,7 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
     /// <param name="expectedOwner">The expected owner identifier in GUID <c>N</c> format.</param>
     /// <param name="cancellationToken">Cancels the accept or first-frame read.</param>
     /// <param name="listenerReady">Optional nonsecret readiness publication invoked only after the listener has bound.</param>
-    /// <param name="timeProvider">Optional monotonic clock for deterministic protocol tests.</param>
+    /// <param name="timeProvider">Optional clock for elapsed time and timers throughout the accepted connection.</param>
     /// <param name="frameReadProgress">Optional test signal reporting the number of frame bytes consumed.</param>
     /// <returns>A heartbeat tied to the accepted connection.</returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="port"/> is outside the supported range.</exception>
@@ -63,7 +65,7 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
     /// <param name="operationTimeout">The test deadline used for the initial accept and first frame and later operations.</param>
     /// <param name="cancellationToken">Cancels the accept or first-frame read.</param>
     /// <param name="listenerReady">Optional nonsecret readiness publication invoked only after the listener has bound.</param>
-    /// <param name="timeProvider">Optional monotonic clock for deterministic protocol tests.</param>
+    /// <param name="timeProvider">Optional clock for elapsed time and timers throughout the accepted connection.</param>
     /// <param name="frameReadProgress">Optional test signal reporting the number of frame bytes consumed.</param>
     /// <returns>A heartbeat tied to the accepted connection.</returns>
     /// <exception cref="ArgumentOutOfRangeException">The port or test deadline is outside the supported range.</exception>
@@ -95,7 +97,7 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
     /// <param name="operationTimeout">The shared deadline for accepting and reading the first frame.</param>
     /// <param name="cancellationToken">Cancels the accept or first-frame read.</param>
     /// <param name="listenerReady">Optional readiness publication invoked after the bound listener is ready.</param>
-    /// <param name="timeProvider">Optional monotonic clock for deterministic protocol tests.</param>
+    /// <param name="timeProvider">Optional clock for elapsed time and timers throughout the accepted connection.</param>
     /// <param name="frameReadProgress">Optional test signal reporting the number of frame bytes consumed.</param>
     /// <returns>A heartbeat tied to the accepted connection.</returns>
     internal static Task<KeycloakOwnerHeartbeat> AcceptAsync(
@@ -148,7 +150,7 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
             if (result == FrameReadResult.Mismatch)
                 throw new InvalidDataException("The Keycloak owner heartbeat was rejected.");
 
-            return new KeycloakOwnerHeartbeat(client, expectedFrame, operationTimeout);
+            return new KeycloakOwnerHeartbeat(client, expectedFrame, operationTimeout, timeProvider);
         }
         catch
         {
@@ -173,13 +175,17 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
             {
                 var remaining = deadline.Remaining;
                 if (remaining <= TimeSpan.Zero)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
                     throw new TimeoutException();
+                }
 
-                client = await acceptTask.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
+                client = await acceptTask.WaitAsync(remaining, deadline.Clock, cancellationToken).ConfigureAwait(false);
                 return client;
             }
             catch (TimeoutException)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 throw new TimeoutException("The Keycloak owner connection timed out.");
             }
         }
@@ -255,7 +261,7 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
         {
             try
             {
-                var frameDeadline = new Deadline(_operationTimeout, TimeProvider.System);
+                var frameDeadline = new Deadline(_operationTimeout, _clock);
                 var result = await ReadExpectedFrameAsync(
                     _stream, _expectedFrame, frameDeadline, cancellationToken, frameReadProgress).ConfigureAwait(false);
                 if (result != FrameReadResult.Match)
@@ -294,7 +300,7 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
     private async Task WriteAcknowledgementAsync(CancellationToken cancellationToken)
     {
         var writeTask = _stream.WriteAsync(Acknowledgement.AsMemory(), cancellationToken).AsTask();
-        await writeTask.WaitAsync(_operationTimeout, cancellationToken).ConfigureAwait(false);
+        await writeTask.WaitAsync(_operationTimeout, _clock, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<FrameReadResult> ReadExpectedFrameAsync(
@@ -305,6 +311,7 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
         Action<int>? frameReadProgress)
     {
         var receivedFrame = new byte[KeycloakWorkerProtocol.OwnerHeartbeatFrameLength];
+        Task<int>? pendingRead = null;
         try
         {
             var offset = 0;
@@ -312,10 +319,14 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
             {
                 var remaining = deadline.Remaining;
                 if (remaining <= TimeSpan.Zero)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
                     throw new TimeoutException("The Keycloak owner heartbeat frame timed out.");
+                }
 
-                var readTask = stream.ReadAsync(receivedFrame.AsMemory(offset), cancellationToken).AsTask();
-                var count = await readTask.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
+                pendingRead = stream.ReadAsync(receivedFrame.AsMemory(offset), cancellationToken).AsTask();
+                var count = await pendingRead.WaitAsync(remaining, deadline.Clock, cancellationToken).ConfigureAwait(false);
+                pendingRead = null;
                 if (count == 0)
                     return FrameReadResult.EndOfStream;
 
@@ -324,15 +335,45 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
             }
 
             if (deadline.Remaining <= TimeSpan.Zero)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
                 throw new TimeoutException("The Keycloak owner heartbeat frame timed out.");
+            }
 
             return CryptographicOperations.FixedTimeEquals(receivedFrame, expectedFrame)
                 ? FrameReadResult.Match
                 : FrameReadResult.Mismatch;
         }
+        catch (TimeoutException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
         finally
         {
-            CryptographicOperations.ZeroMemory(receivedFrame);
+            if (pendingRead is null)
+                CryptographicOperations.ZeroMemory(receivedFrame);
+            else
+                _ = ClearFrameAfterReadAsync(pendingRead, receivedFrame);
+        }
+    }
+
+    /// <summary>Observes an abandoned socket read before clearing the buffer it may still write to.</summary>
+    /// <remarks>The caller closes the socket without waiting for this cleanup to finish.</remarks>
+    /// <param name="readTask">The outstanding read that owns access to the frame.</param>
+    /// <param name="frame">The receive buffer to clear after the read settles.</param>
+    internal static async Task ClearFrameAfterReadAsync(Task<int> readTask, byte[] frame)
+    {
+        try
+        {
+            await readTask.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The caller handles the wait failure. Observe any late read failure here.
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(frame);
         }
     }
 
@@ -363,15 +404,17 @@ internal sealed class KeycloakOwnerHeartbeat : IAsyncDisposable
     {
         private readonly long _startedAt;
         private readonly TimeSpan _timeout;
-        private readonly TimeProvider _timeProvider;
 
         internal Deadline(TimeSpan timeout, TimeProvider timeProvider)
         {
-            _timeProvider = timeProvider;
+            Clock = timeProvider;
             _startedAt = timeProvider.GetTimestamp();
             _timeout = timeout;
         }
 
-        internal TimeSpan Remaining => _timeout - _timeProvider.GetElapsedTime(_startedAt);
+        /// <summary>The clock that measures elapsed time and schedules the bounded wait.</summary>
+        internal TimeProvider Clock { get; }
+
+        internal TimeSpan Remaining => _timeout - Clock.GetElapsedTime(_startedAt);
     }
 }

@@ -1,8 +1,9 @@
 """Protect the failed replay receipt and its independently observed stop evidence."""
 
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass, replace
 import fcntl
+from functools import partial
 import hashlib
 import importlib.util
 import io
@@ -13,12 +14,18 @@ import sys
 import tempfile
 import unittest
 from typing import Optional
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from replay_environment import NORMAL_REPLAY_APPHOST_DLL, prepared_file_manifest, supervised_lease_directory
 
 
 STOPPED_STATE = {"Running": False, "Paused": False, "Restarting": False, "Pid": 0, "Status": "exited"}
+SIMULATED_DRIFT_CASES = ("drift-client", "drift-mapper", "drift-broker")
+FIXTURE_PRIVATE_FIELDS = {
+    "sample": {"admin", "client", "user", "broker"},
+    "neutral": {"admin", "user", "broker"},
+    "skoolit": {"admin", "client", "user", "broker"},
+}
 
 
 def load_driver(name, filename):
@@ -61,9 +68,15 @@ class StopInventoryScenario:
     marker_owner: Optional[str] = None
     name_found: bool = True
     id_found: bool = False
+    id_recorded: bool = True
     inspect_output: Optional[str] = None
     omit_marker_field: Optional[str] = None
     owner_census: Optional[str] = None
+    rejection_elapsed: Optional[float] = None
+
+
+class StopLegacyProbe(RuntimeError):
+    pass
 
 
 class ReplaySimulation:
@@ -83,10 +96,12 @@ class ReplaySimulation:
         self.owner = "a" * 32
         self.container_id = "b" * 64
         self.container_name = f"appsurface-owned-{self.owner}-fixture"
-        self.recorded_id_query_timeouts = test.recorded_id_query_timeouts = []
-        self.browser_wait_timeouts = test.browser_wait_timeouts = []
-        self.browser_signals = test.browser_signals = []
-        self.browser_census_after_stop = test.browser_census_after_stop = []
+        self.recorded_id_query_timeouts = []
+        self.browser_wait_timeouts = []
+        self.browser_signals = []
+        self.browser_census_after_stop = []
+        self.preclean_publications = []
+        self.rejection_started = None
 
     def _write_stage_files(self, data):
         worker = self.worker_scenario
@@ -95,7 +110,7 @@ class ReplaySimulation:
             (data / "state").mkdir(parents=True)
             (data / "state/seed-result.json").write_text(json.dumps({
                 "expectedSubject": "fixture-user",
-                "code": "FixtureDriftWritten" if worker.seed_case == "drift-client" else "Seeded",
+                "code": "FixtureDriftWritten" if worker.seed_case in SIMULATED_DRIFT_CASES else "Seeded",
             }))
             (data / "public").mkdir()
             (data / "public/config.json").write_text("{}")
@@ -110,11 +125,19 @@ class ReplaySimulation:
             (data / "state/worker-result.json").write_text(json.dumps(receipt))
             (self.case / "lifecycle-worker-completed.json").touch()
 
-    def _launch_browser(self, args):
+    def _launch_browser(self, args, kwargs):
         browser_scenario = self.browser_scenario
         self.test.assertTrue(browser_scenario.reaches_browser)
-        browser_private = json.loads(Path(args[3]).read_text())
-        self.test.assertEqual((self.case / "private" / "user").read_text(), browser_private["UserPassword"])
+        self.test.assertEqual("/dev/stdin", args[3])
+        self.test.assertIsNot(kwargs["stdin"], self.apphost_stdin)
+        self.test.assertFalse((self.case / "browser-private.json").exists())
+        browser_public_input = Path(args[2]).read_text()
+        self.test.assertTrue(all(value not in browser_public_input for value in self.apphost_input.values()))
+        self.browser_input = json.load(kwargs["stdin"])
+        self.test.assertEqual(
+            {"Username": "seeded-user", "UserPassword": self.apphost_input["user"]},
+            self.browser_input,
+        )
         output = Path(args[-1])
         (output / "partial.json").write_text('{"stage":"browser-flow"}\n')
         browser = Mock(pid=12345)
@@ -143,11 +166,15 @@ class ReplaySimulation:
             self.result_path.write_text(json.dumps({
                 "ExitCode": self.host_exit_code,
                 "ActiveRetained": False,
-                "Code": "ASKEYC031" if self.worker_scenario.seed_case == "drift-client" else "Completed",
+                "Code": "ASKEYC031" if self.worker_scenario.seed_case in SIMULATED_DRIFT_CASES else "Completed",
                 "StopSeconds": 0,
             }))
         if stopped_observed:
-            self.test.marker.unlink()
+            self.test.assertTrue(self.release_path.is_file())
+            self.test.assertTrue(self.marker.is_file())
+            self.test.assertTrue((self.private / "value").is_file())
+            self.test.assertFalse(self.lock.closed)
+            self.marker.unlink()
             (self.private / "value").unlink()
             self.private.rmdir()
         self.host.returncode = self.host_exit_code
@@ -157,7 +184,7 @@ class ReplaySimulation:
         worker = self.worker_scenario
         if worker.seed_case and (self.case / "worker-completed.release").exists():
             (self.case / "lifecycle-seeds-completed.json").touch()
-            if worker.seed_case == "drift-client" and (self.case / "seeds-completed.release").exists():
+            if worker.seed_case in SIMULATED_DRIFT_CASES and (self.case / "seeds-completed.release").exists():
                 self.ready_path.touch()
         if (self.browser_scenario.reaches_browser and (self.case / "stop.request").exists()
                 and not self.ready_path.exists()):
@@ -180,7 +207,26 @@ class ReplaySimulation:
         self.test.assertEqual(str(self.test.apphost), args[1])
         self.test.assertEqual(self.test.apphost.parent, kwargs["cwd"])
         self.case = Path(args[2])
-        self.test.case = self.case
+        self.test.assertEqual("--fixture-credentials-stdin", args[4])
+        self.apphost_input = json.load(kwargs["stdin"])
+        self.apphost_stdin = kwargs["stdin"]
+        self.test.assertFalse((self.case / "private").exists())
+        inputs = json.loads((self.case / "input.json").read_text())
+        scenario = args[3]
+        self.test.assertEqual(inputs["Scenario"], scenario)
+        scenario_family = scenario.partition("-")[0]
+        expected_fixture = {
+            "neutral": "neutral",
+            "skoolit": "skoolit",
+            "legacy": "neutral",
+        }.get(scenario_family, "sample")
+        self.test.assertEqual(expected_fixture, inputs["Fixture"])
+        self.test.assertEqual(FIXTURE_PRIVATE_FIELDS[expected_fixture], set(self.apphost_input))
+        self.test.assertTrue(all(isinstance(value, str) and value for value in self.apphost_input.values()))
+        public_input = json.dumps(inputs)
+        self.test.assertTrue(all(value not in public_input for value in self.apphost_input.values()))
+        if self.acceptance == "legacy" and scenario == "legacy-name":
+            raise StopLegacyProbe("legacy-name launch contract inspected")
         data = self.test.run / self.owner
         self.private = data / "private-inputs"
         self.private.mkdir(parents=True)
@@ -195,38 +241,38 @@ class ReplaySimulation:
             (self.case / "registration.pending").write_text('{"OwnerId":')
         else:
             (self.case / "registration.json").write_text(self.registration_json)
-        inputs = json.loads((self.case / "input.json").read_text())
         self.test.assertIs(
             inputs["HoldForManagedReadback"],
             self.worker_scenario.seed_case is not None or self.acceptance is not None,
         )
-        self.test.volume = inputs["VolumeName"]
+        self.volume = inputs["VolumeName"]
         metadata = {
-            "Name": self.test.volume,
+            "Name": self.volume,
             "CreatedAt": "fixture-created",
             "Mountpoint": "/fixture",
         }
-        self.test.metadata = metadata
-        self.test.volume_identity = {**metadata, "Root": {"Inode": 42}}
-        lease = supervised_lease_directory(self.test.run / "leases", self.test.daemon, self.test.volume)
+        self.metadata = metadata
+        self.volume_identity = {**metadata, "Root": {"Inode": 42}}
+        lease = supervised_lease_directory(self.test.run / "leases", self.test.daemon, self.volume)
         lease.mkdir()
         self.lock = (lease / "owner.lock").open("w+b")
         self.test.addCleanup(self.lock.close)
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.test.marker = lease / "active.json"
+        self.marker = lease / "active.json"
         marker = {
             "OwnerId": (self.owner if self.stop_scenario.marker_owner is None
                         else self.stop_scenario.marker_owner),
             "DaemonId": self.test.daemon,
-            "VolumeName": self.test.volume,
-            "Volume": self.test.volume_identity,
+            "VolumeName": self.volume,
+            "Volume": self.volume_identity,
             "Containers": [] if self.stop_scenario.container_state is None else [
-                {"Name": self.container_name, "Id": self.container_id, "Role": "worker"},
+                {"Name": self.container_name, "Role": "worker",
+                 "Id": self.container_id if self.stop_scenario.id_recorded else None},
             ],
         }
         if self.stop_scenario.omit_marker_field is not None:
             del marker[self.stop_scenario.omit_marker_field]
-        self.test.marker.write_text(json.dumps(marker))
+        self.marker.write_text(json.dumps(marker))
         self.ready_path = self.case / "preclean.ready"
         self.release_path = self.case / "preclean.release"
         self.result_path = self.case / "host-result.json"
@@ -242,11 +288,17 @@ class ReplaySimulation:
 
     def _launch(self, args, **kwargs):
         if args[0] == "node":
-            return self._launch_browser(args)
+            return self._launch_browser(args, kwargs)
         return self._launch_host(args, kwargs)
 
     def _sleep(self, seconds):
-        self.now += seconds
+        if self.stop_scenario.rejection_elapsed is not None and self.release_path.exists():
+            self.test.assertIsNotNone(self.rejection_started)
+            self.test.assertGreaterEqual(self.rejection_started + self.stop_scenario.rejection_elapsed, self.now)
+            self.now = self.rejection_started + self.stop_scenario.rejection_elapsed
+            self.simulated_rejection_seconds = self.now - self.rejection_started
+        else:
+            self.now += seconds
         if not self.host_scenario.publish_registration_after_wait:
             return
         pending = self.case / "registration.pending"
@@ -293,10 +345,10 @@ class ReplaySimulation:
                 return CompletedProcess(args, 0, output, "")
             if command == ["top", self.container_id]:
                 if self.stop_scenario.observation_delay:
-                    self.test.census_timeout = kwargs["timeout"]
-                    self.now += self.test.census_timeout
+                    self.census_timeout = kwargs["timeout"]
+                    self.now += self.census_timeout
                 return CompletedProcess(args, 1, "", "container is not running")
-        self.test.fail(f"unexpected fixture command: {command}")
+        raise AssertionError(f"unexpected fixture command: {command}")
 
     def run(self):
         argv = ["run-normal-supervised.py", "--preparation", str(self.test.preparation),
@@ -308,7 +360,26 @@ class ReplaySimulation:
                         if self.worker_scenario.seed_case else ["--pilot"])
         socket = MagicMock()
         socket.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 12000)
+        publish = self.replay.publish_checkpoint_release
+
+        def observe_publication(target, value, *, deadline=None):
+            if target.name == "seeds-completed.release" and value == "drift":
+                self.rejection_started = self.now
+            if target.name == "preclean.release":
+                self.test.assertEqual(self.case, target.parent)
+                self.test.assertEqual("independently-observed-stopped", value)
+                self.test.assertIsNotNone(deadline)
+                self.test.assertFalse(target.exists())
+                self.test.assertTrue(self.marker.is_file())
+                self.test.assertTrue((self.private / "value").is_file())
+                with (self.marker.parent / "owner.lock").open("r+b") as contender:
+                    with self.test.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.preclean_publications.append(target)
+            return publish(target, value, deadline=deadline)
+
         with patch.object(sys, "argv", argv), patch.object(self.replay.os, "umask"), \
+                patch.object(self.replay, "publish_checkpoint_release", side_effect=observe_publication), \
                 patch.object(self.replay, "docker_endpoint", return_value="unix:///fixture.sock"), \
                 patch.object(self.replay, "dotnet_host", return_value=self.test.root / "sdk/dotnet"), \
                 patch.object(self.replay.tempfile, "mkdtemp", return_value=str(self.test.run)), \
@@ -384,10 +455,13 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
     def run_replay(self, *, host=HostScenario(), worker=WorkerScenario(), browser=BrowserScenario(),
                    stop=StopInventoryScenario(), acceptance=None, expected_exit=1):
         simulation = ReplaySimulation(self, host, worker, browser, stop, acceptance)
+        return self.run_simulation(simulation, expected_exit=expected_exit)
+
+    def run_simulation(self, simulation, *, expected_exit=1):
         exit_code = simulation.run()
         receipt = json.loads(self.receipt_path.read_text())
         self.assertEqual(expected_exit, exit_code, receipt["fault"])
-        return simulation.host, receipt
+        return simulation, receipt
 
     def test_invalid_normal_preparation_receipt_stops_before_replay(self):
         receipt = json.loads(self.preparation.read_text())
@@ -406,19 +480,200 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
                 command.assert_not_called()
                 launch.assert_not_called()
 
+    def run_startup_failure(self, *, verify=None, docker=None):
+        argv = ["run-normal-supervised.py", "--preparation", str(self.preparation),
+                "--evidence", str(self.evidence), "--pilot"]
+        with patch.object(sys, "argv", argv), patch.object(self.replay.os, "umask"), \
+                patch.object(self.replay, "dotnet_host", return_value=self.root / "sdk/dotnet"), \
+                patch.object(self.replay, "docker_endpoint", return_value="unix:///fixture.sock"), \
+                patch.object(self.replay.tempfile, "mkdtemp", return_value=str(self.run)), \
+                patch.object(self.replay, "verify_prepared_closure",
+                             wraps=self.replay.verify_prepared_closure, side_effect=verify) as closure, \
+                patch.object(self.replay.subprocess, "run", side_effect=docker) as command, \
+                patch.object(self.replay.subprocess, "Popen") as launch, redirect_stdout(io.StringIO()):
+            status = self.replay.main()
+        self.assertEqual(1, status)
+        launch.assert_not_called()
+        receipt = json.loads(self.receipt_path.read_text())
+        self.assertIs(receipt["passed"], False)
+        self.assertEqual([], receipt["cases"])
+        self.assertFalse(receipt.get("driverFailureShutdown"))
+        self.assertEqual((json.dumps(receipt, indent=2) + "\n").encode("utf-8"), self.receipt_path.read_bytes())
+        self.assertEqual(hashlib.sha256(self.preparation.read_bytes()).hexdigest(),
+                         receipt["preparationSha256"])
+        return receipt, closure, command
+
+    def test_changed_prepared_closure_records_failure_before_docker_or_launch(self):
+        # The receipt was valid when written. Change the staged bytes afterwards.
+        self.apphost.write_bytes(b"changed after preparation")
+        receipt, closure, command = self.run_startup_failure()
+
+        self.assertTrue(receipt["fault"].startswith("ValueError:"))
+        self.assertIn({"name": "prepared-host-closure", "passed": False}, receipt["assertions"])
+        self.assertIsNone(receipt["daemon"])
+        closure.assert_called_once()
+        command.assert_not_called()
+
+    def test_replay_refuses_to_replace_a_receipt_published_after_reservation(self):
+        existing = b'{"schema":1,"passed":false,"fault":"existing"}'
+
+        def occupy_receipt(_path, _manifest):
+            self.receipt_path.write_bytes(existing)
+            raise ValueError("prepared closure changed")
+
+        with self.assertRaises(FileExistsError):
+            self.run_startup_failure(verify=occupy_receipt)
+
+        self.assertEqual(existing, self.receipt_path.read_bytes())
+        self.assertEqual([self.receipt_path], list(self.evidence.iterdir()))
+
+    def test_docker_info_timeout_records_failure_without_cleanup_authority(self):
+        timeout = TimeoutExpired(["docker", "info"], 8)
+        prepared = json.loads(self.preparation.read_text())
+        names = ("host", "payload", "browser", "dcp", "dashboard")
+        verified = []
+        verify = self.replay.verify_prepared_closure
+
+        def record_verification(root, manifest):
+            result = verify(root, manifest)
+            verified.append((root, manifest))
+            return result
+
+        def docker_timeout(args, **_kwargs):
+            self.assertEqual(["docker", "--host", "unix:///fixture.sock", "info", "--format", "{{.ID}}"], args)
+            self.assertCountEqual(
+                [(Path(prepared["root"]) / name, prepared[name + "Manifest"]) for name in names],
+                verified,
+            )
+            raise timeout
+
+        receipt, _, command = self.run_startup_failure(verify=record_verification, docker=docker_timeout)
+
+        self.assertTrue(receipt["fault"].startswith("TimeoutExpired:"))
+        self.assertIsNone(receipt["daemon"])
+        command.assert_called_once()
+
+        # Cleanup classifies the setup-only receipt before querying the daemon.
+        cleanup_evidence = self.root / "cleanup-after-timeout"
+        argv = ["cleanup-stopped-normal.py", "--receipt", str(self.receipt_path),
+                "--evidence", str(cleanup_evidence)]
+        with patch.object(sys, "argv", argv), patch.object(self.cleanup.os, "umask"), \
+                patch.object(self.cleanup, "FIXTURE_ROOT_PARENT", self.root), \
+                patch.object(self.cleanup, "docker_endpoint") as endpoint, \
+                patch.object(self.cleanup.subprocess, "run") as cleanup_command:
+            with self.assertRaisesRegex(ValueError, "no confirmed Docker daemon identity"):
+                self.cleanup.main()
+        endpoint.assert_not_called()
+        cleanup_command.assert_not_called()
+        self.assertFalse(cleanup_evidence.exists())
+
+    def test_closure_changed_after_completed_case_records_failure(self):
+        verify = self.replay.verify_prepared_closure
+        host_verifications = 0
+
+        def change_on_recheck(root, manifest):
+            nonlocal host_verifications
+            if root.name == "host":
+                host_verifications += 1
+                if host_verifications == 2:
+                    self.apphost.write_bytes(b"changed during replay")
+            return verify(root, manifest)
+
+        baseline = self.sample_managed_baseline()
+        with patch.object(self.replay, "verify_prepared_closure", side_effect=change_on_recheck), \
+                patch.object(self.replay.readback, "observe", side_effect=[baseline, baseline]), \
+                patch.object(self.replay.urllib.request, "urlopen",
+                             return_value=io.StringIO('{"authenticated":false}')):
+            simulation, receipt = self.run_replay(
+                worker=WorkerScenario(reaches_checkpoint=True, seed_case="post-seed-clean"),
+                browser=BrowserScenario(reaches_browser=True, exit_code=0),
+            )
+
+        self.assertFalse(receipt["passed"])
+        self.assertTrue(receipt["fault"].startswith("ValueError:"))
+        self.assertIn({"name": "unchanged-host-closure", "passed": False}, receipt["assertions"])
+        case, = receipt["cases"]
+        self.assertTrue(case["preclean"]["leaseHeld"])
+        self.assertTrue(case["preclean"]["activeHeld"])
+        self.assertIn({"name": "stop-under30:" + case["scenario"], "passed": True}, receipt["assertions"])
+        self.assertFalse(simulation.marker.exists())
+
     def test_live_reader_waits_for_published_registration(self):
-        host, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(malformed_result=True, publish_registration_after_wait=True))
 
         self.assertIn({"name": "registration-effect-free", "passed": True}, receipt["assertions"])
-        self.assertFalse((self.case / "registration.pending").exists())
-        self.assertEqual(self.volume_identity, receipt["driverFailureShutdown"][0]["preclean"]["volumeIdentity"])
-        host.terminate.assert_not_called()
+        self.assertFalse((simulation.case / "registration.pending").exists())
+        self.assertEqual(simulation.volume_identity, receipt["driverFailureShutdown"][0]["preclean"]["volumeIdentity"])
+        simulation.host.terminate.assert_not_called()
+
+    def test_legacy_name_launch_uses_neutral_fixture_before_provisioning(self):
+        simulation, receipt = self.run_replay(acceptance="legacy")
+
+        self.assertEqual("StopLegacyProbe: legacy-name launch contract inspected", receipt["fault"])
+        self.assertEqual([], receipt["cases"])
+        self.assertEqual("legacy-name", json.loads((simulation.case / "input.json").read_text())["Scenario"])
+        self.assertEqual("neutral", json.loads((simulation.case / "input.json").read_text())["Fixture"])
+        self.assertFalse((simulation.case / "registration.json").exists())
+        self.assertFalse((simulation.case / "legacy-name.json").exists())
+        self.assertFalse((self.run / ("a" * 32)).exists())
+        self.assertEqual([], list((self.run / "leases").rglob("active.json")))
+
+    def test_failed_legacy_bootstrap_check_preserves_identity_in_receipt(self):
+        bootstrap = {"volume": "fixture-original", "label": "fixture-label", "createdAt": "fixture-created",
+                     "activeCleared": True, "stopSeconds": 30}
+        legacy = Mock()
+        legacy.prime.return_value = bootstrap
+        simulation = ReplaySimulation(self, HostScenario(), WorkerScenario(), BrowserScenario(),
+                                      StopInventoryScenario(), "legacy")
+
+        def launch_host(args, _kwargs):
+            case = Path(args[2])
+            if args[3] == "legacy-name":
+                volume = "fixture-original" if case.name.startswith("legacy-original-name") else "fixture-moved"
+                (case / "realm.json").write_text("{}")
+                (case / "legacy-name.json").write_text(json.dumps({"volume": volume, "importPath": str(case / "realm.json")}))
+                code = 0
+            else:
+                self.assertEqual("legacy-missing", args[3])
+                (case / "registration.json").write_text(json.dumps({"RunDirectory": str(self.run / "absent")}))
+                (case / "host-result.json").write_text(json.dumps({
+                    "Code": "ASKEYC028", "ActiveRetained": False, "StopSeconds": 0,
+                }))
+                host = self.apphost.parent
+                (case / "host.trace").write_text(
+                    f"Property APP_CONTEXT_BASE_DIRECTORY = {host}\n"
+                    f"Property PROBING_DIRECTORIES = {host}\n"
+                    f"Property TRUSTED_PLATFORM_ASSEMBLIES = {self.apphost}\n"
+                    f"Launch host: {self.root / 'sdk/dotnet'}, app: {self.apphost}, argc: 3\n"
+                )
+                code = 1
+            return Mock(returncode=code, **{"poll.return_value": code, "wait.return_value": code})
+
+        def docker(args, **_kwargs):
+            if args[3:] == ["info", "--format", "{{.ID}}"]:
+                return CompletedProcess(args, 0, self.daemon, "")
+            self.assertEqual(["volume", "ls", "--format", "{{.Name}}"], args[3:])
+            return CompletedProcess(args, 0, "", "")
+
+        with patch.object(simulation, "_launch_host", side_effect=launch_host), \
+                patch.object(simulation, "_run_command", side_effect=docker), \
+                patch.object(self.replay.importlib.util, "module_from_spec", return_value=legacy), \
+                patch.object(self.replay._legacy_spec.loader, "exec_module"):
+            _, receipt = self.run_simulation(simulation)
+
+        self.assertIs(receipt["passed"], False)
+        self.assertEqual("AssertionError: legacy-bootstrap-stopped-before-clean", receipt["fault"])
+        legacy.prime.assert_called_once()
+        self.assertIn({"name": "legacy-bootstrap-stopped-before-clean", "passed": False}, receipt["assertions"])
+        self.assertEqual({key: bootstrap[key] for key in ("volume", "label", "createdAt", "activeCleared")},
+                         receipt["legacyBootstrap"])
+        self.assertFalse((self.evidence / "legacy-bootstrap.json").exists())
 
     def test_partial_host_result_during_shutdown_preserves_original_failure_receipt(self):
-        host, receipt = self.run_replay(host=HostScenario(malformed_result=True, registration_staged=True))
+        simulation, receipt = self.run_replay(host=HostScenario(malformed_result=True, registration_staged=True))
 
-        host.terminate.assert_called_once_with()
+        simulation.host.terminate.assert_called_once_with()
         self.assertFalse(receipt["passed"])
         self.assertEqual("AssertionError: registration-effect-free", receipt["fault"])
         shutdown, = receipt["driverFailureShutdown"]
@@ -426,29 +681,29 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.assertIsNone(shutdown["result"])
         self.assertEqual("JSONDecodeError", shutdown["resultReadError"])
         self.assertNotIn("stopError", shutdown)
-        self.assertTrue(self.marker.exists())
+        self.assertTrue(simulation.marker.exists())
 
     def test_signal_failure_is_recorded_without_replacing_the_original_failure(self):
-        host, receipt = self.run_replay(host=HostScenario(
+        simulation, receipt = self.run_replay(host=HostScenario(
             registration_staged=True, terminate_error=ProcessLookupError("synthetic signal failure")))
 
-        host.terminate.assert_called_once_with()
+        simulation.host.terminate.assert_called_once_with()
         self.assertEqual("AssertionError: registration-effect-free", receipt["fault"])
         shutdown, = receipt["driverFailureShutdown"]
         self.assertEqual({"stage": "signal-host", "type": "ProcessLookupError"}, shutdown["stopError"])
         self.assertIsNone(shutdown["preclean"])
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
 
     def test_failure_shutdown_stop_observation_qualifies_volume_after_marker_clear(self):
-        host, receipt = self.run_replay(host=HostScenario(registration_staged=True))
+        simulation, receipt = self.run_replay(host=HostScenario(registration_staged=True))
 
-        host.terminate.assert_called_once_with()
+        simulation.host.terminate.assert_called_once_with()
         self.assertEqual("AssertionError: registration-effect-free", receipt["fault"])
-        self.assertFalse(self.marker.exists())
+        self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertLess(shutdown["seconds"], 30)
-        self.assertEqual(self.volume_identity, shutdown["preclean"]["volumeIdentity"])
+        self.assertEqual(simulation.volume_identity, shutdown["preclean"]["volumeIdentity"])
         self.assertFalse(shutdown["result"]["ActiveRetained"])
         self.assertEqual([], receipt["cases"])
 
@@ -461,9 +716,9 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
             elif command[0] == "ps":
                 output = ""
             elif command[:2] == ["volume", "ls"]:
-                output = self.volume
+                output = simulation.volume
             elif command[:2] == ["volume", "inspect"]:
-                output = json.dumps([{**self.metadata, "Driver": "local", "Scope": "local", "Options": None}])
+                output = json.dumps([{**simulation.metadata, "Driver": "local", "Scope": "local", "Options": None}])
             elif command[:2] == ["volume", "rm"]:
                 removals.append(command[2])
                 output = ""
@@ -479,33 +734,33 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
                 patch.object(self.cleanup.subprocess, "run", side_effect=docker), redirect_stdout(io.StringIO()):
             self.cleanup.main()
 
-        self.assertEqual([self.volume], removals)
+        self.assertEqual([simulation.volume], removals)
         self.assertTrue(json.loads((evidence / "receipt.json").read_text())["volumeRemoved"])
 
     def test_failed_completion_reports_preclean_when_host_already_exited(self):
-        host, receipt = self.run_replay(host=HostScenario(malformed_result=True))
+        simulation, receipt = self.run_replay(host=HostScenario(malformed_result=True))
 
-        host.terminate.assert_not_called()
+        simulation.host.terminate.assert_not_called()
         self.assertTrue(receipt["fault"].startswith("JSONDecodeError:"))
-        self.assertFalse(self.marker.exists())
+        self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertIsNone(shutdown["seconds"])
-        self.assertEqual(self.volume_identity, shutdown["preclean"]["volumeIdentity"])
+        self.assertEqual(simulation.volume_identity, shutdown["preclean"]["volumeIdentity"])
         self.assertIsNone(shutdown["result"])
         self.assertEqual("JSONDecodeError", shutdown["resultReadError"])
 
     def test_preclean_releases_after_a_definite_stop_and_empty_census(self):
-        _, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(malformed_result=True),
             stop=StopInventoryScenario(container_state=STOPPED_STATE),
         )
 
-        self.assertTrue((self.case / "preclean.release").exists())
+        self.assertTrue((simulation.case / "preclean.release").exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertEqual(0, shutdown["preclean"]["stopped"][0]["pid"])
 
     def test_preclean_withholds_release_when_an_unrecorded_owner_helper_is_present(self):
-        _, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(registration_staged=True),
             stop=StopInventoryScenario(
                 container_state=STOPPED_STATE, owner_census=f"{'b' * 64}\n{'c' * 64}\n",
@@ -513,53 +768,77 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         )
 
         self.assertIn({"name": "preclean-exact-owner-census", "passed": False}, receipt["assertions"])
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertIsNone(shutdown["preclean"])
         self.assertEqual({"stage": "observe-stopped", "type": "AssertionError"}, shutdown["stopError"])
 
     def test_pilot_preclean_withholds_release_when_recorded_id_still_exists(self):
-        _, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(registration_staged=True),
             stop=StopInventoryScenario(
                 observation_delay=27, container_state=STOPPED_STATE, name_found=False, id_found=True,
             ),
         )
 
-        self.assertEqual([3], self.recorded_id_query_timeouts)
+        self.assertEqual([3], simulation.recorded_id_query_timeouts)
         self.assertIn({"name": "preclean-recorded-container-absent", "passed": False}, receipt["assertions"])
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertIsNone(shutdown["preclean"])
         self.assertEqual({"stage": "observe-stopped", "type": "AssertionError"}, shutdown["stopError"])
 
+    def test_acceptance_preclean_requires_a_recorded_id_when_the_name_is_absent(self):
+        simulation, receipt = self.run_replay(
+            host=HostScenario(registration_staged=True),
+            stop=StopInventoryScenario(container_state=STOPPED_STATE, name_found=False, id_recorded=False),
+            acceptance="cold",
+        )
+
+        self.assertEqual([], simulation.recorded_id_query_timeouts)
+        self.assertIn({"name": "preclean-recorded-container-absent", "passed": False}, receipt["assertions"])
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
+
+    def test_pilot_preclean_allows_an_absent_name_without_a_recorded_id(self):
+        simulation, receipt = self.run_replay(
+            host=HostScenario(registration_staged=True),
+            stop=StopInventoryScenario(container_state=STOPPED_STATE, name_found=False, id_recorded=False),
+        )
+
+        self.assertEqual([], simulation.recorded_id_query_timeouts)
+        self.assertTrue((simulation.case / "preclean.release").exists())
+        self.assertFalse(simulation.marker.exists())
+        shutdown, = receipt["driverFailureShutdown"]
+        self.assertEqual([], shutdown["preclean"]["stopped"])
+
     def test_pilot_preclean_releases_when_name_and_recorded_id_are_absent(self):
-        _, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(registration_staged=True),
             stop=StopInventoryScenario(
                 observation_delay=27, container_state=STOPPED_STATE, name_found=False,
             ),
         )
 
-        self.assertEqual([3], self.recorded_id_query_timeouts)
+        self.assertEqual([3], simulation.recorded_id_query_timeouts)
         self.assertIn({"name": "preclean-recorded-container-absent", "passed": True}, receipt["assertions"])
-        self.assertTrue((self.case / "preclean.release").exists())
-        self.assertFalse(self.marker.exists())
+        self.assertTrue((simulation.case / "preclean.release").exists())
+        self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertEqual([], shutdown["preclean"]["stopped"])
 
     def assert_inspect_rejection_preserves_failure_receipt(self, inspect_output, *, acceptance=None):
-        _, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(registration_staged=True),
             stop=StopInventoryScenario(container_state=STOPPED_STATE, inspect_output=inspect_output),
             acceptance=acceptance,
         )
 
         self.assertEqual("AssertionError: registration-effect-free", receipt["fault"])
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertIsNone(shutdown["preclean"])
         self.assertEqual({"stage": "observe-stopped", "type": "ValueError"}, shutdown["stopError"])
@@ -594,45 +873,45 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
                 "Destination": "/proof/public", "RW": False,
             }],
         }])
-        _, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(registration_staged=True),
             stop=StopInventoryScenario(container_state=STOPPED_STATE, inspect_output=inspect_output),
             acceptance="cold",
         )
 
         self.assertIn({"name": "preclean-no-checkout-mounts", "passed": True}, receipt["assertions"])
-        self.assertTrue((self.case / "preclean.release").exists())
-        self.assertFalse(self.marker.exists())
+        self.assertTrue((simulation.case / "preclean.release").exists())
+        self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertEqual([{"role": "worker", "id": "b" * 64, "pid": 0}], shutdown["preclean"]["stopped"])
 
     def test_missing_volume_identity_preserves_failure_receipt_and_withholds_release(self):
-        _, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(registration_staged=True),
             stop=StopInventoryScenario(omit_marker_field="Volume"),
         )
 
         self.assertEqual("AssertionError: registration-effect-free", receipt["fault"])
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertIsNone(shutdown["preclean"])
         self.assertEqual({"stage": "observe-stopped", "type": "ValueError"}, shutdown["stopError"])
 
     def test_preclean_withholds_release_when_the_marker_names_a_different_owner(self):
-        host, receipt = self.run_replay(stop=StopInventoryScenario(marker_owner="c" * 32))
+        simulation, receipt = self.run_replay(stop=StopInventoryScenario(marker_owner="c" * 32))
 
-        host.terminate.assert_not_called()
+        simulation.host.terminate.assert_not_called()
         self.assertEqual("AssertionError: preclean-exact-owner", receipt["fault"])
         self.assertIn({"name": "preclean-exact-owner", "passed": False}, receipt["assertions"])
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertIsNone(shutdown["preclean"])
         self.assertEqual({"stage": "observe-stopped", "type": "AssertionError"}, shutdown["stopError"])
 
     def test_census_uses_remaining_stop_budget_and_cannot_release_at_expiry(self):
-        host, receipt = self.run_replay(
+        simulation, receipt = self.run_replay(
             host=HostScenario(registration_staged=True),
             stop=StopInventoryScenario(
                 observation_delay=27,
@@ -641,10 +920,10 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
             ),
         )
 
-        host.terminate.assert_called_once_with()
-        self.assertEqual(3, self.census_timeout)
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        simulation.host.terminate.assert_called_once_with()
+        self.assertEqual(3, simulation.census_timeout)
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
         self.assertEqual("AssertionError: registration-effect-free", receipt["fault"])
         shutdown, = receipt["driverFailureShutdown"]
         self.assertEqual(30, shutdown["seconds"])
@@ -653,7 +932,7 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
 
     def test_stop_request_expiry_does_not_start_a_second_shutdown_budget(self):
         with patch.object(self.replay.urllib.request, "urlopen", return_value=io.StringIO('{"authenticated":false}')):
-            host, receipt = self.run_replay(
+            simulation, receipt = self.run_replay(
                 browser=BrowserScenario(reaches_browser=True, exit_code=0),
                 stop=StopInventoryScenario(
                     observation_delay=27,
@@ -662,19 +941,140 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
                 ),
             )
 
-        host.terminate.assert_not_called()
-        self.assertTrue((self.case / "stop.request").exists())
-        self.assertEqual(3, self.census_timeout)
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        simulation.host.terminate.assert_not_called()
+        self.assertTrue((simulation.case / "stop.request").exists())
+        self.assertEqual(3, simulation.census_timeout)
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
         self.assertEqual("TimeoutError: normal replay stop deadline exhausted", receipt["fault"])
         shutdown, = receipt["driverFailureShutdown"]
         self.assertEqual(30, shutdown["seconds"])
         self.assertIsNone(shutdown["preclean"])
         self.assertEqual({"stage": "wait-for-host", "type": "TimeoutError"}, shutdown["stopError"])
 
+    def test_preclean_uses_the_first_hosts_lease_and_uid_expectation_after_another_launch(self):
+        def launch_with_held_marker(volume, owner, container_id, inode, policy):
+            case = self.run / volume
+            private = case / "private-worker"
+            private.mkdir(parents=True)
+            (private / "bindings.json").write_text("{}")
+            (case / "registration.json").write_text(json.dumps({"OwnerId": owner, "RunDirectory": str(case)}))
+            lease = self.replay.LeaseTarget(self.run / "leases", self.daemon, volume)
+            lease.directory.mkdir(parents=True)
+            lock = (lease.directory / "owner.lock").open("w+b")
+            self.addCleanup(lock.close)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            marker = {
+                "OwnerId": owner, "DaemonId": self.daemon, "VolumeName": volume,
+                "Volume": {"Name": volume, "CreatedAt": "fixture-created",
+                           "Mountpoint": f"/volumes/{volume}", "Root": {"Inode": inode}},
+                "Containers": [{
+                    "Name": f"{volume}-keycloak", "Id": container_id, "Role": "keycloak",
+                    "HistoricalServerUser": policy.require_historical_server_user,
+                }],
+            }
+            (lease.directory / "active.json").write_text(json.dumps(marker))
+            return self.replay.HostRun(case, {"VolumeName": volume}, Mock(), io.StringIO(), lease,
+                                       preclean_acceptance=policy)
+
+        historical = self.replay.PrecleanAcceptance(
+            confidential_client=False, historical_uid=True, require_historical_server_user=True, theme_directory=None,
+        )
+        later_policy = replace(historical, require_historical_server_user=False)
+        first_owner, first_id = "a" * 32, "b" * 64
+        first = launch_with_held_marker("original-volume", first_owner, first_id, 42, historical)
+        second = launch_with_held_marker("moved-volume", "c" * 32, "d" * 64, 43, later_policy)
+        self.assertNotEqual(first.lease.directory, second.lease.directory)
+        mounts = [
+            {"Type": "volume", "Name": first.lease.volume_name,
+             "Source": "/fixture", "Destination": "/opt/keycloak/data"},
+            {"Type": "bind", "Source": "/volumes/original-volume",
+             "Destination": "/volume-observer", "RW": False},
+            {"Type": "bind", "Source": str(first.case / "private-server"),
+             "Destination": "/proof/server", "RW": False},
+        ]
+
+        for user in ("0:0", "1000:0"):
+            with self.subTest(user=user):
+                stopped_command = Mock(side_effect=[
+                    CompletedProcess([], 0, first_id, ""),
+                    CompletedProcess([], 0, json.dumps([{
+                        "Id": first_id, "State": STOPPED_STATE, "Mounts": mounts,
+                        "Config": {"Labels": {"appsurface.run": first_owner}, "User": user,
+                                   "Image": self.replay.KEYCLOAK_IMAGE},
+                    }]), ""),
+                    CompletedProcess([], 1, "", "container is not running"),
+                    CompletedProcess([], 0, first_id, ""),
+                ])
+                checks = []
+                if user != "1000:0":
+                    with self.assertRaisesRegex(AssertionError, "recorded-historical-server-user-and-private-mount"):
+                        self.replay.observe_stopped_owner(first, stopped_command=stopped_command, checks=checks)
+                    self.assertEqual(3, stopped_command.call_count)
+                    self.assertTrue((first.lease.directory / "active.json").exists())
+                    continue
+
+                observed = self.replay.observe_stopped_owner(first, stopped_command=stopped_command, checks=checks)
+                self.assertEqual("original-volume", observed["volumeIdentity"]["Name"])
+                self.assertEqual({"Inode": 42}, observed["volumeIdentity"]["Root"])
+                self.assertEqual([{"role": "keycloak", "id": first_id, "pid": 0}], observed["stopped"])
+                self.assertEqual([
+                    call("ps", "-aq", "--no-trunc", "--filter", "name=^/original-volume-keycloak$"),
+                    call("inspect", first_id),
+                    call("top", first_id, allowed=(0, 1)),
+                    call("ps", "-aq", "--no-trunc", "--filter", f"label=appsurface.run={first_owner}"),
+                ], stopped_command.call_args_list)
+                self.assertIn({"name": "recorded-historical-server-user-and-private-mount", "passed": True}, checks)
+                self.assertIn({"name": "preclean-exact-owner-census", "passed": True}, checks)
+
+    def test_preclean_volume_bind_requires_the_exact_qualified_mountpoint(self):
+        expectations = self.replay.PrecleanAcceptance(
+            confidential_client=False, historical_uid=False,
+            require_historical_server_user=False, theme_directory=None,
+        )
+        for source, passed in (("/volumes/custom/data", True),
+                               ("/var/lib/docker/volumes/fixture-volume/_data", False),
+                               ("/volumes/custom/data/", False),
+                               ("/volumes/other/data", False)):
+            with self.subTest(source=source):
+                checks = []
+                outcome = nullcontext() if passed else self.assertRaisesRegex(AssertionError, "preclean-no-checkout-mounts")
+                with outcome:
+                    self.replay.verify_acceptance_preclean_container(
+                        {"Role": "worker"},
+                        {"Mounts": [{"Type": "bind", "Source": source, "Destination": "/proof/volume", "RW": False}]},
+                        expectations, run_directory=self.run, owner_fence_established=True,
+                        volume_name="fixture-volume", volume_mountpoint="/volumes/custom/data",
+                        check=partial(self.replay.record_check, checks),
+                    )
+                self.assertIn({"name": "preclean-no-checkout-mounts", "passed": passed}, checks)
+
+    def test_preclean_anchor_private_mount_matches_the_launch_client_mode(self):
+        private_mount = {"Type": "bind", "Source": str(self.run / "private-anchor"),
+                         "Destination": "/proof/private", "RW": False}
+        for confidential in (False, True):
+            for has_mount in (False, True):
+                with self.subTest(confidential=confidential, has_mount=has_mount):
+                    expectations = self.replay.PrecleanAcceptance(
+                        confidential_client=confidential, historical_uid=False,
+                        require_historical_server_user=False, theme_directory=None,
+                    )
+                    checks = []
+                    passed = has_mount == confidential
+                    assertion = "anchor-private-mount-only-for-confidential"
+                    outcome = nullcontext() if passed else self.assertRaisesRegex(AssertionError, assertion)
+                    with outcome:
+                        self.replay.verify_acceptance_preclean_container(
+                            {"Role": "anchor"}, {"Mounts": [private_mount] if has_mount else []}, expectations,
+                            run_directory=self.run, owner_fence_established=True, volume_name="fixture-volume",
+                            volume_mountpoint="/fixture",
+                            check=partial(self.replay.record_check, checks),
+                        )
+                    self.assertIn({"name": assertion, "passed": passed}, checks)
+
     def test_host_run_uses_its_first_stop_start_for_deadline_and_elapsed_time(self):
-        host_run = self.replay.HostRun(self.run, {}, Mock(), io.StringIO())
+        lease = self.replay.LeaseTarget(self.run / "leases", self.daemon, "fixture-volume")
+        host_run = self.replay.HostRun(self.run, {}, Mock(), io.StringIO(), lease)
         self.assertIsNone(host_run.stop_deadline)
         self.assertTrue(host_run.start_stop(100))
         self.assertFalse(host_run.start_stop(127))
@@ -693,16 +1093,56 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
             "brokers": {"google": {"enabled": True}},
         }
 
-    def assert_post_seed_readback(self, scenario, seed_release, outcome):
+    @staticmethod
+    def sample_post_seed_observations():
+        # Hand-authored observations keep the test independent of the driver's expected state.
+        return {
+            "drift-client": {
+                "realm": {"id": "realm-id"},
+                "client": {"id": "client-id", "publicClient": False,
+                           "redirectUris": ["http://127.0.0.1:19999/adversarial-callback"]},
+                "mappers": {"managed-role": {"config": {"claim.value": "viewer"}}},
+                "brokers": {"google": {"enabled": True}},
+            },
+            "drift-mapper": {
+                "realm": {"id": "realm-id"},
+                "client": {"id": "client-id", "publicClient": False,
+                           "redirectUris": ["http://localhost:12000/signin-oidc"]},
+                "mappers": {"managed-role": {"config": {"claim.value": "adversarial"}}},
+                "brokers": {"google": {"enabled": True}},
+            },
+            "drift-broker": {
+                "realm": {"id": "realm-id"},
+                "client": {"id": "client-id", "publicClient": False,
+                           "redirectUris": ["http://localhost:12000/signin-oidc"]},
+                "mappers": {"managed-role": {"config": {"claim.value": "viewer"}}},
+                "brokers": {"google": {"enabled": False}},
+            },
+            "unexpected": {
+                "realm": {"id": "realm-id"},
+                "client": {"id": "client-id", "publicClient": False,
+                           "redirectUris": ["http://127.0.0.1:19999/adversarial-callback"]},
+                "mappers": {"managed-role": {"config": {"claim.value": "adversarial"}}},
+                "brokers": {"google": {"enabled": True}},
+            },
+        }
+
+    def assert_post_seed_readback(self, scenario, after_seed, seed_release, outcome, *, rejection_elapsed=None):
         baseline = self.sample_managed_baseline()
-        after_seed = self.replay.readback.expected_after(baseline, scenario)
         original_seed_bytes = None
+        reaches_browser = seed_release == "unchanged"
+        simulation = ReplaySimulation(
+            self, HostScenario(), WorkerScenario(reaches_checkpoint=True, seed_case=scenario),
+            BrowserScenario(reaches_browser=reaches_browser, exit_code=0 if reaches_browser else None),
+            (StopInventoryScenario(container_state=STOPPED_STATE, rejection_elapsed=rejection_elapsed)
+             if not reaches_browser else StopInventoryScenario()), None,
+        )
 
         def web_state(*args, **kwargs):
             nonlocal original_seed_bytes
-            if not (self.case / "seeds-completed.release").exists():
+            if not (simulation.case / "seeds-completed.release").exists():
                 raise OSError("fixture web is waiting for readback")
-            registration = json.loads((self.case / "registration.json").read_text())
+            registration = json.loads((simulation.case / "registration.json").read_text())
             seed_path = Path(registration["RunDirectory"]) / "state/seed-result.json"
             original_seed_bytes = seed_path.read_bytes()
             replacement = json.loads(original_seed_bytes)
@@ -710,64 +1150,147 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
             seed_path.write_text(json.dumps(replacement))
             return io.StringIO('{"authenticated":false}')
 
-        reaches_browser = seed_release == "unchanged"
         with patch.object(self.replay.readback, "observe", side_effect=[baseline, after_seed]) as readback, \
                 patch.object(self.replay.urllib.request, "urlopen", side_effect=web_state) as web, \
+                patch.object(self.replay, "run_browser", wraps=self.replay.run_browser) as browser, \
                 patch.object(self.replay.secrets, "token_urlsafe",
                              side_effect=["fixture-admin", "fixture-client", "fixture-user-password", "fixture-broker"]):
-            _, receipt = self.run_replay(
-                worker=WorkerScenario(reaches_checkpoint=True, seed_case=scenario),
-                browser=BrowserScenario(reaches_browser=reaches_browser,
-                                        exit_code=0 if reaches_browser else None),
-                expected_exit=0,
-            )
+            _, receipt = self.run_simulation(simulation, expected_exit=0)
 
         self.assertTrue(receipt["passed"])
-        self.assertEqual("unchanged", (self.case / "worker-completed.release").read_text())
-        self.assertEqual(seed_release, (self.case / "seeds-completed.release").read_text())
+        self.assertEqual("unchanged", (simulation.case / "worker-completed.release").read_text())
+        self.assertEqual(seed_release, (simulation.case / "seeds-completed.release").read_text())
         self.assertEqual(["fixture-admin", "fixture-admin"], [call.args[2] for call in readback.call_args_list])
+        self.assertEqual([False, False], [call.kwargs["seed"] for call in readback.call_args_list])
+        self.assertEqual(readback.call_args_list[0].args, readback.call_args_list[1].args)
+        self.assertEqual(readback.call_args_list[0].kwargs, readback.call_args_list[1].kwargs)
         self.assertIn({"name": outcome, "passed": True}, receipt["assertions"])
         self.assertIn({"name": "web-withheld-before-readback", "passed": True}, receipt["assertions"])
         self.assertIn({"name": "post-seed-observation-complete", "passed": True}, receipt["assertions"])
+        case, = receipt["cases"]
+        self.assertEqual([simulation.case / "preclean.release"], simulation.preclean_publications)
+        self.assertTrue(case["preclean"]["leaseHeld"])
+        self.assertTrue(case["preclean"]["activeHeld"])
+        self.assertEqual(simulation.volume_identity, case["preclean"]["volumeIdentity"])
+        self.assertLess(case["result"]["StopSeconds"], 30)
+        self.assertIn({"name": "stop-under30:" + case["scenario"], "passed": True}, receipt["assertions"])
+        if rejection_elapsed is not None:
+            self.assertAlmostEqual(rejection_elapsed, simulation.simulated_rejection_seconds)
+        self.assertFalse(simulation.marker.exists())
+        self.assertFalse((self.run / ("a" * 32) / "private-inputs").exists())
         if reaches_browser:
+            browser.assert_called_once()
             self.assertIsNotNone(original_seed_bytes)
             expected_digest = hashlib.sha256(original_seed_bytes).hexdigest()
             self.assertEqual(expected_digest, receipt["cases"][0]["seedReceiptSha256"])
             readback_evidence = json.loads((self.evidence / "managed-readback.json").read_text())
             self.assertEqual(expected_digest, readback_evidence["seedReceiptSha256"])
-            self.assertEqual("fixture-user", json.loads((self.case / "browser.json").read_text())["ExpectedSubject"])
-            self.assertEqual("fixture-user-password",
-                             json.loads((self.case / "browser-private.json").read_text())["UserPassword"])
+            self.assertEqual("fixture-user", json.loads((simulation.case / "browser.json").read_text())["ExpectedSubject"])
+            self.assertFalse((simulation.case / "browser-private.json").exists())
         else:
             web.assert_not_called()
+            browser.assert_not_called()
+            simulation.host.terminate.assert_not_called()
+            self.assertEqual(scenario + "-0", case["scenario"])
+            self.assertEqual(1, case["exit"])
+            self.assertEqual("ASKEYC031", case["result"]["Code"])
+            self.assertIs(case["result"]["ActiveRetained"], False)
+            self.assertEqual([{"role": "worker", "id": "b" * 64, "pid": 0}], case["preclean"]["stopped"])
+            self.assertIn({"name": "preclean-stopped-owned", "passed": True}, receipt["assertions"])
+            self.assertIn({"name": "post-seed-rejection-latched", "passed": True}, receipt["assertions"])
+            self.assertIn({"name": "drift-rejection-under30", "passed": True}, receipt["assertions"])
             self.assertIn({"name": "web-never-launched", "passed": True}, receipt["assertions"])
+            self.assertFalse((simulation.case / "lifecycle-real-web-intent.json").exists())
+            self.assertFalse((simulation.case / "stop.request").exists())
+            registration = json.loads((simulation.case / "registration.json").read_text())
+            seed_path = Path(registration["RunDirectory"]) / "state/seed-result.json"
+            self.assertEqual("FixtureDriftWritten", json.loads(seed_path.read_text())["code"])
+            self.assertEqual(hashlib.sha256(seed_path.read_bytes()).hexdigest(), case["seedReceiptSha256"])
+            readback_evidence = json.loads((self.evidence / "managed-readback.json").read_text())
+            self.assertEqual(baseline, readback_evidence["before"])
+            self.assertEqual(after_seed, readback_evidence["after"])
+            self.assertEqual(case["seedReceiptSha256"], readback_evidence["seedReceiptSha256"])
 
     def test_unchanged_managed_state_releases_both_pauses_and_reuses_verified_seed_receipt(self):
-        self.assert_post_seed_readback("post-seed-clean", "unchanged", "managed-state-unchanged")
+        self.assert_post_seed_readback("post-seed-clean", self.sample_managed_baseline(),
+                                       "unchanged", "managed-state-unchanged")
 
-    def test_observed_drift_rejects_before_web_starts(self):
-        self.assert_post_seed_readback("drift-client", "drift", "single-declared-change")
+    def test_observed_client_drift_rejects_before_web_starts(self):
+        self.assert_post_seed_readback("drift-client", self.sample_post_seed_observations()["drift-client"],
+                                       "drift", "single-declared-change", rejection_elapsed=29.999)
 
-    def test_unexpected_post_seed_state_withholds_web_release_and_stops_owner(self):
+    def test_observed_mapper_drift_rejects_before_web_starts(self):
+        self.assert_post_seed_readback("drift-mapper", self.sample_post_seed_observations()["drift-mapper"],
+                                       "drift", "single-declared-change")
+
+    def test_observed_broker_drift_rejects_before_web_starts(self):
+        self.assert_post_seed_readback("drift-broker", self.sample_post_seed_observations()["drift-broker"],
+                                       "drift", "single-declared-change")
+
+    def assert_unexpected_post_seed_state(self, scenario, fault):
         baseline = self.sample_managed_baseline()
-        changed = self.replay.readback.expected_after(baseline, "drift-client")
+        changed = self.sample_post_seed_observations()["unexpected"]
         with patch.object(self.replay.readback, "observe", side_effect=[baseline, changed]), \
                 patch.object(self.replay.urllib.request, "urlopen",
-                             return_value=io.StringIO('{"authenticated":false}')) as web:
-            host, receipt = self.run_replay(
-                worker=WorkerScenario(reaches_checkpoint=True, seed_case="post-seed-clean"),
+                             return_value=io.StringIO('{"authenticated":false}')) as web, \
+                patch.object(self.replay, "run_browser", wraps=self.replay.run_browser) as browser:
+            simulation, receipt = self.run_replay(
+                worker=WorkerScenario(reaches_checkpoint=True, seed_case=scenario),
+                stop=StopInventoryScenario(container_state=STOPPED_STATE),
             )
 
-        self.assertEqual("AssertionError: managed-state-unchanged", receipt["fault"])
-        self.assertTrue((self.case / "worker-completed.release").is_file())
-        self.assertFalse((self.case / "seeds-completed.release").exists())
+        self.assertEqual("AssertionError: " + fault, receipt["fault"])
+        self.assertIn({"name": fault, "passed": False}, receipt["assertions"])
+        self.assertTrue((simulation.case / "worker-completed.release").is_file())
+        self.assertFalse((simulation.case / "seeds-completed.release").exists())
         self.assertFalse((self.evidence / "managed-readback.json").exists())
+        self.assertFalse((simulation.case / "lifecycle-real-web-intent.json").exists())
+        self.assertFalse((simulation.case / "stop.request").exists())
         web.assert_not_called()
-        host.terminate.assert_called_once_with()
-        self.assertTrue((self.case / "preclean.release").is_file())
-        self.assertFalse(self.marker.exists())
+        browser.assert_not_called()
+        simulation.host.terminate.assert_called_once_with()
+        self.assertEqual([simulation.case / "preclean.release"], simulation.preclean_publications)
+        self.assertTrue((simulation.case / "preclean.release").is_file())
+        self.assertFalse(simulation.marker.exists())
+        self.assertFalse((self.run / ("a" * 32) / "private-inputs").exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertLess(shutdown["seconds"], 30)
+        self.assertTrue(shutdown["preclean"]["leaseHeld"])
+        self.assertTrue(shutdown["preclean"]["activeHeld"])
+        self.assertEqual(simulation.volume_identity, shutdown["preclean"]["volumeIdentity"])
+        self.assertEqual([{"role": "worker", "id": "b" * 64, "pid": 0}], shutdown["preclean"]["stopped"])
+
+    def test_unexpected_post_seed_state_withholds_web_release_and_stops_owner(self):
+        self.assert_unexpected_post_seed_state("post-seed-clean", "managed-state-unchanged")
+
+    def test_client_drift_with_an_additional_mapper_change_is_rejected(self):
+        self.assert_unexpected_post_seed_state("drift-client", "single-declared-change")
+
+    def test_mapper_drift_with_an_additional_client_change_is_rejected(self):
+        self.assert_unexpected_post_seed_state("drift-mapper", "single-declared-change")
+
+    def test_broker_drift_rejects_a_different_pair_of_changes(self):
+        self.assert_unexpected_post_seed_state("drift-broker", "single-declared-change")
+
+    def test_drift_rejection_at_thirty_seconds_exceeds_the_bound(self):
+        baseline = self.sample_managed_baseline()
+        changed = self.sample_post_seed_observations()["drift-client"]
+        with patch.object(self.replay.readback, "observe", side_effect=[baseline, changed]), \
+                patch.object(self.replay.urllib.request, "urlopen") as web, \
+                patch.object(self.replay, "run_browser", wraps=self.replay.run_browser) as browser:
+            simulation, receipt = self.run_replay(
+                worker=WorkerScenario(reaches_checkpoint=True, seed_case="drift-client"),
+                stop=StopInventoryScenario(container_state=STOPPED_STATE, rejection_elapsed=30),
+            )
+
+        self.assertEqual(30, simulation.simulated_rejection_seconds)
+        self.assertEqual("AssertionError: drift-rejection-under30", receipt["fault"])
+        self.assertIn({"name": "drift-rejection-under30", "passed": False}, receipt["assertions"])
+        self.assertEqual([simulation.case / "preclean.release"], simulation.preclean_publications)
+        self.assertFalse(simulation.marker.exists())
+        simulation.host.terminate.assert_not_called()
+        web.assert_not_called()
+        browser.assert_not_called()
 
     def test_google_baseline_override_withholds_worker_release_and_stops_owner(self):
         origins = {f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (12000, 5000, 5055)}
@@ -802,20 +1325,20 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         with patch.dict(self.replay.ACCEPTANCE_PROFILES, {"skoolit": profile}), \
                 patch.object(self.replay.readback, "observe", return_value=baseline) as observe, \
                 patch.object(self.replay.urllib.request, "urlopen") as web:
-            host, receipt = self.run_replay(
+            simulation, receipt = self.run_replay(
                 worker=WorkerScenario(reaches_checkpoint=True), acceptance="skoolit",
             )
 
         self.assertEqual("AssertionError: google-managed-endpoint-overrides-absent", receipt["fault"])
         self.assertIn({"name": "google-configured-local-readback", "passed": True}, receipt["assertions"])
         self.assertIn({"name": "google-managed-endpoint-overrides-absent", "passed": False}, receipt["assertions"])
-        self.assertFalse((self.case / "worker-completed.release").exists())
-        self.assertFalse((self.case / "seeds-completed.release").exists())
+        self.assertFalse((simulation.case / "worker-completed.release").exists())
+        self.assertFalse((simulation.case / "seeds-completed.release").exists())
         observe.assert_called_once()
         web.assert_not_called()
-        host.terminate.assert_called_once_with()
-        self.assertTrue((self.case / "preclean.release").is_file())
-        self.assertFalse(self.marker.exists())
+        simulation.host.terminate.assert_called_once_with()
+        self.assertTrue((simulation.case / "preclean.release").is_file())
+        self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertLess(shutdown["seconds"], 30)
 
@@ -843,42 +1366,42 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
 
         with patch.object(self.replay.readback, "observe", return_value=baseline), \
                 patch.object(self.replay.urllib.request, "urlopen") as web:
-            host, receipt = self.run_replay(
+            simulation, receipt = self.run_replay(
                 worker=WorkerScenario(reaches_checkpoint=True, receipt=worker_receipt), acceptance="cold",
             )
 
         self.assertEqual("AssertionError: extracted-worker-only", receipt["fault"])
         self.assertIn({"name": "extracted-worker-only", "passed": False}, receipt["assertions"])
-        self.assertFalse((self.case / "worker-completed.release").exists())
+        self.assertFalse((simulation.case / "worker-completed.release").exists())
         web.assert_not_called()
-        host.terminate.assert_called_once_with()
-        self.assertTrue((self.case / "preclean.release").is_file())
-        self.assertFalse(self.marker.exists())
+        simulation.host.terminate.assert_called_once_with()
+        self.assertTrue((simulation.case / "preclean.release").is_file())
+        self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertLess(shutdown["seconds"], 30)
 
     def test_non_boolean_worker_ready_withholds_seed_release_and_stops_owner(self):
         with patch.object(self.replay.readback, "observe") as observe, \
                 patch.object(self.replay.urllib.request, "urlopen") as web:
-            host, receipt = self.run_replay(
+            simulation, receipt = self.run_replay(
                 worker=WorkerScenario(reaches_checkpoint=True, seed_case="post-seed-clean", ready_value="true"),
             )
 
         self.assertEqual("AssertionError: worker-ready-before-seed", receipt["fault"])
         self.assertIn({"name": "worker-ready-before-seed", "passed": False}, receipt["assertions"])
-        self.assertFalse((self.case / "worker-completed.release").exists())
-        self.assertFalse((self.case / "seeds-completed.release").exists())
+        self.assertFalse((simulation.case / "worker-completed.release").exists())
+        self.assertFalse((simulation.case / "seeds-completed.release").exists())
         observe.assert_not_called()
         web.assert_not_called()
-        host.terminate.assert_called_once_with()
-        self.assertTrue((self.case / "preclean.release").is_file())
-        self.assertFalse(self.marker.exists())
+        simulation.host.terminate.assert_called_once_with()
+        self.assertTrue((simulation.case / "preclean.release").is_file())
+        self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertLess(shutdown["seconds"], 30)
 
     def assert_invalid_browser_result_stops_owner(self, browser, failed_assertion):
         with patch.object(self.replay.urllib.request, "urlopen", return_value=io.StringIO('{"authenticated":false}')):
-            host, receipt = self.run_replay(
+            simulation, receipt = self.run_replay(
                 browser=browser,
                 stop=StopInventoryScenario(container_state=STOPPED_STATE),
             )
@@ -886,24 +1409,24 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.assertEqual(f"AssertionError: {failed_assertion}", receipt["fault"])
         self.assertIn({"name": failed_assertion, "passed": False}, receipt["assertions"])
         self.assertNotIn({"name": "real-oidc-browser:success", "passed": True}, receipt["assertions"])
-        browser_evidence = self.evidence / (self.case.name + "-browser")
+        browser_evidence = self.evidence / (simulation.case.name + "-browser")
         self.assertTrue((browser_evidence / "partial.json").is_file())
         self.assertEqual(browser.stop_on != "unobserved",
                          (browser_evidence / "receipt.json").is_file())
-        self.assertFalse((self.case / "stop.request").exists())
-        host.terminate.assert_called_once_with()
-        self.assertTrue((self.case / "preclean.release").is_file())
-        self.assertFalse(self.marker.exists())
+        self.assertFalse((simulation.case / "stop.request").exists())
+        simulation.host.terminate.assert_called_once_with()
+        self.assertTrue((simulation.case / "preclean.release").is_file())
+        self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertLess(shutdown["seconds"], 30)
         self.assertEqual(1, shutdown["exit"])
         self.assertTrue(shutdown["preclean"]["leaseHeld"])
         self.assertEqual(0, shutdown["preclean"]["stopped"][0]["pid"])
-        self.assertEqual([True], self.browser_census_after_stop)
-        registration = json.loads((self.case / "registration.json").read_text())
+        self.assertEqual([True], simulation.browser_census_after_stop)
+        registration = json.loads((simulation.case / "registration.json").read_text())
         seed_path = Path(registration["RunDirectory"]) / "state/seed-result.json"
         self.assertEqual(hashlib.sha256(seed_path.read_bytes()).hexdigest(), shutdown["seedReceiptSha256"])
-        return shutdown["browserHarness"]
+        return simulation, shutdown["browserHarness"]
 
     def test_nonzero_browser_exit_rejects_a_passing_receipt_and_stops_owner(self):
         self.assert_invalid_browser_result_stops_owner(
@@ -970,7 +1493,7 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.assertEqual(receipt, self.replay.read_passing_browser_receipt(path, cold=False, tunnel=True))
 
     def test_unexpected_browser_exit_saves_artifacts_and_observes_copied_processes(self):
-        browser = self.assert_invalid_browser_result_stops_owner(
+        simulation, browser = self.assert_invalid_browser_result_stops_owner(
             BrowserScenario(reaches_browser=True, exit_code=-15), "browser-exited-successfully",
         )
 
@@ -978,29 +1501,29 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.assertFalse(browser["timedOut"])
         self.assertTrue(browser["artifactsCopied"])
         self.assertIs(browser["copiedProcessesAbsent"], True)
-        self.assertEqual([], self.browser_signals)
+        self.assertEqual([], simulation.browser_signals)
 
     def test_browser_timeout_terminates_within_original_watchdog_and_rejects_late_success(self):
-        browser = self.assert_invalid_browser_result_stops_owner(
+        simulation, browser = self.assert_invalid_browser_result_stops_owner(
             BrowserScenario(reaches_browser=True, exit_code=0, stop_on="terminate"),
             "browser-within-watchdog",
         )
 
-        self.assertEqual(["terminate"], self.browser_signals)
-        self.assertEqual([64, 10], self.browser_wait_timeouts)
+        self.assertEqual(["terminate"], simulation.browser_signals)
+        self.assertEqual([64, 10], simulation.browser_wait_timeouts)
         self.assertTrue(browser["timedOut"])
         self.assertEqual(0, browser["exit"])
         self.assertIs(browser["copiedProcessesAbsent"], True)
 
     def test_browser_timeout_records_unobserved_exit_and_retains_partial_artifacts(self):
-        browser = self.assert_invalid_browser_result_stops_owner(
+        simulation, browser = self.assert_invalid_browser_result_stops_owner(
             BrowserScenario(reaches_browser=True, exit_code=-9, resources_closed=False,
                             stop_on="unobserved", process_present=True),
             "browser-within-watchdog",
         )
 
-        self.assertEqual(["terminate", "kill"], self.browser_signals)
-        self.assertEqual([64, 10, 1], self.browser_wait_timeouts)
+        self.assertEqual(["terminate", "kill"], simulation.browser_signals)
+        self.assertEqual([64, 10, 1], simulation.browser_wait_timeouts)
         self.assertTrue(browser["timedOut"])
         self.assertIsNone(browser["exit"])
         self.assertTrue(browser["artifactsCopied"])
@@ -1009,11 +1532,11 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
     def assert_replay_refuses_inconsistent_stopped_state(self, field, value):
         state = {"Running": False, "Paused": False, "Restarting": False, "Pid": 0, "Status": "exited"}
         state[field] = value
-        _, receipt = self.run_replay(stop=StopInventoryScenario(container_state=state))
+        simulation, receipt = self.run_replay(stop=StopInventoryScenario(container_state=state))
 
         self.assertEqual("AssertionError: preclean-stopped-owned", receipt["fault"])
-        self.assertFalse((self.case / "preclean.release").exists())
-        self.assertTrue(self.marker.exists())
+        self.assertFalse((simulation.case / "preclean.release").exists())
+        self.assertTrue(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertIsNone(shutdown["preclean"])
 

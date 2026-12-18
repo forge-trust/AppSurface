@@ -35,24 +35,18 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
     /// <summary>Gets or sets the deadline for each required consumer seed; defaults to 120 seconds.</summary>
     public TimeSpan LocalSeedTimeout { get; set; } = TimeSpan.FromSeconds(120);
 
-    /// <summary>Validates and captures the ownership and startup settings for a normal supervised run.</summary>
+    /// <summary>Validates and copies the current ownership and startup settings without discovering defaults again.</summary>
     internal AppSurfaceKeycloakSupervisedOptions Snapshot()
     {
-        var ownership = SnapshotOwnership();
+        var snapshot = (AppSurfaceKeycloakSupervisedOptions)MemberwiseClone();
+        var ownership = snapshot.SnapshotOwnership();
         const string timeoutFix = "Use a duration greater than zero and at most 10 minutes.";
-        RequireOption(AppSurfaceKeycloakImageReference.HasPinnedDigest(KeycloakImage), nameof(KeycloakImage), ImagePinFix);
-        RequireOption(ValidTimeout(TransportReadyTimeout), nameof(TransportReadyTimeout), timeoutFix);
-        RequireOption(ValidTimeout(LocalSeedTimeout), nameof(LocalSeedTimeout), timeoutFix);
-        return new()
-        {
-            LeaseRoot = ownership.LeaseRoot,
-            RunRoot = ownership.RunRoot,
-            DockerEndpoint = ownership.DockerEndpoint,
-            RuntimeImage = ownership.RuntimeImage,
-            KeycloakImage = KeycloakImage,
-            TransportReadyTimeout = TransportReadyTimeout,
-            LocalSeedTimeout = LocalSeedTimeout
-        };
+        RequireOption(AppSurfaceKeycloakImageReference.HasPinnedDigest(snapshot.KeycloakImage), nameof(KeycloakImage), ImagePinFix);
+        RequireOption(ValidTimeout(snapshot.TransportReadyTimeout), nameof(TransportReadyTimeout), timeoutFix);
+        RequireOption(ValidTimeout(snapshot.LocalSeedTimeout), nameof(LocalSeedTimeout), timeoutFix);
+        snapshot.LeaseRoot = ownership.LeaseRoot;
+        snapshot.RunRoot = ownership.RunRoot;
+        return snapshot;
     }
 
     /// <summary>Validates and captures the ownership settings needed by both normal startup and guarded recovery.</summary>

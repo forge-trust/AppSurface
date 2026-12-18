@@ -1,9 +1,19 @@
 using System.Text.Json;
+using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Coverage.NativeInventory;
 
 /// <summary>A closed repository-native coverage producer declaration shared by CI and both adapters.</summary>
+/// <param name="Id">Stable capture producer ID.</param>
+/// <param name="Runner">Hosted runner label.</param>
+/// <param name="NativePlatform">Platform recorded in the capture.</param>
+/// <param name="OsArchitecture">Required OS architecture, or empty for a baseline producer.</param>
+/// <param name="ProcessArchitecture">Required process architecture, or empty for a baseline producer.</param>
+/// <param name="TestProjects">Exact project subset attested by the producer.</param>
+/// <param name="Filter">Effective filter declared in the capture policy and manifest.</param>
+/// <param name="Keycloak">Whether this producer runs a dedicated Keycloak ARM64 lane.</param>
+/// <param name="ReusesSolutionCollection">Whether solution collection supplies this producer instead of the hosted matrix.</param>
 internal sealed record NativeCoverageProducer(
     string Id,
     string Runner,
@@ -12,7 +22,12 @@ internal sealed record NativeCoverageProducer(
     string ProcessArchitecture,
     IReadOnlyList<string> TestProjects,
     string Filter,
-    bool Keycloak);
+    bool Keycloak,
+    bool ReusesSolutionCollection = false)
+{
+    /// <summary>Projects the same project and filter declarations into Dogfood's fan-in policy.</summary>
+    internal CoverageSupplement ToSupplement() => new(Id, NativePlatform, Filter, TestProjects);
+}
 
 /// <summary>Single source for the baseline three producers and optional two Keycloak ARM64 producers.</summary>
 internal static class NativeCoverageProducerInventory
@@ -32,8 +47,8 @@ internal static class NativeCoverageProducerInventory
     /// <summary>Maximum admitted line and branch records per hosted v3 operation.</summary>
     internal const int V3MaximumAdmittedRecords = 4_000_000;
 
-    /// <summary>Maximum staged files per hosted v3 operation.</summary>
-    internal const int V3MaximumStagedFiles = 10_000;
+    /// <summary>Maximum staged files per hosted v3 operation, including the publication completion marker.</summary>
+    internal const int V3MaximumStagedFiles = CoverageFanInPublication.MaximumStagedFiles;
 
     /// <summary>The repository-relative directory for the Aspire Keycloak adapter tests.</summary>
     internal const string KeycloakAdapterTestDirectory = "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests";
@@ -62,7 +77,7 @@ internal static class NativeCoverageProducerInventory
         var filter = NativeCoverageTestInventory.ReadFilter();
         return
         [
-            new("linux", "ubuntu-latest", "Linux", "", "", projects, filter, false),
+            new("linux", "ubuntu-latest", "Linux", "", "", projects, "solution", Keycloak: false, ReusesSolutionCollection: true),
             new("windows", "windows-latest", "Windows", "", "", projects, filter, false),
             new("darwin", "macos-latest", "Darwin", "", "", projects, filter, false)
         ];
@@ -87,17 +102,9 @@ internal static class NativeCoverageProducerInventory
     internal static byte[] SerializeWorkflowInventory(bool includeKeycloak)
     {
         var producers = Create(includeKeycloak);
-        var matrix = producers.Select(producer => new
-        {
-            producerId = producer.Id,
-            runner = producer.Runner,
-            nativePlatform = producer.NativePlatform,
-            osArchitecture = producer.OsArchitecture,
-            processArchitecture = producer.ProcessArchitecture,
-            testProjects = producer.TestProjects,
-            filter = producer.Filter,
-            keycloak = producer.Keycloak
-        }).ToArray();
+        var matrix = producers.Where(producer => !producer.ReusesSolutionCollection)
+            .Select(producer => ToWorkflowProducer(producer, "producerId"))
+            .ToArray();
         return JsonSerializer.SerializeToUtf8Bytes(new
         {
             cardinality = producers.Count,
@@ -106,9 +113,24 @@ internal static class NativeCoverageProducerInventory
             collector = new { packageId = V3CollectorPackageId, version = V3CollectorPackageVersion },
             accountingScopeId = V3AccountingScopeId,
             accountingLimits = new { maximumAdmittedRecords = V3MaximumAdmittedRecords, maximumStagedFiles = V3MaximumStagedFiles },
+            projectExecutionStatuses = CoverageTimingExecutionStatusNames.All,
+            terminatedProjectExecutionStatus = CoverageTimingExecutionStatusNames.Terminated,
             keycloakFailureSummaryNamespaces = includeKeycloak ? KeycloakFailureSummaryNamespaces : null,
-            producers,
+            producers = producers.Select(producer => ToWorkflowProducer(producer, "id")).ToArray(),
             matrix = new { include = matrix }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
     }
+
+    /// <summary>Projects the published producer fields using the ID key required by the workflow consumer.</summary>
+    private static Dictionary<string, object> ToWorkflowProducer(NativeCoverageProducer producer, string idKey) => new()
+    {
+        [idKey] = producer.Id,
+        ["runner"] = producer.Runner,
+        ["nativePlatform"] = producer.NativePlatform,
+        ["osArchitecture"] = producer.OsArchitecture,
+        ["processArchitecture"] = producer.ProcessArchitecture,
+        ["testProjects"] = producer.TestProjects,
+        ["filter"] = producer.Filter,
+        ["keycloak"] = producer.Keycloak
+    };
 }

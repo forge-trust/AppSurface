@@ -96,6 +96,61 @@ def stage_acceptance_bootstrap(bootstrap: Path, packages: Path, root: Path) -> s
     return pin
 
 
+def stage_lifecycle_probe(dotnet: Path, root: Path, evidence: Path) -> dict:
+    """Build the framework-only lifecycle probe offline and describe the staged outputs."""
+    assembly_name = 'LifecycleProbe'
+    payload_probe = root / 'payload' / f'{assembly_name}.dll'
+    destinations = (
+        payload_probe,
+        payload_probe.with_suffix('.deps.json'),
+        payload_probe.with_suffix('.runtimeconfig.json'),
+    )
+    for destination in destinations:
+        if os.path.lexists(destination):
+            raise ValueError(f'payload already contains {destination.name}')
+
+    source_directory = root / 'probe-source'
+    source_directory.mkdir()
+    source_digest = stage_source_file(
+        Path(__file__).with_name('lifecycle-probe') / 'Program.cs', source_directory / 'Program.cs',
+    )
+    project = source_directory / f'{assembly_name}.csproj'
+    project.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
+        f'<OutputType>Exe</OutputType><AssemblyName>{assembly_name}</AssemblyName>'
+        '<ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><UseAppHost>false</UseAppHost>'
+        '<TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup></Project>'
+    )
+    result = run_offline_build(
+        dotnet, project, cache_root=root / 'probe-build',
+        restore_log=evidence / 'lifecycle-probe-restore.log',
+        output_log=evidence / 'lifecycle-probe-build.log',
+    )
+    if result.failed_stage is not None:
+        raise RuntimeError('lifecycle probe ' + result.failed_stage + ' failed')
+
+    output = source_directory / 'bin/Release/net10.0'
+    for destination in destinations:
+        with (output / destination.name).open('rb') as source, destination.open('xb') as target:
+            shutil.copyfileobj(source, target)
+
+    return {
+        'sourcePath': 'tests/keycloak-identity-feasibility/lifecycle-probe/Program.cs',
+        'sourceSha256': source_digest,
+        'projectSha256': sha(project),
+        'nugetConfigSha256': sha(project.with_name('NuGet.Config')),
+        'assemblySha256': sha(payload_probe),
+        'targetFramework': 'net10.0',
+        'sdkVersion': SDK_VERSION,
+        'commands': [{'stage': step.stage, 'exit': step.exit_code} for step in result.commands],
+        'frameworkOnly': True,
+        'packageLibraries': [],
+        'emptyPrivateCache': True,
+        'noPackageFeeds': True,
+        'compiledOutsideCheckout': True,
+    }
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--pure',type=Path,required=True);p.add_argument('--adapter',type=Path,required=True)
@@ -117,7 +172,7 @@ def main():
     sdk_pin_bytes = (repo / 'global.json').read_bytes()
     root=Path(tempfile.mkdtemp(prefix='i888-normal-prepared-',dir='/private/tmp')).resolve()
     stage_and_verify_sdk_pin(dotnet, root, sdk_pin_bytes, required_version=SDK_VERSION)
-    for name in ('host', 'source', 'probe-source'):
+    for name in ('host', 'source'):
         (root/name).mkdir()
     bootstrap=repo/'tests/keycloak-identity-feasibility/acceptance-apphost'
     aspire_version = stage_acceptance_bootstrap(bootstrap, aspire_packages, root)
@@ -153,30 +208,7 @@ def main():
     commands = [{'stage': step.stage, 'exit': step.exit_code} for step in result.commands]
     shutil.copyfile(root / 'source/bin/Release/net10.0' / NORMAL_REPLAY_APPHOST_DLL,
                     root / 'host' / NORMAL_REPLAY_APPHOST_DLL)
-    probe_source=root/'probe-source/Program.cs'
-    probe_source_sha256 = stage_source_file(
-        Path(__file__).with_name('lifecycle-probe') / 'Program.cs', probe_source
-    )
-    probe_project=root/'probe-source/LifecycleProbe.csproj'
-    probe_project.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType><AssemblyName>LifecycleProbe</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><UseAppHost>false</UseAppHost><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup></Project>')
-    probe_cache = root/'probe-build'
-    probe_result = run_offline_build(dotnet, probe_project, cache_root=probe_cache,
-                                     restore_log=a.evidence/'lifecycle-probe-restore.log',
-                                     output_log=a.evidence/'lifecycle-probe-build.log')
-    if probe_result.failed_stage is not None:
-        raise RuntimeError('lifecycle probe ' + probe_result.failed_stage + ' failed')
-    probe_commands = [{'stage': step.stage, 'exit': step.exit_code} for step in probe_result.commands]
-    probe_config = probe_project.with_name('NuGet.Config')
-    probe_dll=root/'probe-source/bin/Release/net10.0/LifecycleProbe.dll'
-    payload_probe=root/'payload/LifecycleProbe.dll'
-    if payload_probe.exists():raise ValueError('payload already contains LifecycleProbe.dll')
-    shutil.copyfile(probe_dll,payload_probe)
-    for suffix in ['deps.json','runtimeconfig.json']:
-        shutil.copyfile(probe_dll.with_name('LifecycleProbe.'+suffix),root/'payload'/('LifecycleProbe.'+suffix))
-    probe_manifest={'sourcePath':'tests/keycloak-identity-feasibility/lifecycle-probe/Program.cs','sourceSha256':probe_source_sha256,
-                    'projectSha256':sha(probe_project),'nugetConfigSha256':sha(probe_config),'assemblySha256':sha(payload_probe),
-                    'targetFramework':'net10.0','sdkVersion':SDK_VERSION,'commands':probe_commands,'frameworkOnly':True,
-                    'packageLibraries':[],'emptyPrivateCache':True,'noPackageFeeds':True,'compiledOutsideCheckout':True}
+    probe_manifest = stage_lifecycle_probe(dotnet, root, a.evidence)
     (a.evidence/'lifecycle-probe-manifest.json').write_text(json.dumps(probe_manifest,indent=2)+'\n')
     receipt={'schema':1,'passed':True,'root':str(root),'sdk':str(dotnet.parent),
              'purePackageSha256':pure_sha256,'adapterPackageSha256':adapter_sha256,

@@ -52,6 +52,24 @@ foreach ($projectPath in $declaredProjects) {
     }
 }
 
+# Only the trusted workflow inventory defines the timing status allowlist.
+$projectExecutionStatuses = $inventory['projectExecutionStatuses']
+$terminatedProjectExecutionStatus = $inventory['terminatedProjectExecutionStatus']
+if ($projectExecutionStatuses -isnot [array] -or $projectExecutionStatuses.Count -eq 0 -or
+    $terminatedProjectExecutionStatus -isnot [string]) {
+    throw 'The native coverage inventory has an invalid execution status declaration.'
+}
+$statusNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($name in $projectExecutionStatuses) {
+    if ($name -isnot [string] -or $name.Length -gt 64 -or $name -cnotmatch '\A[a-z]+(?:-[a-z]+)*\z' -or
+        !$statusNames.Add($name)) {
+        throw 'The native coverage inventory has an invalid execution status declaration.'
+    }
+}
+if (!$statusNames.Contains($terminatedProjectExecutionStatus)) {
+    throw 'The native coverage inventory has an invalid execution status declaration.'
+}
+
 $primaryProject = $declaredProjects[0]
 
 function Read-TimingInput([string] $CollectionDirectory) {
@@ -77,7 +95,14 @@ function Read-TimingInput([string] $CollectionDirectory) {
     }
 }
 
-function Select-TimingProject($Timings, [string[]] $DeclaredProjects, [string] $PrimaryProject) {
+function Select-TimingProject {
+    param(
+        $Timings,
+        [string[]] $DeclaredProjects,
+        [string] $PrimaryProject,
+        [Collections.Generic.HashSet[string]] $StatusNames,
+        [string] $TerminatedProjectExecutionStatus
+    )
     if ($Timings -isnot [Collections.IDictionary] -or $Timings['projects'] -isnot [array]) { return $null }
 
     $primary = $null
@@ -95,8 +120,7 @@ function Select-TimingProject($Timings, [string[]] $DeclaredProjects, [string] $
             [int] $rawExitCode
         } else { $null }
         $status = $entry['executionStatus']
-        $executionStatus = if ($status -is [string] -and
-            $status -cin @('pending', 'running', 'completed', 'terminated', 'skipped-after-terminal')) {
+        $executionStatus = if ($status -is [string] -and $StatusNames.Contains($status)) {
             $status
         } else { 'unavailable' }
         $candidate = @{
@@ -109,7 +133,7 @@ function Select-TimingProject($Timings, [string[]] $DeclaredProjects, [string] $
         if ($candidate.hasNonzeroExit) {
             return $candidate
         }
-        if ($executionStatus -ceq 'terminated') {
+        if ($executionStatus -ceq $TerminatedProjectExecutionStatus) {
             $terminated ??= $candidate
         }
         if ($declaredProject -ceq $PrimaryProject) {
@@ -168,7 +192,8 @@ function Get-FailedTestMethods($Project, [string] $CollectionDirectory, [string[
 }
 
 $timings = Read-TimingInput -CollectionDirectory $CollectionDirectory
-$selected = Select-TimingProject -Timings $timings -DeclaredProjects $declaredProjects -PrimaryProject $primaryProject
+$selected = Select-TimingProject -Timings $timings -DeclaredProjects $declaredProjects -PrimaryProject $primaryProject `
+    -StatusNames $statusNames -TerminatedProjectExecutionStatus $terminatedProjectExecutionStatus
 $summaryProject = $primaryProject
 $executionStatus = 'unavailable'
 $exitCode = $null

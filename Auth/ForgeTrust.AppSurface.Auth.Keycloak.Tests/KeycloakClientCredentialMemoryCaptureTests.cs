@@ -24,8 +24,9 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
             MaximumWrite = 7,
             MaximumRead = 5,
             InterruptedWrites = 2,
-            InterruptedReads = 2,
-            InterruptedTrailingReads = 2
+            // Each read phase may use its entire interruption budget.
+            InterruptedReads = 16,
+            InterruptedTrailingReads = 16
         };
         var clock = new MutableClock(Now);
 
@@ -783,6 +784,26 @@ public sealed class KeycloakClientCredentialMemoryCaptureTests
             trailingReadCapture.Reference, trailingReadNative, new MutableClock(Now)));
         Assert.Equal(new[] { holder }, trailingReadNative.ActiveDescriptors);
         Assert.Equal(new[] { holder + 1, holder + 2 }, trailingReadNative.ClosedDescriptors.Order());
+    }
+
+    [Fact]
+    public void PartialFrameReadDoesNotResetTheInterruptionBudget()
+    {
+        var native = new FakeNative { MaximumRead = 5, InterruptedReads = 16 };
+        var clock = new MutableClock(Now);
+        using var capture = Create(native, clock, "opaque-secret");
+        native.BeforeRead = (_, offset) =>
+        {
+            if (offset == 0) return;
+            native.BeforeRead = null;
+            native.InterruptedReads = 1;
+        };
+
+        var error = Assert.Throws<InvalidDataException>(() =>
+            KeycloakClientCredentialMemoryCapture.Read(capture.Reference, native, clock));
+
+        Assert.Equal("Sealed credential frame read was interrupted.", error.Message);
+        Assert.Equal(1, native.ActiveHandleCount);
     }
 
     [Fact]

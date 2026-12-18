@@ -479,7 +479,7 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void PayloadLinksAreRejectedBeforeAnyCopy(bool directoryLink)
+    public async Task PayloadLinksAreRejectedBeforeAnyCopy(bool directoryLink)
     {
         using var folder = new TempDirectory();
         var source = TestPathUtils.PathUnder(folder.Path, "source");
@@ -490,14 +490,15 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         if (directoryLink) Directory.CreateSymbolicLink(TestPathUtils.PathUnder(source, "nested"), outside);
         else File.CreateSymbolicLink(TestPathUtils.PathUnder(source, "linked"), TestPathUtils.PathUnder(outside, "private"));
 
-        Assert.Throws<IOException>(() => SupervisedKeycloakRunStager.CopyPayload(source, destination));
+        await Assert.ThrowsAsync<IOException>(() =>
+            SupervisedKeycloakRunStager.CopyPayloadAsync(source, destination, CancellationToken.None));
 
         Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
         Assert.Equal("must-not-copy", File.ReadAllText(TestPathUtils.PathUnder(outside, "private")));
     }
 
     [Fact]
-    public void PayloadCopyPreservesNestedClosureOnTheQualifiedHost()
+    public async Task PayloadCopyPreservesNestedClosureOnTheQualifiedHost()
     {
         using var folder = new TempDirectory();
         var source = TestPathUtils.PathUnder(folder.Path, "source"); var destination = TestPathUtils.PathUnder(folder.Path, "destination");
@@ -507,20 +508,21 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
 
         if (!IsQualifiedPayloadCopyHost)
         {
-            Assert.Throws<PlatformNotSupportedException>(() => SupervisedKeycloakRunStager.CopyPayload(source, destination));
+            await Assert.ThrowsAsync<PlatformNotSupportedException>(() =>
+                SupervisedKeycloakRunStager.CopyPayloadAsync(source, destination, CancellationToken.None));
             Assert.Empty(Directory.EnumerateFiles(destination, "*", SearchOption.AllDirectories));
             Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(original));
             return;
         }
 
-        SupervisedKeycloakRunStager.CopyPayload(source, destination);
+        await SupervisedKeycloakRunStager.CopyPayloadAsync(source, destination, CancellationToken.None);
 
         Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(TestPathUtils.PathUnder(destination, "nested", "data.bin")));
         Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(original));
     }
 
     [Fact]
-    public void PayloadCopyRejectsFifoWithoutWaitingForAWriter()
+    public async Task PayloadCopyRejectsFifoWithoutWaitingForAWriter()
     {
         if (!IsQualifiedPayloadCopyHost) return;
         using var folder = new TempDirectory();
@@ -531,8 +533,75 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         var fifo = TestPathUtils.PathUnder(source, "leftover.pipe");
         Assert.Equal(0, mkfifo(fifo, 0x180u));
 
-        Assert.Throws<IOException>(() => SupervisedKeycloakRunStager.CopyPayload(source, destination));
+        await Assert.ThrowsAsync<IOException>(() =>
+            SupervisedKeycloakRunStager.CopyPayloadAsync(source, destination, CancellationToken.None));
         Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
+    }
+
+    [Fact]
+    public async Task PayloadFileCopyObservesCancellationAfterWritingTheFirstByte()
+    {
+        using var folder = new TempDirectory();
+        using var cancellation = new CancellationTokenSource();
+        using var input = new CancelOnSecondReadStream(cancellation);
+        using var output = File.Create(TestPathUtils.PathUnder(folder.Path, "payload"));
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            SupervisedKeycloakRunStager.CopyFileContentsAsync(input, output, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.Equal(1, input.Position);
+        Assert.Equal(1, output.Length);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(128 * 1024 + 3)]
+    public async Task StagedAssemblyMatchesPackagedBytes(int length)
+    {
+        var bytes = new byte[length];
+        Array.Fill(bytes, (byte)0xa5);
+        using var staged = new MemoryStream(bytes);
+        using var packaged = new MemoryStream(bytes);
+
+        Assert.True(await SupervisedKeycloakRunStager.HaveSameAssemblyBytesAsync(staged, packaged, CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StagedAssemblyRejectsDifferentLengthOrFinalByte(bool sameLength)
+    {
+        var bytes = new byte[128 * 1024 + 3];
+        var stagedBytes = sameLength ? (byte[])bytes.Clone() : bytes[..^1];
+        if (sameLength) stagedBytes[^1] = 1;
+        using var staged = new MemoryStream(stagedBytes);
+        using var packaged = new MemoryStream(bytes);
+
+        Assert.False(await SupervisedKeycloakRunStager.HaveSameAssemblyBytesAsync(staged, packaged, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task StagedAssemblyComparisonObservesCancellationDuringRead()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var staged = new CancelOnSecondReadStream(cancellation);
+        using var packaged = new MemoryStream([1, 2]);
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            SupervisedKeycloakRunStager.HaveSameAssemblyBytesAsync(staged, packaged, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.Equal(1, staged.Position);
+    }
+
+    private sealed class CancelOnSecondReadStream(CancellationTokenSource cancellation) : MemoryStream([1, 2])
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position != 0) cancellation.Cancel();
+            return base.ReadAsync(buffer[..1], cancellationToken);
+        }
     }
 
     private static bool IsQualifiedPayloadCopyHost =>
@@ -544,7 +613,7 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     [Theory]
     [InlineData("a:b.dll")]
     [InlineData(@"\data.bin")]
-    public void PayloadCopyPreservesNativeUnixNames(string fileName)
+    public async Task PayloadCopyPreservesNativeUnixNames(string fileName)
     {
         if (!IsQualifiedPayloadCopyHost) return;
 
@@ -557,7 +626,7 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         var original = Path.GetFullPath(fileName, source);
         File.WriteAllText(original, "payload");
 
-        SupervisedKeycloakRunStager.CopyPayload(source, destination);
+        await SupervisedKeycloakRunStager.CopyPayloadAsync(source, destination, CancellationToken.None);
 
         var copy = Assert.Single(Directory.EnumerateFiles(destination));
         Assert.Equal(fileName, Path.GetFileName(copy));
@@ -781,21 +850,23 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     }
 
     [Fact]
-    public void EmptyAndOversizedPayloadsFailBeforeCopyingAnyEntry()
+    public async Task EmptyAndOversizedPayloadsFailBeforeCopyingAnyEntry()
     {
         using var folder = new TempDirectory();
         var source = TestPathUtils.PathUnder(folder.Path, "source");
         var destination = TestPathUtils.PathUnder(folder.Path, "destination");
         Directory.CreateDirectory(source);
         Directory.CreateDirectory(destination);
-        Assert.Throws<IOException>(() => SupervisedKeycloakRunStager.CopyPayload(source, destination));
+        await Assert.ThrowsAsync<IOException>(() =>
+            SupervisedKeycloakRunStager.CopyPayloadAsync(source, destination, CancellationToken.None));
 
         File.WriteAllText(TestPathUtils.PathUnder(source, "App.dll"), "payload");
         for (var index = 0; index < 4096; index++)
         {
             Directory.CreateDirectory(TestPathUtils.PathUnder(source, $"folder-{index}"));
         }
-        Assert.Throws<IOException>(() => SupervisedKeycloakRunStager.CopyPayload(source, destination));
+        await Assert.ThrowsAsync<IOException>(() =>
+            SupervisedKeycloakRunStager.CopyPayloadAsync(source, destination, CancellationToken.None));
         Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
     }
 

@@ -14,7 +14,6 @@ from unittest.mock import patch
 
 import memory_fixture
 import replay_environment
-from memory_fixture import Docker, STOP_LIMIT, commit_active_marker_clear, durable_new, held_lock
 from worker_payload import WORKER_DLL, WORKER_OUTPUT_DIRECTORY
 
 
@@ -30,20 +29,53 @@ class DurableRecordTests(unittest.TestCase):
         cls.legacy = importlib.util.module_from_spec(legacy_spec)
         legacy_spec.loader.exec_module(cls.legacy)
 
-    def test_stop_limit_remains_thirty_seconds(self):
-        self.assertEqual(30.0, STOP_LIMIT)
+    def test_stop_bound_remains_thirty_seconds(self):
+        self.assertEqual(30.0, replay_environment.STOP_BOUND_SECONDS)
+
+    def test_run_bind_classification_preserves_lexical_paths_and_exact_volume_mountpoints(self):
+        run = Path("/fixture/run")
+        volume = "/volumes/volume/data"
+        cases = (
+            ("/fixture/run/private", volume, "run"),
+            ("/fixture/run/private", "/fixture/run/private", "run"),
+            (volume, volume, "volume"),
+            (volume + "/", volume, None),
+            (volume, None, None),
+            ("/fixture/run/../other", volume, None),
+            ("fixture/run/private", volume, None),
+            (None, volume, None),
+        )
+        for source, mountpoint, expected in cases:
+            with self.subTest(source=source, mountpoint=mountpoint):
+                self.assertEqual(expected, replay_environment.classify_run_bind_source(source, run, mountpoint))
+
+    def test_stop_deadline_uses_raw_time_and_preserves_command_cap(self):
+        deadline = 130.0
+        near_deadline = 129.9999996
+        self.assertEqual(30.0, round(near_deadline - 100.0, 6))
+        self.assertFalse(replay_environment.stop_deadline_expired(deadline, now=near_deadline))
+        self.assertGreater(replay_environment.stop_time_remaining(deadline, now=near_deadline), 0)
+        self.assertEqual(8, replay_environment.stop_time_remaining(deadline, maximum=8, now=100.0))
+
+    def test_stop_deadline_expires_at_the_boundary(self):
+        for now in (130.0, 130.000001):
+            with self.subTest(now=now):
+                self.assertTrue(replay_environment.stop_deadline_expired(130.0, now=now))
+                with self.assertRaisesRegex(TimeoutError, "normal replay stop deadline exhausted"):
+                    replay_environment.stop_time_remaining(
+                        130.0, maximum=8, now=now, message="normal replay stop deadline exhausted")
 
     def test_durable_new_publishes_complete_json_without_overwriting(self):
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / "controller.ready"
             value = {"containerId": "a" * 64, "ready": True}
 
-            durable_new(target, value)
+            memory_fixture.durable_new(target, value)
 
             self.assertEqual(value, json.loads(target.read_text()))
             original = target.read_bytes()
             with self.assertRaises(FileExistsError):
-                durable_new(target, {"ready": False})
+                memory_fixture.durable_new(target, {"ready": False})
             self.assertEqual(original, target.read_bytes())
             self.assertEqual([target], list(Path(temporary).iterdir()))
 
@@ -52,17 +84,17 @@ class DurableRecordTests(unittest.TestCase):
             root = Path(temporary)
             marker = root / "active.json"
             expected = {"ownerId": "fixture-owner"}
-            durable_new(marker, expected)
+            memory_fixture.durable_new(marker, expected)
             sync_directory = replay_environment.sync_directory
 
             def sync_cleared_marker(path):
                 self.assertFalse(marker.exists())
                 sync_directory(path)
 
-            with held_lock(root), \
+            with memory_fixture.held_lock(root), \
                     patch.object(replay_environment, "sync_directory", side_effect=sync_cleared_marker), \
                     patch.object(memory_fixture.time, "monotonic", side_effect=[100.0, 105.0]):
-                self.assertEqual(105.0, commit_active_marker_clear(marker, expected, 130.0))
+                self.assertEqual(105.0, replay_environment.commit_active_marker_clear(marker, expected, 130.0))
 
             self.assertFalse(marker.exists())
 
@@ -71,15 +103,15 @@ class DurableRecordTests(unittest.TestCase):
             root = Path(temporary)
             marker = root / "active.json"
             recorded = {"ownerId": "fixture-owner"}
-            durable_new(marker, recorded)
+            memory_fixture.durable_new(marker, recorded)
             original = marker.read_bytes()
 
-            with held_lock(root), patch.object(replay_environment, "sync_directory") as sync, \
+            with memory_fixture.held_lock(root), patch.object(replay_environment, "sync_directory") as sync, \
                     patch.object(memory_fixture.time, "monotonic", return_value=130.0):
                 with self.assertRaisesRegex(RuntimeError, "active record changed"):
-                    commit_active_marker_clear(marker, {"ownerId": "wrong-owner"}, 130.0)
+                    replay_environment.commit_active_marker_clear(marker, {"ownerId": "wrong-owner"}, 130.0)
                 with self.assertRaisesRegex(TimeoutError, "shared stop deadline exhausted"):
-                    commit_active_marker_clear(marker, recorded, 130.0)
+                    replay_environment.commit_active_marker_clear(marker, recorded, 130.0)
 
             self.assertEqual(original, marker.read_bytes())
             sync.assert_not_called()
@@ -90,7 +122,7 @@ class DurableRecordTests(unittest.TestCase):
                 root = Path(temporary)
                 marker = root / "active.json"
                 expected = {"ownerId": "fixture-owner"}
-                durable_new(marker, expected)
+                memory_fixture.durable_new(marker, expected)
                 original = marker.read_bytes()
                 sync_directory = replay_environment.sync_directory
                 sync_calls = []
@@ -101,12 +133,13 @@ class DurableRecordTests(unittest.TestCase):
                         raise error
                     sync_directory(path)
 
-                with held_lock(root), patch.object(replay_environment, "sync_directory", side_effect=observe_sync), \
+                with memory_fixture.held_lock(root), patch.object(replay_environment, "sync_directory", side_effect=observe_sync), \
                         patch.object(memory_fixture.time, "monotonic", side_effect=[100.0, 130.0]):
                     injected_failure = error if isinstance(error, TimeoutError) else None
                     with self.assertRaisesRegex(type(error) if error is not None else TimeoutError,
                                                 str(error) if error is not None else "shared stop deadline exhausted"):
-                        commit_active_marker_clear(marker, expected, 130.0, injected_failure=injected_failure)
+                        replay_environment.commit_active_marker_clear(
+                            marker, expected, 130.0, injected_failure=injected_failure)
 
                 self.assertEqual([False, True], sync_calls)
                 self.assertEqual(original, marker.read_bytes())
@@ -124,11 +157,11 @@ class DurableRecordTests(unittest.TestCase):
                 sync_calls.append(marker.exists())
                 sync_directory(path)
 
-            with held_lock(root), \
+            with memory_fixture.held_lock(root), \
                     patch.object(replay_environment, "sync_directory", side_effect=observe_sync), \
                     patch.object(replay_environment.time, "monotonic", side_effect=[100.0, 130.0]):
                 with self.assertRaisesRegex(TimeoutError, "shared stop deadline exhausted"):
-                    commit_active_marker_clear(
+                    replay_environment.commit_active_marker_clear(
                         marker, {"ownerId": "fixture-owner"}, 130.0, expected_bytes=original)
 
             self.assertEqual([False, True], sync_calls)
@@ -140,24 +173,26 @@ class DurableRecordTests(unittest.TestCase):
             marker = root / "active.json"
             expected = {"ownerId": "fixture-owner"}
             replacement = b'{"ownerId":"replacement"}\n'
-            durable_new(marker, expected)
+            memory_fixture.durable_new(marker, expected)
 
             def publish_replacement(path):
                 self.assertFalse(marker.exists())
                 marker.write_bytes(replacement)
                 raise OSError("injected directory sync failure")
 
-            with held_lock(root), \
+            with memory_fixture.held_lock(root), \
                     patch.object(replay_environment, "sync_directory", side_effect=publish_replacement), \
                     patch.object(replay_environment.time, "monotonic", return_value=100.0):
                 with self.assertRaises(FileExistsError):
-                    commit_active_marker_clear(marker, expected, 130.0)
+                    replay_environment.commit_active_marker_clear(marker, expected, 130.0)
 
             self.assertEqual(replacement, marker.read_bytes())
 
     def test_legacy_prime_uses_qualified_marker_commit_and_preserves_record_shape(self):
-        for historical_uid, replace_marker in ((True, False), (True, True), (False, False)):
-            with self.subTest(historical_uid=historical_uid, replace_marker=replace_marker), \
+        cases = [(historical_uid, marker_change) for historical_uid in (True, False)
+                 for marker_change in (None, "after-create", "during-remove")]
+        for historical_uid, marker_change in cases:
+            with self.subTest(historical_uid=historical_uid, marker_change=marker_change), \
                     tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 import_directory = root / "import"
@@ -170,8 +205,23 @@ class DurableRecordTests(unittest.TestCase):
                 running = set()
                 created = {}
                 stopped_before_remove = []
-                replacement_bytes = b'{"ownerId":"foreign-replacement"}\n'
+                events = []
+                mutation = {}
                 marker_path = root / "legacy-bootstrap" / "active.json"
+                private = marker_path.parent / "private"
+
+                def replace_active_marker():
+                    self.assertFalse(mutation)
+                    original = marker_path.read_bytes()
+                    mutation["private"] = {path.name: path.read_bytes() for path in private.iterdir()}
+                    if marker_change == "after-create":
+                        # The same JSON with different bytes must still invalidate the publication.
+                        replacement = original + b"\n"
+                    else:
+                        replacement = b'{"ownerId":"foreign-replacement"}\n'
+                    self.assertNotEqual(original, replacement)
+                    mutation["replacement"] = replacement
+                    marker_path.write_bytes(replacement)
 
                 def container_record(container_id):
                     declaration = created[container_id]
@@ -202,6 +252,8 @@ class DurableRecordTests(unittest.TestCase):
 
                     docker_arguments = arguments[len(docker_prefix):]
                     operation = docker_arguments[0]
+                    if operation in ("start", "wait", "stop", "top", "rm"):
+                        events.append((operation, docker_arguments[-1]))
                     if docker_arguments[:2] == ["volume", "ls"]:
                         return subprocess.CompletedProcess(arguments, 0, "", "")
                     if docker_arguments[:2] == ["volume", "create"]:
@@ -222,6 +274,8 @@ class DurableRecordTests(unittest.TestCase):
                         image = docker_arguments[docker_arguments.index("--entrypoint") + 2]
                         container_id = f"{len(created) + 1:064x}"
                         created[container_id] = {"name": name, "image": image, "arguments": docker_arguments}
+                        if marker_change == "after-create" and not mutation:
+                            replace_active_marker()
                         return subprocess.CompletedProcess(arguments, 0, container_id + "\n", "")
                     if operation == "inspect":
                         inspected = container_record(docker_arguments[1])
@@ -243,24 +297,55 @@ class DurableRecordTests(unittest.TestCase):
                             arguments, 0, "1000 0 755 1\n1000 0 600 2\n", "")
                     elif operation == "rm":
                         stopped_before_remove.append(not running)
-                        if replace_marker:
-                            marker_path.write_bytes(replacement_bytes)
+                        self.assertTrue(import_path.is_file())
+                        self.assertEqual({"server.key", "server.crt", "bootstrap.conf"},
+                                         {path.name for path in private.iterdir()})
+                        if marker_change == "during-remove" and not mutation:
+                            replace_active_marker()
                     return subprocess.CompletedProcess(arguments, 0, "", "")
 
                 observe = lambda *_args: {"realm": "ready"}
                 with patch.object(self.legacy.subprocess, "run", side_effect=fake_run):
-                    if replace_marker:
+                    if marker_change:
                         with self.assertRaisesRegex(RuntimeError, "active record changed"):
                             self.legacy.prime(
                                 docker_prefix, root, root, volume, volume_label, import_path, 8443, "secret", observe,
                                 historical_uid=historical_uid)
-                        self.assertEqual(replacement_bytes, marker_path.read_bytes())
+                        self.assertEqual(mutation["replacement"], marker_path.read_bytes())
+                        self.assertEqual("{}", import_path.read_text())
+                        self.assertEqual(mutation["private"], {path.name: path.read_bytes() for path in private.iterdir()})
                     else:
                         result = self.legacy.prime(
                             docker_prefix, root, root, volume, volume_label, import_path, 8443, "secret", observe,
                             historical_uid=historical_uid)
 
-                if not replace_marker:
+                identifiers = list(created)
+                removals = [identifier for operation, identifier in events if operation == "rm"]
+                if marker_change == "after-create":
+                    self.assertEqual(1, len(identifiers))
+                    self.assertFalse(any(operation == "start" for operation, _ in events))
+                    self.assertEqual([], removals)
+                    expected_private = {} if not historical_uid else {
+                        "server.key": b"key", "server.crt": b"cert",
+                        "bootstrap.conf": b"bootstrap-admin-username=proof-admin\nbootstrap-admin-password=secret\n",
+                    }
+                    self.assertEqual(expected_private, mutation["private"])
+                else:
+                    self.assertEqual(1 if historical_uid else 2, len(identifiers))
+                    self.assertTrue(removals)
+                    first_removal = events.index(("rm", removals[0]))
+                    for identifier in identifiers:
+                        self.assertLess(events.index(("top", identifier)), first_removal)
+                    server = identifiers[-1]
+                    self.assertLess(events.index(("stop", server)), events.index(("top", server)))
+                    if marker_change == "during-remove":
+                        self.assertEqual([server], removals)
+                        self.assertEqual({
+                            "server.key": b"key", "server.crt": b"cert",
+                            "bootstrap.conf": b"bootstrap-admin-username=proof-admin\nbootstrap-admin-password=secret\n",
+                        }, mutation["private"])
+
+                if not marker_change:
                     self.assertEqual({
                         "volume", "label", "createdAt", "observedBeforeMigration", "stoppedBeforeClean",
                         "stopSeconds", "activeCleared", "ownership",
@@ -269,6 +354,7 @@ class DurableRecordTests(unittest.TestCase):
                     declarations = list(created.values())
                     self.assertEqual(1 if historical_uid else 2, len(declarations))
                     self.assertEqual([True] * len(declarations), stopped_before_remove)
+                    self.assertEqual(list(reversed(identifiers)), removals)
                     self.assertLess(result["stopSeconds"], 30.0)
                     self.assertTrue(result["activeCleared"])
                     self.assertFalse(marker_path.exists())
@@ -304,20 +390,22 @@ class DurableRecordTests(unittest.TestCase):
             self.assertEqual(set(staged.values()), set(root.iterdir()))
             self.assertEqual({name: hashlib.sha256(file.read_bytes()).hexdigest() for name, file in staged.items()},
                              source_hashes)
+            for name, staged_path in staged.items():
+                self.assertEqual((self.driver_source.parent / name).read_bytes(), staged_path.read_bytes())
 
     def test_docker_wrapper_accepts_only_qualified_sockets(self):
         desktop = "unix://" + str(Path.home() / ".docker/run/docker.sock")
         system = "unix:///var/run/docker.sock"
-        self.assertEqual(desktop, Docker().endpoint)
+        self.assertEqual(desktop, memory_fixture.Docker().endpoint)
         for endpoint in (desktop, system):
             with self.subTest(endpoint=endpoint):
-                self.assertEqual(["docker", "--host", endpoint], Docker(endpoint).prefix)
+                self.assertEqual(["docker", "--host", endpoint], memory_fixture.Docker(endpoint).prefix)
         with self.assertRaisesRegex(ValueError, "unqualified Docker endpoint"):
-            Docker("unix:///unqualified.sock")
+            memory_fixture.Docker("unix:///unqualified.sock")
 
     def test_exact_name_lookup_keeps_full_ids_and_forwards_the_stop_deadline(self):
         identifiers = "\n".join(("a" * 64, "b" * 64))
-        docker = Docker("unix:///var/run/docker.sock")
+        docker = memory_fixture.Docker("unix:///var/run/docker.sock")
         result = subprocess.CompletedProcess([], 0, identifiers + "\n", "")
         with patch.object(docker, "run", return_value=result) as run:
             found = memory_fixture.container_ids_by_exact_name(docker, "fixture-worker", deadline=130.0)
@@ -351,14 +439,121 @@ class DurableRecordTests(unittest.TestCase):
                 image = {"Os": "linux", "Architecture": "arm64", "Id": "fixture-image"}
                 with patch.object(sys, "argv", args), patch.object(self.driver.os, "umask"), \
                         patch.object(self.driver.tempfile, "mkdtemp", side_effect=[str(isolated), str(evidence)]), \
-                        patch.object(Docker, "daemon", autospec=True, side_effect=daemon), \
-                        patch.object(Docker, "inspect", return_value=image), \
+                        patch.object(memory_fixture.Docker, "daemon", autospec=True, side_effect=daemon), \
+                        patch.object(memory_fixture.Docker, "inspect", return_value=image), \
                         patch.object(self.driver.subprocess, "Popen", side_effect=intercept_launch), \
                         redirect_stdout(io.StringIO()):
                     self.assertEqual(1, self.driver.main())
 
                 self.assertEqual([expected], parent_sockets)
                 self.assertEqual([expected], child_sockets)
+
+    def test_failed_recovery_observation_reaps_child_before_fallback_and_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary).resolve()
+            isolated = workspace / "isolated"
+            evidence = workspace / "evidence"
+            isolated.mkdir()
+            evidence.mkdir()
+            identifier = "a" * 64
+            events = []
+            state = {"recovery": None}
+
+            class FakeChild:
+                def __init__(self, role):
+                    self.role = role
+                    self.returncode = 91 if role == "controller" else None
+                    self.killed = False
+
+                def poll(self):
+                    return self.returncode
+
+                def kill(self):
+                    events.append(("kill", self.role))
+                    self.killed = True
+
+                def wait(self, timeout):
+                    events.append(("wait", self.role, timeout))
+                    if self.killed:
+                        self.returncode = -9
+                    elif self.returncode is None:
+                        raise AssertionError("recovery must be killed before waiting")
+                    return self.returncode
+
+            def launch(command, **_kwargs):
+                role = command[5]
+                config = json.loads(Path(command[6]).read_text())
+                root = Path(config["root"])
+                child = FakeChild(role)
+                if role == "controller":
+                    marker = {"ownerId": config["runId"], "daemonId": config["daemonId"], "name": config["name"]}
+                    (root / "active.json").write_text(json.dumps(marker))
+                else:
+                    self.assertEqual("recover", role)
+                    state["recovery"] = child
+                    (root / "preclean.ready").write_text("ready")
+                return child
+
+            def inspect(reference):
+                if reference == self.driver.SDK:
+                    return {"Os": "linux", "Architecture": "arm64", "Id": "fixture-image"}
+                return {"Id": identifier, "State": {"Running": False}}
+
+            def fail_observation(*_args):
+                self.assertIsNone(state["recovery"].poll())
+                raise RuntimeError("injected recovery observation failure")
+
+            def stop(*_args):
+                events.append(("stop",))
+
+            copyfile = self.driver.shutil.copyfile
+
+            def copy_evidence(source, target):
+                if state["recovery"] is not None:
+                    events.append(("copy", source.name))
+                return copyfile(source, target)
+
+            args = [str(self.driver_source), "--evidence-root", str(workspace), "--scenario", "create-crash"]
+            with patch.object(sys, "argv", args), patch.object(self.driver.os, "umask"), \
+                    patch.object(self.driver.tempfile, "mkdtemp", side_effect=[str(isolated), str(evidence)]), \
+                    patch.object(self.driver, "Docker") as docker_factory, \
+                    patch.object(self.driver.subprocess, "Popen", side_effect=launch), \
+                    patch.object(self.driver.subprocess, "run", return_value=subprocess.CompletedProcess([], 73)), \
+                    patch.object(self.driver, "container_ids_by_exact_name", return_value=identifier), \
+                    patch.object(self.driver, "inspect_profile", side_effect=lambda item, *_args: item), \
+                    patch.object(self.driver, "stop_owned", side_effect=stop), \
+                    patch.object(self.driver, "observe_preclean", side_effect=fail_observation), \
+                    patch.object(self.driver.shutil, "copyfile", side_effect=copy_evidence), \
+                    patch.object(self.driver.shutil, "rmtree") as remove_tree, redirect_stdout(io.StringIO()):
+                docker = docker_factory.return_value
+                docker.endpoint = "unix:///var/run/docker.sock"
+                docker.daemon.return_value = "fixture-daemon"
+                docker.inspect.side_effect = inspect
+                self.assertEqual(1, self.driver.main())
+
+            root = isolated / "create-crash"
+            case_evidence = evidence / "create-crash"
+            receipt = json.loads((case_evidence / "receipt.json").read_text())
+            self.assertFalse(receipt["passed"])
+            self.assertIn("injected recovery observation failure", receipt["error"])
+            self.assertEqual(str(root), receipt["retainedRoot"])
+            self.assertTrue((root / "code/root.sh").is_file())
+            self.assertEqual((root / "active.json").read_bytes(), (case_evidence / "active.json").read_bytes())
+            self.assertFalse((root / "preclean.release").exists())
+            self.assertFalse((case_evidence / "preclean.release").exists())
+            self.assertTrue((case_evidence / "controller.log").is_file())
+            remove_tree.assert_not_called()
+            docker.run.assert_not_called()
+            kill = events.index(("kill", "recover"))
+            wait = next(index for index, event in enumerate(events) if event[:2] == ("wait", "recover"))
+            self.assertGreater(events[wait][2], 0)
+            self.assertLessEqual(events[wait][2], 5)
+            self.assertLess(kill, wait)
+            self.assertEqual([("stop",)], events[:kill][-1:])
+            self.assertEqual(("stop",), events[wait + 1])
+            copies = [index for index, event in enumerate(events) if event[0] == "copy"]
+            self.assertTrue(copies)
+            self.assertGreater(min(copies), wait + 1)
 
     def test_boundary_controller_declares_shell_anchor_and_joined_members(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -414,31 +609,53 @@ class DurableRecordTests(unittest.TestCase):
                         self.assertNotIn("--init", command)
                         self.assertEqual("container:" + anchor_id, command[command.index("--pid") + 1])
 
-    def test_production_drivers_import_and_pin_the_shared_fixture_module(self):
-        directory = Path(__file__).parent
-        source_contracts = {
-            "cleanup-stopped-memory-fixture.py": (
-                "import memory_fixture as boundary",
-                '"sourceHashes": source_hashes',
-            ),
-            "run-sealed-memory.py": (
-                "import memory_fixture as boundary",
-                '"sourceHashes": sources',
-            ),
-            "run-supervised-boundary.py": (
-                "from memory_fixture import",
-                '"sourceHashes": source_hashes',
-            ),
-        }
+    def test_boundary_failure_receipt_binds_staged_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            isolated = root / "isolated"
+            evidence = root / "evidence"
+            isolated.mkdir()
+            evidence.mkdir()
+            args = [str(self.driver_source), "--evidence-root", str(root), "--scenario", "create-crash"]
+            with patch.object(sys, "argv", args), patch.object(self.driver.os, "umask"), \
+                    patch.object(self.driver, "Docker") as docker_factory, \
+                    patch.object(self.driver.tempfile, "mkdtemp", side_effect=[str(isolated), str(evidence)]), \
+                    patch.object(self.driver.subprocess, "Popen") as launch, redirect_stdout(io.StringIO()):
+                docker = docker_factory.return_value
+                docker.endpoint = "unix:///var/run/docker.sock"
+                docker.daemon.return_value = "fixture-daemon"
+                docker.inspect.return_value = {"Os": "linux", "Architecture": "arm64", "Id": "fixture-image"}
+                launch.return_value.wait.side_effect = RuntimeError("injected controller failure")
+                launch.return_value.poll.return_value = 91
+                launch.return_value.returncode = 91
+                self.assertEqual(1, self.driver.main())
 
-        for name, (fixture_import, receipt_hashes) in source_contracts.items():
-            with self.subTest(script=name):
-                source = (directory / name).read_text()
-                self.assertNotIn("importlib.util", source)
-                self.assertIn("memory_fixture.py", source)
-                self.assertIn("replay_environment.py", source)
-                self.assertIn(fixture_import, source)
-                self.assertIn(receipt_hashes, source)
+            docker.inspect.assert_called_once_with(self.driver.SDK)
+            docker.run.assert_not_called()
+            receipt = json.loads((evidence / "receipt.json").read_text())
+            self.assertFalse(receipt["passed"])
+            self.assertIn("injected controller failure", receipt["cases"][0]["error"])
+            self.assertEqual(30.0, receipt["stopBoundSeconds"])
+            names = (self.driver_source.name, "memory_fixture.py", "replay_environment.py")
+            expected = {name: hashlib.sha256((self.driver_source.parent / name).read_bytes()).hexdigest()
+                        for name in names}
+            self.assertEqual(expected, receipt["sourceHashes"])
+            self.assertEqual(expected[self.driver_source.name], receipt["sourceSha256"])
+            for name, staged in zip(names, ("controller.py", "memory_fixture.py", "replay_environment.py")):
+                self.assertEqual(expected[name], hashlib.sha256((isolated / staged).read_bytes()).hexdigest())
+
+    def test_boundary_rejects_non_arm64_runtime_before_staging(self):
+        args = [str(self.driver_source), "--evidence-root", "/unused-fixture-evidence"]
+        with patch.object(sys, "argv", args), patch.object(self.driver.os, "umask"), \
+                patch.object(self.driver, "Docker") as docker_factory, \
+                patch.object(self.driver, "stage_controller") as stage:
+            docker = docker_factory.return_value
+            docker.daemon.return_value = "fixture-daemon"
+            docker.inspect.return_value = {"Os": "linux", "Architecture": "amd64", "Id": "fixture-image"}
+            with self.assertRaisesRegex(RuntimeError, "unqualified pinned runtime"):
+                self.driver.main()
+            stage.assert_not_called()
+            docker.run.assert_not_called()
 
 
 if __name__ == "__main__":

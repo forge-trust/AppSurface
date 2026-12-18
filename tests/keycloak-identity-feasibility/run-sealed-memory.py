@@ -15,7 +15,8 @@ import time
 import uuid
 
 import memory_fixture as boundary
-from replay_environment import is_successful_preparation, read_json_receipt, verify_prepared_closure
+from replay_environment import (STOP_BOUND_SECONDS, commit_active_marker_clear, is_successful_preparation, read_json_receipt,
+                                sync_directory, verify_prepared_closure)
 from worker_payload import (PURE_LIBRARY, PURE_LIBRARY_MEMBER, WORKER_DLL, contains_worker_payload,
                             open_package_snapshot, open_worker_package_pair, worker_payload_manifest)
 
@@ -42,6 +43,7 @@ def joined_readers(docker, config, root, value, check, evidence, resources, atta
                     ready = {"stage": "anchor-ready", "descriptor": json.loads(metadata_file.read_text())}
                     break
                 except json.JSONDecodeError:
+                    # The anchor publishes this readiness record while the parent polls for completion.
                     pass
             time.sleep(min(0.03, boundary.remaining(deadline)))
         check("packaged-worker-bound-to-requested-run", ready["descriptor"]["RunId"] == config["runId"])
@@ -238,7 +240,7 @@ def main():
         finally:
             if identifier is not None:
                 start = time.monotonic()
-                deadline = start + boundary.STOP_LIMIT
+                deadline = start + STOP_BOUND_SECONDS
 
                 def require_unchanged_owner():
                     boundary.require_unchanged_owner(root, owner_lock, owner_lock_identity, marker_bytes, deadline)
@@ -290,11 +292,11 @@ def main():
                     if config.get("privateInput"):
                         require_unchanged_owner()
                         Path(config["privateInput"]).unlink()
-                        boundary.sync_directory(root)
+                        sync_directory(root)
                         check("private-input-removed-after-stopped-observation", not Path(config["privateInput"]).exists())
                     injected_failure = TimeoutError("injected clear commit expiry") if args.inject_clear_commit_failure else None
                     boundary.require_owner_lock(root, owner_lock, owner_lock_identity)
-                    completed = boundary.commit_active_marker_clear(
+                    completed = commit_active_marker_clear(
                         active, marker, deadline, expected_bytes=marker_bytes, injected_failure=injected_failure)
                     stop_seconds = completed - start
                     check("whole-stop-clean-bound", completed < deadline)
@@ -308,6 +310,7 @@ def main():
                             try:
                                 attachment.kill()
                             except ProcessLookupError:
+                                # The child exited before kill(); communicate below still joins and reaps it.
                                 pass
                             try:
                                 attachment.communicate(timeout=boundary.remaining(deadline, 2))

@@ -28,23 +28,25 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         ["HOME"] = "/tmp/home"
     };
 
-    /// <summary>Defines the init, server, and isolated volume-helper settings for a recorded role.</summary>
-    internal static (bool Init, bool Server, bool VolumeHelper) GetRoleSettings(string role) => role switch
+    private ContainerRole Role => ClassifyRole(Container.Role);
+
+    /// <summary>Defines the init, server, and isolated volume-helper settings for a classified role.</summary>
+    internal static (bool Init, bool Server, bool VolumeHelper) GetRoleSettings(ContainerRole role) => role switch
     {
-        AnchorRole => (true, false, false),
-        ServerRole => (false, true, false),
-        VolumeObservationRole or VolumeInitializationRole => (true, false, true),
+        ContainerRole.Anchor => (true, false, false),
+        ContainerRole.Server => (false, true, false),
+        ContainerRole.VolumeObservation or ContainerRole.VolumeInitialization => (true, false, true),
         _ => (false, false, false)
     };
 
-    internal bool VolumeHelper => GetRoleSettings(Container.Role).VolumeHelper && HasValidRole;
+    internal bool VolumeHelper => GetRoleSettings(Role).VolumeHelper && HasValidRole;
 
     /// <summary>Checks persisted profile flags and helper isolation against the recorded role.</summary>
     internal bool HasValidRole
     {
         get
         {
-            var settings = GetRoleSettings(Container.Role);
+            var settings = GetRoleSettings(Role);
             return Container.Init == settings.Init && Container.Server == settings.Server
                 && (!settings.VolumeHelper || Container.AnchorId is null)
                 && (!Container.HistoricalServerUser || settings.Server);
@@ -76,16 +78,18 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         var command = new List<string> { "create", "--name", Container.Name, "--label", "appsurface.run=" + ownerId };
         if (!VolumeHelper) command.AddRange(["--label", "appsurface.supervised=1"]);
         command.AddRange(["--restart", RestartPolicy, "--cap-drop", DroppedCapabilities]);
-        if (VolumeHelper && Container.Role == VolumeInitializationRole)
+        if (VolumeHelper && Role == ContainerRole.VolumeInitialization)
         {
             foreach (var capability in InitializationCapabilities) command.AddRange(["--cap-add", capability]);
         }
         command.AddRange(["--security-opt", SecurityOption, "--pids-limit", ProcessLimit.ToString(CultureInfo.InvariantCulture),
             "--memory", MemoryMiB.ToString(CultureInfo.InvariantCulture) + "m", "--user", User]);
         if (Container.Init) command.Add("--init");
-        if (VolumeHelper) command.AddRange(["--network", IsolatedNetwork]);
-        else if (Container.AnchorId is { } anchor)
-            command.AddRange(["--pid", "container:" + anchor, "--network", "container:" + anchor]);
+        var (sharedMode, requiredNetwork, specifyNetwork) = GetNamespaceSettings();
+        if (sharedMode is not null)
+            command.AddRange(["--pid", sharedMode, "--network", sharedMode]);
+        else if (specifyNetwork && requiredNetwork is not null)
+            command.AddRange(["--network", requiredNetwork]);
 
         foreach (var port in Container.Ports) command.AddRange(["--publish", $"{PublishedHost}:{port}:{port}"]);
         if (ReadOnlyRoot) command.Add("--read-only");
@@ -99,7 +103,7 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         if (!VolumeHelper)
             AddEnvironmentArguments(command, RuntimeEnvironment);
         if (Container.Server) command.AddRange(["--env", "JAVA_OPTS_KC_HEAP=-Xms128m -Xmx512m"]);
-        if (Container.Role == WorkerRole)
+        if (Role == ContainerRole.Worker)
             command.AddRange(["--env", KeycloakWorkerProtocol.CertificateFileEnvironmentVariable + "=" + SupervisedKeycloakRunLayout.PublicCertificate.ContainerPath]);
         if (environment is not null)
             AddEnvironmentArguments(command, environment);
@@ -133,18 +137,24 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         return MatchesMounts(proof.Mounts) && MatchesPublishedPorts(proof.PortBindings);
     }
 
+    /// <summary>Resolves the shared namespace and network requirement from the recorded container.</summary>
+    /// <remarks>The anchor relies on Docker's default bridge at launch and requires bridge in the observation.</remarks>
+    private (string? SharedMode, string? RequiredNetwork, bool SpecifyNetwork) GetNamespaceSettings()
+    {
+        if (VolumeHelper) return (null, IsolatedNetwork, true);
+
+        var sharedMode = Container.AnchorId is { } anchor ? "container:" + anchor : null;
+        return (sharedMode, Role == ContainerRole.Anchor ? AnchorNetwork : null, false);
+    }
+
     /// <summary>Checks observed namespace settings against the persisted topology.</summary>
     private bool MatchesNamespace(SupervisedContainerExecutionSettings observed)
     {
-        if (Container.AnchorId is { } anchor)
-        {
-            var expected = "container:" + anchor;
-            if (observed.PidMode != expected || observed.NetworkMode != expected) return false;
-        }
-        else if (observed.PidMode is not ("" or "private")) return false;
-
-        return VolumeHelper ? observed.NetworkMode == IsolatedNetwork
-            : !Container.Init || observed.NetworkMode == AnchorNetwork;
+        var (sharedMode, requiredNetwork, _) = GetNamespaceSettings();
+        var pidMatches = sharedMode is null ? observed.PidMode is "" or "private" : observed.PidMode == sharedMode;
+        return pidMatches
+            && (sharedMode is null || observed.NetworkMode == sharedMode)
+            && (requiredNetwork is null || observed.NetworkMode == requiredNetwork);
     }
 
     /// <summary>Checks the observed dropped capabilities and the initialization-only additions.</summary>
@@ -153,7 +163,7 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         var added = observed.CapAdd;
         if (!observed.CapDrop.SequenceEqual([DroppedCapabilities]))
             return false;
-        return VolumeHelper && Container.Role == VolumeInitializationRole
+        return VolumeHelper && Role == ContainerRole.VolumeInitialization
             ? added is not null
                 && added.Order().SequenceEqual(InitializationCapabilities.Select(value => "CAP_" + value))
             : added is null || added.Length == 0;

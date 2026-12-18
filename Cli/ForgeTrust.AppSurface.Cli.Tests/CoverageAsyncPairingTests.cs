@@ -175,9 +175,33 @@ public sealed class CoverageFanInAsyncPairingTests
     }
 
     [Theory]
+    [InlineData("src/Fixture.cs", "0")]
+    [InlineData("src/Other.cs", "5")]
+    [InlineData("src/fixture.cs", "5")]
+    public void Generated_class_lookup_requires_a_unique_ordinal_filename_match(string secondFile, string expectedHits)
+    {
+        var method = Method();
+        var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
+        var native = Report(StateMachine, "MoveNext", 5, 2, 2);
+        var secondClass = Report(StateMachine, "MoveNext", 0, 0, 2).Descendants("class").Single();
+        secondClass.SetAttributeValue("filename", secondFile);
+        native.Descendants("classes").Single().Add(secondClass);
+        CoverageFanInCompositionInput[] originals = [new(primary, Root, [method]), new(native, Root, [method])];
+
+        var projected = CoverageAsyncPairing.Project(originals);
+
+        Assert.Equal(expectedHits, SingleMethodLine(projected[0].Document).Attribute("hits")!.Value);
+        Assert.Equal("0", SingleMethodLine(projected[1].Document.Descendants("class").Last()).Attribute("hits")!.Value);
+        VerifyProjection(originals, projected);
+    }
+
+    [Theory]
     [InlineData("unique")]
+    [InlineData("unique-line")]
     [InlineData("ambiguous-symbol")]
+    [InlineData("duplicate-owner")]
     [InlineData("ambiguous-class")]
+    [InlineData("ambiguous-exact-class")]
     [InlineData("missing-class")]
     public void Flattened_nested_class_requires_a_unique_source_record(string shape)
     {
@@ -186,6 +210,12 @@ public sealed class CoverageFanInAsyncPairingTests
         var native = Report(StateMachine, "MoveNext", 1, 2, 2);
         var primaryClass = primary.Descendants("class").Single();
         if (shape == "ambiguous-class") primaryClass.Parent!.Add(new XElement(primaryClass));
+        if (shape == "ambiguous-exact-class")
+        {
+            var exactClass = new XElement(primaryClass);
+            exactClass.SetAttributeValue("name", nested.SourceType);
+            primaryClass.Parent!.Add(exactClass, new XElement(exactClass));
+        }
         if (shape == "missing-class") primaryClass.SetAttributeValue("name", "Unrelated");
         var unrelated = nested with
         {
@@ -193,10 +223,13 @@ public sealed class CoverageFanInAsyncPairingTests
             SourceMethod = "OtherAsync",
             StateMachineType = "Fixture.Owner/<OtherAsync>d__1"
         };
+        var otherOwner = nested with { SourceType = SourceType + "/Other", StateMachineType = StateMachine + "Other" };
         IReadOnlyList<CoverageAsyncMethod> primarySymbols = shape switch
         {
-            "ambiguous-symbol" => [nested, nested with { SourceType = SourceType + "/Other", StateMachineType = StateMachine + "Other" }],
+            "ambiguous-symbol" => [nested, otherOwner],
+            "duplicate-owner" => [nested, otherOwner, otherOwner],
             "unique" => [nested, unrelated],
+            "unique-line" => [nested, otherOwner with { Lines = [11] }],
             _ => [nested]
         };
 
@@ -204,7 +237,7 @@ public sealed class CoverageFanInAsyncPairingTests
         var projected = CoverageAsyncPairing.Project(originals);
 
         Assert.All(projected[0].Document.Descendants("line"),
-            line => Assert.Equal(shape == "unique" ? "100% (2/2)" : "0% (0/2)", Branches(line)));
+            line => Assert.Equal(shape is "unique" or "unique-line" ? "100% (2/2)" : "0% (0/2)", Branches(line)));
         VerifyProjection(originals, projected);
     }
 

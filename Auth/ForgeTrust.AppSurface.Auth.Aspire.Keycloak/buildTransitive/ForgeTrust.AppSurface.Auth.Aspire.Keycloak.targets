@@ -1,6 +1,8 @@
-<Project TreatAsLocalProperty="_AppSurfaceKeycloakWorkerOutputDirectory;_AppSurfaceKeycloakWorkerAssemblyName;_AppSurfaceKeycloakWorkerPackageDirectory;_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory;_AppSurfaceKeycloakWorkerOutput">
+<Project TreatAsLocalProperty="_AppSurfaceKeycloakWorkerOutputDirectory;_AppSurfaceKeycloakWorkerPackageDirectory;_AppSurfaceKeycloakWorkerOutputDirectoryRoot;_AppSurfaceKeycloakWorkerOutput">
 
-  <Target Name="ResolveAppSurfaceKeycloakRealmReadyWorker">
+  <Import Project="RealmReadyWorkerPayload.targets" />
+
+  <Target Name="PrepareInstalledRealmReadyWorkerPayload" BeforeTargets="CollectAppSurfaceKeycloakRealmReadyWorkerPayload">
     <!-- Worker validation and cleanup use the package layout, even when the consumer sets the same properties. -->
     <PropertyGroup>
       <_AppSurfaceKeycloakWorkerOutputDirectory />
@@ -45,49 +47,36 @@
 
     <PropertyGroup>
       <_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '$(_AppSurfaceKeycloakWorkerPackageDirectory)'))</_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory>
+      <_AppSurfaceKeycloakWorkerPayloadErrorCode>ASKEYC022</_AppSurfaceKeycloakWorkerPayloadErrorCode>
+      <_AppSurfaceKeycloakWorkerEmptyPayloadError>The installed AppSurface Keycloak package does not contain a realm-ready worker publish closure.</_AppSurfaceKeycloakWorkerEmptyPayloadError>
+      <_AppSurfaceKeycloakWorkerMissingSuffixesError>The installed AppSurface Keycloak package does not specify required worker entry-point files.</_AppSurfaceKeycloakWorkerMissingSuffixesError>
+      <_AppSurfaceKeycloakWorkerMissingFilePrefix>The installed AppSurface Keycloak package is missing the realm-ready worker file</_AppSurfaceKeycloakWorkerMissingFilePrefix>
     </PropertyGroup>
-
-    <ItemGroup>
-      <_AppSurfaceKeycloakRealmReadyWorker Include="$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)**\*" />
-    </ItemGroup>
-
-    <Error
-      Condition="'@(_AppSurfaceKeycloakRealmReadyWorker)' == ''"
-      Code="ASKEYC022"
-      Text="The installed AppSurface Keycloak package does not contain a realm-ready worker publish closure." />
-    <Error
-      Condition="'@(_AppSurfaceKeycloakWorkerRequiredSuffix)' == ''"
-      Code="ASKEYC022"
-      Text="The installed AppSurface Keycloak package does not specify required worker entry-point files." />
-    <Error
-      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName)%(_AppSurfaceKeycloakWorkerRequiredSuffix.Identity)')"
-      Code="ASKEYC022"
-      Text="The installed AppSurface Keycloak package is missing the realm-ready worker file $(_AppSurfaceKeycloakWorkerAssemblyName)%(_AppSurfaceKeycloakWorkerRequiredSuffix.Identity)." />
-
   </Target>
 
   <Target Name="CopyAppSurfaceKeycloakRealmReadyWorker"
-          DependsOnTargets="ResolveAppSurfaceKeycloakRealmReadyWorker"
+          DependsOnTargets="CollectAppSurfaceKeycloakRealmReadyWorkerPayload"
           AfterTargets="CopyFilesToOutputDirectory">
     <PropertyGroup>
-      <_AppSurfaceKeycloakWorkerOutput>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(OutDir)', '$(_AppSurfaceKeycloakWorkerOutputDirectory)'))</_AppSurfaceKeycloakWorkerOutput>
+      <_AppSurfaceKeycloakWorkerOutputDirectoryRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(OutDir)'))</_AppSurfaceKeycloakWorkerOutputDirectoryRoot>
+      <_AppSurfaceKeycloakWorkerOutput>$([MSBuild]::NormalizePath('$(_AppSurfaceKeycloakWorkerOutputDirectoryRoot)', '$(_AppSurfaceKeycloakWorkerOutputDirectory)'))</_AppSurfaceKeycloakWorkerOutput>
     </PropertyGroup>
 
     <!-- Replace the package-owned tree after validating the new payload. Older packages did not track their copied files. -->
     <RemoveDir Directories="$(_AppSurfaceKeycloakWorkerOutput)" />
     <Copy
       SourceFiles="@(_AppSurfaceKeycloakRealmReadyWorker)"
-      DestinationFiles="@(_AppSurfaceKeycloakRealmReadyWorker->'$(_AppSurfaceKeycloakWorkerOutput)\%(RecursiveDir)%(Filename)%(Extension)')">
+      DestinationFiles="@(_AppSurfaceKeycloakRealmReadyWorker->'$(_AppSurfaceKeycloakWorkerOutputDirectoryRoot)%(_AppSurfaceKeycloakWorkerDestinationRelativePath)')">
       <Output TaskParameter="CopiedFiles" ItemName="FileWrites" />
     </Copy>
   </Target>
 
   <Target Name="PublishAppSurfaceKeycloakRealmReadyWorker"
-          DependsOnTargets="ResolveAppSurfaceKeycloakRealmReadyWorker"
+          DependsOnTargets="CollectAppSurfaceKeycloakRealmReadyWorkerPayload"
           BeforeTargets="ComputeFilesToPublish">
     <ItemGroup>
       <ResolvedFileToPublish Include="@(_AppSurfaceKeycloakRealmReadyWorker)">
-        <RelativePath>$(_AppSurfaceKeycloakWorkerOutputDirectory)\%(RecursiveDir)%(Filename)%(Extension)</RelativePath>
+        <RelativePath>%(_AppSurfaceKeycloakRealmReadyWorker._AppSurfaceKeycloakWorkerDestinationRelativePath)</RelativePath>
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
         <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
       </ResolvedFileToPublish>
@@ -95,7 +84,7 @@
   </Target>
 
   <Target Name="RefreshAppSurfaceKeycloakRealmReadyWorkerPublishOutput"
-          DependsOnTargets="ResolveAppSurfaceKeycloakRealmReadyWorker"
+          DependsOnTargets="CollectAppSurfaceKeycloakRealmReadyWorkerPayload"
           BeforeTargets="_IncrementalCleanPublishDirectory">
     <!-- NuGet preserves archive timestamps, so the SDK's publish copy can skip changed files across versions. -->
     <RemoveDir Directories="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(PublishDir)', '$(_AppSurfaceKeycloakWorkerOutputDirectory)'))" />

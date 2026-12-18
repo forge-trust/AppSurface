@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,11 +15,19 @@ from workflow_test_support import workflow_step_script
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "build.yml"
+ROUTING_SCRIPT = Path(".github/scripts/coverage-plan-routing.ps1")
 PR_BASE = "a" * 40
 DIRECT_BASE = "b" * 40
 ROUTE_MISMATCH = "The v3 fan-in decision does not match the coverage plan for this checkout."
 KEYCLOAK_MISMATCH = "The Keycloak native coverage decision does not match the coverage plan for this checkout."
 FIXTURE_COLLECTION_NAME = "fixture collection"
+NATIVE_ROUTE_CASES = (
+    ("pull_request", "true", "true", PR_BASE),
+    ("pull_request", "true", "false", PR_BASE),
+    ("pull_request", "false", "false", DIRECT_BASE),
+    ("push", "false", "false", ""),
+    ("workflow_dispatch", "false", "false", ""),
+)
 
 DOTNET_STUB = """#!/usr/bin/env python3
 import json
@@ -33,9 +42,108 @@ with Path(os.environ["FIXTURE_COVERAGE_CALLS"]).open("a") as calls:
     calls.write(json.dumps(args[1:]) + "\\n")
 if args[1] == "plan":
     output = Path(args[args.index("--output") + 1])
-    output.mkdir()
+    output.mkdir(parents=True)
     (output / "selection.json").write_text(os.environ["FIXTURE_COVERAGE_SELECTION"])
+elif args[1] == "collect":
+    output = Path(args[args.index("--output") + 1])
+    output.mkdir(parents=True)
+    (output / "source-state.json").write_text(json.dumps({"baseCommit": os.environ.get("FIXTURE_SOURCE_BASE", "b" * 40)}))
+elif args[1] == "native-coverage-inventory":
+    print("{}")
 """
+
+
+def coverage_selection(
+    *,
+    requires_coverage: bool = True,
+    requires_solution_coverage: bool = True,
+    requires_scoped_coverage: bool = False,
+    requires_native_coverage: bool = False,
+    use_v3_fan_in: bool = False,
+    include_keycloak_native_coverage: bool = False,
+) -> dict[str, bool]:
+    """Create a complete replan fixture independently of the published workflow outputs."""
+    return {
+        "requiresCoverage": requires_coverage,
+        "requiresSolutionCoverage": requires_solution_coverage,
+        "requiresScopedCoverage": requires_scoped_coverage,
+        "requiresNativeCoverage": requires_native_coverage,
+        "useV3FanIn": use_v3_fan_in,
+        "includeKeycloakNativeCoverage": include_keycloak_native_coverage,
+    }
+
+
+def stage_coverage_routing(root: Path) -> None:
+    """Copy the shared routing script to the same relative path as a checkout."""
+    script = root / ROUTING_SCRIPT
+    script.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(WORKFLOW.parents[2] / ROUTING_SCRIPT, script)
+
+
+def run_coverage_plan(
+    selection: dict, *, event: str = "pull_request", pr_base: str = PR_BASE,
+    source_base: str = DIRECT_BASE,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[list[str]]]:
+    plan_script = workflow_step_script(WORKFLOW.read_text(encoding="utf-8"), "Collect and plan solution coverage")
+    with tempfile.TemporaryDirectory(prefix="coverage plan ") as temporary:
+        root = Path(temporary).resolve()
+        stage_coverage_routing(root)
+        dotnet = root / "dotnet"
+        dotnet.write_text(DOTNET_STUB, encoding="utf-8")
+        dotnet.chmod(0o700)
+        output = root / "outputs"
+        calls = root / "validator-calls.jsonl"
+        env = dict(
+            os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+            RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(root), GITHUB_EVENT_PATH=str(root / "event.json"),
+            GITHUB_EVENT_NAME=event, GITHUB_SHA="c" * 40, GITHUB_PULL_REQUEST_BASE_SHA=pr_base,
+            GITHUB_RUN_ID="12345", GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT=str(output),
+            VALIDATOR_DLL=str(root / "validator.dll"), FIXTURE_COVERAGE_CALLS=str(calls),
+            FIXTURE_COVERAGE_SELECTION=json.dumps(selection), FIXTURE_SOURCE_BASE=source_base,
+        )
+        result = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'\n" + plan_script],
+            cwd=root, env=env, text=True, capture_output=True, timeout=30,
+        )
+        lines = output.read_text(encoding="utf-8").splitlines() if output.exists() else []
+        outputs = dict(line.split("=", 1) for line in lines)
+        if len(lines) != len(outputs):
+            raise AssertionError("The planner published an output more than once")
+        recorded_calls = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+        return result, outputs, [json.loads(line) for line in recorded_calls]
+
+
+class WorkflowStepScriptTests(unittest.TestCase):
+    def test_extracts_only_the_named_steps_literal_body(self) -> None:
+        source = (
+            "  first:\n    steps:\n"
+            "      - name: Target\n        shell: bash\n        run: |\n"
+            "          echo first\n\n          echo second\n"
+            "        continue-on-error: true\n"
+            "      - run: |\n          echo sibling\n"
+            "  next:\n    steps:\n      - name: Other\n        run: |\n          echo other\n"
+        )
+        self.assertEqual(workflow_step_script(source, "Target"), "echo first\n\necho second")
+
+    def test_rejects_missing_literal_blocks_without_crossing_step_or_job_boundaries(self) -> None:
+        for suffix in (
+            "      - run: |\n          echo sibling\n",
+            "      - uses: example/action@v1\n        run: |\n          echo sibling\n",
+            "  next:\n    steps:\n      - run: |\n          echo next-job\n",
+            "        run: echo inline\n",
+            "        run: |\n      - run: echo sibling\n",
+        ):
+            with self.subTest(suffix=suffix):
+                source = "  first:\n    steps:\n      - name: Target\n" + suffix
+                with self.assertRaises(ValueError):
+                    workflow_step_script(source, "Target")
+
+    def test_rejects_missing_and_duplicate_named_steps(self) -> None:
+        step = "      - name: Target\n        run: |\n          echo target\n"
+        for source in ("", "  first:\n    steps:\n" + step + "  next:\n    steps:\n" + step):
+            with self.subTest(source=source):
+                with self.assertRaises(ValueError):
+                    workflow_step_script(source, "Target")
 
 
 class CoverageWorkflowRoutingTests(unittest.TestCase):
@@ -47,9 +155,11 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
     def run_gate(self, event: str, published: str, selection: dict, *,
                  published_required: str = "true", published_native: str = "false",
                  published_keycloak: str = "false", published_solution: str | None = None,
-                 published_scoped: str = "false") -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+                 published_scoped: str = "false", selected_diff_base: str | None = None,
+                 ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
         with tempfile.TemporaryDirectory(prefix="coverage routing ") as temporary:
             root = Path(temporary).resolve()
+            stage_coverage_routing(root)
             dotnet = root / "dotnet"
             dotnet.write_text(DOTNET_STUB, encoding="utf-8")
             dotnet.chmod(0o700)
@@ -76,8 +186,10 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 COVERAGE_NATIVE_REQUIRED=published_native,
                 COVERAGE_USE_V3_FANIN=published,
                 COVERAGE_INCLUDE_KEYCLOAK=published_keycloak,
-                COVERAGE_DIFF_BASE=DIRECT_BASE if event == "pull_request" else "",
-                COVERAGE_V3_DIFF_BASE=PR_BASE if event == "pull_request" else "",
+                COVERAGE_DIFF_BASE=(DIRECT_BASE if event == "pull_request" else "")
+                if selected_diff_base is None else selected_diff_base,
+                # The independent v3 proof value must not override the selected gate base.
+                COVERAGE_V3_DIFF_BASE="d" * 40,
                 COVERAGE_CLI_PATH=str(root / "appsurface"),
                 FIXTURE_COVERAGE_CALLS=str(calls),
                 FIXTURE_COVERAGE_SELECTION=json.dumps(selection),
@@ -92,6 +204,64 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
             recorded_calls = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
             return result, [json.loads(line) for line in recorded_calls]
 
+    def test_planner_publishes_each_decision_and_uses_the_typed_keycloak_selection(self) -> None:
+        fields = {
+            "requiresCoverage": "requires_coverage",
+            "requiresSolutionCoverage": "requires_solution_coverage",
+            "requiresScopedCoverage": "requires_scoped_coverage",
+            "requiresNativeCoverage": "requires_native_coverage",
+            "useV3FanIn": "use_v3_fanin",
+            "includeKeycloakNativeCoverage": "include_keycloak_native_coverage",
+        }
+        for selected in fields:
+            with self.subTest(selected=selected):
+                result, outputs, calls = run_coverage_plan({field: field == selected for field in fields})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    {name: "true" if field == selected else "false" for field, name in fields.items()},
+                    {name: outputs[name] for name in fields.values()},
+                )
+                inventory = ["native-coverage-inventory"]
+                if selected == "includeKeycloakNativeCoverage":
+                    inventory.extend(["--include-keycloak-native", "true"])
+                self.assertEqual(calls[-1], inventory)
+
+    def test_planner_validates_the_complete_selection_before_publishing_routes(self) -> None:
+        selection = coverage_selection()
+        selection["includeKeycloakNativeCoverage"] = "false"
+        result, outputs, calls = run_coverage_plan(selection)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("includeKeycloakNativeCoverage", result.stderr)
+        self.assertEqual(outputs, {"full_coverage": "false"})
+        self.assertEqual([args[0] for args in calls], ["collect", "plan"])
+
+    def test_planner_rejects_an_invalid_pr_sha_before_publishing_the_selected_base(self) -> None:
+        for use_v3 in (False, True):
+            for pr_base in ("", "HEAD", "a" * 39, "A" * 40, "g" * 40):
+                with self.subTest(use_v3=use_v3, pr_base=pr_base):
+                    result, outputs, _ = run_coverage_plan(
+                        coverage_selection(use_v3_fan_in=use_v3), pr_base=pr_base,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("full immutable pull-request base SHA-1 commit ID", result.stderr)
+                    self.assertNotIn("selected_diff_base", outputs)
+
+    def test_workflow_binds_consumers_to_the_selected_plan_output(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        plan = workflow.split("\n  coverage-evidence-plan:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        native = workflow.split("\n  coverage-security-platform:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        build = workflow.split("\n  build:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        self.assertIn("      selected_diff_base: ${{ steps.plan.outputs.selected_diff_base }}\n", plan)
+        self.assertIn("      v3_diff_base: ${{ steps.plan.outputs.v3_diff_base }}", plan.splitlines())
+        self.assertIn("      COVERAGE_V3_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.v3_diff_base }}\n", build)
+        self.assertIn("      COVERAGE_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.selected_diff_base }}\n", native)
+        for step_name in ("Attest Linux native coverage from the solution collection", "Run solution coverage and gate"):
+            with self.subTest(step=step_name):
+                step = workflow.split(f"      - name: {step_name}\n", 1)[1].split("        run: |\n", 1)[0]
+                self.assertIn(
+                    "          COVERAGE_DIFF_BASE: ${{ needs.coverage-evidence-plan.outputs.selected_diff_base }}\n", step,
+                )
+
     def test_gate_uses_the_published_route_and_verifies_the_result(self) -> None:
         cases = (
             ("PR baseline fan-in", "pull_request", True, True, "true", "false", PR_BASE),
@@ -103,15 +273,23 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
         )
         for name, event, coverage_required, native_required, published, published_keycloak, expected_base in cases:
             with self.subTest(route=name):
-                result, calls = self.run_gate(event, published, {
-                    "requiresCoverage": coverage_required,
-                    "requiresSolutionCoverage": coverage_required,
-                    "requiresScopedCoverage": False,
-                    "requiresNativeCoverage": native_required,
-                    "useV3FanIn": published == "true",
-                    "includeKeycloakNativeCoverage": published_keycloak == "true",
-                }, published_required=str(coverage_required).lower(), published_native=str(native_required).lower(),
-                    published_keycloak=published_keycloak)
+                selection = coverage_selection(
+                    requires_coverage=coverage_required,
+                    requires_solution_coverage=coverage_required,
+                    requires_native_coverage=native_required,
+                    use_v3_fan_in=published == "true",
+                    include_keycloak_native_coverage=published_keycloak == "true",
+                )
+                plan_result, outputs, _ = run_coverage_plan(selection, event=event)
+                self.assertEqual(plan_result.returncode, 0, plan_result.stderr)
+                selected_base = PR_BASE if published == "true" else DIRECT_BASE if event == "pull_request" else ""
+                self.assertEqual(outputs["selected_diff_base"], selected_base)
+                self.assertEqual(outputs["v3_diff_base"], PR_BASE if event == "pull_request" else "")
+                result, calls = self.run_gate(
+                    event, published, selection, published_required=str(coverage_required).lower(),
+                    published_native=str(native_required).lower(), published_keycloak=published_keycloak,
+                    selected_diff_base=outputs["selected_diff_base"],
+                )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([args[0] for args in calls], [
                     "collect", "plan",
@@ -134,14 +312,10 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                     self.assertEqual(option_values["--full-coverage"], str(event != "pull_request").lower())
 
     def test_scoped_coverage_does_not_reuse_solution_collection(self) -> None:
-        result, calls = self.run_gate("pull_request", "false", {
-            "requiresCoverage": True,
-            "requiresSolutionCoverage": False,
-            "requiresScopedCoverage": True,
-            "requiresNativeCoverage": False,
-            "useV3FanIn": False,
-            "includeKeycloakNativeCoverage": False,
-        }, published_solution="false", published_scoped="true")
+        selection = coverage_selection(requires_solution_coverage=False, requires_scoped_coverage=True)
+        result, calls = self.run_gate(
+            "pull_request", "false", selection, published_solution="false", published_scoped="true",
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([args[0] for args in calls], ["collect", "plan", "run", "verify"])
         self.assertIn("--coverage-cli", calls[2])
@@ -157,14 +331,8 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
         ):
             with self.subTest(event=event, planned_v3_fanin=planned_v3_fanin, published=published):
                 native_required = planned_v3_fanin or event == "push"
-                result, calls = self.run_gate(event, published, {
-                    "requiresCoverage": True,
-                    "requiresSolutionCoverage": True,
-                    "requiresScopedCoverage": False,
-                    "requiresNativeCoverage": native_required,
-                    "useV3FanIn": planned_v3_fanin,
-                    "includeKeycloakNativeCoverage": False,
-                }, published_native=str(native_required).lower())
+                selection = coverage_selection(requires_native_coverage=native_required, use_v3_fan_in=planned_v3_fanin)
+                result, calls = self.run_gate(event, published, selection, published_native=str(native_required).lower())
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(ROUTE_MISMATCH, result.stderr)
                 self.assertEqual([args[0] for args in calls], [
@@ -174,14 +342,12 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
     def test_gate_refuses_keycloak_mismatch_even_when_v3_agrees(self) -> None:
         for selected, published_keycloak in ((True, "false"), (False, "true"), (False, "")):
             with self.subTest(selected=selected, published_keycloak=published_keycloak):
-                result, calls = self.run_gate("pull_request", "true", {
-                    "requiresCoverage": True,
-                    "requiresSolutionCoverage": True,
-                    "requiresScopedCoverage": False,
-                    "requiresNativeCoverage": True,
-                    "useV3FanIn": True,
-                    "includeKeycloakNativeCoverage": selected,
-                }, published_native="true", published_keycloak=published_keycloak)
+                selection = coverage_selection(
+                    requires_native_coverage=True, use_v3_fan_in=True, include_keycloak_native_coverage=selected,
+                )
+                result, calls = self.run_gate(
+                    "pull_request", "true", selection, published_native="true", published_keycloak=published_keycloak,
+                )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(KEYCLOAK_MISMATCH, result.stderr)
                 self.assertEqual([args[0] for args in calls], [
@@ -189,18 +355,21 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 ])
 
     def test_gate_refuses_mismatched_published_coverage_requirements(self) -> None:
-        for field, label in (("requiresCoverage", "solution coverage"), ("requiresNativeCoverage", "native coverage")):
-            for selected, published in ((True, "false"), (False, "true"), (False, "")):
+        decisions = (
+            ("requiresCoverage", "published_required", "solution coverage"),
+            ("requiresSolutionCoverage", "published_solution", "repository-wide solution coverage"),
+            ("requiresScopedCoverage", "published_scoped", "scoped coverage"),
+            ("requiresNativeCoverage", "published_native", "native coverage"),
+        )
+        for field, argument, label in decisions:
+            for selected, published in ((True, "false"), (False, "true"), (False, ""), (True, "TRUE")):
                 with self.subTest(field=field, selected=selected, published=published):
-                    selection = {
-                        "requiresCoverage": True, "requiresNativeCoverage": False,
-                        "requiresSolutionCoverage": True, "requiresScopedCoverage": False,
-                        "useV3FanIn": False, "includeKeycloakNativeCoverage": False,
-                    }
+                    selection = coverage_selection()
                     selection[field] = selected
-                    result, calls = self.run_gate("push", "false", selection,
-                        published_required=published if field == "requiresCoverage" else "true",
-                        published_native=published if field == "requiresNativeCoverage" else "false")
+                    result, calls = self.run_gate(
+                        "push", "false", selection,
+                        **({"published_solution": "true"} | {argument: published}),
+                    )
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f"The {label} decision does not match the coverage plan for this checkout.", result.stderr)
                     self.assertEqual([args[0] for args in calls], [
@@ -208,11 +377,7 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                     ])
 
     def test_gate_requires_boolean_replan_decisions(self) -> None:
-        valid = {
-            "requiresCoverage": True, "requiresNativeCoverage": False,
-            "requiresSolutionCoverage": True, "requiresScopedCoverage": False,
-            "useV3FanIn": False, "includeKeycloakNativeCoverage": False,
-        }
+        valid = coverage_selection()
         for field, selected in valid.items():
             for value in (str(selected).lower(), None):
                 with self.subTest(field=field, value=value):
@@ -226,6 +391,238 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                     self.assertEqual([args[0] for args in calls], [
                         "collect", "plan",
                     ])
+
+
+class NativeAttestationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        cls.linux = workflow_step_script(workflow, "Attest Linux native coverage from the solution collection")
+        cls.matrix = workflow_step_script(workflow, "Attest successful native coverage evidence")
+
+    def run_attestation(
+        self, script: str, **overrides: str,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            env = dict(
+                os.environ,
+                RUNNER_TEMP=str(directory / "fixture runner"),
+                GITHUB_WORKSPACE=str(directory / "fixture checkout"),
+                GITHUB_OUTPUT=str(directory / "github-output"),
+                GITHUB_REPOSITORY="fixture/appsurface",
+                GITHUB_RUN_ID="12345",
+                GITHUB_RUN_ATTEMPT="2",
+                COVERAGE_RUN_SCOPE="stale/appsurface",
+                COVERAGE_RUN_ID="67890",
+                COVERAGE_RUN_ATTEMPT="1",
+                COVERAGE_CLI_PATH=str(directory / "fixture tool" / "appsurface"),
+                COVERAGE_DOGFOOD_OUTPUT=str(directory / "fixture capture"),
+                COVERAGE_COLLECTION_DIRECTORY_NAME=FIXTURE_COLLECTION_NAME,
+                COVERAGE_NATIVE_COLLECTION_ROOT=str(directory / "fixture native collection"),
+                COVERAGE_NATIVE_PLATFORM="Windows",
+                COVERAGE_NATIVE_PRODUCER="windows",
+                COVERAGE_KEYCLOAK_LANE="false",
+                COVERAGE_USE_V3_FANIN="true",
+                COVERAGE_V3_DIFF_POLICY_ID="fixture-diff-policy",
+                COVERAGE_DIFF_BASE=PR_BASE,
+                # Legacy and independent values must not replace the selected base.
+                COVERAGE_V3_DIFF_BASE="d" * 40,
+                COVERAGE_GATE_DIFF_BASE="e" * 40,
+                COVERAGE_INCLUDE_KEYCLOAK="false",
+            )
+            env.update(overrides)
+            env["PATH"] = str(directory) + os.pathsep + env["PATH"]
+            dotnet = directory / "dotnet"
+            dotnet.write_text(
+                "#!/usr/bin/env python3\nimport json, os, sys\n"
+                "from pathlib import Path\n"
+                "if os.environ.get('FIXTURE_CHECK_CAPTURE_PUBLICATION') == 'true':\n"
+                "    lines = Path(os.environ['GITHUB_OUTPUT']).read_text(encoding='utf-8').splitlines()\n"
+                "    assert lines == ['capture-path=' + os.environ['COVERAGE_DOGFOOD_OUTPUT']], lines\n"
+                "print(json.dumps(sys.argv[1:]))\n"
+                "sys.exit(int(os.environ.get('FIXTURE_ATTESTATION_EXIT', '0')))\n",
+                encoding="utf-8",
+            )
+            dotnet.chmod(0o700)
+            entry = directory / "attest.ps1"
+            # Exercise the non-Darwin command path on every host while retaining the production collection branch.
+            entry.write_text(
+                "$ErrorActionPreference = 'Stop'\nSet-Variable -Name IsMacOS -Value $false -Force\n" + script,
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(entry)],
+                cwd=WORKFLOW.parents[2], env=env, text=True, capture_output=True, timeout=30,
+            )
+            output = Path(env["GITHUB_OUTPUT"])
+            return result, env, output.read_text(encoding="utf-8") if output.exists() else ""
+
+    def adapter_options(
+        self, result: subprocess.CompletedProcess[str], env: dict[str, str], repository: str, platform: str,
+    ) -> dict[str, str]:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = json.loads(result.stdout)
+        self.assertEqual(arguments[:7], [
+            "run", "--project", "tools/ForgeTrust.AppSurface.Coverage.Dogfood/ForgeTrust.AppSurface.Coverage.Dogfood.csproj",
+            "--configuration", "Release", "--no-restore", "--",
+        ])
+        args = arguments[7:]
+        options = dict(zip(args[::2], args[1::2]))
+        self.assertEqual(len(args), 2 * len(options))
+        expected_common = {
+            "--operation": "native",
+            "--repository": repository,
+            "--cli": env["COVERAGE_CLI_PATH"],
+            "--output": env["COVERAGE_DOGFOOD_OUTPUT"],
+            "--configuration": "Release",
+            "--native-platform": platform,
+            "--run-scope": env["GITHUB_REPOSITORY"],
+            "--run-id": env["GITHUB_RUN_ID"],
+            "--attempt": env["COVERAGE_RUN_ATTEMPT"],
+        }
+        self.assertEqual({key: options[key] for key in expected_common}, expected_common)
+        return options
+
+    def planned_native_base(self, event: str, use_v3: str, include_keycloak: str, expected_base: str) -> str:
+        selection = coverage_selection(
+            requires_native_coverage=True, use_v3_fan_in=use_v3 == "true",
+            include_keycloak_native_coverage=include_keycloak == "true",
+        )
+        result, outputs, _ = run_coverage_plan(selection, event=event)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs["selected_diff_base"], expected_base)
+        self.assertEqual(outputs["v3_diff_base"], PR_BASE if event == "pull_request" else "")
+        return outputs["selected_diff_base"]
+
+    def assert_planned_route(
+        self, options: dict[str, str], use_v3: str, include_keycloak: str, selected_base: str,
+    ) -> None:
+        self.assertEqual(options["--contract-version"], "3" if use_v3 == "true" else "2")
+        self.assertEqual(options.get("--diff-base"), selected_base or None)
+        self.assertEqual(options.get("--diff-policy-id"), "fixture-diff-policy" if use_v3 == "true" else None)
+        self.assertEqual(options.get("--include-keycloak-native"), "true" if include_keycloak == "true" else None)
+
+    def test_command_returns_the_contract_version_passed_to_the_adapter(self) -> None:
+        script = (
+            ". ./.github/scripts/native-coverage-route.ps1\n"
+            "$result = New-NativeCoverageCommand -Repository $env:GITHUB_WORKSPACE -Platform 'Darwin' "
+            "-CollectionArguments @('--collection', 'fixture collection')\n"
+            "ConvertTo-Json -InputObject $result -Depth 5 -Compress\n"
+        )
+        for use_v3, base, include_keycloak, expected_version in (
+            ("false", "", "false", "2"),
+            ("false", PR_BASE, "false", "2"),
+            ("true", PR_BASE, "false", "3"),
+            ("true", PR_BASE, "true", "3"),
+        ):
+            with self.subTest(use_v3=use_v3, base=base, include_keycloak=include_keycloak):
+                result, env, _ = self.run_attestation(
+                    script, COVERAGE_USE_V3_FANIN=use_v3, COVERAGE_DIFF_BASE=base,
+                    COVERAGE_INCLUDE_KEYCLOAK=include_keycloak,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                wrapper = json.loads(result.stdout)
+                command = wrapper["Command"]
+                adapter = subprocess.CompletedProcess(result.args, result.returncode, json.dumps(command), result.stderr)
+                options = self.adapter_options(adapter, env, env["GITHUB_WORKSPACE"], "Darwin")
+                self.assertEqual(wrapper["RouteContractVersion"], expected_version)
+                self.assertEqual(wrapper["RouteContractVersion"], options["--contract-version"])
+                self.assertEqual(options["--collection"], "fixture collection")
+                self.assert_planned_route(options, use_v3, include_keycloak, base)
+
+    def test_linux_capture_uses_the_planned_route_policy_collection_and_attempt(self) -> None:
+        for event, use_v3, include_keycloak, expected_base in NATIVE_ROUTE_CASES:
+            with self.subTest(event=event, use_v3=use_v3, include_keycloak=include_keycloak):
+                selected_base = self.planned_native_base(event, use_v3, include_keycloak, expected_base)
+                result, env, _ = self.run_attestation(
+                    self.linux, COVERAGE_USE_V3_FANIN=use_v3, COVERAGE_INCLUDE_KEYCLOAK=include_keycloak,
+                    COVERAGE_DIFF_BASE=selected_base,
+                )
+                options = self.adapter_options(result, env, env["GITHUB_WORKSPACE"], "Linux")
+                self.assertEqual(options["--solution-collection-root"],
+                                 str(Path(env["RUNNER_TEMP"]) / FIXTURE_COLLECTION_NAME / "coverage"))
+                self.assertNotIn("--collection-root", options)
+                self.assertNotIn("--collection", options)
+                self.assertEqual(options["--attempt"], "1")
+                self.assert_planned_route(options, use_v3, include_keycloak, selected_base)
+
+    def test_matrix_capture_uses_the_same_route_with_its_native_collection(self) -> None:
+        for event, use_v3, include_keycloak, expected_base in NATIVE_ROUTE_CASES:
+            with self.subTest(event=event, use_v3=use_v3, include_keycloak=include_keycloak):
+                selected_base = self.planned_native_base(event, use_v3, include_keycloak, expected_base)
+                result, env, output = self.run_attestation(
+                    self.matrix, COVERAGE_USE_V3_FANIN=use_v3, COVERAGE_INCLUDE_KEYCLOAK=include_keycloak,
+                    COVERAGE_DIFF_BASE=selected_base,
+                )
+                options = self.adapter_options(result, env, str(WORKFLOW.parents[2]), "Windows")
+                self.assertEqual(options["--collection-root"], env["COVERAGE_NATIVE_COLLECTION_ROOT"])
+                self.assertNotIn("--solution-collection-root", options)
+                self.assertNotIn("--collection", options)
+                self.assertNotIn("--native-producer", options)
+                self.assertEqual(options["--attempt"], "1")
+                self.assertIn(f"capture-path={env['COVERAGE_DOGFOOD_OUTPUT']}", output.splitlines())
+                self.assert_planned_route(options, use_v3, include_keycloak, selected_base)
+
+    def test_keycloak_matrix_capture_wires_the_producer_and_collection(self) -> None:
+        for platform, producer in (("Linux", "linux-arm64-keycloak"), ("Darwin", "darwin-arm64-keycloak")):
+            with self.subTest(platform=platform):
+                result, env, output = self.run_attestation(
+                    self.matrix, COVERAGE_NATIVE_PLATFORM=platform, COVERAGE_NATIVE_PRODUCER=producer,
+                    COVERAGE_KEYCLOAK_LANE="true", COVERAGE_INCLUDE_KEYCLOAK="true",
+                )
+                options = self.adapter_options(result, env, str(WORKFLOW.parents[2]), platform)
+                collection = str(Path(env["RUNNER_TEMP"]) /
+                                 f"coverage-native-collection-{producer}-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}")
+                self.assertEqual(options["--native-producer"], producer)
+                self.assertEqual(options["--collection"], collection)
+                self.assertNotIn("--collection-root", options)
+                self.assertNotIn("--solution-collection-root", options)
+                self.assertIn(f"collection-path={collection}", output.splitlines())
+                self.assertEqual(options["--attempt"], "1")
+                self.assert_planned_route(options, "true", "true", PR_BASE)
+
+    def test_linux_capture_publishes_the_path_before_invoking_the_adapter(self) -> None:
+        for exit_code in ("0", "17"):
+            with self.subTest(exit_code=exit_code):
+                result, env, output = self.run_attestation(
+                    self.linux, FIXTURE_CHECK_CAPTURE_PUBLICATION="true", FIXTURE_ATTESTATION_EXIT=exit_code,
+                )
+                self.assertEqual(result.returncode, int(exit_code), result.stderr)
+                self.assertIn("--solution-collection-root", json.loads(result.stdout))
+                self.assertEqual(output.splitlines(), [f"capture-path={env['COVERAGE_DOGFOOD_OUTPUT']}"])
+
+    def test_linux_capture_publishes_the_path_before_resolving_the_route(self) -> None:
+        result, env, output = self.run_attestation(self.linux, COVERAGE_USE_V3_FANIN="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not publish a valid v3 fan-in decision", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(output.splitlines(), [f"capture-path={env['COVERAGE_DOGFOOD_OUTPUT']}"])
+
+    def test_matrix_capture_fails_on_a_nonzero_adapter_exit(self) -> None:
+        result, _, _ = self.run_attestation(self.matrix, FIXTURE_ATTESTATION_EXIT="17")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Native coverage capture failed", result.stderr)
+        self.assertIn("--collection-root", json.loads(result.stdout))
+
+    def test_both_captures_reject_invalid_plan_values_before_launch(self) -> None:
+        for lane, script in (("linux", self.linux), ("matrix", self.matrix)):
+            for overrides, diagnostic in (
+                ({"COVERAGE_USE_V3_FANIN": ""}, "did not publish a valid v3 fan-in decision"),
+                ({"COVERAGE_USE_V3_FANIN": "TRUE"}, "did not publish a valid v3 fan-in decision"),
+                ({"COVERAGE_USE_V3_FANIN": "False"}, "did not publish a valid v3 fan-in decision"),
+                ({"COVERAGE_V3_DIFF_POLICY_ID": ""}, "did not publish a v3 diff policy"),
+                ({"COVERAGE_V3_DIFF_POLICY_ID": " "}, "did not publish a v3 diff policy"),
+                ({"COVERAGE_DIFF_BASE": "HEAD"}, "requires the full immutable pull-request base"),
+                ({"COVERAGE_DIFF_BASE": "A" * 40}, "requires the full immutable pull-request base"),
+                ({"COVERAGE_USE_V3_FANIN": "false", "COVERAGE_INCLUDE_KEYCLOAK": "true"},
+                 "Keycloak native inventory requires contract version 3"),
+            ):
+                with self.subTest(lane=lane, overrides=overrides):
+                    result, _, _ = self.run_attestation(script, **overrides)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertEqual(result.stdout, "")
 
 
 class CoverageGateVerdictTests(unittest.TestCase):

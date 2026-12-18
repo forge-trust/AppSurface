@@ -8,7 +8,8 @@ import subprocess
 import tempfile
 from typing import Optional
 
-from replay_environment import (SUPERVISED_FIXTURE_SHARED_SOURCES, publish_offline_fixture, render_msbuild_project,
+from replay_environment import (SUPERVISED_FIXTURE_SHARED_SOURCES, fixture_identity_rejection_cases,
+                                publish_offline_fixture, render_msbuild_project,
                                 require_fixture_rejection, stage_and_verify_sdk_pin, stage_source_file)
 
 
@@ -81,13 +82,13 @@ def verify_worker_receipt(dotnet: Path, root: Path) -> None:
             'clientId': 'skoolit-web', 'realm': 'skoolit',
         }, True),
         ('wrong-issuer', {'authority': 'https://auth-dev.getskoolit.com/realms/sample'}, False),
-        ('mismatched-realm-client', {
-            'authority': skoolit_admin_authority, 'adminAuthority': skoolit_admin_authority,
-            'clientId': 'sample-web', 'realm': 'skoolit',
-        }, False),
+        *((name, overrides, False) for name, overrides in fixture_identity_rejection_cases()),
     )
     for name, overrides, accepted in identity_cases:
         identity_configuration = {**seed_configuration, **overrides}
+        if 'authority' in overrides and 'adminAuthority' not in overrides:
+            port, realm = identity_configuration['keycloakPort'], identity_configuration['realm']
+            identity_configuration['adminAuthority'] = f'https://localhost:{port}/realms/{realm}'
         config.write_text(json.dumps(identity_configuration))
         expected = None
         if accepted:

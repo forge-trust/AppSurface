@@ -133,17 +133,18 @@ public sealed record KeycloakDesiredConfiguration(
     /// that omits declaration values. This method proves only that the declaration is locally
     /// well-formed; it does not prove provider acceptance, successful login, or that a later reconciliation will succeed.
     /// </remarks>
-    public void Validate() => _ = ToReconcileDesired();
+    public void Validate() => _ = ValidateAndSerialize();
 
-    /// <summary>Creates the internal non-secret representation after canonical validation.</summary>
-    /// <returns>The validated declaration consumed by the internal reconciliation core.</returns>
-    internal RealmReconcileDesired ToReconcileDesired()
+    /// <summary>Projects the nonsecret configuration into the worker's canonical declaration and validates it.</summary>
+    /// <returns>The exact UTF-8 JSON that passed the worker declaration's byte limit.</returns>
+    /// <exception cref="ArgumentException">The declaration is incomplete, unsupported, ambiguous, or exceeds a supported bound.</exception>
+    internal ReadOnlyMemory<byte> ValidateAndSerialize()
     {
         if (!Enum.IsDefined(ClientMode)
             || Authority is not { IsAbsoluteUri: true }
             || !HasOnlyAbsoluteUris(RedirectUris)
             || !HasOnlyAbsoluteUris(PostLogoutRedirectUris)
-            || WebOrigins.IsDefault || !WebOrigins.All(RealmReconciler.IsWebOrigin)
+            || WebOrigins.IsDefault || !WebOrigins.All(KeycloakEndpointPolicy.IsWebOrigin)
             || !HasNoNullElements(Mappers)
             || !HasNoNullElements(IdentityProviders)
             || !HasNoNullElements(ApprovedHttpsOrigins)
@@ -184,9 +185,9 @@ public sealed record KeycloakDesiredConfiguration(
             LoginThemeName = LoginThemeName,
         };
 
-        if (!RealmReconciler.IsValidDeclaration(desired))
+        if (!RealmReconciler.TrySerializeDeclaration(desired, out var utf8Json))
             throw InvalidConfiguration();
-        return desired;
+        return utf8Json;
     }
 
     private static bool HasOnlyAbsoluteUris(ImmutableArray<Uri> values) =>

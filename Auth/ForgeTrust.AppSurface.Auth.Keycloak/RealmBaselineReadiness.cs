@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using static ForgeTrust.AppSurface.Auth.Keycloak.KeycloakBaselineDiagnosticCodes;
 
@@ -86,6 +87,9 @@ internal sealed class RealmBaselineException : InvalidOperationException
 /// </remarks>
 internal static class RealmBaselineVerifier
 {
+    private const int DiscoveryResponseLimit = 1024 * 1024;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
     /// <summary>
     /// Checks metadata, generated realm evidence, and authorization challenge evidence once.
     /// </summary>
@@ -114,38 +118,81 @@ internal static class RealmBaselineVerifier
         RealmBaselineDesired desired,
         CancellationToken cancellationToken)
     {
-        HttpResponseMessage response;
+        using var deadline = CreateRequestDeadline(httpClient, cancellationToken);
         try
         {
-            response = await httpClient
-                .GetAsync($"{desired.Authority}/.well-known/openid-configuration", cancellationToken)
-                .ConfigureAwait(false);
+            await CheckMetadataCoreAsync(httpClient, desired, deadline.Token).ConfigureAwait(false);
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             throw new RealmBaselineException(
                 MetadataUnavailable,
                 $"Problem: Keycloak OpenID metadata is unavailable. Cause: HTTP request failed ({ex.GetType().Name}). Fix: confirm the container runtime is available, port {GetAuthorityPort(desired.Authority)} is free, and Keycloak finished realm import. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md. Code: {MetadataUnavailable}.");
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             throw new RealmBaselineException(
                 MetadataUnavailable,
                 $"Problem: Keycloak OpenID metadata is unavailable. Cause: the metadata request exceeded the configured readiness HTTP timeout. Fix: confirm the container runtime is available, port {GetAuthorityPort(desired.Authority)} is free, and Keycloak finished realm import. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md. Code: {MetadataUnavailable}.");
         }
+    }
 
-        using (response)
+    private static async Task CheckMetadataCoreAsync(
+        HttpClient httpClient,
+        RealmBaselineDesired desired,
+        CancellationToken cancellationToken)
+    {
+        using var response = await httpClient.GetAsync(
+            $"{desired.Authority}/.well-known/openid-configuration",
+            HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
         {
-            if (!response.IsSuccessStatusCode)
+            throw new RealmBaselineException(
+                MetadataUnavailable,
+                $"Problem: Keycloak OpenID metadata returned HTTP {(int)response.StatusCode}. Cause: Keycloak is not ready for realm '{desired.Realm}'. Fix: wait for startup, inspect container logs, and inspect the effective local state. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md. Code: {MetadataUnavailable}.");
+        }
+
+        var limit = (int)Math.Min(DiscoveryResponseLimit, httpClient.MaxResponseContentBufferSize);
+        var bytes = await KeycloakResponseBody.ReadBytesAsync(response.Content, limit, requireComplete: true,
+            cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (bytes is null)
+            throw new RealmBaselineException(MetadataInvalid,
+                $"Problem: Keycloak OpenID metadata is invalid. Cause: the discovery response exceeds the byte limit. Fix: verify the realm authority and discovery endpoint. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md. Code: {MetadataInvalid}.");
+
+        JsonDocument document;
+        try
+        {
+            // Validate the original bytes before parsing, including strings the JSON reader may not decode.
+            _ = StrictUtf8.GetCharCount(bytes.Value.Span);
+            ReadOnlyMemory<byte> json = bytes.Value;
+            if (json.Span.StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }))
+                json = json[3..];
+            document = JsonDocument.Parse(json);
+        }
+        catch (Exception ex) when (ex is JsonException or DecoderFallbackException)
+        {
+            throw InvalidMetadataDocument();
+        }
+
+        using (document)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+                throw InvalidMetadataDocument();
+
+            string? issuer;
+            try
             {
-                throw new RealmBaselineException(
-                    MetadataUnavailable,
-                    $"Problem: Keycloak OpenID metadata returned HTTP {(int)response.StatusCode}. Cause: Keycloak is not ready for realm '{desired.Realm}'. Fix: wait for startup, inspect container logs, and inspect the effective local state. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md. Code: {MetadataUnavailable}.");
+                issuer = GetOptionalString(document.RootElement, "issuer");
+            }
+            catch (InvalidOperationException)
+            {
+                throw InvalidMetadataDocument();
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-            var issuer = GetOptionalString(document.RootElement, "issuer");
             if (!string.Equals(issuer, desired.Authority, StringComparison.Ordinal))
             {
                 throw new RealmBaselineException(
@@ -154,6 +201,19 @@ internal static class RealmBaselineVerifier
             }
         }
     }
+
+    private static CancellationTokenSource CreateRequestDeadline(HttpClient httpClient, CancellationToken cancellationToken)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (httpClient.Timeout != Timeout.InfiniteTimeSpan)
+            deadline.CancelAfter(httpClient.Timeout);
+        return deadline;
+    }
+
+    private static RealmBaselineException InvalidMetadataDocument() =>
+        new(
+            MetadataInvalid,
+            $"Problem: Keycloak OpenID metadata is invalid. Cause: the discovery response is not a JSON object. Fix: verify the realm import and authority configuration. Docs: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md. Code: {MetadataInvalid}.");
 
     private static void CheckRealmEvidence(RealmBaselineDesired desired, Func<string, string> readAllText)
     {
@@ -291,6 +351,23 @@ internal static class RealmBaselineVerifier
         RealmBaselineDesired desired,
         CancellationToken cancellationToken)
     {
+        using var deadline = CreateRequestDeadline(httpClient, cancellationToken);
+        try
+        {
+            await CheckAuthorizationChallengeCoreAsync(httpClient, desired, deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+    }
+
+    private static async Task CheckAuthorizationChallengeCoreAsync(
+        HttpClient httpClient,
+        RealmBaselineDesired desired,
+        CancellationToken cancellationToken)
+    {
         var redirectUri = desired.RedirectUris[0];
         var authorizationUri = $"{desired.Authority}/protocol/openid-connect/auth?client_id={Uri.EscapeDataString(desired.ClientId)}&redirect_uri={Uri.EscapeDataString(redirectUri)}&response_type=code&scope=openid&state=appsurface-state&nonce=appsurface-nonce";
         using var response = await httpClient
@@ -298,6 +375,7 @@ internal static class RealmBaselineVerifier
             .ConfigureAwait(false);
         var body = await KeycloakResponseBody.ReadAsync(response.Content, KeycloakResponseBody.AuthorizationChallengeLimit,
             requireComplete: false, cancellationToken).ConfigureAwait(false) ?? string.Empty;
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (response.StatusCode == HttpStatusCode.BadRequest
             || body.Contains("invalid_client", StringComparison.OrdinalIgnoreCase)

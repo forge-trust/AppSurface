@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
@@ -28,7 +29,19 @@ internal static class RealmClientCapture
         string? clientId = null)
     {
         var bytes = KeycloakClientCredentialText.EncodeForCapture(value);
-        if (!KeycloakClientCredentialReference.IsValidRunId(runId)) throw new InvalidDataException("Invalid capture run.");
+        try
+        {
+            CaptureCore(root, runId, bytes, authority, clientId);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+        }
+    }
+
+    private static void CaptureCore(string root, string runId, byte[] bytes, string? authority, string? clientId)
+    {
+        if (!KeycloakWorkerProtocol.IsOwnerId(runId)) throw new InvalidDataException("Invalid capture run.");
         if ((authority is null) != (clientId is null)) throw new InvalidDataException("Capture identity is incomplete.");
         var normalizedAuthority = authority is null ? null : KeycloakClientCredentialReference.NormalizeAuthority(authority);
         if (clientId is not null) KeycloakClientCredentialReference.ValidateClientId(clientId);
@@ -46,6 +59,7 @@ internal static class RealmClientCapture
             Mode = FileMode.CreateNew,
             Access = FileAccess.Write,
             Share = FileShare.None,
+            BufferSize = 1,
             UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
         }))
         {
@@ -86,7 +100,7 @@ internal static class RealmClientCapture
     private static string ReadCore(string root, string runId, string? expectedAuthority, string? expectedClientId, bool verifyIdentity)
     {
         if (!IsSupportedPlatform()) throw UnsupportedPlatform();
-        if (!KeycloakClientCredentialReference.IsValidRunId(runId)) throw new InvalidDataException("Invalid capture run.");
+        if (!KeycloakWorkerProtocol.IsOwnerId(runId)) throw new InvalidDataException("Invalid capture run.");
         using var caseHandle = Open(root, OpenNoFollowAnyFlags | OpenDirectoryOnly);
         ValidateDirectory(Inspect(caseHandle));
         using var directory = OpenRelative(caseHandle, "client-custody", OpenDirectoryOnly);
@@ -112,22 +126,29 @@ internal static class RealmClientCapture
             || expected.BirthSeconds != before.BirthSeconds || expected.BirthNanoseconds != before.BirthNanoseconds
             || expected.SecretByteLength != before.Size)
             throw new InvalidDataException("Capture incarnation changed.");
-        using var file = new FileStream(fileHandle, FileAccess.Read);
+        using var file = new FileStream(fileHandle, FileAccess.Read, bufferSize: 1);
         var bytes = new byte[checked((int)before.Size)];
-        file.ReadExactly(bytes);
-        if (file.ReadByte() != -1 || !before.Equals(Inspect(fileHandle))) throw new InvalidDataException();
-        string value;
         try
         {
-            value = KeycloakClientCredentialText.Decode(bytes);
+            file.ReadExactly(bytes);
+            if (file.ReadByte() != -1 || !before.Equals(Inspect(fileHandle))) throw new InvalidDataException();
+            string value;
+            try
+            {
+                value = KeycloakClientCredentialText.Decode(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                throw new InvalidDataException("Capture credential is not valid UTF-8.");
+            }
+            if (!KeycloakClientCredentialText.IsValid(value)) throw new InvalidDataException("Capture credential is invalid.");
+            // Never export the bytes, their hash, or a credential-derived acknowledgment.
+            return value;
         }
-        catch (DecoderFallbackException)
+        finally
         {
-            throw new InvalidDataException("Capture credential is not valid UTF-8.");
+            CryptographicOperations.ZeroMemory(bytes);
         }
-        if (!KeycloakClientCredentialText.IsValid(value)) throw new InvalidDataException("Capture credential is invalid.");
-        // Never export the bytes, their hash, or a credential-derived acknowledgment.
-        return value;
     }
 
     /// <summary>Removes the immutable flag only after the caller proves all owned readers have stopped.</summary>

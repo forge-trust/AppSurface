@@ -28,7 +28,9 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         MarkerSaveRefused,
         AbsentAtVerification,
         MarkerReplacedAfterCreateAcknowledgement,
-        MarkerReplacedAfterCreatedUnrecorded
+        MarkerReplacedAfterCreatedUnrecorded,
+        MarkerReplacedBeforeCleanup,
+        MarkerReplacedDuringStoppedRecheck
     }
 
     [Theory]
@@ -38,6 +40,8 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
     [InlineData(AnchorLaunch.AbsentAtVerification)]
     [InlineData(AnchorLaunch.MarkerReplacedAfterCreateAcknowledgement)]
     [InlineData(AnchorLaunch.MarkerReplacedAfterCreatedUnrecorded)]
+    [InlineData(AnchorLaunch.MarkerReplacedBeforeCleanup)]
+    [InlineData(AnchorLaunch.MarkerReplacedDuringStoppedRecheck)]
     public async Task RunAsyncSettlesAnchorLaunchAndCleansOnlyAfterVerifiedStop(AnchorLaunch launch)
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
@@ -47,7 +51,11 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         var absent = launch == AnchorLaunch.AbsentAtVerification;
         var markerReplacedAfterCreateAcknowledgement = launch == AnchorLaunch.MarkerReplacedAfterCreateAcknowledgement;
         var markerReplacedAfterCreatedUnrecorded = launch == AnchorLaunch.MarkerReplacedAfterCreatedUnrecorded;
-        var markerReplaced = markerReplacedAfterCreateAcknowledgement || markerReplacedAfterCreatedUnrecorded;
+        var markerReplacedBeforeCleanup = launch == AnchorLaunch.MarkerReplacedBeforeCleanup;
+        var markerReplacedDuringStoppedRecheck = launch == AnchorLaunch.MarkerReplacedDuringStoppedRecheck;
+        var markerReplacedDuringCleanup = markerReplacedBeforeCleanup || markerReplacedDuringStoppedRecheck;
+        var markerReplaced = markerReplacedAfterCreateAcknowledgement || markerReplacedAfterCreatedUnrecorded
+            || markerReplacedDuringCleanup;
         using var directory = new TempDirectory();
         var physicalRoot = Directory.ResolveLinkTarget("/var", returnFinalTarget: true) is { } varDirectory
             && directory.Path.StartsWith("/var/", StringComparison.Ordinal)
@@ -63,6 +71,7 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         string? createdName = null;
         SyntheticDockerCreateProjection? createProjection = null;
         var nativeStatus = "created";
+        Action? onNextInspect = null;
         var docker = new SupervisedDocker(DockerEndpoint(), (ct, args) =>
         {
             ct.ThrowIfCancellationRequested();
@@ -85,7 +94,12 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
                 return Task.FromResult(nativeName is null ? string.Empty : ContainerId);
             }
             if (args[0] == "inspect" && args[1] == ContainerId)
+            {
+                var inspectObserver = onNextInspect;
+                onNextInspect = null;
+                inspectObserver?.Invoke();
                 return Task.FromResult(createProjection!.InspectJson(nativeStatus, exitCode: 0, runningPid: 100));
+            }
             if (args[0] == "start" && args[1] == ContainerId)
             {
                 if (nativeName is null) throw new IOException("Synthetic container is absent.");
@@ -186,6 +200,10 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         {
             beforeClean = true;
             Assert.DoesNotContain(commands, command => command[0] == "rm");
+            if (markerReplacedBeforeCleanup)
+                ReplaceMarkerWithSameBytesAtNewInode();
+            if (markerReplacedDuringStoppedRecheck)
+                onNextInspect = ReplaceMarkerWithSameBytesAtNewInode;
             if (absent)
             {
                 using var marker = JsonDocument.Parse(File.ReadAllText(markerPath));
@@ -205,7 +223,7 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         Assert.Equal(1, result.ExitCode);
         Assert.Equal(retained ? "ASKEYC034" : "ASKEYC031", result.Code);
         Assert.Equal(retained, result.ActiveRetained);
-        Assert.Equal(!retained, beforeClean);
+        Assert.Equal(!retained || markerReplacedDuringCleanup, beforeClean);
         Assert.InRange(result.StopSeconds, 0, 30);
         Assert.True(Guid.TryParseExact(ownerId, "N", out _));
         Assert.Equal(ownerId, run.OwnerId);
@@ -249,7 +267,8 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         if (retained)
         {
             using var marker = JsonDocument.Parse(File.ReadAllText(markerPath));
-            Assert.Equal(!markerReplacedAfterCreatedUnrecorded, marker.RootElement.GetProperty("LaunchUncertain").GetBoolean());
+            Assert.Equal(!markerReplacedAfterCreatedUnrecorded && !markerReplacedDuringCleanup,
+                marker.RootElement.GetProperty("LaunchUncertain").GetBoolean());
             if (markerReplaced)
             {
                 Assert.NotNull(markerBytesAtReplacement);
@@ -259,7 +278,7 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
                 using var privateInput = JsonDocument.Parse(File.ReadAllText(privateInputPath));
                 Assert.Equal(privateInputValue, privateInput.RootElement.GetProperty("SeedCredential").GetString());
                 var anchor = Assert.Single(marker.RootElement.GetProperty("Containers").EnumerateArray());
-                Assert.Equal(JsonValueKind.Null, anchor.GetProperty("Id").ValueKind);
+                Assert.Equal(markerReplacedDuringCleanup ? ContainerId : null, anchor.GetProperty("Id").GetString());
             }
         }
 

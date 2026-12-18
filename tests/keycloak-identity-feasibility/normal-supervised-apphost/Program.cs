@@ -8,8 +8,26 @@ using ForgeTrust.AppSurface.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
-if (args is not [var root, var scenario]) return 64;
+if (args is not [var root, var launchScenario, "--fixture-credentials-stdin"]) return 64;
 var input = JsonSerializer.Deserialize<Input>(File.ReadAllBytes(PathUtils.PathUnder(root, "input.json")))!;
+var scenario = input.Scenario;
+if (string.IsNullOrWhiteSpace(scenario) || !string.Equals(scenario, launchScenario, StringComparison.Ordinal))
+{
+    System.Console.Error.WriteLine("The fixture input Scenario must match the AppHost launch scenario.");
+    return 64;
+}
+if (input.HoldForManagedReadback is not { } holdForManagedReadback)
+{
+    System.Console.Error.WriteLine("HoldForManagedReadback must be explicitly set in the fixture input.");
+    return 64;
+}
+var fixture = SupervisedFixtureIdentity.GetProfile(input.Fixture switch
+{
+    "sample" => SupervisedFixture.Sample,
+    "neutral" => SupervisedFixture.Neutral,
+    "skoolit" => SupervisedFixture.Skoolit,
+    _ => throw new InvalidDataException("Unknown supervised fixture identity."),
+});
 var projectDirectory = input.ProjectDirectory is null ? root : Path.GetFullPath(input.ProjectDirectory);
 AppSurfaceKeycloakThemeOptions? AcceptanceTheme() => input.ThemeDirectory is null ? null :
     new AppSurfaceKeycloakThemeOptions("acceptance", input.ThemeDirectory,
@@ -70,25 +88,34 @@ if (scenario == "legacy-name")
     }));
     return 0;
 }
+Dictionary<string, string> fixtureInput;
+using (var stdin = System.Console.OpenStandardInput())
+    fixtureInput = JsonSerializer.Deserialize<Dictionary<string, string>>(stdin)
+        ?? throw new InvalidDataException("Missing fixture credentials.");
 var legacy = scenario.StartsWith("legacy-", StringComparison.Ordinal);
-var neutral = scenario.StartsWith("neutral-", StringComparison.Ordinal) || legacy;
-var skoolit = scenario.StartsWith("skoolit-", StringComparison.Ordinal);
-var acceptance = neutral || skoolit;
-var fixture = SupervisedFixtureIdentity.GetProfile(neutral ? SupervisedFixture.Neutral
-    : skoolit ? SupervisedFixture.Skoolit : SupervisedFixture.Sample);
-var google = scenario is "skoolit-google" or "skoolit-google-id-only";
-var samplePostSeedScenario = scenario == "post-seed-clean" || scenario.StartsWith("drift-", StringComparison.Ordinal);
-var holdForManagedReadback = input.HoldForManagedReadback ?? (acceptance || samplePostSeedScenario);
+var neutral = fixture.Kind == SupervisedFixture.Neutral;
+var skoolit = fixture.Kind == SupervisedFixture.Skoolit;
+var acceptance = fixture.Kind is SupervisedFixture.Neutral or SupervisedFixture.Skoolit;
+const string googleAlias = "google";
+(bool Declare, bool BindSecret, bool Remove) googleBroker = scenario switch
+{
+    "skoolit-google" or "post-seed-clean" => (true, true, false),
+    "skoolit-google-id-only" => (true, false, false),
+    "skoolit-google-secret-only" => (false, true, false),
+    "skoolit-google-removed" when skoolit => (false, false, true),
+    _ when scenario.StartsWith("drift-", StringComparison.Ordinal) => (true, true, false),
+    _ => (false, false, false)
+};
 var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions { Args = [], DisableDashboard = true, ProjectDirectory = projectDirectory });
 builder.Services.AddSingleton<IHostLifetime, ControlledLifetime>();
 var user = builder.AddParameter("local-admin-user", () => "proof-admin");
-var pass = builder.AddParameter("local-admin-password", () => File.ReadAllText(PathUtils.PathUnder(root, "private", "admin")), secret: true);
+var pass = builder.AddParameter("local-admin-password", () => fixtureInput["admin"], secret: true);
 var client = fixture.IsPublicClient ? null
-    : builder.AddParameter("local-client", () => File.ReadAllText(PathUtils.PathUnder(root, "private", "client")), secret: true);
-var seedPassword = builder.AddParameter("seed-password", () => File.ReadAllText(PathUtils.PathUnder(root, "private", "user")), secret: true);
+    : builder.AddParameter("local-client", () => fixtureInput["client"], secret: true);
+var seedPassword = builder.AddParameter("seed-password", () => fixtureInput["user"], secret: true);
 var credentials = new AppSurfaceKeycloakCredentialBindings { ClientSecret = client };
-if (samplePostSeedScenario || scenario is "skoolit-google" or "skoolit-google-secret-only")
-    credentials.IdentityProviderSecrets.Add("google", builder.AddParameter("proof-broker", () => File.ReadAllText(PathUtils.PathUnder(root, "private", "broker")), secret: true));
+if (googleBroker.BindSecret)
+    credentials.IdentityProviderSecrets.Add(googleAlias, builder.AddParameter("proof-broker", () => fixtureInput["broker"], secret: true));
 AppSurfaceKeycloakResource wrapper;
 try
 {
@@ -134,12 +161,13 @@ try
         }
         if (skoolit)
         {
-            options.Mappers.Add(new("skoolit app user id", "appsurface.subject_id", UserAttribute: "skoolit_app_user_id"));
+            options.Mappers.Add(new("skoolit app user id", SupervisedFixtureIdentity.ApplicationSubjectClaim,
+                UserAttribute: SupervisedFixtureIdentity.SkoolitApplicationSubjectAttribute));
             options.Mappers.Add(new("skoolit identity provider alias", "identity_provider", SessionNote: "identity_provider"));
-            if (scenario == "skoolit-google-removed") options.RemovedIdentityProviderAliases.Add("google");
         }
         else if (!neutral) options.Mappers.Add(new("managed-role", "fixture_role", "viewer"));
-        if (google || samplePostSeedScenario) options.IdentityProviders.Add(new("google", "synthetic-proof-client"));
+        if (googleBroker.Remove) options.RemovedIdentityProviderAliases.Add(googleAlias);
+        if (googleBroker.Declare) options.IdentityProviders.Add(new(googleAlias, "synthetic-proof-client"));
     });
 }
 catch (AppSurfaceKeycloakException error) when (
@@ -170,7 +198,7 @@ var publicInputs = new Dictionary<string, string>
 {
     ["SeedMode"] = scenario is "seed-failure" or "skoolit-seed-failure" ? "fail"
         : scenario.StartsWith("drift-", StringComparison.Ordinal) ? scenario : "success",
-    ["DeclaredPublic"] = scenario == "public-secret" ? File.ReadAllText(PathUtils.PathUnder(root, "private", "client")) : "safe",
+    ["DeclaredPublic"] = scenario == "public-secret" ? fixtureInput["client"] : "safe",
 };
 if (scenario == "skoolit-tunnel") publicInputs["PublicWebOrigin"] = SupervisedFixtureIdentity.TunnelWebOrigin;
 run.WithPublicInputs(publicInputs);
@@ -215,7 +243,7 @@ File.WriteAllText(PathUtils.PathUnder(root, "host-result.json"), JsonSerializer.
 return result.ExitCode;
 
 sealed record Input(string LeaseRoot, string VolumeName, int KeycloakPort, int WebPort, string Payload, string? ExpectedOwner,
-    string? ProjectDirectory = null, string? ThemeDirectory = null, string? ThemeImageReference = null,
+    string Fixture, string Scenario, string? ProjectDirectory = null, string? ThemeDirectory = null, string? ThemeImageReference = null,
     bool? HoldForManagedReadback = null);
 sealed class ControlledLifetime : IHostLifetime
 {

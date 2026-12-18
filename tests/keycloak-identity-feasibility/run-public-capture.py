@@ -14,9 +14,11 @@ import time
 import uuid
 import zipfile
 
-from replay_environment import (docker_endpoint, is_stopped_container_state, is_stopped_process_census,
-                                parse_single_inspect, prepared_file_manifest, verify_empty_cache,
-                                verify_offline_restore_assets, verify_prepared_closure,
+from replay_environment import (STOP_BOUND_SECONDS, commit_active_marker_clear, docker_endpoint,
+                                is_full_container_id, is_stopped_container_state, is_stopped_process_census,
+                                parse_owned_container_inspect, prepared_file_manifest, publish_active_marker,
+                                require_active_marker, stop_deadline_expired, stop_time_remaining,
+                                verify_empty_cache, verify_offline_restore_assets, verify_prepared_closure,
                                 write_offline_nuget_config)
 from replay_environment import FIXTURE_SDK_IMAGE as SDK
 from worker_payload import (PURE_LIBRARY, WORKER_DEPS_FILE, WORKER_PREFIX, WORKER_RUNTIME_CONFIG,
@@ -80,6 +82,7 @@ def main():
     owner = (evidence / 'owner.lock').open('x+b')
     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
     active = evidence / 'active.json'
+    marker_bytes = None
     docker = ['docker', '--host', endpoint]
     containers, checks, cases = [], [], []
     run_id = uuid.uuid4().hex
@@ -110,13 +113,23 @@ def main():
             raise RuntimeError('tool exit ' + str(result.returncode) + ': ' + str(arguments[:3]))
         return result.stdout.strip()
 
+    def inspect_owned(record, identifier, *, timeout=15):
+        """Bind the inspected state to the expected full ID, owner label, and name."""
+        if not is_full_container_id(identifier):
+            raise ValueError(record['role'] + ': fixture inspect requires a full container ID')
+        output = command(docker + ['inspect', identifier], timeout)
+        item = parse_owned_container_inspect(output, container_id=identifier, owner_id=run_id)
+        if item.get('Name') != '/' + record['name']:
+            raise ValueError(record['role'] + ': container name changed')
+        return item
+
+    def marker_record():
+        return {'schema': 1, 'runId': run_id, 'daemon': daemon, 'containers': containers}
+
     def marker():
-        staged = active.with_suffix('.staged')
-        with staged.open('w') as output:
-            json.dump({'schema': 1, 'runId': run_id, 'daemon': daemon, 'containers': containers}, output)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(staged, active)
+        """Publish the run's marker and retain the exact bytes for the next transition."""
+        nonlocal marker_bytes
+        marker_bytes = publish_active_marker(active, marker_record(), previous_bytes=marker_bytes)
 
     def create(role, arguments, mounts, env=None):
         record = {'role': role, 'name': 'appsurface-issue888-public-' + run_id + '-' + role, 'id': None}
@@ -143,9 +156,8 @@ def main():
         launch = ['-c', 'mkdir -p "$HOME" "$DOTNET_CLI_HOME"; exec dotnet "$@"', 'public-capture', *arguments]
         record['id'] = command(arguments_create + ['--entrypoint', '/bin/sh', SDK, *launch])
         marker()
-        inspected = parse_single_inspect(command(docker + ['inspect', record['id']]))
-        check(role + ':exact-owner', inspected['Id'] == record['id'] and inspected['Name'] == '/' + record['name']
-              and inspected['Config']['Labels']['appsurface.run'] == run_id)
+        inspected = inspect_owned(record, record['id'])
+        check(role + ':exact-owner', True)
         check(role + ':no-volumes', not inspected['Config'].get('Volumes') and not any(m['Type'] == 'volume' for m in inspected['Mounts']))
         check(role + ':isolation', inspected['HostConfig']['ReadonlyRootfs'] and inspected['HostConfig']['Init']
               and inspected['HostConfig']['NetworkMode'] == 'none' and inspected['HostConfig']['RestartPolicy']['Name'] == 'no')
@@ -154,16 +166,15 @@ def main():
             'id': record['id'], 'name': record['name'], 'mounts': inspected['Mounts'],
             'network': inspected['HostConfig']['NetworkMode'], 'init': inspected['HostConfig']['Init'],
             'readOnlyRoot': inspected['HostConfig']['ReadonlyRootfs'], 'environment': inspected['Config']['Env']}, indent=2) + '\n')
-        record['started'] = time.monotonic()
+        started = time.monotonic()
         command(docker + ['start', record['id']])
-        return record
+        return {**record, 'started': started}
 
     def wait(record, expected, limit=25):
         started, code = record['started'], None
         while time.monotonic() - started < limit:
             remaining = limit - (time.monotonic() - started)
-            state = parse_single_inspect(
-                command(docker + ['inspect', record['id']], timeout=max(.01, remaining)))['State']
+            state = inspect_owned(record, record['id'], timeout=max(.01, remaining))['State']
             if not state['Running']:
                 code = state['ExitCode']
                 break
@@ -172,7 +183,8 @@ def main():
         check(record['role'] + ':logs', logged.returncode == 0)
         logs = logged.stdout + logged.stderr
         (evidence / (record['role'] + '.log')).write_text(logs)
-        check(record['role'] + ':terminal-under-bound', code is not None and time.monotonic() - started < 30)
+        check(record['role'] + ':terminal-under-bound',
+              code is not None and not stop_deadline_expired(started + STOP_BOUND_SECONDS))
         check(record['role'] + ':exit', code == expected if expected is not None else code != 0)
         cases.append({'case': record['role'], 'exit': code, 'elapsedSeconds': round(time.monotonic() - started, 6)})
         print(json.dumps(cases[-1]), flush=True)
@@ -342,26 +354,24 @@ def main():
         print(json.dumps({'failure': fault}), flush=True)
     finally:
         started = time.monotonic()
+        deadline = started + STOP_BOUND_SECONDS
         try:
             def remaining():
-                value = 30 - (time.monotonic() - started)
-                if value <= 0:
-                    raise TimeoutError('30-second stop deadline')
-                return value
+                return stop_time_remaining(deadline, message='30-second stop deadline')
             if daemon is not None:
                 check('cleanup-daemon', command(docker + ['info', '--format', '{{.ID}}'], remaining()) == daemon)
                 for record in reversed(containers):
                     identifier = record['id'] or command(docker + ['ps', '-aq', '--no-trunc', '--filter', 'name=^/' + record['name'] + '$'], remaining())
                     if not identifier:
                         continue
-                    inspected = parse_single_inspect(command(docker + ['inspect', identifier], remaining()))
-                    check(record['role'] + ':cleanup-owner', inspected['Id'] == identifier and inspected['Name'] == '/' + record['name'] and inspected['Config']['Labels']['appsurface.run'] == run_id)
+                    inspected = inspect_owned(record, identifier, timeout=remaining())
+                    check(record['role'] + ':cleanup-owner', True)
                     if record['id'] is None:
                         record['id'] = identifier
                         marker()
                     if inspected['State']['Running']:
                         command(docker + ['stop', '--time', '3', identifier], remaining())
-                    state = parse_single_inspect(command(docker + ['inspect', identifier], remaining()))['State']
+                    state = inspect_owned(record, identifier, timeout=remaining())['State']
                     check(record['role'] + ':stopped-before-clean', is_stopped_container_state(state))
                     census = run_command(docker + ['top', identifier], remaining())
                     check(record['role'] + ':stopped-process-census', is_stopped_process_census(census))
@@ -381,16 +391,23 @@ with open(sys.argv[1], "r+b") as lock:
         sys.exit(99)
 """
                 check('independent-preclean-lease-and-marker', command(['python3', '-c', observer, str(evidence / 'owner.lock'), str(active)], remaining()) == 'held-and-active')
-                shutdown = round(time.monotonic() - started, 6)
-                check('stop-under-30-seconds', shutdown < 30)
+                observed = time.monotonic()
+                shutdown = round(observed - started, 6)
+                check('stop-under-30-seconds', not stop_deadline_expired(deadline, now=observed))
+                if marker_bytes is None:
+                    raise RuntimeError('active record was not published')
+                expected_marker = marker_record()
                 for record in reversed(containers):
                     if record['id']:
+                        require_active_marker(active, expected_marker, expected_bytes=marker_bytes)
                         command(docker + ['rm', record['id']])
+                require_active_marker(active, expected_marker, expected_bytes=marker_bytes)
             else:
                 check('no-workloads-before-daemon', not containers and not active.exists())
             shutil.rmtree(isolated)
             if daemon is not None:
-                active.unlink()
+                # The deadline above bounds the stopped observation before cleanup.
+                commit_active_marker_clear(active, expected_marker, deadline=None, expected_bytes=marker_bytes)
             cleaned = True
         except Exception as error:
             fault = (fault or '') + ' cleanup:' + type(error).__name__ + ': ' + str(error)[:120]

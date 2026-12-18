@@ -36,6 +36,48 @@ internal sealed record SupervisedFixtureProfile(
     bool IsPublicClient = false,
     string? ApplicationSubject = null);
 
+/// <summary>The public identity and transport fields consumed by both the seed and web fixtures.</summary>
+internal abstract class SupervisedFixtureConfiguration
+{
+    /// <summary>The declared logical realm issuer.</summary>
+    public string? Authority { get; init; }
+    /// <summary>The declared client identifier.</summary>
+    public string? ClientId { get; init; }
+    /// <summary>The declared realm name.</summary>
+    public string? Realm { get; init; }
+    /// <summary>The expected owner run identifier.</summary>
+    public string? ExpectedRunId { get; init; }
+    /// <summary>The local Keycloak transport host, which must be localhost.</summary>
+    public string? KeycloakHost { get; init; }
+    /// <summary>The port used for the local Keycloak transport.</summary>
+    public int KeycloakPort { get; init; }
+    /// <summary>The staged path to the expected Keycloak TLS certificate.</summary>
+    public string? CertificatePath { get; init; }
+
+    /// <summary>Qualifies the run, loopback destination, and declared fixture profile.</summary>
+    /// <remarks>Each workload checks the logical issuer and its own configuration before accessing the runtime.</remarks>
+    /// <exception cref="InvalidDataException">A required field, transport setting, or profile is invalid.</exception>
+    internal SupervisedFixtureRunIdentity ReadIdentity()
+    {
+        if (string.IsNullOrWhiteSpace(Authority) || string.IsNullOrWhiteSpace(CertificatePath)
+            || string.IsNullOrWhiteSpace(Realm) || string.IsNullOrWhiteSpace(ClientId)
+            || ExpectedRunId is not { } runId || !Guid.TryParseExact(runId, "N", out _)
+            || KeycloakHost != "localhost" || KeycloakPort is < 1024 or > 65535)
+            throw new InvalidDataException();
+
+        return new(Authority, runId, KeycloakPort, CertificatePath, SupervisedFixtureIdentity.Resolve(Realm, ClientId));
+    }
+}
+
+/// <summary>The common fields after qualification by the fixture configuration reader.</summary>
+/// <param name="Authority">The declared issuer text, subject to the workload's issuer checks.</param>
+/// <param name="RunId">The exact run identifier used to bind fixture inputs and receipts.</param>
+/// <param name="KeycloakPort">The port of the loopback Keycloak transport.</param>
+/// <param name="CertificatePath">The declared path to the pinned certificate.</param>
+/// <param name="Profile">The profile selected by the validated realm and client pair.</param>
+internal sealed record SupervisedFixtureRunIdentity(
+    string Authority, string RunId, int KeycloakPort, string CertificatePath, SupervisedFixtureProfile Profile);
+
 /// <summary>Defines the profiles and logical issuers used by the AppHost, seed, and web fixtures.</summary>
 internal static class SupervisedFixtureIdentity
 {
@@ -51,6 +93,18 @@ internal static class SupervisedFixtureIdentity
 
     /// <summary>The synthetic user written by the seed and accepted by the web fixture.</summary>
     internal const string Username = "seeded-user";
+
+    /// <summary>The Keycloak user attribute populated by the seed and mapped by the Skoolit AppHost.</summary>
+    internal const string SkoolitApplicationSubjectAttribute = "skoolit_app_user_id";
+
+    /// <summary>The claim namespace used for the projected application subject.</summary>
+    internal const string ApplicationSubjectClaimNamespace = "appsurface";
+
+    /// <summary>The subject field within the application claim namespace.</summary>
+    internal const string ApplicationSubjectClaimProperty = "subject_id";
+
+    /// <summary>The dotted claim name declared by the Keycloak mapper and accepted by the web fixture.</summary>
+    internal const string ApplicationSubjectClaim = ApplicationSubjectClaimNamespace + "." + ApplicationSubjectClaimProperty;
 
     /// <summary>The approved tunnel origin for the logical Keycloak issuer.</summary>
     internal const string TunnelAuthorityOrigin = "https://" + TunnelAuthorityHost;

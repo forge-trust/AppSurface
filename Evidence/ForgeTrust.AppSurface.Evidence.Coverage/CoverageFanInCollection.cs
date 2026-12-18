@@ -2,7 +2,7 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
 internal static partial class CoverageFanInEngine
 {
-    private static async Task<CoverageFanInEngineResult> CollectAsync(CoverageFanInEngineRequest r, string[] projects,
+    private static async Task<CoverageFanInEngineResult> CollectAsync(CoverageFanInEngineRequest r, CapturePlan plan,
         CoverageTextWriters writers, InvocationState state, CancellationToken token)
     {
         var producer = Producer(r);
@@ -19,7 +19,7 @@ internal static partial class CoverageFanInEngine
         var workflow = new CoverageRunWorkflow(runner,
             new CoverageFanInNormalization(new CoverageRunReportGenerator(runner, locator), r.Expected.Bounds, r.Budget), TimeProvider.System);
         var filter = producer?.GetProperty("filter").GetString();
-        var request = new CoverageRunRequest(r.SolutionPath, projects, [], collection, r.Expected.Configuration,
+        var request = new CoverageRunRequest(r.SolutionPath, plan.Projects, [], collection, r.Expected.Configuration,
             r.Parallelism, CoverageRunScheduleMode.InputOrder, null, [], r.NoRestore, Build: true, NoBuild: false,
             r.Expected.Instrumentation.GetProperty("include").GetString(), r.Expected.Instrumentation.GetProperty("exclude").GetString()!,
             false, false, [], ["console;verbosity=normal"], filter is null ? [] : ["--filter", filter],
@@ -45,7 +45,8 @@ internal static partial class CoverageFanInEngine
         if (!result.Success) throw new InvalidDataException("Required collection did not complete.");
         await writers.Output.WriteLineAsync("Coverage collection completed; validating retained producer evidence.").ConfigureAwait(false);
         await VerifySourceAsync(r, token, collecting: true).ConfigureAwait(false);
-        var selection = producer is not null ? FindNativeReports(collection, projects, r.Expected, token, r.Budget) : null;
+        var selection = plan.Form == CoverageFanInCaptureForm.IndexedNative
+            ? FindNativeReports(collection, plan.Projects, r.Expected, token, r.Budget) : null;
         var captureRequest = r with
         {
             CoveragePath = selection is null ? result.CoveragePath : null,
@@ -57,7 +58,7 @@ internal static partial class CoverageFanInEngine
         io.Acquire(InputDirectories("capture", captureRequest).Select(x => (x, false)), requireCoordination: false);
         selection?.Verify(io);
         state.Observation = "CollectedExecution";
-        var files = Capture(captureRequest, projects, io, state);
+        var files = Capture(captureRequest, plan, io, state);
         io.VerifyBindings();
         io.AdmitOutput(files.Values);
         await PublishAsync(r, "capture", files, state, token, io).ConfigureAwait(false);

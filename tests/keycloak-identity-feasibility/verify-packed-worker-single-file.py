@@ -1,48 +1,40 @@
 #!/usr/bin/env python3
-"""Pack the real Keycloak adapter and verify both single-file AppHost publication layouts."""
+"""Pack the Keycloak adapter once and verify single-file publication and offline worker upgrades."""
 
 from __future__ import annotations
 
 import argparse
-import json
-import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
 import tempfile
-from zipfile import ZipFile
 
-from replay_environment import (OfflineNuGetConfiguration, prepare_offline_nuget, sdk_pin_version,
+from replay_environment import (OfflineNuGetConfiguration, prepare_offline_nuget, run_consumer_sdk_step, sdk_pin_version,
                                 stage_and_verify_sdk_pin, verify_prepared_closure, verify_sdk_version)
 from worker_payload import (PURE_LIBRARY, WORKER_ENTRYPOINT_FILES, WORKER_OUTPUT_DIRECTORY, WORKER_PREFIX,
                             WORKER_RUNTIME_CONFIG, open_package_snapshot, read_worker_payload_entries,
                             require_worker_entrypoint, verify_staged_worker_payload, worker_payload_manifest,
                             write_worker_payload)
+from worker_consumer_proof import (CORE, PACKAGE as ADAPTER, pack_adapter, read_adapter_build_files,
+                                   resolve_adapter_outputs, verify_upgrade)
 
 
-ADAPTER = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak'
-CORE = 'ForgeTrust.AppSurface.Core'
-CONFLICTING_WORKER = 'Fixture.Conflicting.RealmReadyWorker'
 FIXTURE = Path(__file__).resolve().with_name('packed-worker-single-file')
 
 
-def stage_consumer(package: ZipFile, payload: dict[str, bytes], common_files: dict[str, bytes],
+def stage_consumer(payload: dict[str, bytes], common_files: dict[str, bytes],
                    consumer: Path) -> dict[str, str]:
-    """Stage one private consumer from the common probe files and package snapshot."""
+    """Stage one private consumer from the shared probe and extracted package bytes."""
     consumer.mkdir(parents=True)
     references = consumer / 'references'
     references.mkdir()
     for relative_path, contents in common_files.items():
-        (consumer / relative_path).write_bytes(contents)
-    adapter = consumer / 'adapter'
-    build_root = adapter / 'buildTransitive'
-    build_root.mkdir(parents=True)
-    for name in (f'{ADAPTER}.props', f'{ADAPTER}.targets'):
-        (build_root / name).write_bytes(package.read(f'buildTransitive/{name}'))
-    (references / f'{ADAPTER}.dll').write_bytes(package.read(f'lib/net10.0/{ADAPTER}.dll'))
+        destination = consumer / relative_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(contents)
     (references / PURE_LIBRARY).write_bytes(payload[PURE_LIBRARY])
-    worker_root = adapter / WORKER_PREFIX
+    worker_root = consumer / 'adapter' / WORKER_PREFIX
     worker_root.mkdir(parents=True)
     write_worker_payload(worker_root, payload)
     return worker_payload_manifest(payload)
@@ -50,10 +42,8 @@ def stage_consumer(package: ZipFile, payload: dict[str, bytes], common_files: di
 
 def run_verified_sdk_step(dotnet: Path, arguments: list[str | Path], consumer: Path,
                           nuget: OfflineNuGetConfiguration) -> None:
-    """Run an SDK command in the isolated consumer and verify its resulting restore state."""
-    subprocess.run([dotnet, *arguments, '-m:1', '-nr:false'],
-                   cwd=consumer, env=nuget.environment, check=True, timeout=60)
-    nuget.verify_assets(consumer / 'obj/project.assets.json')
+    """Require the verified SDK step to succeed before using its outputs."""
+    run_consumer_sdk_step(dotnet, arguments, consumer, nuget).check_returncode()
 
 
 def probe_environment(nuget: OfflineNuGetConfiguration, *, extraction_root: Path | None = None) -> dict[str, str]:
@@ -86,12 +76,12 @@ def prove_muxer_rejects_worker(dotnet: Path, nuget: OfflineNuGetConfiguration, c
                    cwd=root, env=probe_environment(nuget), check=True, timeout=15)
 
 
-def prove_publish(dotnet: Path, rid: str, package: ZipFile, payload: dict[str, bytes], common_files: dict[str, bytes],
+def prove_publish(dotnet: Path, rid: str, payload: dict[str, bytes], common_files: dict[str, bytes],
                   root: Path, *, sdk_pin: bytes, self_extract: bool) -> None:
     """Verify the SDK in the private consumer before restoring and publishing one layout offline."""
     layout = 'self-extract' if self_extract else 'bundled'
     consumer = root / 'consumer'
-    expected = stage_consumer(package, payload, common_files, consumer)
+    expected = stage_consumer(payload, common_files, consumer)
     stage_and_verify_sdk_pin(dotnet, consumer, sdk_pin)
     nuget = prepare_offline_nuget(dotnet, consumer, root / 'packages')
     private_env = probe_environment(nuget, extraction_root=root / 'extracted')
@@ -133,8 +123,8 @@ def prove_publish(dotnet: Path, rid: str, package: ZipFile, payload: dict[str, b
 
 
 def prove_archive_layouts(dotnet: Path, rid: str, archive: Path, core: Path, worker_publish: Path,
-                          root: Path, *, sdk_pin: bytes) -> None:
-    """Check the publish tree and both layouts with the same package, probe inputs, and SDK pin."""
+                          root: Path, *, sdk_pin: bytes) -> dict[str, bytes]:
+    """Check both layouts and return the build files from the same package snapshot."""
     common_files = {
         'Probe.csproj': (FIXTURE / 'Probe.csproj.template').read_bytes(),
         'Program.cs': (FIXTURE / 'Program.cs').read_bytes(),
@@ -142,12 +132,16 @@ def prove_archive_layouts(dotnet: Path, rid: str, archive: Path, core: Path, wor
     }
     with open_package_snapshot(archive) as (package, package_sha256):
         payload = read_worker_payload_entries(package)
-        require_worker_entrypoint(payload)
-        verify_staged_worker_payload(worker_publish, payload)
-        print(f'All {len(payload)} worker files in package {package_sha256} match the isolated publish tree.', flush=True)
-        print(f'Using Core from the adapter TargetDir: {core}', flush=True)
-        prove_publish(dotnet, rid, package, payload, common_files, root / 'bundled', sdk_pin=sdk_pin, self_extract=False)
-        prove_publish(dotnet, rid, package, payload, common_files, root / 'self-extract', sdk_pin=sdk_pin, self_extract=True)
+        build_files = read_adapter_build_files(package)
+        common_files[f'references/{ADAPTER}.dll'] = package.read(f'lib/net10.0/{ADAPTER}.dll')
+    common_files.update({f'adapter/buildTransitive/{name}': data for name, data in build_files.items()})
+    require_worker_entrypoint(payload)
+    verify_staged_worker_payload(worker_publish, payload)
+    print(f'All {len(payload)} worker files in package {package_sha256} match the isolated publish tree.', flush=True)
+    print(f'Using Core from the adapter TargetDir: {core}', flush=True)
+    prove_publish(dotnet, rid, payload, common_files, root / 'bundled', sdk_pin=sdk_pin, self_extract=False)
+    prove_publish(dotnet, rid, payload, common_files, root / 'self-extract', sdk_pin=sdk_pin, self_extract=True)
+    return build_files
 
 
 def main() -> None:
@@ -162,30 +156,12 @@ def main() -> None:
            ('Linux', 'aarch64'): 'linux-arm64'}.get(platform_id)
     if rid is None:
         raise ValueError(f'No packed single-file smoke runtime for {platform_id}')
-    env = dict(os.environ, DOTNET_ROOT=str(dotnet.parent), DOTNET_CLI_TELEMETRY_OPTOUT='1')
     with tempfile.TemporaryDirectory(prefix='i888-packed-single-file-') as temporary:
         root = Path(temporary).resolve()
-        artifacts = root / 'artifacts'
-        feed = root / 'feed'
-        project = repo / 'Auth' / ADAPTER / f'{ADAPTER}.csproj'
-        pack_properties = ['-p:Configuration=Release', f'-p:ArtifactsPath={artifacts}',
-                           '-p:PackageVersion=0.0.0-packed-worker-smoke.1',
-                           f'-p:AppSurfaceKeycloakRealmReadyWorkerAssemblyName={CONFLICTING_WORKER}',
-                           '-p:AppSurfaceKeycloakRealmReadyWorkerPackageDirectory=tools/net10.0/any/consumer-owned',
-                           '-p:UseSharedCompilation=false', '-m:1', '-nr:false']
-        subprocess.run([dotnet, 'pack', project, '-o', feed, *pack_properties],
-                       cwd=repo, env=env, check=True, timeout=240)
-        archive, = feed.glob(f'{ADAPTER}.*.nupkg')
-        target = subprocess.run([dotnet, 'msbuild', project, '-nologo',
-                                 '-target:ResolveRealmReadyWorkerPublishDirectory',
-                                 '-getProperty:TargetDir,RealmReadyWorkerPublishDirectory', *pack_properties],
-                                cwd=repo, env=env, check=True, capture_output=True, text=True, timeout=30)
-        outputs = json.loads(target.stdout)['Properties']
-        core = (Path(outputs['TargetDir']) / f'{CORE}.dll').resolve(strict=True)
-        worker_publish = Path(outputs['RealmReadyWorkerPublishDirectory']).resolve(strict=True)
-        if not core.is_relative_to(artifacts) or not worker_publish.is_relative_to(artifacts):
-            raise ValueError('The evaluated adapter output and worker publish directory must stay inside the isolated pack artifacts')
-        prove_archive_layouts(dotnet, rid, archive, core, worker_publish, root, sdk_pin=sdk_pin)
+        archive = pack_adapter(dotnet, repo, root)
+        core, worker_publish = resolve_adapter_outputs(dotnet, repo, root)
+        build_files = prove_archive_layouts(dotnet, rid, archive, core, worker_publish, root, sdk_pin=sdk_pin)
+        verify_upgrade(dotnet, build_files, sdk_pin=sdk_pin)
 
 
 if __name__ == '__main__':

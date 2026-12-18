@@ -24,6 +24,9 @@ internal static class CoverageAsyncPairing
 
         var primarySymbols = inputs[0].CompilerMethods;
         var primaryMethods = GetUniqueMethods(primarySymbols);
+        // Keep every symbol in the ownership lookup, including duplicates excluded from pairing.
+        var primaryOwners = primarySymbols.ToLookup(method =>
+            (method.Assembly, GetProjectedClassName(method.SourceType), method.File, method.SourceMethod));
         var promotions = new Dictionary<XElement, LinePromotion>();
         ProjectedReport? primaryReport = null;
         for (var index = 1; index < inputs.Count; index++)
@@ -38,7 +41,7 @@ internal static class CoverageAsyncPairing
             var nativeReport = new ProjectedReport(inputs[index]);
             result[index] = (nativeReport.Document, inputs[index].SourceRoot);
             foreach (var pair in pairs)
-                AddObservations(primaryReport, pair.Primary, primarySymbols, nativeReport, pair.Native!, promotions);
+                AddObservations(primaryReport, pair.Primary, primaryOwners, nativeReport, pair.Native!, promotions);
         }
         if (primaryReport is null) return result;
         result[0] = (primaryReport.Document, inputs[0].SourceRoot);
@@ -69,13 +72,13 @@ internal static class CoverageAsyncPairing
     private static void AddObservations(
         ProjectedReport sourceReport,
         CoverageAsyncMethod sourceMetadata,
-        IReadOnlyList<CoverageAsyncMethod> sourceSymbols,
+        ILookup<(string Assembly, string ClassName, string File, string Method), CoverageAsyncMethod> sourceOwners,
         ProjectedReport generatedReport,
         CoverageAsyncMethod generatedMetadata,
         Dictionary<XElement, LinePromotion> promotions)
     {
-        var sourceClass = FindSourceClass(sourceReport.Document, sourceMetadata, out var projectedClassName);
-        var generatedClass = FindUniqueClass(generatedReport.Document, generatedMetadata.Assembly,
+        var sourceClass = sourceReport.FindSourceClass(sourceMetadata, out var projectedClassName);
+        var generatedClass = generatedReport.FindUniqueClass(generatedMetadata.Assembly,
             generatedMetadata.StateMachineType, generatedMetadata.File);
         if (sourceClass is null || generatedClass is null)
         {
@@ -93,10 +96,11 @@ internal static class CoverageAsyncPairing
 
         var sourceRows = sourceReport.GetMethodRows(sourceClass);
         var generatedRows = generatedReport.GetMethodRows(generatedClass);
+        var projectedOwners = projectedClassName is null ? null
+            : sourceOwners[(sourceMetadata.Assembly, projectedClassName, sourceMetadata.File, sourceMetadata.SourceMethod)];
         foreach (var lineNumber in sourceMetadata.Lines.Intersect(generatedMetadata.Lines))
         {
-            if (projectedClassName is not null
-                && !IsUniqueProjectedSourceLine(sourceSymbols, sourceMetadata, projectedClassName, lineNumber))
+            if (projectedOwners is not null && projectedOwners.Count(symbol => symbol.Lines.Contains(lineNumber)) != 1)
             {
                 continue;
             }
@@ -124,51 +128,6 @@ internal static class CoverageAsyncPairing
         }
     }
 
-    private static XElement? FindSourceClass(
-        XDocument document,
-        CoverageAsyncMethod metadata,
-        out string? projectedClassName)
-    {
-        projectedClassName = null;
-        var exactMatches = FindClasses(document, metadata.Assembly, metadata.SourceType, metadata.File);
-        if (exactMatches.Length == 1)
-        {
-            return exactMatches[0];
-        }
-
-        if (exactMatches.Length != 0 || !TryGetOuterClassName(metadata.SourceType, out var outerClassName))
-        {
-            return null;
-        }
-
-        var outerMatches = FindClasses(document, metadata.Assembly, outerClassName, metadata.File);
-        if (outerMatches.Length != 1)
-        {
-            return null;
-        }
-
-        projectedClassName = outerClassName;
-        return outerMatches[0];
-    }
-
-    private static XElement[] FindClasses(XDocument document, string assembly, string typeName, string file)
-    {
-        return document.Root?.Elements("packages")
-            .SelectMany(packages => packages.Elements("package"))
-            .Where(package => string.Equals(package.Attribute("name")?.Value, assembly, StringComparison.Ordinal))
-            .SelectMany(package => package.Elements("classes"))
-            .SelectMany(classes => classes.Elements("class"))
-            .Where(sourceClass => string.Equals(sourceClass.Attribute("name")?.Value, typeName, StringComparison.Ordinal)
-                && string.Equals(sourceClass.Attribute("filename")?.Value, file, StringComparison.Ordinal))
-            .ToArray() ?? [];
-    }
-
-    private static XElement? FindUniqueClass(XDocument document, string assembly, string typeName, string file)
-    {
-        var classes = FindClasses(document, assembly, typeName, file);
-        return classes.Length == 1 ? classes[0] : null;
-    }
-
     private static bool TryGetOuterClassName(string sourceType, out string outerClassName)
     {
         var nestingSeparator = sourceType.IndexOf('/');
@@ -180,21 +139,6 @@ internal static class CoverageAsyncPairing
 
         outerClassName = sourceType[..nestingSeparator];
         return true;
-    }
-
-    private static bool IsUniqueProjectedSourceLine(
-        IReadOnlyList<CoverageAsyncMethod> sourceSymbols,
-        CoverageAsyncMethod sourceMetadata,
-        string outerClassName,
-        int lineNumber)
-    {
-        var matchingRecords = sourceSymbols.Count(symbol =>
-            string.Equals(symbol.Assembly, sourceMetadata.Assembly, StringComparison.Ordinal)
-            && string.Equals(GetProjectedClassName(symbol.SourceType), outerClassName, StringComparison.Ordinal)
-            && string.Equals(symbol.File, sourceMetadata.File, StringComparison.Ordinal)
-            && string.Equals(symbol.SourceMethod, sourceMetadata.SourceMethod, StringComparison.Ordinal)
-            && symbol.Lines.Contains(lineNumber));
-        return matchingRecords == 1;
     }
 
     private static string GetProjectedClassName(string sourceType)
@@ -294,14 +238,51 @@ internal static class CoverageAsyncPairing
         return new LineObservation(hits, hasBranches, covered, valid);
     }
 
-    /// <summary>Owns the normalized copy and indexes each inspected class once, before promotions are applied.</summary>
-    private sealed class ProjectedReport(CoverageFanInCompositionInput input)
+    /// <summary>Owns the normalized report copy and indexes its classes and method rows for pairing.</summary>
+    private sealed class ProjectedReport
     {
+        private readonly Dictionary<(string? Assembly, string? Name, string? File), XElement?> classes = new();
         private readonly Dictionary<XElement, Dictionary<int, XElement?>> methodRows = new();
 
+        internal ProjectedReport(CoverageFanInCompositionInput input)
+        {
+            Document = CoverageFanInComposer.NormalizePaths(new XDocument(input.Document), input.SourceRoot);
+            var packages = Document.Root?.Elements("packages").Elements("package") ?? [];
+            foreach (var package in packages)
+            {
+                var assembly = (string?)package.Attribute("name");
+                foreach (var coverageClass in package.Elements("classes").Elements("class"))
+                {
+                    var key = (assembly, (string?)coverageClass.Attribute("name"), (string?)coverageClass.Attribute("filename"));
+                    if (!classes.TryAdd(key, coverageClass))
+                        classes[key] = null;
+                }
+            }
+        }
+
         /// <summary>The report copy that receives the deferred promotions.</summary>
-        internal XDocument Document { get; } =
-            CoverageFanInComposer.NormalizePaths(new XDocument(input.Document), input.SourceRoot);
+        internal XDocument Document { get; }
+
+        /// <summary>Returns a uniquely named source class. An absent nested class can fall back to its outer class.</summary>
+        internal XElement? FindSourceClass(CoverageAsyncMethod metadata, out string? projectedClassName)
+        {
+            projectedClassName = null;
+            // A present key with a null value is ambiguous and cannot fall back.
+            if (classes.TryGetValue((metadata.Assembly, metadata.SourceType, metadata.File), out var exactClass))
+                return exactClass;
+
+            if (!TryGetOuterClassName(metadata.SourceType, out var outerClassName))
+                return null;
+
+            var outerClass = FindUniqueClass(metadata.Assembly, outerClassName, metadata.File);
+            if (outerClass is not null)
+                projectedClassName = outerClassName;
+            return outerClass;
+        }
+
+        /// <summary>Returns the class when exactly one row matches the assembly, type and normalized file.</summary>
+        internal XElement? FindUniqueClass(string assembly, string typeName, string file) =>
+            classes.GetValueOrDefault((assembly, typeName, file));
 
         /// <summary>Returns the sole method row for each line, or a null entry when multiple rows claim it.</summary>
         internal IReadOnlyDictionary<int, XElement?> GetMethodRows(XElement sourceClass)

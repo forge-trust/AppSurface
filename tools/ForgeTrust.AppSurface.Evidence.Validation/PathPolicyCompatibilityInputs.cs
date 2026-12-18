@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
@@ -27,13 +26,12 @@ internal sealed class PathPolicyCompatibilityInputs
     /// <remarks>Fixture identity comes from <see cref="PathPolicyFixtureFeed.GetPackageFamily"/>. Docs and unmapped projects are excluded.</remarks>
     internal static bool AppliesTo(string project) => GetConfigPackageFamily(project) is not null;
 
-    private static PathPolicyFixturePackages? GetConfigPackageFamily(string project)
-    {
-        var family = PathPolicyFixtureFeed.GetPackageFamily(project);
-        return family is PathPolicyFixturePackages.ConfigCandidate or PathPolicyFixturePackages.ConfigHistorical
-            ? family
-            : null;
-    }
+    private static PathPolicyFixturePackages? GetConfigPackageFamily(string project) =>
+        GetConfigPackageFamily(PathPolicyFixtureFeed.GetPackageFamily(project));
+
+    /// <summary>Returns the selected family only when it requires verified Config package inputs.</summary>
+    internal static PathPolicyFixturePackages? GetConfigPackageFamily(PathPolicyFixturePackages? family) =>
+        family is PathPolicyFixturePackages.ConfigCandidate or PathPolicyFixturePackages.ConfigHistorical ? family : null;
 
     /// <summary>Builds and verifies feeds for a snapshot and configuration using the committed compatibility runner.</summary>
     /// <param name="repository">Git repository containing the snapshot and historical source objects.</param>
@@ -109,8 +107,9 @@ internal sealed class PathPolicyCompatibilityInputs
 
         VerifyFeed("previous", previousVersion);
         VerifyFeed("candidate", candidateVersion);
-        WriteRestoreConfig(root, "previous", candidateVersionProperties.Keys);
-        WriteRestoreConfig(root, "candidate", candidateVersionProperties.Keys);
+        foreach (var family in new[] { "previous", "candidate" })
+            PathPolicyRestoreConfig.WriteVerifiedCompatibility(
+                RestoreConfigPath(root, family), PathUtils.PathUnder(root, family), candidateVersionProperties.Keys);
         return new PathPolicyCompatibilityInputs(root, previousVersion, candidateVersion, candidateVersionProperties);
 
         void VerifyFeed(string family, string version)
@@ -139,37 +138,24 @@ internal sealed class PathPolicyCompatibilityInputs
         }
     }
 
-    private static void WriteRestoreConfig(string root, string family, IEnumerable<string> packageIds)
-    {
-        var configPath = PathUtils.PathUnder(root, family + ".NuGet.Config");
-        new XElement("configuration",
-            new XElement("packageSources", new XElement("clear"),
-                new XElement("add", new XAttribute("key", "fixture"), new XAttribute("value", PathUtils.PathUnder(root, family))),
-                new XElement("add", new XAttribute("key", "nuget.org"), new XAttribute("value", "https://api.nuget.org/v3/index.json"))),
-            new XElement("fallbackPackageFolders", new XElement("clear")),
-            new XElement("packageSourceMapping",
-                new XElement("packageSource", new XAttribute("key", "fixture"),
-                    packageIds.Select(id => new XElement("package", new XAttribute("pattern", id)))),
-                new XElement("packageSource", new XAttribute("key", "nuget.org"), new XElement("package", new XAttribute("pattern", "*")))))
-            .Save(configPath);
-    }
-
     /// <summary>Returns isolated restore options and exact versions for a Config fixture family.</summary>
     /// <param name="project">Normalized, repository-relative compiler entry project path.</param>
     /// <returns>Restore options for the candidate or previous verified package inputs.</returns>
     /// <exception cref="ArgumentException">The project is a Docs fixture or is not mapped to a Config fixture family.</exception>
     internal IReadOnlyList<string> GetRestoreArguments(string project)
     {
-        var (family, version, candidate) = GetConfigPackageFamily(project) switch
+        var family = GetConfigPackageFamily(project)
+            ?? throw new ArgumentException("Unknown compatibility fixture project.", nameof(project));
+        var (feed, version) = family switch
         {
-            PathPolicyFixturePackages.ConfigCandidate => ("candidate", _candidateVersion, true),
-            PathPolicyFixturePackages.ConfigHistorical => ("previous", _previousVersion, false),
-            _ => throw new ArgumentException("Unknown compatibility fixture project.", nameof(project)),
+            PathPolicyFixturePackages.ConfigCandidate => ("candidate", _candidateVersion),
+            PathPolicyFixturePackages.ConfigHistorical => ("previous", _previousVersion),
+            _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
         List<string> arguments =
         [
-            "-p:RestoreConfigFile=" + PathUtils.PathUnder(_root, family + ".NuGet.Config"),
-            "-p:RestorePackagesPath=" + PathUtils.PathUnder(_root, family + "-restored"),
+            "-p:RestoreConfigFile=" + RestoreConfigPath(_root, feed),
+            "-p:RestorePackagesPath=" + PathUtils.PathUnder(_root, feed + "-restored"),
             // The compatibility runner generates a fresh lock for rebuilt package contents.
             "-p:NuGetLockFilePath=" + PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json"),
             "-p:RestoreLockedMode=false",
@@ -178,16 +164,13 @@ internal sealed class PathPolicyCompatibilityInputs
             "-p:RestoreFallbackFolders=",
             "-p:RestoreAdditionalProjectFallbackFolders=",
         ];
-        if (candidate)
-        {
-            arguments.AddRange(_candidateVersionProperties.Values.Select(property => $"-p:{property}=[{version}]"));
-        }
-        else
-        {
-            arguments.Add($"-p:AppSurfacePackageVersion=[{version}]");
-        }
+        arguments.AddRange(ConfigCompatibilityPackageInventory.GetRestoreVersionArguments(family, version,
+            _candidateVersionProperties.Values));
         return arguments;
     }
+
+    private static string RestoreConfigPath(string root, string family) =>
+        PathUtils.PathUnder(root, family + ".NuGet.Config");
 
     private static bool IsLowerHex(string value, int length) =>
         value.Length == length && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');

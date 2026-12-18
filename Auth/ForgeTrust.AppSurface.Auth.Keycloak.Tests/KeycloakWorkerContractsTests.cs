@@ -127,6 +127,72 @@ public sealed class KeycloakWorkerContractsTests
         Assert.Null(bindings.ExpectedCaptureRunId);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SupervisedBindingsKeepTheExistingWireContract(bool confidential)
+    {
+        var bindings = KeycloakWorkerBindings.ForSupervised("https://localhost:8443/", "admin", "password",
+            ImmutableDictionary<string, string>.Empty.Add("broker", "broker-secret"),
+            confidential ? "/private/reference.json" : null, "run-id");
+
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(bindings));
+        var json = document.RootElement;
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("ClientSecret").ValueKind);
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("CaptureRoot").ValueKind);
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("CaptureRunId").ValueKind);
+        Assert.False(json.TryGetProperty("ClientCredentialReference", out _));
+        Assert.Equal(confidential ? "/private/reference.json" : null, json.GetProperty("ClientCredentialReferenceFile").GetString());
+        Assert.Equal(confidential ? "run-id" : null, json.GetProperty("ExpectedCaptureRunId").GetString());
+        Assert.Equal("broker-secret", json.GetProperty("BrokerSecrets").GetProperty("broker").GetString());
+        Assert.Equal(nameof(KeycloakWorkerBindings), bindings.ToString());
+        var source = bindings.SelectClientSource(confidential);
+        if (confidential)
+        {
+            var file = Assert.IsType<KeycloakClientCredentialSource.ReferenceFile>(source);
+            Assert.Equal("/private/reference.json", file.Path);
+            Assert.Equal("run-id", file.ExpectedRunId);
+        }
+        else
+            Assert.IsType<KeycloakClientCredentialSource.None>(source);
+        Assert.Equal(nameof(KeycloakClientCredentialSource), source.ToString());
+    }
+
+    [Fact]
+    public void SourceSelectionPreservesLegacyAndReferenceFormsWithoutReadingThem()
+    {
+        var bindings = new KeycloakWorkerBindings("address", "user", "password", null, null, null, null);
+        var reference = KeycloakClientCredentialReference.ForSealedMemory(
+            new KeycloakClientCredentialMemoryIdentity(1, 1, 3, 1), "0123456789abcdef0123456789abcdef",
+            new Uri("https://localhost:8443/realms/demo"), "client");
+        var inline = (bindings with { ClientSecret = "private" }).SelectClientSource(true);
+        Assert.Equal("private", Assert.IsType<KeycloakClientCredentialSource.Inline>(inline).Secret);
+        var captureBindings = bindings with { CaptureRoot = "/private/capture", CaptureRunId = "run" };
+        captureBindings.ValidateCapturePair();
+        var capture = Assert.IsType<KeycloakClientCredentialSource.Capture>(captureBindings.SelectClientSource(true));
+        Assert.Equal("/private/capture", capture.Root);
+        Assert.Equal("run", capture.RunId);
+        var metadata = (bindings with { ClientCredentialReference = reference, ExpectedCaptureRunId = "expected-run" })
+            .SelectClientSource(true);
+        var selectedReference = Assert.IsType<KeycloakClientCredentialSource.Reference>(metadata);
+        Assert.Same(reference, selectedReference.Value);
+        Assert.Equal("expected-run", selectedReference.ExpectedRunId);
+        var unpairedFile = (bindings with { ClientCredentialReferenceFile = "/private/reference.json" }).SelectClientSource(true);
+        Assert.Null(Assert.IsType<KeycloakClientCredentialSource.ReferenceFile>(unpairedFile).ExpectedRunId);
+        foreach (var source in new KeycloakClientCredentialSource[] { inline, capture, metadata })
+            Assert.Equal(nameof(KeycloakClientCredentialSource), source.ToString());
+
+        Assert.Throws<InvalidDataException>(() => (bindings with { CaptureRoot = "/private/capture" }).ValidateCapturePair());
+        Assert.Throws<InvalidDataException>(() => (bindings with { CaptureRunId = "run" }).ValidateCapturePair());
+        Assert.Throws<InvalidDataException>(() => bindings.SelectClientSource(true));
+        Assert.Throws<InvalidDataException>(() => (bindings with { ClientSecret = "private" }).SelectClientSource(false));
+        Assert.Throws<InvalidDataException>(() => (captureBindings with { ClientSecret = "private" }).SelectClientSource(true));
+        Assert.Throws<InvalidDataException>(() => (bindings with
+        {
+            ClientCredentialReference = reference, ClientCredentialReferenceFile = "/private/reference.json"
+        }).SelectClientSource(true));
+    }
+
     [Fact]
     public void VolumeOwnershipRoundTripsAbsentAndPresentDatabaseOwners()
     {

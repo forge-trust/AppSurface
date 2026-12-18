@@ -10,12 +10,14 @@ import shutil
 from subprocess import CompletedProcess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import warnings
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+import replay_environment
 from worker_payload import PURE_LIBRARY, WORKER_DEPS_FILE, WORKER_PREFIX, WORKER_RUNTIME_CONFIG
 
 
@@ -159,6 +161,7 @@ class PublicCapturePayloadTests(unittest.TestCase):
 
     def run_driver_through_restore(self, package_folders):
         self.write_candidate_package()
+        identifiers = {"--info": "a" * 64, "restore": "b" * 64}
         containers = {}
         requested_steps = []
 
@@ -173,11 +176,11 @@ class PublicCapturePayloadTests(unittest.TestCase):
                 requested_steps.append(step)
                 if step == "build":
                     raise RuntimeError("test stopped at build creation")
-                containers[step] = self.container_inspection(
-                    arguments, step, {"Status": "exited", "ExitCode": 0})
-                output = step
+                output = identifiers[step]
+                containers[output] = self.container_inspection(
+                    arguments, output, {"Status": "exited", "ExitCode": 0})
             elif action == "start":
-                if arguments[4] == "restore":
+                if arguments[4] == identifiers["restore"]:
                     config = ElementTree.parse(self.isolated / "probe-source/NuGet.Config")
                     self.assertIsNotNone(config.find("packageSources/clear"))
                     self.assertIsNotNone(config.find("fallbackPackageFolders/clear"))
@@ -215,19 +218,32 @@ class PublicCapturePayloadTests(unittest.TestCase):
         self.assertIn({"name": "offline-restore-assets-verified", "passed": True}, receipt["assertions"])
         self.assertEqual("RuntimeError: test stopped at build creation", receipt["failure"])
 
-    def cleanup_after_failed_launch(self, failure_at=None, *, state_overrides=None, census_stdout=""):
+    def cleanup_after_failed_launch(self, failure_at=None, *, state_overrides=None,
+                                    post_stop_inspect_overrides=None, census_stdout="", change_marker_at=None,
+                                    elapsed_at=None):
         """Exercise the real cleanup path after a mocked launch failure."""
         self.write_candidate_package()
         active = self.evidence / "active.json"
-        container_id = "fixture-container"
+        container_id = "a" * 64
         inspected = {}
         order = []
         remove_tree = shutil.rmtree
+        now = 100.0
+        clock = SimpleNamespace(monotonic=lambda: now)
+
+        def observe(stage):
+            nonlocal now
+            order.append(stage)
+            if elapsed_at and stage in elapsed_at:
+                now = 100.0 + elapsed_at[stage]
+            if change_marker_at == stage:
+                # Keep the parsed record identical while replacing the published byte snapshot.
+                active.write_bytes(active.read_bytes() + b" \n")
 
         def fixture_command(arguments, **kwargs):
             if arguments[:2] == ["python3", "-c"]:
                 self.assertTrue(active.exists())
-                order.append("stopped observation")
+                observe("stopped observation")
                 return CompletedProcess(arguments, 0, "held-and-active", "")
 
             action = arguments[3]
@@ -236,21 +252,32 @@ class PublicCapturePayloadTests(unittest.TestCase):
             elif action == "create":
                 inspected.update(self.container_inspection(
                     arguments, container_id, {"Status": "created", **(state_overrides or {})}))
+                if change_marker_at == "container creation":
+                    observe("container creation")
                 output = container_id
             elif action == "inspect":
                 output = json.dumps([inspected])
             elif action == "start":
                 return CompletedProcess(arguments, 1, "", "fixture launch failed")
+            elif action == "stop":
+                self.assertEqual(["--time", "3", container_id], arguments[4:])
+                self.assertGreater(kwargs["timeout"], 0)
+                self.assertLessEqual(kwargs["timeout"], 30)
+                order.append("container stop")
+                inspected["State"].update(Running=False, Status="exited", Pid=0)
+                inspected.update(post_stop_inspect_overrides or {})
+                output = ""
             elif action == "top":
                 self.assertEqual(container_id, arguments[4])
                 self.assertGreater(kwargs["timeout"], 0)
                 self.assertLessEqual(kwargs["timeout"], 30)
-                order.append("process census")
+                observe("process census")
                 return CompletedProcess(arguments, 1, census_stdout, "container is not running")
             elif action == "rm":
                 self.assertEqual(container_id, arguments[4])
+                self.assertEqual(15, kwargs["timeout"])
                 self.assertEqual(container_id, json.loads(active.read_text())["containers"][0]["id"])
-                order.append("container removal")
+                observe("container removal")
                 if failure_at == "container removal":
                     return CompletedProcess(arguments, 1, "", "fixture removal failed")
                 output = ""
@@ -261,16 +288,31 @@ class PublicCapturePayloadTests(unittest.TestCase):
         def remove_isolated_directory(path):
             self.assertEqual(self.isolated, path)
             self.assertTrue(active.exists())
-            order.append("directory removal")
             if failure_at == "directory removal":
+                order.append("directory removal")
                 raise OSError("fixture directory removal failed")
             remove_tree(path)
+            observe("directory removal")
 
-        with patch.object(self.driver.shutil, "rmtree", side_effect=remove_isolated_directory):
+        with patch.object(self.driver, "time", clock), patch.object(replay_environment, "time", clock), \
+                patch.object(self.driver.shutil, "rmtree", side_effect=remove_isolated_directory):
             receipt = self.run_driver(fixture_command)
 
         self.assertEqual("failed", receipt["status"])
         return receipt, order, active
+
+    def test_cleanup_retains_fixture_when_post_stop_inspect_has_a_different_owner(self):
+        receipt, order, active = self.cleanup_after_failed_launch(
+            state_overrides={"Running": True, "Status": "running", "Pid": 42},
+            post_stop_inspect_overrides={"Config": {"Labels": {"appsurface.run": "other-run"}}},
+        )
+
+        self.assertEqual(["container stop"], order)
+        self.assertIn("cleanup:ValueError: container inspect lacks the exact ID, recorded owner, or state",
+                      receipt["failure"])
+        self.assertFalse(receipt["cleaned"])
+        self.assertTrue(self.isolated.is_dir())
+        self.assertTrue(active.exists())
 
     def test_cleanup_retains_fixture_when_container_has_a_pid(self):
         receipt, order, active = self.cleanup_after_failed_launch(state_overrides={"Pid": 42})
@@ -289,6 +331,45 @@ class PublicCapturePayloadTests(unittest.TestCase):
         self.assertFalse(receipt["cleaned"])
         self.assertTrue(self.isolated.is_dir())
         self.assertTrue(active.exists())
+
+    def test_changed_marker_during_create_is_not_overwritten_by_container_id(self):
+        receipt, order, active = self.cleanup_after_failed_launch(change_marker_at="container creation")
+
+        self.assertEqual(["container creation", "process census", "stopped observation"], order)
+        self.assertTrue(receipt["failure"].startswith("RuntimeError: active record changed"))
+        self.assertFalse(receipt["cleaned"])
+        self.assertTrue(self.isolated.is_dir())
+        retained = active.read_bytes()
+        self.assertTrue(retained.endswith(b" \n"))
+        self.assertIsNone(json.loads(retained)["containers"][0]["id"])
+        self.assertEqual({active}, set(active.parent.glob("active*")))
+
+    def test_changed_marker_after_stopped_observation_blocks_all_cleanup(self):
+        receipt, order, active = self.cleanup_after_failed_launch(change_marker_at="stopped observation")
+
+        self.assertEqual(["process census", "stopped observation"], order)
+        self.assertIn("cleanup:RuntimeError: active record changed", receipt["failure"])
+        self.assertFalse(receipt["cleaned"])
+        self.assertTrue(self.isolated.is_dir())
+        self.assertTrue(active.read_bytes().endswith(b" \n"))
+
+    def test_changed_marker_during_container_removal_blocks_private_directory_cleanup(self):
+        receipt, order, active = self.cleanup_after_failed_launch(change_marker_at="container removal")
+
+        self.assertEqual(["process census", "stopped observation", "container removal"], order)
+        self.assertIn("cleanup:RuntimeError: active record changed", receipt["failure"])
+        self.assertFalse(receipt["cleaned"])
+        self.assertTrue(self.isolated.is_dir())
+        self.assertTrue(active.read_bytes().endswith(b" \n"))
+
+    def test_changed_marker_during_private_directory_removal_blocks_marker_clear(self):
+        receipt, order, active = self.cleanup_after_failed_launch(change_marker_at="directory removal")
+
+        self.assertEqual(["process census", "stopped observation", "container removal", "directory removal"], order)
+        self.assertIn("cleanup:RuntimeError: active record changed", receipt["failure"])
+        self.assertFalse(receipt["cleaned"])
+        self.assertTrue(receipt["privateRootRemoved"])
+        self.assertTrue(active.read_bytes().endswith(b" \n"))
 
     def test_container_removal_failure_retains_marker_and_reports_incomplete_cleanup(self):
         receipt, order, active = self.cleanup_after_failed_launch("container removal")
@@ -317,6 +398,37 @@ class PublicCapturePayloadTests(unittest.TestCase):
         self.assertTrue(receipt["cleaned"])
         self.assertTrue(receipt["privateRootRemoved"])
         self.assertFalse(active.exists())
+
+    def test_stop_observation_uses_raw_time_even_when_receipt_rounds_to_30(self):
+        receipt, order, active = self.cleanup_after_failed_launch(
+            elapsed_at={"stopped observation": 29.9999996, "container removal": 50.0})
+
+        self.assertEqual(30, receipt["shutdownSeconds"])
+        self.assertIn({"name": "stop-under-30-seconds", "passed": True}, receipt["assertions"])
+        self.assertEqual(["process census", "stopped observation", "container removal", "directory removal"], order)
+        self.assertTrue(receipt["cleaned"])
+        self.assertFalse(active.exists())
+
+    def test_expired_stop_observation_retains_fixture(self):
+        receipt, order, active = self.cleanup_after_failed_launch(elapsed_at={"stopped observation": 30.0})
+
+        self.assertEqual(30, receipt["shutdownSeconds"])
+        self.assertIn({"name": "stop-under-30-seconds", "passed": False}, receipt["assertions"])
+        self.assertIn("cleanup:AssertionError: stop-under-30-seconds", receipt["failure"])
+        self.assertEqual(["process census", "stopped observation"], order)
+        self.assertFalse(receipt["cleaned"])
+        self.assertTrue(self.isolated.is_dir())
+        self.assertTrue(active.exists())
+
+    def test_expired_deadline_blocks_next_stop_command(self):
+        receipt, order, active = self.cleanup_after_failed_launch(elapsed_at={"process census": 30.0})
+
+        self.assertIsNone(receipt["shutdownSeconds"])
+        self.assertIn("cleanup:TimeoutError: 30-second stop deadline", receipt["failure"])
+        self.assertEqual(["process census"], order)
+        self.assertFalse(receipt["cleaned"])
+        self.assertTrue(self.isolated.is_dir())
+        self.assertTrue(active.exists())
 
 
 if __name__ == "__main__":

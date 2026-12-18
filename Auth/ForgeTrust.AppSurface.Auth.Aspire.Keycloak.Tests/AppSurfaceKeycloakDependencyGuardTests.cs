@@ -1,6 +1,9 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 using ForgeTrust.AppSurface.Auth.AspNetCore.Oidc;
+using ForgeTrust.AppSurface.Auth.Keycloak;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
@@ -35,6 +38,20 @@ public sealed class AppSurfaceKeycloakDependencyGuardTests
         Assert.Contains("DebugType=portable", properties, StringComparison.Ordinal);
         Assert.Contains("DebugSymbols=true", properties, StringComparison.Ordinal);
         Assert.Contains("CopyOutputSymbolsToPublishDirectory=false", properties, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StandaloneKeycloakProjectGrantsFriendAccessToTheBuiltRealmReadyWorker()
+    {
+        var workerName = typeof(AppSurfaceKeycloakRealmReadyEntryPoint).Assembly.GetName().Name;
+        Assert.NotNull(workerName);
+
+        var project = LoadProject("Auth/ForgeTrust.AppSurface.Auth.Keycloak/ForgeTrust.AppSurface.Auth.Keycloak.csproj");
+        Assert.Contains(project.Descendants("InternalsVisibleTo"),
+            item => (string?)item.Attribute("Include") == workerName);
+
+        var friends = typeof(KeycloakReconcileCommand).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>();
+        Assert.Contains(friends, friend => friend.AssemblyName == workerName);
     }
 
     [Fact]

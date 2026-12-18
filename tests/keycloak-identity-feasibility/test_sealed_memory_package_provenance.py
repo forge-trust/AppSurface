@@ -162,7 +162,7 @@ class SealedMemoryPackageProvenanceTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(original_probe_source).hexdigest(),
                          receipt["sourceHashes"]["memory-library-probe/Program.cs"])
 
-    def test_worker_anchor_receipt_hashes_entrypoint_and_volume_handler_sources(self):
+    def test_worker_anchor_receipt_hashes_fixture_and_worker_sources(self):
         self.write_adapter(self.closure)
         self.write_preparation()
 
@@ -170,6 +170,9 @@ class SealedMemoryPackageProvenanceTests(unittest.TestCase):
 
         self.assertEqual(1, result)
         for relative_path in (
+                "run-sealed-memory.py",
+                "memory_fixture.py",
+                "replay_environment.py",
                 "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/Program.cs",
                 "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/AppSurfaceKeycloakAnchorCommand.cs",
                 "../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/AppSurfaceKeycloakWorkerInputs.cs",

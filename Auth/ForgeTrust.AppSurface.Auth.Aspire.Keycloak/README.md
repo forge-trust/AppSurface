@@ -26,7 +26,7 @@ This branch exposes these declarations through the typed public registration ove
 `SupervisedExecution` profile is supplied. It validates the bindings at registration and resolves values only after
 the run owns its resources. The ordinary overload remains the public-client baseline and does not enable configured
 reconciliation. This is still a candidate pending the separate acceptance, API commitment, publication, and downstream
-adoption gates recorded in the [lifecycle checkpoint](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results).
+adoption gates recorded in the [approved #888 plan](../../docs/plans/issue-888-keycloak-identity-readiness.md).
 
 The pure [credential reference](../../docs/client-credential-reference.md) describes one captured run/client identity.
 Its reader has the documented macOS ARM64, expiry, filesystem and trusted-ancestor constraints. Do not replace it
@@ -82,11 +82,10 @@ The local #888 candidate adds public PKCE and typed confidential-client modes wi
 `AddAppSurfaceKeycloak` entry point. Its [registration and recovery guide](../../docs/supervised-keycloak-execution.md)
 explains copied container seed/web payloads, the explicit `SupervisedRun.RunAsync` lifetime, stable persistent ownership
 and verification-only recovery. Recovery uses the shared ownership settings and the pinned observer runtime.
-Aspire exposes completion/diagnostic handles while the package supervises Docker
-execution. This candidate is qualified only by its recorded local proofs; the [AppHost-loss checkpoint](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
-records the heartbeat fence and launch uncertainty controls. Complete acceptance, API commitment, publication and
-downstream Skoolit adoption remain separate gates. The legacy host-project seed API
-below does not inherit this candidate's lifecycle claims.
+Aspire exposes completion and diagnostic handles while the package supervises Docker execution. The
+[#888 feasibility results](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
+record the tested profiles and source commit, including heartbeat fencing and launch uncertainty controls.
+The legacy host-project seed API has its own lifecycle contract.
 
 ## Ordered Local Seed Projects
 
@@ -141,8 +140,10 @@ resources and runtime-specific subdirectories. The worker host must provide a co
 The `any` directory describes the portable payload layout, and does not establish support on every platform.
 The [shipped build properties](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props) define the worker assembly
 name, the package-relative payload path, the consumer output directory, and the suffix for each required entry-point role.
-The package build and shipped targets validate those files. The runtime resolver and supervised launcher use filenames
-generated from the same declarations.
+The package build and installed targets use the same [payload validation target](buildTransitive/RealmReadyWorkerPayload.targets).
+It enumerates the complete payload and checks the entry points after the caller resolves the source publish directory
+or the installed package directory. The runtime resolver and supervised launcher use filenames generated from the
+same layout declarations.
 
 The [build-transitive target](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.targets) copies that tree
 to `$(OutDir)appsurface-keycloak-realm-ready/`, preserving relative paths. It runs after `CopyFilesToOutputDirectory`
@@ -151,6 +152,8 @@ configuration is missing. Packing also rejects those missing inputs. Preserve th
 AppHost output; copying only the worker DLL or the previous four-file payload can omit a dependency needed later.
 The build replaces the package-owned worker subdirectory after validating the new payload. This removes obsolete
 files when a consumer upgrades in place. `dotnet clean` removes the copied worker files recorded by the build.
+The resolver prefers the dedicated worker directory beside the adapter in consumer output. Direct package lookup
+uses the worker under the package root when the adapter is loaded from the shipped lib/net10.0 directory.
 The resolver's three-file existence check is not a complete dependency integrity check. Runtime-host failures such
 as malformed configuration or an unavailable framework occur before worker entry and have .NET host diagnostics.
 Framework-dependent `dotnet publish` output carries the same recursive worker directory beside the AppHost.
@@ -162,12 +165,13 @@ supports renamed AppHosts. To distinguish a `dotnet`-named AppHost from the shar
 process executable with the managed entry path; an unrelated `host/fxr` directory beside an AppHost does not block
 worker resolution.
 
-The Keycloak evidence job runs the [two-version consumer check](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/verify-worker-consumer.py).
-It exercises upgrade, publish, and clean with local fixture packages that share file timestamps. Run it from the repository root with
+The Keycloak evidence job uses one real adapter archive for the [two-version consumer check](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/verify-worker-consumer.py)
+and the [packed single-file smoke](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/verify-packed-worker-single-file.py).
+The upgrade check exercises build, publish, and clean with local fixture packages that carry the candidate's packed
+MSBuild assets and worker files with identical timestamps across versions. Run it from the repository root with
 `python3 tests/keycloak-identity-feasibility/verify-worker-consumer.py --dotnet <absolute-dotnet-host>`.
-The same job runs the [packed single-file smoke](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/verify-packed-worker-single-file.py)
-against the real adapter archive and its shipped publish target. It supplies a conflicting worker assembly name
-at pack time and requires the package-defined files in both offline consumer layouts,
+The single-file smoke supplies a conflicting worker assembly name at pack time and requires the package-defined
+files in both offline consumer layouts,
 including lookup from another directory and `ASKEYC022` when the external runtime configuration is missing.
 It also checks a self-extracting AppHost named `dotnet` and rejection of a complete worker placed beside a private
 copy of the shared muxer.
@@ -184,27 +188,23 @@ AppHosts that reference the adapter project get the same worker publish payload 
 Supervised startup requires a dedicated worker directory so container staging copies only that payload.
 The flat worker-file lookup remains available for the legacy readiness command.
 
-The [#888 closure history](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) records the earlier
-adapter-referencing payload. The [Approach B integration checkpoint](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
-records the Aspire-free worker, moved baseline verifier, and configured adapter seam before it was exposed by the typed
-public overload. The public `RealmReady()` default remains the read-only public-client baseline. The typed overload
-validates same-resource administrator/client bindings and stages them only after ownership at `OnBeforeStart`. Both
-public registration paths enforce the local Run policy before writing realm imports or adding graph resources.
-The checkpoint includes separate real-server default-readiness controls for the extracted and consumer-copied
-worker, alongside configured reconciliation/readback and required-seed lifecycle evidence. Both use empty runtime
-caches and isolated payloads; these local proofs do not establish published-package adoption or complete default
-registration migration.
+The default `RealmReady()` gate verifies the read-only public-client baseline. Configured registration checks
+same-AppHost administrator, client, and enabled provider secret bindings before resolving any values.
+Ownership precedes private staging and worker execution. The
+[supervised execution guide](../../docs/supervised-keycloak-execution.md#defaults-and-constraints)
+describes the separate public and confidential custody paths, post-seed observation, and volume recovery.
 
-The worker's optional `APPSURFACE_KEYCLOAK_CA_CERTIFICATE_FILE` is a nonsecret path to the exact expected server
-certificate. The measured local self-signed profile pins SHA-256 with hostname and validity checks; without it,
-platform TLS validation applies. It grants no remote-admin authority or general trust bypass. Configured mode uses
-`--appsurface-keycloak-reconcile <desired.json> <private-bindings.json> <result.json>` internally; secret bytes stay
-out of argv/environment and the safe OIDC projection. Worker result paths/codes and private-file checks are internal
-and remain subject to the checkpoint's custody/platform/API proof limits. The later
-[owned-adapter checkpoint](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) adds an internal same-daemon/
-volume lease, declared resource binding, shared capture and recovery-only experiment. Its constructor/registration
-remain effect-free; acquisition precedes private values and workloads. This macOS ARM64 stamped-volume profile
-requires trusted ancestors and does not establish the proposed public ownership, migration or recovery contract.
+The worker's optional `APPSURFACE_KEYCLOAK_CA_CERTIFICATE_FILE` is a nonsecret path to the expected server
+certificate. The qualified self-signed profile pins SHA-256 and checks hostname and validity. With the option
+unset, the worker uses platform TLS validation.
+
+Configured mode uses `--appsurface-keycloak-reconcile <desired.json> <private-bindings.json> <result.json>`
+internally. The private bindings carry administrator and provider credentials and, for confidential clients,
+a credential reference. Arguments identify files, and public OIDC configuration carries only nonsecret
+values. The worker qualifies the receipt destination before loading configuration. A
+boundary failure returns exit `70` and reports `WorkerBoundaryFailure` on stderr, including the
+`receipt-publication` stage when publication fails. When the qualified destination accepts a failure receipt,
+it contains the code, stage, exception type, and timing. The command and receipt shape are internal.
 
 ### Local-only policy and opt-out
 
@@ -458,26 +458,3 @@ The shared [Keycloak recipe package](../ForgeTrust.AppSurface.Auth.Keycloak/READ
 `VerifyObservedImage` accepts either a theme-only or security recipe observation when the immutable image identity, platform, exact named-theme inventory, and every expected theme member hash match this release tuple. This comparison establishes this tuple’s theme-file facts; it does not transfer the security recipe’s policy authority or turn a theme-only tuple into security release approval.
 
 Release evidence publication uses the same internal create-if-absent filesystem implementation as the [captured recipe SDK](../ForgeTrust.AppSurface.Auth.Keycloak/docs/api-and-contracts.md). Concurrent writers to one absent path produce exactly one complete winner; every later writer receives a build-contract diagnostic. Staging and destination must be on the same local filesystem with hard-link support on Unix. Existing evidence remains immutable.
-
-The [adversarial feasibility continuation](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) records the later
-main-based dependency refresh, actual post-seed generic drift detection, and captured-file rejection at both
-configured worker and real web startup readers. The worker qualifies the receipt destination before loading configuration.
-Both receipt shapes use that absolute path. A destination rejected at qualification produces a safe stderr diagnostic.
-Internal `WorkerBoundaryFailure` receipts contain only the safe code, boundary stage, exception type, and elapsed seconds.
-The worker returns exit `70` in either case.
-The worker also reports the `receipt-publication` stage on stderr when publishing the result fails.
-This diagnostic protocol remains internal. No new public seed sandbox or runtime reconciliation controller is added.
-
-The later [neutral and pinned Skoolit configuration proof](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
-extends internal configured registration with optional typed provider-secret bindings. Registration snapshots and
-validates same-AppHost secret parameters without resolving them; ownership precedes private staging and worker
-execution. Public-client mode has no application-client capture. Confidential mode retains one protected capture
-shared by the worker and real web OIDC startup reader. Exact callbacks/origins and generic pre-readiness mapper,
-theme and provider ownership are explicit migration deltas for the Skoolit configuration fixture; this does not
-establish actual Skoolit application adoption, real Google login or deployed tunnel acceptance.
-
-The [real browser feasibility continuation](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) adds opt-in
-owned Chromium login/logout acceptance for those isolated configuration fixtures. It retains empty-cache extracted
-runtime closure, independent stop-before-clean observation and the separate 30-second worker/stop bounds. It
-qualifies local browser behavior with a scoped certificate exception and locally routed public origins; real
-provider, deployed tunnel, actual consumer adoption and coordinated publication remain separate acceptance gates.

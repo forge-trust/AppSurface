@@ -15,6 +15,40 @@ from replay_environment import (SDK_VERSION, SUPERVISED_FIXTURE_SHARED_SOURCES, 
 from worker_payload import (PURE_LIBRARY, PURE_LIBRARY_MEMBER, composition_reference_hashes, open_package_snapshot,
                             open_worker_package_pair, stage_payload_file, worker_payload_manifest, write_worker_payload)
 
+
+def restore_package_folders(assets: dict) -> list[Path]:
+    """Read the ordered package folders recorded by NuGet restore."""
+    folders = assets.get('packageFolders')
+    if not isinstance(folders, dict) or not folders:
+        raise ValueError('OIDC project.assets.json is missing packageFolders')
+    paths = []
+    for folder in folders:
+        path = Path(folder)
+        if not folder or not path.is_absolute():
+            raise ValueError(f'OIDC restore package folder is invalid: {folder!r}')
+        paths.append(path)
+    return paths
+
+
+def restored_package_archive(library: str, libraries: dict, folders: list[Path]) -> Path:
+    """Find the archive in the first restored package directory, in NuGet's folder order."""
+    entry = libraries.get(library) if isinstance(libraries, dict) else None
+    relative = entry.get('path') if isinstance(entry, dict) else None
+    parts = relative.split('/') if isinstance(relative, str) else []
+    if (len(parts) != 2 or any(not part or part in ('.', '..') or '\\' in part or ':' in part for part in parts)):
+        raise ValueError(f'OIDC restore has an invalid package path for {library}: {relative!r}')
+    for folder in folders:
+        package_dir = folder.joinpath(*parts)
+        if os.path.lexists(package_dir):
+            if not package_dir.is_dir():
+                raise ValueError(f'OIDC restored package location is not a directory: {package_dir}')
+            archive = package_dir / f'{parts[0].lower()}.{parts[1].lower()}.nupkg'
+            if not archive.is_file():
+                raise ValueError(f'OIDC restored package archive is missing or invalid for {library}: {archive}')
+            return archive
+    raise ValueError(f'OIDC restored package directory is missing for {library}: {relative}')
+
+
 def write_success_receipt(evidence, root, dotnet, *, packages, payload, worker_manifest, outcomes, source_hashes):
     browser_manifest = prepared_file_manifest(root / 'browser')
     receipt = {
@@ -89,14 +123,13 @@ def main():
     target = assets.get('targets', {}).get('net10.0')
     if target is None:
         raise ValueError("OIDC project.assets.json is missing the required 'net10.0' target")
-    package_cache = Path(os.environ['NUGET_PACKAGES'])
+    package_folders = restore_package_folders(assets)
     for library, value in target.items():
         if value['type']!='package':
             continue
-        package_dir = package_cache/assets['libraries'][library]['path']
-        path = package_dir/(library.replace('/','.').lower()+'.nupkg')
         members = [member for member in value.get('runtime', {}) if member.endswith('.dll')]
         if members:
+            path = restored_package_archive(library, assets.get('libraries', {}), package_folders)
             extract(path, members)
     worker_manifest = worker_payload_manifest(closure)
     reference_hashes = composition_reference_hashes(payload, worker_manifest)

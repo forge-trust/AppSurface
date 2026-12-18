@@ -7,17 +7,45 @@ using System.Text.Json;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Coverage;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using CoverageDogfood = DogfoodAssembly::CoverageDogfood;
 using CoverageDogfoodPolicyWriter = DogfoodAssembly::CoverageDogfoodPolicyWriter;
+using CoverageDogfoodShadowProofWriter = DogfoodAssembly::CoverageDogfoodShadowProofWriter;
+using DogfoodProducerInventory = DogfoodAssembly::ForgeTrust.AppSurface.Coverage.NativeInventory.NativeCoverageProducerInventory;
+using InvocationMeasurements = DogfoodAssembly::InvocationMeasurements;
 using NativeCoverageCaptureInputs = DogfoodAssembly::NativeCoverageCaptureInputs;
+using OperationAccounting = DogfoodAssembly::OperationAccounting;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Checks safe user-facing option diagnostics from the Dogfood executable.</summary>
 public sealed class CoverageDogfoodDiagnosticsTests
 {
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 5)]
+    public void HostedInventoryMatchesTheDogfoodSupplementPolicy(bool includeKeycloak, int expectedCount)
+    {
+        using var inventory = JsonDocument.Parse(NativeCoverageProducerInventory.SerializeWorkflowInventory(includeKeycloak));
+        // Match the fields projected by verify-coverage-v3-fanin.sh.
+        var expected = inventory.RootElement.GetProperty("producers").EnumerateArray().Select(producer => new
+        {
+            id = producer.GetProperty("id").GetString(),
+            platform = producer.GetProperty("nativePlatform").GetString(),
+            filter = producer.GetProperty("filter").GetString(),
+            testProjects = producer.GetProperty("testProjects"),
+        }).OrderBy(producer => producer.id, StringComparer.Ordinal).ToArray();
+        var supplements = DogfoodProducerInventory.Create(includeKeycloak).Select(producer => producer.ToSupplement())
+            .OrderBy(supplement => supplement.Id, StringComparer.Ordinal).ToArray();
+
+        Assert.Equal(expectedCount, supplements.Length);
+        Assert.Equal("solution", Assert.Single(supplements, supplement => supplement.Id == "linux").Filter);
+        Assert.True(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(expected),
+            JsonSerializer.SerializeToElement(supplements, CoverageDogfoodPolicyWriter.Json)));
+    }
+
     [Theory]
     [InlineData(CoverageFanInReportProfiles.CoverletCobertura)]
     [InlineData(CoverageFanInReportProfiles.CoverletCoberturaAsync)]
@@ -185,7 +213,7 @@ public sealed class CoverageDogfoodDiagnosticsTests
         Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
         await File.WriteAllBytesAsync(manifestPath, manifestBytes);
         var expectedHash = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
-        var binding = CoverageDogfood.ReadCaptureBinding(manifestPath, "linux-x64", manifestBytes.Length);
+        var binding = CoverageDogfoodShadowProofWriter.ReadCaptureBinding(manifestPath, "linux-x64", manifestBytes.Length);
         Assert.Equal(expectedHash, binding.ManifestSha256);
         var totalBytesLimit = 1024L;
         var policy = CoverageFanInPolicyTests.Policy() with
@@ -194,16 +222,18 @@ public sealed class CoverageDogfoodDiagnosticsTests
             ReportProfileId = CoverageFanInReportProfiles.CoverletCobertura,
             Limits = new CoverageOperationLimits(TotalBytes: totalBytesLimit)
         };
-        var accounting = new CoverageDogfood.OperationAccounting("capture", 0, totalBytesLimit,
+        var accounting = new OperationAccounting("capture", 0, totalBytesLimit,
             0, 0, 0, 0, 0, 0);
-        var measurements = new CoverageDogfood.InvocationMeasurements();
-        await CoverageDogfood.WriteNativeShadowProofAsync(nativeOutput, policy, "git version 2.0",
-            measurements, [accounting], null, totalBytesLimit, binding);
+        var measurements = new InvocationMeasurements();
+        await CoverageDogfoodShadowProofWriter.WriteNativeShadowProofAsync(nativeOutput, policy, "git version 2.0",
+            measurements, [accounting], null, binding);
         var nativePath = TestPathUtils.PathUnder(nativeOutput, "shadow-proof.json");
 
         using var native = JsonDocument.Parse(await File.ReadAllBytesAsync(nativePath));
         var nativeRoot = native.RootElement;
         Assert.Equal("native", nativeRoot.GetProperty("operation").GetString());
+        Assert.Equal(totalBytesLimit, nativeRoot.GetProperty("limits").GetProperty("totalBytes").GetInt64());
+        Assert.True(nativeRoot.GetProperty("accounting").GetProperty("logicalOperationBudgetWithinTotalBytes").GetBoolean());
         var nativeBinding = nativeRoot.GetProperty("captureBinding");
         Assert.Equal("linux-x64", nativeBinding.GetProperty("producerId").GetString());
         Assert.Equal(expectedHash, nativeBinding.GetProperty("manifestSha256").GetString());
@@ -214,15 +244,34 @@ public sealed class CoverageDogfoodDiagnosticsTests
 
         var fanInOutput = TestPathUtils.PathUnder(temp.Path, "fanin-output");
         Directory.CreateDirectory(fanInOutput);
-        await CoverageDogfood.WriteFanInShadowProofAsync(fanInOutput, policy, "git version 2.0",
-            measurements, [accounting], null, totalBytesLimit);
+        await CoverageDogfoodShadowProofWriter.WriteFanInShadowProofAsync(fanInOutput, policy, "git version 2.0",
+            measurements, [accounting], null);
         var fanInPath = TestPathUtils.PathUnder(fanInOutput, "shadow-proof.json");
         var fanInBytes = await File.ReadAllBytesAsync(fanInPath);
         using var fanIn = JsonDocument.Parse(fanInBytes);
         Assert.Equal("fanin", fanIn.RootElement.GetProperty("operation").GetString());
+        Assert.Equal(totalBytesLimit, fanIn.RootElement.GetProperty("limits").GetProperty("totalBytes").GetInt64());
         Assert.False(fanIn.RootElement.TryGetProperty("captureBinding", out _));
         Assert.Equal(JsonValueKind.Null, fanIn.RootElement.GetProperty("diff").GetProperty("expectedPatchSha256").ValueKind);
         Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(fanIn.RootElement, CoverageDogfoodPolicyWriter.Json), fanInBytes);
+    }
+
+    [Fact]
+    public async Task ShadowProofRejectsAccountingWithDifferentPolicyLimit()
+    {
+        using var temp = TestDirectory.Create();
+        var policy = CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(CoverageFanInPolicyTests.Policy() with
+        {
+            ContractVersion = 3,
+            ReportProfileId = CoverageFanInReportProfiles.CoverletCobertura,
+            Limits = new CoverageOperationLimits(TotalBytes: 1024)
+        }, 3);
+        var accounting = new OperationAccounting("capture", 0, 2048, 0, 0, 0, 0, 0, 0);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => CoverageDogfoodShadowProofWriter.WriteFanInShadowProofAsync(
+            temp.Path, policy, "git version 2.0", new InvocationMeasurements(), [accounting], null));
+
+        Assert.False(File.Exists(TestPathUtils.PathUnder(temp.Path, "shadow-proof.json")));
     }
 
     [Theory]
@@ -666,6 +715,62 @@ public sealed class CoverageDogfoodDiagnosticsTests
         Assert.Equal(1, result.ExitCode);
         Assert.Contains("ASCOV311 Dogfood failed at options (ArgumentException).", result.StandardError);
         Assert.False(Directory.Exists(output));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task SourceTreeIsBoundToCapturedCommitWhenHeadMoves(int contractVersion)
+    {
+        using var temp = TestDirectory.Create();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var runner = new CliWrapCoverageRunProcessRunner();
+
+        async Task<string> Git(params string[] arguments)
+        {
+            var request = new CoverageRunProcessRequest("git", arguments, temp.Path, null, null,
+                CoverageRunProcessLease.Detached());
+            var result = await runner.RunAsync(request, deadline.Token);
+            Assert.True(result.ExitCode == 0, result.StandardError);
+            return (result.StandardOutput ?? result.Output).Trim();
+        }
+
+        await Git("init", "--quiet");
+        await Git("config", "user.name", "Fixture");
+        await Git("config", "user.email", "fixture@example.invalid");
+        await Git("config", "commit.gpgsign", "false");
+        await Git("config", "core.hooksPath", TestPathUtils.PathUnder(temp.Path, "no-hooks"));
+        var file = TestPathUtils.PathUnder(temp.Path, "source.txt");
+        await File.WriteAllTextAsync(file, "first\n", deadline.Token);
+        await Git("add", "source.txt");
+        await Git("commit", "--quiet", "-m", "first");
+        var first = await Git("rev-parse", "HEAD");
+        var firstTree = await Git("rev-parse", "HEAD^{tree}");
+        await File.WriteAllTextAsync(file, "second\n", deadline.Token);
+        await Git("add", "source.txt");
+        await Git("commit", "--quiet", "-m", "second");
+        var second = await Git("rev-parse", "HEAD");
+        var secondTree = await Git("rev-parse", "HEAD^{tree}");
+        Assert.NotEqual(firstTree, secondTree);
+        await Git("update-ref", "HEAD", first);
+
+        var stages = new List<string>();
+        var identity = await CoverageDogfood.ResolveSourceIdentityAsync(contractVersion,
+            async (attributeSource, arguments, stage) =>
+            {
+                stages.Add(stage);
+                if (contractVersion == 3 && stage == "source-tree")
+                    Assert.Equal(first, attributeSource);
+                var result = await Git(arguments);
+                if (stage == "source-commit")
+                    await Git("update-ref", "HEAD", second);
+                return result;
+            });
+
+        Assert.Equal(new[] { "source-commit", "source-tree" }, stages);
+        Assert.Equal(second, await Git("rev-parse", "HEAD"));
+        Assert.Equal(first, identity.Commit);
+        Assert.Equal(firstTree, identity.Tree);
     }
 
     private static (string Assembly, string Configuration) FindDogfoodAssembly(string repositoryRoot)

@@ -16,7 +16,7 @@ import time
 import uuid
 
 import memory_fixture as boundary
-from replay_environment import CleanupProgress, read_json_receipt
+from replay_environment import STOP_BOUND_SECONDS, CleanupProgress, read_json_receipt, sync_directory
 
 
 def main():
@@ -47,15 +47,18 @@ def main():
             or config["name"] != boundary.MEMORY_FIXTURE_CONTAINER_PREFIX + config["runId"]
             or config["daemonId"] != failed["daemonId"] or len(resources) != 4):
         raise ValueError("fixture identity changed")
-    names = {config["name"] + suffix for suffix in ("", "-worker", "-web", "-foreign")}
-    if {member["name"] for member, _ in resources} != names:
+    # Remove dependents before the shared anchor regardless of observation order.
+    removal_names = tuple(config["name"] + suffix for suffix in ("-foreign", "-web", "-worker", ""))
+    if {member["name"] for member, _ in resources} != set(removal_names):
         raise ValueError("unexpected fixture resources")
     for member, _ in resources:
         if any(member[key] != config[key] for key in ("root", "runId", "daemonId", "imageId")):
             raise ValueError("foreign fixture resource")
+    resources_by_name = {member["name"]: (member, identifier) for member, identifier in resources}
+    removal_order = [resources_by_name[name] for name in removal_names]
     expected = {"ownerId": config["runId"], "daemonId": config["daemonId"], "name": config["name"]}
     started = time.monotonic()
-    deadline = started + boundary.STOP_LIMIT
+    deadline = started + STOP_BOUND_SECONDS
     active = root / "active.json"
     private_input = Path(config["privateInput"])
     with boundary.open_existing_owner_lock(root) as owner_lock:
@@ -104,7 +107,7 @@ def main():
 
         def remove_private_input():
             private_input.unlink()
-            boundary.sync_directory(root)
+            sync_directory(root)
 
         def write_receipt():
             result["resourcesRemoved"] = list(reversed(progress.acknowledged.get("remove-container", ())))
@@ -113,7 +116,7 @@ def main():
             boundary.durable_new(args.evidence / "receipt.json", result)
 
         try:
-            for member, identifier in reversed(resources):
+            for member, identifier in removal_order:
                 progress.step = {"operation": "verify-stopped-container", "target": identifier}
                 boundary.verify_stopped(docker, member, identifier, deadline)
                 progress.remove("remove-container", identifier, remove_container, member, identifier)

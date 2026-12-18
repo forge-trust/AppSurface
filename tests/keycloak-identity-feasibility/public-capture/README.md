@@ -20,7 +20,10 @@ a unique cause classification. A missing pure assembly is reported by an allowli
 The `signal-cancel` observer pauses only at public Capture/Started before acquisition until SIGTERM or the bounded
 experiment timer cancels. Its result must confirm actual signal receipt. It is not a mid-copy cancellation test.
 All snapshot and bound-input files stay in the case root until the driver confirms a stopped container state and an
-empty stopped-process census for every owned container within the 30-second stop deadline. Disposing the public
-plan intentionally preserves the caller-owned snapshot. The driver holds the active marker
-through container and private-directory removal. The receipt reports `cleaned` after both removals and the marker clear.
+empty stopped-process census for every owned container within the 30-second stop deadline. The
+`stop-under-30-seconds` assertion uses the unrounded monotonic observation. The receipt's `shutdownSeconds`
+field reports elapsed time rounded to six decimal places. Disposing the public plan intentionally preserves
+the caller-owned snapshot. The driver verifies the exact bytes it published
+for the active marker before each removal and again before clearing it. A changed marker halts further cleanup
+and is retained. The receipt reports `cleaned` after both removals and the marker clear.
 No product ownership/recovery helper or package publication is implemented here.

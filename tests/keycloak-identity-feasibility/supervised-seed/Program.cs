@@ -29,23 +29,16 @@ try
     var input = JsonSerializer.Deserialize<PrivateInput>(await File.ReadAllBytesAsync(Path.GetFullPath(args[1]), stop.Token), jsonOptions)
         ?? throw new InvalidDataException();
 
-    var authority = Required(config.Authority);
+    var (authority, runId, keycloakPort, certificatePath, fixture) = config.ReadIdentity();
     var adminAuthority = Required(config.AdminAuthority);
-    var clientId = Required(config.ClientId);
-    var realm = Required(config.Realm);
+    var clientId = fixture.ClientId;
+    var realm = fixture.Realm;
     const string username = SupervisedFixtureIdentity.Username;
-    var runId = Required(config.ExpectedRunId);
-    var keycloakHost = Required(config.KeycloakHost);
-    var keycloakPort = config.KeycloakPort;
-    var certificatePath = Required(config.CertificatePath);
     var workerReceiptPath = config.WorkerReceiptPath ?? "/proof/state/worker-result.json";
     var seedMode = string.IsNullOrWhiteSpace(config.SeedMode) ? "success" : config.SeedMode;
-    var fixture = SupervisedFixtureIdentity.Resolve(realm, clientId);
     var expectedAppSubject = fixture.ApplicationSubject;
 
-    if (!Guid.TryParseExact(runId, "N", out _)
-        || config.Username is not null && config.Username != username
-        || keycloakHost != "localhost" || keycloakPort is < 1024 or > 65535
+    if ((config.Username is not null && config.Username != username)
         || !(SupervisedFixtureIdentity.IsLocalIssuer(authority, keycloakPort, realm)
             || SupervisedFixtureIdentity.IsPublicIssuer(authority, fixture))
         || !IsAdminAuthority(adminAuthority, keycloakPort, realm)
@@ -267,7 +260,7 @@ static async Task EnsureSkoolitProfileAsync(HttpClient http, string realmPath, C
     var changed = false;
     if (appAttribute is null)
     {
-        appAttribute = new JsonObject { ["name"] = "skoolit_app_user_id" };
+        appAttribute = new JsonObject { ["name"] = SupervisedFixtureIdentity.SkoolitApplicationSubjectAttribute };
         attributes.Add(appAttribute);
         changed = true;
     }
@@ -303,7 +296,7 @@ static JsonObject? FindSkoolitProfileAttribute(JsonArray attributes)
     foreach (var attribute in attributes)
     {
         if (attribute is not JsonObject item) throw new InvalidDataException();
-        if (item["name"]?.GetValue<string>() != "skoolit_app_user_id") continue;
+        if (item["name"]?.GetValue<string>() != SupervisedFixtureIdentity.SkoolitApplicationSubjectAttribute) continue;
         if (match is not null) throw new InvalidDataException();
         match = item;
     }
@@ -343,13 +336,13 @@ static async Task EnsureSkoolitApplicationIdentityAsync(HttpClient http, string 
     }
 
     var changed = false;
-    if (attributes["skoolit_app_user_id"] is JsonNode currentValue)
+    if (attributes[SupervisedFixtureIdentity.SkoolitApplicationSubjectAttribute] is JsonNode currentValue)
     {
         if (!IsSingleString(currentValue, expectedAppSubject)) throw new InvalidDataException();
     }
     else
     {
-        attributes["skoolit_app_user_id"] = new JsonArray(expectedAppSubject);
+        attributes[SupervisedFixtureIdentity.SkoolitApplicationSubjectAttribute] = new JsonArray(expectedAppSubject);
         changed = true;
     }
 
@@ -362,7 +355,7 @@ static async Task EnsureSkoolitApplicationIdentityAsync(HttpClient http, string 
 
     var observedUser = await GetJsonObjectAsync(http, userPath, cancellationToken);
     if (observedUser["attributes"] is not JsonObject observedAttributes
-        || !IsSingleString(observedAttributes["skoolit_app_user_id"], expectedAppSubject))
+        || !IsSingleString(observedAttributes[SupervisedFixtureIdentity.SkoolitApplicationSubjectAttribute], expectedAppSubject))
         throw new InvalidDataException();
 }
 
@@ -426,17 +419,10 @@ static async Task WriteReceiptAsync(string path, SeedReceipt receipt, Cancellati
         new JsonSerializerOptions(JsonSerializerDefaults.Web)), cancellationToken);
 }
 
-sealed class PublicConfiguration
+sealed class PublicConfiguration : SupervisedFixtureConfiguration
 {
-    public string? Authority { get; init; }
     public string? AdminAuthority { get; init; }
-    public string? ClientId { get; init; }
-    public string? Realm { get; init; }
     public string? Username { get; init; }
-    public string? ExpectedRunId { get; init; }
-    public string? KeycloakHost { get; init; }
-    public int KeycloakPort { get; init; }
-    public string? CertificatePath { get; init; }
     public string? WorkerReceiptPath { get; init; }
     public string? SeedMode { get; init; }
 }

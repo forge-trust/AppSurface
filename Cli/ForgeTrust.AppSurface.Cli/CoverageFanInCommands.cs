@@ -14,7 +14,7 @@ namespace ForgeTrust.AppSurface.Cli;
 internal abstract partial class CoverageFanInCommandBase(string operation, bool requiresResult,
     ICoverageFanInResultDeliveryFactory? deliveryFactory = null) : ICommand
 {
-    private const int MaximumJsonBytes = 1024 * 1024;
+    private const int MaximumRequestBytes = 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
     private readonly ICoverageFanInResultDeliveryFactory _deliveryFactory = deliveryFactory ?? SafeCoverageFanInResultDeliveryFactory.Instance;
 
@@ -256,12 +256,12 @@ internal abstract partial class CoverageFanInCommandBase(string operation, bool 
             var chunk = new byte[16 * 1024];
             while (true)
             {
-                var allowed = MaximumJsonBytes + 1 - (int)buffer.Length;
+                var allowed = MaximumRequestBytes + 1 - (int)buffer.Length;
                 if (allowed <= 0) throw new CoverageFanInCliInputException();
                 var count = input.Read(chunk, 0, Math.Min(chunk.Length, allowed));
                 if (count == 0) break;
                 buffer.Write(chunk, 0, count);
-                if (buffer.Length > MaximumJsonBytes) throw new CoverageFanInCliInputException();
+                if (buffer.Length > MaximumRequestBytes) throw new CoverageFanInCliInputException();
             }
             return buffer.ToArray();
         }
@@ -370,7 +370,7 @@ internal abstract partial class CoverageFanInCommandBase(string operation, bool 
     private static byte[] SerializeBounded(CoverageFanInCliEnvelope envelope, out bool compacted)
     {
         var bytes = CoverageFanInCliCodec.Serialize(envelope, JsonOptions);
-        if (bytes.Length <= MaximumJsonBytes)
+        if (bytes.Length <= CoverageFanInCliProtocol.MaximumResultBytes)
         {
             compacted = false;
             return bytes;
@@ -381,7 +381,7 @@ internal abstract partial class CoverageFanInCommandBase(string operation, bool 
             "The result exceeded the 1 MiB terminal limit; inspect the retained operation artifacts directly.");
         var summary = envelope with { Result = null, Diagnostics = [diagnostic] };
         bytes = CoverageFanInCliCodec.Serialize(summary, JsonOptions);
-        if (bytes.Length > MaximumJsonBytes)
+        if (bytes.Length > CoverageFanInCliProtocol.MaximumResultBytes)
             throw new InvalidOperationException("Bounded coverage fan-in result could not be encoded.");
         return bytes;
     }
@@ -937,7 +937,7 @@ internal static class CoverageFanInRequestReader
                     CoveragePath: capture.CoveragePath, TimingsPath: capture.TimingsPath, RawCoveragePath: capture.RawCoveragePath,
                     ImportDirectory: capture.ImportDirectory, OriginalSourceRoot: capture.OriginalSourceRoot,
                     HasRawCoveragePaths: capture.RawCoveragePaths is not null);
-                if (!selectors.IsValidFor(capture.ProducerId)) throw new CoverageFanInCliInputException();
+                if (selectors.ResolveFor(capture.ProducerId) is null) throw new CoverageFanInCliInputException();
                 break;
             case CoverageCollectRequest collect:
                 RequireProducer(collect.Policy, collect.ProducerId);

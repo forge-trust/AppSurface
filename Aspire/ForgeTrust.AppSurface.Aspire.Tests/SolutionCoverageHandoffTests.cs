@@ -11,9 +11,12 @@ public sealed class SolutionCoverageHandoffTests
     {
         using var fixture = new Fixture();
         await fixture.WriteAsync();
+        await File.AppendAllTextAsync(fixture.Receipt, "\n  ");
+        var receiptBytes = await File.ReadAllBytesAsync(fixture.Receipt);
 
-        await fixture.ImportAsync();
+        Assert.Null(await fixture.ImportAsync());
 
+        Assert.Equal(receiptBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(fixture.Destination, "collection-receipt.json")));
         Assert.Equal("<coverage />", await File.ReadAllTextAsync(Path.Join(fixture.Destination, "coverage.cobertura.xml")));
         Assert.Equal("{}", await File.ReadAllTextAsync(Path.Join(fixture.Destination, "timings.json")));
         Assert.Equal("diagnostic", await File.ReadAllTextAsync(Path.Join(fixture.Destination, "projects", "test.log")));
@@ -63,6 +66,8 @@ public sealed class SolutionCoverageHandoffTests
         await File.AppendAllTextAsync(Path.Join(fixture.Coverage, artifact), "altered");
 
         await Assert.ThrowsAsync<InvalidDataException>(fixture.ImportAsync);
+
+        Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Destination, "collection-receipt.json")));
     }
 
     [Theory]
@@ -263,8 +268,9 @@ public sealed class SolutionCoverageHandoffTests
         }
 
         public Task WriteAsync() => SolutionCoverageHandoff.WriteAsync(Coverage, Identity, Run, CancellationToken.None);
-        public Task ImportAsync() => ImportAsync(Destination);
-        public Task ImportAsync(string destination) => SolutionCoverageHandoff.ImportAsync(Root, destination, Identity, Run, CancellationToken.None);
+        public Task<SolutionCoverageCompilerSymbols?> ImportAsync() => ImportAsync(Destination);
+        public Task<SolutionCoverageCompilerSymbols?> ImportAsync(string destination) =>
+            SolutionCoverageHandoff.ImportAsync(Root, destination, Identity, Run, CancellationToken.None);
         public void Dispose() => Directory.Delete(Root, recursive: true);
     }
 }

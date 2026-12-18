@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Text;
-using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
@@ -127,18 +126,14 @@ internal sealed class SupervisedDocker
     /// <returns>The nonempty daemon identifier reported by the selected local socket.</returns>
     /// <exception cref="OperationCanceledException">The caller cancelled the command.</exception>
     /// <exception cref="IOException">The daemon identifier could not be verified.</exception>
-    internal async Task<string> DaemonAsync(CancellationToken ct)
-    {
-        try
+    internal Task<string> DaemonAsync(CancellationToken ct) =>
+        ReadInventoryAsync(async () =>
         {
             var id = await RunAsync(ct, "info", "--format", "{{.ID}}").ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(id) || id.Any(char.IsControl))
                 throw Failure();
             return id;
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception) { throw Failure(); }
-    }
+        });
 
     /// <summary>Reads the local image identifier used in a durable container launch intent.</summary>
     /// <param name="image">The configured image reference.</param>
@@ -146,21 +141,12 @@ internal sealed class SupervisedDocker
     /// <returns>The nonblank image identifier from exactly one inspect object.</returns>
     /// <exception cref="OperationCanceledException">The caller cancelled the command.</exception>
     /// <exception cref="IOException">The image identifier could not be verified.</exception>
-    internal async Task<string> ImageIdAsync(string image, CancellationToken ct)
-    {
-        try
+    internal Task<string> ImageIdAsync(string image, CancellationToken ct) =>
+        ReadInventoryAsync(async () =>
         {
-            return await ReadInspectAsync(ct, static item =>
-            {
-                var id = RequiredString(item, "Id");
-                if (string.IsNullOrWhiteSpace(id) || id.Any(char.IsControl))
-                    throw Failure();
-                return id;
-            }, "image", "inspect", image).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception) { throw Failure(); }
-    }
+            var json = await RunAsync(ct, "image", "inspect", image).ConfigureAwait(false);
+            return SupervisedDockerInspectDecoder.ImageId(json);
+        });
 
     /// <summary>Returns a local Docker volume only after an exact list snapshot and matching inspect.</summary>
     /// <param name="name">The exact Docker volume name to inventory.</param>
@@ -168,9 +154,8 @@ internal sealed class SupervisedDocker
     /// <returns><see langword="null"/> only when the exact name is absent from a successful list snapshot.</returns>
     /// <exception cref="OperationCanceledException">The caller cancelled an inventory command.</exception>
     /// <exception cref="IOException">The list, inspection, identity, local-volume profile, or mountpoint could not be verified.</exception>
-    internal async Task<SupervisedVolume?> VolumeAsync(string name, CancellationToken ct)
-    {
-        try
+    internal Task<SupervisedVolume?> VolumeAsync(string name, CancellationToken ct) =>
+        ReadInventoryAsync<SupervisedVolume?>(async () =>
         {
             if (!IsSupportedVolumeName(name))
                 throw Failure();
@@ -179,12 +164,9 @@ internal sealed class SupervisedDocker
             if (!snapshot.Split('\n', StringSplitOptions.RemoveEmptyEntries).Contains(name, StringComparer.Ordinal))
                 return null;
 
-            return await ReadInspectAsync(ct, item => ReadObservedVolume(item, name), "volume", "inspect", name)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch { throw Failure(); }
-    }
+            var json = await RunAsync(ct, "volume", "inspect", name).ConfigureAwait(false);
+            return SupervisedDockerInspectDecoder.Volume(json, name);
+        });
 
     /// <summary>Lists full native identifiers for all containers attached to the exact named volume.</summary>
     /// <param name="volumeName">The exact Docker volume name whose attachments are observed.</param>
@@ -192,30 +174,30 @@ internal sealed class SupervisedDocker
     /// <returns>Distinct full native container identifiers, or an empty array for a successful empty snapshot.</returns>
     /// <exception cref="OperationCanceledException">The caller cancelled the command.</exception>
     /// <exception cref="IOException">The attachment snapshot or any returned identifier could not be verified.</exception>
-    internal async Task<string[]> AttachmentsAsync(string volumeName, CancellationToken ct)
-    {
-        try
+    internal Task<string[]> AttachmentsAsync(string volumeName, CancellationToken ct) =>
+        ReadInventoryAsync(() =>
         {
             if (!IsSupportedVolumeName(volumeName))
                 throw Failure();
 
-            return await ListContainerIdsAsync("volume=" + volumeName, ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch { throw Failure(); }
-    }
+            return ListContainerIdsAsync("volume=" + volumeName, ct);
+        });
 
-    /// <summary>Observes liveness and completion by exact name, full identifier when known, and run label.</summary>
+    /// <summary>Observes an acknowledged container's liveness and completion by exact name, full identifier, and run label.</summary>
     /// <param name="name">The exact Docker container name, without Docker inspect's leading slash.</param>
-    /// <param name="expectedId">The required full native identifier, or <see langword="null"/> when only the name is known.</param>
+    /// <param name="expectedId">The required full native identifier returned by Docker.</param>
     /// <param name="expectedRun">The exact value required for the <c>appsurface.run</c> configuration label.</param>
     /// <param name="ct">Cancellation token for each bounded Docker command.</param>
     /// <returns>A detached observation, or <see langword="null"/> only when the required name and identifier are both absent.</returns>
     /// <exception cref="OperationCanceledException">The caller cancelled an inventory command.</exception>
     /// <exception cref="IOException">The name, identifier, inspect snapshot, run label, or required field shape could not be verified.</exception>
     internal Task<SupervisedContainerState?> ContainerStateAsync(
-        string name, string? expectedId, string expectedRun, CancellationToken ct) =>
-        InspectContainerAsync(name, expectedId, expectedRun, ct, static (_, _, state, _) => state);
+        string name, string expectedId, string expectedRun, CancellationToken ct)
+    {
+        if (expectedId is null) return Task.FromException<SupervisedContainerState?>(Failure());
+        return InspectContainerAsync(name, expectedId, expectedRun, ct,
+            (json, id) => SupervisedDockerInspectDecoder.ContainerState(json, name, id, expectedRun));
+    }
 
     /// <summary>Observes container state and its required execution profile from one exact inspect snapshot.</summary>
     /// <param name="name">The exact Docker container name, without Docker inspect's leading slash.</param>
@@ -228,13 +210,12 @@ internal sealed class SupervisedDocker
     internal Task<SupervisedContainerInventory?> ContainerInventoryAsync(
         string name, string? expectedId, string expectedRun, CancellationToken ct) =>
         InspectContainerAsync(name, expectedId, expectedRun, ct,
-            static (item, host, state, execution) => new SupervisedContainerInventory(state, ReadProfile(item, host, execution)));
+            (json, id) => SupervisedDockerInspectDecoder.ContainerInventory(json, name, id, expectedRun));
 
-    private async Task<T?> InspectContainerAsync<T>(string name, string? expectedId, string expectedRun,
-        CancellationToken ct, Func<JsonElement, JsonElement, SupervisedContainerState, SupervisedContainerExecutionSettings, T> project)
-        where T : class
-    {
-        try
+    private Task<T?> InspectContainerAsync<T>(string name, string? expectedId, string expectedRun,
+        CancellationToken ct, Func<string, string, T> decodeSnapshot)
+        where T : class =>
+        ReadInventoryAsync<T?>(async () =>
         {
             if (!IsDockerName(name) || string.IsNullOrEmpty(expectedRun) || expectedRun.Any(char.IsControl)
                 || expectedId is not null && !IsNativeId(expectedId))
@@ -260,16 +241,14 @@ internal sealed class SupervisedDocker
                 throw Failure();
 
             var id = expectedId ?? byName[0];
-            return await ReadInspectAsync(ct, item =>
-            {
-                var host = RequiredObject(item, "HostConfig");
-                var configuration = RequiredObject(item, "Config");
-                var state = ReadContainerState(item, configuration, name, id, expectedRun);
-                // State-only observations still qualify the required execution-setting fields.
-                var execution = ReadExecutionSettings(item, configuration, host);
-                return project(item, host, state, execution);
-            }, "inspect", id).ConfigureAwait(false);
-        }
+            var json = await RunAsync(ct, "inspect", id).ConfigureAwait(false);
+            return decodeSnapshot(json, id);
+        });
+
+    /// <summary>Preserves cancellation and reports unverified inventory without exposing its contents.</summary>
+    private static async Task<T> ReadInventoryAsync<T>(Func<Task<T>> read)
+    {
+        try { return await read().ConfigureAwait(false); }
         catch (OperationCanceledException) { throw; }
         catch { throw Failure(); }
     }
@@ -385,10 +364,6 @@ internal sealed class SupervisedDocker
     private static bool IsNativeId(string? value) => value is { Length: 64 }
         && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
-    private static bool IsValidMountpoint(string value) => Path.IsPathFullyQualified(value)
-        && value.StartsWith("/", StringComparison.Ordinal)
-        && !value.Contains('\n') && !value.Contains('\r') && !value.Contains('\0') && !value.Contains(',');
-
     /// <summary>Lists and validates distinct full container identifiers for a single Docker filter.</summary>
     private async Task<string[]> ListContainerIdsAsync(string filter, CancellationToken ct)
     {
@@ -400,212 +375,6 @@ internal sealed class SupervisedDocker
         if (ids.Any(id => !IsNativeId(id)) || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
             throw Failure();
         return ids;
-    }
-
-    /// <summary>Reads one Docker inspect object and projects it while the JSON document is open.</summary>
-    /// <remarks>The projection must return a detached result because the document is disposed before this method returns.</remarks>
-    private async Task<T> ReadInspectAsync<T>(CancellationToken ct, Func<JsonElement, T> project, params string[] args)
-    {
-        var json = await RunAsync(ct, args).ConfigureAwait(false);
-        using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
-        var root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() != 1 || root[0].ValueKind != JsonValueKind.Object)
-            throw Failure();
-        return project(root[0]);
-    }
-
-    private static SupervisedVolume ReadObservedVolume(JsonElement volume, string expectedName)
-    {
-        var name = RequiredString(volume, "Name");
-        var driver = RequiredString(volume, "Driver");
-        var scope = RequiredString(volume, "Scope");
-        var createdAt = RequiredString(volume, "CreatedAt");
-        var mountpoint = RequiredString(volume, "Mountpoint");
-        var options = RequiredProperty(volume, "Options");
-        var labels = RequiredProperty(volume, "Labels");
-
-        if (!string.Equals(name, expectedName, StringComparison.Ordinal)
-            || !string.Equals(driver, "local", StringComparison.Ordinal)
-            || !string.Equals(scope, "local", StringComparison.Ordinal)
-            || string.IsNullOrEmpty(createdAt)
-            || !IsValidMountpoint(mountpoint)
-            || options.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object)
-            || options.ValueKind == JsonValueKind.Object && options.EnumerateObject().Any()
-            || labels.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object))
-            throw Failure();
-
-        return new SupervisedVolume(name, driver, scope, createdAt, mountpoint);
-    }
-
-    private static SupervisedContainerState ReadContainerState(JsonElement item, JsonElement configuration,
-        string expectedName, string expectedId, string expectedRun)
-    {
-        var id = RequiredString(item, "Id");
-        if (id != expectedId)
-            throw Failure();
-
-        var nativeName = RequiredString(item, "Name");
-        var labels = RequiredObject(configuration, "Labels");
-        var run = RequiredString(labels, "appsurface.run");
-        var state = RequiredObject(item, "State");
-        var running = RequiredBoolean(state, "Running");
-        var paused = RequiredBoolean(state, "Paused");
-        var restarting = RequiredBoolean(state, "Restarting");
-        var hostPid = RequiredInt32(state, "Pid");
-        var status = RequiredString(state, "Status");
-
-        if (nativeName != "/" + expectedName || run != expectedRun || string.IsNullOrEmpty(status))
-            throw Failure();
-
-        return new SupervisedContainerState(id, expectedName, running, paused, restarting, hostPid, status,
-            OptionalInt32(state, "ExitCode"));
-    }
-
-    private static SupervisedContainerExecutionSettings ReadExecutionSettings(
-        JsonElement item, JsonElement configuration, JsonElement host)
-    {
-        var image = RequiredString(configuration, "Image");
-        var imageId = RequiredString(item, "Image");
-        if (string.IsNullOrEmpty(image) || string.IsNullOrEmpty(imageId))
-            throw Failure();
-
-        var pidMode = RequiredString(host, "PidMode");
-        var networkMode = RequiredString(host, "NetworkMode");
-        var init = TryGetOptionalProperty(host, "Init", out var initElement)
-            ? initElement.ValueKind switch
-            {
-                JsonValueKind.True => true,
-                JsonValueKind.False or JsonValueKind.Null => false,
-                _ => throw Failure()
-            }
-            : false;
-        var restartPolicy = RequiredString(RequiredObject(host, "RestartPolicy"), "Name");
-        var privileged = RequiredBoolean(host, "Privileged");
-        var readonlyRoot = RequiredBoolean(host, "ReadonlyRootfs");
-        var user = RequiredString(configuration, "User");
-        return new SupervisedContainerExecutionSettings(image, imageId, pidMode, networkMode, init,
-            restartPolicy, privileged, readonlyRoot, user);
-    }
-
-    private static SupervisedContainerProfileProof ReadProfile(JsonElement item, JsonElement host,
-        SupervisedContainerExecutionSettings execution)
-    {
-        var added = RequiredProperty(host, "CapAdd");
-        var capAdd = added.ValueKind switch
-        {
-            JsonValueKind.Null => null,
-            JsonValueKind.Array => added.EnumerateArray().Select(value => OptionalElementString(value) ?? throw Failure()).ToArray(),
-            _ => throw Failure()
-        };
-        var capDrop = RequiredStringArray(host, "CapDrop");
-        var securityOptions = RequiredStringArray(host, "SecurityOpt");
-        var mounts = RequiredProperty(item, "Mounts").EnumerateArray().Select(mount => new SupervisedObservedMount(
-            OptionalElementString(mount, "Type"), OptionalElementString(mount, "Source"),
-            OptionalElementString(mount, "Name"), OptionalElementString(mount, "Destination"),
-            OptionalElementBoolean(mount, "RW"))).ToArray();
-        var ports = RequiredProperty(host, "PortBindings");
-        SupervisedObservedPortBinding[] portBindings = ports.ValueKind switch
-        {
-            JsonValueKind.Null => [],
-            JsonValueKind.Object => ports.EnumerateObject().Select(property => new SupervisedObservedPortBinding(property.Name,
-                property.Value.ValueKind == JsonValueKind.Array
-                    ? property.Value.EnumerateArray().Select(mapping => new SupervisedObservedPortMapping(
-                        OptionalElementString(mapping, "HostIp"), OptionalElementString(mapping, "HostPort"))).ToArray()
-                    : null)).ToArray(),
-            _ => throw Failure()
-        };
-
-        return new SupervisedContainerProfileProof(execution, capAdd, capDrop, securityOptions,
-            RequiredProperty(host, "PidsLimit").GetInt64(), RequiredProperty(host, "Memory").GetInt64(),
-            RequiredProperty(host, "Devices").GetArrayLength(), mounts, portBindings);
-    }
-
-    private static string?[] RequiredStringArray(JsonElement parent, string name) =>
-        RequiredProperty(parent, name).EnumerateArray().Select(OptionalElementString).ToArray();
-
-    private static string? OptionalElementString(JsonElement parent, string name) =>
-        parent.ValueKind == JsonValueKind.Object && TryGetOptionalProperty(parent, name, out var value)
-            ? OptionalElementString(value)
-            : null;
-
-    private static string? OptionalElementString(JsonElement value) =>
-        value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-
-    private static bool? OptionalElementBoolean(JsonElement parent, string name) =>
-        parent.ValueKind == JsonValueKind.Object && TryGetOptionalProperty(parent, name, out var value)
-            ? value.ValueKind switch
-            {
-                JsonValueKind.True => true,
-                JsonValueKind.False => false,
-                _ => null
-            }
-            : null;
-
-    private static JsonElement RequiredObject(JsonElement parent, string name)
-    {
-        var value = RequiredProperty(parent, name);
-        if (value.ValueKind != JsonValueKind.Object)
-            throw Failure();
-        return value;
-    }
-
-    private static JsonElement RequiredProperty(JsonElement parent, string name)
-    {
-        if (!TryGetOptionalProperty(parent, name, out var value))
-            throw Failure();
-        return value;
-    }
-
-    private static bool TryGetOptionalProperty(JsonElement parent, string name, out JsonElement value)
-    {
-        if (parent.ValueKind != JsonValueKind.Object)
-            throw Failure();
-
-        var found = false;
-        value = default;
-        foreach (var property in parent.EnumerateObject())
-        {
-            if (!property.NameEquals(name))
-                continue;
-            if (found)
-                throw Failure();
-            found = true;
-            value = property.Value;
-        }
-        return found;
-    }
-
-    private static string RequiredString(JsonElement parent, string name)
-    {
-        var value = RequiredProperty(parent, name);
-        if (value.ValueKind != JsonValueKind.String || value.GetString() is not { } text)
-            throw Failure();
-        return text;
-    }
-
-    private static bool RequiredBoolean(JsonElement parent, string name)
-    {
-        var value = RequiredProperty(parent, name);
-        return value.ValueKind switch
-        {
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            _ => throw Failure()
-        };
-    }
-
-    private static int? OptionalInt32(JsonElement parent, string name) =>
-        TryGetOptionalProperty(parent, name, out var value) && value.ValueKind == JsonValueKind.Number
-            && value.TryGetInt32(out var result)
-                ? result
-                : null;
-
-    private static int RequiredInt32(JsonElement parent, string name)
-    {
-        var value = RequiredProperty(parent, name);
-        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var result))
-            throw Failure();
-        return result;
     }
 
     private static IOException Failure() => new("Docker inventory could not be verified.");
