@@ -735,16 +735,22 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
                 rewrittenHtml = _conceptSwitching.RewriteGuide(
                     httpContext, mount, relativeFilePath, rewrittenHtml, _logger);
             }
+            var document = new HtmlParser().ParseDocument(rewrittenHtml);
             IReadOnlyCollection<string> viewerScripts = [];
-            if (mount.VerifiedReleaseArchive is { } archive
-                && archive.FrozenRouteManifest.HtmlUsesExportRootUrls
-                && rewrittenHtml.Contains(DocFenceArchiveModule.ProviderAttribute, StringComparison.Ordinal))
+            if (mount.VerifiedReleaseArchive is { } archive && archive.FrozenRouteManifest.HtmlUsesExportRootUrls)
             {
                 var mountPath = httpContext.Request.PathBase.Add(new PathString(mount.MountRootPath)).Value!;
-                (rewrittenHtml, viewerScripts) = BindFenceModuleIntegrity(rewrittenHtml, mountPath, archive);
+                viewerScripts = DocFenceArchiveModuleBinder.Bind(
+                    document,
+                    mountPath,
+                    member => archive.TryGetFile(member, out var file) ? file.Sha256 : null);
+                if (viewerScripts.Count > 0)
+                {
+                    rewrittenHtml = document.ToHtml();
+                }
             }
 
-            SetSuccessHeaders(httpContext, contentType, fileInfo, relativeFilePath, rewrittenHtml, viewerScripts);
+            SetSuccessHeaders(httpContext, contentType, fileInfo, relativeFilePath, document, viewerScripts);
             await WriteUtf8TextAsync(httpContext, rewrittenHtml, contentType);
             return;
         }
@@ -879,7 +885,7 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         string contentType,
         IFileInfo fileInfo,
         string relativeFilePath,
-        string? html = null,
+        IDocument? document = null,
         IReadOnlyCollection<string>? viewerScripts = null)
     {
         httpContext.Response.StatusCode = StatusCodes.Status200OK;
@@ -893,9 +899,9 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
 
         if (ShouldRewriteHtml(relativeFilePath))
         {
-            ArgumentNullException.ThrowIfNull(html);
+            ArgumentNullException.ThrowIfNull(document);
             httpContext.Response.Headers["Content-Security-Policy"] = BuildHtmlContentSecurityPolicy(
-                html, AppSurfaceDocsConceptSwitching.IsRuntimeAuthorized(httpContext), viewerScripts ?? []);
+                document, AppSurfaceDocsConceptSwitching.IsRuntimeAuthorized(httpContext), viewerScripts ?? []);
         }
         else if (IsSvgPath(relativeFilePath))
         {
@@ -903,25 +909,11 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         }
     }
 
-    private static (string Html, IReadOnlyCollection<string> ViewerScripts) BindFenceModuleIntegrity(
-        string html,
-        string mount,
-        AppSurfaceDocsVerifiedReleaseArchive archive)
-    {
-        var document = new HtmlParser().ParseDocument(html);
-        var viewerScripts = DocFenceArchiveModuleBinder.Bind(
-            document,
-            mount,
-            member => archive.TryGetFile(member, out var file) ? file.Sha256 : null);
-        return viewerScripts.Count > 0 ? (document.ToHtml(), viewerScripts) : (html, viewerScripts);
-    }
-
     private static string BuildHtmlContentSecurityPolicy(
-        string html,
+        IDocument document,
         bool authorizeSwitchRuntime,
         IReadOnlyCollection<string> viewerScripts)
     {
-        var document = new HtmlParser().ParseDocument(html);
         var switchEnabled = authorizeSwitchRuntime && document.QuerySelectorAll("script[data-docs-switch-runtime]").Any(script =>
             string.Equals(script.GetAttribute("integrity"), DocConceptSwitchRuntime.RuntimeSubresourceIntegrity, StringComparison.Ordinal)
             && script.HasAttribute("defer")
@@ -1380,15 +1372,10 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
                     continue;
                 }
 
-                var url = target[4..].Trim();
-                var quote = url.Length >= 2 && url[0] is '\'' or '"' && url[^1] == url[0] ? url[0].ToString() : string.Empty;
-                if (quote.Length > 0)
-                {
-                    url = url[1..^1];
-                }
-
-                refresh.SetAttribute("content", content[..(separator + 1)] + "url="
-                    + quote + RewriteExportRootUrl(url, mountRootPath, requestPathBase) + quote);
+                var url = DocHtmlRefreshUrl.Rewrite(
+                    target[4..],
+                    value => RewriteExportRootUrl(value, mountRootPath, requestPathBase));
+                refresh.SetAttribute("content", content[..(separator + 1)] + "url=" + url);
             }
         }
 

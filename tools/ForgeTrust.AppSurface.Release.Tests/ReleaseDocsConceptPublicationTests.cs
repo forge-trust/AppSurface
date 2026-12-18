@@ -387,6 +387,33 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             && file.GetProperty("path").GetString() == "docs/v/2.0.0/guides/quick-start.html");
     }
 
+    [Fact]
+    public async Task GenerateAsync_RebasesQuotedAndUnquotedRefreshUrlsAtTheConfiguredMount()
+    {
+        var fixture = await CreateFixtureAsync(legacyRouteManifest: true, includeRefreshMarkup: true);
+        var outputRoot = TestPathUtils.PathUnder(_root, "refresh-serving");
+
+        await GenerateAsync(fixture, outputRoot, 4 * 1024 * 1024, routeRoot: "/manual/docs");
+
+        foreach (var (version, artifact, mount) in new[]
+        {
+            ("1.0.0", "export/start.html", "/manual/docs/v/1.0.0/docs"),
+            ("2.0.0", "guides/quick-start.html", "/manual/docs/v/2.0.0")
+        })
+        {
+            var path = TestPathUtils.PathUnder(outputRoot, "manual", "docs", "v", version, artifact.Replace('/', Path.DirectorySeparatorChar));
+            var document = new HtmlParser().ParseDocument(await File.ReadAllTextAsync(path));
+            string? Content(string name) => document.QuerySelector($"meta[data-refresh='{name}']")?.GetAttribute("content");
+
+            Assert.Equal($"0; URL=\"{mount}/guides/start.html?view=full&lang=en#part\"", Content("double"));
+            Assert.Equal($"1; url='{mount}/guides/start.html'", Content("single"));
+            Assert.Equal($"2; url={mount}/guides/start.html", Content("unquoted"));
+            Assert.Equal("3; url=\"https://example.com/docs/start\"", Content("external"));
+            Assert.Equal("4; url='//cdn.example.com/docs/start'", Content("protocol"));
+            Assert.Equal("5; url=relative.html", Content("relative"));
+        }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(33554433)]
@@ -660,7 +687,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
 
     private async Task<Fixture> CreateFixtureAsync(string? invalidInput = null, bool includeUnavailable = false,
         bool legacyRouteManifest = false, bool includePolicyMarkup = false, bool includeRecoveryPages = false,
-        bool noSelectedLocale = false)
+        bool noSelectedLocale = false, bool includeRefreshMarkup = false)
     {
         var verificationRoot = Path.Combine(_root, "verification" + (invalidInput is null ? string.Empty : "-" + invalidInput));
         Directory.CreateDirectory(verificationRoot);
@@ -668,11 +695,12 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         var releases = new Dictionary<string, ReleaseEntry>(StringComparer.Ordinal);
         releases.Add("1.0.0", await CreateReleaseAsync(verificationRoot, "1.0.0", "guides/start", "export/start.html",
             "Start guide", includeSidecar: true, invalidSidecar: invalidInput is "sidecar" or "sidecar-schema", privateContent: false,
-            invalidSidecarSchema: invalidInput == "sidecar-schema", includePolicyMarkup: includePolicyMarkup));
+            invalidSidecarSchema: invalidInput == "sidecar-schema", includePolicyMarkup: includePolicyMarkup,
+            includeRefreshMarkup: includeRefreshMarkup));
         releases.Add("2.0.0", await CreateReleaseAsync(verificationRoot, "2.0.0", "guides/quick-start", "export/quick-start.html",
             "Quick start", includeSidecar: includeRecoveryPages || noSelectedLocale, invalidSidecar: false, privateContent: false,
             legacyRouteManifest: legacyRouteManifest, includeSearchIndex: true,
-            includeRecoveryPages: includeRecoveryPages, noSelectedLocale: noSelectedLocale));
+            includeRecoveryPages: includeRecoveryPages, noSelectedLocale: noSelectedLocale, includeRefreshMarkup: includeRefreshMarkup));
         releases.Add("9.0.0", await CreateReleaseAsync(verificationRoot, "9.0.0", "secret", "export/secret.html",
             "Private release", includeSidecar: false, invalidSidecar: false, privateContent: true));
 
@@ -723,7 +751,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
     private static async Task<ReleaseEntry> CreateReleaseAsync(string root, string version, string route, string artifact,
         string title, bool includeSidecar, bool invalidSidecar, bool privateContent, bool invalidSidecarSchema = false,
         bool legacyRouteManifest = false, bool includeSearchIndex = false, bool includePolicyMarkup = false,
-        bool includeRecoveryPages = false, bool noSelectedLocale = false)
+        bool includeRecoveryPages = false, bool noSelectedLocale = false, bool includeRefreshMarkup = false)
     {
         if (legacyRouteManifest) artifact = "guides/quick-start.html";
         var exactTreePath = Path.Combine(root, "releases", version);
@@ -734,6 +762,16 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         var legacyAssets = legacyRouteManifest
             ? "<link rel=\"stylesheet\" href=\"/docs/theme.css\"><meta http-equiv=\"refresh\" content=\"0; url=/docs/guides/quick-start.html\">"
             : string.Empty;
+        var refreshMarkup = includeRefreshMarkup
+            ? """
+              <meta data-refresh="double" http-equiv="refresh" content="0; URL=&quot;/docs/guides/start.html?view=full&amp;lang=en#part&quot;">
+              <meta data-refresh="single" http-equiv="refresh" content="1; url='/docs/guides/start.html'">
+              <meta data-refresh="unquoted" http-equiv="refresh" content="2; url=/docs/guides/start.html">
+              <meta data-refresh="external" http-equiv="refresh" content="3; url=&quot;https://example.com/docs/start&quot;">
+              <meta data-refresh="protocol" http-equiv="refresh" content="4; url='//cdn.example.com/docs/start'">
+              <meta data-refresh="relative" http-equiv="refresh" content="5; url=relative.html">
+              """
+            : string.Empty;
         var legacyAssetBody = legacyRouteManifest
             ? "<img src=\"/docs/images/logo.svg\"><form action=\"/docs/guides/quick-start.html\"><button>Continue</button></form>"
             : string.Empty;
@@ -743,7 +781,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                 + FenceModuleMarkup
             : string.Empty;
         var html = "<!doctype html><html lang=\"en\"><head><title>" + title + "</title>"
-            + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + policyMarkup + "</head>"
+            + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + refreshMarkup + policyMarkup + "</head>"
             + "<body><main><h1" + (includePolicyMarkup ? " style=\"color: red\" nonce=\"heading-nonce\"" : string.Empty) + ">" + title
             + "</h1><p>" + htmlContent + "</p>" + legacyAssetBody + "</main></body></html>";
         await File.WriteAllTextAsync(Path.Combine(exactTreePath, artifact), html, new UTF8Encoding(false));

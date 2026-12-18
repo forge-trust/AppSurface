@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -33,7 +34,11 @@ def write_generated_output(root: Path) -> dict[str, object]:
         "packageId": "ForgeTrust.AppSurface.Docs.LikeC4",
         "packageVersion": PRERELEASE_VERSION,
         "generationDirectory": "generated",
-        "files": [{"path": "viewer.mjs"}],
+        "files": [{
+            "path": "viewer.mjs",
+            "sha256": hashlib.sha256(b"viewer bundle").hexdigest(),
+            "size": len(b"viewer bundle"),
+        }],
         "projects": [
             {
                 "name": "razorwire",
@@ -192,6 +197,48 @@ class GeneratedManifestTests(unittest.TestCase):
             self.assertEqual(64, len(digest))
             self.assertEqual("1", file_count)
             self.assertEqual("viewer.mjs", bundles)
+
+    def test_checks_size_and_sha256_for_each_generated_and_published_asset(self):
+        for layout in ("generated", "published-flat", "published-generation"):
+            for corruption in ("same-size", "different-size"):
+                with self.subTest(layout=layout, corruption=corruption):
+                    with tempfile.TemporaryDirectory(prefix="likec4-integrity-") as directory:
+                        output_root = Path(directory) / "output"
+                        output_root.mkdir()
+                        manifest = write_generated_output(output_root)
+                        second = b"second asset"
+                        (output_root / "generated" / "second.js").write_bytes(second)
+                        manifest["files"].append({
+                            "path": "second.js",
+                            "sha256": hashlib.sha256(second).hexdigest(),
+                            "size": len(second),
+                        })
+                        (output_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                        published_root = Path(directory) / "published"
+                        published_root.mkdir()
+                        (published_root / "manifest.json").write_bytes((output_root / "manifest.json").read_bytes())
+                        published_assets = published_root / "generated" if layout == "published-generation" else published_root
+                        published_assets.mkdir(exist_ok=True)
+                        for name in ("viewer.mjs", "second.js"):
+                            (published_assets / name).write_bytes((output_root / "generated" / name).read_bytes())
+                        target = output_root / "generated" if layout == "generated" else published_assets
+                        (target / "second.js").write_bytes(b"X" * len(second) if corruption == "same-size" else b"short")
+                        with self.assertRaisesRegex(SystemExit, "SHA-256" if corruption == "same-size" else "size"):
+                            verifier.verify_generated_output(output_root, PRERELEASE_VERSION, published_root)
+
+    def test_rejects_missing_or_invalid_integrity_fields(self):
+        for field, value in (("sha256", None), ("sha256", "wrong"), ("size", None), ("size", True)):
+            with self.subTest(field=field, value=value):
+                with tempfile.TemporaryDirectory(prefix="likec4-integrity-field-") as directory:
+                    output_root = Path(directory)
+                    manifest = write_generated_output(output_root)
+                    if value is None:
+                        del manifest["files"][0][field]
+                    else:
+                        manifest["files"][0][field] = value
+                    (output_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "SHA-256|size"):
+                        verifier.verify_generated_output(output_root, PRERELEASE_VERSION)
 
     def test_rejects_mismatched_package_version_with_existing_diagnostic(self):
         with tempfile.TemporaryDirectory(prefix="likec4-version-") as directory:

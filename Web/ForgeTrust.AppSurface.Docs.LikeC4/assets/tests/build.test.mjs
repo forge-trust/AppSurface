@@ -1,41 +1,29 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
-import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
-  acquireDirectoryLock,
+  acquireFileLock,
   computeInputHash,
   currentManifestIsValid,
   isToolchainReady,
   listWorkspaceFiles,
-  ownerIsStale,
   removeIncompleteToolchain,
   resolveNpmInvocation,
   verifyToolchainVersions,
 } from '../scripts/build.mjs'
 
-const deadProcessId = 2_000_000_000
 const { dependencies: directDependencies } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 
 async function temporaryDirectory(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'appsurface-likec4-test-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   return directory
-}
-
-async function writeLockOwner(lockDirectory, { host = os.hostname(), pid = deadProcessId } = {}) {
-  await mkdir(lockDirectory, { recursive: true })
-  const token = `test-${Math.random()}`
-  await writeFile(path.join(lockDirectory, 'owner.json'), JSON.stringify({
-    token,
-    pid,
-    host,
-    startedUtc: new Date().toISOString(),
-  }))
-  return token
 }
 
 async function writeToolchainFixture(directory, toolchainHash, versionOverrides = {}) {
@@ -135,61 +123,82 @@ test('reports how to configure npm when a Windows shim has no JavaScript entry',
   }, { platform: 'win32' }), /Set AppSurfaceDocsLikeC4NpmPath to npm-cli\.js/)
 })
 
-test('reclaims a stale local build lock and allows the next owner to release it', async t => {
+test('a paused generator retains both locks after its parent dies and releases them on death', async t => {
   const root = await temporaryDirectory(t)
-  const lockDirectory = path.join(root, 'build.lock')
-  await writeLockOwner(lockDirectory)
+  const locks = [path.join(root, 'locks', 'toolchain-test.sqlite'), path.join(root, 'output', '.build-lock.sqlite')]
+  const buildUrl = new URL('../scripts/build.mjs', import.meta.url).href
+  const holderScript = String.raw`
+    import { acquireFileLock } from ` + JSON.stringify(buildUrl) + `
+    for (const lock of process.argv.slice(1)) await acquireFileLock(lock)
+    process.stdout.write(String(process.pid), () => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+    })
+  `
+  const parentScript = `
+    import { spawn } from 'node:child_process'
+    spawn(process.execPath, ['--input-type=module', '-e', process.argv[1], ...process.argv.slice(2)], {
+      detached: true,
+      stdio: ['ignore', 'inherit', 'inherit'],
+    }).unref()
+    setInterval(() => {}, 1000)
+  `
+  const parent = spawn(process.execPath, ['--input-type=module', '-e', parentScript, holderScript, ...locks], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  let holderPid
+  t.after(() => {
+    parent.kill()
+    if (holderPid) {
+      try { process.kill(holderPid, 'SIGKILL') } catch (error) {
+        if (error.code !== 'ESRCH') throw error
+      }
+    }
+  })
 
-  const release = await acquireDirectoryLock(lockDirectory)
-  try {
-    const owner = JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'))
-    assert.equal(owner.pid, process.pid)
-    assert.equal(await ownerIsStale(lockDirectory), false)
-  } finally {
-    await release()
-  }
+  const [ready] = await once(parent.stdout, 'data', { signal: AbortSignal.timeout(10_000) })
+  holderPid = Number(ready.toString().trim())
+  assert.ok(Number.isSafeInteger(holderPid) && holderPid > 0)
+  const parentExit = once(parent, 'exit')
+  parent.kill('SIGKILL')
+  await parentExit
 
-  await assert.rejects(readFile(path.join(lockDirectory, 'owner.json'), 'utf8'), { code: 'ENOENT' })
+  const acquired = [false, false]
+  const waiters = locks.map((lock, index) =>
+    acquireFileLock(lock, { timeoutMilliseconds: 5_000, pollMilliseconds: 25 }).then(release => {
+      acquired[index] = true
+      return release
+    }))
+  await delay(150)
+  assert.deepEqual(acquired, [false, false])
+
+  process.kill(holderPid, 'SIGKILL')
+  holderPid = undefined
+  const releases = await Promise.all(waiters)
+  for (const release of releases) release()
+  for (const lock of locks) assert.equal((await stat(lock)).isFile(), true)
 })
 
-test('reclaims a crashed recovery lock before reclaiming the stale build lock', async t => {
+test('times out on a held lock and permits reuse after release', async t => {
   const root = await temporaryDirectory(t)
-  const lockDirectory = path.join(root, 'build.lock')
-  await writeLockOwner(lockDirectory)
-  await writeLockOwner(`${lockDirectory}.recovery`)
-
-  const release = await acquireDirectoryLock(lockDirectory)
+  const lock = path.join(root, 'lock.sqlite')
+  const release = await acquireFileLock(lock)
   try {
-    const owner = JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'))
-    assert.equal(owner.pid, process.pid)
+    await assert.rejects(acquireFileLock(lock, { timeoutMilliseconds: 60, pollMilliseconds: 10 }), /Timed out waiting/)
+    const otherRelease = await acquireFileLock(path.join(root, 'other.sqlite'))
+    otherRelease()
   } finally {
-    await release()
+    release()
   }
+  const nextRelease = await acquireFileLock(lock)
+  nextRelease()
 })
 
-test('rejects a lock owned by a different host instead of waiting on shared cache state', async t => {
+test('reports invalid lock databases and inaccessible lock locations', async t => {
   const root = await temporaryDirectory(t)
-  const lockDirectory = path.join(root, 'build.lock')
-  await writeLockOwner(lockDirectory, { host: `${os.hostname()}-other` })
-
-  await assert.rejects(acquireDirectoryLock(lockDirectory), /must use host-local storage/)
-})
-
-test('reclaims a same-host lock whose heartbeat is stale even when its PID has been reused', async t => {
-  const root = await temporaryDirectory(t)
-  const lockDirectory = path.join(root, 'build.lock')
-  const previousToken = await writeLockOwner(lockDirectory, { pid: process.pid })
-  const oldTime = new Date(Date.now() - 15 * 60 * 1000)
-  await utimes(path.join(lockDirectory, 'owner.json'), oldTime, oldTime)
-
-  const release = await acquireDirectoryLock(lockDirectory)
-  try {
-    const owner = JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'))
-    assert.equal(owner.pid, process.pid)
-    assert.notEqual(owner.token, previousToken)
-  } finally {
-    await release()
-  }
+  const invalid = path.join(root, 'invalid.sqlite')
+  await writeFile(invalid, 'not a SQLite database')
+  await assert.rejects(acquireFileLock(invalid), /valid SQLite file.*not a database/)
+  await assert.rejects(acquireFileLock(root), /Could not open the LikeC4 lock database/)
 })
 
 test('propagates toolchain readiness I/O errors instead of displacing an active toolchain', async t => {

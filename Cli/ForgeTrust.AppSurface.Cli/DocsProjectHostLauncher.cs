@@ -126,27 +126,69 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
 
         var projectLaunch = request.HostArgs.ProjectLaunch;
         ArgumentNullException.ThrowIfNull(projectLaunch);
-        var instanceName = projectLaunch.InstanceName;
+        var budget = request.HostArgs.StartupTimeout;
         var startupClock = Stopwatch.StartNew();
-        var process = await launcher.StartAsync(request, cancellationToken);
+        using var startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (budget is { } duration)
+        {
+            startupCancellation.CancelAfter(duration);
+        }
 
+        IAppSurfaceDocsProjectHostProcess? process = null;
         try
         {
+            startupCancellation.Token.ThrowIfCancellationRequested();
+            process = await launcher.StartAsync(request, startupCancellation.Token);
             var handoff = await AppSurfaceDocsProjectHandoffReader.ReadAsync(
                 process,
                 request.HandoffMode,
-                instanceName,
+                projectLaunch.InstanceName,
                 request.HostArgs.StrictHarvest,
-                request.HostArgs.StartupTimeout,
-                cancellationToken,
-                startupClock);
+                startupCancellation.Token);
+
+            startupCancellation.Token.ThrowIfCancellationRequested();
+            if (budget is { } deadline && startupClock.Elapsed >= deadline)
+            {
+                throw CreateStartupTimeoutException(deadline, awaitingHandoff: true);
+            }
+
             return new AppSurfaceDocsProjectHostSession(process, handoff);
         }
-        catch
+        catch (Exception exception)
         {
-            await process.DisposeAsync();
+            var timedOut = exception is OperationCanceledException
+                           && startupCancellation.IsCancellationRequested
+                           && !cancellationToken.IsCancellationRequested;
+            if (process is not null)
+            {
+                await process.DisposeAsync();
+            }
+
+            if (timedOut && budget is { } expiredBudget)
+            {
+                throw CreateStartupTimeoutException(expiredBudget, awaitingHandoff: process is not null, innerException: exception);
+            }
+
             throw;
         }
+    }
+
+    private static TimeoutException CreateStartupTimeoutException(
+        TimeSpan budget,
+        bool awaitingHandoff,
+        Exception? innerException = null)
+    {
+        if (awaitingHandoff)
+        {
+            return new TimeoutException(
+                "The consuming project did not produce its private Docs handoff within the startup budget. "
+                + "Verify that the consuming host registers services.AddAppSurfaceDocsProjectExportHandoff() "
+                + "after configuring AppSurface Docs, and check its startup diagnostics.",
+                innerException);
+        }
+
+        var duration = budget.TotalSeconds.ToString(CultureInfo.InvariantCulture);
+        return new TimeoutException($"The consuming project did not publish and start within {duration} seconds.", innerException);
     }
 }
 
@@ -195,7 +237,6 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         {
             var runId = Guid.NewGuid().ToString("N");
             var handoffPath = PathUtils.PathUnder(runDirectory, "handoff.json");
-            using var startupTimeout = CreateStartupTimeout(args.StartupTimeout, cancellationToken);
             var isDefaultInstance = projectLaunch.InstanceName is null
                                     || string.Equals(projectLaunch.InstanceName, "default", StringComparison.OrdinalIgnoreCase);
             var processArgs = new ExportSourceRequest(
@@ -216,38 +257,14 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
                     args.StrictHarvest)
             };
 
-            try
-            {
-                var source = await _sourceResolver.ResolveAsync(processArgs, startupTimeout.Token);
-                return new AppSurfaceDocsProjectHostProcess(source, runDirectory, handoffPath, runId, _logger);
-            }
-            catch (OperationCanceledException) when (startupTimeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-            {
-                var startupDescription = args.StartupTimeout is { } duration
-                    ? $"{duration.TotalSeconds.ToString(CultureInfo.InvariantCulture)} seconds"
-                    : "the configured startup window";
-                throw new TimeoutException(
-                    $"The consuming project did not publish and start within {startupDescription}.");
-            }
+            var source = await _sourceResolver.ResolveAsync(processArgs, cancellationToken);
+            return new AppSurfaceDocsProjectHostProcess(source, runDirectory, handoffPath, runId, _logger);
         }
         catch
         {
             TryDeleteRunDirectory(runDirectory, _logger);
             throw;
         }
-    }
-
-    private static CancellationTokenSource CreateStartupTimeout(
-        TimeSpan? startupTimeout,
-        CancellationToken cancellationToken)
-    {
-        var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (startupTimeout is { } duration)
-        {
-            timeout.CancelAfter(duration);
-        }
-
-        return timeout;
     }
 
     private static string CreatePrivateRunDirectory()

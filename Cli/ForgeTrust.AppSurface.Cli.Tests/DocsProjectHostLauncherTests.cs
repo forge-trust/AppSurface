@@ -253,23 +253,29 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     }
 
     [Fact]
-    public async Task StartAndReadHandoffAsync_ReportsDeadlineWhileWaitingForReceipt()
+    public async Task StartAndReadHandoffAsync_PublishTokenExpiresWhileWaitingForReceipt()
     {
         var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
         var process = new FakeHandoffProcess(path);
-        var launcher = new FakeHandoffLauncher(process);
+        CancellationToken publishToken = default;
+        var launcher = new FakeHandoffLauncher(process, async token =>
+        {
+            publishToken = token;
+            await Task.Delay(TimeSpan.FromMilliseconds(100), token);
+        });
 
         var failure = await Assert.ThrowsAsync<TimeoutException>(() =>
             launcher.StartAndReadHandoffAsync(
-                CreateRequest(CreateHostArgs([], TimeSpan.FromSeconds(1)), "Production", "preview"),
+                CreateRequest(CreateHostArgs([], TimeSpan.FromSeconds(2)), "Production", "preview"),
                 CancellationToken.None));
 
         Assert.Contains("startup budget", failure.Message, StringComparison.Ordinal);
+        Assert.True(publishToken.IsCancellationRequested);
         Assert.True(process.Disposed);
     }
 
     [Fact]
-    public async Task StartAsync_ReportsStartupTimeoutAndRemovesThePrivateRun()
+    public async Task StartAndReadHandoffAsync_ReportsLaunchTimeoutAndRemovesThePrivateRun()
     {
         await WriteProjectAsync();
         var executor = new CapturingCommandExecutor();
@@ -278,7 +284,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         var launcher = CreateLauncher(executor, processFactory);
         var args = CreateHostArgs([], TimeSpan.FromMilliseconds(100));
 
-        var failure = await Assert.ThrowsAsync<TimeoutException>(() => launcher.StartAsync(
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() => launcher.StartAndReadHandoffAsync(
             CreateRequest(args, "Production", "export"),
             CancellationToken.None));
 
@@ -421,12 +427,21 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         _root.Delete(recursive: true);
     }
 
-    private sealed class FakeHandoffLauncher(FakeHandoffProcess process) : IAppSurfaceDocsProjectHostLauncher
+    private sealed class FakeHandoffLauncher(
+        FakeHandoffProcess process,
+        Func<CancellationToken, Task>? onStart = null) : IAppSurfaceDocsProjectHostLauncher
     {
-        public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
+        public async Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
             AppSurfaceDocsProjectHandoffRequest request,
-            CancellationToken cancellationToken) =>
-            Task.FromResult<IAppSurfaceDocsProjectHostProcess>(process);
+            CancellationToken cancellationToken)
+        {
+            if (onStart is not null)
+            {
+                await onStart(cancellationToken);
+            }
+
+            return process;
+        }
     }
 
     private sealed class FakeHandoffProcess(string path) : IAppSurfaceDocsProjectHostProcess

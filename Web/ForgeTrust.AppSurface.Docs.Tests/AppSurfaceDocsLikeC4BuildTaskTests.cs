@@ -41,6 +41,23 @@ public sealed class AppSurfaceDocsLikeC4BuildTaskTests : IDisposable
         AssertNoPendingRequests(task);
     }
 
+    [Fact]
+    public void RegistersItsSnapshotWhenAnotherBuildChangesTheCurrentManifest()
+    {
+        var task = CreateTask(
+            """
+            writeManifest({ generationDirectory: 'generation', files: [{ path: 'viewer.js' }] })
+            writeFileSync(join(generation, 'viewer.js'), 'export const built = true')
+            writeFileSync(join(outputRoot, 'manifest.json'), JSON.stringify({ generationDirectory: 'other', files: [] }))
+            """);
+
+        Assert.True(task.Execute());
+        var manifest = Assert.Single(task.GeneratedContent, item => item.ItemSpec.EndsWith("manifest.json", StringComparison.Ordinal));
+        Assert.Equal(TestPathUtils.PathUnder(task.OutputRoot, "generation", "manifest.json"), manifest.ItemSpec);
+        Assert.Equal("appsurface-docs/likec4/manifest.json", manifest.GetMetadata("TargetPath"));
+        AssertNoPendingRequests(task);
+    }
+
     [Theory]
     [InlineData("", "manifest")]
     [InlineData("writeManifest({ generationDirectory: '', files: [] })", "generation directory")]
@@ -140,11 +157,12 @@ public sealed class AppSurfaceDocsLikeC4BuildTaskTests : IDisposable
             function readRequest() {
               return JSON.parse(readFileSync(process.argv[3], 'utf8'))
             }
-            const { outputRoot } = readRequest()
+            const { outputRoot, resultPath } = readRequest()
             const generation = join(outputRoot, 'generation')
             mkdirSync(generation, { recursive: true })
             function writeManifest(manifest) {
-              writeFileSync(join(outputRoot, 'manifest.json'), JSON.stringify(manifest))
+              writeFileSync(join(generation, 'manifest.json'), JSON.stringify(manifest))
+              writeFileSync(resultPath, JSON.stringify({ generationDirectory: manifest.generationDirectory }))
             }
             """ + Environment.NewLine + script);
         var model = new TaskItem("model");

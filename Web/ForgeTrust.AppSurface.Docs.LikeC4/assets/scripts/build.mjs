@@ -9,10 +9,8 @@ import {
   rename,
   rm,
   stat,
-  utimes,
   writeFile,
 } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
@@ -28,8 +26,6 @@ const excludedModelDirectories = new Set(['.git', 'bin', 'node_modules', 'obj'])
 const supportedViewTypes = new Set(['dynamic', 'element', 'deployment'])
 const lockWaitMilliseconds = 30 * 60 * 1000
 const lockPollMilliseconds = 500
-const lockHeartbeatMilliseconds = 10 * 1000
-const staleLockMilliseconds = 10 * 60 * 1000
 
 function fail(message) {
   throw new Error(message)
@@ -173,213 +169,53 @@ function assertSupportedNodeVersion() {
   }
 }
 
-async function readOwner(lockDirectory) {
+// The database file is permanent. SQLite releases the transaction's OS lock when
+// this Node process exits, including when it is killed. A suspended process retains the lock.
+async function acquireFileLock(lockPath, {
+  timeoutMilliseconds = lockWaitMilliseconds,
+  pollMilliseconds = lockPollMilliseconds,
+} = {}) {
+  let database
   try {
-    return JSON.parse(await readFile(path.join(lockDirectory, 'owner.json'), 'utf8'))
+    const { DatabaseSync } = await import('node:sqlite')
+    await mkdir(path.dirname(lockPath), { recursive: true })
+    database = new DatabaseSync(lockPath)
+    database.exec('PRAGMA busy_timeout = 0')
   } catch (error) {
-    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null
-    throw error
+    database?.close()
+    throw new Error(`Could not open the LikeC4 lock database '${lockPath}'. Check the directory permissions and use host-local storage. ${error.message}`, { cause: error })
   }
-}
 
-function processIsAlive(owner) {
-  if (!owner || !Number.isInteger(owner.pid) || owner.pid <= 0) return null
-  try {
-    process.kill(owner.pid, 0)
-    return true
-  } catch (error) {
-    if (error.code === 'ESRCH') return false
-    return null
-  }
-}
-
-async function ownerIsStale(lockDirectory) {
-  const owner = await readOwner(lockDirectory)
-  if (owner?.host && owner.host !== os.hostname()) return false
-  if (owner) {
-    const alive = processIsAlive(owner)
-    if (alive === false) return true
+  const startedAt = performance.now()
+  while (performance.now() - startedAt < timeoutMilliseconds) {
     try {
-      const ownerStats = await stat(path.join(lockDirectory, 'owner.json'))
-      return Date.now() - ownerStats.mtimeMs > staleLockMilliseconds
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-    }
-  }
-
-  try {
-    const lockStats = await stat(lockDirectory)
-    return Date.now() - lockStats.mtimeMs > staleLockMilliseconds
-  } catch (error) {
-    return error.code === 'ENOENT'
-  }
-}
-
-async function writeLockOwner(lockDirectory, owner) {
-  const ownerPath = path.join(lockDirectory, 'owner.json')
-  const temporaryOwnerPath = path.join(lockDirectory, `.owner-${owner.token}.tmp`)
-  await writeFile(temporaryOwnerPath, JSON.stringify(owner))
-  await rename(temporaryOwnerPath, ownerPath)
-}
-
-function startLockHeartbeat(lockDirectory, owner) {
-  let heartbeatInProgress = false
-  let heartbeatFailure = null
-  let heartbeatPromise = Promise.resolve()
-  const timer = setInterval(() => {
-    if (heartbeatInProgress || heartbeatFailure) return
-    heartbeatInProgress = true
-    heartbeatPromise = (async () => {
-      try {
-        const currentOwner = await readOwner(lockDirectory)
-        if (currentOwner?.token !== owner.token) return
-
-        const now = new Date()
-        await utimes(path.join(lockDirectory, 'owner.json'), now, now)
-      } catch (error) {
-        if (error.code !== 'ENOENT') heartbeatFailure = error
-      } finally {
-        heartbeatInProgress = false
-      }
-    })()
-  }, lockHeartbeatMilliseconds)
-  timer.unref()
-
-  return {
-    async stop() {
-      clearInterval(timer)
-      await heartbeatPromise
-    },
-    throwIfFailed() {
-      if (heartbeatFailure) {
-        throw new Error(`Could not renew the LikeC4 build lock '${lockDirectory}'.`, { cause: heartbeatFailure })
-      }
-    },
-  }
-}
-
-async function tryReclaimStaleRecoveryDirectory(recoveryDirectory) {
-  const recoveryOwner = await readOwner(recoveryDirectory)
-  if (recoveryOwner?.host && recoveryOwner.host !== os.hostname()) {
-    fail(`The LikeC4 recovery lock '${recoveryDirectory}' belongs to host '${recoveryOwner.host}'. AppSurfaceDocsLikeC4ToolchainCacheRoot must use host-local storage so concurrent builds cannot reclaim one another's locks.`)
-  }
-  if (!await ownerIsStale(recoveryDirectory)) return false
-
-  const staleRecoveryDirectory = `${recoveryDirectory}.stale-${randomBytes(8).toString('hex')}`
-  try {
-    await rename(recoveryDirectory, staleRecoveryDirectory)
-  } catch (error) {
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-
-  await rm(staleRecoveryDirectory, { recursive: true, force: true })
-  return true
-}
-
-async function tryReclaimStaleLock(lockDirectory, observedOwner) {
-  const recoveryDirectory = `${lockDirectory}.recovery`
-  const recoveryOwner = {
-    token: randomUUID(),
-    pid: process.pid,
-    host: os.hostname(),
-    startedUtc: new Date().toISOString(),
-  }
-  let ownsRecoveryDirectory = false
-
-  try {
-    await mkdir(recoveryDirectory)
-    ownsRecoveryDirectory = true
-  } catch (error) {
-    if (error.code === 'EEXIST') {
-      await tryReclaimStaleRecoveryDirectory(recoveryDirectory)
-      return false
-    }
-    throw error
-  }
-
-  const recoveryHeartbeat = startLockHeartbeat(recoveryDirectory, recoveryOwner)
-  try {
-    await writeLockOwner(recoveryDirectory, recoveryOwner)
-    const currentOwner = await readOwner(lockDirectory)
-    if (currentOwner?.token !== observedOwner?.token || !await ownerIsStale(lockDirectory)) return false
-
-    const staleDirectory = `${lockDirectory}.stale-${randomBytes(8).toString('hex')}`
-    try {
-      await rename(lockDirectory, staleDirectory)
-    } catch (error) {
-      if (error.code === 'ENOENT') return false
-      throw error
-    }
-    await rm(staleDirectory, { recursive: true, force: true })
-    return true
-  } finally {
-    await recoveryHeartbeat.stop()
-    const currentRecoveryOwner = await readOwner(recoveryDirectory)
-    if (ownsRecoveryDirectory && currentRecoveryOwner?.token === recoveryOwner.token) {
-      await rm(recoveryDirectory, { recursive: true, force: true })
-    }
-  }
-}
-
-async function acquireDirectoryLock(lockDirectory, { reclaimStale = true } = {}) {
-  await mkdir(path.dirname(lockDirectory), { recursive: true })
-  const startedAt = Date.now()
-  const owner = {
-    token: randomUUID(),
-    pid: process.pid,
-    host: os.hostname(),
-    startedUtc: new Date().toISOString(),
-  }
-
-  while (Date.now() - startedAt < lockWaitMilliseconds) {
-    try {
-      await mkdir(lockDirectory)
-      await writeLockOwner(lockDirectory, owner)
-      const heartbeat = startLockHeartbeat(lockDirectory, owner)
-      const release = async () => {
-        await heartbeat.stop()
-        const currentOwner = await readOwner(lockDirectory)
-        if (currentOwner?.token === owner.token) {
-          await rm(lockDirectory, { recursive: true, force: true })
+      database.exec('BEGIN IMMEDIATE')
+      return () => {
+        try {
+          database.exec('ROLLBACK')
+        } finally {
+          database.close()
         }
       }
-      release.throwIfFailed = heartbeat.throwIfFailed
-      return release
     } catch (error) {
-      if (error.code === 'EEXIST') {
-        const currentOwner = await readOwner(lockDirectory)
-        if (currentOwner?.host && currentOwner.host !== os.hostname()) {
-          fail(`The LikeC4 build lock '${lockDirectory}' belongs to host '${currentOwner.host}'. AppSurfaceDocsLikeC4ToolchainCacheRoot must use host-local storage so concurrent builds cannot reclaim one another's locks.`)
-        }
-      } else {
-        throw error
+      if (error.errcode !== 5 && error.errcode !== 6) {
+        database.close()
+        throw new Error(`Could not acquire the LikeC4 lock database '${lockPath}'. Check that it is a valid SQLite file on host-local storage and is writable. ${error.message}`, { cause: error })
       }
     }
-
-    if (reclaimStale && await ownerIsStale(lockDirectory)) {
-      const observedOwner = await readOwner(lockDirectory)
-      try {
-        await tryReclaimStaleLock(lockDirectory, observedOwner)
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error
-      }
-    }
-
-    await new Promise(resolve => setTimeout(resolve, lockPollMilliseconds))
+    await new Promise(resolve => setTimeout(resolve, pollMilliseconds))
   }
 
-  fail(`Timed out waiting for the LikeC4 build lock '${lockDirectory}'. Remove it only after confirming its recorded process is no longer running.`)
+  database.close()
+  fail(`Timed out waiting for the LikeC4 lock database '${lockPath}'. Check for another active build. The lock file must remain in place.`)
 }
 
-async function withDirectoryLock(lockDirectory, operation) {
-  const release = await acquireDirectoryLock(lockDirectory)
+async function withFileLock(lockPath, operation) {
+  const release = await acquireFileLock(lockPath)
   try {
-    const result = await operation()
-    release.throwIfFailed()
-    return result
+    return await operation()
   } finally {
-    await release()
+    release()
   }
 }
 
@@ -467,7 +303,7 @@ async function acquireToolchain(request) {
   ].join('\0'))
   const toolchainDirectory = path.join(request.cacheRoot, 'toolchains', toolchainHash)
 
-  return withDirectoryLock(path.join(request.cacheRoot, 'locks', `toolchain-${toolchainHash}`), async () => {
+  return withFileLock(path.join(request.cacheRoot, 'locks', `toolchain-${toolchainHash}.sqlite`), async () => {
     if (await isToolchainReady(toolchainDirectory, toolchainHash, directDependencies)) {
       console.log(`Using prewarmed LikeC4 toolchain ${toolchainHash}.`)
       return { toolchainDirectory, toolchainHash }
@@ -743,15 +579,31 @@ async function writeViewerEntry(stagingDirectory, projects, generationVersion) {
   return entryPath
 }
 
+// A reusable generation must already contain the exact immutable manifest.
+async function readMatchingManifestSnapshot(outputRoot, manifestPath) {
+  const contents = await readFile(manifestPath, 'utf8')
+  const manifest = JSON.parse(contents)
+  const snapshotPath = path.join(outputRoot, manifest.generationDirectory, 'manifest.json')
+  try {
+    return await readFile(snapshotPath, 'utf8') === contents ? manifest : null
+  } catch (error) {
+    if (error.code === 'ENOENT') return null
+    throw error
+  }
+}
+
 async function generate(request, toolchain) {
   await mkdir(request.outputRoot, { recursive: true })
   const manifestPath = path.join(request.outputRoot, generatedManifestName)
 
-  return withDirectoryLock(path.join(request.outputRoot, '.build-lock'), async () => {
+  return withFileLock(path.join(request.outputRoot, '.build-lock.sqlite'), async () => {
     const inputHash = await computeInputHash(request, toolchain.toolchainHash)
     if (await currentManifestIsValid(manifestPath, request, inputHash, toolchain.toolchainHash)) {
-      console.log('LikeC4 inputs and generated assets are unchanged.')
-      return
+      const manifest = await readMatchingManifestSnapshot(request.outputRoot, manifestPath)
+      if (manifest) {
+        console.log('LikeC4 inputs and generated assets are unchanged.')
+        return manifest
+      }
     }
 
     const generationVersion = `g-${inputHash.slice(0, 32)}-${randomBytes(12).toString('hex')}`
@@ -810,11 +662,13 @@ async function generate(request, toolchain) {
         generatedUtc: new Date().toISOString(),
       }
 
+      const manifestContents = `${JSON.stringify(manifest, null, 2)}\n`
+      await writeFile(path.join(stagingDirectory, 'manifest.json'), manifestContents)
       await mkdir(path.dirname(generationRoot), { recursive: true })
       await rename(stagingDirectory, generationRoot)
       const temporaryManifestPath = path.join(request.outputRoot, `.manifest-${randomUUID()}.json`)
       try {
-        await writeFile(temporaryManifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+        await writeFile(temporaryManifestPath, manifestContents)
         await rename(temporaryManifestPath, manifestPath)
       } catch (error) {
         await rm(temporaryManifestPath, { force: true })
@@ -822,6 +676,7 @@ async function generate(request, toolchain) {
       }
 
       console.log(`Generated LikeC4 viewer ${generationVersion} for ${projects.length} project(s).`)
+      return manifest
     } catch (error) {
       await rm(stagingDirectory, { recursive: true, force: true })
       throw error
@@ -833,7 +688,10 @@ async function main() {
   const requestPath = parseRequestPath(process.argv.slice(2))
   const request = await readRequest(requestPath)
   const toolchain = await acquireToolchain(request)
-  await generate(request, toolchain)
+  const manifest = await generate(request, toolchain)
+  if (request.resultPath) {
+    await writeFile(request.resultPath, JSON.stringify({ generationDirectory: manifest.generationDirectory }))
+  }
 }
 
 // Node loads the module through its physical path, while argv can retain a directory alias such as /var.
@@ -846,12 +704,11 @@ if (invokedFile && invokedFile === await realpath(fileURLToPath(import.meta.url)
 }
 
 export {
-  acquireDirectoryLock,
+  acquireFileLock,
   computeInputHash,
   currentManifestIsValid,
   isToolchainReady,
   listWorkspaceFiles,
-  ownerIsStale,
   removeIncompleteToolchain,
   resolveNpmInvocation,
   verifyToolchainVersions,

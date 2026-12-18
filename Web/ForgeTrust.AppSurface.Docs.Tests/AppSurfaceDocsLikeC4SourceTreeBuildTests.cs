@@ -42,11 +42,14 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
                 const request = JSON.parse(readFileSync(process.argv[3], 'utf8'))
                 writeFileSync(join(request.outputRoot, 'observed-request.json'), JSON.stringify(request))
                 mkdirSync(join(request.outputRoot, 'generation'), { recursive: true })
-                writeFileSync(join(request.outputRoot, 'manifest.json'), JSON.stringify({
+                const manifest = JSON.stringify({
                   generationDirectory: 'generation',
                   packageVersion: request.packageVersion,
                   files: []
-                }))
+                })
+                writeFileSync(join(request.outputRoot, 'manifest.json'), manifest)
+                writeFileSync(join(request.outputRoot, 'generation', 'manifest.json'), manifest)
+                writeFileSync(request.resultPath, manifest)
                 """);
 
             var hostProject = TestPathUtils.PathUnder(root, "Host.csproj");
@@ -233,6 +236,7 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
         var startInfo = new ProcessStartInfo
         {
             FileName = "dotnet",
+            WorkingDirectory = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false

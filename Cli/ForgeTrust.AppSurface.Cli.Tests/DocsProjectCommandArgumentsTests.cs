@@ -130,6 +130,27 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
     }
 
     [Theory]
+    [InlineData(4294967.294, true)]
+    [InlineData(4294967.295, false)]
+    [InlineData(5000000, false)]
+    public void ValidatesProjectStartupBudgetAgainstTheTimerLimit(double seconds, bool accepted)
+    {
+        var command = CreateProjectCommand();
+        command.StartupTimeoutSeconds = seconds;
+
+        if (accepted)
+        {
+            Assert.Equal(TimeSpan.FromSeconds(seconds), command.BuildHostArgs("Production").StartupTimeout);
+        }
+        else
+        {
+            var failure = Assert.Throws<CommandException>(() => command.BuildHostArgs("Production"));
+
+            Assert.Contains("must be less than or equal to 4294967.294", failure.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
     [InlineData("relative")]
     [InlineData("//example.test/manuals")]
     [InlineData("/manuals?redirect=outside")]

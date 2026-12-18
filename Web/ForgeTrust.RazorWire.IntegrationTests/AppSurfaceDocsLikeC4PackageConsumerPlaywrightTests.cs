@@ -9,15 +9,15 @@ using Microsoft.Playwright;
 
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
-[Collection(RazorWireIntegrationCollection.Name)]
+[Collection(AppSurfaceDocsVersionSwitchIntegrationCollection.Name)]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
 {
     private const string ProofDirectoryVariable = "APPSURFACE_DOCS_LIKEC4_PROOF_DIRECTORY";
     private const string PayloadAttribute = "data-appsurfacedocs-fence-payload";
-    private readonly RazorWireMvcPlaywrightFixture _fixture;
+    private readonly AppSurfaceDocsVersionSwitchPlaywrightFixture _fixture;
 
-    public AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests(RazorWireMvcPlaywrightFixture fixture)
+    public AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests(AppSurfaceDocsVersionSwitchPlaywrightFixture fixture)
     {
         _fixture = fixture;
     }

@@ -1021,10 +1021,12 @@ internal abstract class AppSurfaceDocsRepositoryCommand
             throw new CommandException("The --startup-timeout-seconds value must be a finite number greater than or equal to 0.");
         }
 
-        if (startupTimeoutSeconds > TimeSpan.MaxValue.TotalSeconds)
+        // CancelAfter and Task.Delay use the same maximum finite delay.
+        const double maxTimerSeconds = (uint.MaxValue - 1) / 1000d;
+        if (startupTimeoutSeconds > maxTimerSeconds)
         {
             throw new CommandException(
-                $"The --startup-timeout-seconds value must be less than or equal to {TimeSpan.MaxValue.TotalSeconds.ToString(CultureInfo.InvariantCulture)}.");
+                $"The --startup-timeout-seconds value must be less than or equal to {maxTimerSeconds.ToString(CultureInfo.InvariantCulture)}.");
         }
 
         return startupTimeoutSeconds == 0

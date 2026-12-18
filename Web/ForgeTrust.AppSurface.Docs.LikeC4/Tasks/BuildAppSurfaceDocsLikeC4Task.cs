@@ -76,7 +76,6 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
             var cacheRoot = Path.GetFullPath(CacheRoot);
             var assetsDirectory = Path.GetFullPath(AssetsDirectory);
             var scriptPath = PathUtils.PathUnder(assetsDirectory, "scripts", "build.mjs");
-            var manifestPath = PathUtils.PathUnder(outputRoot, "manifest.json");
             var projectRoots = Projects.Select(item => new BuildProject(
                 item.ItemSpec,
                 item.GetMetadata("Name"),
@@ -85,7 +84,9 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
             Directory.CreateDirectory(outputRoot);
             var requestDirectory = PathUtils.PathUnder(outputRoot, ".requests");
             Directory.CreateDirectory(requestDirectory);
-            var requestPath = PathUtils.PathUnder(requestDirectory, $"{Guid.NewGuid():N}.json");
+            var requestId = Guid.NewGuid().ToString("N");
+            var requestPath = PathUtils.PathUnder(requestDirectory, $"{requestId}.json");
+            var resultPath = PathUtils.PathUnder(requestDirectory, $"{requestId}.result.json");
 
             try
             {
@@ -97,7 +98,8 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
                     PackageVersion,
                     Configuration,
                     TargetFramework,
-                    NpmPath);
+                    NpmPath,
+                    resultPath);
                 File.WriteAllText(
                     requestPath,
                     JsonSerializer.Serialize(request, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
@@ -162,12 +164,13 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
                     return false;
                 }
 
-                GeneratedContent = CreateGeneratedContent(outputRoot, manifestPath, PublishedManifestPath);
+                GeneratedContent = CreateGeneratedContent(outputRoot, resultPath, PublishedManifestPath);
                 return true;
             }
             finally
             {
                 File.Delete(requestPath);
+                File.Delete(resultPath);
             }
         }
         catch (OperationCanceledException) when (_cancellation.IsCancellationRequested)
@@ -187,22 +190,29 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
         }
     }
 
-    private static ITaskItem[] CreateGeneratedContent(string outputRoot, string manifestPath, string publishedManifestPath)
+    private static ITaskItem[] CreateGeneratedContent(string outputRoot, string resultPath, string publishedManifestPath)
     {
-        if (!File.Exists(manifestPath))
+        if (!File.Exists(resultPath))
         {
             throw new InvalidDataException("The LikeC4 generator completed without writing its manifest.");
         }
 
-        using var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
-        var manifest = document.RootElement;
-        var generationDirectory = manifest.GetProperty("generationDirectory").GetString();
+        using var result = JsonDocument.Parse(File.ReadAllText(resultPath));
+        var generationDirectory = result.RootElement.GetProperty("generationDirectory").GetString();
         if (string.IsNullOrWhiteSpace(generationDirectory))
         {
             throw new InvalidDataException("The LikeC4 manifest has no generation directory.");
         }
 
         var generationRoot = PathUtils.PathUnder(outputRoot, generationDirectory);
+        var manifestPath = PathUtils.PathUnder(generationRoot, "manifest.json");
+        using var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
+        var manifest = document.RootElement;
+        if (manifest.GetProperty("generationDirectory").GetString() != generationDirectory)
+        {
+            throw new InvalidDataException("The LikeC4 manifest snapshot does not match its generation.");
+        }
+
         var publishedManifest = PathUtils.PathUnder(outputRoot, publishedManifestPath);
         var targetRoot = Path.GetDirectoryName(publishedManifest)!;
         var output = new List<ITaskItem>
@@ -263,5 +273,6 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
         string PackageVersion,
         string Configuration,
         string TargetFramework,
-        string NpmPath);
+        string NpmPath,
+        string ResultPath);
 }

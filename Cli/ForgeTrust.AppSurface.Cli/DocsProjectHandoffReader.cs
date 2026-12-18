@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Docs;
 using ForgeTrust.AppSurface.Docs.Models;
@@ -36,18 +35,14 @@ internal static class AppSurfaceDocsProjectHandoffReader
     /// <param name="expectedMode">The preview or export operation requested from the host.</param>
     /// <param name="selectedInstance">The requested Docs instance, or <see langword="null"/> for the default instance.</param>
     /// <param name="strictHarvest">Whether blocking fence diagnostics make an export ineligible.</param>
-    /// <param name="startupTimeout">The startup budget, or <see langword="null"/> to disable the deadline.</param>
-    /// <param name="cancellationToken">Cancellation observed while waiting for and reading the file.</param>
-    /// <param name="startupClock">A clock started before launching the host, when launch shares the startup budget.</param>
+    /// <param name="cancellationToken">The caller's startup token, observed while waiting for and validating the file.</param>
     /// <returns>The Docs root and, for an eligible export, the validated snapshot data.</returns>
     internal static async Task<AppSurfaceDocsProjectHandoff> ReadAsync(
         IAppSurfaceDocsProjectHostProcess process,
         string expectedMode,
         string? selectedInstance,
         bool strictHarvest,
-        TimeSpan? startupTimeout,
-        CancellationToken cancellationToken,
-        Stopwatch? startupClock = null)
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(process);
         var path = process.HandoffPath;
@@ -56,70 +51,37 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project launcher did not provide a private handoff path.");
         }
 
-        var stopwatch = startupClock ?? Stopwatch.StartNew();
-        cancellationToken.ThrowIfCancellationRequested();
-        using var startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (startupTimeout is { } timeout)
+        while (true)
         {
-            var remaining = timeout - stopwatch.Elapsed;
-            if (remaining <= TimeSpan.Zero)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (File.Exists(path))
             {
-                throw CreateStartupTimeoutException();
-            }
-
-            startupCancellation.CancelAfter(remaining);
-        }
-
-        try
-        {
-            while (true)
-            {
-                startupCancellation.Token.ThrowIfCancellationRequested();
-                if (File.Exists(path))
-                {
-                    var handoff = await ReadAndValidateAsync(
-                        path,
-                        expectedMode,
-                        process.RunId,
-                        selectedInstance ?? "default",
-                        strictHarvest,
-                        startupCancellation.Token);
-
-                    startupCancellation.Token.ThrowIfCancellationRequested();
-                    if (startupTimeout is { } budget && stopwatch.Elapsed >= budget)
-                    {
-                        throw CreateStartupTimeoutException();
-                    }
-
-                    if (process.HasExited)
-                    {
-                        throw new InvalidOperationException("The consuming project exited before its private Docs handoff was accepted.");
-                    }
-
-                    startupCancellation.Token.ThrowIfCancellationRequested();
-                    return handoff;
-                }
-
+                var handoff = await ReadAndValidateAsync(
+                    path,
+                    expectedMode,
+                    process.RunId,
+                    selectedInstance ?? "default",
+                    strictHarvest,
+                    cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (process.HasExited)
                 {
-                    throw new InvalidOperationException(
-                        "The consuming project exited before it wrote the private Docs handoff. "
-                        + "Register services.AddAppSurfaceDocsProjectExportHandoff() after configuring AppSurface Docs.");
+                    throw new InvalidOperationException("The consuming project exited before its private Docs handoff was accepted.");
                 }
 
-                await Task.Delay(TimeSpan.FromMilliseconds(50), startupCancellation.Token);
+                return handoff;
             }
-        }
-        catch (OperationCanceledException) when (startupCancellation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            throw CreateStartupTimeoutException();
+
+            if (process.HasExited)
+            {
+                throw new InvalidOperationException(
+                    "The consuming project exited before it wrote the private Docs handoff. "
+                    + "Register services.AddAppSurfaceDocsProjectExportHandoff() after configuring AppSurface Docs.");
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken);
         }
     }
-
-    private static TimeoutException CreateStartupTimeoutException() =>
-        new("The consuming project did not produce its private Docs handoff within the startup budget. "
-            + "Verify that the consuming host registers services.AddAppSurfaceDocsProjectExportHandoff() "
-            + "after configuring AppSurface Docs, and check its startup diagnostics.");
 
     private static async Task<AppSurfaceDocsProjectHandoff> ReadAndValidateAsync(
         string path,
@@ -282,7 +244,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
         var routeManifest = CreateRouteManifest(document.Routes, document.Diagnostics);
         try
         {
-            _ = AppSurfaceDocsFrozenRouteManifest.SerializeForExport(routeManifest);
+            AppSurfaceDocsFrozenRouteManifest.ValidateForExport(routeManifest);
         }
         catch (InvalidOperationException exception)
         {

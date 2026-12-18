@@ -314,7 +314,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
     {
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             AppSurfaceDocsProjectHandoffReader.ReadAsync(
-                new HostProcess(string.Empty), "preview", null, false, null, CancellationToken.None));
+                new HostProcess(string.Empty), "preview", null, false, CancellationToken.None));
 
         Assert.Contains("private handoff path", failure.Message, StringComparison.OrdinalIgnoreCase);
     }
@@ -358,25 +358,27 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         var process = new HostProcess(HandoffPath) { HasExited = true };
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            AppSurfaceDocsProjectHandoffReader.ReadAsync(process, "export", null, true, null, CancellationToken.None));
+            AppSurfaceDocsProjectHandoffReader.ReadAsync(process, "export", null, true, CancellationToken.None));
 
         Assert.Contains("exited", failure.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public async Task StopsOnTheProjectDeadlineOrExternalCancellation()
+    public async Task StopsOnCancellationWhileAwaitingAReceipt()
     {
-        await Assert.ThrowsAsync<TimeoutException>(() =>
-            AppSurfaceDocsProjectHandoffReader.ReadAsync(
-                new HostProcess(HandoffPath), "export", null, true, TimeSpan.Zero, CancellationToken.None));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            AppSurfaceDocsProjectHandoffReader.ReadAsync(
-                new HostProcess(HandoffPath), "export", null, true, null, new CancellationToken(true)));
+        using var cancellation = new CancellationTokenSource();
+        var read = AppSurfaceDocsProjectHandoffReader.ReadAsync(
+            new HostProcess(HandoffPath), "export", null, true, cancellation.Token);
+
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
     }
 
     private Task<AppSurfaceDocsProjectHandoff> ReadAsync(string mode = "export", string? instance = null, bool strict = false) =>
         AppSurfaceDocsProjectHandoffReader.ReadAsync(
-            new HostProcess(HandoffPath), mode, instance, strict, TimeSpan.FromSeconds(10), CancellationToken.None);
+            new HostProcess(HandoffPath), mode, instance, strict, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
 
     private Task WriteAsync(AppSurfaceDocsProjectHandoffDocument document) =>
         File.WriteAllTextAsync(HandoffPath, JsonSerializer.Serialize(document, HandoffJson));

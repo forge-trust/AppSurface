@@ -668,7 +668,8 @@ internal static class ReleaseDocsStaticConceptPublication
         {
             var content = refresh.GetAttribute("content") ?? string.Empty;
             var position = content.IndexOf("url=", StringComparison.OrdinalIgnoreCase);
-            if (position >= 0) refresh.SetAttribute("content", content[..(position + 4)] + Rebase(content[(position + 4)..].Trim(), mount));
+            if (position >= 0)
+                refresh.SetAttribute("content", content[..(position + 4)] + DocHtmlRefreshUrl.Rewrite(content[(position + 4)..], url => Rebase(url, mount)));
         }
 
         var filePins = release.FilePins!;

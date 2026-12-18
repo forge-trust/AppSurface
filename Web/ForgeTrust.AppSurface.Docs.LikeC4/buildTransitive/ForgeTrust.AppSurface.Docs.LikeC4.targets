@@ -51,9 +51,11 @@
                      and '$(DesignTimeBuild)' != 'true'
                      and '@(AppSurfaceDocsLikeC4Project)' != ''
                      and '$(_AppSurfaceDocsLikeC4PackageRoot)' == ''">
+    <!-- The host may have been restored without its project references. The task project
+         restores its own assets before building. -->
     <MSBuild Projects="@(_AppSurfaceDocsLikeC4ProjectReference)"
              Targets="BuildAppSurfaceDocsLikeC4TaskFiles"
-             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.SetConfiguration);%(_AppSurfaceDocsLikeC4ProjectReference.SetPlatform);%(_AppSurfaceDocsLikeC4ProjectReference.SetTargetFramework)"
+             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.SetConfiguration);%(_AppSurfaceDocsLikeC4ProjectReference.SetPlatform);%(_AppSurfaceDocsLikeC4ProjectReference.SetTargetFramework);SkipResolvePackageAssets=true"
              RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
       <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4BuiltTaskFiles" />
     </MSBuild>

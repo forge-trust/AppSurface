@@ -430,6 +430,27 @@ public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
         Assert.Contains("\"path\":\"/foo/bar/next/search\"", rewritten);
     }
 
+    [Theory]
+    [InlineData("/docs/guide.html?x=1#top", "/product/docs/v/1.2.3/docs/guide.html?x=1#top")]
+    [InlineData("'/docs/guide.html?x=1#top'", "'/product/docs/v/1.2.3/docs/guide.html?x=1#top'")]
+    [InlineData("\"/docs/guide.html?x=1#top\"", "\"/product/docs/v/1.2.3/docs/guide.html?x=1#top\"")]
+    [InlineData("'https://example.com/guide'", "'https://example.com/guide'")]
+    [InlineData("relative.html", "relative.html")]
+    public void RewriteHtml_ShouldRebaseQuotedAndUnquotedExportRootRefreshUrls(string target, string expected)
+    {
+        var encodedTarget = System.Net.WebUtility.HtmlEncode(target);
+        var html = $"""<html><head><meta http-equiv="refresh" content="0; URL={encodedTarget}"></head></html>""";
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs/v/1.2.3",
+            requestPathBase: "/product",
+            htmlUsesExportRootUrls: true);
+
+        var document = new AngleSharp.Html.Parser.HtmlParser().ParseDocument(rewritten);
+        Assert.Equal("0;url=" + expected, document.QuerySelector("meta")?.GetAttribute("content"));
+    }
+
     [Fact]
     public void RewriteHtml_ShouldBeNoOp_ForDocsBase()
     {

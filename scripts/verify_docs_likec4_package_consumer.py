@@ -101,6 +101,12 @@ def _verify_generated_root(
         if not asset_path.is_file():
             raise SystemExit(f"The LikeC4 manifest references a missing generated file: {asset_path}")
         content = asset_path.read_bytes()
+        expected_size = entry.get("size")
+        expected_sha256 = entry.get("sha256")
+        if type(expected_size) is not int or expected_size < 0 or len(content) != expected_size:
+            raise SystemExit(f"The LikeC4 generated file size does not match its manifest: {asset_path}")
+        if not isinstance(expected_sha256, str) or hashlib.sha256(content).hexdigest() != expected_sha256:
+            raise SystemExit(f"The LikeC4 generated file SHA-256 does not match its manifest: {asset_path}")
         digest.update(relative.encode("utf-8"))
         digest.update(content)
         if asset_path.suffix.lower() in {".js", ".mjs"} and content:
