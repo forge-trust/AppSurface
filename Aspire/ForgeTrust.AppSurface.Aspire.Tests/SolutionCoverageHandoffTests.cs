@@ -110,6 +110,7 @@ public sealed class SolutionCoverageHandoffTests
         var exception = await Assert.ThrowsAsync<InvalidDataException>(() => SolutionCoverageHandoff.ImportAsync(
             collection, fixture.Destination, fixture.Identity, fixture.Run, CancellationToken.None));
 
+        Assert.Equal("Coverage collection input is missing.", exception.Message);
         Assert.IsAssignableFrom<IOException>(exception.InnerException);
         if (missing is "collection" or "coverage" or "collection-receipt.json")
             Assert.False(Directory.Exists(fixture.Destination));
@@ -203,7 +204,8 @@ public sealed class SolutionCoverageHandoffTests
         if (kind == "file") File.CreateSymbolicLink(Path.Join(fixture.Coverage, "linked.log"), Path.Join(fixture.Coverage, "timings.json"));
         else Directory.CreateSymbolicLink(Path.Join(fixture.Coverage, "linked-directory"), Path.Join(fixture.Coverage, "projects"));
 
-        await Assert.ThrowsAsync<InvalidDataException>(fixture.ImportAsync);
+        var error = await Assert.ThrowsAsync<InvalidDataException>(fixture.ImportAsync);
+        Assert.Equal("Coverage collection paths cannot contain links.", error.Message);
     }
 
     [Theory]

@@ -205,7 +205,8 @@ public sealed class PathPolicyCompilerContextTests
         var settings = new PathPolicyProjectSettings(docsOverlayPath: TestPathUtils.PathUnder(scratch.Root, "Docs.targets"));
 
         var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
-            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None, projectSettings: settings));
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            options: new PathPolicyCompilationOptions(ProjectSettings: settings)));
 
         Assert.Equal(project, context.Owner.EntryPath);
         Assert.Equal("DocsConsumer", GetDeclaredTypeName(context));
@@ -412,8 +413,10 @@ public sealed class PathPolicyCompilerContextTests
             preparations++;
             return Task.FromResult(inputs);
         });
+        var progress = new List<string>();
         var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [source],
-            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None, projectSettings: settings));
+            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None,
+            options: new PathPolicyCompilationOptions(ProjectSettings: settings, ReportProgress: progress.Add)));
 
         Assert.Equal(source, context.Path);
         Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
@@ -422,6 +425,8 @@ public sealed class PathPolicyCompilerContextTests
                 context.Model.Compilation.GetTypeByMetadataName(typeName)).ContainingAssembly.Name);
         Assert.Equal(project, context.Owner.EntryPath);
         Assert.Equal(1, preparations);
+        Assert.Contains("checking fixture and fallback source ownership", progress);
+        Assert.Contains("captured project context 1", progress);
         Assert.Equal(authoredLock, File.ReadAllText(TestPathUtils.PathUnder(snapshot, lockFile.Split('/'))));
         Assert.True(File.Exists(TestPathUtils.PathUnder(packageInputs, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json")));
     }
@@ -648,11 +653,12 @@ public sealed class PathPolicyCompilerContextTests
         var expanded = new[] { "Scripts/Removed.cs", "Projects/Removed.csproj" };
 
         await Assert.ThrowsAsync<DirectoryNotFoundException>(() =>
-            PathPolicyCompilation.LoadAsync(snapshot, [], dotnet, compilerScratch, CancellationToken.None, expanded));
+            PathPolicyCompilation.LoadAsync(snapshot, [], dotnet, compilerScratch, CancellationToken.None,
+                options: new PathPolicyCompilationOptions(ExpandOwners: expanded)));
         Directory.CreateDirectory(snapshot);
 
         var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [], dotnet, compilerScratch,
-            CancellationToken.None, expanded);
+            CancellationToken.None, options: new PathPolicyCompilationOptions(ExpandOwners: expanded));
 
         Assert.Empty(contexts);
     }
@@ -703,7 +709,8 @@ public sealed class PathPolicyCompilerContextTests
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(), compilerScratch,
-                CancellationToken.None, expandOwners: [script]));
+                CancellationToken.None,
+                options: new PathPolicyCompilationOptions(ExpandOwners: [script])));
 
         Assert.Contains($"{stage} failed for 'Scripts/Broken.cs'", error.Message, StringComparison.Ordinal);
         Assert.Contains(diagnostic, error.Message, StringComparison.OrdinalIgnoreCase);
@@ -812,7 +819,8 @@ public sealed class PathPolicyCompilerContextTests
         WriteFile(snapshot, source, "public sealed class LateCompilerInput { }");
 
         var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
-            compilerScratch, CancellationToken.None, expandOwners: [project]);
+            compilerScratch, CancellationToken.None,
+            options: new PathPolicyCompilationOptions(ExpandOwners: [project]));
 
         var context = Assert.Single(contexts);
         Assert.Equal(source, context.Path);
@@ -906,7 +914,8 @@ public sealed class PathPolicyCompilerContextTests
 
         var expandedOwners = new[] { "Contracts/Contracts.csproj", "Consumer/Consumer.csproj" };
         var contexts = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
-            compilerScratch, CancellationToken.None, expandOwners: expandedOwners);
+            compilerScratch, CancellationToken.None,
+            options: new PathPolicyCompilationOptions(ExpandOwners: expandedOwners));
 
         var contractContexts = contexts.Where(context => context.Path == "Contracts/SharedContract.cs").ToArray();
         Assert.Equal(2, contractContexts.Length);
@@ -920,13 +929,18 @@ public sealed class PathPolicyCompilerContextTests
 
         var logs = TestPathUtils.PathUnder(compilerScratch, "path-policy-logs");
         Directory.Delete(logs, recursive: true);
+        var progress = new List<string>();
         var warmedContexts = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
-            compilerScratch, CancellationToken.None, expandOwners: expandedOwners);
+            compilerScratch, CancellationToken.None,
+            options: new PathPolicyCompilationOptions(
+                ExpandOwners: expandedOwners,
+                ReportProgress: progress.Add));
 
         Assert.Equal(contexts.Select(context => (context.Path, context.Owner)),
             warmedContexts.Select(context => (context.Path, context.Owner)));
         Assert.True(File.Exists(TestPathUtils.PathUnder(snapshot, "Consumer", "packages.lock.json")));
         Assert.NotEmpty(Directory.EnumerateFiles(logs, "*-capture.log"));
+        Assert.Contains("retrying compiler capture with incremental outputs disabled", progress);
     }
 
     [Fact]
@@ -1069,7 +1083,9 @@ public sealed class PathPolicyCompilerContextTests
         Assert.True(File.Exists(TestPathUtils.PathUnder(snapshot, "Scripts", "packages.lock.json")));
 
         var expanded = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
-            compilerScratch, CancellationToken.None, expandOwners: ["Scripts/App.cs", "Reference/Reference.csproj"]);
+            compilerScratch, CancellationToken.None,
+            options: new PathPolicyCompilationOptions(
+                ExpandOwners: ["Scripts/App.cs", "Reference/Reference.csproj"]));
 
         Assert.Equal(
             ["Reference/ReferenceValue.cs", "Scripts/App.cs", "Scripts/Included/ExplicitSource.cs", "Scripts/Included/Nested/Deeper/GlobbedSource.cs"],
@@ -1207,7 +1223,7 @@ public sealed class PathPolicyCompilerContextTests
         }
 
         var expanded = await PathPolicyCompilation.LoadAsync(snapshot, [], TestDotnetHost.ResolveExisting(),
-            compilerScratch, CancellationToken.None, expandOwners: [project]);
+            compilerScratch, CancellationToken.None, options: new PathPolicyCompilationOptions(ExpandOwners: [project]));
         Assert.Equal(new[] { seedReceipt, lifecycleSource, renamedProbeSource }.Order(StringComparer.Ordinal),
             expanded.Select(context => context.Path));
         Assert.All(expanded, context => Assert.True(context.ExpandedOwner));
@@ -1243,7 +1259,7 @@ public sealed class PathPolicyCompilerContextTests
         WriteFile(scratch.Snapshot, declared, "internal sealed class Declared { }");
 
         var contexts = await PathPolicyCompilation.LoadAsync(scratch.Snapshot, [], TestDotnetHost.ResolveExisting(),
-            scratch.Compiler, CancellationToken.None, expandOwners: [project]);
+            scratch.Compiler, CancellationToken.None, options: new PathPolicyCompilationOptions(ExpandOwners: [project]));
 
         Assert.Equal([primary, declared, mapped, mappedSibling], contexts.Select(context => context.Path));
         Assert.All(contexts, context => Assert.True(context.ExpandedOwner));

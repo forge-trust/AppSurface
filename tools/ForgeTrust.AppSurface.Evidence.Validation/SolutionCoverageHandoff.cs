@@ -101,10 +101,10 @@ internal static class SolutionCoverageHandoff
     {
         identity.Validate();
         run.RequireComplete();
-        var input = PathUtils.PathUnder(collection, "coverage");
-        ValidationFilePaths.RequireUnlinked(input);
-        var receiptPath = PathUtils.PathUnder(input, ReceiptName);
-        ValidationFilePaths.RequireUnlinked(receiptPath);
+        var input = Path.Join(Path.GetFullPath(collection), "coverage");
+        CoveragePaths.RejectCollectionLinks(input);
+        var receiptPath = Path.Join(input, ReceiptName);
+        CoveragePaths.RejectCollectionLinks(receiptPath);
         if (Directory.Exists(receiptPath))
             throw new InvalidDataException("Coverage collection receipt must be a file.");
         var receiptBytes = ValidationProof.ReadBoundedFile(receiptPath, MaximumReceiptBytes, cancellationToken);
@@ -135,9 +135,7 @@ internal static class SolutionCoverageHandoff
             KeycloakCompilerSymbolHandoff.RequireAbsent(input);
         var destination = Path.GetFullPath(coverage);
         // Reject case aliases conservatively even on case-sensitive hosts; artifact output never needs them.
-        if (destination.Equals(input, StringComparison.OrdinalIgnoreCase)
-            || destination.StartsWith(input + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-            || input.StartsWith(destination + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+        if (CoveragePaths.Overlap(input, destination, StringComparison.OrdinalIgnoreCase)
             || (Directory.Exists(destination) && Directory.EnumerateFileSystemEntries(destination).Any()))
             throw new InvalidDataException("Coverage collection requires disjoint fresh output.");
         CopyDirectory(input, destination, cancellationToken,
@@ -157,13 +155,13 @@ internal static class SolutionCoverageHandoff
     private static void CopyDirectory(string source, string destination, CancellationToken cancellationToken,
         string[]? excludedNames = null)
     {
-        ValidationFilePaths.RequireUnlinked(source);
+        CoveragePaths.RejectCollectionLinks(source);
         Directory.CreateDirectory(destination);
-        ValidationFilePaths.RequireUnlinked(destination);
+        CoveragePaths.RejectCollectionLinks(destination);
         foreach (var entry in Directory.EnumerateFileSystemEntries(source))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ValidationFilePaths.RequireUnlinked(entry);
+            CoveragePaths.RejectCollectionLinks(entry);
             if (excludedNames?.Contains(Path.GetFileName(entry), StringComparer.OrdinalIgnoreCase) == true)
                 continue;
             // Preserve native names returned by the directory enumeration.
@@ -175,7 +173,7 @@ internal static class SolutionCoverageHandoff
 
     private static async Task<string> DigestAsync(string path, CancellationToken cancellationToken)
     {
-        ValidationFilePaths.RequireUnlinked(path);
+        CoveragePaths.RejectCollectionLinks(path);
         if (Directory.Exists(path))
             throw new InvalidDataException("Coverage collection input must be a file.");
         await using var input = File.OpenRead(path);

@@ -50,7 +50,7 @@ internal static class KeycloakCompilerSymbolHandoff
     private static async Task<Dictionary<string, CompilerSymbolSnapshot>> ReadCompilerSymbolsAsync(
         string directory, CancellationToken token, bool requireExactInventory = true)
     {
-        ValidationFilePaths.RequireUnlinked(directory);
+        CoveragePaths.RejectCollectionLinks(directory);
         if (requireExactInventory)
         {
             var entries = Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName).ToArray();
@@ -64,7 +64,7 @@ internal static class KeycloakCompilerSymbolHandoff
         {
             token.ThrowIfCancellationRequested();
             var path = PathUtils.PathUnder(directory, name);
-            ValidationFilePaths.RequireUnlinked(path);
+            CoveragePaths.RejectCollectionLinks(path);
             if (Directory.Exists(path))
                 throw new InvalidDataException("Coverage collection input must be a file.");
             await using var input = File.OpenRead(path);
@@ -109,7 +109,7 @@ internal static class KeycloakCompilerSymbolHandoff
         if (Path.Exists(directory))
             throw new InvalidDataException("Primary compiler-symbol output must be fresh.");
         Directory.CreateDirectory(directory);
-        ValidationFilePaths.RequireUnlinked(directory);
+        CoveragePaths.RejectCollectionLinks(directory);
         foreach (var (name, snapshot) in snapshots)
         {
             token.ThrowIfCancellationRequested();

@@ -49,6 +49,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["collect-coverage --output"] = "{root}",
         ["collect-coverage --dotnet"] = "{missing}",
         ["collect-coverage --coverage-cli"] = "{missing}",
+        ["collect-coverage --observation-coverage-directory"] = "{missing}",
         ["collect-coverage --evidence-attempt"] = "0",
         ["collect-coverage --coverage-schedule-timings"] = AnyNonblank,
         ["collect-coverage --include-keycloak-native"] = "false",
