@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Observation.Qualification;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.Win32.SafeHandles;
 
@@ -221,12 +222,13 @@ public sealed class EvidenceLinuxArtifactRootTests
         void AssertDirectoryOwnership()
         {
             // Other tests can open files concurrently. Match only directories unique to this allocation.
-            var targets = new DirectoryInfo("/proc/self/fd").EnumerateFileSystemInfos()
-                .Select(entry => entry.LinkTarget)
-                .Where(target => target == slot || target == first || target == second);
+            var targets = OpenDescriptorTargets().Where(target => target == slot || target == first || target == second);
             Assert.Equal(slot, Assert.Single(targets));
         }
     }
+
+    private static IEnumerable<string?> OpenDescriptorTargets() =>
+        new DirectoryInfo("/proc/self/fd").EnumerateFileSystemInfos().Select(entry => entry.LinkTarget);
 
     [LinuxX64ArtifactFact]
     public async Task FailedExclusiveWriteKeepsItsQuotaReservationAndPreCreationRejectionDoesNotAddMore()
@@ -324,8 +326,7 @@ public sealed class EvidenceLinuxArtifactRootTests
         using var parent = new ParentDirectory();
         var slot = TestPathUtils.PathUnder(parent.ParentPath, LinuxWorkspaceLayout.ArtifactSlot);
         // N05: seed a policy-compatible directory independently of the allocator.
-        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
-        Directory.CreateDirectory(slot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        CreatePrivateDirectory(slot);
 
         await AssertSlotCollisionPreservesDirectoryAsync(parent, slot);
     }
@@ -605,25 +606,127 @@ public sealed class EvidenceLinuxArtifactRootTests
     }
 
     [LinuxX64ArtifactFact]
-    public async Task AllocationRequiresTheSelectedParentIdentityBeforeCreatingTheSlot()
+    public async Task ReplacingTheSelectedParentRejectsAllocationAndBlocksTheRetainedRoot()
     {
-        using var parent = new ParentDirectory();
-        using var other = new ParentDirectory();
+        using var workspace = new ParentDirectory();
+        var selected = TestPathUtils.PathUnder(workspace.ParentPath, "selected");
+        var original = TestPathUtils.PathUnder(workspace.ParentPath, "original");
+        CreatePrivateDirectory(selected);
+        var identity = EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(selected);
+        const string slot = LinuxWorkspaceLayout.ArtifactSlot;
+        await using var root = EvidenceLinuxArtifactRoot.Allocate(selected, identity, slot, identity.Uid, identity.Gid);
+        const string fileName = "retained.bin";
+        byte[] contents = [7, 1, 9];
+        await root.WriteAsync(fileName, contents, CancellationToken.None);
+
+        Directory.Move(selected, original);
+        CreatePrivateDirectory(selected);
         var operation = EvidenceLinuxArtifactAllocationOperation.None;
 
         await Assert.ThrowsAsync<IOException>(async () =>
         {
             await using var unexpected = EvidenceLinuxArtifactRoot.Allocate(
-                parent.ParentPath, other.Identity, "artifacts", parent.Identity.Uid, parent.Identity.Gid,
-                out operation);
+                selected, identity, slot, identity.Uid, identity.Gid, out operation);
         });
-
         Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CheckParentIdentity, operation);
-        Assert.Empty(Directory.EnumerateFileSystemEntries(parent.ParentPath));
-        await using var root = parent.Allocate("artifacts");
-        Assert.Equal(root.Identity, EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(
-            TestPathUtils.PathUnder(parent.ParentPath, "artifacts")));
+
+        await AssertReplacementBlocksAccessAsync(root, fileName, contents, "Protected parent path was substituted.");
+        Assert.Empty(Directory.EnumerateFileSystemEntries(selected));
+        var retainedSlot = TestPathUtils.PathUnder(original, slot);
+        Assert.Equal(root.Identity, EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(retainedSlot));
+        Assert.Equal(TestPathUtils.PathUnder(retainedSlot, fileName),
+            Assert.Single(Directory.EnumerateFileSystemEntries(retainedSlot)));
+
+        Directory.Delete(selected);
+        Directory.Move(original, selected);
+        await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None);
     }
+
+    [LinuxX64ArtifactFact]
+    public async Task CancellationBeforeAllocationLeavesNoSlotAndRejectsFurtherWork()
+    {
+        using var parent = new ParentDirectory();
+        using var caller = new CancellationTokenSource();
+        var execution = CreateAllocationExecution(new QualificationTestSupervisor());
+        var operation = EvidenceLinuxArtifactAllocationOperation.None;
+        caller.Cancel();
+
+        var result = await execution.ExecuteAsync(EvidenceRunStage.Admission, EvidenceRunBudgetLimits.Admission,
+            _ => ValueTask.FromResult(parent.Allocate(LinuxWorkspaceLayout.ArtifactSlot, out operation)), caller.Token);
+        await using var unexpected = result.Value;
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.None, operation);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(parent.ParentPath));
+        Assert.Null(execution.TrackOwnedWork(_ => ValueTask.CompletedTask));
+        Assert.False(await execution.StopAndDisposeAsync());
+        Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+        Assert.Equal(caller.Token, Assert.IsType<OperationCanceledException>(execution.TerminalException).CancellationToken);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task CancellationAfterAllocationJoinsTheCallbackBeforeClosingTheUnpublishedSlot()
+    {
+        using var parent = new ParentDirectory();
+        using var caller = new CancellationTokenSource();
+        var supervisor = new QualificationTestSupervisor();
+        var execution = CreateAllocationExecution(supervisor);
+        var allocation = new TaskCompletionSource<EvidenceLinuxArtifactRoot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slot = TestPathUtils.PathUnder(parent.ParentPath, LinuxWorkspaceLayout.ArtifactSlot);
+        var guard = TimeSpan.FromSeconds(10);
+        var disposedAfterAllocation = false;
+        Assert.True(execution.RegisterDisposer(_ =>
+        {
+            disposedAfterAllocation = allocation.Task.IsCompletedSuccessfully;
+            return ValueTask.CompletedTask;
+        }));
+
+        EvidenceLinuxArtifactRoot? root = null;
+        var stage = execution.ExecuteAsync(EvidenceRunStage.Admission, EvidenceRunBudgetLimits.Admission, _ =>
+        {
+            root = parent.Allocate(LinuxWorkspaceLayout.ArtifactSlot);
+            caller.Cancel();
+            return new ValueTask<EvidenceLinuxArtifactRoot>(allocation.Task);
+        }, caller.Token).AsTask();
+
+        try
+        {
+            await supervisor.AdmissionClosed.WaitAsync(guard);
+            Assert.NotNull(root);
+            Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+            var cleanup = execution.StopAndDisposeAsync().AsTask();
+            Assert.False(cleanup.IsCompleted);
+            Assert.False(stage.IsCompleted);
+            await EvidenceObservationWorkerExecution.DisposeSettledWorkerOutputAsync(execution, root);
+            Assert.Contains(slot, OpenDescriptorTargets());
+
+            // Even a successful late callback must not publish the retained root.
+            allocation.SetResult(root);
+            var result = await stage.WaitAsync(guard);
+            Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, result.Outcome);
+            Assert.Null(result.Value);
+            Assert.False(await cleanup.WaitAsync(guard));
+            Assert.True(disposedAfterAllocation);
+            Assert.True(execution.OwnWorkStopped);
+            Assert.Equal(caller.Token, Assert.IsType<OperationCanceledException>(execution.TerminalException).CancellationToken);
+            await EvidenceObservationWorkerExecution.DisposeSettledWorkerOutputAsync(execution, root);
+            Assert.DoesNotContain(slot, OpenDescriptorTargets());
+            Assert.Empty(Directory.EnumerateFileSystemEntries(slot));
+        }
+        finally
+        {
+            allocation.TrySetCanceled();
+            await stage.WaitAsync(guard);
+            await execution.StopAndDisposeAsync().AsTask().WaitAsync(guard);
+            if (root is not null) await root.DisposeAsync();
+        }
+    }
+
+    private static EvidenceWorkerExecution CreateAllocationExecution(QualificationTestSupervisor supervisor) => new(
+        supervisor, TimeProvider.System, jobRemaining: TimeSpan.FromMinutes(2),
+        cleanupAllowance: TimeSpan.FromSeconds(30), stoppingAllowance: TimeSpan.FromSeconds(20),
+        fatalTermination: static message => new InvalidOperationException(message));
 
     [LinuxX64ArtifactFact]
     public async Task AllocationRejectsUnexpectedParentOwnerAndGroupBeforeSlotCreation()
@@ -684,21 +787,27 @@ public sealed class EvidenceLinuxArtifactRootTests
         var rootPath = TestPathUtils.PathUnder(parent.ParentPath, "artifacts");
         var renamedRootPath = TestPathUtils.PathUnder(parent.ParentPath, "original-root");
         Directory.Move(rootPath, renamedRootPath);
-        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
-        Directory.CreateDirectory(rootPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        CreatePrivateDirectory(rootPath);
 
-        var writeError = await Assert.ThrowsAsync<IOException>(async () =>
-            await root.WriteAsync("new.bin", contents, CancellationToken.None));
-        var verifyError = await Assert.ThrowsAsync<IOException>(async () =>
-            await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None));
-
-        Assert.Equal("Artifact root name was replaced or unlinked.", writeError.Message);
-        Assert.Equal(writeError.Message, verifyError.Message);
+        await AssertReplacementBlocksAccessAsync(root, fileName, contents, "Artifact root name was replaced or unlinked.");
         Assert.Empty(Directory.EnumerateFileSystemEntries(rootPath));
         Assert.Equal(contents, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(renamedRootPath, fileName)));
         Directory.Delete(rootPath);
         Directory.Move(renamedRootPath, rootPath);
         await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None);
+    }
+
+    private static async Task AssertReplacementBlocksAccessAsync(
+        EvidenceLinuxArtifactRoot root, string fileName, byte[] contents, string expectedError)
+    {
+        var writeError = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.WriteAsync("new.bin", contents, CancellationToken.None));
+        var verifyError = await Assert.ThrowsAsync<IOException>(async () =>
+            await root.VerifyAsync(fileName, contents.Length, Digest(contents), CancellationToken.None));
+
+        Assert.Equal(expectedError, writeError.Message);
+        Assert.Equal(expectedError, verifyError.Message);
+        Assert.Equal(contents.Length, root.ReservedBytes);
     }
 
     [LinuxX64ArtifactFact]
@@ -818,6 +927,12 @@ public sealed class EvidenceLinuxArtifactRootTests
             FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, bufferSize: 4096, FileOptions.DeleteOnClose);
 
     private static uint DifferentId(uint value) => value == uint.MaxValue ? value - 1 : value + 1;
+
+    private static void CreatePrivateDirectory(string path)
+    {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+        Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
 
     private static UnixFileMode GetUnixFileMode(string path)
     {
