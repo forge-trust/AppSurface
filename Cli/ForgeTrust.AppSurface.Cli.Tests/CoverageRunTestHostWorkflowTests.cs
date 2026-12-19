@@ -659,10 +659,13 @@ public sealed class CoverageRunTestHostWorkflowTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ResourceQueue_RejectsSharedProjectOutputsBeforeOverwriteOrLaunch(bool afterBuild)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ResourceQueue_RejectsSharedProjectOutputsBeforeOverwriteOrLaunch(bool afterBuild, bool alias)
     {
+        if (alias && OperatingSystem.IsWindows()) return; // Creating symlinks can require elevated privileges.
         using var fixture = Fixture.Create("");
         using var console = new FakeInMemoryConsole();
         var other = TestPathUtils.PathUnder(fixture.Root, "Other.Tests.csproj");
@@ -670,9 +673,16 @@ public sealed class CoverageRunTestHostWorkflowTests
         var runner = fixture.ResourceRunner();
         var distinctTarget = runner.SelectTarget!;
         runner.ResourceItems = [];
-        runner.SelectTarget = path => afterBuild && !runner.Commands.Any(command => command[0] == "build")
+        var sharedTarget = runner.TargetPath;
+        if (alias)
+        {
+            var link = TestPathUtils.PathUnder(fixture.Root, "linked-bin");
+            Directory.CreateSymbolicLink(link, TestPathUtils.PathUnder(fixture.Root, "tests", "Sample.Tests", "bin"));
+            sharedTarget = TestPathUtils.PathUnder(link, "Debug", "net10.0", "Sample.Tests.dll");
+        }
+        runner.SelectTarget = path => path == fixture.Project || (afterBuild && !runner.Commands.Any(command => command[0] == "build"))
             ? distinctTarget(path)
-            : runner.TargetPath;
+            : sharedTarget;
         var error = await Assert.ThrowsAsync<CoverageExecutionException>(() => fixture.Workflow(runner).RunAsync(fixture.Request() with
         {
             TestProjects = [fixture.Project, other],

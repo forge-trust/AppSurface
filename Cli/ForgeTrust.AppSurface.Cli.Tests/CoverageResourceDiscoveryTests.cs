@@ -423,6 +423,32 @@ public sealed class CoverageResourceDiscoveryTests
         AssertSet(requirements.Hosts["default"], "custom", "postgres");
     }
 
+    [Theory]
+    [InlineData("NUnit.Framework", "Test")]
+    [InlineData("Microsoft.VisualStudio.TestTools.UnitTesting", "TestMethod")]
+    public void Resolve_MixedDiscoveryRecognizesInheritedAdapterAttributes(string adapter, string attribute)
+    {
+        using var fixture = new FixtureDirectory();
+        var target = fixture.Compile("Mixed.dll", $$"""
+            namespace {{adapter}}
+            {
+                public class {{attribute}}Attribute : System.Attribute { }
+            }
+            public class CheckAttribute : {{adapter}}.{{attribute}}Attribute { }
+            public sealed class SlowAttribute : CheckAttribute { }
+            public sealed class Tests
+            {
+                [Xunit.Fact] public void Known() { }
+                [Slow, Xunit.Trait("TestResource", "custom")] public void Other() { }
+            }
+            """);
+        var requirements = Resolve(target, ["db"], [("postgres", "db")]);
+        Assert.Equal("unknown discovery", requirements.FallbackReason);
+        AssertSet(requirements.Discovery, "custom", "postgres");
+        AssertSet(requirements.Hosts["default"], "custom", "postgres");
+        AssertSet(requirements.Hosts["db"], "custom", "postgres");
+    }
+
     [Fact]
     public void Resolve_UsesConservativeUnionForUnknownDiscovery()
     {

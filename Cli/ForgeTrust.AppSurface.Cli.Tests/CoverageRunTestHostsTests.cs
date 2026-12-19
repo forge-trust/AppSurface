@@ -10,6 +10,8 @@ public sealed class CoverageRunTestHostsTests
     public void ParseNames_KeepsDeclaredOrderAndIgnoresWhiteSpaceAndEmptyEntries()
     {
         Assert.Equal(["alpha", "b.c_d-9"], CoverageRunTestHosts.ParseNames(" alpha ;\n  b.c_d-9;; "));
+        Assert.Equal(["CONfig", "com10", "Auxiliary", ".db", "LPT9-test"],
+            CoverageRunTestHosts.ParseNames("CONfig;com10;Auxiliary;.db;LPT9-test"));
         Assert.Empty(CoverageRunTestHosts.ParseNames(null));
         Assert.Empty(CoverageRunTestHosts.ParseNames(" ; "));
     }
@@ -17,6 +19,13 @@ public sealed class CoverageRunTestHostsTests
     [Theory]
     [InlineData(".", "cannot be")]
     [InlineData("a;..", "cannot be")]
+    [InlineData("db;db.", "cannot be")]
+    [InlineData("CON", "cannot be")]
+    [InlineData("nUl.output", "cannot be")]
+    [InlineData("Lpt1", "cannot be")]
+    [InlineData("COM9.log", "cannot be")]
+    [InlineData("aux", "cannot be")]
+    [InlineData("PRN", "cannot be")]
     [InlineData("a;b/c", "TestHosts name 'b/c' must be")]
     [InlineData("a;Default", "TestHosts must not list 'default'")]
     [InlineData("a;b;A", "TestHosts lists 'A' more than once")]
@@ -42,6 +51,12 @@ public sealed class CoverageRunTestHostsTests
     [InlineData("a/b")]
     [InlineData(".")]
     [InlineData("..")]
+    [InlineData("db.")]
+    [InlineData("con")]
+    [InlineData("PRN.txt")]
+    [InlineData("COM1")]
+    [InlineData("LPT9.tmp")]
+    [InlineData("CONfig;com10;Auxiliary;.db;LPT9-test")]
     [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
     [InlineData("")]
     public void ParseNames_AcceptsExactlyTheListsTheHostContractAccepts(string value)

@@ -107,7 +107,16 @@ internal sealed partial class CoverageRunWorkflow
     private static void CheckResourceOutput(Dictionary<string, string> directories, string target, string project)
     {
         if (!Path.IsPathFullyQualified(target)) return;
-        var directory = Path.GetDirectoryName(Path.GetFullPath(target));
+        string? directory;
+        try
+        {
+            // Resolve existing ancestors even before the first build creates the target.
+            directory = Path.GetDirectoryName(CoverageMergePathSafety.ResolvePhysicalPath(target));
+        }
+        catch (Exception error) when (IsMetadataError(error))
+        {
+            throw InvalidResource($"{project} output path could not be resolved. {MetadataError(error)}");
+        }
         if (directory is null) return;
         if (directories.TryGetValue(directory, out var other))
             throw InvalidResource($"{project} and {other} share a test output directory. Use distinct output directories.");

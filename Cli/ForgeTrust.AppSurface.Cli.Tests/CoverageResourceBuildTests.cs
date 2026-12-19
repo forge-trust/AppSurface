@@ -202,8 +202,11 @@ public sealed class CoverageResourceBuildTests
         Assert.Contains(runner.Requests[1].Arguments, argument => argument == "-property:TargetFramework=net10.0");
     }
 
-    [Fact]
-    public async Task ValidateAsync_ExactCollectorRestoreUsesTheProjectedBuildGraph()
+    [Theory]
+    [InlineData("-p:Custom=ci")]
+    [InlineData("-p:Custom=ci", "--framework", "net10.0")]
+    [InlineData("-p:targetframework=net10.0;Custom=ci")]
+    public async Task ValidateAsync_ExactCollectorRestoreUsesTheProjectedBuildGraph(params string[] properties)
     {
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
@@ -211,7 +214,7 @@ public sealed class CoverageResourceBuildTests
         var resolution = new CoverageProjectResolution(null, directory.Path, [Project(directory.Path)], []);
         var runner = new ResourceEvaluationRunner(_ => "{}");
         var inputs = CoverageResourceBuildInputs.Create(
-            ["--runtime", "linux-x64", "-p:Custom=ci", "-e", "MODE=ci"], "Debug");
+            ["--runtime", "linux-x64", .. properties, "-e", "MODE=ci"], "Debug");
 
         // The fake deliberately fails the next capability query. The restore has already run.
         await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
@@ -220,6 +223,8 @@ public sealed class CoverageResourceBuildTests
         var restore = Assert.Single(runner.Requests, command => command.Arguments[0] == "restore");
         Assert.Contains("-property:RuntimeIdentifier=linux-x64", restore.Arguments);
         Assert.Contains("-property:Custom=ci", restore.Arguments);
+        Assert.DoesNotContain(restore.Arguments, argument => argument.Contains("TargetFramework=", StringComparison.OrdinalIgnoreCase));
+        Assert.All(inputs.EvaluationArguments, argument => Assert.Contains(argument, runner.Requests[1].Arguments));
         Assert.Equal("ci", restore.EnvironmentOverrides!["MODE"]);
     }
 

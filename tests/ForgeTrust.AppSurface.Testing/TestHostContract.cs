@@ -44,6 +44,10 @@ public static partial class TestHostContract
     [GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
     private static partial Regex HostName();
 
+    // A Windows device name remains reserved even with a file extension.
+    [GeneratedRegex(@"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex WindowsDeviceName();
+
     /// <summary>
     /// Runs every check a sharded test project needs: its hosts and traits agree, and only collections named as
     /// process-local are split across hosts.
@@ -155,7 +159,8 @@ public static partial class TestHostContract
     /// <param name="testHosts">Each test's display name and the distinct host names from its class and method traits.</param>
     /// <returns>One message per problem, in a stable order; empty when the inputs agree.</returns>
     /// <remarks>
-    /// Reported problems: a listed name that is a dot segment or not 1 to 64 letters, digits, dots, underscores or hyphens, the
+    /// Reports names outside the 1 to 64 letter, digit, dot, underscore or hyphen grammar,
+    /// names ending in a period, Windows device names, the
     /// reserved name <c>default</c> in the list, a duplicate listed name, a listed name no test uses, a trait value
     /// that is not listed, and a test with more than one host name. The reserved name and duplicates are compared
     /// without regard to case, because the test runner matches trait values that way and
@@ -173,7 +178,11 @@ public static partial class TestHostContract
         var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var host in declaredHosts)
         {
-            if (host is "." or ".." || !HostName().IsMatch(host))
+            if (host.EndsWith('.') || WindowsDeviceName().IsMatch(host))
+            {
+                problems.Add($"TestHosts name '{host}' cannot be a Windows device name or end in a period.");
+            }
+            else if (!HostName().IsMatch(host))
             {
                 problems.Add($"TestHosts name '{host}' must be 1 to 64 letters, digits, '.', '_' or '-'.");
             }

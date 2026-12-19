@@ -650,15 +650,6 @@ internal static class CoverageResourceResolver
                     continue;
                 }
 
-                // An assembly may contain another adapter's tests beside ordinary xUnit facts.
-                // Static xUnit routing cannot bound those adapters' discovery callbacks.
-                if (name.StartsWith("NUnit.Framework.", StringComparison.Ordinal)
-                    || name.StartsWith("Microsoft.VisualStudio.TestTools.UnitTesting.", StringComparison.Ordinal))
-                {
-                    potentialTest = true;
-                    fallback = DiscoveryFallback.Unknown;
-                }
-
                 if (name.EndsWith("FactAttribute", StringComparison.Ordinal)
                     || name.EndsWith("TheoryAttribute", StringComparison.Ordinal)
                     || name.EndsWith("DataAttribute", StringComparison.Ordinal))
@@ -666,14 +657,12 @@ internal static class CoverageResourceResolver
                     potentialTest = true;
                 }
 
-                if (TryGetDerivedClassification(type, out var derivedTest, out var derivedData, cancellationToken))
-                {
-                    isTest |= derivedTest;
-                    if (derivedTest || derivedData)
-                    {
-                        fallback = Max(fallback, DiscoveryFallback.Custom);
-                    }
-                }
+                // An assembly can mix xUnit facts with another adapter's tests, including
+                // attributes that wrap an adapter attribute outside its original namespace.
+                var discovery = ClassifyAttribute(type, out var derivedTest, out var derivedData, cancellationToken);
+                isTest |= derivedTest;
+                potentialTest |= discovery == DiscoveryFallback.Unknown;
+                fallback = Max(fallback, discovery);
 
                 if (IsCustomTraitDiscoverer(type))
                 {
@@ -691,7 +680,11 @@ internal static class CoverageResourceResolver
             return new MethodClassification(isTest, isProvider, potentialTest);
         }
 
-        private bool TryGetDerivedClassification(
+        private static bool IsOtherAdapter(string name) =>
+            name.StartsWith("NUnit.Framework.", StringComparison.Ordinal)
+            || name.StartsWith("Microsoft.VisualStudio.TestTools.UnitTesting.", StringComparison.Ordinal);
+
+        private DiscoveryFallback ClassifyAttribute(
             TypeReferenceInfo attributeType,
             out bool isTest,
             out bool isData,
@@ -699,10 +692,11 @@ internal static class CoverageResourceResolver
         {
             isTest = false;
             isData = false;
+            if (IsOtherAdapter(attributeType.FullName)) return DiscoveryFallback.Unknown;
             var node = ResolveTypeReference(attributeType, requireResolved: false);
             if (node is null)
             {
-                return false;
+                return DiscoveryFallback.None;
             }
 
             var seen = new HashSet<TypeIdentity>();
@@ -712,27 +706,28 @@ internal static class CoverageResourceResolver
                 var baseHandle = node.Image.Reader.GetTypeDefinition(node.Handle).BaseType;
                 if (baseHandle.IsNil)
                 {
-                    return false;
+                    return DiscoveryFallback.None;
                 }
 
                 var baseInfo = GetTypeInfo(node.Image, baseHandle);
+                if (IsOtherAdapter(baseInfo.FullName)) return DiscoveryFallback.Unknown;
                 if (IsXunitAttribute(baseInfo, "Xunit.FactAttribute")
                     || IsXunitAttribute(baseInfo, "Xunit.TheoryAttribute"))
                 {
                     isTest = true;
-                    return true;
+                    return DiscoveryFallback.Custom;
                 }
 
                 if (IsXunitAttribute(baseInfo, "Xunit.Sdk.DataAttribute"))
                 {
                     isData = true;
-                    return true;
+                    return DiscoveryFallback.Custom;
                 }
 
                 var next = ResolveType(node.Image, baseHandle, requireResolved: true);
                 if (next is null)
                 {
-                    return false;
+                    return DiscoveryFallback.None;
                 }
 
                 node = next;

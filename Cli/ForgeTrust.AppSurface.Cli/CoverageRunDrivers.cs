@@ -76,6 +76,7 @@ internal sealed record CoverageResourceBuildInputs
         IReadOnlyList<string> buildArguments,
         IReadOnlyList<string> listingArguments,
         IReadOnlyList<string> evaluationArguments,
+        IReadOnlyList<string> restoreArguments,
         IReadOnlyDictionary<string, string?> environmentOverrides,
         string? targetFramework,
         string? runtimeIdentifier,
@@ -85,6 +86,7 @@ internal sealed record CoverageResourceBuildInputs
         BuildArguments = buildArguments;
         ListingArguments = listingArguments;
         EvaluationArguments = evaluationArguments;
+        RestoreArguments = restoreArguments;
         EnvironmentOverrides = environmentOverrides;
         TargetFramework = targetFramework;
         RuntimeIdentifier = runtimeIdentifier;
@@ -100,6 +102,12 @@ internal sealed record CoverageResourceBuildInputs
 
     /// <summary>MSBuild property switches equivalent to the projected build identity.</summary>
     internal IReadOnlyList<string> EvaluationArguments { get; }
+
+    /// <summary>
+    /// Restore properties for the complete project graph. As with <c>dotnet build -f</c>,
+    /// the selected test framework must not override the target frameworks of project references.
+    /// </summary>
+    internal IReadOnlyList<string> RestoreArguments { get; }
 
     /// <summary>Child-process environment overrides required by the selected test inputs.</summary>
     internal IReadOnlyDictionary<string, string?> EnvironmentOverrides { get; }
@@ -135,6 +143,14 @@ internal sealed record CoverageResourceBuildInputs
         var build = new List<string>();
         var listing = new List<string>();
         var evaluation = new List<string>();
+        var restore = new List<string>();
+
+        void AddSharedProperty(string argument)
+        {
+            evaluation.Add(argument);
+            restore.Add(argument);
+        }
+
         var identities = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["Configuration"] = configuration,
@@ -176,6 +192,7 @@ internal sealed record CoverageResourceBuildInputs
                 {
                     RecordIdentity(identities, name, propertyValue);
                     if (name.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase)) framework = propertyValue;
+                    else restore.Add($"-property:{name}={propertyValue}");
                     if (name.Equals("RuntimeIdentifier", StringComparison.OrdinalIgnoreCase))
                     {
                         runtime = propertyValue;
@@ -216,7 +233,7 @@ internal sealed record CoverageResourceBuildInputs
                 runtime = runtimeOption = value;
                 AddPair(build, argument, value);
                 AddPair(listing, argument, value);
-                evaluation.Add($"-property:RuntimeIdentifier={value}");
+                AddSharedProperty($"-property:RuntimeIdentifier={value}");
                 continue;
             }
 
@@ -247,8 +264,8 @@ internal sealed record CoverageResourceBuildInputs
                 outputSelectors.Add("OutputPath");
                 AddPair(build, argument, value);
                 AddPair(listing, argument, value);
-                evaluation.Add($"-property:OutputPath={CoverageRunWorkflow.ResolveUserPath(value, workingDirectory ?? Environment.CurrentDirectory)}");
-                evaluation.Add("-property:_CommandLineDefinedOutputPath=true");
+                AddSharedProperty($"-property:OutputPath={CoverageRunWorkflow.ResolveUserPath(value, workingDirectory ?? Environment.CurrentDirectory)}");
+                AddSharedProperty("-property:_CommandLineDefinedOutputPath=true");
                 continue;
             }
 
@@ -259,7 +276,7 @@ internal sealed record CoverageResourceBuildInputs
                 outputSelectors.Add("ArtifactsPath");
                 AddPair(build, argument, value);
                 AddPair(listing, argument, value);
-                evaluation.Add($"-property:ArtifactsPath={CoverageRunWorkflow.ResolveUserPath(value, workingDirectory ?? Environment.CurrentDirectory)}");
+                AddSharedProperty($"-property:ArtifactsPath={CoverageRunWorkflow.ResolveUserPath(value, workingDirectory ?? Environment.CurrentDirectory)}");
                 continue;
             }
 
@@ -300,7 +317,7 @@ internal sealed record CoverageResourceBuildInputs
             if (IsFlag(argument, "--self-contained", "--no-self-contained"))
             {
                 build.Add(argument);
-                evaluation.Add(argument.Equals("--self-contained", StringComparison.OrdinalIgnoreCase)
+                AddSharedProperty(argument.Equals("--self-contained", StringComparison.OrdinalIgnoreCase)
                     ? "-property:SelfContained=true"
                     : "-property:SelfContained=false");
                 continue;
@@ -310,7 +327,7 @@ internal sealed record CoverageResourceBuildInputs
             if (value is not null)
             {
                 AddPair(build, argument, value);
-                evaluation.Add($"-property:VersionSuffix={value}");
+                AddSharedProperty($"-property:VersionSuffix={value}");
                 continue;
             }
 
@@ -343,7 +360,7 @@ internal sealed record CoverageResourceBuildInputs
         if (runtimeFromHost is not null && runtimeOption is null)
         {
             RecordIdentity(identities, "RuntimeIdentifier", runtimeFromHost);
-            evaluation.Add($"-property:RuntimeIdentifier={runtimeFromHost}");
+            AddSharedProperty($"-property:RuntimeIdentifier={runtimeFromHost}");
             if (useCurrentRuntime) listing.Add($"-property:RuntimeIdentifier={runtimeFromHost}");
         }
 
@@ -351,6 +368,7 @@ internal sealed record CoverageResourceBuildInputs
             build.ToArray(),
             listing.ToArray(),
             evaluation.ToArray(),
+            restore.ToArray(),
             new System.Collections.ObjectModel.ReadOnlyDictionary<string, string?>(environment),
             framework,
             runtime,
@@ -571,7 +589,7 @@ internal static class CoverageRunDriverPreflight
                 using var restore = supervisor.Start("restore", project.RelativePath, commandOptions: ["restore"]);
                 var restored = await processRunner.RunAsync(new CoverageRunProcessRequest("dotnet",
                     ["restore", project.FullPath, $"-property:Configuration={configuration}",
-                        .. resourceInputs?.EvaluationArguments ?? [], "--verbosity", "quiet"],
+                        .. resourceInputs?.RestoreArguments ?? [], "--verbosity", "quiet"],
                     resolution.SolutionDirectory, null, restore.ObserveBytes, restore.ReserveProcess())
                 {
                     EnvironmentOverrides = resourceInputs?.EnvironmentOverrides,

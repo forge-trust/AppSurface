@@ -69,6 +69,10 @@ internal static partial class CoverageRunTestHosts
     [GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
     private static partial Regex HostName();
 
+    // A Windows device name remains reserved even with a file extension.
+    [GeneratedRegex(@"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex WindowsDeviceName();
+
     /// <summary>
     /// Reads a project's host plan from the JSON printed by <c>dotnet msbuild -getProperty</c>.
     /// </summary>
@@ -109,7 +113,8 @@ internal static partial class CoverageRunTestHosts
     /// <param name="value">A semicolon-separated list; white space is ignored, as the MSBuild override ignores it.</param>
     /// <returns>The names in declared order; empty when the value is null or blank.</returns>
     /// <exception cref="FormatException">
-    /// A name is not 1 to 64 characters of letters, digits, dot, underscore or hyphen; is a dot segment or <see cref="DefaultHost"/>;
+    /// A name falls outside the 1 to 64 letter, digit, dot, underscore or hyphen grammar,
+    /// ends in a period, names a Windows device, equals <see cref="DefaultHost"/>,
     /// or is listed twice (compared without regard to case, because VSTest matches trait values that way).
     /// </exception>
     public static IReadOnlyList<string> ParseNames(string? value)
@@ -123,9 +128,9 @@ internal static partial class CoverageRunTestHosts
                 continue;
             }
 
-            if (name is "." or ".." || !HostName().IsMatch(name))
+            if (!HostName().IsMatch(name) || name.EndsWith('.') || WindowsDeviceName().IsMatch(name))
             {
-                throw new FormatException($"TestHosts name '{name}' must be 1 to 64 letters, digits, '.', '_' or '-' and cannot be '.' or '..'.");
+                throw new FormatException($"TestHosts name '{name}' must be 1 to 64 letters, digits, '.', '_' or '-' and cannot be a Windows device name or end in a period.");
             }
 
             if (string.Equals(name, DefaultHost, StringComparison.OrdinalIgnoreCase))
