@@ -2014,7 +2014,10 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
     /// Maps a legacy tree's root-relative reference outside <c>/docs</c> beneath the mount when the tree serves it. The
     /// pre-scan in <see cref="ReferencesLegacyRootMember" /> calls this too, so both make the same decision.
     /// </summary>
-    /// <param name="path">A root-relative path without query or fragment.</param>
+    /// <param name="path">
+    /// A path that starts with <c>/</c>, without query or fragment. Protocol-relative <c>//host/...</c> values are
+    /// left alone; callers have already handled relative and absolute URLs.
+    /// </param>
     /// <param name="mountRootPath">The request-path root where the tree is being served.</param>
     /// <param name="requestPathBase">The current host path base.</param>
     /// <param name="legacyRootMember">The served-member predicate, or <see langword="null" /> to leave the path alone.</param>
@@ -2025,7 +2028,7 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
         string? requestPathBase,
         Func<string, bool>? legacyRootMember)
     {
-        if (legacyRootMember is null || !path.StartsWith("/", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal))
+        if (legacyRootMember is null || path.StartsWith("//", StringComparison.Ordinal))
         {
             return null;
         }

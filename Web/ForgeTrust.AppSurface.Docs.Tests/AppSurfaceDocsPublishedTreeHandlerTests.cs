@@ -241,8 +241,7 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
                 {
                     const string html = "<p>xx</p>";
                     const string filePath = "index.html";
-                    var provider = new TestFileProvider((filePath, new TestFileInfo(filePath,
-                        Encoding.UTF8.GetByteCount(html), () => new MemoryStream(Encoding.UTF8.GetBytes(html)))));
+                    var provider = new TestFileProvider((filePath, CreateTextFile(filePath, html)));
                     handler = CreateHandler(
                         [CreateVerifiedAliasTestMount("/docs/a/stable", "stable", filePath, html, provider)],
                         maxRewrittenFileSizeBytes: 8);
@@ -1226,10 +1225,7 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
     public async Task TryHandleAsync_ShouldAllowRewrittenFilesAtConfiguredLimit()
     {
         var html = "<p>1</p>";
-        var fileInfo = new TestFileInfo(
-            "at-limit.html",
-            length: Encoding.UTF8.GetByteCount(html),
-            streamFactory: () => new MemoryStream(Encoding.UTF8.GetBytes(html)));
+        var fileInfo = CreateTextFile("at-limit.html", html);
         var provider = new TestFileProvider(("at-limit.html", fileInfo));
         var handler = CreateHandler(
             [CreateVerifiedTestMount("/docs/v/1.2.3", provider, CreateArchiveFileFromText("at-limit.html", html))],
@@ -1248,8 +1244,7 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
         // Regression: issue183 QA found root-export stylesheet URLs were denied after mounted rewriting.
         const string path = "css/site.gen.css";
         const string css = "body { color: navy; }";
-        var file = new TestFileInfo(path, Encoding.UTF8.GetByteCount(css),
-            () => new MemoryStream(Encoding.UTF8.GetBytes(css)));
+        var file = CreateTextFile(path, css);
         var provider = new TestFileProvider((path, file));
         var handler = CreateHandler([CreateVerifiedTestMount("/docs/v/1.2.3", provider, CreateArchiveFileFromText(path, css))]);
         var request = CreateContext(HttpMethods.Get, "/docs/v/1.2.3/" + path);
@@ -1273,10 +1268,8 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
                             + "<body><a href=\"/docs.html\">Docs</a></body></html>";
         const string css = "body { color: navy; }";
         var provider = new TestFileProvider(
-            ("guide.html", new TestFileInfo("guide.html", Encoding.UTF8.GetByteCount(html),
-                () => new MemoryStream(Encoding.UTF8.GetBytes(html)))),
-            ("css/site.gen.css", new TestFileInfo("css/site.gen.css", Encoding.UTF8.GetByteCount(css),
-                () => new MemoryStream(Encoding.UTF8.GetBytes(css)))));
+            ("guide.html", CreateTextFile("guide.html", html)),
+            ("css/site.gen.css", CreateTextFile("css/site.gen.css", css)));
         var handler = CreateHandler(
         [
             CreateVerifiedTestMount(
@@ -1308,8 +1301,7 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
         const string html = "<!DOCTYPE html><html><body><a href=\"/docs.html\" class=\"docs-brand\">AppSurface</a>"
                             + "<a href=\"/docs/guide.html\">Guide</a></body></html>";
         var provider = new TestFileProvider(
-            ("guide.html", new TestFileInfo("guide.html", Encoding.UTF8.GetByteCount(html),
-                () => new MemoryStream(Encoding.UTF8.GetBytes(html)))));
+            ("guide.html", CreateTextFile("guide.html", html)));
         var handler = CreateHandler(
             [CreateVerifiedTestMount("/docs/v/1.2.3", provider, CreateArchiveFileFromText("guide.html", html))],
             brandHomeHref: brandHomeHref);
@@ -1344,6 +1336,18 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task TryHandleAsync_ShouldNotServeUnlistedStylesheet_WhenMountHasNoVerifiedArchive()
+    {
+        // A stylesheet outside the handler's own asset list is served only when a verified archive lists it.
+        const string css = "body { color: navy; }";
+        var provider = new TestFileProvider(
+            ("css/site.gen.css", CreateTextFile("css/site.gen.css", css)));
+        var handler = CreateHandler([new AppSurfaceDocsPublishedTreeMount("/docs/v/1.2.3", provider)]);
+
+        Assert.False(await handler.TryHandleAsync(CreateContext(HttpMethods.Get, "/docs/v/1.2.3/css/site.gen.css")));
+    }
+
+    [Fact]
     public void CreateServedArchiveMemberPredicate_ShouldReturnNull_WhenArchiveIsNotVerified()
     {
         var provider = new TestFileProvider();
@@ -1356,10 +1360,7 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
     [Fact]
     public async Task TryHandleAsync_ShouldNotApplyRewriteLimitToStaticAssets()
     {
-        var fileInfo = new TestFileInfo(
-            "search.css",
-            length: Encoding.UTF8.GetByteCount("body { color: #fff; }"),
-            streamFactory: () => new MemoryStream(Encoding.UTF8.GetBytes("body { color: #fff; }")));
+        var fileInfo = CreateTextFile("search.css", "body { color: #fff; }");
         var provider = new TestFileProvider(("search.css", fileInfo));
         var handler = CreateHandler(
             [CreateVerifiedTestMount("/docs/v/1.2.3", provider, CreateArchiveFileFromText("search.css", "body { color: #fff; }"))],
@@ -2336,6 +2337,12 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
     private static AppSurfaceDocsReleaseArchiveFile CreateArchiveFile(string path, long length)
     {
         return new AppSurfaceDocsReleaseArchiveFile(path, length, null, new string('0', 64));
+    }
+
+    private static TestFileInfo CreateTextFile(string path, string content)
+    {
+        var bytes = Encoding.UTF8.GetBytes(content);
+        return new TestFileInfo(path, bytes.Length, () => new MemoryStream(bytes, writable: false));
     }
 
     private static AppSurfaceDocsReleaseArchiveFile CreateArchiveFileFromText(string path, string content)
