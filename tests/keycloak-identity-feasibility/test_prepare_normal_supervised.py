@@ -25,6 +25,30 @@ from worker_payload import (PURE_LIBRARY, WORKER_DLL, WORKER_ENTRYPOINT_FILES, W
 
 SDK_PIN_PATH = Path(__file__).resolve().parents[2] / "global.json"
 REPLAY_SDK_PIN = json.dumps({"sdk": {"version": SDK_VERSION, "rollForward": "disable"}}).encode()
+ADAPTER_LIBRARY = "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.dll"
+
+
+def write_candidate_pure(path, pure):
+    with ZipFile(path, "w") as package:
+        package.writestr("lib/net10.0/" + PURE_LIBRARY, pure)
+
+
+def write_candidate_adapter(path, *, pure, adapter=b"adapter", worker_overrides=None):
+    # An override of None omits a worker file. Other overrides may add files.
+    worker = {PURE_LIBRARY: pure, **(worker_overrides or {})}
+    for name in WORKER_ENTRYPOINT_FILES:
+        worker.setdefault(name, b"entry point")
+    with ZipFile(path, "w") as package:
+        if adapter is not None:
+            package.writestr("lib/net10.0/" + ADAPTER_LIBRARY, adapter)
+        for name, data in worker.items():
+            if data is not None:
+                package.writestr(WORKER_PREFIX + name, data)
+
+
+def write_candidate_pair(pure_archive, adapter_archive, *, pure, adapter=b"adapter", worker_overrides=None):
+    write_candidate_pure(pure_archive, pure)
+    write_candidate_adapter(adapter_archive, pure=pure, adapter=adapter, worker_overrides=worker_overrides)
 
 
 @contextmanager
@@ -189,17 +213,13 @@ class NormalPreparationStagingTests(unittest.TestCase):
         pure_archive = self.root / "pure.nupkg"
         adapter_archive = self.root / "adapter.nupkg"
         replacement = self.root / "replacement.nupkg"
-        adapter_name = "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.dll"
         pure = b"candidate library"
-        with ZipFile(pure_archive, "w") as package:
-            package.writestr("lib/net10.0/" + PURE_LIBRARY, pure)
+        write_candidate_pure(pure_archive, pure)
         for path, version in ((adapter_archive, b"first"), (replacement, b"replacement")):
-            with ZipFile(path, "w") as package:
-                package.writestr("lib/net10.0/" + adapter_name, version + b" adapter")
-                package.writestr(WORKER_PREFIX + PURE_LIBRARY, pure)
-                package.writestr(WORKER_PREFIX + "runtimes/Worker.dll", version + b" worker")
-                for name in WORKER_ENTRYPOINT_FILES:
-                    package.writestr(WORKER_PREFIX + name, version + b" entry point")
+            write_candidate_adapter(path, pure=pure, adapter=version + b" adapter", worker_overrides={
+                "runtimes/Worker.dll": version + b" worker",
+                **dict.fromkeys(WORKER_ENTRYPOINT_FILES, version + b" entry point"),
+            })
         expected = tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (pure_archive, adapter_archive))
         replacement_sha256 = hashlib.sha256(replacement.read_bytes()).hexdigest()
 
@@ -213,23 +233,22 @@ class NormalPreparationStagingTests(unittest.TestCase):
         self.assertEqual(replacement_sha256, hashlib.sha256(adapter_archive.read_bytes()).hexdigest())
         self.assertEqual(expected, actual)
         self.assertEqual(pure, (self.fresh / PURE_LIBRARY).read_bytes())
-        self.assertEqual(b"first adapter", (self.fresh / adapter_name).read_bytes())
+        self.assertEqual(b"first adapter", (self.fresh / ADAPTER_LIBRARY).read_bytes())
         self.assertEqual(b"first worker",
                          (self.fresh / "appsurface-keycloak-realm-ready/runtimes/Worker.dll").read_bytes())
 
     def test_candidate_pair_requires_the_same_pure_library_in_the_worker_closure(self):
         pure_archive = self.root / "pure.nupkg"
         adapter_archive = self.root / "adapter.nupkg"
-        with ZipFile(pure_archive, "w") as package:
-            package.writestr("lib/net10.0/" + PURE_LIBRARY, b"candidate library")
+        pure = b"candidate library"
+        write_candidate_pure(pure_archive, pure)
 
         for bundled_pure in (None, b"different candidate library"):
             with self.subTest(bundled_pure=bundled_pure):
-                with ZipFile(adapter_archive, "w") as package:
-                    package.writestr("lib/net10.0/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.dll", b"adapter")
-                    package.writestr(WORKER_PREFIX + "runtimes/Worker.dll", b"worker")
-                    if bundled_pure is not None:
-                        package.writestr(WORKER_PREFIX + PURE_LIBRARY, bundled_pure)
+                write_candidate_adapter(adapter_archive, pure=pure, worker_overrides={
+                    "runtimes/Worker.dll": b"worker", PURE_LIBRARY: bundled_pure,
+                    **dict.fromkeys(WORKER_ENTRYPOINT_FILES),
+                })
 
                 with self.assertRaisesRegex(ValueError, "candidate pure and recursive worker closure differ"):
                     self.preparer.stage_candidate_packages(pure_archive, adapter_archive, self.fresh)
@@ -239,16 +258,10 @@ class NormalPreparationStagingTests(unittest.TestCase):
         pure_archive = self.root / "pure.nupkg"
         adapter_archive = self.root / "adapter.nupkg"
         pure = b"candidate library"
-        with ZipFile(pure_archive, "w") as package:
-            package.writestr("lib/net10.0/" + PURE_LIBRARY, pure)
+        write_candidate_pure(pure_archive, pure)
         for missing in WORKER_ENTRYPOINT_FILES:
             with self.subTest(missing=missing):
-                with ZipFile(adapter_archive, "w") as package:
-                    package.writestr("lib/net10.0/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.dll", b"adapter")
-                    package.writestr(WORKER_PREFIX + PURE_LIBRARY, pure)
-                    for name in WORKER_ENTRYPOINT_FILES:
-                        if name != missing:
-                            package.writestr(WORKER_PREFIX + name, b"entry point")
+                write_candidate_adapter(adapter_archive, pure=pure, worker_overrides={missing: None})
                 with self.assertRaisesRegex(ValueError, "packed worker is missing entry-point files") as error:
                     self.preparer.stage_candidate_packages(pure_archive, adapter_archive, self.fresh)
                 self.assertIn(missing, str(error.exception))
@@ -907,11 +920,14 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
             for member, contents in entries.items():
                 archive.writestr(member, contents)
 
-    def write_candidate_libraries(self, feed):
-        for name in ("Core", "Auth", "Auth.AspNetCore", "Auth.AspNetCore.Oidc", "Auth.Keycloak"):
+    def write_candidate_libraries(self, feed, *, worker_overrides=None):
+        for name in ("Core", "Auth", "Auth.AspNetCore", "Auth.AspNetCore.Oidc"):
             name = "ForgeTrust.AppSurface." + name
             self.write_package(feed / (name + ".1.nupkg"), {"lib/net10.0/" + name + ".dll": b"original candidate"})
-        return feed / "ForgeTrust.AppSurface.Auth.Keycloak.1.nupkg"
+        pure = feed / "ForgeTrust.AppSurface.Auth.Keycloak.1.nupkg"
+        adapter = feed / "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.1.nupkg"
+        write_candidate_pair(pure, adapter, pure=b"original candidate", adapter=None, worker_overrides=worker_overrides)
+        return pure, adapter
 
     def test_restored_package_archive_uses_first_installed_directory(self):
         first, second = self.root.parent / "first", self.root.parent / "second"
@@ -955,11 +971,7 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
                 feed, prepared, evidence = (scratch / name for name in ("feed", "prepared", "evidence"))
                 feed.mkdir(parents=True)
                 prepared.mkdir()
-                self.write_candidate_libraries(feed)
-                entries = {WORKER_PREFIX + name: b"entry point" for name in WORKER_ENTRYPOINT_FILES}
-                if pure_worker_bytes is not None:
-                    entries[WORKER_PREFIX + PURE_LIBRARY] = pure_worker_bytes
-                self.write_package(feed / "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.1.nupkg", entries)
+                self.write_candidate_libraries(feed, worker_overrides={PURE_LIBRARY: pure_worker_bytes})
                 argv = ["prepare", "--packages", str(feed), "--version", "1", "--evidence", str(evidence),
                         "--sdk", str(self.dotnet.parent), "--playwright-modules", str(scratch / "modules"),
                         "--chromium-engine", str(scratch / "engine")]
@@ -980,16 +992,14 @@ class CompositionPreparationReceiptTests(unittest.TestCase):
         for folder in (feed, prepared, modules / "playwright", modules / "playwright-core", engine):
             folder.mkdir(parents=True)
 
-        pure = self.write_candidate_libraries(feed)
+        entrypoint = dict.fromkeys(WORKER_ENTRYPOINT_FILES, b"original entry point")
+        pure, adapter = self.write_candidate_libraries(feed, worker_overrides={
+            "runtimes/Worker.dll": b"original worker", "WorkerSupport.dll": b"worker support", **entrypoint,
+        })
         replacement_pure = scratch / "replacement-pure.nupkg"
         self.write_package(replacement_pure, {"lib/net10.0/" + PURE_LIBRARY: b"replacement candidate"})
-        adapter = feed / "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.1.nupkg"
         replacement_adapter = scratch / "replacement-adapter.nupkg"
         worker = WORKER_PREFIX + "runtimes/Worker.dll"
-        entrypoint = dict.fromkeys(WORKER_ENTRYPOINT_FILES, b"original entry point")
-        self.write_package(adapter, {worker: b"original worker", WORKER_PREFIX + PURE_LIBRARY: b"original candidate",
-                                     WORKER_PREFIX + "WorkerSupport.dll": b"worker support",
-                                     **{WORKER_PREFIX + name: data for name, data in entrypoint.items()}})
         self.write_package(replacement_adapter, {worker: b"replacement worker"})
 
         cache = scratch / "cache"
@@ -1187,11 +1197,8 @@ class WorkerAnchorReceiptTests(unittest.TestCase):
         self.adapter = self.root / "adapter.nupkg"
         self.payload = {PURE_LIBRARY: b"fixture assembly", "runtimes/worker.dll": b"nested worker",
                         **dict.fromkeys(WORKER_ENTRYPOINT_FILES, b"fixture entry point")}
-        with ZipFile(self.pure, "w") as package:
-            package.writestr("lib/net10.0/" + PURE_LIBRARY, self.payload[PURE_LIBRARY])
-        with ZipFile(self.adapter, "w") as package:
-            for name, data in self.payload.items():
-                package.writestr(WORKER_PREFIX + name, data)
+        write_candidate_pair(self.pure, self.adapter, pure=self.payload[PURE_LIBRARY], adapter=None,
+                             worker_overrides=self.payload)
 
     def run_preparer(self, run_sdk):
         argv = [str(self.script), "--package", str(self.pure), "--adapter-package", str(self.adapter),
@@ -1332,10 +1339,8 @@ class WorkerAnchorReceiptTests(unittest.TestCase):
         self.assertFalse((self.evidence / "receipt.json").exists())
 
     def test_anchor_rejects_a_missing_runtimeconfig_before_sdk_or_receipt(self):
-        with ZipFile(self.adapter, "w") as package:
-            for name, data in self.payload.items():
-                if name != WORKER_RUNTIME_CONFIG:
-                    package.writestr(WORKER_PREFIX + name, data)
+        write_candidate_adapter(self.adapter, pure=self.payload[PURE_LIBRARY], adapter=None,
+                                worker_overrides={**self.payload, WORKER_RUNTIME_CONFIG: None})
 
         with self.assertRaisesRegex(ValueError, "packed worker is missing entry-point files"):
             self.run_preparer(lambda *_args, **_kwargs: self.fail("Incomplete worker reached the SDK"))

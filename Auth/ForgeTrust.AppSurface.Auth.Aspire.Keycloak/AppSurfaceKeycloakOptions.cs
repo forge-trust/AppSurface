@@ -76,25 +76,40 @@ public sealed class AppSurfaceKeycloakOptions
     /// <remarks>Public origins must also appear in <see cref="ApprovedHttpsOrigins"/>. Administrator transport stays local.</remarks>
     public Uri? Authority { get; set; }
 
+    private List<Uri> _approvedHttpsOrigins = [];
+    private List<Uri> _webOrigins = [];
+    private List<KeycloakClaimMapper> _mappers = [];
+    private List<KeycloakIdentityProviderConfiguration> _identityProviders = [];
+    private List<string> _removedMapperNames = [];
+    private List<string> _removedIdentityProviderAliases = [];
+    private HashSet<string> _additionalLocalEnvironmentNames = new(StringComparer.Ordinal);
+    private List<Uri> _redirectUris = [];
+    private List<Uri> _postLogoutRedirectUris = [];
+    private List<AppSurfaceKeycloakUserOptions> _seededUsers =
+    [
+        CreateSeededUser("admin", "appsurface-admin-local-only", "appsurface-admin", "AppSurface Admin", "admin"),
+        CreateSeededUser("viewer", "appsurface-viewer-local-only", "appsurface-viewer", "AppSurface Viewer", "viewer"),
+    ];
+
     /// <summary>Gets the exact additional HTTPS origins approved for issuer, callback, logout and web-origin declarations.</summary>
     /// <remarks>The default is empty. Wildcards and nondefault public HTTPS ports are rejected.</remarks>
-    public IList<Uri> ApprovedHttpsOrigins { get; } = [];
+    public IList<Uri> ApprovedHttpsOrigins => _approvedHttpsOrigins;
 
     /// <summary>Gets exact browser origins. An empty list derives distinct origins from the callback declarations.</summary>
-    public IList<Uri> WebOrigins { get; } = [];
+    public IList<Uri> WebOrigins => _webOrigins;
 
     /// <summary>Gets the generic claim mappers that must converge before readiness and application seeds.</summary>
-    public IList<KeycloakClaimMapper> Mappers { get; } = [];
+    public IList<KeycloakClaimMapper> Mappers => _mappers;
 
     /// <summary>Gets explicitly enabled Google provider declarations, without their credential values.</summary>
     /// <remarks>Omission preserves an existing provider. Removal requires <see cref="RemovedIdentityProviderAliases"/>.</remarks>
-    public IList<KeycloakIdentityProviderConfiguration> IdentityProviders { get; } = [];
+    public IList<KeycloakIdentityProviderConfiguration> IdentityProviders => _identityProviders;
 
     /// <summary>Gets the explicitly managed mapper names to remove before readiness.</summary>
-    public IList<string> RemovedMapperNames { get; } = [];
+    public IList<string> RemovedMapperNames => _removedMapperNames;
 
     /// <summary>Gets provider aliases to remove explicitly before readiness, including the consumer's disabled-provider policy.</summary>
-    public IList<string> RemovedIdentityProviderAliases { get; } = [];
+    public IList<string> RemovedIdentityProviderAliases => _removedIdentityProviderAliases;
 
     /// <summary>Gets or sets whether an existing confidential client may explicitly become public. The default is false.</summary>
     /// <remarks>Default public configuration alone never permits a confidential-client downgrade.</remarks>
@@ -106,7 +121,7 @@ public sealed class AppSurfaceKeycloakOptions
 
     /// <summary>Gets additional explicitly local environment names permitted for Run registration.</summary>
     /// <remarks>Development, Test and Testing remain defaults; no environment entry enables Publish.</remarks>
-    public ISet<string> AdditionalLocalEnvironmentNames { get; } = new HashSet<string>(StringComparer.Ordinal);
+    public ISet<string> AdditionalLocalEnvironmentNames => _additionalLocalEnvironmentNames;
 
     /// <summary>
     /// Gets or sets the directory that receives generated Keycloak realm import JSON.
@@ -126,21 +141,17 @@ public sealed class AppSurfaceKeycloakOptions
     /// <summary>
     /// Gets mutable redirect URIs imported into the public OIDC client.
     /// </summary>
-    public IList<Uri> RedirectUris { get; } = [];
+    public IList<Uri> RedirectUris => _redirectUris;
 
     /// <summary>
     /// Gets mutable post-logout redirect URIs imported into the public OIDC client.
     /// </summary>
-    public IList<Uri> PostLogoutRedirectUris { get; } = [];
+    public IList<Uri> PostLogoutRedirectUris => _postLogoutRedirectUris;
 
     /// <summary>
     /// Gets mutable local-only users imported into the proof realm.
     /// </summary>
-    public IList<AppSurfaceKeycloakUserOptions> SeededUsers { get; } =
-    [
-        CreateSeededUser("admin", "appsurface-admin-local-only", "appsurface-admin", "AppSurface Admin", "admin"),
-        CreateSeededUser("viewer", "appsurface-viewer-local-only", "appsurface-viewer", "AppSurface Viewer", "viewer"),
-    ];
+    public IList<AppSurfaceKeycloakUserOptions> SeededUsers => _seededUsers;
 
     /// <summary>
     /// Validates all local Keycloak proof options and populates default redirect URIs when needed.
@@ -253,50 +264,23 @@ public sealed class AppSurfaceKeycloakOptions
 
     private AppSurfaceKeycloakOptions CopyOptions()
     {
-        var snapshot = new AppSurfaceKeycloakOptions
-        {
-            Realm = Realm,
-            ClientId = ClientId,
-            ClientDisplayName = ClientDisplayName,
-            CallbackPath = CallbackPath,
-            SignedOutCallbackPath = SignedOutCallbackPath,
-            KeycloakPort = KeycloakPort,
-            WebProofPort = WebProofPort,
-            UsePersistentDataVolume = UsePersistentDataVolume,
-            PersistentVolumeName = PersistentVolumeName,
-            SupervisedExecution = SupervisedExecution?.Snapshot(),
-            ClientMode = ClientMode,
-            Authority = Authority,
-            AllowPublicClientDowngrade = AllowPublicClientDowngrade,
-            RequireIdentitySeed = RequireIdentitySeed,
-            RealmImportDirectory = RealmImportDirectory,
-            LoginTheme = LoginTheme?.CreateSnapshot(),
-        };
-
-        foreach (var value in ApprovedHttpsOrigins) snapshot.ApprovedHttpsOrigins.Add(value);
-        foreach (var value in WebOrigins) snapshot.WebOrigins.Add(value);
-        foreach (var value in Mappers) snapshot.Mappers.Add(value);
-        foreach (var value in IdentityProviders) snapshot.IdentityProviders.Add(value);
-        foreach (var value in RemovedMapperNames) snapshot.RemovedMapperNames.Add(value);
-        foreach (var value in RemovedIdentityProviderAliases) snapshot.RemovedIdentityProviderAliases.Add(value);
-        foreach (var value in AdditionalLocalEnvironmentNames) snapshot.AdditionalLocalEnvironmentNames.Add(value);
-
-        snapshot.RedirectUris.Clear();
-        foreach (var redirectUri in RedirectUris)
-        {
-            snapshot.RedirectUris.Add(redirectUri);
-        }
-
-        snapshot.PostLogoutRedirectUris.Clear();
-        foreach (var postLogoutRedirectUri in PostLogoutRedirectUris)
-        {
-            snapshot.PostLogoutRedirectUris.Add(postLogoutRedirectUri);
-        }
-
-        snapshot.SeededUsers.Clear();
+        var snapshot = (AppSurfaceKeycloakOptions)MemberwiseClone();
+        // Detach mutable state before validation can add defaults or consumers can change the options.
+        snapshot.SupervisedExecution = SupervisedExecution?.Snapshot();
+        snapshot.LoginTheme = LoginTheme?.CreateSnapshot();
+        snapshot._approvedHttpsOrigins = new(_approvedHttpsOrigins);
+        snapshot._webOrigins = new(_webOrigins);
+        snapshot._mappers = new(_mappers);
+        snapshot._identityProviders = new(_identityProviders);
+        snapshot._removedMapperNames = new(_removedMapperNames);
+        snapshot._removedIdentityProviderAliases = new(_removedIdentityProviderAliases);
+        snapshot._additionalLocalEnvironmentNames = new(_additionalLocalEnvironmentNames, _additionalLocalEnvironmentNames.Comparer);
+        snapshot._redirectUris = new(_redirectUris);
+        snapshot._postLogoutRedirectUris = new(_postLogoutRedirectUris);
+        snapshot._seededUsers = new(_seededUsers.Count);
         foreach (var user in SeededUsers)
         {
-            snapshot.SeededUsers.Add(CreateUserSnapshot(user));
+            snapshot._seededUsers.Add(CreateUserSnapshot(user));
         }
 
         return snapshot;

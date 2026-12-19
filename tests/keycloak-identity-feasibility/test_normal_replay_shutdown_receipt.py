@@ -418,39 +418,6 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.preparation = self.root / "preparation.json"
         self.preparation.write_text(json.dumps(manifest))
 
-    def test_qualified_worker_reconciliation_seconds(self):
-        cases = (
-            ({"reconciliationSeconds": 7.5, "elapsedSeconds": 31.0, "workerExecutionSeconds": 45.0}, 7.5),
-            ({"reconciliationSeconds": 31.0, "elapsedSeconds": 7.5}, None),
-            ({"elapsedSeconds": 12.0, "workerExecutionSeconds": 40.0}, 12.0),
-            ({"workerExecutionSeconds": 1.0}, None),
-            ({"reconciliationSeconds": None, "elapsedSeconds": 12.0}, None),
-            ({"reconciliationSeconds": True, "elapsedSeconds": 12.0}, None),
-            ({"reconciliationSeconds": "12", "elapsedSeconds": 12.0}, None),
-            ({"reconciliationSeconds": float("nan"), "elapsedSeconds": 12.0}, None),
-            ({"reconciliationSeconds": float("inf"), "elapsedSeconds": 12.0}, None),
-            ({"reconciliationSeconds": 0}, None),
-            ({"reconciliationSeconds": -0.1}, None),
-            ({"reconciliationSeconds": 29.999}, 29.999),
-            ({"reconciliationSeconds": 30}, None),
-            ({"reconciliationSeconds": 4}, 4),
-            ({}, None),
-        )
-
-        for envelope, expected in cases:
-            with self.subTest(envelope=envelope):
-                self.assertEqual(expected, self.replay.qualified_worker_reconciliation_seconds(envelope))
-
-    def test_worker_reference_inventories_are_required_and_aspire_free(self):
-        valid = {"workerReferences": ["ForgeTrust.AppSurface.Auth.Keycloak"], "pureReferences": ["System.Runtime"]}
-        self.assertTrue(self.replay.has_aspire_free_references(valid))
-        for field in valid:
-            with self.subTest(field=field, missing=True):
-                self.assertFalse(self.replay.has_aspire_free_references(
-                    {name: references for name, references in valid.items() if name != field}))
-            for invalid in ([], "System.Runtime", [None], [" "], ["aspire.hosting.Keycloak"]):
-                with self.subTest(field=field, references=invalid):
-                    self.assertFalse(self.replay.has_aspire_free_references({**valid, field: invalid}))
 
     def run_replay(self, *, host=HostScenario(), worker=WorkerScenario(), browser=BrowserScenario(),
                    stop=StopInventoryScenario(), acceptance=None, expected_exit=1):
@@ -1149,6 +1116,44 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.assertEqual(130, host_run.stop_deadline)
         self.assertEqual(30, host_run.stop_elapsed(130))
 
+    def test_preclean_discovered_before_discovery_expiry_uses_the_stop_deadline(self):
+        ready = self.run / "preclean.ready"
+        release = self.run / "preclean.release"
+        lease = self.replay.LeaseTarget(self.run / "leases", self.daemon, "fixture-volume")
+        process = Mock()
+        process.poll.side_effect = lambda: 0 if release.is_file() else None
+        host_run = self.replay.HostRun(self.run, {}, process, io.StringIO(), lease)
+        now = 100.0
+        observation = {"stopped": []}
+
+        def advance_sleep(seconds):
+            nonlocal now
+            if not ready.is_file():
+                now = 249.5
+                ready.touch()
+            else:
+                now += seconds
+
+        def docker(*args, **kwargs):
+            nonlocal now
+            now = 251.0
+            return CompletedProcess(args, 0, "", "")
+
+        def observe(run, *, stopped_command, checks):
+            stopped_command("info")
+            return observation
+
+        docker_command = Mock(side_effect=docker)
+        with patch.object(self.replay.time, "monotonic", side_effect=lambda: now), \
+                patch.object(self.replay.time, "sleep", side_effect=advance_sleep), \
+                patch.object(self.replay, "observe_stopped_owner", side_effect=observe):
+            self.replay.wait_for_host(host_run, docker_command=docker_command, checks=[])
+
+        docker_command.assert_called_once_with("info", timeout=8, allowed=(0,))
+        self.assertEqual(279.5, host_run.stop_deadline)
+        self.assertIs(observation, host_run.stopped_observation)
+        self.assertEqual("independently-observed-stopped", release.read_text())
+
     @staticmethod
     def sample_managed_baseline():
         return {
@@ -1408,7 +1413,7 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         shutdown, = receipt["driverFailureShutdown"]
         self.assertLess(shutdown["seconds"], 30)
 
-    def test_pure_library_aspire_reference_withholds_worker_release_and_stops_owner(self):
+    def test_pure_library_aspire_hosting_reference_withholds_worker_release_and_stops_owner(self):
         origins = ["http://localhost:12000", "http://127.0.0.1:12000"]
         baseline = {
             "realm": {"id": "realm-id", "realm": "appsurface-dev"},
@@ -1510,53 +1515,6 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
             BrowserScenario(reaches_browser=True, exit_code=0, schema=2), "real-oidc-browser:success",
         )
 
-    def test_browser_receipt_requires_a_passing_schema_one_object(self):
-        path = self.root / "browser-receipt.json"
-        self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=False, tunnel=False))
-        passing = {"schema": 1, "status": "passed", "resourcesClosed": True}
-        for raw in (b'{"schema":', b'\xff', b'[]',
-                    json.dumps({"status": "passed", "resourcesClosed": True}).encode(),
-                    json.dumps({**passing, "schema": True}).encode(),
-                    json.dumps({**passing, "schema": 1.0}).encode(),
-                    json.dumps({**passing, "status": "failed"}).encode()):
-            with self.subTest(raw=raw):
-                path.write_bytes(raw)
-                self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=False, tunnel=False))
-
-        path.write_text(json.dumps(passing))
-        self.assertEqual(passing, self.replay.read_passing_browser_receipt(path, cold=False, tunnel=False))
-
-    def test_cold_browser_receipt_requires_a_positive_finite_number(self):
-        path = self.root / "browser-receipt.json"
-        passing = {"schema": 1, "status": "passed", "resourcesClosed": True}
-        path.write_text(json.dumps(passing))
-        self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=True, tunnel=False))
-
-        for value, accepted in (
-                (True, False), (False, False), ("1", False), (None, False), (0, False), (-1, False),
-                (float("nan"), False), (float("inf"), False), (1, True), (0.75, True)):
-            with self.subTest(value=value):
-                receipt = {**passing, "loginVerifiedSeconds": value}
-                path.write_text(json.dumps(receipt))
-                result = self.replay.read_passing_browser_receipt(path, cold=True, tunnel=False)
-                self.assertEqual(receipt if accepted else None, result)
-
-    def test_tunnel_browser_receipt_requires_route_fields_used_by_the_proof(self):
-        path = self.root / "browser-receipt.json"
-        passing = {"schema": 1, "status": "passed", "resourcesClosed": True}
-        path.write_text(json.dumps(passing))
-        self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=False, tunnel=True))
-
-        route = {"origin": "https://app-dev.getskoolit.com", "transport": "CONNECT", "localAddress": "127.0.0.1"}
-        for routes in ({}, [None], [{"origin": route["origin"], "transport": route["transport"]}],
-                       [{**route, "localAddress": 127}]):
-            with self.subTest(routes=routes):
-                path.write_text(json.dumps({**passing, "localRoutes": routes}))
-                self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=False, tunnel=True))
-
-        receipt = {**passing, "localRoutes": [route]}
-        path.write_text(json.dumps(receipt))
-        self.assertEqual(receipt, self.replay.read_passing_browser_receipt(path, cold=False, tunnel=True))
 
     def test_unexpected_browser_exit_saves_artifacts_and_observes_copied_processes(self):
         simulation, browser = self.assert_invalid_browser_result_stops_owner(
@@ -1617,6 +1575,124 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
 
     def test_noninteger_pid_cannot_release_preclean(self):
         self.assert_replay_refuses_inconsistent_stopped_state("Pid", 0.0)
+
+
+class NormalReplayValidationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.replay = load_driver("normal_replay_validation", "run-normal-supervised.py")
+
+    def browser_receipt_path(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        return Path(scratch.name) / "browser-receipt.json"
+
+    def test_post_seed_readback_uses_launched_host_drift_expectation(self):
+        for scenario, drift, table_expectation in (
+            ("drift-client", True, self.replay.CaseExpectation()),
+            ("success", False, self.replay.CaseExpectation(startup=self.replay.StartupOutcome.DRIFT_REJECTED)),
+        ):
+            with self.subTest(scenario=scenario):
+                baseline = {"state": "before"}
+                observed = {"state": "after"} if drift else baseline.copy()
+                receipt = self.replay.JsonReceiptSnapshot({"code": "seeded"}, "seed-digest")
+                checks = []
+
+                def check(name, passed):
+                    checks.append(name)
+                    self.assertTrue(passed, name)
+
+                with patch.dict(self.replay.CASE_EXPECTATIONS, {scenario: table_expectation}), \
+                        patch.object(self.replay.readback, "expected_after", return_value=observed) as expected_after:
+                    result = self.replay.verify_post_seed_readback(
+                        baseline, observed, receipt, scenario=scenario, drift=drift, acceptance_realm=None, check=check,
+                    )
+
+                expected_after.assert_called_once_with(baseline, scenario)
+                self.assertEqual(["single-declared-change" if drift else "managed-state-unchanged"], checks)
+                self.assertEqual(observed, result["after"])
+
+    def test_qualified_worker_reconciliation_seconds(self):
+        cases = (
+            ({"reconciliationSeconds": 7.5, "elapsedSeconds": 31.0, "workerExecutionSeconds": 45.0}, 7.5),
+            ({"reconciliationSeconds": 31.0, "elapsedSeconds": 7.5}, None),
+            ({"elapsedSeconds": 12.0, "workerExecutionSeconds": 40.0}, 12.0),
+            ({"workerExecutionSeconds": 1.0}, None),
+            ({"reconciliationSeconds": None, "elapsedSeconds": 12.0}, None),
+            ({"reconciliationSeconds": True, "elapsedSeconds": 12.0}, None),
+            ({"reconciliationSeconds": "12", "elapsedSeconds": 12.0}, None),
+            ({"reconciliationSeconds": float("nan"), "elapsedSeconds": 12.0}, None),
+            ({"reconciliationSeconds": float("inf"), "elapsedSeconds": 12.0}, None),
+            ({"reconciliationSeconds": 0}, None),
+            ({"reconciliationSeconds": -0.1}, None),
+            ({"reconciliationSeconds": 29.999}, 29.999),
+            ({"reconciliationSeconds": 30}, None),
+            ({"reconciliationSeconds": 4}, 4),
+            ({}, None),
+        )
+
+        for envelope, expected in cases:
+            with self.subTest(envelope=envelope):
+                self.assertEqual(expected, self.replay.qualified_worker_reconciliation_seconds(envelope))
+
+    def test_worker_reference_inventories_are_required_and_aspire_hosting_free(self):
+        valid = {"workerReferences": ["ForgeTrust.AppSurface.Auth.Keycloak"], "pureReferences": ["System.Runtime"]}
+        self.assertTrue(self.replay.has_no_aspire_hosting_references(valid))
+        for field in valid:
+            with self.subTest(field=field, missing=True):
+                self.assertFalse(self.replay.has_no_aspire_hosting_references(
+                    {name: references for name, references in valid.items() if name != field}))
+            for invalid in ([], "System.Runtime", [None], [" "], ["aspire.hosting.Keycloak"]):
+                with self.subTest(field=field, references=invalid):
+                    self.assertFalse(self.replay.has_no_aspire_hosting_references({**valid, field: invalid}))
+
+    def test_browser_receipt_requires_a_passing_schema_one_object(self):
+        path = self.browser_receipt_path()
+        self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=False, tunnel=False))
+        passing = {"schema": 1, "status": "passed", "resourcesClosed": True}
+        for raw in (b'{"schema":', b'\xff', b'[]',
+                    json.dumps({"status": "passed", "resourcesClosed": True}).encode(),
+                    json.dumps({**passing, "schema": True}).encode(),
+                    json.dumps({**passing, "schema": 1.0}).encode(),
+                    json.dumps({**passing, "status": "failed"}).encode()):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=False, tunnel=False))
+
+        path.write_text(json.dumps(passing))
+        self.assertEqual(passing, self.replay.read_passing_browser_receipt(path, cold=False, tunnel=False))
+
+    def test_cold_browser_receipt_requires_a_positive_finite_number(self):
+        path = self.browser_receipt_path()
+        passing = {"schema": 1, "status": "passed", "resourcesClosed": True}
+        path.write_text(json.dumps(passing))
+        self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=True, tunnel=False))
+
+        for value, accepted in (
+                (True, False), (False, False), ("1", False), (None, False), (0, False), (-1, False),
+                (float("nan"), False), (float("inf"), False), (1, True), (0.75, True)):
+            with self.subTest(value=value):
+                receipt = {**passing, "loginVerifiedSeconds": value}
+                path.write_text(json.dumps(receipt))
+                result = self.replay.read_passing_browser_receipt(path, cold=True, tunnel=False)
+                self.assertEqual(receipt if accepted else None, result)
+
+    def test_tunnel_browser_receipt_requires_route_fields_used_by_the_proof(self):
+        path = self.browser_receipt_path()
+        passing = {"schema": 1, "status": "passed", "resourcesClosed": True}
+        path.write_text(json.dumps(passing))
+        self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=False, tunnel=True))
+
+        route = {"origin": "https://app-dev.getskoolit.com", "transport": "CONNECT", "localAddress": "127.0.0.1"}
+        for routes in ({}, [None], [{"origin": route["origin"], "transport": route["transport"]}],
+                       [{**route, "localAddress": 127}]):
+            with self.subTest(routes=routes):
+                path.write_text(json.dumps({**passing, "localRoutes": routes}))
+                self.assertIsNone(self.replay.read_passing_browser_receipt(path, cold=False, tunnel=True))
+
+        receipt = {**passing, "localRoutes": [route]}
+        path.write_text(json.dumps(receipt))
+        self.assertEqual(receipt, self.replay.read_passing_browser_receipt(path, cold=False, tunnel=True))
 
 
 if __name__ == "__main__":

@@ -645,18 +645,39 @@ module.exports.chromium.connect = async endpoint => {
 };
 `;
 
-test('cancellation during the initial theme fetch leaves the stylesheet untouched', { timeout: 15_000 }, async t => {
-    const fixture = await prepareDriver(t, cancelledThemePlaywright);
+async function writeThemeFixture(fixture, originalCss) {
     const theme = path.join(path.dirname(fixture.publicInput), 'theme');
     const resources = path.join(theme, 'login', 'resources', 'css');
     await mkdir(theme, { mode: 0o700 });
     await mkdir(resources, { recursive: true });
     const cssPath = path.join(resources, 'acceptance.css');
-    const originalCss = Buffer.from('/* before-edit */\nbody { color: navy; }\n');
     await writeFile(cssPath, originalCss);
     const config = JSON.parse(await readFile(fixture.publicInput, 'utf8'));
     config.ThemeEdit = { CssPath: cssPath, InitialMarker: 'before-edit', EditedMarker: 'after-edit' };
     await writeFile(fixture.publicInput, JSON.stringify(config));
+    return cssPath;
+}
+
+test('theme proof rejects an initial marker after stylesheet content', { timeout: 15_000 }, async t => {
+    const fixture = await prepareDriver(t, fakeLoginFlow);
+    const originalCss = Buffer.from('body { color: navy; }\n/* before-edit */\n');
+    const cssPath = await writeThemeFixture(fixture, originalCss);
+    const child = spawn(process.execPath, fixture.args, { signal: AbortSignal.timeout(12_000), stdio: 'ignore' });
+
+    assert.deepEqual(await once(child, 'close'), [1, null]);
+    const receipt = JSON.parse(await readFile(fixture.receipt, 'utf8'));
+    assert.equal(receipt.stage, 'live-theme-edit');
+    assert.equal(receipt.errorType, 'AssertionFailed');
+    assert.deepEqual(receipt.assertions.filter(entry => entry.name === 'theme-source-starts-with-first-marker'),
+        [{ name: 'theme-source-starts-with-first-marker', passed: false }]);
+    assert.equal(receipt.resourcesClosed, true);
+    assert.deepEqual(await readFile(cssPath), originalCss);
+});
+
+test('cancellation during the initial theme fetch leaves the stylesheet untouched', { timeout: 15_000 }, async t => {
+    const fixture = await prepareDriver(t, cancelledThemePlaywright);
+    const originalCss = Buffer.from('/* before-edit */\nbody { color: navy; }\n');
+    const cssPath = await writeThemeFixture(fixture, originalCss);
 
     const child = spawn(process.execPath, fixture.args, {
         env: { ...process.env, FIXTURE_THEME_CSS_PATH: cssPath },

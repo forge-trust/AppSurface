@@ -256,8 +256,8 @@ def qualified_worker_reconciliation_seconds(envelope: dict) -> Optional[Union[in
     return seconds
 
 
-def has_aspire_free_references(envelope: dict) -> bool:
-    """Require reference inventories from both the worker and the pure Keycloak library."""
+def has_no_aspire_hosting_references(envelope: dict) -> bool:
+    """Require direct reference inventories without Aspire.Hosting names in either assembly."""
     for field in ('workerReferences', 'pureReferences'):
         references = envelope.get(field)
         if not isinstance(references, list) or not references:
@@ -692,6 +692,7 @@ def verify_post_seed_readback(
     receipt: JsonReceiptSnapshot,
     *,
     scenario: str,
+    drift: bool,
     acceptance_realm: Optional[str],
     check: Callable[[str, bool], None],
 ) -> dict:
@@ -706,7 +707,6 @@ def verify_post_seed_readback(
                   seed['applicationAttribute'] == [receipt.value['expectedAppSubject']]
                   and seed['applicationAttributeMultivalued'] is False
                   and seed['applicationAttributePermissions'] == {'view': ['admin'], 'edit': ['admin']})
-    drift = CASE_EXPECTATIONS[scenario].startup is StartupOutcome.DRIFT_REJECTED
     expected = readback.expected_after(baseline, scenario)
     check('single-declared-change' if drift else 'managed-state-unchanged',
           managed_state == expected and (managed_state != baseline) == drift)
@@ -759,7 +759,7 @@ def wait_for_host(
         if host_run.stopped_observation is None and (case / 'preclean.ready').exists():
             # The AppHost independently bounds shutdowns it starts itself.
             host_run.start_stop(now)
-            limit = min(limit, host_run.stop_deadline)
+            limit = host_run.stop_deadline
             host_run.stop_stage = 'observe-stopped'
             observation = observe_stopped_owner(host_run, stopped_command=stopped_command, checks=checks)
             publish_checkpoint_release(case / 'preclean.release', 'independently-observed-stopped', deadline=limit)
@@ -1066,7 +1066,7 @@ def main():
         else:
             check('same-volume-realm-client-identities', first_identity == cases_identity)
         check('extracted-worker-only', all(item['location'].startswith(('/proof/code/', '/usr/share/dotnet/'))
-              for item in envelope['assemblies']) and has_aspire_free_references(envelope))
+              for item in envelope['assemblies']) and has_no_aspire_hosting_references(envelope))
         check('public-client-reference-absent' if neutral else 'confidential-client-reference-present',
               (data / 'state/client-reference.json').is_file() != neutral
               and (data / 'private-anchor/input.json').is_file() != neutral)
@@ -1101,7 +1101,7 @@ def main():
         timing['seedCompleted'] = time.monotonic() - launch_time
         observed = read_state(host_run.inputs, data, seed=acceptance is not None)
         projection = json.dumps(verify_post_seed_readback(
-            baseline, observed, seed_receipt, scenario=scenario,
+            baseline, observed, seed_receipt, scenario=scenario, drift=drift,
             acceptance_realm=identity.realm if acceptance else None, check=check,
         ), indent=2)
         check('secret-free-readback', not any(value in projection for value in fixture_secrets.values()))

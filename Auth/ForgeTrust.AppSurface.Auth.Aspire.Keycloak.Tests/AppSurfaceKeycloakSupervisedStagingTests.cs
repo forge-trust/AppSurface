@@ -69,6 +69,12 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         try
         {
+            var leaseRoot = TestPathUtils.PathUnder(root, "leases");
+            var supervised = new AppSurfaceKeycloakSupervisedOptions
+            {
+                LeaseRoot = leaseRoot,
+                RunRoot = TestPathUtils.PathUnder(root, "runs")
+            };
             var calls = new List<string[]>();
             var volumeLists = 0;
             var docker = new SupervisedDocker("unix:///var/run/docker.sock", (_, args) =>
@@ -79,14 +85,11 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                     ["info", ..] => daemonId,
                     ["image", "inspect", ..] when scenario == "image-missing" => "[]",
                     ["image", "inspect", var image] when image == AppSurfaceKeycloakSupervisedOptions.TaggedQualifiedKeycloakImage => "[{\"Id\":\"fixture-keycloak-image\"}]",
-                    ["image", "inspect", "mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b"] => "[{\"Id\":\"fixture-runtime-image\"}]",
+                    ["image", "inspect", var image] when image == supervised.RuntimeImage => "[{\"Id\":\"fixture-runtime-image\"}]",
                     ["volume", "ls", ..] => (++volumeLists == 1 && scenario == "legacy-volume-vanished") || scenario == "already-attached"
                         ? volumeName : "",
-                    ["volume", "inspect", volumeName] => JsonSerializer.Serialize(new[]
-                    {
-                        new { Name = volumeName, Driver = "local", Scope = "local", CreatedAt = "created",
-                            Mountpoint = "/fixture/volumes/fixture-existing-data/_data", Options = (object?)null, Labels = (object?)null }
-                    }),
+                    ["volume", "inspect", volumeName] => SyntheticDockerVolumeInspection.Serialize(
+                        volumeName, "/fixture/volumes/fixture-existing-data/_data"),
                     ["volume", "create", volumeName] when scenario == "create-vanished" => volumeName,
                     ["ps", ..] when scenario == "already-attached" => new string('a', 64),
                     _ => throw new InvalidOperationException("Unexpected Docker operation during startup refusal.")
@@ -97,7 +100,6 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             var username = builder.AddParameter("test-admin", () => { resolved++; return "fixture-admin"; });
             var password = builder.AddParameter("test-password", () => { resolved++; return "fixture-only-password"; }, secret: true);
             var legacy = scenario.StartsWith("legacy-", StringComparison.Ordinal);
-            var leaseRoot = TestPathUtils.PathUnder(root, "leases");
             var options = new AppSurfaceKeycloakOptions
             {
                 KeycloakPort = ReservePort(),
@@ -105,7 +107,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 RequireIdentitySeed = true,
                 UsePersistentDataVolume = legacy,
                 PersistentVolumeName = scenario is "existing-owner" or "public-input-collision" || reservationRetained ? volumeName : null,
-                SupervisedExecution = new() { LeaseRoot = leaseRoot, RunRoot = TestPathUtils.PathUnder(root, "runs") }
+                SupervisedExecution = supervised
             };
             options.SeededUsers.Clear();
             if (scenario == "existing-owner")
@@ -416,6 +418,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         private readonly IDistributedApplicationBuilder _builder;
         private readonly string _leaseRoot;
         private readonly string _runRoot;
+        private readonly string _runtimeImage;
         private readonly ReadOnlyMemory<byte> _registeredDesiredJson;
         private readonly Dictionary<string, Action<CancellationToken>> _stageActions = new(StringComparer.Ordinal);
         private readonly List<string[]> _commands = [];
@@ -434,6 +437,8 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             File.WriteAllText(TestPathUtils.PathUnder(Payload, "Fixture.dll"), "staging-only payload");
             _leaseRoot = TestPathUtils.PathUnder(Root, "leases");
             _runRoot = TestPathUtils.PathUnder(Root, "runs");
+            var supervised = new AppSurfaceKeycloakSupervisedOptions { LeaseRoot = _leaseRoot, RunRoot = _runRoot };
+            _runtimeImage = supervised.RuntimeImage;
 
             _builder = CreateBuilder(Root);
             var admin = _builder.AddParameter("test-admin", () => Resolve(username));
@@ -447,7 +452,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 WebProofPort = ReservePort(),
                 RequireIdentitySeed = true,
                 ClientMode = client is null ? KeycloakClientMode.Public : KeycloakClientMode.Confidential,
-                SupervisedExecution = new() { LeaseRoot = _leaseRoot, RunRoot = _runRoot }
+                SupervisedExecution = supervised
             };
             options.SeededUsers.Clear();
 
@@ -589,8 +594,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             _commands.Add(args);
             if (args is ["info", ..]) return Task.FromResult("fixture-daemon");
             if (args is ["image", "inspect", var image]
-                && image is AppSurfaceKeycloakSupervisedOptions.TaggedQualifiedKeycloakImage
-                    or "mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b")
+                && (image == AppSurfaceKeycloakSupervisedOptions.TaggedQualifiedKeycloakImage || image == _runtimeImage))
                 return Task.FromResult("[{\"Id\":\"fixture-image\"}]");
             throw new InvalidOperationException("A staging failure must not reach a Docker mutation");
         }

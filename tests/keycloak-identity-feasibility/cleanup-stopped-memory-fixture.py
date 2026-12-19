@@ -16,7 +16,8 @@ import time
 import uuid
 
 import memory_fixture as boundary
-from replay_environment import STOP_BOUND_SECONDS, CleanupProgress, read_json_receipt, sync_directory
+from replay_environment import (STOP_BOUND_SECONDS, CleanupProgress, cleanup_failure_marker_fields,
+                                read_json_receipt, sync_directory)
 
 
 def main():
@@ -129,11 +130,11 @@ def main():
                 try:
                     marker_after = active.read_bytes()
                 except FileNotFoundError:
-                    result.update(activeMarkerRetained=False, retainedMarkerUnchanged=False)
+                    result.update(cleanup_failure_marker_fields(marker_before, None))
                 except OSError:
                     pass
                 else:
-                    result.update(activeMarkerRetained=True, retainedMarkerUnchanged=marker_after == marker_before)
+                    result.update(cleanup_failure_marker_fields(marker_before, marker_after))
                 try:
                     write_receipt()
                 except OSError as evidence_error:

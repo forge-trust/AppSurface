@@ -101,9 +101,9 @@ internal static class SolutionCoverageHandoff
     {
         identity.Validate();
         run.RequireComplete();
-        var input = Path.Join(Path.GetFullPath(collection), "coverage");
+        var input = PathUtils.PathUnder(Path.GetFullPath(collection), "coverage");
         CoveragePaths.RejectCollectionLinks(input);
-        var receiptPath = Path.Join(input, ReceiptName);
+        var receiptPath = PathUtils.PathUnder(input, ReceiptName);
         CoveragePaths.RejectCollectionLinks(receiptPath);
         if (Directory.Exists(receiptPath))
             throw new InvalidDataException("Coverage collection receipt must be a file.");

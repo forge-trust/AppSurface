@@ -271,35 +271,11 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             await ObservationCoverageSupplement.ValidateReplayInputsAsync(replay, cancellationToken).ConfigureAwait(false);
         }
         Directory.CreateDirectory(coverage);
-        var collectionStart = Stopwatch.GetTimestamp();
-        await RunCoverageCollectorAsync(root, coverage, proof, expected, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);
-        var report = PathUtils.PathUnder(coverage, CoverageProjectShard.ReportFileName);
-        var timings = PathUtils.PathUnder(coverage, "timings.json");
-        IReadOnlyList<string>? canonicalCoverageReports = null;
-        using (var timingsDocument = ReadJson(timings, MaxTimingsJson, cancellationToken))
-        {
-            var projects = ValidateCollectedCoverage(timingsDocument.RootElement, expected, report);
-            if (replay is not null)
-                canonicalCoverageReports = ResolveCanonicalReports(coverage, projects);
-        }
-
-        SolutionCoverageCompilerSymbols? compilerSymbols = null;
-        if (_settings.IncludeKeycloakNativeCoverage)
-        {
-            await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
-            compilerSymbols = await KeycloakCompilerSymbolHandoff.StageCompilerSymbolsAsync(
-                root, coverage, "Release", cancellationToken).ConfigureAwait(false);
-        }
-        if (replay is not null)
-        {
-            await ObservationCoverageSupplement.ComposeAsync(replay, canonicalCoverageReports!,
-                merge: (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof,
-                    token, executable, ObservationMergeTimeout(Stopwatch.GetElapsedTime(collectionStart))),
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
+        var collectedOutputs = await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof,
+            CollectionCommandTimeout, cancellationToken, replay).ConfigureAwait(false);
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         await SolutionCoverageHandoff.WriteAsync(coverage, identity, workflow.CollectionRun, cancellationToken,
-            compilerSymbols).ConfigureAwait(false);
+            collectedOutputs.CompilerSymbols).ConfigureAwait(false);
     }
 
     private async Task<SolutionCoverageIdentity> ReadIdentityAsync(string root, List<CommandProof> proof, CancellationToken cancellationToken)
@@ -312,18 +288,27 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         return identity;
     }
 
-    /// <summary>Collects and validates coverage against the initial solution inventory before staging compiler inputs.</summary>
+    /// <summary>Collects and validates coverage against the initial solution inventory, then stages any symbols and composes any replay.</summary>
     /// <remarks>Checks the source before staging symbols. Callers recheck the source before publishing a receipt or running gates.</remarks>
     private async Task<CollectedCoverage> CollectCoverageAsync(string root, string coverage, string commit,
-        IReadOnlyList<string> expected, List<CommandProof> proof, TimeSpan commandTimeout, CancellationToken cancellationToken)
+        IReadOnlyList<string> expected, List<CommandProof> proof, TimeSpan commandTimeout, CancellationToken cancellationToken,
+        ObservationReplayRequest? replay = null)
     {
+        var collectionStart = Stopwatch.GetTimestamp();
         await RunCoverageCollectorAsync(root, coverage, proof, expected, commandTimeout, cancellationToken).ConfigureAwait(false);
-        var collectedOutputs = ValidateCollectedOutputs(coverage, expected, cancellationToken);
+        var collectedOutputs = ValidateCollectedOutputs(coverage, expected, cancellationToken, resolveCanonicalReports: replay is not null);
         if (_settings.IncludeKeycloakNativeCoverage)
         {
             await RequireUnchangedSourceAsync(root, commit, proof, cancellationToken).ConfigureAwait(false);
             var symbols = await KeycloakCompilerSymbolHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
             collectedOutputs = collectedOutputs with { CompilerSymbols = symbols };
+        }
+        if (replay is not null)
+        {
+            await ObservationCoverageSupplement.ComposeAsync(replay, collectedOutputs.CanonicalReports,
+                merge: (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof,
+                    token, executable, ObservationMergeTimeout(Stopwatch.GetElapsedTime(collectionStart))),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         return collectedOutputs;
     }
@@ -385,14 +370,18 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (head != commit || status.Length != 0) throw new InvalidDataException("CI coverage requires the unchanged checked-out commit.");
     }
 
+    /// <summary>Checks the primary report and timings, resolving the canonical shards when a replay needs them.</summary>
     private static CollectedCoverage ValidateCollectedOutputs(
-        string coverage, IReadOnlyList<string> expected, CancellationToken cancellationToken)
+        string coverage, IReadOnlyList<string> expected, CancellationToken cancellationToken, bool resolveCanonicalReports = false)
     {
         var report = PathUtils.PathUnder(coverage, CoverageProjectShard.ReportFileName);
         var timings = PathUtils.PathUnder(coverage, "timings.json");
         using var document = ReadJson(timings, MaxTimingsJson, cancellationToken);
-        _ = ValidateCollectedCoverage(document.RootElement, expected, report);
-        return new(report, timings);
+        var projects = ValidateCollectedCoverage(document.RootElement, expected, report);
+        return new(report, timings)
+        {
+            CanonicalReports = resolveCanonicalReports ? ResolveCanonicalReports(coverage, projects) : [],
+        };
     }
 
     /// <summary>Returns project entries from the validated timings snapshot, owned by the caller's JSON document.</summary>
@@ -708,7 +697,11 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     private static EvidenceProducerResult Failed(string message) => new(ProducerId, EvidenceProducerOutcome.Failed, [], message);
     private static EvidenceProducerResult Invalid(string message) => new(ProducerId, EvidenceProducerOutcome.Invalid, [], message);
     /// <summary>The validated collector outputs and the verified symbols for the selected Keycloak profile.</summary>
-    private sealed record CollectedCoverage(string Report, string Timings, SolutionCoverageCompilerSymbols? CompilerSymbols = null);
+    private sealed record CollectedCoverage(string Report, string Timings, SolutionCoverageCompilerSymbols? CompilerSymbols = null)
+    {
+        /// <summary>Canonical project reports for Observation composition, when requested.</summary>
+        internal IReadOnlyList<string> CanonicalReports { get; init; } = [];
+    }
 
     private sealed record WorkflowRunIdentities(SolutionCoverageRun CollectionRun,
         ObservationCoverageSupplement.ReplayContext CurrentReplayContext);

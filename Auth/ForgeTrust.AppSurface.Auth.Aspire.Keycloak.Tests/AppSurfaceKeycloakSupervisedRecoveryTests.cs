@@ -367,11 +367,8 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                     case "volume" when args[1] == "ls": return Task.FromResult(volume);
                     case "volume" when args[1] == "inspect":
                         var changed = variant == "changed-volume-during-observation" && ++inspectVolumeCount > 1;
-                        return Task.FromResult(JsonSerializer.Serialize(new[]
-                        {
-                            new { Name = volume, Driver = "local", Scope = "local", CreatedAt = changed ? "replacement" : "created", Mountpoint = mountpoint,
-                                Options = (object?)null, Labels = (object?)null }
-                        }));
+                        return Task.FromResult(SyntheticDockerVolumeInspection.Serialize(
+                            volume, mountpoint, changed ? "replacement" : "created"));
                     case "image": return Task.FromResult(JsonSerializer.Serialize(new[] { new { Id = imageId } }));
                     case "create":
                         observedName = args[2];

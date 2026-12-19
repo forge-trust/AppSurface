@@ -82,20 +82,5 @@ internal static class CoverageTimingInventory
     /// <returns>Whether the field was present exactly once with the required type.</returns>
     internal static bool TryGetUniqueProperty(
         JsonElement element, string name, JsonValueKind kind, out JsonElement value)
-    {
-        value = default;
-        if (element.ValueKind != JsonValueKind.Object) return false;
-
-        var found = false;
-        foreach (var property in element.EnumerateObject())
-        {
-            if (!property.NameEquals(name)) continue;
-            if (found || property.Value.ValueKind != kind) return false;
-
-            found = true;
-            value = property.Value;
-        }
-
-        return found;
-    }
+        => CoverageJsonProperties.TryGetUniqueProperty(element, name, out value) && value.ValueKind == kind;
 }

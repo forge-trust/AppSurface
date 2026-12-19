@@ -583,7 +583,7 @@ function isApprovedThemeResponse(response, origin, marker) {
 
 async function proveLiveTheme(page, theme, origin, signal) {
     const sourceTheme = fs.readFileSync(theme.cssPath, 'utf8');
-    check('theme-source-starts-with-first-marker', sourceTheme.includes(theme.initialComment));
+    check('theme-source-starts-with-first-marker', sourceTheme.startsWith(theme.initialComment));
     const stylesheets = await page.locator('link[rel=stylesheet]').evaluateAll(nodes => nodes.map(node => node.href));
     const matches = stylesheets.filter(href => {
         const url = new URL(href);

@@ -1185,11 +1185,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 return args[1] switch
                 {
                     "ls" => Task.FromResult(_volumeExists ? VolumeName : string.Empty),
-                    "inspect" when _volumeExists && args[2] == VolumeName => Task.FromResult(JsonSerializer.Serialize(new[]
-                    {
-                        new { Name = VolumeName, Driver = "local", Scope = "local", CreatedAt = "created",
-                            Mountpoint = VolumeRoot, Options = (object?)null, Labels = (object?)null }
-                    })),
+                    "inspect" when _volumeExists && args[2] == VolumeName => Task.FromResult(
+                        SyntheticDockerVolumeInspection.Serialize(VolumeName, VolumeRoot)),
                     "create" when !_volumeExists && args[2] == VolumeName => CreateVolume(),
                     _ => throw new InvalidOperationException("Unexpected synthetic volume command.")
                 };

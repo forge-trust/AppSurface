@@ -608,14 +608,14 @@ internal static class CoverageRunCollectorVersionPreflight
             using var document = JsonDocument.Parse(capabilityJson, new JsonDocumentOptions { MaxDepth = 32 });
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object
-                || !TryGetUniqueProperty(root, "Properties", out var properties)
+                || !CoverageJsonProperties.TryGetUniqueProperty(root, "Properties", out var properties)
                 || properties.ValueKind != JsonValueKind.Object)
             {
                 return false;
             }
 
             if (framework is null
-                && TryGetUniqueProperty(properties, "TargetFrameworks", out var targetFrameworks)
+                && CoverageJsonProperties.TryGetUniqueProperty(properties, "TargetFrameworks", out var targetFrameworks)
                 && targetFrameworks.ValueKind == JsonValueKind.String
                 && !string.IsNullOrWhiteSpace(targetFrameworks.GetString()))
             {
@@ -624,16 +624,16 @@ internal static class CoverageRunCollectorVersionPreflight
             }
 
             if (framework is not null
-                && (!TryGetUniqueProperty(properties, "TargetFramework", out var evaluatedFramework)
+                && (!CoverageJsonProperties.TryGetUniqueProperty(properties, "TargetFramework", out var evaluatedFramework)
                     || evaluatedFramework.ValueKind != JsonValueKind.String
                     || !string.Equals(evaluatedFramework.GetString(), framework, StringComparison.Ordinal)))
             {
                 return false;
             }
 
-            if (!TryGetUniqueProperty(root, "Items", out var items)
+            if (!CoverageJsonProperties.TryGetUniqueProperty(root, "Items", out var items)
                 || items.ValueKind != JsonValueKind.Object
-                || !TryGetUniqueProperty(items, "PackageReference", out var packageReferences)
+                || !CoverageJsonProperties.TryGetUniqueProperty(items, "PackageReference", out var packageReferences)
                 || packageReferences.ValueKind != JsonValueKind.Array)
             {
                 return false;
@@ -657,7 +657,7 @@ internal static class CoverageRunCollectorVersionPreflight
                 return string.Equals(evaluatedVersion.Trim(), requiredVersion, StringComparison.Ordinal);
             }
 
-            if (!TryGetUniqueProperty(items, "PackageVersion", out var packageVersions)
+            if (!CoverageJsonProperties.TryGetUniqueProperty(items, "PackageVersion", out var packageVersions)
                 || packageVersions.ValueKind != JsonValueKind.Array)
             {
                 return false;
@@ -685,7 +685,7 @@ internal static class CoverageRunCollectorVersionPreflight
         try
         {
             using var capability = JsonDocument.Parse(capabilityJson, new JsonDocumentOptions { MaxDepth = 32 });
-            if (!TryGetUniqueProperty(capability.RootElement, "Properties", out var properties)) return false;
+            if (!CoverageJsonProperties.TryGetUniqueProperty(capability.RootElement, "Properties", out var properties)) return false;
             if (framework is null && TryReadOptionalString(properties, "TargetFrameworks", out var frameworks)
                 && !string.IsNullOrWhiteSpace(frameworks)) return true;
             if (framework is null && !TryReadOptionalString(properties, "TargetFramework", out framework)) return false;
@@ -709,12 +709,12 @@ internal static class CoverageRunCollectorVersionPreflight
             parent.VerifyArtifactBinding();
             using var restored = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
             var root = restored.RootElement;
-            if (!TryGetUniqueProperty(root, "project", out var projectNode)
-                || !TryGetUniqueProperty(projectNode, "restore", out var restore)
+            if (!CoverageJsonProperties.TryGetUniqueProperty(root, "project", out var projectNode)
+                || !CoverageJsonProperties.TryGetUniqueProperty(projectNode, "restore", out var restore)
                 || !TryReadOptionalString(restore, "projectPath", out var restoredProject) || string.IsNullOrWhiteSpace(restoredProject)
                 || !string.Equals(Path.GetFullPath(restoredProject), project, comparison)
-                || !TryGetUniqueProperty(root, "targets", out var targets) || targets.ValueKind != JsonValueKind.Object
-                || !TryGetUniqueProperty(root, "libraries", out var libraries) || libraries.ValueKind != JsonValueKind.Object) return false;
+                || !CoverageJsonProperties.TryGetUniqueProperty(root, "targets", out var targets) || targets.ValueKind != JsonValueKind.Object
+                || !CoverageJsonProperties.TryGetUniqueProperty(root, "libraries", out var libraries) || libraries.ValueKind != JsonValueKind.Object) return false;
             var identity = CollectorPackageId + "/" + requiredVersion;
             var matches = targets.EnumerateObject().Where(target => target.Name == framework
                 || target.Name.StartsWith(framework + "/", StringComparison.Ordinal)).ToArray();
@@ -738,14 +738,14 @@ internal static class CoverageRunCollectorVersionPreflight
 
     private static bool IsPackage(JsonElement item, string packageId)
         => item.ValueKind == JsonValueKind.Object
-            && TryGetUniqueProperty(item, "Identity", out var identity)
+            && CoverageJsonProperties.TryGetUniqueProperty(item, "Identity", out var identity)
             && identity.ValueKind == JsonValueKind.String
             && string.Equals(identity.GetString(), packageId, StringComparison.OrdinalIgnoreCase);
 
     private static bool TryReadOptionalString(JsonElement item, string name, out string? value)
     {
         value = null;
-        if (!TryGetUniqueProperty(item, name, out var property, required: false))
+        if (!CoverageJsonProperties.TryGetUniqueProperty(item, name, out var property, required: false))
         {
             return false;
         }
@@ -762,29 +762,6 @@ internal static class CoverageRunCollectorVersionPreflight
 
         value = property.GetString();
         return true;
-    }
-
-    private static bool TryGetUniqueProperty(JsonElement item, string name, out JsonElement value, bool required = true)
-    {
-        value = default;
-        if (item.ValueKind != JsonValueKind.Object)
-        {
-            return false;
-        }
-
-        var count = 0;
-        foreach (var property in item.EnumerateObject())
-        {
-            if (!string.Equals(property.Name, name, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            value = property.Value;
-            count++;
-        }
-
-        return count == 1 || !required && count == 0;
     }
 }
 

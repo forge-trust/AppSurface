@@ -502,6 +502,41 @@ class StoppedMemoryCleanupReceiptTests(unittest.TestCase):
             self.assertEqual(replacement_marker, active_marker.read_bytes())
             self.assertEqual(hashlib.sha256(original).hexdigest(), result["originalReceiptSha256"])
 
+    def test_missing_marker_after_removal_is_reported_as_changed(self):
+        cleanup = self.cleanup
+        with tempfile.TemporaryDirectory(prefix="i888-memory-run-") as temporary:
+            root = Path(temporary).resolve()
+            private_input, _, _, receipt, evidence = self.create_fixture(root)
+            active_marker = root / "active.json"
+            argv = ["cleanup-stopped-memory-fixture.py", "--receipt", str(receipt),
+                    "--evidence", str(evidence)]
+            docker = Mock()
+
+            def remove_then_drop_marker(*command, **_kwargs):
+                if command[0] == "rm":
+                    self.assertEqual("container-3", command[1])
+                    active_marker.unlink()
+                else:
+                    self.assertEqual("ps", command[0])
+                return CompletedProcess(command, 0, "", "")
+
+            docker.run.side_effect = remove_then_drop_marker
+            observed = CompletedProcess([], 0, json.dumps(self.stopped_observation(root)), "")
+            with patch("sys.argv", argv), patch.object(cleanup.os, "umask"), \
+                    patch.object(cleanup.boundary, "MEMORY_FIXTURE_ROOT_PARENT", root.parent), \
+                    patch.object(cleanup.boundary, "Docker", return_value=docker), \
+                    patch.object(cleanup.boundary, "verify_stopped"), \
+                    patch.object(cleanup.boundary.subprocess, "run", return_value=observed):
+                with self.assertRaises(FileNotFoundError):
+                    cleanup.main()
+
+            result = json.loads((evidence / "receipt.json").read_text())
+            self.assertFalse(result["passed"])
+            self.assertFalse(result["activeMarkerRetained"])
+            self.assertFalse(result["retainedMarkerUnchanged"])
+            self.assertEqual(["container-3"], result["resourcesRemoved"])
+            self.assertTrue(private_input.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,8 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 public sealed class RealmReconciliationTests
 {
     private static readonly Uri BaseAddress = new("https://localhost:8443/");
+    private const string MapperCollectionPath = "/admin/realms/sample/clients/client-internal/protocol-mappers/models";
+    private const string ProviderCollectionPath = "/admin/realms/sample/identity-provider/instances";
 
     [Flags]
     private enum CommonSuccessRoutes
@@ -25,6 +27,7 @@ public sealed class RealmReconciliationTests
         Client = 4,
         Discovery = 8,
         AuthorizationChallenge = 16,
+        EmptyManagedCollections = 32,
         Oidc = Discovery | AuthorizationChallenge
     }
 
@@ -48,6 +51,10 @@ public sealed class RealmReconciliationTests
                 && request.Method == HttpMethod.Get
                 && path == "/admin/realms/sample/clients?clientId=web-app")
                 return Json(HttpStatusCode.OK, "[" + ReconcileClientJson() + "]");
+            if (routes.HasFlag(CommonSuccessRoutes.EmptyManagedCollections)
+                && request.Method == HttpMethod.Get
+                && path is MapperCollectionPath or ProviderCollectionPath)
+                return Json(HttpStatusCode.OK, "[]");
 
             response = StandardOidcResponse(request, routes);
             if (response is not null) return response;
@@ -62,14 +69,26 @@ public sealed class RealmReconciliationTests
         var path = request.RequestUri!.PathAndQuery;
         if (routes.HasFlag(CommonSuccessRoutes.Discovery)
             && path == "/realms/sample/.well-known/openid-configuration")
-            return Json(HttpStatusCode.OK, "{\"issuer\":\"https://localhost:8443/realms/sample\"}");
+            return StandardDiscoveryResponse();
         if (routes.HasFlag(CommonSuccessRoutes.AuthorizationChallenge)
             && path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("<form id=\"kc-form-login\"></form>", Encoding.UTF8, "text/html")
-            };
+            return StandardAuthorizationChallengeResponse();
         return null;
+    }
+
+    private static HttpResponseMessage StandardDiscoveryResponse()
+        => Json(HttpStatusCode.OK, "{\"issuer\":\"https://localhost:8443/realms/sample\"}");
+
+    private static HttpResponseMessage StandardAuthorizationChallengeResponse() => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent("<form id=\"kc-form-login\"></form>", Encoding.UTF8, "text/html")
+    };
+
+    private static void AssertUnknownWriteOutcome(RealmReconcileResult result)
+    {
+        Assert.Equal("UnknownWriteOutcome", result.Code);
+        Assert.Equal("Unknown", result.Effect);
+        Assert.Equal("InspectBeforeRetry", result.Recovery);
     }
 
     [Fact]
@@ -905,9 +924,7 @@ public sealed class RealmReconciliationTests
         var result = await RealmReconciler.ReconcileAsync(client, desired, credentials, CancellationToken.None);
 
         Assert.False(result.Ready);
-        Assert.Equal("UnknownWriteOutcome", result.Code);
-        Assert.Equal("Unknown", result.Effect);
-        Assert.Equal("InspectBeforeRetry", result.Recovery);
+        AssertUnknownWriteOutcome(result);
         Assert.Equal(1, result.Writes);
         Assert.Equal(1, result.UnknownWrites);
         Assert.Equal(1, handler.Requests.Count(request => request.Method == HttpMethod.Post && request.PathAndQuery == "/admin/realms/sample/clients"));
@@ -1055,9 +1072,7 @@ public sealed class RealmReconciliationTests
         var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), cancellation.Token);
 
         Assert.False(result.Ready);
-        Assert.Equal("UnknownWriteOutcome", result.Code);
-        Assert.Equal("Unknown", result.Effect);
-        Assert.Equal("InspectBeforeRetry", result.Recovery);
+        AssertUnknownWriteOutcome(result);
         Assert.Equal(1, result.Writes);
         Assert.Equal(1, result.UnknownWrites);
         Assert.Equal(0, result.Retries);
@@ -1209,10 +1224,8 @@ public sealed class RealmReconciliationTests
         var result = await RealmReconciler.ReconcileAsync(client, Desired(), Credentials(), CancellationToken.None);
 
         Assert.False(result.Ready);
-        Assert.Equal("UnknownWriteOutcome", result.Code);
+        AssertUnknownWriteOutcome(result);
         Assert.Equal("client-reconcile", result.Stage);
-        Assert.Equal("Unknown", result.Effect);
-        Assert.Equal("InspectBeforeRetry", result.Recovery);
         Assert.Equal("client-internal", result.ClientInternalId);
         Assert.Equal(1, result.UnknownWrites);
         Assert.Equal(0, result.Retries);
@@ -1262,7 +1275,7 @@ public sealed class RealmReconciliationTests
                 "/admin/realms/sample/clients/client-internal/protocol-mappers/models" or
                     "/admin/realms/sample/identity-provider/instances" => Json(HttpStatusCode.OK, "[]"),
                 "/realms/sample/.well-known/openid-configuration" =>
-                    Json(HttpStatusCode.OK, "{\"issuer\":\"https://localhost:8443/realms/sample\"}"),
+                    StandardDiscoveryResponse(),
                 "/realms/sample/protocol/openid-connect/auth" =>
                     new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<form id=\"kc-form-login\"></form>") },
                 _ => null
@@ -1377,7 +1390,8 @@ public sealed class RealmReconciliationTests
 
         var updated = false;
         JsonObject? clientPatch = null;
-        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm,
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm
+            | CommonSuccessRoutes.EmptyManagedCollections | CommonSuccessRoutes.Oidc,
             (request, _) =>
         {
             var path = request.RequestUri!.PathAndQuery;
@@ -1389,16 +1403,6 @@ public sealed class RealmReconciliationTests
                 updated = true;
                 return Json(HttpStatusCode.NoContent, "");
             }
-            if (path == "/admin/realms/sample/clients/client-internal/protocol-mappers/models"
-                || path == "/admin/realms/sample/identity-provider/instances")
-                return Json(HttpStatusCode.OK, "[]");
-            if (path == "/realms/sample/.well-known/openid-configuration")
-                return Json(HttpStatusCode.OK, "{\"issuer\":\"https://localhost:8443/realms/sample\"}");
-            if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("<form id=\"kc-form-login\"></form>", Encoding.UTF8, "text/html")
-                };
             return null;
         });
         using var client = Client(handler);
@@ -1503,9 +1507,7 @@ public sealed class RealmReconciliationTests
         var result = await RealmReconciler.ReconcileAsync(client, desired, credentials, CancellationToken.None);
 
         Assert.False(result.Ready);
-        Assert.Equal("UnknownWriteOutcome", result.Code);
-        Assert.Equal("Unknown", result.Effect);
-        Assert.Equal("InspectBeforeRetry", result.Recovery);
+        AssertUnknownWriteOutcome(result);
         Assert.Equal(1, result.Writes);
         Assert.Equal(1, result.UnknownWrites);
         Assert.Equal("google", persistedBroker?["providerId"]?.GetValue<string>());
@@ -1534,12 +1536,9 @@ public sealed class RealmReconciliationTests
                 if (path == "/admin/realms/sample/clients/client-internal/protocol-mappers/models")
                     return Json(HttpStatusCode.OK, "[]");
                 if (path == "/realms/sample/.well-known/openid-configuration")
-                    return Json(HttpStatusCode.OK, "{\"issuer\":\"https://localhost:8443/realms/sample\"}");
+                    return StandardDiscoveryResponse();
                 if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
-                    return new HttpResponseMessage(HttpStatusCode.OK)
-                    {
-                        Content = new StringContent("<form id=\"kc-form-login\"></form>", Encoding.UTF8, "text/html")
-                    };
+                    return StandardAuthorizationChallengeResponse();
                 return null;
             });
         using var client = Client(handler);
@@ -1640,7 +1639,7 @@ public sealed class RealmReconciliationTests
                 if (path == "/admin/realms/sample/clients/client-internal/protocol-mappers/models")
                     return Json(HttpStatusCode.OK, "[]");
                 if (path == "/realms/sample/.well-known/openid-configuration")
-                    return Json(HttpStatusCode.OK, """{"issuer":"https://localhost:8443/realms/sample"}""");
+                    return StandardDiscoveryResponse();
                 if (path == "/realms/sample/protocol/openid-connect/auth")
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<form id=\"kc-form-login\"></form>") };
                 return null;
@@ -1793,7 +1792,7 @@ public sealed class RealmReconciliationTests
                 return Json(HttpStatusCode.NoContent, "");
             }
             if (path == "/realms/sample/.well-known/openid-configuration")
-                return Json(HttpStatusCode.OK, """{"issuer":"https://localhost:8443/realms/sample"}""");
+                return StandardDiscoveryResponse();
             if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""<form id="kc-form-login"></form>""") };
             throw new InvalidOperationException("Unexpected Admin API request.");
@@ -1877,7 +1876,7 @@ public sealed class RealmReconciliationTests
             if (path is "/admin/realms/sample/clients/client-internal/protocol-mappers/models" or "/admin/realms/sample/identity-provider/instances")
                 return Json(HttpStatusCode.OK, "[]");
             if (path == "/realms/sample/.well-known/openid-configuration")
-                return Json(HttpStatusCode.OK, """{"issuer":"https://localhost:8443/realms/sample"}""");
+                return StandardDiscoveryResponse();
             if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""<form id="kc-form-login"></form>""") };
             throw new InvalidOperationException("Unexpected Admin API request.");
@@ -2080,9 +2079,7 @@ public sealed class RealmReconciliationTests
         var result = await RealmReconciler.ReconcileAsync(client, desired, Credentials(), CancellationToken.None);
 
         Assert.False(result.Ready);
-        Assert.Equal("UnknownWriteOutcome", result.Code);
-        Assert.Equal("Unknown", result.Effect);
-        Assert.Equal("InspectBeforeRetry", result.Recovery);
+        AssertUnknownWriteOutcome(result);
         Assert.Equal("mapper-reconcile", result.Stage);
         Assert.Equal(1, result.Writes);
         Assert.Equal(1, result.UnknownWrites);
@@ -2261,7 +2258,7 @@ public sealed class RealmReconciliationTests
                     return Json(HttpStatusCode.ServiceUnavailable, "{}");
                 }
                 if (path == "/realms/sample/.well-known/openid-configuration")
-                    return Json(HttpStatusCode.OK, """{"issuer":"https://localhost:8443/realms/sample"}""");
+                    return StandardDiscoveryResponse();
                 if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""<form id="kc-form-login"></form>""") };
                 return null;
@@ -2368,7 +2365,7 @@ public sealed class RealmReconciliationTests
                 return Json(HttpStatusCode.OK, "[]");
             if (path == "/realms/sample/.well-known/openid-configuration") return Json(HttpStatusCode.OK, "{\"issuer\":\"" + issuer + "\"}");
             if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<form id=\"kc-form-login\"></form>", Encoding.UTF8, "text/html") };
+                return StandardAuthorizationChallengeResponse();
             return null;
         });
         using var client = Client(handler);
@@ -2442,7 +2439,7 @@ public sealed class RealmReconciliationTests
                 "/admin/realms/sample/clients/client-internal/protocol-mappers/models" or
                     "/admin/realms/sample/identity-provider/instances" => Json(HttpStatusCode.OK, "[]"),
                 "/realms/sample/.well-known/openid-configuration" =>
-                    Json(HttpStatusCode.OK, """{"issuer":"https://localhost:8443/realms/sample"}"""),
+                    StandardDiscoveryResponse(),
                 "/realms/sample/protocol/openid-connect/auth" =>
                     new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""<form id="kc-form-login"></form>""") },
                 _ => null
@@ -2538,7 +2535,7 @@ public sealed class RealmReconciliationTests
                     || path == "/admin/realms/sample/identity-provider/instances")
                     return Json(HttpStatusCode.OK, "[]");
                 if (path == "/realms/sample/.well-known/openid-configuration")
-                    return Json(HttpStatusCode.OK, "{\"issuer\":\"https://localhost:8443/realms/sample\"}");
+                    return StandardDiscoveryResponse();
                 if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
                 {
                     const string loginForm = "<form id=\"kc-form-login\"></form>";
@@ -2613,10 +2610,8 @@ public sealed class RealmReconciliationTests
     [InlineData("broker", "same-target")]
     public async Task UncertainRemovalRequiresVerifiedReadbackBeforeRetry(string target, string readback)
     {
-        const string mapperPath = "/admin/realms/sample/clients/client-internal/protocol-mappers/models";
-        const string brokerPath = "/admin/realms/sample/identity-provider/instances";
         var isMapper = target == "mapper";
-        var collectionPath = isMapper ? mapperPath : brokerPath;
+        var collectionPath = isMapper ? MapperCollectionPath : ProviderCollectionPath;
         var deletePath = collectionPath + (isMapper ? "/mapper-id" : "/legacy");
         var owned = new JsonObject
         {
@@ -2629,7 +2624,8 @@ public sealed class RealmReconciliationTests
         if (readback == "different-id") refreshed["id"] = "other-id";
         var retryAllowed = readback == "same-target";
         var deletes = 0;
-        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm | CommonSuccessRoutes.Client,
+        var handler = SuccessfulHandler(CommonSuccessRoutes.AdministratorToken | CommonSuccessRoutes.Realm | CommonSuccessRoutes.Client
+            | CommonSuccessRoutes.EmptyManagedCollections | CommonSuccessRoutes.Discovery,
             (request, _) =>
             {
                 var path = request.RequestUri!.PathAndQuery;
@@ -2639,11 +2635,8 @@ public sealed class RealmReconciliationTests
                     if (readback == "unavailable") return Json(HttpStatusCode.NotFound, "{}");
                     return Json(HttpStatusCode.OK, deletes == 1 ? "[" + refreshed.ToJsonString() + "]" : "[]");
                 }
-                if (path == mapperPath || path == brokerPath) return Json(HttpStatusCode.OK, "[]");
                 if (path == deletePath && request.Method == HttpMethod.Delete)
                     return Json(++deletes == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.NoContent, "");
-                if (path == "/realms/sample/.well-known/openid-configuration")
-                    return Json(HttpStatusCode.OK, """{"issuer":"https://localhost:8443/realms/sample"}""");
                 if (path.StartsWith("/realms/sample/protocol/openid-connect/auth?", StringComparison.Ordinal))
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""<form id="kc-form-login"></form>""") };
                 return null;
@@ -2848,10 +2841,8 @@ public sealed class RealmReconciliationTests
         var result = await RealmReconciler.ReconcileAsync(client, desired, credentials, CancellationToken.None);
 
         Assert.False(result.Ready);
-        Assert.Equal("UnknownWriteOutcome", result.Code);
+        AssertUnknownWriteOutcome(result);
         Assert.Equal("broker-reconcile", result.Stage);
-        Assert.Equal("Unknown", result.Effect);
-        Assert.Equal("InspectBeforeRetry", result.Recovery);
         Assert.Equal(1, result.Writes);
         Assert.Equal(1, result.UnknownWrites);
         Assert.Single(handler.Requests, request => request.Method == HttpMethod.Post && request.PathAndQuery == brokerPath);

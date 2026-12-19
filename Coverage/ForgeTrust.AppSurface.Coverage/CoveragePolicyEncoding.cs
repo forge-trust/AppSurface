@@ -142,49 +142,48 @@ internal static partial class CoveragePolicyEncoding
     /// <returns>Canonical UTF-8 bytes without a BOM or insignificant whitespace.</returns>
     internal static byte[] CanonicalBytes(CoverageFanInPolicy policy)
     {
-        var element = ToElement(policy);
+        var projected = JsonSerializer.SerializeToElement(Freeze(policy), Json);
         using var memory = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(memory, new() { Encoder = JavaScriptEncoder.Default })) Write(writer, element);
+        using (var writer = new Utf8JsonWriter(memory, new() { Encoder = JavaScriptEncoder.Default })) Write(writer, projected);
         return memory.ToArray();
     }
 
     /// <summary>Return the canonical JSON snapshot used by the facade and internal operation engine.</summary>
     /// <remarks>
-    /// This method freezes the input and selects an explicit field whitelist for each supported contract version.
+    /// This method freezes the input and uses the policy converter's explicit field whitelist for the contract version.
     /// Version 2 omits <c>contractVersion</c> and <c>reportProfileId</c>; version 3 includes both fields.
     /// </remarks>
     /// <param name="policy">Policy to validate and project.</param>
     /// <returns>A detached JSON element with canonical property ordering and normalized numeric values.</returns>
     /// <exception cref="ArgumentException">The policy is invalid or selects an unsupported contract/profile.</exception>
-    internal static JsonElement ToElement(CoverageFanInPolicy policy)
-    {
-        var frozen = Freeze(policy);
-        var projected = frozen.ContractVersion switch
-        {
-            LegacyContractVersion => JsonSerializer.SerializeToElement(new PolicyV2Document(
-                frozen.Gate, frozen.Instrumentation, frozen.Limits, frozen.Run, frozen.Source,
-                frozen.Supplements, frozen.TestProjects), Json),
-            ReportApplicabilityContractVersion => JsonSerializer.SerializeToElement(new PolicyV3Document(
-                frozen.ContractVersion, frozen.ReportProfileId!, frozen.Gate, frozen.Instrumentation,
-                frozen.Limits, frozen.Run, frozen.Source, frozen.Supplements, frozen.TestProjects,
-                frozen.DiffPolicyId), Json),
-            _ => throw Invalid("contractVersion")
-        };
+    internal static JsonElement ToElement(CoverageFanInPolicy policy) => ParseCanonicalElement(CanonicalBytes(policy));
 
-        using var memory = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(memory, new() { Encoder = JavaScriptEncoder.Default })) Write(writer, projected);
-        using var document = JsonDocument.Parse(memory.ToArray());
+    /// <summary>Creates the engine's detached policy snapshot and matching digest from the same canonical bytes.</summary>
+    /// <param name="policy">Policy to validate and snapshot.</param>
+    /// <returns>The expected policy and its lowercase hexadecimal digest.</returns>
+    internal static CoverageFanInExpected CreateExpected(CoverageFanInPolicy policy)
+    {
+        var bytes = CanonicalBytes(policy);
+        return new(ParseCanonicalElement(bytes), DigestBytes(bytes));
+    }
+
+    private static JsonElement ParseCanonicalElement(byte[] bytes)
+    {
+        using var document = JsonDocument.Parse(bytes);
         return document.RootElement.Clone();
     }
 
     /// <summary>Compute the SHA-256 policy digest over the frozen encoding identifier and canonical policy bytes.</summary>
     /// <param name="policy">Policy to validate and digest.</param>
     /// <returns>Lowercase hexadecimal SHA-256 digest.</returns>
-    internal static string Digest(CoverageFanInPolicy policy)
+    internal static string Digest(CoverageFanInPolicy policy) => DigestBytes(CanonicalBytes(policy));
+
+    private static string DigestBytes(byte[] bytes)
     {
         var prefix = Encoding.UTF8.GetBytes(Version + "\n");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        hash.AppendData(prefix); hash.AppendData(CanonicalBytes(policy));
+        hash.AppendData(prefix);
+        hash.AppendData(bytes);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
@@ -385,16 +384,6 @@ internal static partial class CoveragePolicyEncoding
         public override void Write(Utf8JsonWriter writer, long value, JsonSerializerOptions options)
             => writer.WriteNumberValue(value);
     }
-
-    private sealed record PolicyV2Document(CoverageGatePolicy Gate, CoverageInstrumentation? Instrumentation,
-        CoverageOperationLimits? Limits, CoverageRunIdentity Run, CoverageSourceIdentity Source,
-        IReadOnlyList<CoverageSupplement> Supplements, IReadOnlyList<string> TestProjects);
-
-    private sealed record PolicyV3Document(int ContractVersion, string ReportProfileId, CoverageGatePolicy Gate,
-        CoverageInstrumentation? Instrumentation, CoverageOperationLimits? Limits, CoverageRunIdentity Run,
-        CoverageSourceIdentity Source, IReadOnlyList<CoverageSupplement> Supplements,
-        IReadOnlyList<string> TestProjects,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DiffPolicyId = null);
 
     private static (BigInteger Coefficient, int Scale) ParseDecimal(string raw)
     {

@@ -192,6 +192,37 @@ class CleanupLeaseTests(unittest.TestCase):
         self.assertEqual([["info", "--format", "{{.ID}}"]], commands)
         self.assertEqual([], self.removals)
 
+    def test_command_deadline_keeps_timeout_cap_and_diagnostic(self):
+        commands = []
+
+        def inventory(args, **kwargs):
+            commands.append((args[3:], kwargs["timeout"]))
+            return self.docker(args, **kwargs)
+
+        with patch.object(self.cleanup.time, "monotonic", side_effect=[100.0, 100.0, 130.0]):
+            with self.assertRaisesRegex(TimeoutError, "^fixture cleanup deadline$"):
+                self.run_cleanup(inventory)
+
+        self.assertEqual([(["info", "--format", "{{.ID}}"], 8)], commands)
+        self.assertEqual([], self.removals)
+        self.assertFalse((self.evidence / "receipt.json").exists())
+
+    def test_failed_removal_reports_an_already_absent_marker_as_unchanged(self):
+        def inventory(args, **kwargs):
+            if args[3:5] == ["volume", "rm"]:
+                return CompletedProcess(args, 1, "", "")
+            return self.docker(args, **kwargs)
+
+        with self.assertRaisesRegex(RuntimeError, "fixture inventory unavailable"):
+            self.run_cleanup(inventory)
+
+        result = json.loads((self.evidence / "receipt.json").read_text())
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["activeMarkerRetained"])
+        self.assertTrue(result["retainedMarkerUnchanged"])
+        self.assertEqual({"operation": "remove-volume", "target": self.volume},
+                         result["failure"]["unconfirmedRemoval"])
+
     def test_marker_published_before_lease_acquisition_blocks_removal(self):
         marker_bytes = json.dumps({"OwnerProcess": {"Pid": os.getpid()}}).encode()
         flock = fcntl.flock

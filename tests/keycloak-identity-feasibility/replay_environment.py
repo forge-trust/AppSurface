@@ -169,6 +169,15 @@ class CleanupProgress:
         self.unconfirmed_removal = None
 
 
+def cleanup_failure_marker_fields(before: bytes | None, after: bytes | None) -> dict[str, bool]:
+    """Project observed marker bytes into cleanup failure fields. None means the marker was absent.
+
+    Callers remain responsible for lease checks and handling marker read errors before projecting
+    the observation. An absent marker can be unchanged when it was also absent before cleanup.
+    """
+    return {'retainedMarkerUnchanged': after == before, 'activeMarkerRetained': after is not None}
+
+
 def is_successful_preparation(value: object) -> bool:
     """Recognize the shared schema-1 success envelope before checking fixture-specific fields."""
     if not isinstance(value, dict):

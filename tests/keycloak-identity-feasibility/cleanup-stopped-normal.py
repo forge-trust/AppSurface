@@ -14,10 +14,11 @@ import time
 
 from replay_environment import (NORMAL_REPLAY_RUN_PREFIX, NORMAL_REPLAY_VOLUME_PREFIX, CleanupProgress,
                                 STOP_BOUND_SECONDS,
-                                classify_run_bind_source, docker_endpoint, is_full_container_id, is_stopped_container_state,
+                                classify_run_bind_source, cleanup_failure_marker_fields, docker_endpoint,
+                                is_full_container_id, is_stopped_container_state,
                                 parse_owned_container_inspect, parse_single_inspect, publish_bytes_exclusive,
                                 qualified_volume_mountpoint, read_json_receipt,
-                                supervised_lease_directory)
+                                stop_deadline_expired, stop_time_remaining, supervised_lease_directory)
 
 FIXTURE_ROOT_PARENT = Path('/private/tmp')
 VOLUME_METADATA_FIELDS = ('Name', 'CreatedAt', 'Mountpoint')
@@ -215,9 +216,8 @@ def main():
     started=time.monotonic();deadline=started+STOP_BOUND_SECONDS
     docker=['docker','--host',docker_endpoint(a.docker_endpoint, r.get('dockerEndpoint'))]
     def command(*args):
-        remaining=deadline-time.monotonic()
-        if remaining<=0:raise TimeoutError('fixture cleanup deadline')
-        c=subprocess.run([*docker,*args],capture_output=True,text=True,timeout=min(8,remaining))
+        remaining = stop_time_remaining(deadline, maximum=8, message='fixture cleanup deadline')
+        c=subprocess.run([*docker,*args],capture_output=True,text=True,timeout=remaining)
         if c.returncode:raise RuntimeError('fixture inventory unavailable')
         return c.stdout.strip()
     if command('info', '--format', '{{.ID}}') != daemon:
@@ -248,7 +248,7 @@ def main():
         require_lease()
         if read_marker() != before:
             raise ValueError('retained marker changed')
-        if time.monotonic() >= deadline:
+        if stop_deadline_expired(deadline):
             raise TimeoutError('fixture cleanup deadline')
 
     progress = CleanupProgress(require_unchanged_owner)
@@ -291,7 +291,7 @@ def main():
             require_unchanged_owner()
         elif active.exists():
             require_lease()
-        if time.monotonic()>=deadline:raise TimeoutError('fixture cleanup deadline')
+        if stop_deadline_expired(deadline):raise TimeoutError('fixture cleanup deadline')
     except Exception as error:
         if progress.removal_attempted:
             result['failure'] = progress.failure_record(error)
@@ -301,7 +301,7 @@ def main():
             except (OSError, ValueError):
                 pass
             else:
-                result.update(retainedMarkerUnchanged=after == before, activeMarkerRetained=after is not None)
+                result.update(cleanup_failure_marker_fields(before, after))
             try:
                 write_receipt()
             except OSError as evidence_error:
