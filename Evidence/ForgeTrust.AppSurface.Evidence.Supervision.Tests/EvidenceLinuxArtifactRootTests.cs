@@ -311,16 +311,64 @@ public sealed class EvidenceLinuxArtifactRootTests
         await Assert.ThrowsAsync<IOException>(async () => await root.WriteAsync(
             "nested/value.bin", duplicate, CancellationToken.None));
 
-        EvidenceLinuxArtifactAllocationOperation collisionOperation = default;
-        await Assert.ThrowsAsync<IOException>(async () =>
-        {
-            await using var duplicateRoot = parent.Allocate("exclusive", out collisionOperation);
-        });
-        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CreateSlot, collisionOperation);
+        await AssertSlotAlreadyExistsAsync(parent, "exclusive");
 
         await root.VerifyAsync("nested/value.bin", original.Length, Digest(original), CancellationToken.None);
         Assert.Equal(original, await File.ReadAllBytesAsync(
             TestPathUtils.PathUnder(parent.ParentPath, "exclusive", "nested", "value.bin")));
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task AllocationRejectsAnOccupiedSlotWithoutAdoptingOrReplacingIt()
+    {
+        using var parent = new ParentDirectory();
+        var slot = TestPathUtils.PathUnder(parent.ParentPath, LinuxWorkspaceLayout.ArtifactSlot);
+        // N05: seed a policy-compatible directory independently of the allocator.
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+        Directory.CreateDirectory(slot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        await AssertSlotCollisionPreservesDirectoryAsync(parent, slot);
+    }
+
+    [LinuxX64ArtifactFact]
+    public async Task AllocationRejectsASymlinkAtTheSlotWithoutChangingTheLinkOrItsTarget()
+    {
+        using var target = new ParentDirectory();
+        using var parent = new ParentDirectory();
+        var slot = TestPathUtils.PathUnder(parent.ParentPath, LinuxWorkspaceLayout.ArtifactSlot);
+        // N06: the parent is genuine, but the slot points outside it.
+        Directory.CreateSymbolicLink(slot, target.ParentPath);
+
+        await AssertSlotCollisionPreservesDirectoryAsync(parent, target.ParentPath);
+
+        Assert.Equal(target.ParentPath, new DirectoryInfo(slot).LinkTarget);
+    }
+
+    private static async Task AssertSlotCollisionPreservesDirectoryAsync(ParentDirectory parent, string directory)
+    {
+        var identity = EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(directory);
+        var sentinel = TestPathUtils.PathUnder(directory, "allocation-sentinel");
+        byte[] original = [6, 5, 4, 3];
+        await File.WriteAllBytesAsync(sentinel, original);
+
+        await AssertSlotAlreadyExistsAsync(parent, LinuxWorkspaceLayout.ArtifactSlot);
+
+        Assert.Equal(identity, EvidenceLinuxArtifactRoot.InspectDirectoryIdentity(directory));
+        Assert.Equal(sentinel, Assert.Single(Directory.EnumerateFileSystemEntries(directory)));
+        Assert.Equal(original, await File.ReadAllBytesAsync(sentinel));
+    }
+
+    private static async Task AssertSlotAlreadyExistsAsync(ParentDirectory parent, string slotName)
+    {
+        const int alreadyExists = 17; // Linux EEXIST
+        var operation = EvidenceLinuxArtifactAllocationOperation.None;
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            await using var unexpected = parent.Allocate(slotName, out operation);
+        });
+
+        Assert.Equal(EvidenceLinuxArtifactAllocationOperation.CreateSlot, operation);
+        Assert.Equal(alreadyExists, Assert.IsType<Win32Exception>(error.InnerException).NativeErrorCode);
     }
 
     [LinuxX64ArtifactFact]
