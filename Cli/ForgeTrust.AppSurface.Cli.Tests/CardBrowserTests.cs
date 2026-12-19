@@ -178,6 +178,9 @@ public sealed class CardBrowserTests
                 break;
             }
 
+            var expression = method == "Runtime.evaluate"
+                ? command.GetProperty("params").GetProperty("expression").GetString()!
+                : string.Empty;
             object result = method switch
             {
                 "Target.createBrowserContext" => new { browserContextId = "ctx" },
@@ -185,6 +188,8 @@ public sealed class CardBrowserTests
                 "Target.attachToTarget" => new { sessionId = "session" },
                 "Page.navigate" when assetFailure == false => new { errorText = "navigation refused" },
                 "Runtime.evaluate" when command.GetProperty("params").TryGetProperty("awaitPromise", out _) => new { result = new { value = true } },
+                "Runtime.evaluate" when expression.Contains("Array.from(urls)", StringComparison.Ordinal)
+                    => new { result = new { value = Array.Empty<string>() } },
                 "Runtime.evaluate" => new { result = new { value = false } },
                 "Page.captureScreenshot" => new { data = Convert.ToBase64String(new byte[] { 1, 2, 3 }) },
                 _ => new { }
@@ -204,7 +209,7 @@ public sealed class CardBrowserTests
             {
                 await socket.EmitAsync(new { sessionId = "session", method = "Page.loadEventFired" });
             }
-            else if (method == "Runtime.evaluate" && assetFailure is null)
+            else if (expression.Contains("__appSurfaceCardCheckpoint", StringComparison.Ordinal) && assetFailure is null)
             {
                 var checkpoint = command.GetProperty("params").TryGetProperty("awaitPromise", out _) ? "ready" : "captured";
                 await socket.EmitAsync(new
@@ -334,7 +339,15 @@ public sealed class CardBrowserTests
             @params = new { sessionId = "inner-session", waitingForDebugger = true }
         });
 
+        Assert.True(await browser.Events.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(browser.Events.CanCount);
+        Assert.True(browser.Events.CanPeek);
+        Assert.True(browser.Events.TryPeek(out var pending));
+        Assert.Equal(1, browser.Events.Count);
         var message = await browser.Events.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(message, pending);
+        Assert.Equal(0, browser.Events.Count);
+        Assert.False(browser.Events.TryPeek(out _));
 
         Assert.Equal("Target.attachedToTarget", message.GetProperty("method").GetString());
         Assert.Equal("outer-session", message.GetProperty("sessionId").GetString());

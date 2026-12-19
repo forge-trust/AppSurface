@@ -1,4 +1,6 @@
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text;
 using System.Xml;
 using ForgeTrust.AppSurface.Web;
 using ForgeTrust.RazorWire;
@@ -19,9 +21,9 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
     /// Chrome's font inventory for the parent document cannot see text or nested images
     /// in an SVG image. Keep simple vector artwork cacheable, and decline ambiguous SVGs.
     /// </summary>
-    internal bool HasPortableImageContent()
+    internal bool HasPortableImageContent(bool image = false)
     {
-        if (!ContentType.Split(';')[0].Trim().Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase))
+        if (!IsSvg && (!image || StaticSocialImage.RasterMediaType(Body) is not null))
         {
             return true;
         }
@@ -33,7 +35,8 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
             while (reader.Read())
             {
                 if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.ProcessingInstruction
-                    || (reader.NodeType == XmlNodeType.Element && reader.LocalName is "text" or "image" or "use" or "foreignObject" or "feImage"))
+                    || (reader.NodeType == XmlNodeType.Element && reader.LocalName is "text" or "image" or "use" or "foreignObject"
+                        or "feImage" or "style" or "animate" or "animateMotion" or "animateTransform" or "set" or "script"))
                 {
                     return false;
                 }
@@ -45,6 +48,166 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
         {
             return false;
         }
+    }
+
+    private bool IsSvg => ContentType.Split(';')[0].Trim().Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Audits SVG even when the server omitted or mislabelled its media type.</summary>
+    internal void AuditImage(string route)
+    {
+        var rasterType = StaticSocialImage.RasterMediaType(Body);
+        if (!IsSvg && rasterType == "image/png" && !StaticSocialImage.Matches(rasterType, Body))
+        {
+            // Chrome can display a partial PNG. Require a complete, valid raster first.
+            throw new InvalidOperationException($"Card image failed to decode: {route}.");
+        }
+
+        if (IsSvg || rasterType is null)
+        {
+            MediaTypeHeaderValue.TryParse(ContentType, out var type);
+            var encoding = ExportAuthArtifactAuditor.ResolveDeclaredEncoding(type?.CharSet);
+            ExportAuthArtifactAuditor.ValidateTextArtifactBytes(Body, "social card image", route,
+                declaredEncoding: encoding);
+
+            // Nested data URLs can carry another unaudited SVG. CSS escapes can conceal the
+            // scheme, so reject them in SVG attributes and styles as well.
+            try
+            {
+                using var stream = new MemoryStream(Body, writable: false);
+                var settings = new XmlReaderSettings
+                {
+                    // Standard SVGs often declare an external DTD. Never resolve it or allow
+                    // an internal subset to hide content from the audit.
+                    DtdProcessing = DtdProcessing.Parse,
+                    XmlResolver = null,
+                    MaxCharactersFromEntities = 1024,
+                    MaxCharactersInDocument = 32 * 1024 * 1024
+                };
+                using var text = encoding is null ? null : new StreamReader(stream, encoding, true, 1024, leaveOpen: true);
+                using var reader = text is null ? XmlReader.Create(stream, settings) : XmlReader.Create(text, settings);
+                var root = false;
+                while (reader.Read())
+                {
+                    if (reader.NodeType == XmlNodeType.ProcessingInstruction)
+                    {
+                        throw new XmlException("SVG processing instructions cannot be audited.");
+                    }
+
+                    if (reader.NodeType == XmlNodeType.DocumentType && reader.Value.Length != 0)
+                    {
+                        throw new XmlException("SVG internal DTD subsets cannot be audited.");
+                    }
+
+                    if (reader.NodeType != XmlNodeType.Element)
+                    {
+                        continue;
+                    }
+
+                    if (!root)
+                    {
+                        if (reader.LocalName != "svg" || reader.NamespaceURI != "http://www.w3.org/2000/svg")
+                        {
+                            throw new XmlException("Expected an SVG image.");
+                        }
+
+                        root = true;
+                    }
+
+                    var styleElement = reader.LocalName == "style" && !reader.IsEmptyElement;
+                    while (reader.MoveToNextAttribute())
+                    {
+                        CheckValue(reader.Value);
+                    }
+
+                    reader.MoveToElement();
+                    if (styleElement)
+                    {
+                        using var style = reader.ReadSubtree();
+                        style.Read();
+                        CheckValue(style.ReadElementContentAsString());
+                    }
+                }
+            }
+            catch (XmlException ex)
+            {
+                throw new InvalidOperationException($"Card image failed to decode or audit: {route}.", ex);
+            }
+        }
+
+        static void CheckValue(string value)
+        {
+            if (value.Contains("data:", StringComparison.OrdinalIgnoreCase) || value.Contains('\\'))
+            {
+                throw new XmlException("Nested or escaped SVG URLs cannot be audited.");
+            }
+        }
+    }
+
+    /// <summary>Decodes a bounded data URL without making a network request.</summary>
+    internal static CardResource FromDataImage(string url)
+    {
+        const int maxBytes = 32 * 1024 * 1024;
+        if (!url.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || url.Length > 48 * 1024 * 1024)
+        {
+            throw new InvalidOperationException("Invalid or oversized embedded card image.");
+        }
+
+        var fragment = url.IndexOf('#');
+        var end = fragment < 0 ? url.Length : fragment;
+        var comma = url.IndexOf(',', 5, end - 5);
+        if (comma < 0)
+        {
+            throw new InvalidOperationException("Invalid embedded card image data URL.");
+        }
+
+        var metadata = url[5..comma];
+        var base64 = metadata.EndsWith(";base64", StringComparison.OrdinalIgnoreCase);
+        var contentType = base64 ? metadata[..^7] : metadata;
+        if (contentType.Length == 0 || contentType[0] == ';')
+        {
+            contentType = "text/plain" + contentType;
+        }
+
+        // Percent escapes represent bytes, including for base64 data. URL serialization has
+        // already escaped non-ASCII characters, but UTF-8 also handles literal Unicode here.
+        var encoded = Encoding.UTF8.GetBytes(url[(comma + 1)..end]);
+        var length = 0;
+        for (var i = 0; i < encoded.Length; i++)
+        {
+            if (encoded[i] == '%' && i + 2 < encoded.Length
+                && Hex(encoded[i + 1]) is var high && high >= 0 && Hex(encoded[i + 2]) is var low && low >= 0)
+            {
+                encoded[length++] = (byte)((high << 4) | low);
+                i += 2;
+            }
+            else
+            {
+                encoded[length++] = encoded[i];
+            }
+        }
+
+        try
+        {
+            var bytes = base64 ? Convert.FromBase64String(Encoding.ASCII.GetString(encoded, 0, length)) : encoded[..length];
+            if (bytes.Length > maxBytes)
+            {
+                throw new InvalidOperationException("Embedded card image exceeds 32 MiB.");
+            }
+
+            return new(200, contentType, null, bytes);
+        }
+        catch (FormatException ex)
+        {
+            throw new InvalidOperationException("Invalid embedded card image base64.", ex);
+        }
+
+        static int Hex(byte value) => value switch
+        {
+            >= (byte)'0' and <= (byte)'9' => value - '0',
+            >= (byte)'a' and <= (byte)'f' => value - 'a' + 10,
+            >= (byte)'A' and <= (byte)'F' => value - 'A' + 10,
+            _ => -1
+        };
     }
 }
 
@@ -83,7 +246,7 @@ internal sealed class CardResources(Uri app, HttpClient client)
     /// <summary>Reads and audits one bounded response. Failed assets are fatal even when CSS has a fallback.</summary>
     internal async Task<CardResource> ReadAsync(Uri url, CancellationToken token)
     {
-        var route = Route(url);
+        Route(url);
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.Add(RazorWireStaticExportRequest.HeaderName, RazorWireStaticExportRequest.HeaderValue);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
@@ -109,7 +272,7 @@ internal sealed class CardResources(Uri app, HttpClient client)
 
         if (ExportAuthArtifactAuditor.IsTextArtifact(type?.MediaType, url.AbsolutePath))
         {
-            ExportAuthArtifactAuditor.ValidateTextArtifactBytes(body.Bytes, "social card", route,
+            ExportAuthArtifactAuditor.ValidateTextArtifactBytes(body.Bytes, "social card", url.AbsolutePath,
                 declaredEncoding: ExportAuthArtifactAuditor.ResolveDeclaredEncoding(type?.CharSet));
         }
 

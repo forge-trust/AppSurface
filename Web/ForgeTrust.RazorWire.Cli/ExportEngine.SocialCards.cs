@@ -17,7 +17,6 @@ public partial class ExportEngine
     /// <summary>Reserves output before capture and replaces earlier failed seed lookups only after a successful write.</summary>
     private async Task RenderCardsAsync(ExportContext context, CancellationToken cancellationToken)
     {
-        ValidateStaticImages(context);
         if (context.CardJobs.Count == 0)
         {
             return;
@@ -64,23 +63,46 @@ public partial class ExportEngine
     }
 
     /// <summary>
-    /// Checks static metadata images once all declarations are known, including images crawled before
-    /// their referring pages. Missing routes still use the standard broken-reference diagnostics.
+    /// Waits for every declaration before fetching metadata-only images. Seeds and ordinary
+    /// references always crawl independently, so a real artifact wins ownership in either order.
+    /// Missing images still use the standard broken-reference diagnostics.
     /// </summary>
-    private static void ValidateStaticImages(ExportContext context)
+    private async Task CrawlStaticImagesAsync(HttpClient client, ExportContext context, CancellationToken cancellationToken)
     {
         foreach (var (route, owner) in context.MetaImageOwners)
         {
-            if (context.CardJobs.ContainsKey(route) || !context.RouteOutcomes.TryGetValue(route, out var outcome) || !outcome.Succeeded)
+            if (context.CardJobs.ContainsKey(route))
+            {
+                continue;
+            }
+
+            var existing = !context.Visited.Add(route);
+            if (!existing)
+            {
+                await CrawlRouteAsync(client, route, context, cancellationToken);
+            }
+
+            if (!context.RouteOutcomes.TryGetValue(route, out var outcome) || !outcome.Succeeded)
             {
                 continue;
             }
 
             RequireImageResponse(owner, route, outcome.ContentType);
             if (outcome.ArtifactPath is not { } source || outcome.ArtifactUrl != route
-                || !File.Exists(source) || new FileInfo(source).Length == 0)
+                || !File.Exists(source))
             {
-                throw CardFailure(owner, $"Expected a non-empty image artifact for '{route}'.");
+                throw CardFailure(owner, $"Expected an image artifact for '{route}'.");
+            }
+
+            // A seed may have been written before its first metadata reference was discovered.
+            if (existing)
+            {
+                ExportOutputPathGuards.ValidateExistingArtifactPath(context.OutputPath, source, "social image", "validate");
+                if (new FileInfo(source).Length > MaxStaticImageBytes
+                    || !StaticSocialImage.Matches(outcome.ContentType!, await File.ReadAllBytesAsync(source, cancellationToken)))
+                {
+                    throw CardFailure(owner, $"Invalid or oversized image artifact for '{route}'.");
+                }
             }
 
             // A static host decodes the URL once before opening the file. Keep the escaped URL
@@ -103,6 +125,28 @@ public partial class ExportEngine
             {
                 throw CardFailure(owner, $"Could not publish '{route}': {ex.Message}");
             }
+        }
+    }
+
+    private const int MaxStaticImageBytes = 32 * 1024 * 1024;
+
+    /// <summary>Rejects mislabeled content before the normal artifact writer opens a file.</summary>
+    private static async Task ValidateImageResponseAsync(HttpContent content, string owner, string route, CancellationToken token)
+    {
+        var type = content.Headers.ContentType?.MediaType;
+        RequireImageResponse(owner, route, type);
+        try
+        {
+            await content.LoadIntoBufferAsync(MaxStaticImageBytes, token);
+        }
+        catch (HttpRequestException)
+        {
+            throw CardFailure(owner, $"Could not read '{route}' within the 32 MiB image limit.");
+        }
+
+        if (!StaticSocialImage.Matches(type!, await content.ReadAsByteArrayAsync(token)))
+        {
+            throw CardFailure(owner, $"Invalid or unsupported image data for '{route}' ({type}).");
         }
     }
 

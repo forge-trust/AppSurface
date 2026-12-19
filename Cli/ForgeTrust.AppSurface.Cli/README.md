@@ -1420,7 +1420,14 @@ The exporter discovers `og:image`, `og:image:secure_url` and `twitter:image` in 
 `404.html`. It crawls and validates local images even when they appear only in metadata. Absolute URLs
 under the source app or public origin also resolve locally. External images stay external. Without
 `--public-origin`, local image URLs stay relative and `RWEXPORT-CARD-002` warns that previews may omit them.
-Serve each local preview as a nonempty `image/*` response. As with [other static assets](../../Web/ForgeTrust.RazorWire.Cli/README.md),
+Relative image URLs resolve against the final page URL after redirects. Use public image URLs without
+credentials. Missing-image diagnostics omit the query string and fragment.
+
+Serve each local preview with its correct image type and keep it within 32 MiB. The exporter checks
+PNG raster data, parses SVG documents without DTDs and checks container signatures for JPEG, GIF, WebP, AVIF,
+BMP and ICO. A signature check cannot detect every decoding error. Other image types fail validation.
+Static PNGs can have up to 33,554,432 pixels, 65,535 pixels per side and 65 MiB of decoded scanlines.
+As with [other static assets](../../Web/ForgeTrust.RazorWire.Cli/README.md),
 the exporter preserves cache-busting queries in metadata and fetches one file per path. Give different
 image variants distinct paths.
 For a mounted app, a static URL such as `/shop/preview.png` under the crawl base
@@ -1430,7 +1437,9 @@ For a generated image, add the [Web tag helper](../../Web/ForgeTrust.AppSurface.
 The CLI captures each distinct PNG path once. Every declaration for that path must agree on the source
 and dimensions. Leave the source page out of links and seeds to keep it out of the export. Remove any
 previously committed PNG and its seed before migrating. A missing seed can be replaced by a generated card,
-but an existing artifact at that path fails the export. Use a fresh output directory and publish only on
+but an existing artifact at that path fails the export. The crawler checks metadata-only references
+after it has read all declarations. A seed or ordinary link to the same image still probes the route
+for an existing file, regardless of which page it visits first. Use a fresh output directory and publish only on
 exit code zero. A failed export can leave partial output.
 
 The renderer looks for an installed Chrome, Chromium or Edge. Use `--browser-path` to select an executable
@@ -1450,6 +1459,10 @@ Design for static capture. The CLI blocks page scripts and CSS animation, waits 
 layout, then captures at device scale 1. It selects light colors, reduced motion, normal contrast and
 no forced colors. Use still images and fixed data. Serve assets and redirects within the crawl origin
 and match the app path's letter case. Ship your own web fonts so the design works on Linux runners.
+Chrome also decodes CSS background images. Embedded image data is checked before capture, including
+SVG text. Serve nested images separately. Nested data URLs, escaped URLs in SVG styles, internal DTDs
+and XML processing instructions can prevent the audit and fail the export. The renderer checks up to
+65,536 elements, 256 distinct embedded URLs and 48 MiB of serialized embedded URLs per card.
 The CLI limits each capture to 16,777,216 pixels and 16,384 pixels per side to bound memory use.
 `RWEXPORT-CARD-003` identifies invalid declarations, output collisions and capture failures, including a
 missing resource, a response over 32 MiB, a capture exceeding 60 seconds or an invalid PNG.
@@ -1460,7 +1473,8 @@ on the crawl origin (including port), app path, source, viewport, browser and re
 HTML and all fetched dependencies, including imported stylesheets, background images and web fonts.
 The CLI rechecks these against the current app.
 Use a stable `--url` for repeat builds. A new port on a project or DLL launch requires a fresh capture.
-System font fallback, embedded data URLs, SVG images containing text or nested images, and other unverifiable inputs
+System font fallback, a document too deep to inspect fully, embedded data URLs,
+SVG images containing text or nested images, and other unverifiable inputs
 also force a fresh capture. Keep timestamps and per-request nonces out of the card if you want
 repeatable cache hits. The cache is disposable and belongs outside the publish directory.
 Only reuse caches from trusted builds. The snapshots include dependency URLs and query strings,

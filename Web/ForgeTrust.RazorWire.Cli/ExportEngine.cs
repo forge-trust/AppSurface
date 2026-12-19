@@ -132,7 +132,6 @@ public partial class ExportEngine
 
         ValidateDeploymentExtrasReleaseArchivePreflight(context);
         await QueueSeedRoutesAsync(context, cancellationToken);
-        var remainingSeeds = context.Queue.Count;
 
         _logger.LogInformation(
             "Crawl starting from {BaseUrl} with {Count} seed routes.",
@@ -150,10 +149,7 @@ public partial class ExportEngine
             var route = context.Queue.Dequeue();
             _logger.LogDebug("Processing route: {Route}", route);
 
-            // A later page can declare a card after another page queued its image.
-            // Explicit seeds still probe for conflicting static files.
-            var isSeed = remainingSeeds-- > 0;
-            if (!context.Visited.Add(route) || (!isSeed && context.CardJobs.ContainsKey(route)))
+            if (!context.Visited.Add(route))
             {
                 continue;
             }
@@ -161,6 +157,7 @@ public partial class ExportEngine
             await CrawlRouteAsync(client, route, context, cancellationToken);
         }
 
+        await CrawlStaticImagesAsync(client, context, cancellationToken);
         await RenderCardsAsync(context, cancellationToken);
         ValidateExport(context);
         await MaterializeTextRoutesAsync(context, cancellationToken);
@@ -337,7 +334,7 @@ public partial class ExportEngine
             if (context.MetaImageOwners.TryGetValue(route, out var owner) && !context.CardJobs.ContainsKey(route))
             {
                 // Do not crawl a login page or catch-all document as a social image.
-                RequireImageResponse(owner, route, contentType);
+                await ValidateImageResponseAsync(response.Content, owner, route, cancellationToken);
             }
 
             var isHtml = string.Equals(contentType, "text/html", StringComparison.OrdinalIgnoreCase);
@@ -350,7 +347,7 @@ public partial class ExportEngine
             if (isHtml)
             {
                 var html = StripAppSurfaceDocsDiagnosticsChrome(await response.Content.ReadAsStringAsync(cancellationToken));
-                html = ApplyPublicOriginRewrites(html, route, context);
+                html = ApplyPublicOriginRewrites(html, route, response.RequestMessage!.RequestUri!, context);
                 html = ApplyHybridRuntimeRewrites(html, route, context);
                 var docContentFrame = ExtractDocContentFrame(html);
                 context.RouteOutcomes[route] = context.Mode == ExportMode.Cdn
@@ -842,7 +839,7 @@ public partial class ExportEngine
         }
     }
 
-    private string ApplyPublicOriginRewrites(string html, string route, ExportContext context)
+    private string ApplyPublicOriginRewrites(string html, string route, Uri pageUri, ExportContext context)
     {
         if (context.PublicOrigin is null && !html.Contains("<meta", StringComparison.OrdinalIgnoreCase))
         {
@@ -851,7 +848,7 @@ public partial class ExportEngine
 
         var document = _htmlParser.ParseDocument(html);
         var images = new List<ExportReference>();
-        var changed = _referenceProcessor.ProcessSocialCards(document, route, context, images);
+        var changed = _referenceProcessor.ProcessSocialCards(document, route, pageUri, context, images);
         var preserveHead = changed || images.Count != 0;
         AddReferencesAndQueue(images, context);
         if (context.PublicOrigin is null)
@@ -1438,6 +1435,12 @@ public partial class ExportEngine
 
             if (!IsRedirectStatusCode(response.StatusCode))
             {
+                // Custom handlers may omit RequestMessage. Preserve the final request URI for HTML resolution.
+                if (response.RequestMessage?.RequestUri is null)
+                {
+                    response.RequestMessage = request;
+                }
+
                 return response;
             }
 
@@ -2036,6 +2039,19 @@ public partial class ExportEngine
         ISet<string> seen,
         ExportReference reference)
     {
+        if (reference.Kind == ExportReferenceKind.MetaImage)
+        {
+            // Query strings and fragments can contain private values. Keep them in valid markup,
+            // and omit them from both the message and the structured diagnostic reference.
+            reference = reference with
+            {
+                RawValue = reference.Path,
+                ResolvedUrl = reference.Path,
+                Query = string.Empty,
+                Fragment = string.Empty
+            };
+        }
+
         var code = reference.Kind == ExportReferenceKind.TurboFrameSrc
             ? "RWEXPORT001"
             : reference.IsAsset
@@ -2208,7 +2224,7 @@ public partial class ExportEngine
 
             const string route = "/404.html";
             var html = StripAppSurfaceDocsDiagnosticsChrome(await response.Content.ReadAsStringAsync(cancellationToken));
-            html = ApplyPublicOriginRewrites(html, route, context);
+            html = ApplyPublicOriginRewrites(html, route, response.RequestMessage!.RequestUri!, context);
             html = ApplyHybridRuntimeRewrites(html, route, context);
             var filePath = MapRouteToFilePath(route, context.OutputPath, isHtml: true);
             var artifactUrl = MapFilePathToArtifactUrl(filePath, context.OutputPath, route);
@@ -2589,10 +2605,10 @@ public partial class ExportEngine
             if (reference.Kind == ExportReferenceKind.MetaImage)
             {
                 context.MetaImageOwners.TryAdd(reference.Path, reference.SourceRoute);
+                continue;
             }
 
-            if (!context.CardJobs.ContainsKey(reference.Path)
-                && !context.Visited.Contains(reference.Path)
+            if (!context.Visited.Contains(reference.Path)
                 && !context.RouteOutcomes.ContainsKey(reference.Path))
             {
                 EnqueueRoute(context, reference.Path);

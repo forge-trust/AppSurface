@@ -90,6 +90,99 @@ public sealed class AppSurfaceSocialCardTagHelperTests
         Assert.DoesNotContain("og:image:alt", html, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("/cards/CON.png")]
+    [InlineData("/cards/prn/og.png")]
+    [InlineData("/cards/AUX .png")]
+    [InlineData("/cards/nul.txt.png")]
+    [InlineData("/cards/COM1.png")]
+    [InlineData("/cards/lpt9/og.png")]
+    [InlineData("/cards/COM¹.png")]
+    [InlineData("/cards/COM².png")]
+    [InlineData("/cards/LPT³.png")]
+    [InlineData("/cards/CONIN$.png")]
+    [InlineData("/cards/CONOUT$.png")]
+    [InlineData("/cards/%43ON.png")]
+    [InlineData("/cards/%2543ON.png")]
+    [InlineData("/cards/COM%C2%B9.png")]
+    [InlineData("/cards/folder./og.png")]
+    [InlineData("/cards/folder%20/og.png")]
+    [InlineData("/cards/folder%252e/og.png")]
+    [InlineData("/cards/file:name.png")]
+    [InlineData("/cards/file%3Astream.png")]
+    [InlineData("/cards/file%253Astream.png")]
+    [InlineData("/cards/file%2522name.png")]
+    [InlineData("/cards/file<name.png")]
+    [InlineData("/cards/file>name.png")]
+    [InlineData("/cards/file\"name.png")]
+    [InlineData("/cards/file|name.png")]
+    [InlineData("/cards/file%3Fname.png")]
+    [InlineData("/cards/file%2Aname.png")]
+    public void Process_RejectsNonportableImageSegments(string image)
+    {
+        var helper = CreateHelper("/social-card", image, null);
+
+        var error = Assert.Throws<ArgumentException>(() => helper.Process(CreateContext(), CreateOutput()));
+
+        Assert.Equal("image", error.ParamName);
+        Assert.Contains("portable file names", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("/cards/bad%G0.png")]
+    [InlineData("/cards/file%00.png")]
+    [InlineData("/cards/file%250A.png")]
+    [InlineData("/cards/file%252Fother.png")]
+    [InlineData("/cards/file%5Cother.png")]
+    [InlineData("/cards/%252e%252e/og.png")]
+    public void Process_RejectsInvalidImageEscapesAndTraversal(string image)
+    {
+        var helper = CreateHelper("/social-card", image, null);
+
+        var error = Assert.Throws<ArgumentException>(() => helper.Process(CreateContext(), CreateOutput()));
+
+        Assert.Equal("image", error.ParamName);
+    }
+
+    [Theory]
+    [InlineData("CON")]
+    [InlineData("file:name")]
+    [InlineData("folder ")]
+    [InlineData("folder.")]
+    [InlineData("file?name")]
+    [InlineData("file\"name")]
+    [InlineData("file*name")]
+    [InlineData("%4cPT1")]
+    public void Process_RejectsNonportableImageRouteValues(string slug)
+    {
+        var helper = CreateHelper("/inventory/{slug}/card", "/cards/{slug}/og.png", null);
+        helper.ViewContext.RouteData.Values["slug"] = slug;
+
+        var error = Assert.Throws<ArgumentException>(() => helper.Process(CreateContext(), CreateOutput()));
+
+        Assert.Equal("image", error.ParamName);
+    }
+
+    [Theory]
+    [InlineData("/cards/CONSOLE.png")]
+    [InlineData("/cards/COM10.png")]
+    [InlineData("/cards/LPT0.png")]
+    [InlineData("/cards/COMX.png")]
+    [InlineData("/cards/road.png")]
+    [InlineData("/cards/.well-known/og.png")]
+    [InlineData("/cards/caf%C3%A9%20%23%25%26.png")]
+    public void Process_AcceptsPortableImageSegmentsAndEscapes(string image)
+    {
+        var helper = CreateHelper("/CON/bad%3Aname/with%20/thing%2E/card?value=%3F", image, null);
+        var output = CreateOutput();
+
+        helper.Process(CreateContext(), output);
+
+        var html = output.Content.GetContent();
+        Assert.Contains($"content=\"{image}\"", html, StringComparison.Ordinal);
+        Assert.Contains("data-appsurface-card-source=\"/CON/bad%3Aname/with%20/thing%2E/card?value=%3F\"", html, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Process_UsesExplicitDimensionsAndDoesNotAddPathBase()
     {
@@ -163,7 +256,7 @@ public sealed class AppSurfaceSocialCardTagHelperTests
     [Fact]
     public void Process_EncodesHostileAttributeAndRouteValues()
     {
-        var helper = CreateHelper("/inventory/{slug}/card", "/inventory/{slug}/og.png", "A \"quoted\" card");
+        var helper = CreateHelper("/inventory/{slug}/card", "/og.png", "A \"quoted\" card");
         helper.ViewContext.RouteData.Values["slug"] = "item\" onload=\"alert(1)";
         var output = CreateOutput();
 

@@ -51,6 +51,22 @@ public sealed class SocialCardRendererTests : IDisposable
     }
 
     [ChromeFact]
+    public async Task DeepLayoutBypassesCacheWithoutDisconnectingTheNextCapture()
+    {
+        var site = new Site();
+        site.Html(string.Concat(Enumerable.Repeat("<div>", 42)) + "Deeply nested text");
+        await using var renderer = Create(site);
+        var first = await renderer.RenderAsync(Card, default);
+        Assert.True(ExportCardPng.IsValid(first, 1200, 630));
+        Assert.False(Directory.Exists(Cache));
+
+        site.Html("<body style='background:navy'></body>");
+        var second = await renderer.RenderAsync(Card, default);
+        Assert.NotEqual(first, second);
+        Assert.Single(Directory.GetFiles(Cache));
+    }
+
+    [ChromeFact]
     public async Task VerifiesHtmlImportsImagesAndFontsBeforeReusingCachedBytes()
     {
         var site = new Site();
@@ -464,6 +480,172 @@ public sealed class SocialCardRendererTests : IDisposable
         Assert.Equal("card?theme=dark", Assert.Single(site.Requests));
     }
 
+    // A complete 1x1 PNG, used to verify that valid raster data remains supported.
+    private const string Pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    [ChromeFact]
+    public async Task CssImagesMustDecodeBeforePublishingOrReplacingACacheEntry()
+    {
+        var site = new Site();
+        site.Html("<link rel=stylesheet href='card.css'>");
+        site.Text("card.css", "text/css", "body { background: white url(picture.png) }");
+        site.Bytes("picture.png", Convert.FromBase64String(Pixel), "image/png");
+        await using var renderer = Create(site);
+        var valid = await renderer.RenderAsync(Card, default);
+        Assert.True(ExportCardPng.IsValid(valid, 1200, 630));
+        var entry = Assert.Single(Directory.GetFiles(Cache));
+        var original = await File.ReadAllBytesAsync(entry);
+        Assert.Equal(valid, await renderer.RenderAsync(Card, default));
+
+        // The PNG signature alone is insufficient for a successful Chrome decode.
+        site.Bytes("picture.png", [137, 80, 78, 71, 13, 10, 26, 10], "image/png");
+        var pngError = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        Assert.Contains("failed", pngError.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(original, await File.ReadAllBytesAsync(entry));
+
+        site.Text("card.css", "text/css", "body::before { content:''; display:block; width:20px; height:20px; background:url(picture.png) }");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        Assert.Equal(original, await File.ReadAllBytesAsync(entry));
+
+        site.Text("card.css", "text/css", "body { background: red url(broken.svg) }");
+        site.Text("broken.svg", "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg'><rect>");
+        var svgError = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        Assert.Contains("failed", svgError.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(original, await File.ReadAllBytesAsync(entry));
+
+        site.Text("broken.svg", "image/svg+xml", Box);
+        Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+        Assert.NotEqual(original, await File.ReadAllBytesAsync(entry));
+    }
+
+    [ChromeFact]
+    public async Task EmbeddedSvgIsAuditedInMarkupAndResolvedCss()
+    {
+        var privateSvg = Box.Replace("</svg>", "<g data-rw-auth-state='allowed'/></svg>", StringComparison.Ordinal);
+        var data = "data:image/svg+xml," + Uri.EscapeDataString(privateSvg);
+        var escapedScheme = "d\\61ta:" + data["data:".Length..];
+        var site = new Site();
+        await using var renderer = Create(site);
+        foreach (var markup in new[]
+                 {
+                     $"<img src='{data}'>",
+                     $"<style>body{{background-image:url('{data}')}}</style>",
+                     $"<style>body::before{{content:url('{escapedScheme}')}}</style>",
+                     $"<body style=\"background-image:url('{data}')\"></body>"
+                 })
+        {
+            site.Html(markup);
+            await Assert.ThrowsAsync<ExportValidationException>(() => renderer.RenderAsync(Card, default));
+            Assert.False(Directory.Exists(Cache));
+        }
+    }
+
+    [ChromeFact]
+    public async Task ValidEmbeddedImagesWorkAndCorruptCssDataFails()
+    {
+        var site = new Site();
+        await using var renderer = Create(site);
+        site.Html($"<style>body{{background-image:url('data:image/png;base64,{Pixel}')}}</style>");
+        Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+        Assert.False(Directory.Exists(Cache));
+
+        site.Html("<style>body{background-image:url('data:image/png;base64,iVBORw0KGgo=')}</style>");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        Assert.Contains("failed", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(Directory.Exists(Cache));
+    }
+
+    [ChromeFact]
+    public async Task BlockedDocumentsAndUnrelatedCssDataDoNotPreventCapture()
+    {
+        var site = new Site();
+        site.Html("""
+            <style>body { --note: "data:text/plain,unrelated"; background: green }</style>
+            <iframe src="https://other.test/frame"></iframe>
+            <object data="https://other.test/object"></object>
+            """);
+        await using var renderer = Create(site, Output);
+        Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+        Assert.Equal(["card"], site.Requests);
+    }
+
+    [Theory]
+    [InlineData("data:,%2f%6a%6F", "text/plain", "/jo")]
+    [InlineData("data:,a%20b%2Fc%ZZ#fragment", "text/plain", "a b/c%ZZ")]
+    [InlineData("DATA:;charset=utf-8,hello", "text/plain;charset=utf-8", "hello")]
+    [InlineData("data:text/plain;base64,SGVsbG8%3D", "text/plain", "Hello")]
+    public void DecodesDataUrlsWithoutFetching(string url, string type, string expected)
+    {
+        var image = CardResource.FromDataImage(url);
+        Assert.Equal(type, image.ContentType);
+        Assert.Equal(expected, Encoding.UTF8.GetString(image.Body));
+    }
+
+    [Theory]
+    [InlineData("https://example.test/image.png")]
+    [InlineData("data:image/png")]
+    [InlineData("data:image/png;base64,%%%")]
+    public void RejectsMalformedDataUrls(string url)
+    {
+        Assert.Throws<InvalidOperationException>(() => CardResource.FromDataImage(url));
+    }
+
+    [Theory]
+    [InlineData("<image href='d&#97;ta:image/svg+xml;base64,AAAA'/>")]
+    [InlineData("<style>rect{fill:url(d\\61ta:image/svg+xml,abc)}</style>")]
+    [InlineData("<style>rect{fill:url(da<!--split-->ta:image/svg+xml,abc)}</style>")]
+    [InlineData("<?xml-stylesheet href='other.css'?>")]
+    public void RejectsUnauditableNestedSvgContent(string content)
+    {
+        var svg = $"<svg xmlns='http://www.w3.org/2000/svg'>{content}</svg>";
+        var image = new CardResource(200, "image/svg+xml", null, Encoding.UTF8.GetBytes(svg));
+        var error = Assert.Throws<InvalidOperationException>(() => image.AuditImage("image"));
+        Assert.Contains("failed", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("<html/>")]
+    [InlineData("<svg xmlns='urn:unrelated'/>")]
+    public void RejectsNonImageXml(string xml)
+    {
+        var resource = new CardResource(200, "image/svg+xml", null, Encoding.UTF8.GetBytes(xml));
+        Assert.Throws<InvalidOperationException>(() => resource.AuditImage("image"));
+    }
+
+    [ChromeFact]
+    public async Task ChromeRejectsAnUndecodableRasterEvenWithARecognizedSignature()
+    {
+        var site = new Site();
+        site.Html("<style>body { background: url(picture.gif) }</style>");
+        site.Bytes("picture.gif", "GIF89ainvalid;"u8.ToArray(), "image/gif");
+        await using var renderer = Create(site);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        Assert.Contains("failed to decode", error.Message);
+        Assert.False(Directory.Exists(Cache));
+    }
+
+    [Fact]
+    public void AuditsSvgEvenWhenTheMediaTypeIsWrong()
+    {
+        var svg = "<svg xmlns='http://www.w3.org/2000/svg'><g data-rw-auth-state='allowed'/></svg>";
+        var image = new CardResource(200, "image/png", null, Encoding.UTF8.GetBytes(svg));
+        Assert.Throws<ExportValidationException>(() => image.AuditImage("image"));
+        Assert.True(new CardResource(200, "image/png", null, Convert.FromBase64String(Pixel)).HasPortableImageContent(true));
+    }
+
+    [Fact]
+    public void SvgAuditAllowsExternalDoctypesWithoutResolvingThemAndRejectsInternalSubsets()
+    {
+        const string declaration = "<!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd'>";
+        var standard = new CardResource(200, "image/svg+xml", null, Encoding.UTF8.GetBytes(declaration + Box));
+        standard.AuditImage("image");
+        Assert.False(standard.HasPortableImageContent());
+
+        const string subset = "<!DOCTYPE svg [<!ENTITY hidden 'data:image/svg+xml,secret'>]>";
+        var internalDtd = new CardResource(200, "image/svg+xml", null, Encoding.UTF8.GetBytes(subset + Box));
+        Assert.Throws<InvalidOperationException>(() => internalDtd.AuditImage("image"));
+    }
+
     private sealed class Site(string app = App) : HttpMessageHandler
     {
         private readonly Dictionary<string, Func<HttpResponseMessage>> _routes = [];
@@ -471,8 +653,11 @@ public sealed class SocialCardRendererTests : IDisposable
         internal Func<Task>? OnRequest { get; set; }
         internal void Remove(string path) => _routes.Remove(path);
         internal void Html(string body) => Text("card", "text/html", "<!doctype html>" + body);
-        internal void Bytes(string path, byte[] body)
-            => _routes[path] = () => new HttpResponseMessage { Content = new ByteArrayContent(body) };
+        internal void Bytes(string path, byte[] body, string? contentType = null)
+            => _routes[path] = () => new HttpResponseMessage
+            {
+                Content = new ByteArrayContent(body) { Headers = { ContentType = contentType is null ? null : new(contentType) } }
+            };
         internal void Text(string path, string type, string body)
             => _routes[path] = () => new HttpResponseMessage { Content = new StringContent(body, Encoding.UTF8, type) };
         internal void Font(string font)

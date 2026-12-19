@@ -219,6 +219,310 @@ public sealed class ExportCardPngTests
         Assert.False(ExportCardPng.IsValid(badChecksum, 1, 1));
     }
 
+    [Theory]
+    [InlineData(0, 1, 1)]
+    [InlineData(0, 2, 1)]
+    [InlineData(0, 4, 1)]
+    [InlineData(0, 8, 1)]
+    [InlineData(0, 16, 1)]
+    [InlineData(2, 8, 3)]
+    [InlineData(2, 16, 3)]
+    [InlineData(3, 1, 1)]
+    [InlineData(3, 2, 1)]
+    [InlineData(3, 4, 1)]
+    [InlineData(3, 8, 1)]
+    [InlineData(4, 8, 2)]
+    [InlineData(4, 16, 2)]
+    [InlineData(6, 8, 4)]
+    [InlineData(6, 16, 4)]
+    public void IsValidStatic_AcceptsStandardColorTypesAndBitDepths(byte colorType, byte bitDepth, int channels)
+    {
+        const int width = 9;
+        const int height = 2;
+        var rowBytes = (width * bitDepth * channels + 7) / 8;
+        var raster = new byte[height * (rowBytes + 1)];
+        raster[rowBytes + 1] = 4;
+        var png = CreateStaticPng(width, height, colorType, bitDepth, raster,
+            palette: colorType == 3 ? [0, 0, 0] : null);
+
+        Assert.True(ExportCardPng.IsValidStatic(png));
+        Assert.Equal(bitDepth == 8 && colorType != 3, ExportCardPng.IsValid(png, width, height));
+    }
+
+    [Theory]
+    [InlineData(0, 3)]
+    [InlineData(0, 0)]
+    [InlineData(2, 4)]
+    [InlineData(3, 16)]
+    [InlineData(4, 4)]
+    [InlineData(6, 1)]
+    [InlineData(1, 8)]
+    [InlineData(5, 8)]
+    [InlineData(7, 8)]
+    public void IsValidStatic_RejectsInvalidColorAndDepthCombinations(byte colorType, byte bitDepth)
+    {
+        var png = CreateStaticPng(1, 1, colorType, bitDepth, [0, 0]);
+
+        Assert.False(ExportCardPng.IsValidStatic(png));
+    }
+
+    [Theory]
+    [InlineData(0, 3, 2, 1, 4)]
+    [InlineData(1, 3, 255, 255, 2)]
+    [InlineData(2, 2, 0, 254, 1)]
+    [InlineData(3, 3, 0, 255, 2)]
+    [InlineData(4, 2, 255, 254, 1)]
+    public void IsValidStatic_ValidatesUnfilteredPaletteIndices(
+        byte filter, byte first, byte second, byte last, byte invalidLast)
+    {
+        var valid = CreateStaticPng(3, 2, 3, 8, [0, 1, 2, 3, filter, first, second, last],
+            palette: new byte[12]);
+        var invalid = CreateStaticPng(3, 2, 3, 8, [0, 1, 2, 3, filter, first, second, invalidLast],
+            palette: new byte[12]);
+
+        Assert.True(ExportCardPng.IsValidStatic(valid));
+        Assert.False(ExportCardPng.IsValidStatic(invalid));
+    }
+
+    [Fact]
+    public void IsValidStatic_UsesUpperLeftForPaethPrediction()
+    {
+        var valid = CreateStaticPng(2, 2, 3, 8, [0, 2, 4, 4, 254, 0], palette: new byte[15]);
+        var invalid = CreateStaticPng(2, 2, 3, 8, [0, 2, 4, 4, 254, 3], palette: new byte[15]);
+
+        Assert.True(ExportCardPng.IsValidStatic(valid));
+        Assert.False(ExportCardPng.IsValidStatic(invalid));
+    }
+
+    [Theory]
+    [InlineData(1, 0x1F, 0x20)]
+    [InlineData(2, 0x03, 0x04)]
+    [InlineData(4, 0x0F, 0x10)]
+    public void IsValidStatic_ValidatesPackedIndicesAndIgnoresPadding(byte bitDepth, int validByte, int invalidByte)
+    {
+        byte[] validRow = bitDepth == 4 ? [0, 0, (byte)validByte] : [0, (byte)validByte];
+        byte[] invalidRow = bitDepth == 4 ? [0, 0, (byte)invalidByte] : [0, (byte)invalidByte];
+        var valid = CreateStaticPng(3, 1, 3, bitDepth, validRow, palette: [0, 0, 0]);
+        var invalid = CreateStaticPng(3, 1, 3, bitDepth, invalidRow, palette: [0, 0, 0]);
+
+        Assert.True(ExportCardPng.IsValidStatic(valid));
+        Assert.False(ExportCardPng.IsValidStatic(invalid));
+    }
+
+    [Fact]
+    public void IsValidStatic_ValidatesPalettePresenceSizeAndOrder()
+    {
+        var header = new PngChunk("IHDR", CreateHeader(1, 1, 3, 1));
+        var palette = new PngChunk("PLTE", [0, 0, 0]);
+        var imageData = new PngChunk("IDAT", Compress([0, 0]));
+        var end = new PngChunk("IEND", []);
+
+        Assert.True(ExportCardPng.IsValidStatic(EncodePng(header, palette, imageData, end)));
+        Assert.False(ExportCardPng.IsValidStatic(EncodePng(header, imageData, end)));
+        Assert.False(ExportCardPng.IsValidStatic(EncodePng(header, imageData, palette, end)));
+        Assert.False(ExportCardPng.IsValidStatic(EncodePng(header, palette, palette, imageData, end)));
+        Assert.False(ExportCardPng.IsValidStatic(
+            EncodePng(header, new PngChunk("PLTE", new byte[9]), imageData, end)));
+        Assert.False(ExportCardPng.IsValidStatic(
+            EncodePng(header, new PngChunk("PLTE", new byte[4]), imageData, end)));
+    }
+
+    [Fact]
+    public void IsValidStatic_AcceptsSplitImageDataAndAncillaryChunks()
+    {
+        var compressed = Compress([0, 0]);
+        var png = EncodePng(
+            new PngChunk("IHDR", CreateHeader(1, 1, 0)),
+            new PngChunk("tEXt", "note\0test"u8.ToArray()),
+            new PngChunk("IDAT", compressed[..^2]), new PngChunk("IDAT", compressed[^2..]),
+            new PngChunk("tEXt", "after\0image"u8.ToArray()), new PngChunk("IEND", []));
+
+        Assert.True(ExportCardPng.IsValidStatic(png));
+    }
+
+    [Fact]
+    public void IsValidStatic_ValidatesAdam7PassesAndResetsPreviousRows()
+    {
+        // The seven passes for a 9 x 9 image, expressed as (rows, pixels per row).
+        (int Rows, int Width)[] passes = [(2, 2), (2, 1), (1, 3), (3, 2), (2, 5), (5, 4), (4, 9)];
+        var raster = new List<byte>();
+        foreach (var (rows, width) in passes)
+        {
+            for (var row = 0; row < rows; row++)
+            {
+                raster.Add(2);
+                raster.AddRange(Enumerable.Repeat((byte)(row == 0 ? 1 : 0), width));
+            }
+        }
+
+        var valid = CreateStaticPng(9, 9, 3, 8, [.. raster], interlace: 1, palette: new byte[6]);
+        raster[^1] = 2;
+        var invalid = CreateStaticPng(9, 9, 3, 8, [.. raster], interlace: 1, palette: new byte[6]);
+
+        Assert.True(ExportCardPng.IsValidStatic(valid));
+        Assert.False(ExportCardPng.IsValid(valid, 9, 9));
+        Assert.False(ExportCardPng.IsValidStatic(invalid));
+    }
+
+    [Fact]
+    public void IsValidStatic_SkipsEmptyAdam7PassesAndChecksEveryScanline()
+    {
+        var onePixel = CreateStaticPng(1, 1, 6, 16, [0, 1, 2, 3, 4, 5, 6, 7, 8], interlace: 1);
+        var truncated = CreateStaticPng(1, 2, 0, 1, [0, 0], interlace: 1);
+        var badFilter = CreateStaticPng(1, 2, 0, 1, [0, 0, 5, 0], interlace: 1);
+        var extra = CreateStaticPng(1, 2, 0, 1, [0, 0, 0, 0, 0], interlace: 1);
+
+        Assert.True(ExportCardPng.IsValidStatic(onePixel));
+        Assert.False(ExportCardPng.IsValidStatic(truncated));
+        Assert.False(ExportCardPng.IsValidStatic(badFilter));
+        Assert.False(ExportCardPng.IsValidStatic(extra));
+    }
+
+    [Fact]
+    public void IsValidStatic_RejectsMalformedContainersAndCompressedData()
+    {
+        var valid = CreateStaticPng(1, 1, 0, 8, [0, 0]);
+        var badCrc = CorruptChunkCrc(valid, "IDAT");
+        var badFilter = CreateStaticPng(1, 1, 0, 8, [5, 0]);
+        var shortRaster = CreateStaticPng(1, 1, 0, 8, [0]);
+        var extraRaster = CreateStaticPng(1, 1, 0, 8, [0, 0, 0]);
+        var header = new PngChunk("IHDR", CreateHeader(1, 1, 0));
+        var data = new PngChunk("IDAT", Compress([0, 0]));
+        var end = new PngChunk("IEND", []);
+        var badZlib = data.Data.ToArray();
+        badZlib[^1] ^= 1;
+
+        Assert.False(ExportCardPng.IsValidStatic([]));
+        Assert.False(ExportCardPng.IsValidStatic(valid[..^1]));
+        Assert.False(ExportCardPng.IsValidStatic(badCrc));
+        Assert.False(ExportCardPng.IsValidStatic(badFilter));
+        Assert.False(ExportCardPng.IsValidStatic(shortRaster));
+        Assert.False(ExportCardPng.IsValidStatic(extraRaster));
+        Assert.False(ExportCardPng.IsValidStatic(EncodePng(header, new PngChunk("IDAT", badZlib), end)));
+        Assert.False(ExportCardPng.IsValidStatic(EncodePng(header, data, new PngChunk("tEXt", []), data, end)));
+        Assert.False(ExportCardPng.IsValidStatic(EncodePng(header, new PngChunk("ABCD", []), data, end)));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(10000)]
+    public void IsValidStatic_RejectsTrailingZlibDataEvenWhenItRepeatsTheChecksum(int trailingLength)
+    {
+        var compressed = Compress([0, 0]);
+        byte[] withTrailingData = [.. compressed, .. new byte[trailingLength], .. compressed[^4..]];
+        var png = CreatePng(1, 1, 0, compressedData: withTrailingData);
+
+        Assert.False(ExportCardPng.IsValidStatic(png));
+    }
+
+    [Theory]
+    [InlineData(0, 1, 8, 0)]
+    [InlineData(1, 0, 8, 0)]
+    [InlineData(-1, 1, 8, 0)]
+    [InlineData(65536, 1, 8, 0)]
+    [InlineData(65535, 513, 8, 0)]
+    [InlineData(4096, 2081, 16, 0)]
+    [InlineData(1, 1, 8, 2)]
+    public void IsValidStatic_RejectsInvalidOrExcessiveHeaders(int width, int height, byte bitDepth, byte interlace)
+    {
+        var png = CreateStaticPng(width, height, 6, bitDepth, [0], interlace);
+
+        Assert.False(ExportCardPng.IsValidStatic(png));
+    }
+
+    [Fact]
+    public void IsValidStatic_BoundsPixelsAndDecodedScanlines()
+    {
+        // Both grayscale images fit the dimension and scanline limits. Only the second exceeds 32 Mi pixels.
+        var withinPixelLimit = EncodePng(
+            new PngChunk("IHDR", CreateHeader(65535, 512, 0, 1)),
+            new PngChunk("IDAT", CompressRepeatedRows(8192, 512)), new PngChunk("IEND", []));
+        var overPixelLimit = EncodePng(
+            new PngChunk("IHDR", CreateHeader(65535, 513, 0, 1)),
+            new PngChunk("IDAT", CompressRepeatedRows(8192, 513)), new PngChunk("IEND", []));
+        // This image fits the pixel limit but its 16-bit RGBA scanlines exceed 65 MiB.
+        var overRasterLimit = EncodePng(
+            new PngChunk("IHDR", CreateHeader(8192, 1040, 6, 16)),
+            new PngChunk("IDAT", CompressRepeatedRows(65536, 1040)), new PngChunk("IEND", []));
+
+        Assert.True(ExportCardPng.IsValidStatic(withinPixelLimit));
+        Assert.False(ExportCardPng.IsValidStatic(overPixelLimit));
+        Assert.False(ExportCardPng.IsValidStatic(overRasterLimit));
+    }
+
+    [Fact]
+    public void IsValidStatic_BoundsInputSizeEvenForValidAncillaryChunks()
+    {
+        var png = CreateStaticPng(1, 1, 0, 8, [0, 0]);
+        var ancillary = EncodePng(new PngChunk("vpAg", new byte[1024 * 1024]));
+        var chunk = ancillary.AsSpan(PngSignature.Length);
+        const int copies = 65;
+        var oversized = new byte[png.Length + chunk.Length * copies];
+        var headerEnd = PngSignature.Length + 12 + 13;
+        png.AsSpan(0, headerEnd).CopyTo(oversized);
+        var offset = headerEnd;
+        for (var index = 0; index < copies; index++)
+        {
+            chunk.CopyTo(oversized.AsSpan(offset));
+            offset += chunk.Length;
+        }
+
+        png.AsSpan(headerEnd).CopyTo(oversized.AsSpan(offset));
+
+        Assert.True(ExportCardPng.IsValidStatic(png));
+        Assert.False(ExportCardPng.IsValidStatic(oversized));
+    }
+
+    [Fact]
+    public void IsValid_GeneratedCardsKeepTheirExistingDimensionAndRasterLimits()
+    {
+        const int width = 4096;
+        const int height = 4096;
+        var png = CreatePng(width, height, 6, compressedData: CompressRepeatedRows(width * 4, height));
+
+        // The scanline filter bytes put this raster above 64 MiB.
+        Assert.True(ExportCardPng.IsValid(png, width, height));
+    }
+
+    [Fact]
+    public void IsValid_GeneratedCardsDoNotUseStaticDimensionLimits()
+    {
+        const int width = 65536;
+        var png = CreatePng(width, 1, 0, new byte[width + 1]);
+
+        Assert.True(ExportCardPng.IsValid(png, width, 1));
+        Assert.False(ExportCardPng.IsValidStatic(png));
+    }
+
+    private static byte[] CompressRepeatedRows(int rowBytes, int height)
+    {
+        var row = new byte[1 + rowBytes];
+        using var compressed = new MemoryStream();
+        using (var compressor = new ZLibStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            for (var index = 0; index < height; index++)
+            {
+                compressor.Write(row);
+            }
+        }
+
+        return compressed.ToArray();
+    }
+
+    private static byte[] CreateStaticPng(
+        int width, int height, byte colorType, byte bitDepth, byte[] raster, byte interlace = 0, byte[]? palette = null)
+    {
+        var chunks = new List<PngChunk> { new("IHDR", CreateHeader(width, height, colorType, bitDepth, interlace: interlace)) };
+        if (palette is not null)
+        {
+            chunks.Add(new PngChunk("PLTE", palette));
+        }
+
+        chunks.Add(new PngChunk("IDAT", Compress(raster)));
+        chunks.Add(new PngChunk("IEND", []));
+        return EncodePng([.. chunks]);
+    }
+
     private static byte[] CreatePng(
         int width = 1,
         int height = 1,

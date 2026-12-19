@@ -6,9 +6,10 @@ trap 'rm -rf -- "$work"' EXIT
 cli=Cli/ForgeTrust.AppSurface.Cli
 sample=examples/razorwire-brochure-starter/NorthstarBrochureStarter.csproj
 dotnet build "$cli" --configuration Release
+dotnet publish "$sample" --configuration Release --output "$work/site"
 for mode in cdn hybrid; do
   NORTHSTAR_SOCIAL_CARD=1 dotnet run --project "$cli" --configuration Release --no-build -- export \
-    --project "$sample" --mode "$mode" --public-origin https://example.org --output "$work/$mode"
+    --dll "$work/site/NorthstarBrochureStarter.dll" --mode "$mode" --public-origin https://example.org --output "$work/$mode"
   page="$work/$mode/index.html"
   grep -Fq 'property="og:image" content="https://example.org/og.png"' "$page"
   grep -Fq 'name="twitter:image" content="https://example.org/og.png"' "$page"

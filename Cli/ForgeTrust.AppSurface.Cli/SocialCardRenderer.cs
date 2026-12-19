@@ -163,7 +163,87 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         })()
         """;
 
+    // Data URLs bypass Fetch. Inspect the URLs Chrome actually resolves, including CSS on
+    // pseudo-elements. Unknown CSS serialization fails closed when it contains a data URL.
+    private const string EmbeddedImages = """
+        (() => {
+          const imageProperties = [
+            'background-image', 'border-image-source', 'list-style-image', 'list-style-type',
+            'mask-image', '-webkit-mask-image', '-webkit-mask-box-image-source', '-webkit-box-reflect',
+            'content', 'cursor', 'shape-outside', 'clip-path', 'filter', 'fill', 'stroke',
+            'marker-start', 'marker-mid', 'marker-end', 'offset-path'
+          ];
+          const urls = new Set();
+          let length = 0;
+          const add = url => {
+            url = (url || '').trim();
+            if (!/^data:/i.test(url) || urls.has(url)) return;
+            length += url.length;
+            if (urls.size >= 256 || length > 48 * 1024 * 1024) throw Error('Embedded images exceed audit limit');
+            urls.add(url);
+          };
+          const css = value => {
+            if (!/data:/i.test(value)) return;
+            const rest = value.replace(/url\("((?:\\[\s\S]|[^"\\])*)"\)/gi, (_, raw) => {
+              const url = raw.replace(/\\([0-9a-fA-F]{1,6}[ \t\r\n\f]?|[\s\S])/g, (_, escape) => {
+                if (!/^[0-9a-fA-F]/.test(escape)) return escape;
+                const point = parseInt(escape.trim(), 16);
+                return point && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)
+                  ? String.fromCodePoint(point) : '\ufffd';
+              });
+              add(url);
+              return '';
+            });
+            if (/data:/i.test(rest)) throw Error('Unverified CSS data URL');
+          };
+          const elements = document.querySelectorAll('*');
+          if (elements.length > 65536) throw Error('Document exceeds image audit limit');
+          for (const element of elements) {
+            if (element instanceof HTMLImageElement) add(element.currentSrc || element.src);
+            else if (element instanceof HTMLInputElement && element.type === 'image') add(element.src);
+            else if (element instanceof HTMLVideoElement) add(element.poster);
+            else if (element.namespaceURI === 'http://www.w3.org/2000/svg'
+              && ['image', 'feImage', 'use'].includes(element.localName)) add(element.href?.baseVal);
+            for (const pseudo of [null, '::before', '::after', '::marker', '::first-letter', '::first-line', '::placeholder', '::file-selector-button']) {
+              const style = getComputedStyle(element, pseudo);
+              for (const property of imageProperties) css(style.getPropertyValue(property));
+            }
+          }
+          return Array.from(urls);
+        })()
+        """;
+
+    // Decode bytes in a separate about:blank target in the same restricted browser context.
+    // The page's CSP and author DOM cannot affect this target, and it performs no HTTP requests.
+    private const string DecodeImage = """
+        (async (data, type) => {
+          const raw = atob(data);
+          const bytes = new Uint8Array(raw.length);
+          for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+          const blob = new Blob([bytes], {type});
+          // A background target may suspend HTML image decoding until its next paint.
+          // Bitmap decoding needs no visible frame. SVGs can omit intrinsic dimensions.
+          if (!/^image\/svg\+xml/i.test(type)) {
+            const bitmap = await createImageBitmap(blob);
+            try { return bitmap.width > 0 && bitmap.height > 0; }
+            finally { bitmap.close(); }
+          }
+          const url = URL.createObjectURL(blob);
+          try {
+            const image = new Image();
+            image.src = url;
+            await image.decode();
+            return image.naturalWidth > 0 && image.naturalHeight > 0;
+          } catch { return false; }
+          finally { URL.revokeObjectURL(url); }
+        })
+        """;
+
     private string? _session;
+    private string? _contextId;
+    private string? _decoderSession;
+    private readonly SemaphoreSlim _decoderGate = new(1);
+    private readonly HashSet<string> _decodedImages = new(StringComparer.Ordinal);
     private bool _cacheable = true;
     private readonly TaskCompletionSource _loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -175,6 +255,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         var context = await browser.SendAsync("Target.createBrowserContext",
             new { proxyServer = "http://127.0.0.1:0", proxyBypassList = "<-loopback>", disposeOnDetach = true }, null, token);
         var browserContextId = context.GetProperty("browserContextId").GetString();
+        _contextId = browserContextId;
         var captured = false;
         try
         {
@@ -253,6 +334,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         }
 
         await _settled.Task.WaitAsync(token);
+        await AuditEmbeddedImagesAsync(token);
         var portable = await FontsArePortableAsync(token);
         var result = await SendAsync("Page.captureScreenshot", new
         {
@@ -268,6 +350,67 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         return result.GetProperty("data").GetBytesFromBase64();
     }
 
+    /// <summary>Audits data images that bypass Fetch, including URLs resolved from CSS.</summary>
+    private async Task AuditEmbeddedImagesAsync(CancellationToken token)
+    {
+        var result = await SendAsync("Runtime.evaluate", new { expression = EmbeddedImages, returnByValue = true }, token);
+        if (result.TryGetProperty("exceptionDetails", out _) ||
+            !result.GetProperty("result").TryGetProperty("value", out var urls) || urls.ValueKind != JsonValueKind.Array)
+        {
+            throw new InvalidOperationException("Could not audit embedded card images.");
+        }
+
+        foreach (var url in urls.EnumerateArray())
+        {
+            _cacheable = false;
+            var resource = CardResource.FromDataImage(url.GetString()!);
+            resource.AuditImage("embedded image");
+            await DecodeImageAsync(resource, "embedded image", token);
+        }
+    }
+
+    /// <summary>
+    /// Uses Chrome's image decoder on the exact bytes being served. CSS backgrounds have no
+    /// HTMLImageElement to decode, and a successful HTTP response alone does not imply a usable image.
+    /// </summary>
+    private async Task DecodeImageAsync(CardResource resource, string route, CancellationToken token)
+    {
+        await _decoderGate.WaitAsync(token);
+        try
+        {
+            var fingerprint = resource.Fingerprint;
+            if (_decodedImages.Contains(fingerprint))
+            {
+                return;
+            }
+
+            if (_decoderSession is null)
+            {
+                var target = await browser.SendAsync("Target.createTarget",
+                    new { url = "about:blank", browserContextId = _contextId, background = true }, null, token);
+                var attached = await browser.SendAsync("Target.attachToTarget",
+                    new { targetId = target.GetProperty("targetId"), flatten = true }, null, token);
+                _decoderSession = attached.GetProperty("sessionId").GetString();
+            }
+
+            var expression = DecodeImage + "(" + JsonSerializer.Serialize(Convert.ToBase64String(resource.Body))
+                + "," + JsonSerializer.Serialize(resource.ContentType) + ")";
+            var result = await browser.SendAsync("Runtime.evaluate",
+                new { expression, awaitPromise = true, returnByValue = true }, _decoderSession, token);
+            if (result.TryGetProperty("exceptionDetails", out _) ||
+                !result.GetProperty("result").TryGetProperty("value", out var decoded) || decoded.ValueKind != JsonValueKind.True)
+            {
+                throw new InvalidOperationException($"Card image failed to decode: {route}.");
+            }
+
+            _decodedImages.Add(fingerprint);
+        }
+        finally
+        {
+            _decoderGate.Release();
+        }
+    }
+
     /// <summary>Rejects reuse if any rendered glyph depends on an untracked local font, including fallback glyphs.</summary>
     private async Task<bool> FontsArePortableAsync(CancellationToken token)
     {
@@ -279,12 +422,20 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
 
         await SendAsync("DOM.enable", new { }, token);
         await SendAsync("CSS.enable", new { }, token);
-        var document = await SendAsync("DOM.getDocument", new { depth = -1 }, token);
+        // Each level adds a children array and a node object to the CDP reply. Stay below
+        // the JSON reader's depth limit. A partial tree cannot establish font portability.
+        var document = await SendAsync("DOM.getDocument", new { depth = 20 }, token);
         return await CheckNodeAsync(document.GetProperty("root"));
 
         async Task<bool> CheckNodeAsync(JsonElement node)
         {
             if (node.TryGetProperty("pseudoElements", out _) || node.TryGetProperty("shadowRoots", out _))
+            {
+                return false;
+            }
+
+            if (node.TryGetProperty("childNodeCount", out var count) && count.GetInt32() > 0
+                && !node.TryGetProperty("children", out _))
             {
                 return false;
             }
@@ -386,7 +537,15 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
 
         var route = resources.Route(url);
         var resource = await resources.ReadAsync(url, token);
-        if (!resource.HasPortableImageContent())
+        var image = kind == "Image" || resource.ContentType.TrimStart().StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+            || url.AbsolutePath.EndsWith(".svg", StringComparison.OrdinalIgnoreCase);
+        if (resource.Location is null && image)
+        {
+            resource.AuditImage(url.AbsolutePath);
+            await DecodeImageAsync(resource, url.AbsolutePath, token);
+        }
+
+        if (resource.Location is null && !resource.HasPortableImageContent(image))
         {
             _cacheable = false;
         }

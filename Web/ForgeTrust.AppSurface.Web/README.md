@@ -44,6 +44,9 @@ renders the page, including during live requests.
 - Serve `source` as a public, static MVC view or Razor page. A query string is allowed. Give the page its own
   layout and add `<meta name="robots" content="noindex">`. You can open the page during development.
   The `image` path must end in `.png` and have no query or fragment. Only the export creates that file.
+  Use portable file names even on Linux and macOS. The helper checks decoded image segments before
+  capture and rejects Windows device names such as `CON.png`, forbidden characters such as `:`,
+  and trailing periods or spaces.
 - Optional `width` and `height` default to 1200 and 630 CSS pixels. Both must be positive integers.
   The helper emits `og:image`, its dimensions, optional `og:image:alt`, `twitter:card` (`summary_large_image`)
   and `twitter:image`. It leaves titles and descriptions to your layout. The exporter removes the source
