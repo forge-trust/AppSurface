@@ -1,14 +1,13 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
 public sealed class QualifiedLeaseDirectoryTests
 {
-    [Fact]
+    [MacOSArm64Fact]
     public void PrivateRunDirectoryRejectsPaddedOwnerBeforeCreatingAnEntry()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
 
         var failure = Assert.Throws<QualifiedOwnershipFailure>(() =>
@@ -18,12 +17,11 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
     }
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData(null)]
     [InlineData("lease-租约")]
     public void NativeLeaseExcludesRetainsLockAndPersistsRecords(string? rootName)
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var root = rootName is null ? folder.Path : TestPathUtils.PathUnder(folder.Path, rootName);
         QualifiedLeaseDirectory.FileId lockId;
@@ -46,10 +44,9 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Equal(lockId, next.Identity("owner.lock"));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
     public void NativeLeaseReadReturnsRecordBytesAndOpenedFileIdentity()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = new QualifiedLeaseDirectory(folder.Path, "key");
         var expectedBytes = "{\"state\":1}"u8.ToArray();
@@ -61,13 +58,13 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Equal(lease.Identity("active.json"), read.Id);
     }
 
-    [Theory]
+    [MacOSArm64Theory]
+    [SupportedOSPlatform("macos")]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(65_537)]
     public void NativeLeaseRejectsMarkersOutsideTheBoundedRecordSize(int length)
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = new QualifiedLeaseDirectory(folder.Path, "key");
         var marker = TestPathUtils.PathUnder(lease.Path, "marker.json");
@@ -80,10 +77,9 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Equal(length, new FileInfo(marker).Length);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
     public void NativeLeaseWriteNewPreservesAnExistingMarker()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = new QualifiedLeaseDirectory(folder.Path, "key");
         var original = "{\"state\":\"original\"}"u8.ToArray();
@@ -97,10 +93,9 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Empty(Directory.GetFiles(lease.Path, ".staged-*"));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
     public void NativeLeaseReportsMarkerPersistenceUncertainWhenTheFinalRenameFails()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = new QualifiedLeaseDirectory(folder.Path, "key");
         var marker = "{\"state\":\"durable\"}"u8.ToArray();
@@ -114,10 +109,10 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Empty(Directory.GetFiles(lease.Path, ".staged-*"));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void NativeLeaseRejectsAnUnsafeExistingLeaseDirectory()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var leasePath = TestPathUtils.PathUnder(folder.Path, "key");
         Directory.CreateDirectory(leasePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -131,10 +126,9 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.False(File.Exists(TestPathUtils.PathUnder(leasePath, "owner.lock")));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
     public void NativeLeaseDoesNotFallBackWhenPrivateDirectoryCreationFails()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
 
         var failure = Assert.Throws<QualifiedOwnershipFailure>(() =>
@@ -146,10 +140,9 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.True(Directory.Exists(valid.Path));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
     public void NativeLeaseDeletionOfAMissingRecordFailsClosed()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = new QualifiedLeaseDirectory(folder.Path, "key");
 
@@ -159,10 +152,10 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.False(lease.Exists("missing.json"));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void NativeLeaseRejectsLinkedMarkerAndChangedDirectoryAnchor()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = new QualifiedLeaseDirectory(folder.Path, "key");
         var target = TestPathUtils.PathUnder(folder.Path, "target.json");
@@ -177,10 +170,10 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Equal("{}", File.ReadAllText(target));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void NativeLeaseRejectsUnsafeRootAndMissingRecordsWithoutFollowingLinks()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var unsafeRoot = TestPathUtils.PathUnder(folder.Path, "unsafe-root");
         Directory.CreateDirectory(unsafeRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -194,10 +187,10 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.Equal("UnsafeRecord", Assert.Throws<QualifiedOwnershipFailure>(() => lease.Identity("missing.json")).Kind);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void NativeLeaseRejectsLinkedOwnerLockWithoutTakingTheTarget()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var target = TestPathUtils.PathUnder(folder.Path, "foreign-lock");
         File.WriteAllText(target, "foreign owner lock");
@@ -215,7 +208,7 @@ public sealed class QualifiedLeaseDirectoryTests
     [Fact]
     public void NativeLeaseConstructorFailsClosedOnUnsupportedPlatform()
     {
-        if (Supported()) return;
+        if (MacOSArm64TestPlatform.IsSupported) return;
 
         var folder = TestPathUtils.PathUnder(System.IO.Path.GetTempPath(), "issue888-unsupported-lease-" + Guid.NewGuid().ToString("N"));
 
@@ -235,9 +228,6 @@ public sealed class QualifiedLeaseDirectoryTests
         Assert.True(QualifiedProcessIdentity.Stopped(new QualifiedOwnedProcess("test", current.Id, start + 1)));
         Assert.True(QualifiedProcessIdentity.Stopped(new QualifiedOwnedProcess("missing", int.MaxValue, start)));
     }
-
-    [System.Runtime.Versioning.SupportedOSPlatformGuard("macos")]
-    private static bool Supported() => OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
 
     private sealed class PrivateFolder : IDisposable
     {

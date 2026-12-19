@@ -1,7 +1,6 @@
 using System.Collections.Immutable;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using Aspire.Hosting;
@@ -43,7 +42,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         Assert.Equal(referencePath, config["ReferencePath"]);
     }
 
-    [QualifiedStagingTheory]
+    [MacOSArm64Theory]
     [SupportedOSPlatform("macos")]
     [InlineData("seed-missing", "ASKEYC028", 0, 0)]
     [InlineData("web-missing", "ASKEYC028", 0, 0)]
@@ -211,7 +210,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         Assert.Equal("must-not-copy", File.ReadAllText(TestPathUtils.PathUnder(target, "private")));
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task ReservationFailureRetainsMarkerWithoutResolvingInputs()
     {
         using var fixture = new StagingFixture();
@@ -222,7 +221,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         Assert.False(Directory.Exists(fixture.Run.RunDirectory));
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task CancellationBeforeWorkerCopyLeavesPayloadAndPrivateInputsUnwritten()
     {
         using var fixture = new StagingFixture();
@@ -237,7 +236,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         await fixture.AssertFailureAsync("ASKEYC032", 0, ["reserved"]);
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task CancellationAfterStagingCleansOnlyAfterStop()
     {
         using var fixture = new StagingFixture();
@@ -251,7 +250,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         await fixture.AssertFailureAsync("ASKEYC032", 3, ["reserved", "staged"]);
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task StagingUsesThePublicInputSnapshotAndCopiesTheExactWorkerClosure()
     {
         using var fixture = new StagingFixture();
@@ -284,7 +283,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 File.ReadAllBytes(TestPathUtils.PathUnder(staged, file)));
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task StagingResolvesRepeatedSeedBindingOnlyOnce()
     {
         using var fixture = new StagingFixture(reuseSeedBinding: true);
@@ -293,7 +292,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         await fixture.AssertFailureAsync("ASKEYC028", 3, ["reserved", "staged"]);
     }
 
-    [QualifiedStagingTheory]
+    [MacOSArm64Theory]
     [InlineData("Missing.dll", false)]
     [InlineData("Fixture.dll", true)]
     public async Task InvalidSeedPayloadFailsBeforeStagingCompletes(string assemblyName, bool driftedCore)
@@ -306,7 +305,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         await fixture.AssertFailureAsync("ASKEYC028", 3, ["reserved"]);
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task PublicInputWithSeedSecretIsRejectedBeforeInputsAreWritten()
     {
         using var fixture = new StagingFixture();
@@ -317,7 +316,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         await fixture.AssertFailureAsync("ASKEYC028", 3, ["reserved", "public-input-rejected"]);
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task InvalidSeedBindingFailsBeforeInputsAreWritten()
     {
         using var fixture = new StagingFixture(seedSecret: "fixture\nseed");
@@ -326,7 +325,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         await fixture.AssertFailureAsync("ASKEYC028", 3, ["reserved"]);
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task OverlongUsernameFailsBeforeResolvingOtherParameters()
     {
         using var fixture = new StagingFixture(username: new string('u', KeycloakWorkerProtocol.MaximumAdminUsernameCharacters + 1));
@@ -334,7 +333,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         await fixture.AssertFailureAsync("ASKEYC028", 1, ["reserved"]);
     }
 
-    [QualifiedStagingTheory]
+    [MacOSArm64Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task InvalidClientCredentialFailsBeforeWritingTheAnchorInput(bool malformedUtf8)
@@ -347,7 +346,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         await fixture.AssertFailureAsync("ASKEYC028", 3, ["reserved"]);
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task RunDirectoryCollisionPreservesTheUnownedDirectoryAndClearsTheMarker()
     {
         using var fixture = new StagingFixture();
@@ -358,7 +357,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         fixture.AssertUnownedFilePreserved();
     }
 
-    [QualifiedStagingFact]
+    [MacOSArm64Fact]
     public async Task RunDirectoryReplacementPreservesBothDirectoriesAndRetainsTheMarker()
     {
         using var fixture = new StagingFixture();
@@ -374,29 +373,6 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
 
         fixture.AssertUnownedFilePreserved();
         Assert.True(File.Exists(TestPathUtils.PathUnder(stagedOriginal, "private-workloads", "required-seed", "input.json")));
-    }
-
-    private static bool IsQualifiedStagingHost =>
-        OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
-
-    private const string StagingSkipReason = "Requires a macOS ARM64 process for supervised staging.";
-
-    [AttributeUsage(AttributeTargets.Method)]
-    private sealed class QualifiedStagingFactAttribute : FactAttribute
-    {
-        public QualifiedStagingFactAttribute()
-        {
-            if (!IsQualifiedStagingHost) Skip = StagingSkipReason;
-        }
-    }
-
-    [AttributeUsage(AttributeTargets.Method)]
-    private sealed class QualifiedStagingTheoryAttribute : TheoryAttribute
-    {
-        public QualifiedStagingTheoryAttribute()
-        {
-            if (!IsQualifiedStagingHost) Skip = StagingSkipReason;
-        }
     }
 
     [AttributeUsage(AttributeTargets.Method)]

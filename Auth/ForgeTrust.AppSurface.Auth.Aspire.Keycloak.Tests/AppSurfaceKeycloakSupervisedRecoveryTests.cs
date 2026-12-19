@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 
@@ -106,7 +106,8 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
         Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
     }
 
-    [Theory]
+    [MacOSArm64Theory]
+    [SupportedOSPlatform("macos")]
     [InlineData("missing", "NoActiveMarker")]
     [InlineData("owner-mismatch", "OwnerMismatch")]
     [InlineData("launch-uncertain", "IneligibleMarker")]
@@ -131,8 +132,6 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
     [InlineData("staging-incomplete", "IneligibleMarker")]
     public async Task RecoveryRejectsStaleOrUnsafeRecordsWithoutWorkloadsOrClear(string condition, string expectedReason)
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
-
         const string volume = "historical-volume";
         const string daemon = "fixture-daemon";
         var owner = Guid.NewGuid().ToString("N");
@@ -243,7 +242,8 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
         return buffer.ToArray();
     }
 
-    [Theory]
+    [MacOSArm64Theory]
+    [SupportedOSPlatform("macos")]
     [InlineData("verified")]
     [InlineData("verified-with-invalid-startup-settings")]
     [InlineData("changed-root")]
@@ -263,8 +263,6 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
     [InlineData("cancelled-before-clear")]
     public async Task RecoveryReadsOnlyPhysicalVolumeMetadataBeforeClearingTheExactStoppedOwner(string variant)
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
-
         const string volume = "historical-volume";
         const string daemon = "fixture-daemon";
         const string mountpoint = "/fixture/volumes/historical-volume/data";

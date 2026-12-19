@@ -506,7 +506,7 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         var original = TestPathUtils.PathUnder(source, "nested", "data.bin");
         File.WriteAllBytes(original, [0, 10, 255]);
 
-        if (!IsQualifiedPayloadCopyHost)
+        if (!MacOSArm64TestPlatform.IsSupported)
         {
             await Assert.ThrowsAsync<PlatformNotSupportedException>(() =>
                 SupervisedKeycloakRunStager.CopyPayloadAsync(source, destination, CancellationToken.None));
@@ -521,10 +521,9 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         Assert.Equal(new byte[] { 0, 10, 255 }, File.ReadAllBytes(original));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
     public async Task PayloadCopyRejectsFifoWithoutWaitingForAWriter()
     {
-        if (!IsQualifiedPayloadCopyHost) return;
         using var folder = new TempDirectory();
         var source = TestPathUtils.PathUnder(folder.Path, "source");
         var destination = TestPathUtils.PathUnder(folder.Path, "destination");
@@ -604,19 +603,14 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
         }
     }
 
-    private static bool IsQualifiedPayloadCopyHost =>
-        OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
-
     [DllImport("libSystem.B.dylib", EntryPoint = "mkfifo", SetLastError = true)]
     private static extern int mkfifo([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData("a:b.dll")]
     [InlineData(@"\data.bin")]
     public async Task PayloadCopyPreservesNativeUnixNames(string fileName)
     {
-        if (!IsQualifiedPayloadCopyHost) return;
-
         using var folder = new TempDirectory();
         var source = TestPathUtils.PathUnder(folder.Path, "source");
         var destination = TestPathUtils.PathUnder(folder.Path, "destination");

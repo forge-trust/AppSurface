@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.Versioning;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -1648,12 +1649,10 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.DoesNotContain(escapedSecret, error.ToString(), StringComparison.Ordinal);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public async Task ConfiguredWorkerReadsQualifiedFileCaptureAndOnlyReportsTheOutcome()
     {
-        if (!OperatingSystem.IsMacOS() || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
-            != System.Runtime.InteropServices.Architecture.Arm64) return;
-
         const string secret = "file-capture-only-value";
         var runId = Guid.NewGuid().ToString("N");
         var custody = TestPathUtils.PathUnder("/private/tmp", "keycloak-worker-file-custody-" + runId);

@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Text;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
@@ -80,10 +80,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         SupervisedVolumeLease.ValidateMarkerBytes(new byte[65_536]);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void RetentionReportsPresentAndUnverifiableMarkersWhileTheLeaseIsHeld()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         Assert.False(lease.HasRetainedActiveMarker());
@@ -100,10 +100,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.True(lease.HasRetainedActiveMarker());
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void MaximumMarkerRoundTripsAcrossLeasesAndAnOversizedReplacementPreservesIt()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = new byte[65_536];
         Array.Fill(marker, (byte)' ');
@@ -125,10 +125,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal(marker, recovery.ReadActive());
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void NativeLeaseSerializesSameDaemonVolumeAndExposesExistingMarkerForRecovery()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"OwnerId\":\"owner\",\"Daemon\":\"daemon\",\"VolumeStamp\":{\"RunRoot\":\"/tmp/run\"}}"u8.ToArray();
         var folderPath = folder.Path;
@@ -150,10 +150,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal(TestPathUtils.PathUnder(folder.Path, MarkerKey("daemon", "volume")), recovery.Path);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void OwnershipRequiresExplicitReservationAndPreservesAnObservedOwner()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         const string newOwner = "0123456789abcdef0123456789abcdef";
@@ -177,14 +177,14 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal(original, lease.ReadActive());
     }
 
-    [Theory]
+    [MacOSArm64Theory]
+    [SupportedOSPlatform("macos")]
     [InlineData(SupervisedKeycloakOwnership.AnchorRole)]
     [InlineData(SupervisedKeycloakOwnership.ServerRole)]
     [InlineData(SupervisedKeycloakOwnership.VolumeObservationRole)]
     [InlineData(SupervisedKeycloakOwnership.VolumeInitializationRole)]
     public async Task MemberStartRejectsInfrastructureRolesBeforeDockerOrReservation(string role)
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var reservation = SupervisedKeycloakOwnership.ActiveRecord.CreateReservation(
@@ -205,10 +205,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.False(lease.HasActive);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void MarkerOperationsRequireUnchangedIdentityAndBytes()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"Phase\":\"reserved\"}"u8.ToArray();
         var replacement = "{\"Phase\":\"running\"}"u8.ToArray();
@@ -236,10 +236,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal(replacement, File.ReadAllBytes(activePath));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void MarkerOperationsRequireThisLeaseToObserveAnActiveRecordFirst()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = """{"Phase":"reserved"}"""u8.ToArray();
@@ -254,10 +254,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal(marker, lease.ReadActive());
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void VerifiedMarkerClearRequiresExactBytesAndAnActiveStopBudget()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = """{"Phase":"stopped"}"""u8.ToArray();
@@ -281,10 +281,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.False(lease.HasActive);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void MarkerClearThatFinishesAtTheStopDeadlineRestoresTheExactOriginalBytes()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = """{"Phase":"stopped","OwnerId":"original"}"""u8.ToArray();
@@ -298,12 +298,12 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Empty(Directory.GetFiles(lease.Path, ".staged-*"));
     }
 
-    [Theory]
+    [MacOSArm64Theory]
+    [SupportedOSPlatform("macos")]
     [InlineData(false)]
     [InlineData(true)]
     public void ClearAfterUnlinkWithFailedDirectorySyncRestoresOnlyAMissingMarker(bool hasReplacement)
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = """{"OwnerId":"original"}"""u8.ToArray();
@@ -331,10 +331,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         if (!hasReplacement) Assert.Equal(marker, lease.ReadActive());
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void ClearAfterUnlinkWithFailedDirectorySyncDoesNotRestoreToAChangedLock()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = """{"OwnerId":"original"}"""u8.ToArray();
@@ -355,10 +355,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.True(lease.HasRetainedActiveMarker());
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void NativeLeaseRejectsLinkedOrWrongModeMarkersWithoutFollowingThem()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var activePath = TestPathUtils.PathUnder(lease.Path, "active.json");
@@ -376,10 +376,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal("{}", File.ReadAllText(target));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void FailedLeaseConstructionReleasesReservationForRetry()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var leaseRoot = folder.Path;
         var leasePath = TestPathUtils.PathUnder(leaseRoot, MarkerKey("daemon", "volume"));
@@ -401,10 +401,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.False(recovered.HasActive);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void FailedConstructionOnOversizedNativeMarkerReleasesReservationForRetry()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var root = folder.Path;
         var leasePath = TestPathUtils.PathUnder(root, MarkerKey("daemon", "volume"));
@@ -424,10 +424,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.False(recovered.HasActive);
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void NativeLeaseRejectsIdenticalBytesAtADifferentMarkerIncarnationBeforeClear()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
         var marker = "{\"Phase\":\"active\"}"u8.ToArray();
@@ -444,10 +444,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal(marker, File.ReadAllBytes(activePath));
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void DisposeLeavesTheDurableMarkerAndReleasesLeaseForRecovery()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"Phase\":\"active\"}"u8.ToArray();
         var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
@@ -462,10 +462,10 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal(marker, recovery.ReadActive());
     }
 
-    [Fact]
+    [MacOSArm64Fact]
+    [SupportedOSPlatform("macos")]
     public void DisposedLeaseRejectsFurtherMarkerOperations()
     {
-        if (!Supported()) return;
         using var folder = new PrivateFolder();
         var marker = "{\"Phase\":\"recovered\"}"u8.ToArray();
         var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
@@ -478,9 +478,6 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Throws<ObjectDisposedException>(() => lease.ClearActive(deadline));
         Assert.Equal(marker, File.ReadAllBytes(TestPathUtils.PathUnder(lease.Path, "active.json")));
     }
-
-    [System.Runtime.Versioning.SupportedOSPlatformGuard("macos")]
-    private static bool Supported() => OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
 
     private static string MarkerKey(string daemonId, string volumeName) =>
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(daemonId + "\n" + volumeName)))
@@ -496,7 +493,7 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         public override long GetTimestamp() => lease.HasActive ? 0 : TimeSpan.FromSeconds(30).Ticks;
     }
 
-    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("macos")]
     private sealed class PrivateFolder : IDisposable
     {
         internal string Path { get; } = TestPathUtils.PathUnder("/private/tmp", "issue888-supervised-" + Guid.NewGuid().ToString("N"));

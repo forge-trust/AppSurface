@@ -43,6 +43,15 @@ class ReplayCaseExpectationTests(unittest.TestCase):
             for name, profile in self.driver.ACCEPTANCE_PROFILES.items()
         })
 
+        expectations = self.driver.CASE_EXPECTATIONS
+        plan = self.driver.LegacyCasePlan
+        self.assertEqual({
+            "legacy-missing": plan(prime_volume=True),
+            "legacy-repeat": plan(contender="legacy-explicit"),
+            "legacy-moved": plan(use_moved_volume=True),
+            "legacy-explicit": plan(contender="legacy-repeat"),
+        }, {name: expectations[name].legacy for name in legacy_scenarios})
+
     def test_startup_evidence_and_host_exit_are_independent(self):
         driver = self.driver
         expected = {
@@ -61,9 +70,10 @@ class ReplayCaseExpectationTests(unittest.TestCase):
         }
         for name, (startup, exit_code, diagnostic, retains_owner) in expected.items():
             with self.subTest(name=name):
+                case = driver.CASE_EXPECTATIONS[name]
                 self.assertEqual(
-                    driver.CaseExpectation(startup, exit_code, diagnostic, retains_owner),
-                    driver.CASE_EXPECTATIONS[name],
+                    (startup, exit_code, diagnostic, retains_owner),
+                    (case.startup, case.exit_code, case.diagnostic, case.retains_owner),
                 )
 
     def test_public_input_rejection_requires_host_code_and_same_run_observation(self):

@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -30,7 +30,8 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
         MarkerReplacedDuringStoppedRecheck
     }
 
-    [Theory]
+    [MacOSArm64Theory]
+    [SupportedOSPlatform("macos")]
     [InlineData(AnchorLaunch.StartAcknowledgementLost)]
     [InlineData(AnchorLaunch.Acknowledged)]
     [InlineData(AnchorLaunch.MarkerSaveRefused)]
@@ -41,8 +42,6 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
     [InlineData(AnchorLaunch.MarkerReplacedDuringStoppedRecheck)]
     public async Task RunAsyncSettlesAnchorLaunchAndCleansOnlyAfterVerifiedStop(AnchorLaunch launch)
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
-
         var uncertain = launch == AnchorLaunch.StartAcknowledgementLost;
         var refuseMarkerSave = launch == AnchorLaunch.MarkerSaveRefused;
         var absent = launch == AnchorLaunch.AbsentAtVerification;

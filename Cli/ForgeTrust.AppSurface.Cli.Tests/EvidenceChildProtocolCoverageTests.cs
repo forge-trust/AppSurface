@@ -7,6 +7,14 @@ using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class EvidenceChildProtocolTransportCollection
+{
+    public const string Name = "Evidence child protocol transport";
+}
+
+// Keep real pipe handshakes and their short protocol deadlines independent of other CLI test collections.
+[Collection(EvidenceChildProtocolTransportCollection.Name)]
 public sealed class EvidenceChildProtocolCoverageTests
 {
     [Fact]

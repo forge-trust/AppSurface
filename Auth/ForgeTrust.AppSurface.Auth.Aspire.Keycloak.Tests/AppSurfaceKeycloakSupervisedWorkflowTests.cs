@@ -3,7 +3,6 @@ using System.Collections.Immutable;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -25,7 +24,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
     private const string VolumeName = "simulated-keycloak-data";
     private const string SyntheticAdminPassword = "SyntheticAdminSecret888";
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData(false, false, false, null)]
     [InlineData(true, false, false, null)]
     [InlineData(true, false, true, null)]
@@ -42,13 +41,11 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             UnverifiedStop: unverifiedStop,
             Storage: storage));
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task PersistentVolumeRejectsIncompleteRootOwnershipBeforeSelectingHistoricalOwnership(bool nullIncarnation)
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
-
         using var directory = new TempDirectory();
         var physicalRoot = PhysicalTempRoot(directory.Path);
         using var lifetime = new CancellationTokenSource();
@@ -96,7 +93,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         Assert.Equal(observer.Id, recordedObserver.GetProperty("Id").GetString());
     }
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData("image")]
     [InlineData("image-id")]
     [InlineData("user")]
@@ -135,22 +132,22 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Storage: null,
             InventoryDrift: inventoryDrift));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task RequiredSeedTimeoutStopsTheStillRunningSeedBeforeCleanup()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.SeedTimeout, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task RejectsOversizedRequiredSeedArgumentsBeforeCreatingTheSeed()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.SeedArgumentsOverCommandBudget, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task CallerCancellationDuringRequiredSeedStopsItBeforeCleanupAndWithholdsWeb()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.SeedCancelled, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData(true)]
     [InlineData(false)]
     public Task CreatedWorkerOrSeedWithZeroExitCodeWithholdsTheNextWorkload(bool worker)
@@ -158,17 +155,17 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: worker ? WorkloadFailure.WorkerStillCreated : WorkloadFailure.SeedStillCreated,
             Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task RunPublishesReadinessAndShutsDownWithoutLifecycleObservationHooks()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null, AttachLifecycleObservation: false));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task WaitsForAnOwnedWebContainerThatIsStillStoppingBeforeCleanup()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null, DelayedWebStop: true));
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData("argument")]
     [InlineData("environment name")]
     [InlineData("environment value")]
@@ -183,33 +180,33 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             },
             Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task RunsTheWorkerAfterKeycloakRespondsWithTheStagedCertificate()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null,
             UsePinnedTransport: true));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task UnexpectedWebExitFencesTheOwnedGraphBeforeCleanup()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.WebExit, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task UnexpectedKeycloakExitAfterReadinessFencesTheOwnedGraphBeforeCleanup()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.ServerExit, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task OwnerConnectionFailureRemainsLatchedWhenWorkflowFailsDuringShutdown()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.OwnerLossDuringWorkflow, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task FenceFailureRetainsMarkerAndSkipsCleanupAfterDockerAppliesStop()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.FenceFailureAfterStop, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData(false, false)]
     [InlineData(true, true)]
     public Task WorkerReadinessFailureWithholdsRequiredSeedsAndWeb(bool confidential, bool referenceMissing)
@@ -217,23 +214,23 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: referenceMissing ? WorkloadFailure.MissingReference : WorkloadFailure.WorkerNonzero,
             Confidential: confidential, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task PublicThemeAndOrderedSeedsKeepResolvedCredentialsInPrivateMounts()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null,
             PublicThemeAndSeeds: true));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task UnacknowledgedAnchorStartFencesButRetainsTheOwnerMarker()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.AnchorStartAcknowledgement, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task RejectsAnUnownedHostProjectBeforeQueryingDockerOrStaging()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.UnownedProject, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData(false)]
     [InlineData(true)]
     public Task ReportsAnActiveMarkerOnHostStopFailureOnlyAfterReservation(bool reservesOwnership)
@@ -241,13 +238,13 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: reservesOwnership ? WorkloadFailure.None : WorkloadFailure.UnownedProject,
             Confidential: false, UnverifiedStop: false, Storage: null, HostStopFailure: true));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task AspireDisposeFailureRetainsMarkerAndSkipsCleanupAfterDockerStops()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null,
             HostDisposeFailure: true));
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData(false)]
     [InlineData(true)]
     public Task HostStopPastDeadlineRetainsTheMarkerAndDefersDisposal(bool synchronous)
@@ -255,7 +252,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null,
             HoldHostStopSynchronously: synchronous));
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData("--pids-limit")]
     [InlineData("--cap-drop")]
     public Task MissingCreateFlagRejectsServerBeforeStart(string flag)
@@ -263,17 +260,17 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: WorkloadFailure.ServerProfileMismatch, Confidential: false, UnverifiedStop: false, Storage: null,
             OmittedServerCreateFlag: flag));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task CancellationBeforeDockerCreateAllowsVerifiedCleanup()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.CancelBeforeCreate, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Fact]
+    [MacOSArm64Fact]
     public Task TransportDeadlineWithholdsWorkerSeedsAndWebAndStopsTheServer()
         => RunScenarioAsync(new WorkflowScenario(
             Failure: WorkloadFailure.TransportUnavailable, Confidential: false, UnverifiedStop: false, Storage: null));
 
-    [Theory]
+    [MacOSArm64Theory]
     [InlineData(false)]
     [InlineData(true)]
     public Task WorkflowPastStopDeadlineRetainsTheLeaseUntilTheLateWorkflowSettles(bool holdCancellationCallback)
@@ -404,8 +401,6 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             var storage = scenario.Storage;
             var usePinnedTransport = scenario.UsePinnedTransport;
             var publicThemeAndSeeds = scenario.PublicThemeAndSeeds;
-            if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
-
             var anchorStartUncertain = failure == WorkloadFailure.AnchorStartAcknowledgement;
             var transportUnavailable = failure == WorkloadFailure.TransportUnavailable;
             var expected = scenario.Expected;

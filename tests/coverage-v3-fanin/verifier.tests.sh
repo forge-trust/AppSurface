@@ -123,7 +123,7 @@ make_fixture() {
     > "$root/native-inventory.json" <<'JSON'
 {"producers":[
   {"id":"linux","nativePlatform":"Linux","osArchitecture":"","processArchitecture":"","testProjects":["tests/Linux.Tests.csproj"],"filter":"FullyQualifiedName~NativeCoverageFixtureTests"},
-  {"id":"windows","nativePlatform":"Windows","osArchitecture":"","processArchitecture":"","testProjects":["tests/Windows.Tests.csproj"],"filter":"FullyQualifiedName~NativeCoverageFixtureTests"},
+  {"id":"windows","nativePlatform":"Windows","osArchitecture":"","processArchitecture":"","testProjects":["tests/Windows.Tests.csproj","tests/Windows.Core.Tests.csproj"],"filter":"FullyQualifiedName~NativeCoverageFixtureTests"},
   {"id":"darwin","nativePlatform":"Darwin","osArchitecture":"","processArchitecture":"","testProjects":["tests/Darwin.Tests.csproj"],"filter":"FullyQualifiedName~NativeCoverageFixtureTests"},
   {"id":"darwin-arm64-keycloak","nativePlatform":"Darwin","osArchitecture":"Arm64","processArchitecture":"Arm64","testProjects":["tests/Keycloak.Aspire.Tests.csproj","tests/Keycloak.Tests.csproj"],"filter":"FullyQualifiedName~KeycloakArm64FixtureTests"},
   {"id":"linux-arm64-keycloak","nativePlatform":"Linux","osArchitecture":"Arm64","processArchitecture":"Arm64","testProjects":["tests/Keycloak.Aspire.Tests.csproj"],"filter":"FullyQualifiedName~KeycloakLinuxArm64FixtureTests"}
@@ -158,7 +158,7 @@ JSON
       '{schemaVersion: 3, producerId: $producer,
         policy: {contractVersion: 3, reportProfileId: $profile,
           gate: {diffBase: $base, patchLineMode: "codecov"},
-          supplements: [$inventory.producers[] | {id, platform: .nativePlatform, filter, testProjects}]},
+          supplements: [$inventory.producers[] | {id, platform: .nativePlatform, filter, testProjects: (.testProjects | sort)}]},
         source: {commit: $source, tree: $tree, sdk: $sdk, configuration: "Release"},
         run: {runScope: $scope, runId: $run_id, attempt: $attempt},
         filter: $filter, platform: $platform}' \
@@ -210,6 +210,14 @@ JSON
       ;;
     wrong-manifest-platform)
       mutate_json "$root/native captures/linux-arm64-keycloak/capture/manifest.json" '.platform = "Darwin"'
+      ;;
+    wrong-manifest-project-membership)
+      mutate_json "$root/native captures/windows/capture/manifest.json" \
+        '(.policy.supplements[] | select(.id == "windows") | .testProjects[0]) = "tests/Unexpected.Tests.csproj"'
+      ;;
+    wrong-manifest-project-order)
+      mutate_json "$root/native captures/windows/capture/manifest.json" \
+        '(.policy.supplements[] | select(.id == "windows") | .testProjects) |= reverse'
       ;;
     wrong-proof-run-id)
       mutate_json "$root/native captures/linux/shadow-proof.json" '.run.id = "999999999"'
@@ -344,6 +352,8 @@ unexpected-producer|Native producer set does not match the inventory.
 wrong-manifest-profile|Native producer 'linux': v3 capture manifest validation failed.
 wrong-manifest-filter|Native producer 'darwin-arm64-keycloak': v3 capture manifest validation failed.
 wrong-manifest-platform|Native producer 'linux-arm64-keycloak': v3 capture manifest validation failed.
+wrong-manifest-project-membership|Native producer 'windows': v3 capture manifest validation failed.
+wrong-manifest-project-order|Native producer 'windows': v3 capture manifest validation failed.
 wrong-proof-run-id|Native producer 'linux': v3 native proof identity/completion validation failed.
 wrong-proof-collector-version|Native producer 'linux': v3 native proof identity/completion validation failed.
 swapped-darwin-proof|Native producer 'darwin': Native proof capture binding does not match the producer and manifest.

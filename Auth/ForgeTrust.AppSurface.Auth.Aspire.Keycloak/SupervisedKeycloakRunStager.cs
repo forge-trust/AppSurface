@@ -93,19 +93,7 @@ internal sealed class SupervisedKeycloakRunStager(
         foreach (var (plan, inputs) in prepared.Workloads)
         {
             ct.ThrowIfCancellationRequested();
-            var declaration = plan.Declaration;
-            var target = plan.Payload.HostPath(RunDirectory);
-            Directory.CreateDirectory(target);
-            await CopyPayloadAsync(declaration.PayloadDirectory, target, ct);
-            if (!File.Exists(PayloadPathUnder(target, declaration.AssemblyName))) throw StagingFailure();
-            var coreAssembly = PathUtils.PathUnder(target, WorkerCoreAssembly.Name);
-            if (File.Exists(coreAssembly))
-            {
-                using var staged = File.OpenRead(coreAssembly);
-                using var packaged = File.OpenRead(WorkerCoreAssembly.HostPath(RunDirectory));
-                if (!await HaveSameAssemblyBytesAsync(staged, packaged, ct))
-                    throw StagingFailure();
-            }
+            await StageWorkloadPayloadAsync(plan, ct);
 
             if (plan.PrivateInput is { } privateInput)
             {
@@ -116,6 +104,23 @@ internal sealed class SupervisedKeycloakRunStager(
         }
 
         return prepared.Secrets;
+    }
+
+    /// <summary>Stages a workload whose entry assembly exists and whose Core assembly, if supplied, matches the packaged worker.</summary>
+    private async Task StageWorkloadPayloadAsync(WorkloadPlan plan, CancellationToken ct)
+    {
+        var declaration = plan.Declaration;
+        var target = plan.Payload.HostPath(RunDirectory);
+        Directory.CreateDirectory(target);
+        await CopyPayloadAsync(declaration.PayloadDirectory, target, ct);
+        if (!File.Exists(PayloadPathUnder(target, declaration.AssemblyName))) throw StagingFailure();
+
+        var coreAssembly = PathUtils.PathUnder(target, WorkerCoreAssembly.Name);
+        if (!File.Exists(coreAssembly)) return;
+
+        using var staged = File.OpenRead(coreAssembly);
+        using var packaged = File.OpenRead(WorkerCoreAssembly.HostPath(RunDirectory));
+        if (!await HaveSameAssemblyBytesAsync(staged, packaged, ct)) throw StagingFailure();
     }
 
     /// <summary>Resolves and validates the run's input documents in memory before staging them.</summary>

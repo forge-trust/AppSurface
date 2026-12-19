@@ -140,7 +140,8 @@ expected_sorted="$(jq -er '.producers[].id' <<<"$COVERAGE_NATIVE_INVENTORY" | LC
   exit 1
 }
 
-expected_policy_supplements="$(jq -c '[.producers[] | {id, platform: .nativePlatform, filter, testProjects}] | sort_by(.id)' <<<"$COVERAGE_NATIVE_INVENTORY")"
+# The policy encoder writes each supplement's project paths in ordinal order.
+expected_policy_supplements="$(jq -c '[.producers[] | {id, platform: .nativePlatform, filter, testProjects: (.testProjects | sort)}] | sort_by(.id)' <<<"$COVERAGE_NATIVE_INVENTORY")"
 for manifest_path in "${native_capture_manifests[@]}"; do
   producer_id="$(jq -er '.producerId' "$manifest_path" 2>/dev/null)" || {
     echo "Unable to read producer identity from a v3 capture manifest." >&2
