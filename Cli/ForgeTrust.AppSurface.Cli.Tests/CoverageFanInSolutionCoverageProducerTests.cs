@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -14,6 +15,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class CoverageFanInSolutionCoverageProducerTests
 {
     private const string NativeV3DiffBase = "0123456789abcdef0123456789abcdef01234567";
+    private static readonly string OverlongProjectSlug = new('a', 129);
 
     [Fact]
     public async Task ProduceAsync_RejectsInvalidProducerContextBeforeRunningCommands()
@@ -237,6 +239,55 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         });
     }
 
+    [Fact]
+    public async Task CollectAsync_RejectsSolutionInventoryChangedDuringCoverageCollection()
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var solution = TestPathUtils.PathUnder(fixture.Root, "ForgeTrust.AppSurface.slnx");
+            var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection);
+            var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                Assert.Contains("--solution", request.Arguments);
+                await fixture.CompleteCommandAsync(request);
+                var document = XDocument.Load(solution);
+                document.Root!.Add(new XElement("Project",
+                    new XAttribute("Path", "tests/After.Tests/After.Tests.csproj")));
+                document.Save(solution);
+                return Success();
+            });
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
+
+            Assert.Equal("The solution test-project inventory changed during coverage collection.", error.Message);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(collection, "coverage", "collection-receipt.json")));
+        });
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsMissingMergedSolutionCoverageReport()
+    {
+        using var fixture = new Fixture();
+        await WithWorkflowAsync(async () =>
+        {
+            var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+            var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection);
+            var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+            {
+                await fixture.CompleteCommandAsync(request);
+                File.Delete(TestPathUtils.PathUnder(ValueAfter(request.Arguments, "--output"), "coverage.cobertura.xml"));
+                return Success();
+            });
+
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => collector.CollectAsync(CancellationToken.None));
+
+            Assert.Equal("The merged solution coverage report is missing.", error.Message);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(collection, "coverage", "collection-receipt.json")));
+        });
+    }
+
     [Theory]
     [InlineData("relative")]
     [InlineData("missing")]
@@ -325,10 +376,189 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         });
     }
 
-    private static async Task WithWorkflowAsync(Func<Task> action)
+    [Fact]
+    public async Task CollectAsync_RequiresAnInstalledCliForObservationCoverage()
+    {
+        var error = await CollectRejectedObservationAsync(useInstalledCli: false);
+
+        Assert.Contains("requires the installed candidate CLI", error.Message, StringComparison.Ordinal);
+    }
+
+    public static TheoryData<string?, string> NonCanonicalProjectReports => new()
+    {
+        { null, "projects/beta/coverage.cobertura.xml" },
+        { "beta suite", "projects/beta suite/coverage.cobertura.xml" },
+        { "", "projects//coverage.cobertura.xml" },
+        { ".", "projects/./coverage.cobertura.xml" },
+        { "..", "projects/../coverage.cobertura.xml" },
+        { OverlongProjectSlug, $"projects/{OverlongProjectSlug}/coverage.cobertura.xml" },
+        { "alpha", "projects/alpha/coverage.cobertura.xml" },
+        { "beta", "projects/beta/other.xml" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NonCanonicalProjectReports))]
+    public async Task CollectAsync_RejectsNonCanonicalRawReportTimings(string? slug, string coverageFile)
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: async coverage =>
+        {
+            var timings = TestPathUtils.PathUnder(coverage, "timings.json");
+            var inventory = JsonNode.Parse(await File.ReadAllTextAsync(timings))!.AsObject();
+            var secondProject = inventory["projects"]!.AsArray()[1]!.AsObject();
+            secondProject["slug"] = slug;
+            secondProject["coverageFile"] = coverageFile;
+            await File.WriteAllTextAsync(timings, inventory.ToJsonString());
+        });
+
+        Assert.Contains("noncanonical project coverage path", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsDirectoryInPlaceOfCanonicalRawReport()
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: coverage =>
+        {
+            var report = ProjectReportPath(coverage, "beta");
+            File.Delete(report);
+            Directory.CreateDirectory(report);
+            return Task.CompletedTask;
+        });
+
+        Assert.Contains("missing its canonical raw coverage report", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsEmptyCanonicalRawReport()
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: coverage =>
+            File.WriteAllTextAsync(ProjectReportPath(coverage, "beta"), ""));
+
+        Assert.Contains("missing its canonical raw coverage report", error.Message, StringComparison.Ordinal);
+    }
+
+    [CoverageUnixFact]
+    public async Task CollectAsync_RejectsLinkedCanonicalRawReport()
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: async coverage =>
+        {
+            var target = TestPathUtils.PathUnder(Path.GetDirectoryName(coverage)!, "external-coverage.cobertura.xml");
+            await File.WriteAllTextAsync(target, "<coverage />");
+            var report = ProjectReportPath(coverage, "beta");
+            File.Delete(report);
+            File.CreateSymbolicLink(report, target);
+        });
+
+        Assert.Equal("Coverage timing reports cannot be linked or reparse points.", error.Message);
+    }
+
+    [CoverageUnixFact]
+    public async Task CollectAsync_RejectsCanonicalReportThroughLinkedProjectDirectory()
+    {
+        var error = await CollectRejectedObservationAsync(changeCoverage: coverage =>
+        {
+            var projectDirectory = Path.GetDirectoryName(ProjectReportPath(coverage, "beta"))!;
+            var moved = TestPathUtils.PathUnder(Path.GetDirectoryName(coverage)!, "moved-project");
+            Directory.Move(projectDirectory, moved);
+            Directory.CreateSymbolicLink(projectDirectory, moved);
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal("Coverage timing reports cannot be linked or reparse points.", error.Message);
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsEmptyObservationInventory()
+    {
+        var error = await CollectRejectedObservationAsync();
+
+        Assert.Contains("exactly the None selector directory", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectAsync_RejectsObservationFromTheSelectedEarlierCollectionAttempt()
+    {
+        var error = await CollectRejectedObservationAsync(currentAttempt: "2", evidenceAttempt: 1,
+            arrangeObservationInputs: directory =>
+                Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "observation-coverage-None-123-1")));
+
+        Assert.Contains("exactly the None selector directory", error.Message, StringComparison.Ordinal);
+    }
+
+    private static async Task<InvalidDataException> CollectRejectedObservationAsync(
+        Func<string, Task>? changeCoverage = null, Action<string>? arrangeObservationInputs = null,
+        bool useInstalledCli = true, string currentAttempt = "1", int? evidenceAttempt = null)
+    {
+        using var fixture = new Fixture();
+        var collection = TestPathUtils.PathUnder(fixture.Root, "collection");
+        var coverage = TestPathUtils.PathUnder(collection, "coverage");
+        var observationInputs = TestPathUtils.PathUnder(fixture.Root, "observation-inputs");
+        Directory.CreateDirectory(observationInputs);
+        arrangeObservationInputs?.Invoke(observationInputs);
+        // Invalid project shards must reach the post-collection checks with a valid replay.
+        if (changeCoverage is not null) fixture.WriteObservationReplay(observationInputs, currentAttempt);
+        var candidate = TestPathUtils.PathUnder(fixture.Root, "appsurface");
+        await File.WriteAllTextAsync(candidate, "installed candidate placeholder");
+        var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, collection)
+        {
+            CoverageCliPath = useInstalledCli ? candidate : null,
+            ObservationCoverageDirectory = observationInputs,
+            EvidenceAttempt = evidenceAttempt,
+        };
+        fixture.SdkResponses.Enqueue(ObservationCoverageSupplement.RequiredSdk);
+        var collected = false;
+        var collector = fixture.CreateWithSettings(settings, async (request, _) =>
+        {
+            Assert.Contains("--solution", request.Arguments);
+            collected = true;
+            await fixture.CompleteCommandAsync(request);
+            await WriteCanonicalProjectReportsAsync(coverage);
+            if (changeCoverage is not null)
+                await changeCoverage(coverage);
+            return Success();
+        });
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            WithWorkflowAsync(() => collector.CollectAsync(CancellationToken.None), fixture.Root, currentAttempt));
+
+        Assert.Equal(changeCoverage is not null, collected);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(coverage, "collection-receipt.json")));
+        Assert.Empty(fixture.Writer.WrittenArtifacts);
+        return error;
+    }
+
+    private static async Task WriteCanonicalProjectReportsAsync(string coverage)
+    {
+        var timings = TestPathUtils.PathUnder(coverage, "timings.json");
+        var inventory = JsonNode.Parse(await File.ReadAllTextAsync(timings))!.AsObject();
+        var projects = inventory["projects"]!.AsArray();
+        string[] slugs = ["alpha", "beta"];
+        Assert.Equal(slugs.Length, projects.Count);
+        for (var index = 0; index < slugs.Length; index++)
+        {
+            var slug = slugs[index];
+            var project = projects[index]!.AsObject();
+            project["slug"] = slug;
+            project["coverageFile"] = $"projects/{slug}/coverage.cobertura.xml";
+            var report = ProjectReportPath(coverage, slug);
+            Directory.CreateDirectory(Path.GetDirectoryName(report)!);
+            await File.WriteAllTextAsync(report, "<coverage />");
+        }
+        await File.WriteAllTextAsync(timings, inventory.ToJsonString());
+    }
+
+    private static string ProjectReportPath(string coverage, string slug)
+        => TestPathUtils.PathUnder(coverage, "projects", slug, "coverage.cobertura.xml");
+
+    private static async Task WithWorkflowAsync(Func<Task> action, string? observationWorkspace = null, string currentAttempt = "1")
     {
         var values = new Dictionary<string, string>
-        { ["GITHUB_REPOSITORY"] = "forge-trust/AppSurface", ["GITHUB_RUN_ID"] = "123", ["GITHUB_RUN_ATTEMPT"] = "1" };
+        { ["GITHUB_REPOSITORY"] = "forge-trust/AppSurface", ["GITHUB_RUN_ID"] = "123", ["GITHUB_RUN_ATTEMPT"] = currentAttempt };
+        if (observationWorkspace is not null)
+        {
+            values["GITHUB_WORKSPACE"] = observationWorkspace;
+            values["RUNNER_OS"] = "Linux";
+            values["GITHUB_ACTIONS"] = "true";
+        }
         var original = values.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
         try
         {
@@ -1675,6 +1905,71 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
 
         private static string Hash(byte[] bytes) =>
             Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+
+        public void WriteObservationReplay(string inputs, string attempt)
+        {
+            const string supervision = "ForgeTrust.AppSurface.Evidence.Supervision";
+            const string qualification = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
+            var selector = TestPathUtils.PathUnder(inputs, $"observation-coverage-None-123-{attempt}");
+            Directory.CreateDirectory(selector);
+            var report = new XElement("coverage", new XAttribute("lines-covered", 2), new XAttribute("lines-valid", 2),
+                new XAttribute("branches-covered", 0), new XAttribute("branches-valid", 0),
+                new XElement("packages",
+                    Package("Evidence", supervision, "LinuxWorkerProcess", "LinuxWorkerProcess.cs"),
+                    Package("tools", qualification, "EvidenceObservationWorkerExecution/<RunAuthenticatedAsync>d__0",
+                        "EvidenceObservationWorkerExecution.cs")));
+            var reportPath = TestPathUtils.PathUnder(selector, ObservationCoverageSupplement.ReportFileName);
+            report.Save(reportPath);
+            var sourceCaptureSha256 = new string('c', 64);
+            var result = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schema = "issue779-checkpoint1-result-v1",
+                source = Commit,
+                selector = "None",
+                source_capture_sha256 = sourceCaptureSha256,
+                build_receipt_sha256 = new string('a', 64),
+                plan_sha256 = new string('b', 64),
+                exit = 0,
+                skipped = 0,
+                native_acceptance = false,
+                cases = new[] { "N01", "N02", "N03" }.Select(name => new
+                {
+                    @case = name,
+                    passed = true,
+                    skipped = false,
+                    procedure_sha256 = new string('d', 64),
+                    evidence_sha256 = new string('e', 64)
+                })
+            });
+            File.WriteAllBytes(TestPathUtils.PathUnder(selector, ObservationCoverageSupplement.ResultFileName), result);
+            var receipt = new
+            {
+                schemaVersion = 2,
+                selector = "None",
+                commit = Commit,
+                tree = new string('b', 40),
+                sdk = ObservationCoverageSupplement.RequiredSdk,
+                repository = "forge-trust/AppSurface",
+                runId = "123",
+                runAttempt = attempt,
+                sourceCaptureSha256,
+                replayResultSha256 = Hash(result),
+                reportSha256 = Hash(File.ReadAllBytes(reportPath))
+            };
+            File.WriteAllBytes(TestPathUtils.PathUnder(selector, ObservationCoverageSupplement.ReceiptFileName),
+                JsonSerializer.SerializeToUtf8Bytes(receipt));
+
+            XElement Package(string folder, string module, string type, string source)
+            {
+                var directory = TestPathUtils.PathUnder(Root, folder, module);
+                Directory.CreateDirectory(directory);
+                var path = TestPathUtils.PathUnder(directory, source);
+                File.WriteAllText(path, "// Synthetic source for coverage collection tests");
+                return new XElement("package", new XAttribute("name", module), new XElement("classes",
+                    new XElement("class", new XAttribute("name", $"{module}.{type}"), new XAttribute("filename", path),
+                        new XElement("lines", new XElement("line", new XAttribute("number", 1), new XAttribute("hits", 1))))));
+            }
+        }
 
         public async Task WriteNativeV2ProofAsync(string output, string defect)
         {
