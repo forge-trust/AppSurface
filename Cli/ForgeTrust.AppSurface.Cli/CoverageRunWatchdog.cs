@@ -376,6 +376,9 @@ internal sealed class CoverageRunProcessLease
 
     internal static CoverageRunProcessLease Detached() => new(null);
 
+    /// <summary>Rechecks terminal state at the synchronous start of a command without a resource grant.</summary>
+    internal T Start<T>(Func<T> launch) => _owner is null ? launch() : _owner.StartProcess(launch);
+
     /// <summary>
     /// Attaches the root process delivered by CliWrap's start callback.
     /// </summary>
@@ -728,9 +731,10 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
         }
         if (abort)
         {
-            var cancellation = _linkedCancellation.CancelAsync();
+            // An arbitrary callback may be waiting for the very process we need to terminate.
+            // Process settlement owns the deadline. Callback faults must not replace the initiating error.
+            RequestCancellation(_linkedCancellation);
             await TerminateAndDrainProcessesAsync().ConfigureAwait(false);
-            await cancellation.ConfigureAwait(false);
         }
     }
 
@@ -841,12 +845,7 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
     {
         lock (_sync)
         {
-            ThrowIfTerminalLocked();
-            _linkedCancellation.Token.ThrowIfCancellationRequested();
-            if (_processDrain is not null)
-            {
-                throw new OperationCanceledException("Coverage process cleanup has started.");
-            }
+            EnsureAdmissionOpen();
             var id = ++_nextId;
             var now = _timeProvider.GetTimestamp();
             _operations.Add(new OperationState(id, kind, project, order, state, log, commandOptions ?? [], now));
@@ -864,16 +863,29 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
     {
         lock (_sync)
         {
-            ThrowIfTerminalLocked();
-            _linkedCancellation.Token.ThrowIfCancellationRequested();
-            if (_processDrain is not null)
-            {
-                throw new OperationCanceledException("Coverage process cleanup has started.");
-            }
+            EnsureAdmissionOpen();
             var lease = new CoverageRunProcessLease(this, _processKiller);
             _processLeases.Add(lease);
             return lease;
         }
+    }
+
+    /// <summary>Orders a supervised start after reservation against terminal publication and drain.</summary>
+    internal T StartProcess<T>(Func<T> launch)
+    {
+        lock (_sync)
+        {
+            EnsureAdmissionOpen();
+            return launch();
+        }
+    }
+
+    private void EnsureAdmissionOpen()
+    {
+        ThrowIfTerminalLocked();
+        _linkedCancellation.Token.ThrowIfCancellationRequested();
+        if (_processDrain is not null)
+            throw new OperationCanceledException("Coverage process cleanup has started.");
     }
 
     /// <summary>
@@ -1014,23 +1026,26 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
                     continue;
                 }
 
-                if (!TryLatch(stale, out var confirmed))
+                // A progress notification or a completed operation must win if it reaches
+                // this lock before the incident. Publish the decision before running callbacks.
+                CoverageRunIncident incident;
+                lock (_sync)
                 {
-                    continue;
-                }
-
-                var incident = CreateIncident(confirmed, _mode == CoverageRunWatchdogMode.Fail);
-                if (_mode == CoverageRunWatchdogMode.Fail)
-                {
-                    lock (_sync)
+                    if (_linkedCancellation.IsCancellationRequested) return;
+                    if (!TryLatchUnderLock(stale, out var confirmed)) continue;
+                    incident = CreateIncident(confirmed, _mode == CoverageRunWatchdogMode.Fail);
+                    if (_mode == CoverageRunWatchdogMode.Fail)
                     {
                         CloseAdmission?.Invoke();
                         _terminalIncident ??= incident;
                     }
+                }
 
+                if (_mode == CoverageRunWatchdogMode.Fail)
+                {
                     try
                     {
-                        RequestWatchdogCancellation();
+                        RequestCancellation(_watchdogCancellation);
                         var cleanup = await CleanupProcessesAsync().ConfigureAwait(false);
                         incident = incident with { CleanupStatus = cleanup };
                         lock (_sync)
@@ -1227,9 +1242,9 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
         }
     }
 
-    private void RequestWatchdogCancellation()
+    private static void RequestCancellation(CancellationTokenSource source)
     {
-        var cancellation = _watchdogCancellation.CancelAsync();
+        var cancellation = source.CancelAsync();
         _ = cancellation.ContinueWith(
             completed => _ = completed.Exception,
             CancellationToken.None,
@@ -1293,33 +1308,30 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
         }
     }
 
-    private bool TryLatch(IReadOnlyList<OperationSnapshot> candidates, out OperationSnapshot[] confirmed)
+    private bool TryLatchUnderLock(IReadOnlyList<OperationSnapshot> candidates, out OperationSnapshot[] confirmed)
     {
-        lock (_sync)
+        var now = _timeProvider.GetTimestamp();
+        var result = new List<OperationSnapshot>();
+        foreach (var candidate in candidates)
         {
-            var now = _timeProvider.GetTimestamp();
-            var result = new List<OperationSnapshot>();
-            foreach (var candidate in candidates)
+            var operation = Find(candidate.Id);
+            if (operation is null || operation.Completed || operation.WarningLatched || operation.Sequence != candidate.Sequence)
             {
-                var operation = Find(candidate.Id);
-                if (operation is null || operation.Completed || operation.WarningLatched || operation.Sequence != candidate.Sequence)
-                {
-                    continue;
-                }
-
-                var noProgress = _timeProvider.GetElapsedTime(operation.LastProgress, now);
-                if (noProgress < _timeout)
-                {
-                    continue;
-                }
-
-                operation.WarningLatched = true;
-                result.Add(operation.Snapshot(_timeProvider.GetElapsedTime(operation.Started, now), noProgress));
+                continue;
             }
 
-            confirmed = result.ToArray();
-            return confirmed.Length > 0;
+            var noProgress = _timeProvider.GetElapsedTime(operation.LastProgress, now);
+            if (noProgress < _timeout)
+            {
+                continue;
+            }
+
+            operation.WarningLatched = true;
+            result.Add(operation.Snapshot(_timeProvider.GetElapsedTime(operation.Started, now), noProgress));
         }
+
+        confirmed = result.ToArray();
+        return confirmed.Length > 0;
     }
 
     private CoverageRunIncident CreateIncident(IReadOnlyList<OperationSnapshot> stale, bool terminated)

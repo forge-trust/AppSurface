@@ -399,6 +399,30 @@ public sealed class CoverageResourceDiscoveryTests
         AssertSet(requirements.All, "database");
     }
 
+    [Theory]
+    [InlineData("NUnit.Framework", "TestCaseSource")]
+    [InlineData("Microsoft.VisualStudio.TestTools.UnitTesting", "TestMethod")]
+    [InlineData("AnotherRunner", "MysteryData")]
+    public void Resolve_MixedDiscoveryKeepsTheProjectUnion(string adapter, string attribute)
+    {
+        using var fixture = new FixtureDirectory();
+        var target = fixture.Compile("Mixed.dll", $$"""
+            namespace {{adapter}}
+            {
+                public sealed class {{attribute}}Attribute : System.Attribute { }
+            }
+            public sealed class Tests
+            {
+                [Xunit.Fact] public void Known() { }
+                [{{adapter}}.{{attribute}}, Xunit.Trait("TestResource", "custom")] public void Other() { }
+            }
+            """);
+        var requirements = Resolve(target, ["db"], [("postgres", "db")]);
+        Assert.Equal("unknown discovery", requirements.FallbackReason);
+        AssertSet(requirements.Discovery, "custom", "postgres");
+        AssertSet(requirements.Hosts["default"], "custom", "postgres");
+    }
+
     [Fact]
     public void Resolve_UsesConservativeUnionForUnknownDiscovery()
     {
@@ -609,6 +633,23 @@ public sealed class CoverageResourceDiscoveryTests
     }
 
     [Fact]
+    public void Resolve_UsesOnlyTheNearestCollectionMembership()
+    {
+        using var fixture = new FixtureDirectory();
+        var target = fixture.Compile("DerivedCollection.dll", """
+            using Xunit;
+            [CollectionDefinition("old"), Trait("TestResource", "old")]
+            public class Old { }
+            [Trait("TestResource", "inherited")] public abstract class Shared { }
+            [CollectionDefinition("new"), Trait("TestResource", "new")]
+            public class Current : Shared { }
+            [Collection("old")] public abstract class Base { [Fact] public void Run() { } }
+            [Collection("new")] public sealed class Derived : Base { }
+            """);
+        AssertSet(Resolve(target, []).Hosts["default"], "inherited", "new");
+    }
+
+    [Fact]
     public void Resolve_TracksInheritedMethodsOnConstructedAndNestedBaseClasses()
     {
         using var fixture = new FixtureDirectory();
@@ -628,6 +669,70 @@ public sealed class CoverageResourceDiscoveryTests
         var requirements = Resolve(path, ["alpha"]);
         AssertSet(requirements.Hosts["alpha"], "queue");
         Assert.Empty(requirements.Hosts["default"]);
+    }
+
+    [Fact]
+    public void Resolve_MapsInheritedFactsAndProviderDataToTheEffectiveOverrideTraits()
+    {
+        using var fixture = new FixtureDirectory();
+        var parent = fixture.Compile("VirtualBase.dll", """
+            using Xunit;
+            public abstract class Parent
+            {
+                [Fact, Trait("TestResource", "old")]
+                public virtual void Read() { }
+                [Fact, Trait("TestResource", "disk")]
+                public virtual void Copy() { }
+                [Theory, MemberData(nameof(Rows))]
+                public virtual void Query(int i) { }
+                public static System.Collections.Generic.IEnumerable<object[]> Rows => [[1]];
+                public virtual void Query() { }
+            }
+            """);
+        var path = fixture.Compile("Overrides.dll", """
+            using Xunit;
+            public abstract class Middle : Parent
+            {
+                [Trait("TestHost", "db"), Trait("TestResource", "postgres")]
+                public override void Read() { }
+            }
+            public sealed class Cases : Middle
+            {
+                public override void Read() { }
+                public override void Copy() { }
+                [Trait("TestResource", "browser")]
+                public override void Query(int i) { }
+                public override string ToString() => "not a test";
+            }
+            """, MetadataReference.CreateFromFile(parent));
+        var requirements = Resolve(path, ["db"]);
+        AssertSet(requirements.Hosts["db"], "browser", "postgres");
+        AssertSet(requirements.Hosts["default"], "browser", "disk");
+        AssertSet(requirements.Discovery, "browser");
+    }
+
+    [Fact]
+    public void Resolve_AmbiguousVirtualOverloadsKeepAllPotentialClaims()
+    {
+        using var fixture = new FixtureDirectory();
+        var path = fixture.Compile("Overloads.dll", """
+            using Xunit;
+            public abstract class Parent
+            {
+                [Theory, InlineData(1), Trait("TestResource", "disk")]
+                public virtual void Read(int i) { }
+                [Theory, InlineData("x"), Trait("TestResource", "cache")]
+                public virtual void Read(string s) { }
+            }
+            public sealed class Cases : Parent
+            {
+                [Trait("TestHost", "db"), Trait("TestResource", "postgres")]
+                public override void Read(int i) { }
+            }
+            """);
+        var requirements = Resolve(path, ["db"]);
+        AssertSet(requirements.Discovery, "cache", "disk", "postgres");
+        Assert.All(requirements.Hosts.Values, ids => AssertSet(ids, "cache", "disk", "postgres"));
     }
 
     [Fact]
@@ -656,18 +761,21 @@ public sealed class CoverageResourceDiscoveryTests
         Assert.All(requirements.Hosts.Values, host => AssertSet(host, "api", "queue"));
     }
 
-    [Fact]
-    public void Resolve_RejectsUnboundedCustomTraitDiscoveryWithNoProjectDeclaration()
+    [Theory]
+    [InlineData("Runtime")]
+    [InlineData("Derived")]
+    public void Resolve_RejectsUnboundedCustomTraitDiscoveryWithNoProjectDeclaration(string trait)
     {
         using var fixture = new FixtureDirectory();
-        var path = fixture.Compile("Dynamic.dll", """
+        var path = fixture.Compile("Dynamic.dll", $$"""
             using Xunit;
             using Xunit.Sdk;
             [TraitDiscoverer("RuntimeDiscoverer", "External")]
-            public sealed class RuntimeAttribute : System.Attribute, ITraitAttribute { }
+            public class RuntimeAttribute : System.Attribute, ITraitAttribute { }
+            public sealed class DerivedAttribute : RuntimeAttribute { }
             public sealed class Tests
             {
-                [Fact, Runtime] public void Case() { }
+                [Fact, {{trait}}] public void Case() { }
             }
             """);
         var error = Assert.Throws<InvalidDataException>(() => Resolve(path, ["alpha"], [("db", "alpha")]));

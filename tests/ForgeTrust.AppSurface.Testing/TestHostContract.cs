@@ -155,7 +155,7 @@ public static partial class TestHostContract
     /// <param name="testHosts">Each test's display name and the distinct host names from its class and method traits.</param>
     /// <returns>One message per problem, in a stable order; empty when the inputs agree.</returns>
     /// <remarks>
-    /// Reported problems: a listed name that is not 1 to 64 letters, digits, dots, underscores or hyphens, the
+    /// Reported problems: a listed name that is a dot segment or not 1 to 64 letters, digits, dots, underscores or hyphens, the
     /// reserved name <c>default</c> in the list, a duplicate listed name, a listed name no test uses, a trait value
     /// that is not listed, and a test with more than one host name. The reserved name and duplicates are compared
     /// without regard to case, because the test runner matches trait values that way and
@@ -173,7 +173,7 @@ public static partial class TestHostContract
         var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var host in declaredHosts)
         {
-            if (!HostName().IsMatch(host))
+            if (host is "." or ".." || !HostName().IsMatch(host))
             {
                 problems.Add($"TestHosts name '{host}' must be 1 to 64 letters, digits, '.', '_' or '-'.");
             }

@@ -202,8 +202,31 @@ public sealed class CoverageResourceBuildTests
         Assert.Contains(runner.Requests[1].Arguments, argument => argument == "-property:TargetFramework=net10.0");
     }
 
+    [Fact]
+    public async Task ValidateAsync_ExactCollectorRestoreUsesTheProjectedBuildGraph()
+    {
+        using var directory = TestDirectory.Create();
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console);
+        var resolution = new CoverageProjectResolution(null, directory.Path, [Project(directory.Path)], []);
+        var runner = new ResourceEvaluationRunner(_ => "{}");
+        var inputs = CoverageResourceBuildInputs.Create(
+            ["--runtime", "linux-x64", "-p:Custom=ci", "-e", "MODE=ci"], "Debug");
+
+        // The fake deliberately fails the next capability query. The restore has already run.
+        await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
+            CoverageRunDriver.Collector, "Debug", resolution, runner, supervisor, CancellationToken.None,
+            requiredCollectorVersion: "10.0.1", resourceInputs: inputs));
+        var restore = Assert.Single(runner.Requests, command => command.Arguments[0] == "restore");
+        Assert.Contains("-property:RuntimeIdentifier=linux-x64", restore.Arguments);
+        Assert.Contains("-property:Custom=ci", restore.Arguments);
+        Assert.Equal("ci", restore.EnvironmentOverrides!["MODE"]);
+    }
+
     [Theory]
     [InlineData("not-json")]
+    [InlineData("null")]
+    [InlineData("[]")]
     [InlineData("missing-target-path")]
     [InlineData("relative-target-path")]
     [InlineData("missing-resource-items")]
@@ -215,7 +238,7 @@ public sealed class CoverageResourceBuildTests
         var project = Project(directory.Path);
         var json = scenario switch
         {
-            "not-json" => "not-json",
+            "not-json" or "null" or "[]" => scenario,
             "missing-target-path" => ResourceEvaluationJson("net10.0", "", ""),
             "relative-target-path" => ResourceEvaluationJson("net10.0", "", "bin/Sample.Tests.dll"),
             _ => "{\"Properties\":{\"TargetFramework\":\"net10.0\",\"TargetPath\":\"/tmp/Sample.Tests.dll\"},\"Items\":{}}",
@@ -306,11 +329,11 @@ public sealed class CoverageResourceBuildTests
     [Theory]
     [InlineData("-property:RunSettingsFilePath=selected.runsettings")]
     [InlineData("/p:runsettingsfilepath=selected.runsettings")]
-    public void Create_LeavesRunnerSettingsOutOfBuildAndExtraTargetEvaluation(string argument)
+    public void Create_ProjectsExplicitSettingsPropertiesConsistentlyForEnforcedRuns(string argument)
     {
         var inputs = CoverageResourceBuildInputs.Create([argument], "Release");
-        Assert.Empty(inputs.EvaluationArguments);
-        Assert.Empty(inputs.BuildArguments);
+        Assert.Equal("-property:RunSettingsFilePath=selected.runsettings", Assert.Single(inputs.EvaluationArguments), ignoreCase: true);
+        Assert.Equal([argument], inputs.BuildArguments);
         Assert.Equal([argument], inputs.ListingArguments);
 
         var mixed = argument + ";OutputPath=selected";

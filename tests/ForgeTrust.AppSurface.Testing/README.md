@@ -105,7 +105,8 @@ property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContrac
 compares the two and returns one message per problem: a listed name no test uses, a trait value that is not
 listed, a duplicate or reserved (`default`) listed name, and a test that carries two host names and would run in
 two hosts. It also reports a listed name `appsurface coverage run` would refuse: one that is not 1 to 64 letters,
-digits, dots, underscores or hyphens, or that repeats another name or `default` in a different case.
+digits, dots, underscores or hyphens, that is the directory name `.` or `..`, or that repeats another name
+or `default` in a different case.
 
 `TestHostContract.FindCollectionProblems(assembly, processLocalCollections)` is a second check for xUnit test
 collections. A collection stops its tests from running at the same time, but hosts are separate processes that run

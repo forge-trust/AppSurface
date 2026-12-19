@@ -83,6 +83,37 @@ internal sealed partial class CoverageRunWorkflow
         CoverageRunDiagnostics.Create("ASCOV144", "Invalid coverage resource configuration.", reason,
             "Check TestResource traits, TestHostResource items and --resource-capacity options.", ResourceHelp);
 
+    // Detect redirected outputs before a build can overwrite another project's binaries.
+    // The post-build evaluations below repeat this check before instrumentation.
+    private static StringComparer ResourcePathComparer => OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+
+    private static void ValidateResourceOutputDirectories(IReadOnlyList<CoverageRunProjectExecutionState> states)
+    {
+        var directories = new Dictionary<string, string>(ResourcePathComparer);
+        foreach (var state in states)
+        {
+            foreach (var json in state.TargetEvaluations.Skip(state.TargetEvaluations.Count > 1 ? 1 : 0))
+            {
+                using var document = JsonDocument.Parse(json);
+                var properties = document.RootElement.GetProperty("Properties");
+                if (properties.TryGetProperty("TargetPath", out var path) && path.ValueKind == JsonValueKind.String)
+                    CheckResourceOutput(directories, path.GetString()!, state.Entry.Project.RelativePath);
+            }
+        }
+    }
+
+    private static void CheckResourceOutput(Dictionary<string, string> directories, string target, string project)
+    {
+        if (!Path.IsPathFullyQualified(target)) return;
+        var directory = Path.GetDirectoryName(Path.GetFullPath(target));
+        if (directory is null) return;
+        if (directories.TryGetValue(directory, out var other))
+            throw InvalidResource($"{project} and {other} share a test output directory. Use distinct output directories.");
+        directories[directory] = project;
+    }
+
     /// <summary>
     /// Resolves every selected target without executing test code. A normal inline run can create
     /// its first readable assembly during testing. In that case only diagnostics are updated afterwards.
@@ -97,6 +128,9 @@ internal sealed partial class CoverageRunWorkflow
         bool afterInlineBuild = false)
     {
         var inline = request.InlineBuild && request.ResourceInputs is null;
+        var outputs = request.ResourceInputs is not null
+            ? new Dictionary<string, string>(ResourcePathComparer)
+            : null;
         foreach (var state in states)
         {
             token.ThrowIfCancellationRequested();
@@ -126,7 +160,11 @@ internal sealed partial class CoverageRunWorkflow
                     {
                         var projected = CoverageResourceBuildInputs.Create(request.TestArguments, request.Configuration,
                             resolution.SolutionDirectory);
-                        if (projected.EvaluationArguments.Count > 0 || projected.EnvironmentOverrides.Count > 0)
+                        // In passive mode the collector already observes a standalone settings path.
+                        // Enforced runs always project explicit MSBuild properties, including settings.
+                        if (projected.EnvironmentOverrides.Count > 0 || projected.EvaluationArguments.Any(argument =>
+                            !argument.StartsWith("-property:RunSettingsFilePath=", StringComparison.OrdinalIgnoreCase)
+                            || argument.Contains(';')))
                             inputs = projected;
                     }
                     catch (Exception error) when (error is FormatException or CoverageExecutionException)
@@ -161,7 +199,7 @@ internal sealed partial class CoverageRunWorkflow
                         throw new InvalidDataException("Missing MSBuild properties.");
                     }
                     var hosts = CoverageRunTestHosts.ParseNames(ReadProperty(properties, "TestHosts"));
-                    var items = ReadResourceItems(document.RootElement);
+                    var items = ReadResourceItems(document.RootElement, required: request.ResourceInputs is not null);
                     CoverageResourceResolver.ValidateItems(hosts, items);
                     known.AddRange(items);
                     var path = ReadProperty(properties, "TargetPath");
@@ -172,6 +210,7 @@ internal sealed partial class CoverageRunWorkflow
                         continue;
                     }
 
+                    if (outputs is not null) CheckResourceOutput(outputs, path, project.RelativePath);
                     targets.Add(CoverageResourceResolver.Resolve(path, hosts, items, token));
                 }
                 if (incomplete && !request.DryRun)
@@ -183,7 +222,7 @@ internal sealed partial class CoverageRunWorkflow
                         await WarnAsync(message);
                 }
             }
-            catch (FormatException exception) when (!afterInlineBuild)
+            catch (FormatException exception) when (!afterInlineBuild && (request.ResourceInputs is null || request.DryRun))
             {
                 throw InvalidResource($"{project.RelativePath}: {exception.Message}");
             }
@@ -241,18 +280,31 @@ internal sealed partial class CoverageRunWorkflow
     private static IReadOnlyList<string> ResourceSet(IEnumerable<string> values) =>
         values.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
 
-    private static string ReadProperty(JsonElement element, string name) =>
-        element.TryGetProperty(name, out var property) && property.ValueKind != JsonValueKind.Null
-            ? property.ValueKind == JsonValueKind.String ? property.GetString()! : throw new InvalidDataException($"Invalid MSBuild {name}.")
-            : string.Empty;
-
-    private static IReadOnlyList<(string Id, string? Host)> ReadResourceItems(JsonElement root)
+    private static string ReadProperty(JsonElement element, string name)
     {
-        if (!root.TryGetProperty("Items", out var items)) return [];
-        if (items.ValueKind != JsonValueKind.Object)
+        // MSBuild preserves the author's metadata spelling but compares names case-insensitively.
+        string? result = null;
+        foreach (var property in element.EnumerateObject())
+        {
+            if (!string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+            if (property.Value.ValueKind == JsonValueKind.Null && name is "TargetPath" or "TestHosts") continue;
+            if (result is not null || property.Value.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException($"Invalid MSBuild {name}.");
+            result = property.Value.GetString();
+        }
+
+        return result ?? string.Empty;
+    }
+
+    private static IReadOnlyList<(string Id, string? Host)> ReadResourceItems(JsonElement root, bool required)
+    {
+        // MSBuild returns an empty array for an explicitly requested item with no declarations.
+        // A missing property gives an enforcing caller no evidence that the array was empty.
+        if (!root.TryGetProperty("Items", out var items) || items.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("Invalid MSBuild items.");
         if (!items.TryGetProperty("TestHostResource", out var resources))
         {
+            if (required) throw new InvalidDataException("Missing MSBuild TestHostResource collection.");
             return [];
         }
         if (resources.ValueKind != JsonValueKind.Array)

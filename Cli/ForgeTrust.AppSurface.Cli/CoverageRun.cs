@@ -859,7 +859,8 @@ internal static class CoverageRunCollectorVersionPreflight
         var count = 0;
         foreach (var property in item.EnumerateObject())
         {
-            if (!string.Equals(property.Name, name, StringComparison.Ordinal))
+            var comparison = name is "VersionOverride" or "Version" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!string.Equals(property.Name, name, comparison))
             {
                 continue;
             }
@@ -1235,6 +1236,8 @@ internal sealed partial class CoverageRunWorkflow
                         CoverageArtifactSettings.Observe(project, framework, json, request.Configuration, request.TestArguments));
                 }, requiredCollectorVersion: request.RequiredCollectorVersion, noRestore: request.NoRestore,
                 resourceInputs: request.ResourceInputs);
+            if (request.ResourceInputs is not null)
+                ValidateResourceOutputDirectories(executionStates);
             if (request.RequiredCollectorVersion is not null)
                 request = request with { NoRestore = true };
             request = request with { TestHostPlans = testHostPlans, RunsOneProject = resolution.Projects.Count == 1 };
@@ -1390,12 +1393,17 @@ internal sealed partial class CoverageRunWorkflow
                 {
                     try
                     {
-                        merge = await _dependencies.ReportGenerator.MergeSupervisedAsync(
-                            coverageFiles,
-                            mergeDirectory,
-                            operation.ReserveProcess(),
-                            operation.ObserveBytes,
-                            supervisedCancellationToken);
+                        var lease = operation.ReserveProcess();
+                        try
+                        {
+                            merge = await _dependencies.ReportGenerator.MergeSupervisedAsync(
+                                coverageFiles, mergeDirectory, lease, operation.ObserveBytes, supervisedCancellationToken);
+                        }
+                        finally
+                        {
+                            // The executable locator may fail before the runner assumes the lease.
+                            lease.Complete();
+                        }
                     }
                     catch (OperationCanceledException)
                     {
@@ -2653,6 +2661,9 @@ internal sealed partial class CoverageRunWorkflow
         var projectOutputDirectory = PathUtils.PathUnder(outputDirectory, "projects", project.Slug);
         try
         {
+            using var preparation = request.ResourceInputs is null
+                ? null
+                : supervisor.Start("project", project.RelativePath, entry.ExecutionIndex, state: "preparing");
             Directory.CreateDirectory(projectOutputDirectory);
             await (_dependencies.WriteProjectManifest ?? CoverageProjectManifest.WriteAsync)(
                 projectOutputDirectory,
@@ -4338,7 +4349,6 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
         CoverageRunProcessRequest request,
         CancellationToken cancellationToken)
     {
-        var processExited = false;
         using var executionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var budgetCharge = new CoverageRunProcessBudgetCharge(request.BudgetCharge, executionCancellation);
         try
@@ -4347,9 +4357,6 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
             var result = request.OutputFile is null
                 ? await RunBufferedAsync(request, budgetCharge, executionCancellation)
                 : await RunStreamingAsync(request, budgetCharge, executionCancellation);
-            // CliWrap disposes its Process before returning. A completed command task is the runner's
-            // confirmation that execution and its cleanup have settled.
-            processExited = true;
             return result;
         }
         catch (Exception ex) when (IsCommandLaunchFailure(ex))
@@ -4382,7 +4389,8 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
         }
         finally
         {
-            request.Lease.Complete(processExited);
+            // Covers launch failures without claiming that a faulted child has exited.
+            request.Lease.Complete();
         }
     }
 
@@ -4425,6 +4433,8 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
         try
         {
             var result = await StartCommand(command, request, executionCancellation.Token);
+            // Record confirmed exit before decoding output or disposing streams can fail.
+            request.Lease.Complete(processExited: true);
             exitCode = result.ExitCode;
         }
         catch (Exception) when (budgetCharge.OutputLimitExceeded)
@@ -4506,6 +4516,8 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
         try
         {
             var result = await StartCommand(command, request, executionCancellation.Token);
+            // Record confirmed exit before decoding output or disposing streams can fail.
+            request.Lease.Complete(processExited: true);
             exitCode = result.ExitCode;
         }
         catch (Exception) when (budgetCharge.OutputLimitExceeded)
@@ -4537,7 +4549,7 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
 
         return request.ResourceGrant is { } resourceGrant
             ? resourceGrant.Start(Start)
-            : Start();
+            : request.Lease.Start(Start);
     }
 
     /// <summary>Creates the child command and its guarded stdin pipe; exposed internally for deterministic pipe-fault tests.</summary>

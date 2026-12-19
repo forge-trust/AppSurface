@@ -236,7 +236,7 @@ public sealed class CoverageResourceDispatcherTests
     [Fact]
     public void U23_HostRankAndStableEnqueueTiesPreservePlannedSiblingOrder()
     {
-        using var scenario = new Scenario(1, Capacities());
+        using var scenario = new Scenario(1, Capacities(("database", 1)));
         var named = Job(0, 1, [], hostLimit: 2);
         var defaultHost = Job(0, 0, [], hostLimit: 2);
         scenario.Enqueue(named, defaultHost);
@@ -256,13 +256,14 @@ public sealed class CoverageResourceDispatcherTests
         scenario.Start(tieB);
         scenario.Release(tieB);
 
-        var equalValueA = Job(2, 0, []);
-        var equalValueB = Job(2, 0, []);
+        string[] shared = ["database"];
+        var equalValueA = Job(2, 0, shared);
+        var equalValueB = Job(2, 0, shared);
         Assert.Equal(equalValueA, equalValueB);
         Assert.NotSame(equalValueA, equalValueB);
         scenario.Enqueue(equalValueA, equalValueB);
         scenario.Start(equalValueA);
-        Assert.Null(scenario.Dispatcher.Snapshot(Job(2, 0, [])));
+        Assert.Null(scenario.Dispatcher.Snapshot(Job(2, 0, shared)));
         scenario.Release(equalValueA);
         scenario.Start(equalValueB);
         scenario.Release(equalValueB);
@@ -491,16 +492,20 @@ public sealed class CoverageResourceDispatcherTests
             releaseCallback.Wait();
         });
         var cancelTask = Task.Run(cancellation.Cancel);
-        Assert.True(callbackEntered.Wait(TimeSpan.FromSeconds(5)));
         var callbackCount = 0;
-
-        lock (sync)
+        try
         {
-            Assert.ThrowsAny<OperationCanceledException>(() => grant.Start(() => ++callbackCount));
+            Assert.True(callbackEntered.Wait(TimeSpan.FromSeconds(5)));
+            lock (sync)
+            {
+                Assert.ThrowsAny<OperationCanceledException>(() => grant.Start(() => ++callbackCount));
+            }
         }
-
-        releaseCallback.Set();
-        await cancelTask.WaitAsync(TimeSpan.FromSeconds(5));
+        finally
+        {
+            releaseCallback.Set();
+            await cancelTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
         Assert.Equal(0, callbackCount);
         Assert.Null(dispatcher.Snapshot(job)!.LaunchOrdinal);
     }
@@ -843,7 +848,7 @@ public sealed class CoverageResourceDispatcherTests
 
             var wait = state.ResourceWaitMilliseconds;
             var blockers = new HashSet<string>(state.BlockingResources, StringComparer.Ordinal);
-            if (_pending.Contains(job))
+            if (_pending.Contains(job, ReferenceEqualityComparer.Instance))
             {
                 var saturated = BlockingResources(job);
                 if (saturated.Count > 0)

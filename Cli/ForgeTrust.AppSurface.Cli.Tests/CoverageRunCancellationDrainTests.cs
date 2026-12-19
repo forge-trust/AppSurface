@@ -10,6 +10,35 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class CoverageRunCancellationDrainTests
 {
     [Fact]
+    public async Task FatalAbortSettlesWithoutJoiningBlockedCancellationCallbacks()
+    {
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console, CancellationToken.None);
+        var failure = new IOException("failed to start");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var registration = supervisor.CancellationToken.Register(() =>
+        {
+            entered.TrySetResult();
+            release.Wait();
+            throw new InvalidOperationException("secondary callback failure");
+        });
+
+        try
+        {
+            var abort = supervisor.AbortResourceRunAsync(failure);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await abort.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Same(failure, supervisor.ResourceFailure!.SourceException);
+            Assert.True((await supervisor.TerminateAndDrainProcessesAsync()).Confirmed);
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
     public async Task CallerCancellationDrain_KillsAndRetainsLeaseUntilExit()
     {
         using var console = new FakeInMemoryConsole();
@@ -292,6 +321,23 @@ public sealed class CoverageRunCancellationDrainTests
         Assert.False(drain.Confirmed);
         Assert.Equal(1, supervisor.RegisteredProcessLeaseCount);
         lease.Complete(processExited: true);
+        Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
+    }
+
+    [Fact]
+    public async Task ReservedNonResourceCommandCannotStartAfterDrainBegins()
+    {
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console, CancellationToken.None);
+        using var operation = supervisor.Start("build");
+        var lease = operation.ReserveProcess();
+        var drain = supervisor.TerminateAndDrainProcessesAsync();
+        var request = new CoverageRunProcessRequest(
+            "dotnet", ["--version"], Environment.CurrentDirectory, null, null, lease);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new CliWrapCoverageRunProcessRunner().RunAsync(request, CancellationToken.None));
+
+        Assert.True((await drain).Confirmed);
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
     }
 

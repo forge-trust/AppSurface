@@ -186,11 +186,6 @@ internal sealed record CoverageResourceBuildInputs
                 }
 
                 listing.AddRange(propertyTokens);
-                // Like --settings, a standalone RunSettingsFilePath selects runner configuration.
-                // The collector already observes it. It does not redirect the compiled output.
-                if (properties.All(p => p.Key.Equals("RunSettingsFilePath", StringComparison.OrdinalIgnoreCase)))
-                    continue;
-
                 build.AddRange(propertyTokens);
                 evaluation.Add($"-property:{string.Join(';', properties.Select(property => $"{property.Key}={property.Value}"))}");
                 continue;
@@ -575,7 +570,8 @@ internal static class CoverageRunDriverPreflight
             {
                 using var restore = supervisor.Start("restore", project.RelativePath, commandOptions: ["restore"]);
                 var restored = await processRunner.RunAsync(new CoverageRunProcessRequest("dotnet",
-                    ["restore", project.FullPath, $"-property:Configuration={configuration}", "--verbosity", "quiet"],
+                    ["restore", project.FullPath, $"-property:Configuration={configuration}",
+                        .. resourceInputs?.EvaluationArguments ?? [], "--verbosity", "quiet"],
                     resolution.SolutionDirectory, null, restore.ObserveBytes, restore.ReserveProcess())
                 {
                     EnvironmentOverrides = resourceInputs?.EnvironmentOverrides,
@@ -903,7 +899,8 @@ internal static class CoverageRunDriverPreflight
         try
         {
             using var document = JsonDocument.Parse(json);
-            if (!document.RootElement.TryGetProperty("Properties", out properties)
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("Properties", out properties)
                 || properties.ValueKind != JsonValueKind.Object
                 || !document.RootElement.TryGetProperty("Items", out var items)
                 || items.ValueKind != JsonValueKind.Object
@@ -1003,8 +1000,10 @@ internal static class CoverageRunDriverPreflight
         try
         {
             using var document = JsonDocument.Parse(json);
-            if (!document.RootElement.TryGetProperty("Properties", out var properties)
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("Properties", out var properties)
                 || !document.RootElement.TryGetProperty("Items", out var items)
+                || items.ValueKind != JsonValueKind.Object
                 || !items.TryGetProperty("PackageReference", out var packageReferences)
                 || packageReferences.ValueKind != JsonValueKind.Array)
             {

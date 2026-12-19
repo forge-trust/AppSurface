@@ -311,7 +311,7 @@ public sealed class CoverageRunTestHostWorkflowTests
         runner.ProjectsWithoutHosts.Add(other);
         runner.SelectItems = path => path == other
             ? [new { Identity = "postgres" }]
-            : [new { Identity = "postgres" }, new { Identity = "browser", Host = "b" }];
+            : [new { Identity = "postgres" }, new { Identity = "browser", host = "b" }];
         var result = await fixture.Workflow(runner).RunAsync(fixture.Request() with
         {
             TestProjects = [other, fixture.Project],
@@ -411,11 +411,28 @@ public sealed class CoverageRunTestHostWorkflowTests
         Assert.All(revoked, command => Assert.Equal(JsonValueKind.Null, command.GetProperty("startMs").ValueKind));
     }
 
+    [Fact]
+    public async Task ResourceQueue_MissingRequestedItemCollectionCannotAuthorizeNoBuildExecution()
+    {
+        using var fixture = Fixture.Create();
+        using var console = new FakeInMemoryConsole();
+        var runner = fixture.ResourceRunner();
+        runner.OmitResourceItems = true;
+        await Assert.ThrowsAsync<CoverageExecutionException>(() => fixture.Workflow(runner).RunAsync(fixture.Request() with
+        {
+            NoBuild = true,
+            ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 },
+        }, console, CancellationToken.None));
+        Assert.Contains("Missing MSBuild TestHostResource collection.", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(runner.Commands, a => a[0] == "test");
+    }
+
     [Theory]
     [InlineData("null", "resource evaluation returned unresolved MSBuild data")]
     [InlineData("""{"TestHostResource":{}}""", "resource evaluation returned unresolved MSBuild data")]
     [InlineData("""{"TestHostResource":[null]}""", "Invalid MSBuild TestHostResource item.")]
     [InlineData("""{"TestHostResource":[{"Identity":"db","Host":17}]}""", "Invalid MSBuild Host.")]
+    [InlineData("""{"TestHostResource":[{"Identity":"db","Host":"default","host":"other"}]}""", "Invalid MSBuild Host.")]
     public async Task ResourceQueue_RejectsMalformedPostBuildItemData(string items, string expected)
     {
         using var fixture = Fixture.Create("");
@@ -641,16 +658,48 @@ public sealed class CoverageRunTestHostWorkflowTests
         Assert.Equal(1, row.GetProperty("launchOrdinal").GetInt32());
     }
 
-    [Fact]
-    public async Task ResourceQueue_MissingAssemblyFailsOneProjectAndPreservesIndependentWork()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResourceQueue_RejectsSharedProjectOutputsBeforeOverwriteOrLaunch(bool afterBuild)
     {
         using var fixture = Fixture.Create("");
         using var console = new FakeInMemoryConsole();
         var other = TestPathUtils.PathUnder(fixture.Root, "Other.Tests.csproj");
         await File.WriteAllTextAsync(other, "<Project />");
         var runner = fixture.ResourceRunner();
-        runner.SelectTarget = path => path == other ? runner.TargetPath : null;
-        runner.ResourceItems = [new { Identity = "postgres" }];
+        var distinctTarget = runner.SelectTarget!;
+        runner.ResourceItems = [];
+        runner.SelectTarget = path => afterBuild && !runner.Commands.Any(command => command[0] == "build")
+            ? distinctTarget(path)
+            : runner.TargetPath;
+        var error = await Assert.ThrowsAsync<CoverageExecutionException>(() => fixture.Workflow(runner).RunAsync(fixture.Request() with
+        {
+            TestProjects = [fixture.Project, other],
+            Build = true,
+            NoBuild = false,
+            ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 },
+        }, console, CancellationToken.None));
+        Assert.Contains("share a test output directory", error.Message, StringComparison.Ordinal);
+        Assert.Equal(afterBuild, runner.Commands.Any(command => command[0] == "build"));
+        Assert.DoesNotContain(runner.Commands, command => command[0] == "test");
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("invalid-host")]
+    [InlineData("invalid-id")]
+    public async Task ResourceQueue_MetadataFailurePreservesIndependentWork(string reason)
+    {
+        using var fixture = Fixture.Create("");
+        using var console = new FakeInMemoryConsole();
+        var other = TestPathUtils.PathUnder(fixture.Root, "Other.Tests.csproj");
+        await File.WriteAllTextAsync(other, "<Project />");
+        var runner = fixture.ResourceRunner();
+        if (reason == "missing") runner.SelectTarget = path => path == other ? runner.TargetPath : null;
+        runner.SelectItems = path => path == other || reason == "missing"
+            ? [new { Identity = "postgres" }]
+            : reason == "invalid-host" ? [new { Identity = "postgres", host = "unknown" }] : [new { Identity = "bad id" }];
         var result = await fixture.Workflow(runner).RunAsync(fixture.Request() with
         {
             TestProjects = [fixture.Project, other],
@@ -1094,6 +1143,19 @@ public sealed class CoverageRunTestHostWorkflowTests
         {
             var runner = Runner();
             runner.TargetPath = TestPathUtils.PathUnder(TargetDirectory, "Sample.Tests.dll");
+            runner.SelectTarget = project =>
+            {
+                if (project == Project) return runner.TargetPath;
+                var directory = TestPathUtils.PathUnder(Root, Path.GetFileNameWithoutExtension(project));
+                Directory.CreateDirectory(directory);
+                var assembly = TestPathUtils.PathUnder(directory, "Sample.Tests.dll");
+                if (!File.Exists(assembly))
+                {
+                    File.Copy(runner.TargetPath, assembly);
+                    File.Copy(typeof(FactAttribute).Assembly.Location, TestPathUtils.PathUnder(directory, "xunit.core.dll"));
+                }
+                return assembly;
+            };
             // A real static fact keeps this fixture's listing phase independent of host resources.
             File.WriteAllBytes(runner.TargetPath, StaticFacts.Value);
             File.Copy(typeof(FactAttribute).Assembly.Location, TestPathUtils.PathUnder(TargetDirectory, "xunit.core.dll"));
@@ -1172,6 +1234,7 @@ public sealed class CoverageRunTestHostWorkflowTests
 
         public TimeSpan TestDelay { get; set; } = TimeSpan.FromMilliseconds(20);
 
+        public bool OmitResourceItems { get; set; }
         public string? PostBuildItems { get; set; }
         public string? TargetPath { get; set; }
 
@@ -1230,6 +1293,11 @@ public sealed class CoverageRunTestHostWorkflowTests
                     var refreshed = JsonSerializer.Serialize(new { Properties = properties, Items = JsonSerializer.Deserialize<JsonElement>(PostBuildItems) });
                     return new CoverageRunProcessResult(0, refreshed, StandardOutput: refreshed);
                 }
+                var items = new Dictionary<string, object>
+                {
+                    ["PackageReference"] = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } },
+                };
+                if (!OmitResourceItems) items["TestHostResource"] = SelectItems?.Invoke(arguments[1]) ?? ResourceItems;
                 var json = JsonSerializer.Serialize(new
                 {
                     Properties = new
@@ -1242,11 +1310,7 @@ public sealed class CoverageRunTestHostWorkflowTests
                             ?["-property:OutputPath=".Length..] ?? targetDirectory,
                         TargetPath = SelectTarget is null ? TargetPath : SelectTarget(arguments[1]),
                     },
-                    Items = new
-                    {
-                        PackageReference = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } },
-                        TestHostResource = SelectItems?.Invoke(arguments[1]) ?? ResourceItems,
-                    },
+                    Items = items,
                 });
                 return new CoverageRunProcessResult(0, json, StandardOutput: json);
             }

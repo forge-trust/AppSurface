@@ -109,7 +109,7 @@ internal static partial class CoverageRunTestHosts
     /// <param name="value">A semicolon-separated list; white space is ignored, as the MSBuild override ignores it.</param>
     /// <returns>The names in declared order; empty when the value is null or blank.</returns>
     /// <exception cref="FormatException">
-    /// A name is not 1 to 64 characters of letters, digits, dot, underscore or hyphen; is <see cref="DefaultHost"/>;
+    /// A name is not 1 to 64 characters of letters, digits, dot, underscore or hyphen; is a dot segment or <see cref="DefaultHost"/>;
     /// or is listed twice (compared without regard to case, because VSTest matches trait values that way).
     /// </exception>
     public static IReadOnlyList<string> ParseNames(string? value)
@@ -123,9 +123,9 @@ internal static partial class CoverageRunTestHosts
                 continue;
             }
 
-            if (!HostName().IsMatch(name))
+            if (name is "." or ".." || !HostName().IsMatch(name))
             {
-                throw new FormatException($"TestHosts name '{name}' must be 1 to 64 letters, digits, '.', '_' or '-'.");
+                throw new FormatException($"TestHosts name '{name}' must be 1 to 64 letters, digits, '.', '_' or '-' and cannot be '.' or '..'.");
             }
 
             if (string.Equals(name, DefaultHost, StringComparison.OrdinalIgnoreCase))

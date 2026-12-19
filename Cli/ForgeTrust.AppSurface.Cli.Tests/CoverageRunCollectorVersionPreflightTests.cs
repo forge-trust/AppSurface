@@ -26,6 +26,8 @@ public sealed class CoverageRunCollectorVersionPreflightTests
 
         Assert.True(CoverageRunCollectorVersionPreflight.HasExactVersion(exactOverride, "net10.0", "10.0.1"));
         Assert.False(CoverageRunCollectorVersionPreflight.HasExactVersion(conflictingOverride, "net10.0", "10.0.1"));
+        Assert.False(CoverageRunCollectorVersionPreflight.HasExactVersion(
+            conflictingOverride.Replace("VersionOverride", "versionoverride", StringComparison.Ordinal), "net10.0", "10.0.1"));
     }
 
     [Fact]
