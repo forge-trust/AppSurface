@@ -70,6 +70,11 @@ public sealed class SocialCardRendererTests : IDisposable
         Assert.Equal(before, File.GetLastWriteTimeUtc(file));
         Assert.Equal(["base.css", "bg.svg", "box.woff2", "card", "fonts.css"], site.Requests.Order().ToArray());
 
+        site.Remove("box.woff2");
+        var missing = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        Assert.Contains("404", missing.Message);
+        site.Font(Narrow);
+
         // Losing even one entry in an otherwise valid manifest must invalidate the snapshot.
         var partial = JsonNode.Parse(await File.ReadAllTextAsync(file))!;
         Assert.True(partial["Inputs"]!.AsObject().Remove("/box.woff2"));
@@ -139,6 +144,8 @@ public sealed class SocialCardRendererTests : IDisposable
             <script>setTimeout(() => document.body.textContent='changed', 0)</script>
             """);
         var first = await renderer.RenderAsync(Card, default);
+        Assert.False(Directory.Exists(Cache));
+        Assert.Equal(first, await renderer.RenderAsync(Card, default));
         Assert.False(Directory.Exists(Cache));
         site.Html("<style>body {background:blue} body::after {content:'static'}</style><body>hello ");
         var second = await renderer.RenderAsync(Card, default);
@@ -294,11 +301,141 @@ public sealed class SocialCardRendererTests : IDisposable
         Assert.Contains("32 MiB", error.Message);
     }
 
-    private sealed class Site : HttpMessageHandler
+    [ChromeFact]
+    public async Task CacheCannotAuthorizeAnAbsoluteUrlOnAnotherOrigin()
+    {
+        const string other = "http://app.test:8123/mount";
+        foreach (var app in new[] { App, other })
+        {
+            var site = new Site(app);
+            site.Html($"<img src='{App}/box.svg'>");
+            site.Text("box.svg", "image/svg+xml", Box);
+            await using var renderer = new SocialCardRenderer(app, null, Output, NullLogger.Instance, Cache, site);
+            if (app == App)
+            {
+                await renderer.RenderAsync(Card, default);
+                Assert.Single(Directory.GetFiles(Cache));
+                continue;
+            }
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+            Assert.Contains("outside", error.Message);
+            Assert.DoesNotContain("box.svg", site.Requests);
+        }
+    }
+
+    private const string Box = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='red'/></svg>";
+
+    [Theory]
+    [InlineData("<svg><image href='nested.svg'/></svg>")]
+    [InlineData("<svg><text>Logo</text></svg>")]
+    [InlineData("<svg><foreignObject/></svg>")]
+    [InlineData("<svg><use href='#label'/></svg>")]
+    [InlineData("<svg><feImage/></svg>")]
+    [InlineData("<svg><style>text{font-family:serif}</style></svg>")]
+    [InlineData("<svg><![CDATA[text]]></svg>")]
+    [InlineData("<?xml-stylesheet href='font.css'?><svg/>")]
+    [InlineData("<!DOCTYPE svg><svg/>")]
+    [InlineData("<svg>")]
+    public void UnverifiedVectorContentIsNotPortable(string xml)
+    {
+        var asset = new CardResource(200, "image/svg+xml; charset=utf-8", null, Encoding.UTF8.GetBytes(xml));
+        Assert.False(asset.HasPortableImageContent());
+    }
+
+    [ChromeFact]
+    public async Task CaptureUsesLightColorsAndReducedMotion()
+    {
+        var site = new Site();
+        await using var renderer = Create(site, Output);
+        site.Html("""
+            <style>
+              body { background: red }
+              @media (prefers-color-scheme:light) and (prefers-reduced-motion:reduce)
+                and (prefers-contrast:no-preference) and (forced-colors:none) { body { background: green } }
+            </style>
+            """);
+        var actual = await renderer.RenderAsync(Card, default);
+        site.Html("<style>body{background:green}</style>");
+        Assert.Equal(await renderer.RenderAsync(Card, default), actual);
+    }
+
+    [ChromeFact]
+    public async Task UntrustedCacheLinkIsBypassedForBothReadAndWrite()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var other = Directory.CreateDirectory(Output);
+        Directory.CreateSymbolicLink(Cache, other.FullName);
+        var site = new Site();
+        site.Html("<body style='background:red'></body>");
+        await using var renderer = Create(site);
+        Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+        Assert.Empty(other.GetFileSystemInfos());
+    }
+
+    [ChromeFact]
+    public async Task SvgTextCannotHideAnUntrackedFontInAnImage()
+    {
+        var site = new Site();
+        site.Html("<img src='label.svg'>");
+        site.Text("label.svg", "image/svg+xml", Box.Replace("</svg>", "<text y='6'>A</text></svg>", StringComparison.Ordinal));
+        await using var renderer = Create(site);
+        Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+        Assert.False(Directory.Exists(Cache));
+    }
+
+    [ChromeFact]
+    public async Task LateBackgroundMustFinishBeforeTheCardCanBePublished()
+    {
+        var site = new Site();
+        site.Html("<style>body:has(img[loading=eager]){background:url(late.svg)}</style><img loading=lazy src='box.svg'>");
+        site.Text("box.svg", "image/svg+xml", Box);
+        site.OnRequest = () => site.Requests[^1] == "late.svg" ? Task.Delay(250) : Task.CompletedTask;
+        await using var renderer = Create(site);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        Assert.Contains("404", error.Message);
+        Assert.False(Directory.Exists(Cache));
+        site.Text("late.svg", "image/svg+xml", Box);
+        var actual = await renderer.RenderAsync(Card, default);
+        site.Html("<style>body{background:url(late.svg)}</style><img src='box.svg'>");
+        Assert.Equal(await renderer.RenderAsync(Card, default), actual);
+    }
+
+    [Theory]
+    [InlineData("/Mount/file.png")]
+    [InlineData("/mount/%252e%252e/other")]
+    [InlineData("/mount/a%252fb")]
+    public async Task RejectsAmbiguousMountsBeforeSendingAnExportHeader(string path)
+    {
+        var site = new Site();
+        using var client = new HttpClient(site);
+        var resources = new CardResources(new Uri(App), client);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => resources.ReadAsync(new Uri("http://app.test" + path), default));
+        Assert.Empty(site.Requests);
+    }
+
+    [Fact]
+    public async Task PreservesSourceQueriesForMountedApps()
+    {
+        var site = new Site();
+        using var client = new HttpClient(site);
+        var resources = new CardResources(new Uri(App), client);
+        site.Text("card?theme=dark", "text/html", "dark");
+        var response = await resources.ReadAsync(resources.Resolve("/card?theme=dark"), default);
+        Assert.Equal("dark", Encoding.UTF8.GetString(response.Body));
+        Assert.Equal("card?theme=dark", Assert.Single(site.Requests));
+    }
+
+    private sealed class Site(string app = App) : HttpMessageHandler
     {
         private readonly Dictionary<string, Func<HttpResponseMessage>> _routes = [];
         internal List<string> Requests { get; } = [];
         internal Func<Task>? OnRequest { get; set; }
+        internal void Remove(string path) => _routes.Remove(path);
         internal void Html(string body) => Text("card", "text/html", "<!doctype html>" + body);
         internal void Bytes(string path, byte[] body)
             => _routes[path] = () => new HttpResponseMessage { Content = new ByteArrayContent(body) };
@@ -318,9 +455,9 @@ public sealed class SocialCardRendererTests : IDisposable
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Assert.StartsWith(App + "/", request.RequestUri!.AbsoluteUri);
+            Assert.StartsWith(app + "/", request.RequestUri!.AbsoluteUri);
             Assert.Contains(RazorWireStaticExportRequest.HeaderValue, request.Headers.GetValues(RazorWireStaticExportRequest.HeaderName));
-            var key = request.RequestUri.AbsoluteUri[(App.Length + 1)..];
+            var key = request.RequestUri.AbsoluteUri[(app.Length + 1)..];
             Requests.Add(key);
             if (OnRequest is not null)
             {

@@ -115,7 +115,8 @@ internal sealed partial class ExportReferenceProcessor
             }
 
             var secure = IsProperty(meta, "og:image:secure_url");
-            if (skipped != null && !secure && properties.Contains(meta))
+            // A structured secure URL can point to a different host from its parent image.
+            if (skipped != null && properties.Contains(meta))
             {
                 meta.Remove();
                 continue;

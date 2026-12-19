@@ -1436,20 +1436,27 @@ point `TMPDIR` at a writable directory shared between the CLI and the browser. F
 continues validating unrelated static images. It never opens a browser or the card cache. The legacy
 [`razorwire export`](../../Web/ForgeTrust.RazorWire.Cli/README.md) rejects card declarations.
 
+Run captures on a trusted machine or in a job with its own loopback network. The CLI launches a
+temporary browser profile and controls the browser through a loopback DevTools port. Other processes
+on the same loopback network can control that browser while it runs.
+
 Design for static capture. The CLI blocks page scripts and CSS animation, waits for images, fonts and
-layout, then captures at device scale 1. Use still images and fixed data. Serve assets and redirects
-within the crawl origin and app path. Ship your own web fonts so the design works on Linux runners.
+layout, then captures at device scale 1. It selects light colors, reduced motion, normal contrast and
+no forced colors. Use still images and fixed data. Serve assets and redirects within the crawl origin
+and match the app path's letter case. Ship your own web fonts so the design works on Linux runners.
 The CLI limits each capture to 16,777,216 pixels and 16,384 pixels per side to bound memory use.
 `RWEXPORT-CARD-003` identifies invalid declarations, output collisions and capture failures, including a
 missing resource, a response over 32 MiB, a capture exceeding 60 seconds or an invalid PNG.
 Check the source route and the resource named by the diagnostic.
 
 The CLI keeps verified snapshots in `artifacts/social-cards` under the working directory. Reuse depends
-on the source, viewport, browser and renderer version, HTML and all fetched dependencies, including
-imported stylesheets, background images and web fonts. The CLI rechecks these against the current app.
-System font fallback or an unverifiable input forces a fresh capture. Keep timestamps and per-request
-nonces out of the card if you want repeatable cache hits. The cache is disposable and belongs outside
-the publish directory.
+on the crawl origin (including port), app path, source, viewport, browser and renderer version,
+HTML and all fetched dependencies, including imported stylesheets, background images and web fonts.
+The CLI rechecks these against the current app.
+Use a stable `--url` for repeat builds. A new port on a project or DLL launch requires a fresh capture.
+System font fallback, SVG images containing text or nested images, and other unverifiable inputs
+also force a fresh capture. Keep timestamps and per-request nonces out of the card if you want
+repeatable cache hits. The cache is disposable and belongs outside the publish directory.
 
 ### `appsurface docs`
 

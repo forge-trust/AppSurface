@@ -112,6 +112,8 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
           await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
           // Promoting lazy images to eager can trigger attribute-dependent transitions.
           for (const animation of document.getAnimations()) animation.cancel();
+          // Deliver a checkpoint through the same ordered CDP stream as intercepted requests.
+          window.__appSurfaceCardCheckpoint('ready');
           return document.readyState === 'complete';
         })()
         """;
@@ -134,6 +136,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     private string? _session;
     private bool _cacheable = true;
     private readonly TaskCompletionSource _loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Disposes the context independently of the caller's deadline even if navigation fails.</summary>
     internal async Task<(byte[] Png, bool Cacheable)> RunAsync(Dictionary<string, string> inputs, CancellationToken token)
@@ -149,10 +152,23 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                 new { targetId = target.GetProperty("targetId"), flatten = true }, null, token);
             _session = attached.GetProperty("sessionId").GetString();
             await SendAsync("Page.enable", new { }, token);
+            await SendAsync("Runtime.enable", new { }, token);
+            await SendAsync("Runtime.addBinding", new { name = "__appSurfaceCardCheckpoint" }, token);
             await SendAsync("Network.enable", new { }, token);
             await SendAsync("Fetch.enable", new { }, token);
             await SendAsync("Emulation.setDeviceMetricsOverride",
                 new { width = job.Width, height = job.Height, deviceScaleFactor = 1, mobile = false }, token);
+            await SendAsync("Emulation.setEmulatedMedia", new
+            {
+                media = "screen",
+                features = new[]
+                {
+                    new { name = "prefers-color-scheme", value = "light" },
+                    new { name = "prefers-reduced-motion", value = "reduce" },
+                    new { name = "prefers-contrast", value = "no-preference" },
+                    new { name = "forced-colors", value = "none" }
+                }
+            }, token);
             await SendAsync("Page.addScriptToEvaluateOnNewDocument", new { source = Freeze }, token);
 
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -161,7 +177,10 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             try
             {
                 await await Task.WhenAny(events, render);
-                return (await render, _cacheable);
+                var png = await render;
+                // Do not publish until all events through the screenshot have been processed.
+                await events;
+                return (png, _cacheable);
             }
             finally
             {
@@ -200,12 +219,19 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             throw new InvalidOperationException("Card readiness failed. Check for broken images and fonts.");
         }
 
-        _cacheable &= await FontsArePortableAsync(token);
+        await _settled.Task.WaitAsync(token);
+        var portable = await FontsArePortableAsync(token);
         var result = await SendAsync("Page.captureScreenshot", new
         {
             format = "png",
             clip = new { x = 0, y = 0, width = job.Width, height = job.Height, scale = 1 }
         }, token);
+        await SendAsync("Runtime.evaluate", new { expression = "window.__appSurfaceCardCheckpoint('captured')" }, token);
+        if (!portable)
+        {
+            _cacheable = false;
+        }
+
         return result.GetProperty("data").GetBytesFromBase64();
     }
 
@@ -256,6 +282,8 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     /// <summary>Handles paused requests concurrently with navigation. Any failure aborts the entire capture.</summary>
     private async Task HandleEventsAsync(Dictionary<string, string> inputs, CancellationToken stop, CancellationToken deadline)
     {
+        var pending = new HashSet<string>(StringComparer.Ordinal);
+        var ready = false;
         await foreach (var message in browser.Events.ReadAllAsync(stop))
         {
             if (!message.TryGetProperty("sessionId", out var session) || session.GetString() != _session)
@@ -263,7 +291,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                 continue;
             }
 
-            var data = message.GetProperty("params");
+            message.TryGetProperty("params", out var data);
             switch (message.GetProperty("method").GetString())
             {
                 case "Fetch.requestPaused":
@@ -275,8 +303,36 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                 case "Page.loadEventFired":
                     _loaded.TrySetResult();
                     break;
+                case "Runtime.bindingCalled" when data.GetProperty("name").GetString() == "__appSurfaceCardCheckpoint":
+                    if (data.GetProperty("payload").GetString() == "captured")
+                    {
+                        return;
+                    }
+
+                    ready = true;
+                    break;
+                case "Network.requestWillBeSent":
+                    if (data.TryGetProperty("type", out var type) && type.GetString() is "Font" or "Image" or "Stylesheet")
+                    {
+                        if (_settled.Task.IsCompleted)
+                        {
+                            throw new InvalidOperationException("A card asset started loading after layout settled.");
+                        }
+
+                        pending.Add(data.GetProperty("requestId").GetString()!);
+                    }
+
+                    break;
+                case "Network.loadingFinished":
+                    pending.Remove(data.GetProperty("requestId").GetString()!);
+                    break;
                 case "Network.loadingFailed" when data.GetProperty("type").GetString() is "Font" or "Image" or "Stylesheet":
                     throw new InvalidOperationException($"Card asset failed to load: {data.GetProperty("errorText")}");
+            }
+
+            if (ready && pending.Count == 0)
+            {
+                _settled.TrySetResult();
             }
         }
 
@@ -297,6 +353,10 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
 
         var route = resources.Route(url);
         var resource = await resources.ReadAsync(url, token);
+        if (!resource.HasPortableImageContent())
+        {
+            _cacheable = false;
+        }
         if (inputs.TryGetValue(route, out var previous) && previous != resource.Fingerprint)
         {
             _cacheable = false;

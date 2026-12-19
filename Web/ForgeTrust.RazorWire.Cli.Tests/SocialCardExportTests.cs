@@ -172,6 +172,7 @@ public sealed class SocialCardExportTests
                 <meta name="twitter:card" content="summary_large_image" data-appsurface-card>
                 <meta property="og:image:width" content="2">
                 <meta property="og:image" content="/og.png" data-appsurface-card-source="/social-card">
+                <meta property="og:image:secure_url" content="https://images.example/secure-card.png">
                 <meta name="twitter:card" content="summary">
                 </head><body><img src="/unrelated.png"></body></html>
                 """),

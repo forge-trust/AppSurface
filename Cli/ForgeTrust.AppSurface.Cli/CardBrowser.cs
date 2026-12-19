@@ -11,17 +11,19 @@ using Microsoft.Extensions.Logging;
 namespace ForgeTrust.AppSurface.Cli;
 
 /// <summary>Owns one temporary Chrome profile, process and browser-level DevTools connection per export.</summary>
-internal sealed class CardBrowser : IAsyncDisposable
+internal sealed partial class CardBrowser : IAsyncDisposable
 {
     internal const string DiagnosticCode = "RWEXPORT-CARD-001";
-    internal const string ProfileDirectoryPrefix = "appsurface-card-browser-";
+    /// <summary>Scopes cleanup diagnostics to this exporter when multiple builds share a temporary directory.</summary>
+    internal static string ProfileDirectoryPrefix => $"appsurface-card-browser-{Environment.ProcessId}-";
     private readonly WebSocket _socket;
     private readonly ILogger? _logger;
     private readonly Process? _process;
     private readonly string? _profile;
     private readonly SemaphoreSlim _sendLock = new(1);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
-    private readonly Channel<JsonElement> _events = Channel.CreateUnbounded<JsonElement>();
+    // A blocked HTTP resource must not allow the browser to grow an unlimited event backlog.
+    private readonly Channel<JsonElement> _events = Channel.CreateBounded<JsonElement>(4096);
     private readonly Task _reader;
     private readonly CancellationTokenSource _closed = new();
     private long _nextId;
@@ -53,8 +55,7 @@ internal sealed class CardBrowser : IAsyncDisposable
         var configured = browserPath ?? (string.IsNullOrWhiteSpace(environment) ? null : environment);
         foreach (var candidate in configured is null ? candidates : [configured])
         {
-            if (File.Exists(candidate) && (OperatingSystem.IsWindows()
-                || (File.GetUnixFileMode(candidate) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0))
+            if (File.Exists(candidate) && (OperatingSystem.IsWindows() || Access(candidate, ExecutePermission) == 0))
             {
                 return Path.GetFullPath(candidate);
             }
@@ -63,6 +64,12 @@ internal sealed class CardBrowser : IAsyncDisposable
         throw new InvalidOperationException(
              $"{DiagnosticCode}: Install Chrome, Chromium or Edge, or specify a valid executable with --browser-path or APPSURFACE_BROWSER.");
     }
+
+    private const int ExecutePermission = 1; // POSIX X_OK
+
+    /// <summary>Checks the calling user's execute permission, including directory and group access.</summary>
+    [LibraryImport("libc", EntryPoint = "access", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int Access(string path, int mode);
 
     /// <summary>Checks standard install directories before absolute PATH entries. Never searches the current directory implicitly.</summary>
     internal static IEnumerable<string> Candidates(OSPlatform platform, string path)
@@ -120,6 +127,7 @@ internal sealed class CardBrowser : IAsyncDisposable
             var start = new ProcessStartInfo(executable)
             {
                 UseShellExecute = false,
+                RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 ArgumentList =
                 {
@@ -133,6 +141,7 @@ internal sealed class CardBrowser : IAsyncDisposable
             process = Process.Start(start)!;
             // Drain Chrome's diagnostics without printing its temporary DevTools endpoint.
             process.BeginErrorReadLine();
+            process.BeginOutputReadLine();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
             var portFile = PathUtils.PathUnder(profile, "DevToolsActivePort");
@@ -243,9 +252,10 @@ internal sealed class CardBrowser : IAsyncDisposable
                 {
                     _pending.GetValueOrDefault(id.GetInt64())?.TrySetResult(json);
                 }
-                else
+                else if (!_events.Writer.TryWrite(json))
                 {
-                    _events.Writer.TryWrite(json);
+                    // Blocking here would also stop replies to Fetch.fulfillRequest.
+                    throw new InvalidOperationException("The browser exceeded the pending social card event limit.");
                 }
             }
         }

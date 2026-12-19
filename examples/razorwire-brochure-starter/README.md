@@ -56,8 +56,9 @@ The canonical preview link is `/thank-you`; `/thank-you.html` is the equivalent 
 
 ## Export a social card
 
-Set `NORTHSTAR_SOCIAL_CARD=1` when starting the app to opt into the
+Set `NORTHSTAR_SOCIAL_CARD=1` only for an export run to opt into the
 [AppSurface exporter](../../Cli/ForgeTrust.AppSurface.Cli/README.md#social-card-images).
+The exporter creates `/og.png`. The running starter does not serve it.
 The starter writes the metadata directly so it can stay on its pinned package version.
 In a project using the current [Web package](../../Web/ForgeTrust.AppSurface.Web/README.md#social-card-tag-helper),
 the tag helper can write the same metadata.

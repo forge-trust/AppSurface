@@ -41,7 +41,8 @@ public static class SocialCardPaths
         }
     }
 
-    private static void ValidateTraversal(string path, string parameterName)
+    /// <summary>Rejects path separators and traversal at every level of escaping, including in fetched assets.</summary>
+    internal static void ValidateTraversal(string path, string parameterName)
     {
         ValidatePercentEscapes(path, parameterName);
         var current = path;

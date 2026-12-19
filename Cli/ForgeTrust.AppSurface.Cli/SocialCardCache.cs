@@ -38,12 +38,23 @@ internal sealed class SocialCardCache(string root, CardResources resources, ILog
             job.Width,
             job.Height,
             browserVersion,
-            AppPath = resources.Resolve("/").AbsolutePath,
+            // Replaying app-relative input keys against a different origin can hide
+            // absolute references that the new capture would have refused.
+            AppBase = resources.Resolve("/").AbsoluteUri,
             Renderer = typeof(SocialCardCache).Module.ModuleVersionId
         });
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
         var path = PathUtils.PathUnder(root, key + ".json");
-        ExportOutputPathGuards.ValidateWritableArtifactPath(root, path, "social card cache", job.Image, "read");
+        try
+        {
+            ExportOutputPathGuards.ValidateWritableArtifactPath(root, path, "social card cache", job.Image, "read");
+        }
+        catch (ExportValidationException)
+        {
+            logger.LogWarning("Skipping unsafe social card cache path for {Image}.", job.Image);
+            return (await capture(new Dictionary<string, string>(StringComparer.Ordinal))).Png;
+        }
+
         if (File.Exists(path))
         {
             try
@@ -74,7 +85,7 @@ internal sealed class SocialCardCache(string root, CardResources resources, ILog
             {
                 await SaveAsync(path, job.Image, snapshot, token);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ExportValidationException)
             {
                 logger.LogWarning("Unable to save social card cache for {Image}: {Reason}", job.Image, ex.Message);
             }

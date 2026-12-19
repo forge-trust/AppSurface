@@ -48,6 +48,21 @@ public sealed class CardBrowserTests
     }
 
     [Fact]
+    public void Discover_skips_a_file_without_execute_permission_on_unix()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var directory = new TemporaryDirectory();
+        var unavailable = CreateExecutable(directory.Path, "disabled");
+        var fallback = CreateExecutable(directory.Path, "available");
+        File.SetUnixFileMode(unavailable, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        Assert.Equal(fallback, CardBrowser.Discover(null, null, [unavailable, fallback]));
+    }
+
+    [Fact]
     public void Discover_uses_a_valid_environment_override_before_candidates()
     {
         using var directory = new TemporaryDirectory();
@@ -170,6 +185,7 @@ public sealed class CardBrowserTests
             await socket.RespondAsync(id, result);
             if (method == "Page.navigate" && assetFailure)
             {
+                await socket.EmitAsync(new { sessionId = "session", method = "Page.frameResized" });
                 await socket.EmitAsync(new
                 {
                     sessionId = "session",
@@ -219,6 +235,24 @@ public sealed class CardBrowserTests
         Assert.Equal(3, results.Length);
         Assert.All(results, result => Assert.StartsWith("Test.command", result.GetProperty("method").GetString(), StringComparison.Ordinal));
         Assert.Equal(3, results.Select(static result => result.GetProperty("sessionId").GetString()).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task Events_refuse_an_unbounded_backlog_without_blocking_the_socket_reader()
+    {
+        var socket = new FakeWebSocket();
+        await using var browser = new CardBrowser(socket);
+        for (var i = 0; i <= 4096; i++)
+        {
+            await socket.EmitAsync(new { method = "Page.loadEventFired" });
+        }
+
+        // A pending command must also settle when the reader rejects the overflowing event.
+        var command = browser.SendAsync("Page.enable", new { }, null, CancellationToken.None);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => command.WaitAsync(TimeSpan.FromSeconds(10)));
+        while (browser.Events.TryRead(out _)) { }
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => browser.Events.Completion);
+        Assert.Contains("event limit", error.Message);
     }
 
     [Fact]

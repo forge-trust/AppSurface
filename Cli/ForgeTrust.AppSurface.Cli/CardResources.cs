@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Xml;
+using ForgeTrust.AppSurface.Web;
 using ForgeTrust.RazorWire;
 using ForgeTrust.RazorWire.Cli;
 
@@ -12,6 +14,38 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
 {
     /// <summary>Includes all response attributes passed through to the renderer.</summary>
     internal string Fingerprint => $"{Status}\n{ContentType}\n{Location}\n{Convert.ToHexString(SHA256.HashData(Body))}";
+
+    /// <summary>
+    /// Chrome's font inventory for the parent document cannot see text or nested images
+    /// in an SVG image. Keep simple vector artwork cacheable, and decline ambiguous SVGs.
+    /// </summary>
+    internal bool HasPortableImageContent()
+    {
+        if (!ContentType.Split(';')[0].Trim().Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        try
+        {
+            using var stream = new MemoryStream(Body, writable: false);
+            using var reader = XmlReader.Create(stream, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
+            while (reader.Read())
+            {
+                if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.ProcessingInstruction
+                    || (reader.NodeType == XmlNodeType.Element && reader.LocalName is "text" or "image" or "use" or "foreignObject" or "feImage"))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (XmlException)
+        {
+            return false;
+        }
+    }
 }
 
 /// <summary>
@@ -26,9 +60,20 @@ internal sealed class CardResources(Uri app, HttpClient client)
     /// <summary>Rejects foreign, credential-bearing and escaped requests before any HTTP exchange.</summary>
     internal string Route(Uri url)
     {
-        if (!ExportEngine.IsWithinExportBoundary(url, app) || url.UserInfo.Length != 0)
+        var mount = app.AbsolutePath.TrimEnd('/');
+        if (!ExportEngine.IsWithinExportBoundary(url, app) || url.UserInfo.Length != 0
+            || (url.AbsolutePath != mount && !url.AbsolutePath.StartsWith(mount + "/", StringComparison.Ordinal)))
         {
             throw new InvalidOperationException("Social card request outside the configured export origin and app path.");
+        }
+
+        try
+        {
+            SocialCardPaths.ValidateTraversal(url.AbsolutePath, nameof(url));
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidOperationException("Unsafe path in a social card resource URL.", ex);
         }
 
         ExportEngine.TryGetAppRelativeRoute(url, app, out var route);
