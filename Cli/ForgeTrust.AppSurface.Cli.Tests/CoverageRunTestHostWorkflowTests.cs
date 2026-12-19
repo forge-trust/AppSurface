@@ -411,6 +411,27 @@ public sealed class CoverageRunTestHostWorkflowTests
         Assert.All(revoked, command => Assert.Equal(JsonValueKind.Null, command.GetProperty("startMs").ValueKind));
     }
 
+    [Theory]
+    [InlineData("null", "resource evaluation returned unresolved MSBuild data")]
+    [InlineData("""{"TestHostResource":{}}""", "resource evaluation returned unresolved MSBuild data")]
+    [InlineData("""{"TestHostResource":[null]}""", "Invalid MSBuild TestHostResource item.")]
+    [InlineData("""{"TestHostResource":[{"Identity":"db","Host":17}]}""", "Invalid MSBuild Host.")]
+    public async Task ResourceQueue_RejectsMalformedPostBuildItemData(string items, string expected)
+    {
+        using var fixture = Fixture.Create("");
+        using var console = new FakeInMemoryConsole();
+        var runner = fixture.ResourceRunner();
+        runner.PostBuildItems = items;
+        await Assert.ThrowsAsync<CoverageExecutionException>(() => fixture.Workflow(runner).RunAsync(fixture.Request() with
+        {
+            Build = true,
+            NoBuild = false,
+            ResourceCapacities = new Dictionary<string, int> { ["db"] = 1 },
+        }, console, CancellationToken.None));
+        Assert.Contains(expected, console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(runner.Commands, a => a[0] == "test");
+    }
+
     [Fact]
     public async Task ResourceQueue_ChangedTargetAfterListingRejectsExecution()
     {
@@ -1151,6 +1172,7 @@ public sealed class CoverageRunTestHostWorkflowTests
 
         public TimeSpan TestDelay { get; set; } = TimeSpan.FromMilliseconds(20);
 
+        public string? PostBuildItems { get; set; }
         public string? TargetPath { get; set; }
 
         public object[] ResourceItems { get; set; } = [];
@@ -1202,6 +1224,12 @@ public sealed class CoverageRunTestHostWorkflowTests
             if (arguments[0] == "sln") return new CoverageRunProcessResult(0, SolutionProject!);
             if (arguments[0] == "msbuild")
             {
+                if (PostBuildItems is not null && !arguments.Contains("-getItem:PackageReference"))
+                {
+                    var properties = new { TargetFramework = "net10.0", TargetFrameworks = "", TargetPath };
+                    var refreshed = JsonSerializer.Serialize(new { Properties = properties, Items = JsonSerializer.Deserialize<JsonElement>(PostBuildItems) });
+                    return new CoverageRunProcessResult(0, refreshed, StandardOutput: refreshed);
+                }
                 var json = JsonSerializer.Serialize(new
                 {
                     Properties = new

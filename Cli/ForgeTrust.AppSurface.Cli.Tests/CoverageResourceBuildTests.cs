@@ -303,6 +303,22 @@ public sealed class CoverageResourceBuildTests
         Assert.Throws<FormatException>(() => CoverageResourceBuildInputs.Create(["-p:DefineConstants=\"A;B"], "Release"));
     }
 
+    [Theory]
+    [InlineData("-property:RunSettingsFilePath=selected.runsettings")]
+    [InlineData("/p:runsettingsfilepath=selected.runsettings")]
+    public void Create_LeavesRunnerSettingsOutOfBuildAndExtraTargetEvaluation(string argument)
+    {
+        var inputs = CoverageResourceBuildInputs.Create([argument], "Release");
+        Assert.Empty(inputs.EvaluationArguments);
+        Assert.Empty(inputs.BuildArguments);
+        Assert.Equal([argument], inputs.ListingArguments);
+
+        var mixed = argument + ";OutputPath=selected";
+        var projected = CoverageResourceBuildInputs.Create([mixed], "Release");
+        Assert.Equal([mixed], projected.BuildArguments);
+        Assert.Contains("OutputPath=selected", Assert.Single(projected.EvaluationArguments), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Create_ProjectsPropertyAliasesAndKeepsSettingsOnlyForListing()
     {

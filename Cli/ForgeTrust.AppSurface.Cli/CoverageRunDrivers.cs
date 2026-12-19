@@ -185,8 +185,13 @@ internal sealed record CoverageResourceBuildInputs
                     if (IsOutputProperty(name)) outputSelectors.Add(name);
                 }
 
-                build.AddRange(propertyTokens);
                 listing.AddRange(propertyTokens);
+                // Like --settings, a standalone RunSettingsFilePath selects runner configuration.
+                // The collector already observes it. It does not redirect the compiled output.
+                if (properties.All(p => p.Key.Equals("RunSettingsFilePath", StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                build.AddRange(propertyTokens);
                 evaluation.Add($"-property:{string.Join(';', properties.Select(property => $"{property.Key}={property.Value}"))}");
                 continue;
             }

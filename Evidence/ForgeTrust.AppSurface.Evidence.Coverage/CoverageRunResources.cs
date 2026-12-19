@@ -102,7 +102,7 @@ internal sealed partial class CoverageRunWorkflow
             token.ThrowIfCancellationRequested();
             var project = state.Entry.Project;
             var previous = state.Resources;
-            // The outer build describes project selection, not a runnable assembly. Once the
+            // The outer build describes project selection. Once the
             // preflight has reported inner builds, only those inner targets carry test metadata.
             IReadOnlyList<string> evaluations = state.TargetEvaluations.Count > 1
                 ? state.TargetEvaluations.GetRange(1, state.TargetEvaluations.Count - 1)

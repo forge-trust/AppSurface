@@ -310,6 +310,41 @@ public sealed class CoverageRunCancellationDrainTests
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DrainJoinersSeeTheSameCleanupFailure(bool cancelled)
+    {
+        using var console = new FakeInMemoryConsole();
+        using var caller = new CancellationTokenSource();
+        caller.Cancel();
+        var attempts = 0;
+        var failed = new IOException("cleanup failed");
+        await using var supervisor = new CoverageRunWatchdogSupervisor(
+            CoverageRunWatchdogMode.Off, TimeSpan.Zero, TimeSpan.FromMinutes(1),
+            CoverageTextWriters.Create(console.Output, console.Error), TimeProvider.System, CancellationToken.None,
+            processCleanupStarted: () =>
+            {
+                Interlocked.Increment(ref attempts);
+                if (cancelled) throw new OperationCanceledException(caller.Token);
+                throw failed;
+            });
+
+        var first = supervisor.TerminateAndDrainProcessesAsync();
+        var second = supervisor.TerminateAndDrainProcessesAsync();
+        Assert.Same(first, second);
+        Assert.Equal(1, attempts);
+        if (cancelled)
+        {
+            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+            Assert.Equal(caller.Token, error.CancellationToken);
+        }
+        else
+        {
+            Assert.Same(failed, await Assert.ThrowsAsync<IOException>(() => first));
+        }
+    }
+
     private static CoverageRunWatchdogSupervisor CreateSupervisor(
         FakeInMemoryConsole console,
         CancellationToken cancellationToken,
