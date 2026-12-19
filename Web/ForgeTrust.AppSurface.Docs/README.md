@@ -168,6 +168,25 @@ This is a browser attachment primitive only. It has no API, batch, vendor, or au
 
 See the [five-minute setup path](./use-appsurface-docs.md#five-minute-protected-markdown-download) for a copyable policy, middleware order, fixture, and verification flow.
 
+### Older archives and root-level links
+
+Release archives exported before the frozen route manifest recorded `htmlUrlBase: export-root` assume the docs root is `/docs` and that the archive's other files sit at the site root. Their pages link `/docs.html` (the static form of `/docs`) and root files such as `/css/site.gen.css?v=...` and `/branding/...`. When the host mounts one of these archives, AppSurface Docs rebases those links into the mount:
+
+| Archive link | Served at `/docs/v/1.2.3` | Served at the `/docs` alias |
+| --- | --- | --- |
+| `/docs/guide.html` | `/docs/v/1.2.3/guide.html` | `/docs/guide.html` |
+| `/docs.html` | `/docs/v/1.2.3` | `/docs` |
+| `/css/site.gen.css?v=abc` | `/docs/v/1.2.3/css/site.gen.css?v=abc` | `/docs/css/site.gen.css?v=abc` |
+| `/_content/ForgeTrust.RazorWire/...` | unchanged | unchanged |
+
+A root link is rebased only when it names a file in that release's verified archive that the mount serves: an ordinary serveable asset or a verified stylesheet. Other root links, including host-owned `/_content/...` scripts and `/`, are left alone, because rebasing them would point at a mounted path that returns `404`. Unverified archives keep their links unchanged. The request `PathBase` is applied to rebased links, and the `/docs` alias stays byte-for-byte unchanged when a page has none of these links.
+
+Use this when an AppSurface Web app that is not the standalone Docs host mounts published releases, or when you statically export such a host with [`appsurface export`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-export). Each release then renders with the stylesheet frozen in its own archive, not the host's current stylesheet. The export resolves every mounted release page instead of failing with `RWEXPORT003` for the root stylesheet and `RWEXPORT004` for `/docs.html`.
+
+The brand (logo and wordmark) link in a mounted release is rewritten too. With [`AppSurfaceDocs:Identity:HomeHref`](#option-reference) set, it points at the host's home link. Without it, the brand link goes to the mounted version's docs root. Only links carrying the layout's `docs-brand` class change.
+
+Pitfall: archives that record `htmlUrlBase: export-root` already resolve every root link inside the mount and are unaffected. Do not hand-edit older archives to change their links. The release manifest pins their bytes, so edits make the archive fail verification.
+
 ## Preview and Export Commands
 
 Use the AppSurface CLI when working with this repository's AppSurface Docs surface:
@@ -1546,6 +1565,7 @@ Pitfalls:
   - Defaults to the configured docs home route.
   - Must be an app-root path such as `/docs` or an application-relative path such as `~/docs`.
   - Remote URLs, relative paths, query strings, fragments, protocol-relative URLs, and unsafe schemes are rejected during startup validation.
+  - Also applies to [mounted published releases](#older-archives-and-root-level-links). When set, the brand link on every page served from `/docs/v/{version}` or a release alias points here, so a site with its own home page (for example `HomeHref: /`) stays reachable from released docs. When unset, each release's brand link keeps pointing at that release's docs root.
 - `AppSurfaceDocs:Identity:Logo:Path`
   - Optional logo image path rendered beside the display name in the built-in docs chrome and as the root landing page hero mark.
   - Must be an app-root path such as `/branding/docs-logo.svg` or an application-relative path such as `~/branding/docs-logo.svg`.
