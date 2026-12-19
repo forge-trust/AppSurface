@@ -29,6 +29,8 @@ internal enum PathPolicyStageKind
 /// <param name="LateSourceCandidates">Sources eligible for nearest-project discovery. Null includes all requested paths, an empty set disables it.</param>
 /// <param name="Configuration">Build configuration for evaluation and capture. Defaults to Release.</param>
 /// <param name="ConfigBaseline">Pinned Git tree required only for historical Config fixtures.</param>
+/// <param name="ReportProgress">Optional synchronous observer for phase changes and the number of distinct
+/// project contexts captured in this configuration, including batch and individual builds.</param>
 /// <param name="RecordStage">Optional per-load observer called once per observed SDK process exit, including failures.
 /// Use a separate nonthrowing observer per concurrent load. No exit is reported when startup fails.</param>
 internal sealed record PathPolicyCompilationOptions(
@@ -36,6 +38,7 @@ internal sealed record PathPolicyCompilationOptions(
     IReadOnlyCollection<string>? LateSourceCandidates = null,
     string Configuration = "Release",
     PathPolicyConfigFixtureBaseline? ConfigBaseline = null,
+    Action<string>? ReportProgress = null,
     Action<PathPolicyStageKind>? RecordStage = null);
 
 /// <summary>Loads semantic models from the SDK-evaluated compiler inputs for one isolated repository snapshot.</summary>
@@ -89,6 +92,7 @@ internal static partial class PathPolicyCompilation
         var projectPaths = requested.Length > 0 || expandedProjectPaths.Count > 0
             ? EnumerateFiles(snapshotRoot, "*.csproj").ToArray()
             : [];
+        options.ReportProgress?.Invoke($"evaluating {projectPaths.Length} projects");
         var graph = await EvaluateProjectsAsync(workspace, projectPaths, cancellationToken)
             .ConfigureAwait(false);
 
@@ -113,6 +117,7 @@ internal static partial class PathPolicyCompilation
             ? EnumerateCSharpSources(snapshotRoot).ToHashSet(PathComparer)
             : new HashSet<string>(PathComparer);
         var scriptSelections = new List<string>();
+        options.ReportProgress?.Invoke($"evaluating {scriptCandidates.Length} file-based entries");
         foreach (var scriptPath in scriptCandidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -128,6 +133,7 @@ internal static partial class PathPolicyCompilation
         var fixtures = ExplicitFixtureMappings(snapshotRoot);
         var selectedKeys = projectSelections.Select(item => item.Key).ToArray();
         var fallbackKeys = FallbackCaptureKeys(graph, fixtures, requestedByFullPath, unclaimed);
+        options.ReportProgress?.Invoke($"capturing {selectedKeys.Length} selected project contexts and {scriptSelections.Count} file-based entries");
         await CaptureProjectsAsync(workspace, selectedKeys, fallbackKeys, graph, cancellationToken).ConfigureAwait(false);
 
         var result = new Dictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext>();
@@ -148,6 +154,7 @@ internal static partial class PathPolicyCompilation
             AddOwnedContexts(selected, loaded, result, isExpanded);
         }
 
+        options.ReportProgress?.Invoke("checking fixture and fallback source ownership");
         await AddExplicitFixtureContextsAsync(workspace, fixtures, requestedByFullPath, graph.Projects, result, cancellationToken)
             .ConfigureAwait(false);
         await AddNearestProjectFallbackContextsAsync(workspace, lateSources, graph.Projects, result, cancellationToken)
@@ -352,6 +359,7 @@ internal static partial class PathPolicyCompilation
 
         // A prior build can let CoreCompile run incrementally without returning any arguments.
         // Force it to execute while retaining normal SDK targets and project-reference resolution.
+        workspace.ReportProgress?.Invoke("retrying compiler capture with incremental outputs disabled");
         var forceOutput = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".missing");
         arguments.Add("-p:NonExistentFile=" + PathPolicyMsBuild.EscapePath(forceOutput));
         return await BuildAsync(stage with
@@ -745,6 +753,7 @@ internal static partial class PathPolicyCompilation
         internal PathPolicyModelBuilder Models { get; } = new(snapshotRoot, scratchRoot);
 
         internal string Configuration => options.Configuration;
+        internal Action<string>? ReportProgress => options.ReportProgress;
         internal Action<PathPolicyStageKind>? RecordStage => options.RecordStage;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
 
@@ -755,8 +764,12 @@ internal static partial class PathPolicyCompilation
         /// <summary>Checks whether a completed capture can be skipped when restore changes the schedule.</summary>
         internal bool IsCaptured(ProjectCaptureKey key) => _captures.ContainsKey(key);
 
-        /// <summary>Records a nonempty batch response exactly once. Empty responses require individual capture.</summary>
-        internal void RecordBatchCapture(ProjectCaptureKey key, LoadedProjectContext context) => _captures.Add(key, context);
+        /// <summary>Records a completed project capture and reports its count once, before any reuse.</summary>
+        internal void RecordCapture(ProjectCaptureKey key, LoadedProjectContext context)
+        {
+            _captures.Add(key, context);
+            ReportProgress?.Invoke($"captured project context {_captures.Count}");
+        }
 
         /// <summary>Reuses a completed capture or builds this project and framework individually on a cache miss.</summary>
         /// <remarks>Sequential callers share the context across normal, late source and explicit fixture selection.</remarks>
@@ -766,7 +779,7 @@ internal static partial class PathPolicyCompilation
             if (!_captures.TryGetValue(key, out var loaded))
             {
                 loaded = await LoadProjectContextAsync(this, key, cancellationToken).ConfigureAwait(false);
-                _captures.Add(key, loaded);
+                RecordCapture(key, loaded);
             }
             return loaded;
         }
@@ -781,9 +794,11 @@ internal static partial class PathPolicyCompilation
                 return;
             if (!_fixtureFeeds.TryGetValue(family, out var feed))
             {
+                ReportProgress?.Invoke($"building the {family} fixture feed");
                 feed = await PathPolicyFixtureFeed.PrepareAsync(SnapshotRoot, ScratchRoot, Dotnet, Configuration,
                     family, options.ConfigBaseline, cancellationToken).ConfigureAwait(false);
                 _fixtureFeeds.Add(family, feed);
+                ReportProgress?.Invoke($"built the {family} fixture feed");
             }
             feed.AddCompilerArguments(entry, arguments);
         }

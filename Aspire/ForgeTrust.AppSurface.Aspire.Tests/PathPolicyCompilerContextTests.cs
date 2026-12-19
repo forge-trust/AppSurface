@@ -94,8 +94,11 @@ public sealed class PathPolicyCompilerContextTests
         var source = fixture + "Fixture.cs";
         WriteFile(snapshot, source, "public sealed class Fixture { public SnapshotConfig Value { get; } = new(); }");
 
-        var context = Assert.Single(await scratch.LoadAsync([source]));
+        var progress = new List<string>();
+        var context = Assert.Single(await scratch.LoadAsync([source], reportProgress: progress.Add));
 
+        Assert.Equal(["building the ConfigCandidate fixture feed", "built the ConfigCandidate fixture feed"],
+            progress.Where(message => message.EndsWith(" fixture feed", StringComparison.Ordinal)));
         Assert.Equal(fixture + "CandidateBootstrap.csproj", context.Owner.EntryPath);
         var config = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
             context.Model.Compilation.GetTypeByMetadataName("SnapshotConfig"));
@@ -1590,8 +1593,11 @@ public sealed class PathPolicyCompilerContextTests
         WriteFile(scratch.Snapshot, "Second/Second.csproj", MinimalSdkProject);
         WriteFile(scratch.Snapshot, "Second/B.cs", "public class B { }");
 
-        var contexts = await scratch.LoadAsync(["First/A.cs", "Second/B.cs"]);
+        var progress = new List<string>();
+        var contexts = await scratch.LoadAsync(["First/A.cs", "Second/B.cs"], reportProgress: progress.Add);
 
+        Assert.Equal(["captured project context 1", "captured project context 2"],
+            progress.Where(message => message.StartsWith("captured project context ", StringComparison.Ordinal)));
         Assert.Equal(["A", "B"], contexts.Select(GetDeclaredTypeName));
         Assert.Equal(1, scratch.Stages.Batches);
         Assert.Equal(0, scratch.Stages.Individual);
@@ -1870,8 +1876,10 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(new PathPolicyOwner("Consumer/Consumer.csproj", "net10.0", "Release"), consumerContext.Owner);
         Assert.Equal("Consumer", GetDeclaredTypeName(consumerContext));
 
-        var warmedContexts = await scratch.LoadAsync([], expandOwners: expandedOwners);
+        var progress = new List<string>();
+        var warmedContexts = await scratch.LoadAsync([], expandOwners: expandedOwners, reportProgress: progress.Add);
 
+        Assert.Contains("retrying compiler capture with incremental outputs disabled", progress);
         Assert.Equal(contexts.Select(context => (context.Path, context.Owner)),
             warmedContexts.Select(context => (context.Path, context.Owner)));
         Assert.True(File.Exists(TestPathUtils.PathUnder(snapshot, "Consumer", "packages.lock.json")));
@@ -2204,11 +2212,13 @@ public sealed class PathPolicyCompilerContextTests
 
         // A warm load reuses build outputs, but its counts describe only that load, even on failure.
         internal Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(IReadOnlyCollection<string> sources,
-            IReadOnlyCollection<string>? expandOwners = null, CancellationToken cancellationToken = default)
+            IReadOnlyCollection<string>? expandOwners = null, Action<string>? reportProgress = null,
+            CancellationToken cancellationToken = default)
         {
             Stages = default;
             return PathPolicyCompilation.LoadAsync(Snapshot, sources, TestDotnetHost.ResolveExisting(),
-                CompilerScratch, cancellationToken, new(ExpandOwners: expandOwners, RecordStage: RecordStage));
+                CompilerScratch, cancellationToken, new(ExpandOwners: expandOwners, ReportProgress: reportProgress,
+                    RecordStage: RecordStage));
         }
 
         private void RecordStage(PathPolicyStageKind kind) => Stages = kind switch

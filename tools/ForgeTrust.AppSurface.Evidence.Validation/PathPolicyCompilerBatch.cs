@@ -188,7 +188,7 @@ internal static partial class PathPolicyCompilation
             // An incremental build may not have run CoreCompile. Leave these projects to
             // the ordinary per-owner capture, which can force a fresh compiler invocation.
             if (capture.CompilerArguments.Count > 0)
-                workspace.RecordBatchCapture(key,
+                workspace.RecordCapture(key,
                     await workspace.Models.BuildAsync(owner, capture, key.ProjectPath, cancellationToken, references));
         }
     }
