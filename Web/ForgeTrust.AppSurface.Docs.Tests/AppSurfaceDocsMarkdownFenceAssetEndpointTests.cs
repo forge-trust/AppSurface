@@ -30,7 +30,7 @@ public sealed class AppSurfaceDocsMarkdownFenceAssetEndpointTests : IDisposable
     public async Task RestrictsDefaultInstanceModulesToJavaScript(string? mediaType, bool isJavaScript)
     {
         var provider = A.Fake<IAppSurfaceDocsMarkdownFenceProvider>();
-        var stream = new MemoryStream("export {};"u8.ToArray());
+        using var stream = new MemoryStream("export {};"u8.ToArray());
         A.CallTo(() => provider.GetAssetAsync(A<AppSurfaceDocsMarkdownFenceInstanceContext>._, AssetId, A<CancellationToken>._))
             .Returns(new ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>(new AppSurfaceDocsMarkdownFenceAssetContent(stream, mediaType!)));
         using var services = await CreateServicesAsync(provider);

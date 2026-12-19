@@ -917,9 +917,10 @@ internal sealed class AppSurfaceDocsTestMarkdownFenceProvider : IAppSurfaceDocsM
             return ValueTask.FromResult<AppSurfaceDocsMarkdownFenceAssetContent?>(null);
         }
 
-        var stream = new MemoryStream(Encoding.UTF8.GetBytes("export default {};"));
         return ValueTask.FromResult<AppSurfaceDocsMarkdownFenceAssetContent?>(
-            new AppSurfaceDocsMarkdownFenceAssetContent(stream, "text/javascript"));
+            new AppSurfaceDocsMarkdownFenceAssetContent(
+                new MemoryStream(Encoding.UTF8.GetBytes("export default {};")),
+                "text/javascript"));
     }
 }
 
@@ -950,8 +951,9 @@ internal sealed class AppSurfaceDocsTestSecondMarkdownFenceProvider : IAppSurfac
             return ValueTask.FromResult<AppSurfaceDocsMarkdownFenceAssetContent?>(null);
         }
 
-        var stream = new MemoryStream(Encoding.UTF8.GetBytes("export default {};"));
         return ValueTask.FromResult<AppSurfaceDocsMarkdownFenceAssetContent?>(
-            new AppSurfaceDocsMarkdownFenceAssetContent(stream, "text/javascript"));
+            new AppSurfaceDocsMarkdownFenceAssetContent(
+                new MemoryStream(Encoding.UTF8.GetBytes("export default {};")),
+                "text/javascript"));
     }
 }

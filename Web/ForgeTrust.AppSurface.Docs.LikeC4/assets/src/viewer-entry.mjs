@@ -61,17 +61,10 @@ function mount(root) {
 
   const reactRoot = createRoot(viewer)
   const layoutGroupId = `likec4-mount-${++mountRegistry.nextLayoutGroupId}`
-  const mountRecord = { reactRoot, accessibilityObserver: null, observedRoots: new WeakSet() }
-  mountRecord.accessibilityObserver = new MutationObserver(() => labelStartControl(viewer, mountRecord))
-  mountRecord.accessibilityObserver.observe(viewer, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-  })
-  mountedRoots.set(root, mountRecord)
+  const accessibilityObserver = observeStartControl(viewer)
+  mountedRoots.set(root, { reactRoot, accessibilityObserver })
   const navigationState = { Model, payload }
   reactRoot.render(React.createElement(LikeC4Mount, { navigationState, layoutGroupId }))
-  labelStartControl(viewer, mountRecord)
 }
 
 function unmount(root, mountRecord) {
@@ -87,34 +80,42 @@ function mountIfOwned(root) {
   }
 }
 
-function labelStartControl(viewer, mountRecord) {
-  const roots = [viewer]
-  for (let index = 0; index < roots.length; index += 1) {
-    const currentRoot = roots[index]
-    if (!mountRecord.observedRoots.has(currentRoot)) {
-      mountRecord.accessibilityObserver.observe(currentRoot, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: ['aria-label', 'aria-labelledby', 'title'],
-      })
-      mountRecord.observedRoots.add(currentRoot)
-    }
+function observeStartControl(viewer) {
+  const observedRoots = new WeakSet()
+  const observer = new MutationObserver(labelStartControl)
 
-    for (const element of currentRoot.querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot)
-    }
+  function labelStartControl() {
+    const roots = [viewer]
+    for (let index = 0; index < roots.length; index += 1) {
+      const currentRoot = roots[index]
+      if (!observedRoots.has(currentRoot)) {
+        observer.observe(currentRoot, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['aria-label', 'aria-labelledby', 'title'],
+        })
+        observedRoots.add(currentRoot)
+      }
 
-    for (const button of currentRoot.querySelectorAll('button')) {
-      if (button.textContent?.replace(/\s+/g, ' ').trim() !== 'Start') continue
-      if (button.getAttribute('aria-label')?.trim()) continue
-      if (button.getAttribute('aria-labelledby')?.trim()) continue
-      if (button.getAttribute('title')?.trim()) continue
+      for (const element of currentRoot.querySelectorAll('*')) {
+        if (element.shadowRoot) roots.push(element.shadowRoot)
+      }
 
-      button.setAttribute('aria-label', 'Start')
+      for (const button of currentRoot.querySelectorAll('button')) {
+        if (button.textContent?.replace(/\s+/g, ' ').trim() !== 'Start') continue
+        if (button.getAttribute('aria-label')?.trim()) continue
+        if (button.getAttribute('aria-labelledby')?.trim()) continue
+        if (button.getAttribute('title')?.trim()) continue
+
+        button.setAttribute('aria-label', 'Start')
+      }
     }
   }
+
+  labelStartControl()
+  return observer
 }
 
 function LikeC4Mount({ navigationState, layoutGroupId }) {

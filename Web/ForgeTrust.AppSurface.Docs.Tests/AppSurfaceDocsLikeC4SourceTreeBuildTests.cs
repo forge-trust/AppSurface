@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Security;
 using System.Text.Json;
 
@@ -35,22 +34,7 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
             var assets = TestPathUtils.PathUnder(root, "assets");
             var scripts = TestPathUtils.PathUnder(assets, "scripts");
             Directory.CreateDirectory(scripts);
-            File.WriteAllText(TestPathUtils.PathUnder(scripts, "build.mjs"), """
-                import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-                import { join } from 'node:path'
-
-                const request = JSON.parse(readFileSync(process.argv[3], 'utf8'))
-                writeFileSync(join(request.outputRoot, 'observed-request.json'), JSON.stringify(request))
-                mkdirSync(join(request.outputRoot, 'generation'), { recursive: true })
-                const manifest = JSON.stringify({
-                  generationDirectory: 'generation',
-                  packageVersion: request.packageVersion,
-                  files: []
-                })
-                writeFileSync(join(request.outputRoot, 'manifest.json'), manifest)
-                writeFileSync(join(request.outputRoot, 'generation', 'manifest.json'), manifest)
-                writeFileSync(request.resultPath, manifest)
-                """);
+            AppSurfaceDocsLikeC4BuildFixture.WriteRecordingStub(scripts);
 
             var hostProject = TestPathUtils.PathUnder(root, "Host.csproj");
             var output = TestPathUtils.PathUnder(root, "output");
@@ -230,39 +214,12 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
             ["msbuild", project, "-nologo", "-verbosity:quiet", "-nodeReuse:false", .. arguments]);
     }
 
-    private static async Task<string> RunDotNetAsync(params string[] arguments)
+    private static Task<string> RunDotNetAsync(params string[] arguments)
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "dotnet",
-            WorkingDirectory = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        using var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Could not start MSBuild.");
-        var standardOutput = process.StandardOutput.ReadToEndAsync();
-        var standardError = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-        try
-        {
-            await process.WaitForExitAsync(timeout.Token);
-        }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-        {
-            process.Kill(entireProcessTree: true);
-            throw new TimeoutException("The LikeC4 source-tree MSBuild test timed out.");
-        }
-
-        var output = await standardOutput;
-        var error = await standardError;
-        Assert.True(process.ExitCode == 0, $"MSBuild exited with {process.ExitCode}.{Environment.NewLine}{output}{Environment.NewLine}{error}");
-        return output;
+        return AppSurfaceDocsLikeC4BuildFixture.RunAsync(
+            TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
+            "The LikeC4 source-tree MSBuild test timed out.",
+            "MSBuild",
+            arguments);
     }
 }

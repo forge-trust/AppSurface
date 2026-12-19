@@ -187,12 +187,51 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The selected Docs snapshot contains strict Markdown fence diagnostics.");
         }
 
-        if (document.Assets.Count > AppSurfaceDocsProjectHandoffService.MaxAssets
-            || document.Assets.Any(asset =>
+        ValidateAssetInventory(document.DocsRootPath, document.Assets);
+        var routeManifest = ValidateSnapshotRecords(document.Routes, document.Concepts, document.Diagnostics);
+        ValidateDigests();
+
+        var conceptPages = document.Concepts.Select(concept => new AppSurfaceDocsConceptExportPage(
+            concept.CanonicalRoutePath,
+            concept.Locale,
+            concept.ConceptId,
+            concept.Title,
+            concept.SectionLanding,
+            concept.ConceptIdIsInvalid)).ToArray();
+        return new AppSurfaceDocsProjectExportData(routeManifest, conceptPages, document.Assets, maxRewrittenFileSizeBytes);
+
+        void ValidateDigests()
+        {
+            var expectedSnapshotId = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(
+                document.DocsRootPath,
+                document.RouteRootPath,
+                document.Routes,
+                document.Concepts,
+                document.Diagnostics,
+                document.Assets);
+            if (!string.Equals(expectedSnapshotId, document.SnapshotId, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The project export handoff snapshot digest does not match its route, concept, diagnostic, and asset inventory.");
+            }
+
+            var expectedGenerationId = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(document.Assets);
+            if (!string.Equals(expectedGenerationId, document.AssetGenerationId, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The project export handoff asset generation digest does not match its mounted asset inventory.");
+            }
+        }
+    }
+
+    private static void ValidateAssetInventory(
+        string docsRootPath,
+        IReadOnlyList<AppSurfaceDocsProjectHandoffAsset> assets)
+    {
+        if (assets.Count > AppSurfaceDocsProjectHandoffService.MaxAssets
+            || assets.Any(asset =>
                 asset is null
                 || !DocFenceModule.MatchesRoute(
                     asset.RoutePath,
-                    document.DocsRootPath,
+                    docsRootPath,
                     asset.ProviderId,
                     asset.AssetId)
                 || asset.Length is < 0 or > AppSurfaceDocsProjectHandoffService.MaxAssetBytes
@@ -201,7 +240,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project export handoff contains an invalid or oversized module asset inventory.");
         }
 
-        var invalidMediaType = document.Assets.FirstOrDefault(asset =>
+        var invalidMediaType = assets.FirstOrDefault(asset =>
             !DocFenceModule.IsJavaScriptMediaType(asset.ContentType));
         if (invalidMediaType is not null)
         {
@@ -209,15 +248,21 @@ internal static class AppSurfaceDocsProjectHandoffReader
                 $"The project export handoff module asset at '{invalidMediaType.RoutePath}' has an invalid JavaScript media type.");
         }
 
-        var duplicateAsset = document.Assets
+        var duplicateAsset = assets
             .GroupBy(asset => (asset.ProviderId, asset.AssetId))
             .Any(group => group.Count() > 1);
         if (duplicateAsset)
         {
             throw new InvalidOperationException("The project export handoff repeats a module asset identity.");
         }
+    }
 
-        if (document.Routes.Any(route => route is null
+    private static AppSurfaceDocsRouteManifest ValidateSnapshotRecords(
+        IReadOnlyList<AppSurfaceDocsProjectHandoffRoute> routes,
+        IReadOnlyList<AppSurfaceDocsProjectHandoffConcept> concepts,
+        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics)
+    {
+        if (routes.Any(route => route is null
                 || route.RecoveryAliases is null
                 || route.DeclaredAliases is null
                 || route.RecoveryAliases.Any(alias => alias is null
@@ -231,8 +276,8 @@ internal static class AppSurfaceDocsProjectHandoffReader
                 || string.IsNullOrWhiteSpace(route.SourcePath)
                 || route.CanonicalRoutePath is null
                 || string.IsNullOrWhiteSpace(route.CanonicalLiveUrl))
-            || document.Concepts.Any(concept => concept is null || string.IsNullOrWhiteSpace(concept.Title))
-            || document.Diagnostics.Any(diagnostic => diagnostic is null
+            || concepts.Any(concept => concept is null || string.IsNullOrWhiteSpace(concept.Title))
+            || diagnostics.Any(diagnostic => diagnostic is null
                 || string.IsNullOrWhiteSpace(diagnostic.Code)
                 || string.IsNullOrWhiteSpace(diagnostic.Problem)
                 || string.IsNullOrWhiteSpace(diagnostic.Cause)
@@ -241,7 +286,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project export handoff contains incomplete route, concept, or diagnostic records.");
         }
 
-        var routeManifest = CreateRouteManifest(document.Routes, document.Diagnostics);
+        var routeManifest = CreateRouteManifest(routes, diagnostics);
         try
         {
             AppSurfaceDocsFrozenRouteManifest.ValidateForExport(routeManifest);
@@ -251,32 +296,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project export handoff contains an unsafe or ambiguous route manifest.", exception);
         }
 
-        var expectedSnapshotId = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(
-            document.DocsRootPath,
-            document.RouteRootPath,
-            document.Routes,
-            document.Concepts,
-            document.Diagnostics,
-            document.Assets);
-        if (!string.Equals(expectedSnapshotId, document.SnapshotId, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("The project export handoff snapshot digest does not match its route, concept, diagnostic, and asset inventory.");
-        }
-
-        var expectedGenerationId = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(document.Assets);
-        if (!string.Equals(expectedGenerationId, document.AssetGenerationId, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("The project export handoff asset generation digest does not match its mounted asset inventory.");
-        }
-
-        var conceptPages = document.Concepts.Select(concept => new AppSurfaceDocsConceptExportPage(
-            concept.CanonicalRoutePath,
-            concept.Locale,
-            concept.ConceptId,
-            concept.Title,
-            concept.SectionLanding,
-            concept.ConceptIdIsInvalid)).ToArray();
-        return new AppSurfaceDocsProjectExportData(routeManifest, conceptPages, document.Assets, maxRewrittenFileSizeBytes);
+        return routeManifest;
     }
 
     private static AppSurfaceDocsRouteManifest CreateRouteManifest(

@@ -649,8 +649,11 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
 
         var csp = request.Response.Headers["Content-Security-Policy"].ToString();
         Assert.Contains("sandbox allow-same-origin allow-scripts", csp, StringComparison.Ordinal);
-        Assert.Contains($"script-src '{AppSurfaceThemePreferenceCsp.ScriptHash}'", csp, StringComparison.Ordinal);
-        Assert.DoesNotContain("unsafe-hashes", csp, StringComparison.Ordinal);
+        Assert.Equal(
+            "sandbox allow-same-origin allow-scripts; default-src 'self'; script-src '"
+            + AppSurfaceThemePreferenceCsp.ScriptHash
+            + "'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'self'",
+            csp);
     }
 
     [Fact]

@@ -31,10 +31,13 @@
     </Reference>
   </ItemGroup>
 
-  <!-- Source-tree imports need the built files from this project's evaluated output layout. -->
-  <Target Name="BuildTailwindTaskFiles" DependsOnTargets="Build" Returns="@(_TailwindBuiltTaskFiles)">
+  <!-- Resolve the same runtime files for source staging and packing without building the project. -->
+  <Target Name="ResolveTailwindTaskFiles" DependsOnTargets="ResolveReferences" Returns="@(_TailwindTaskFiles)">
     <ItemGroup>
-      <_TailwindBuiltTaskFiles Include="$(TargetDir)*.dll;$(ProjectDepsFilePath)" />
+      <_TailwindTaskFiles Include="$(TargetPath);$(ProjectDepsFilePath)" />
+      <_TailwindTaskFiles Include="@(ReferenceCopyLocalPaths)" />
     </ItemGroup>
   </Target>
+
+  <Target Name="BuildTailwindTaskFiles" DependsOnTargets="Build;ResolveTailwindTaskFiles" Returns="@(_TailwindTaskFiles)" />
 </Project>

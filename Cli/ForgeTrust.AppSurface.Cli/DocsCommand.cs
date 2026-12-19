@@ -1029,9 +1029,9 @@ internal abstract class AppSurfaceDocsRepositoryCommand
                 $"The --startup-timeout-seconds value must be less than or equal to {maxTimerSeconds.ToString(CultureInfo.InvariantCulture)}.");
         }
 
-        return startupTimeoutSeconds == 0
-            ? null
-            : TimeSpan.FromSeconds(startupTimeoutSeconds);
+        return startupTimeoutSeconds > 0
+            ? TimeSpan.FromSeconds(startupTimeoutSeconds)
+            : null;
     }
 
     /// <summary>

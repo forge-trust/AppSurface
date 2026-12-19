@@ -12,6 +12,22 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 public sealed class AppSurfaceDocsProjectEndpointRegistryTests
 {
     [Fact]
+    public void GetEndpointsOrFallback_ShouldUseDiSourcesWhenRegistryIsEmpty()
+    {
+        var endpoint = new Endpoint(
+            _ => Task.CompletedTask,
+            new EndpointMetadataCollection(),
+            "fallback");
+        var services = new ServiceCollection();
+        services.AddSingleton<EndpointDataSource>(new DefaultEndpointDataSource(endpoint));
+        using var provider = services.BuildServiceProvider();
+
+        var registry = new AppSurfaceDocsProjectExportEndpointRegistry();
+
+        Assert.Same(endpoint, Assert.Single(registry.GetEndpointsOrFallback(provider)));
+    }
+
+    [Fact]
     public async Task Register_ShouldReadExpandedRouteGroupAuthorizationMetadata()
     {
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions
@@ -38,7 +54,7 @@ public sealed class AppSurfaceDocsProjectEndpointRegistryTests
         await app.StartAsync(startupTimeout.Token);
 
         var endpoint = Assert.Single(
-            registry.GetEndpoints(),
+            registry.GetEndpointsOrFallback(app.Services),
             candidate => candidate.Metadata.GetMetadata<AppSurfaceDocsProjectExportEndpoint>()?.Role
                          == AppSurfaceDocsProjectExportEndpointRole.Index);
 
@@ -46,10 +62,10 @@ public sealed class AppSurfaceDocsProjectEndpointRegistryTests
         Assert.Equal("private", endpoint.Metadata.GetMetadata<AppSurfaceDocsEndpointMetadata>()?.Name);
         Assert.NotEmpty(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>());
 
-        var eligibility = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var eligibility = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             app.Services,
             "private",
-            registry.GetEndpoints(),
+            registry.GetEndpointsOrFallback(app.Services),
             CancellationToken.None);
 
         Assert.False(eligibility.Eligible);

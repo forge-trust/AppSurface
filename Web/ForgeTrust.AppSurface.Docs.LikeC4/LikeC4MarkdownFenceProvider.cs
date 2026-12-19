@@ -52,7 +52,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
                     "Check the configured AppSurfaceDocsLikeC4Project name, then rebuild the consuming project.");
             }
 
-            if (!project.Views.ContainsKey(viewId))
+            if (!project.ViewIds.Contains(viewId))
             {
                 return Error("unknown_view",
                     $"The LikeC4 view '{viewId}' is unavailable in project '{projectName}'.",
@@ -203,17 +203,17 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
                 throw new InvalidDataException("The generated LikeC4 manifest contains an invalid project entry.");
             }
 
-            var views = new Dictionary<string, GeneratedView>(StringComparer.Ordinal);
+            var viewIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var view in project.Views)
             {
                 if (view is null || string.IsNullOrWhiteSpace(view.Id) || string.IsNullOrWhiteSpace(view.Type)
-                    || !views.TryAdd(view.Id, view))
+                    || !viewIds.Add(view.Id))
                 {
                     throw new InvalidDataException("The generated LikeC4 manifest contains an invalid or duplicate view.");
                 }
             }
 
-            if (!projects.TryAdd(project.Name, new ViewerProject(asset, views)))
+            if (!projects.TryAdd(project.Name, new ViewerProject(asset, viewIds)))
             {
                 throw new InvalidDataException("The generated LikeC4 manifest contains a duplicate project name.");
             }
@@ -264,7 +264,7 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
     private sealed record GeneratedView(string? Id, string? Type, string? Variant);
 
     private sealed record ViewerAsset(string Id, string Path, string Sha256);
-    private sealed record ViewerProject(ViewerAsset Asset, IReadOnlyDictionary<string, GeneratedView> Views);
+    private sealed record ViewerProject(ViewerAsset Asset, IReadOnlySet<string> ViewIds);
     private sealed record ViewerSnapshot(IReadOnlyDictionary<string, ViewerProject> Projects);
     private sealed record ViewerPayload(int SchemaVersion, string ProjectName, string ViewId);
 }

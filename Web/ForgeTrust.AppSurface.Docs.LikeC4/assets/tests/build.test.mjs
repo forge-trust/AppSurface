@@ -7,17 +7,9 @@ import { mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import {
-  acquireFileLock,
-  computeInputHash,
-  readValidatedManifest,
-  isToolchainReady,
-  listWorkspaceFiles,
-  publishGeneration,
-  removeIncompleteToolchain,
-  resolveNpmInvocation,
-  verifyToolchainVersions,
-} from '../scripts/build.mjs'
+import { computeInputHash, listWorkspaceFiles, publishGeneration, readValidatedManifest } from '../scripts/build.mjs'
+import { acquireFileLock } from '../scripts/sqlite-file-lock.mjs'
+import { isToolchainReady, removeIncompleteToolchain, resolveNpmInvocation, verifyToolchainVersions } from '../scripts/toolchain.mjs'
 
 const { dependencies: directDependencies } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 
@@ -127,9 +119,9 @@ test('reports how to configure npm when a Windows shim has no JavaScript entry',
 test('a paused generator retains both locks after its parent dies and releases them on death', async t => {
   const root = await temporaryDirectory(t)
   const locks = [path.join(root, 'locks', 'toolchain-test.sqlite'), path.join(root, 'output', '.build-lock.sqlite')]
-  const buildUrl = new URL('../scripts/build.mjs', import.meta.url).href
+  const lockUrl = new URL('../scripts/sqlite-file-lock.mjs', import.meta.url).href
   const holderScript = String.raw`
-    import { acquireFileLock } from ` + JSON.stringify(buildUrl) + `
+    import { acquireFileLock } from ` + JSON.stringify(lockUrl) + `
     for (const lock of process.argv.slice(1)) await acquireFileLock(lock)
     process.stdout.write(String(process.pid), () => {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)

@@ -451,6 +451,26 @@ public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
         Assert.Equal("0;url=" + expected, document.QuerySelector("meta")?.GetAttribute("content"));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("0")]
+    public void RewriteHtml_ShouldPreserveRefreshWithoutTarget(string? content)
+    {
+        var refresh = content is null
+            ? "<meta http-equiv=\"refresh\">"
+            : $"""<meta http-equiv="refresh" content="{content}">""";
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            $"<html><head>{refresh}</head></html>",
+            "/docs/v/1.2.3",
+            requestPathBase: "/product",
+            htmlUsesExportRootUrls: true);
+
+        var document = new AngleSharp.Html.Parser.HtmlParser().ParseDocument(rewritten);
+        var element = Assert.Single(document.QuerySelectorAll("meta[http-equiv=refresh]"));
+        Assert.Equal(content, element.GetAttribute("content"));
+    }
+
     [Fact]
     public void RewriteHtml_ShouldBeNoOp_ForDocsBase()
     {

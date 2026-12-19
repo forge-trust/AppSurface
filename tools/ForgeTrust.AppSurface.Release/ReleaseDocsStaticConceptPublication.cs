@@ -684,23 +684,19 @@ internal static class ReleaseDocsStaticConceptPublication
 
     private static string StaticPolicy(IDocument? document = null, IReadOnlyCollection<string>? viewerScripts = null)
     {
-        var sources = new List<string> { "'" + DocConceptSwitchRuntime.RuntimeCspHashSource + "'" };
+        var sources = new List<string> { DocArchivedCspHashes.QuoteSource(DocConceptSwitchRuntime.RuntimeCspHashSource) };
         if (document?.QuerySelectorAll("script[data-as-theme-preference-bootstrap]")
-                .Any(script => Hash(script.TextContent) == ThemeBootstrapHash) == true)
-            sources.Add("'" + ThemeBootstrapHash + "'");
+                .Any(script => DocArchivedCspHashes.Hash(script.TextContent) == ThemeBootstrapHash) == true)
+            sources.Add(DocArchivedCspHashes.QuoteSource(ThemeBootstrapHash));
         if (viewerScripts is not null)
-            sources.AddRange(viewerScripts.Select(integrity => "'" + integrity + "'"));
-        var styles = document is null ? [] : document.QuerySelectorAll("style").Select(style => Hash(style.TextContent))
-            .Concat(document.QuerySelectorAll("[style]").Select(element => Hash(element.GetAttribute("style")!)))
-            .Distinct(StringComparer.Ordinal).ToArray();
-        var policy = "default-src 'self'; script-src " + string.Join(' ', sources)
-            + "; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; style-src 'self'"
-            + (styles.Length == 0 ? string.Empty : " 'unsafe-hashes' " + string.Join(' ', styles.Select(hash => "'" + hash + "'")))
-            + "; img-src 'self' data:; font-src 'self'";
+            sources.AddRange(viewerScripts.Select(DocArchivedCspHashes.QuoteSource));
+        var styles = document is null ? [] : DocArchivedCspHashes.CollectInlineStyles(document);
+        var policy = DocArchivedCspHashes.DefaultAndScriptDirectives + " " + string.Join(' ', sources)
+            + DocArchivedCspHashes.CommonRestrictions
+            + "; " + DocArchivedCspHashes.FormatStyleDirective(styles)
+            + DocArchivedCspHashes.ImageAndFontDirectives;
         return "<meta http-equiv=\"Content-Security-Policy\" content=\"" + System.Net.WebUtility.HtmlEncode(policy) + "\">";
     }
-
-    private static string Hash(string value) => "sha256-" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 
     private static bool MatchesDigest(byte[] bytes, string sha256) =>
         string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), sha256, StringComparison.OrdinalIgnoreCase);

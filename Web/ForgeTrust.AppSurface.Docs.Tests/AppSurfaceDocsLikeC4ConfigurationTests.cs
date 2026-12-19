@@ -1,6 +1,5 @@
 extern alias LikeC4Tasks;
 
-using System.Diagnostics;
 using System.Security;
 using System.Text.Json;
 using BuildAppSurfaceDocsLikeC4Task = LikeC4Tasks::ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task;
@@ -45,19 +44,7 @@ public sealed class AppSurfaceDocsLikeC4ConfigurationTests
                 TestPathUtils.PathUnder(targets, $"{integrationName}.targets"));
 
             File.WriteAllText(TestPathUtils.PathUnder(assets, "package-lock.json"), "{}");
-            File.WriteAllText(TestPathUtils.PathUnder(scripts, "build.mjs"), """
-                import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-                import { join } from 'node:path'
-                const request = JSON.parse(readFileSync(process.argv[3], 'utf8'))
-                writeFileSync(join(request.outputRoot, 'observed-request.json'), JSON.stringify(request))
-                mkdirSync(join(request.outputRoot, 'generation'), { recursive: true })
-                const manifest = JSON.stringify({
-                  generationDirectory: 'generation', packageVersion: request.packageVersion, files: []
-                })
-                writeFileSync(join(request.outputRoot, 'generation', 'manifest.json'), manifest)
-                writeFileSync(join(request.outputRoot, 'manifest.json'), manifest)
-                writeFileSync(request.resultPath, manifest)
-                """);
+            AppSurfaceDocsLikeC4BuildFixture.WriteRecordingStub(scripts);
             File.WriteAllText(TestPathUtils.PathUnder(docs, "ForgeTrust.AppSurface.Docs.csproj"), """
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
@@ -185,38 +172,12 @@ public sealed class AppSurfaceDocsLikeC4ConfigurationTests
         }
     }
 
-    private static async Task<string> RunDotNetAsync(string workingDirectory, params string[] arguments)
+    private static Task<string> RunDotNetAsync(string workingDirectory, params string[] arguments)
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "dotnet",
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start dotnet.");
-        var standardOutput = process.StandardOutput.ReadToEndAsync();
-        var standardError = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-        try
-        {
-            await process.WaitForExitAsync(timeout.Token);
-        }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-        {
-            process.Kill(entireProcessTree: true);
-            throw new TimeoutException("The LikeC4 configuration mapping test timed out.");
-        }
-
-        var output = await standardOutput;
-        var error = await standardError;
-        Assert.True(process.ExitCode == 0, $"dotnet exited with {process.ExitCode}.{Environment.NewLine}{output}{Environment.NewLine}{error}");
-        return output;
+        return AppSurfaceDocsLikeC4BuildFixture.RunAsync(
+            workingDirectory,
+            "The LikeC4 configuration mapping test timed out.",
+            "dotnet",
+            arguments);
     }
 }

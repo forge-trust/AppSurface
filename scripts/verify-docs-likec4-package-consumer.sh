@@ -71,6 +71,7 @@ static_export_directory="$work_directory/static-export"
 static_export_prefix="/product/docs/releases/$package_version"
 nuget_config_path="$consumer_directory/NuGet.config"
 consumer_project_path="$consumer_directory/Consumer.csproj"
+consumer_lock_path="$consumer_directory/packages.lock.json"
 assets_file_path="$consumer_directory/obj/project.assets.json"
 generated_output_root="$consumer_directory/obj/Release/net10.0/appsurface-docs/likec4"
 published_asset_root="$consumer_directory/bin/Release/net10.0/appsurface-docs/likec4"
@@ -95,40 +96,15 @@ cp "$consumer_extension_path" "$consumer_directory/Architecture/package-consumer
 mkdir -p "$consumer_directory/Architecture/icons"
 cp "$consumer_icon_path" "$consumer_directory/Architecture/icons/razorwire-runtime.svg"
 
-python3 - "$consumer_project_path" "$consumer_directory/Architecture/razorwire.c4" "$consumer_directory/Architecture/package-consumer.likec4" "$consumer_directory/Architecture/icons/razorwire-runtime.svg" <<'PY'
-import sys
-import xml.etree.ElementTree as ET
+verify_proof() {
+  python3 -B "$repository_root/scripts/verify_docs_likec4_package_consumer.py" "$@"
+}
 
-project_path, pilot_path, extension_path, icon_path = sys.argv[1:]
-project = ET.parse(project_path).getroot()
-references = {
-    item.attrib.get("Include"): item.attrib.get("Version")
-    for item in project.findall(".//PackageReference")
-}
-expected = {
-    "ForgeTrust.AppSurface.Docs": "$(AppSurfacePackageVersion)",
-    "ForgeTrust.AppSurface.Docs.LikeC4": "$(AppSurfacePackageVersion)",
-}
-if references != expected:
-    raise SystemExit(f"The consumer must directly reference only the packed Docs packages: {references}")
-if project.findall(".//ProjectReference"):
-    raise SystemExit("The packed consumer fixture must not contain ProjectReference items")
-models = project.findall(".//AppSurfaceDocsLikeC4Project")
-if len(models) != 1 or models[0].attrib != {"Include": "Architecture", "Name": "razorwire"}:
-    raise SystemExit("The consumer must configure the razorwire LikeC4 model directory")
-with open(pilot_path, encoding="utf-8") as source:
-    pilot = source.read()
-with open(extension_path, encoding="utf-8") as source:
-    extension = source.read()
-with open(icon_path, encoding="utf-8") as source:
-    icon = source.read()
-if not pilot.strip() or "view index" not in pilot or "dynamic view sidebar" not in pilot:
-    raise SystemExit("The consumer must stage the nonempty RazorWire pilot .c4 model")
-if not extension.strip() or ".likec4" not in extension_path or "package_deployment" not in extension:
-    raise SystemExit("The consumer fixture must add a .likec4 extension with a reachable deployment view")
-if "icon ./icons/razorwire-runtime.svg" not in extension or "<svg" not in icon:
-    raise SystemExit("The consumer .likec4 extension must resolve its checked-in local SVG icon")
-PY
+verify_proof validate-fixture \
+  --project-path "$consumer_project_path" \
+  --pilot-path "$consumer_directory/Architecture/razorwire.c4" \
+  --extension-path "$consumer_directory/Architecture/package-consumer.likec4" \
+  --icon-path "$consumer_directory/Architecture/icons/razorwire-runtime.svg"
 
 python3 - "$package_version" "$toolchain_cache_directory" "$consumer_directory/Directory.Build.props" <<'PY'
 import html
@@ -189,44 +165,19 @@ export NUGET_HTTP_CACHE_PATH="$nuget_http_cache_directory"
 export npm_config_cache="$npm_cache_directory"
 export XDG_CACHE_HOME="$work_directory/cache-home"
 
-verify_generated_output() {
-  python3 -B - "$repository_root/scripts" "$@" <<'PY'
-import sys
-
-sys.path.insert(0, sys.argv.pop(1))
-from verify_docs_likec4_package_consumer import verify_generated_output
-
-arguments = sys.argv[1:]
-if len(arguments) > 2 and not arguments[2]:
-    arguments[2] = None
-print(verify_generated_output(*arguments))
-PY
-}
-
-verify_restore_graph() {
-  python3 -B - "$repository_root/scripts" "$assets_file_path" "$package_version" <<'PY'
-import sys
-
-sys.path.insert(0, sys.argv.pop(1))
-from verify_docs_likec4_package_consumer import verify_restore_graph
-
-verify_restore_graph(*sys.argv[1:])
-PY
-}
-
 dotnet restore "$consumer_project_path" \
   --configfile "$nuget_config_path" \
   --force-evaluate
-verify_restore_graph
+verify_proof restore --assets-path "$assets_file_path" --version "$package_version"
 dotnet restore "$consumer_project_path" \
   --configfile "$nuget_config_path" \
   --locked-mode
-verify_restore_graph
+verify_proof restore --assets-path "$assets_file_path" --version "$package_version"
 
 dotnet build "$consumer_project_path" \
   --configuration Release \
   --no-restore
-normal_generation_receipt="$(verify_generated_output "$generated_output_root" "$package_version" "$published_asset_root")"
+normal_generation_receipt="$(verify_proof generated --output-root "$generated_output_root" --version "$package_version" --published-root "$published_asset_root")"
 toolchain_ready_marker="$(find "$toolchain_cache_directory" -type f -name .appsurface-likec4-ready.json -print -quit)"
 if [[ -z "$toolchain_ready_marker" ]]; then
   printf 'The cold package-only build did not populate its isolated LikeC4 toolchain cache.\n' >&2
@@ -234,7 +185,7 @@ if [[ -z "$toolchain_ready_marker" ]]; then
 fi
 
 wrong_version_output="$work_directory/wrong-version-verifier.txt"
-if verify_generated_output "$generated_output_root" "${package_version}-wrong" > "$wrong_version_output" 2>&1; then
+if verify_proof generated --output-root "$generated_output_root" --version "${package_version}-wrong" > "$wrong_version_output" 2>&1; then
   printf 'The generated manifest verifier accepted a mismatched package version.\n' >&2
   exit 1
 fi
@@ -252,29 +203,14 @@ dotnet tool install ForgeTrust.AppSurface.Cli \
 "$tool_directory/appsurface" --version > "$work_directory/appsurface-version.txt"
 
 rebuilt_overview_title="Packed consumer rebuilt overview"
-python3 - "$consumer_directory/Architecture/package-consumer.likec4" "$rebuilt_overview_title" <<'PY'
-from pathlib import Path
-import sys
-
-model_path = Path(sys.argv[1])
-source = model_path.read_text(encoding="utf-8")
-before = "title 'Packaged consumer overview'"
-after = f"title '{sys.argv[2]}'"
-if source.count(before) != 1:
-    raise SystemExit("The deterministic LikeC4 fixture title was not found before the explicit CLI rebuild")
-with model_path.open("w", encoding="utf-8", newline="\n") as updated_model:
-    updated_model.write(source.replace(before, after, 1))
-PY
+verify_proof replace-title \
+  --model-path "$consumer_directory/Architecture/package-consumer.likec4" \
+  --title "$rebuilt_overview_title"
 Configuration=Release npm_config_offline=true npm_config_audit=false npm_config_fund=false \
   "$tool_directory/appsurface" docs likec4 build --project "$consumer_project_path"
-explicit_generation_receipt="$(verify_generated_output "$generated_output_root" "$package_version" "" "$rebuilt_overview_title")"
+explicit_generation_receipt="$(verify_proof generated --output-root "$generated_output_root" --version "$package_version" --expected-overview-title "$rebuilt_overview_title")"
 
-normal_generation_hash="${normal_generation_receipt%%$'\t'*}"
-explicit_generation_hash="${explicit_generation_receipt%%$'\t'*}"
-if [[ "$normal_generation_hash" == "$explicit_generation_hash" ]]; then
-  printf 'The explicit CLI build did not update generated output after the consumer model changed.\n' >&2
-  exit 1
-fi
+verify_proof compare --normal-receipt "$normal_generation_receipt" --explicit-receipt "$explicit_generation_receipt"
 
 Configuration=Release npm_config_offline=true npm_config_audit=false npm_config_fund=false \
   "$tool_directory/appsurface" docs export \
@@ -287,80 +223,23 @@ Configuration=Release npm_config_offline=true npm_config_audit=false npm_config_
   --strict \
   --startup-timeout-seconds 300
 
-verify_static_export() {
-  python3 -B - "$repository_root/scripts" "$@" <<'PY'
-import sys
+static_export_receipt="$(verify_proof static --export-root "$static_export_directory" --release-prefix "$static_export_prefix")"
 
-sys.path.insert(0, sys.argv.pop(1))
-from verify_docs_likec4_package_consumer import verify_static_export
-
-print(verify_static_export(*sys.argv[1:]))
-PY
-}
-
-static_export_receipt="$(verify_static_export "$static_export_directory" "$static_export_prefix")"
-
-python3 -B - "$repository_root/scripts" "$assets_file_path" "$package_version" "$docs_package" "$likec4_package" "$cli_package" "$report_path" "$work_directory/appsurface-version.txt" "$normal_generation_receipt" "$explicit_generation_receipt" "$toolchain_ready_marker" "$static_export_receipt" <<'PY'
-import hashlib
-import os
-import sys
-
-sys.path.insert(0, sys.argv.pop(1))
-from verify_docs_likec4_package_consumer import verify_cli_display_version, verify_restore_graph
-
-assets_path, version, docs_path, likec4_path, cli_path, report_path, cli_version_path, normal_receipt, explicit_receipt, toolchain_marker, static_receipt = sys.argv[1:]
-expected_resolved = verify_restore_graph(assets_path, version)
-
-def sha512(path):
-    digest = hashlib.sha512()
-    with open(path, "rb") as package:
-        for chunk in iter(lambda: package.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-with open(cli_version_path, encoding="utf-8") as source:
-    cli_version = source.read().strip()
-verify_cli_display_version(cli_version, version)
-normal_digest, normal_file_count, normal_bundles = normal_receipt.split("\t", 2)
-explicit_digest, explicit_file_count, explicit_bundles = explicit_receipt.split("\t", 2)
-static_document, static_document_url, static_mount_count, static_viewer_paths = static_receipt.split("\t", 3)
-rows = [
-    "# AppSurface Docs LikeC4 packed-consumer proof",
-    "",
-    f"- Candidate version: `{version}`",
-    "- Consumer: copied standalone ASP.NET Core project with direct PackageReference entries and no AppSurface ProjectReference entries",
-    "- Restore: isolated candidate artifact feed for ForgeTrust packages plus nuget.org for third-party packages",
-    "- Restore lock: generated with `--force-evaluate` and verified with `--locked-mode`",
-    "- Model input: the consumer declares one nonempty LikeC4 model directory containing named and sequence views",
-    "- Build: `dotnet build` completed from the packed packages and copied a nonempty manifest and viewer bundle into the consumer output",
-    f"- Normal build manifest and bundle set: `{normal_digest}` with {normal_file_count} files including `{normal_bundles}`",
-    f"- Cold toolchain build: first package-only Release build populated the private cache at `{toolchain_marker}`",
-    "- Wrong-version check: the generated-manifest verifier rejected a mismatched expected integration package version",
-    "- Explicit build: the candidate CLI rebuilt the same consumer after the model title changed with npm offline mode enabled, using the prewarmed private toolchain cache",
-    f"- Explicit build manifest and bundle set: `{explicit_digest}` with {explicit_file_count} files including `{explicit_bundles}`",
-    f"- Strict static export: installed candidate CLI published the consumer with `--strict` in CDN mode under `/product/docs/releases/{version}/docs` while npm offline mode was enabled",
-    f"- Static page and viewer mounts: canonical route-manifest artifact `{static_document_url}` at `{static_document}` contains {static_mount_count} nonempty LikeC4 payloads and prefixed viewer scripts `{static_viewer_paths}` with nonempty exported bundles",
-    f"- CLI version output: `{cli_version}`",
-    "- Package SHA-512 receipts:",
-]
-for package_id, package_path in (
-    ("ForgeTrust.AppSurface.Docs", docs_path),
-    ("ForgeTrust.AppSurface.Docs.LikeC4", likec4_path),
-    ("ForgeTrust.AppSurface.Cli", cli_path),
-):
-    rows.append(f"  - `{package_id}.{version}.nupkg`: `{sha512(package_path)}`")
-rows.extend([
-    "- Resolved AppSurface packages:",
-    *[f"  - `{identity}`" for identity in expected_resolved],
-    f"- Consumer lock file: `{os.path.join(os.path.dirname(os.path.dirname(assets_path)), 'packages.lock.json')}`",
-    f"- Consumer assets graph: `{assets_path}`",
-    f"- Private NuGet package cache: `{os.path.dirname(os.path.dirname(os.path.dirname(assets_path)))}/nuget-packages`",
-    f"- Private npm cache: `{os.path.dirname(os.path.dirname(os.path.dirname(assets_path)))}/npm-cache`",
-    f"- Private LikeC4 toolchain cache: `{os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(assets_path))), 'likec4-toolchain-cache')}`",
-    "",
-])
-with open(report_path, "w", encoding="utf-8", newline="\n") as report:
-    report.write("\n".join(rows))
-PY
+verify_proof report \
+  --assets-path "$assets_file_path" \
+  --consumer-lock-path "$consumer_lock_path" \
+  --nuget-packages-directory "$nuget_packages_directory" \
+  --npm-cache-directory "$npm_cache_directory" \
+  --toolchain-cache-directory "$toolchain_cache_directory" \
+  --version "$package_version" \
+  --docs-path "$docs_package" \
+  --likec4-path "$likec4_package" \
+  --cli-path "$cli_package" \
+  --report-path "$report_path" \
+  --cli-version-path "$work_directory/appsurface-version.txt" \
+  --normal-receipt "$normal_generation_receipt" \
+  --explicit-receipt "$explicit_generation_receipt" \
+  --toolchain-marker "$toolchain_ready_marker" \
+  --static-receipt "$static_export_receipt"
 
 printf 'Docs LikeC4 packed-consumer proof passed. Report: %s\n' "$report_path"

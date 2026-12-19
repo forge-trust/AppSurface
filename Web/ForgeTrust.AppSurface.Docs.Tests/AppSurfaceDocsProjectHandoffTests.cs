@@ -13,7 +13,6 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
-using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -42,7 +41,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
 
         using var serviceProvider = services.BuildServiceProvider();
         var registry = serviceProvider.GetRequiredService<AppSurfaceDocsProjectExportEndpointRegistry>();
-        var endpoints = CreateExportEndpoints("default", allowAnonymous: true);
+        var endpoints = CreateExportEndpoints("default", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous);
         var routeBuilder = CreateEndpointRouteBuilder(endpoints);
 
         registry.Register(routeBuilder);
@@ -74,7 +73,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     {
         using var services = new ServiceCollection().BuildServiceProvider();
 
-        var missingRole = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var missingRole = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             services,
             "default",
             [],
@@ -82,18 +81,24 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         Assert.False(missingRole.Eligible);
         Assert.Contains("role 'Index' could not be identified", missingRole.Reason, StringComparison.Ordinal);
 
-        var unsupportedRequirement = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var unsupportedRequirement = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             services,
             "default",
-            CreateExportEndpoints("default", allowAnonymous: false, addUnsupportedRequirementOnIndex: true),
+            CreateExportEndpoints("default", (role, builder) =>
+            {
+                if (role == AppSurfaceDocsProjectExportEndpointRole.Index)
+                {
+                    builder.Metadata.Add(A.Fake<IAuthorizationRequirementData>());
+                }
+            }),
             CancellationToken.None);
         Assert.False(unsupportedRequirement.Eligible);
         Assert.Contains("authorization requirements", unsupportedRequirement.Reason, StringComparison.Ordinal);
 
-        var unavailablePolicyServices = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var unavailablePolicyServices = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             services,
             "default",
-            CreateExportEndpoints("default", allowAnonymous: false),
+            CreateExportEndpoints("default"),
             CancellationToken.None);
         Assert.False(unavailablePolicyServices.Eligible);
         Assert.Contains("could not be evaluated", unavailablePolicyServices.Reason, StringComparison.Ordinal);
@@ -101,10 +106,10 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         var openServices = new ServiceCollection();
         openServices.AddAuthorization();
         using var openServiceProvider = openServices.BuildServiceProvider();
-        var noHostPolicy = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var noHostPolicy = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             openServiceProvider,
             "default",
-            CreateExportEndpoints("default", allowAnonymous: false),
+            CreateExportEndpoints("default"),
             CancellationToken.None);
         Assert.True(noHostPolicy.Eligible);
     }
@@ -358,7 +363,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
                 ModuleAssetId,
                 Encoding.UTF8.GetBytes(ModuleSource),
                 diagnostics: [diagnostic]),
-            CreateExportEndpoints("default", allowAnonymous: true));
+            CreateExportEndpoints("default", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous));
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RunAfterApplicationStartedAsync(configuration, serviceProvider));
@@ -377,11 +382,14 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         Directory.CreateDirectory(HandoffDirectory);
         var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
         var configuration = CreateConfiguration("export", destination, "export-run");
-        var otherInstanceEndpoints = CreateExportEndpoints("private", allowAnonymous: false);
+        var otherInstanceEndpoints = CreateExportEndpoints("private");
+        var defaultEndpoints = AppSurfaceDocsProjectEndpointFixture.CreateEndpoints(
+            role => HandoffRoutePattern("default", role),
+            AppSurfaceDocsProjectEndpointFixture.AllowAnonymous);
         await using var serviceProvider = BuildDocsServices(
             configuration,
             new HandoffTestFenceProvider(ModuleAssetId, Encoding.UTF8.GetBytes(ModuleSource)),
-            [.. CreateExportEndpoints("default", allowAnonymous: true, includeInstanceMetadata: false), .. otherInstanceEndpoints],
+            [.. defaultEndpoints, .. otherInstanceEndpoints],
             restrictiveFallback: true,
             registerInHandoffRegistry: false);
 
@@ -455,7 +463,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         await using var serviceProvider = BuildDocsServices(
             configuration,
             provider,
-            CreateExportEndpoints("default", allowAnonymous: true));
+            CreateExportEndpoints("default", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous));
 
         if (accepted)
         {
@@ -499,7 +507,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         await using var serviceProvider = BuildDocsServices(
             configuration,
             new HandoffTestFenceProvider(ModuleAssetId, Encoding.UTF8.GetBytes(ModuleSource)),
-            CreateExportEndpoints("default", allowAnonymous: false),
+            CreateExportEndpoints("default"),
             restrictiveFallback: true);
 
         await RunAfterApplicationStartedAsync(configuration, serviceProvider);
@@ -551,7 +559,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
                         "The fixture supplied a warning.",
                         "Review the warning.")
                 ]),
-            CreateExportEndpoints("default", allowAnonymous: true));
+            CreateExportEndpoints("default", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous));
 
         await RunAfterApplicationStartedAsync(configuration, serviceProvider);
 
@@ -594,7 +602,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             failOnFailure);
         using var serviceProvider = BuildDocsServices(
             configuration,
-            endpoints: CreateExportEndpoints("default", allowAnonymous: true),
+            endpoints: CreateExportEndpoints("default", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous),
             harvesters: [new FailedHandoffHarvester()]);
 
         await RunAfterApplicationStartedAsync(configuration, serviceProvider);
@@ -621,7 +629,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         await using var serviceProvider = BuildDocsServices(
             configuration,
             provider,
-            CreateExportEndpoints("default", allowAnonymous: true));
+            CreateExportEndpoints("default", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous));
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RunAfterApplicationStartedAsync(configuration, serviceProvider));
@@ -645,7 +653,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
                 ModuleAssetId,
                 Encoding.UTF8.GetBytes(ModuleSource),
                 returnAsset: false),
-            CreateExportEndpoints("default", allowAnonymous: true));
+            CreateExportEndpoints("default", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous));
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RunAfterApplicationStartedAsync(configuration, serviceProvider));
@@ -676,7 +684,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
                 ModuleAssetId,
                 Encoding.UTF8.GetBytes(ModuleSource),
                 assetIdFromArguments: true),
-            CreateExportEndpoints("default", allowAnonymous: true));
+            CreateExportEndpoints("default", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous));
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RunAfterApplicationStartedAsync(configuration, serviceProvider));
@@ -890,39 +898,19 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         return routeBuilder;
     }
 
+    private static string HandoffRoutePattern(string instanceName, AppSurfaceDocsProjectExportEndpointRole role) =>
+        $"/__handoff/{instanceName}/{role}";
+
     private static IReadOnlyList<Endpoint> CreateExportEndpoints(
         string instanceName,
-        bool allowAnonymous,
-        bool includeInstanceMetadata = true,
-        bool addUnsupportedRequirementOnIndex = false)
-    {
-        return Enum.GetValues<AppSurfaceDocsProjectExportEndpointRole>()
-            .Select(role =>
+        Action<AppSurfaceDocsProjectExportEndpointRole, RouteEndpointBuilder>? configure = null) =>
+        AppSurfaceDocsProjectEndpointFixture.CreateEndpoints(
+            role => HandoffRoutePattern(instanceName, role),
+            (role, builder) =>
             {
-                var builder = new RouteEndpointBuilder(
-                    static _ => Task.CompletedTask,
-                    RoutePatternFactory.Parse($"/__handoff/{instanceName}/{role}"),
-                    order: 0);
-                builder.Metadata.Add(new AppSurfaceDocsProjectExportEndpoint(role));
-                if (includeInstanceMetadata)
-                {
-                    builder.Metadata.Add(new AppSurfaceDocsEndpointMetadata(instanceName));
-                }
-
-                if (addUnsupportedRequirementOnIndex && role == AppSurfaceDocsProjectExportEndpointRole.Index)
-                {
-                    builder.Metadata.Add(A.Fake<IAuthorizationRequirementData>());
-                }
-
-                if (allowAnonymous)
-                {
-                    builder.Metadata.Add(new AllowAnonymousAttribute());
-                }
-
-                return (Endpoint)builder.Build();
-            })
-            .ToArray();
-    }
+                AppSurfaceDocsProjectEndpointFixture.AddInstanceMetadata(instanceName, builder);
+                configure?.Invoke(role, builder);
+            });
 
     private async Task WriteMarkdownAsync(string relativePath, string markdown)
     {

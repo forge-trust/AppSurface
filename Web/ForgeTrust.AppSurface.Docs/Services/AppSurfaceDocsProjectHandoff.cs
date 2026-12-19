@@ -4,11 +4,8 @@ using System.Text.Json.Serialization;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.AspNetCore.Mvc.Controllers;
-using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -144,13 +141,11 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         }
         else
         {
-            var registeredEndpoints = _services
+            var endpoints = _services
                 .GetRequiredService<AppSurfaceDocsProjectExportEndpointRegistry>()
-                .GetEndpoints();
-            var endpoints = registeredEndpoints.Count > 0
-                ? registeredEndpoints
-                : _services.GetServices<EndpointDataSource>().SelectMany(source => source.Endpoints).ToArray();
-            var anonymous = await IsAnonymousEligibleAsync(_services, runtime.Name, endpoints, cancellationToken);
+                .GetEndpointsOrFallback(_services);
+            var anonymous = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
+                _services, runtime.Name, endpoints, cancellationToken);
             if (!anonymous.Eligible)
             {
                 document = AppSurfaceDocsProjectHandoffDocument.CreateExportFailure(
@@ -333,79 +328,6 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         }
 
         return assets;
-    }
-
-    internal static async Task<(bool Eligible, string? Reason)> IsAnonymousEligibleAsync(
-        IServiceProvider services,
-        string instanceName,
-        IEnumerable<Endpoint> endpoints,
-        CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(services);
-        ArgumentException.ThrowIfNullOrWhiteSpace(instanceName);
-        ArgumentNullException.ThrowIfNull(endpoints);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var selected = endpoints
-            .OfType<RouteEndpoint>()
-            .Where(candidate => IsSelectedInstance(candidate, instanceName))
-            .Where(candidate => candidate.Metadata.GetMetadata<ISuppressMatchingMetadata>()?.SuppressMatching != true)
-            .ToArray();
-        foreach (var role in Enum.GetValues<AppSurfaceDocsProjectExportEndpointRole>())
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var roleEndpoints = selected
-                .Where(candidate => candidate.Metadata.GetMetadata<AppSurfaceDocsProjectExportEndpoint>()?.Role == role)
-                .ToArray();
-            if (roleEndpoints.Length == 0)
-            {
-                return (false, $"The selected Docs endpoint role '{role}' could not be identified.");
-            }
-
-            foreach (var endpoint in roleEndpoints)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (endpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null)
-                {
-                    continue;
-                }
-
-                if (endpoint.Metadata.GetOrderedMetadata<IAuthorizationRequirementData>().Count > 0)
-                {
-                    return (false, $"The host's effective authorization requirements for Docs endpoint role '{role}' could not be evaluated.");
-                }
-
-                try
-                {
-                    using var requestScope = services.CreateScope();
-                    var requestServices = requestScope.ServiceProvider;
-                    var policyProvider = requestServices.GetRequiredService<IAuthorizationPolicyProvider>();
-                    var authorizeData = endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>();
-                    var endpointPolicies = endpoint.Metadata.GetOrderedMetadata<AuthorizationPolicy>();
-                    var policy = await AuthorizationPolicy.CombineAsync(policyProvider, authorizeData, endpointPolicies);
-                    policy ??= await policyProvider.GetFallbackPolicyAsync();
-                    if (policy is not null)
-                    {
-                        return (false, $"Anonymous access to the selected Docs endpoint role '{role}' is protected by a host authorization policy.");
-                    }
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    return (false, $"The host's effective authorization policy for Docs endpoint role '{role}' could not be evaluated.");
-                }
-            }
-        }
-
-        return (true, null);
-    }
-
-    private static bool IsSelectedInstance(RouteEndpoint endpoint, string instanceName)
-    {
-        var instance = endpoint.Metadata.GetMetadata<AppSurfaceDocsEndpointMetadata>();
-        return instance is null
-            ? string.Equals(instanceName, "default", StringComparison.OrdinalIgnoreCase)
-            : string.Equals(instance.Name, instanceName, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsStrictFenceFailure(AppSurfaceDocsProjectHandoffDiagnostic diagnostic)

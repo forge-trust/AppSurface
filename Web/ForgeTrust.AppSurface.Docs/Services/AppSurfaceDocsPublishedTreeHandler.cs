@@ -924,7 +924,7 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         var bootstrapEnabled = document
             .QuerySelectorAll("script[data-as-theme-preference-bootstrap]")
             .Any(script => string.Equals(
-                ToCspSha256(script.TextContent),
+                DocArchivedCspHashes.Hash(script.TextContent),
                 AppSurfaceThemePreferenceCsp.ScriptHash,
                 StringComparison.Ordinal));
         if (!bootstrapEnabled && !switchEnabled && viewerScripts.Count == 0)
@@ -934,37 +934,23 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
             return LegacyHtmlContentSecurityPolicy;
         }
 
-        var styleHashes = document
-            .QuerySelectorAll("style")
-            .Select(style => ToCspSha256(style.TextContent))
-            .Concat(
-                document.QuerySelectorAll("[style]")
-                    .Select(element => ToCspSha256(element.GetAttribute("style")!)))
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
+        var styleHashes = DocArchivedCspHashes.CollectInlineStyles(document);
 
-        var builder = new StringBuilder("sandbox allow-same-origin allow-scripts; default-src 'self'; script-src");
-        if (bootstrapEnabled) builder.Append(" '").Append(AppSurfaceThemePreferenceCsp.ScriptHash).Append('\'');
-        if (switchEnabled) builder.Append(" '").Append(DocConceptSwitchRuntime.RuntimeCspHashSource).Append('\'');
+        var builder = new StringBuilder("sandbox allow-same-origin allow-scripts; ")
+            .Append(DocArchivedCspHashes.DefaultAndScriptDirectives);
+        if (bootstrapEnabled) builder.Append(' ').Append(DocArchivedCspHashes.QuoteSource(AppSurfaceThemePreferenceCsp.ScriptHash));
+        if (switchEnabled) builder.Append(' ').Append(DocArchivedCspHashes.QuoteSource(DocConceptSwitchRuntime.RuntimeCspHashSource));
         foreach (var viewerScript in viewerScripts)
         {
-            builder.Append(" '").Append(viewerScript).Append('\'');
+            builder.Append(' ').Append(DocArchivedCspHashes.QuoteSource(viewerScript));
         }
-        builder.Append("; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'self'");
-        if (styleHashes.Length > 0)
-        {
-            builder.Append(" 'unsafe-hashes'");
-            foreach (var styleHash in styleHashes)
-            {
-                builder.Append(" '").Append(styleHash).Append('\'');
-            }
-        }
+        builder.Append(DocArchivedCspHashes.CommonRestrictions)
+            .Append(DocArchivedCspHashes.ImageAndFontDirectives)
+            .Append("; ")
+            .Append(DocArchivedCspHashes.FormatStyleDirective(styleHashes));
 
         return builder.ToString();
     }
-
-    private static string ToCspSha256(string source) =>
-        "sha256-" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(source)));
 
     private async Task<RewrittenFileReadResult> ReadRewrittenFileAsync(
         HttpContext httpContext,
@@ -1360,13 +1346,18 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
                 }
 
                 var content = refresh.GetAttribute("content");
-                var separator = content?.IndexOf(';', StringComparison.Ordinal) ?? -1;
+                if (string.IsNullOrEmpty(content))
+                {
+                    continue;
+                }
+
+                var separator = content.IndexOf(';', StringComparison.Ordinal);
                 if (separator < 0)
                 {
                     continue;
                 }
 
-                var target = content![(separator + 1)..].Trim();
+                var target = content[(separator + 1)..].Trim();
                 if (!target.StartsWith("url=", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;

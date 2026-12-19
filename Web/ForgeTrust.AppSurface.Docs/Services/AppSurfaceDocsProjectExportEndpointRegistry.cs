@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ForgeTrust.AppSurface.Docs.Services;
 
@@ -32,6 +33,14 @@ internal sealed class AppSurfaceDocsProjectExportEndpointRegistry
                 AddSource(source);
             }
         }
+    }
+
+    internal IReadOnlyList<Endpoint> GetEndpointsOrFallback(IServiceProvider services)
+    {
+        var registeredEndpoints = GetEndpoints();
+        return registeredEndpoints.Count > 0
+            ? registeredEndpoints
+            : services.GetServices<EndpointDataSource>().SelectMany(source => source.Endpoints).ToArray();
     }
 
     internal IReadOnlyList<Endpoint> GetEndpoints()

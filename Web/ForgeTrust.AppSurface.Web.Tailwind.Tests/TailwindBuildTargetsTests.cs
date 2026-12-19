@@ -1,6 +1,7 @@
 extern alias TailwindTasks;
 
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Xml.Linq;
@@ -55,12 +56,11 @@ public sealed class TailwindBuildTargetsTests : IDisposable
     }
 
     [Fact]
-    public async Task SourceTargets_LoadTheTailwindTaskFromIsolatedBuildOutputs()
+    public async Task SourceTargets_AndPackage_UseEvaluatedTaskOutputs()
     {
         SkipWhenWindows();
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var taskProject = TestPathUtils.PathUnder(
-            repository, "Web", "ForgeTrust.AppSurface.Web.Tailwind.Tasks", "ForgeTrust.AppSurface.Web.Tailwind.Tasks.csproj");
+        var tailwindProject = GetTailwindProjectPath();
         var sourceProject = TestPathUtils.PathUnder(_tempRoot, "TailwindConsumer.csproj");
         var input = TestPathUtils.PathUnder(_tempRoot, "wwwroot", "css", "app.css");
         var marker = TestPathUtils.PathUnder(_tempRoot, "tailwind-invoked.txt");
@@ -78,7 +78,14 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         var artifactsPath = TestPathUtils.PathUnder(_tempRoot, "isolated-artifacts");
         var layout = $"-property:ArtifactsPath={artifactsPath}";
         const string pivot = "-property:ArtifactsPivots=tailwind-source-proof";
-        await RunSourceTaskCommandAsync(repository, ["restore", taskProject, "--locked-mode", layout, pivot]);
+        await RunSourceTaskCommandAsync(repository, ["restore", tailwindProject, "--locked-mode", layout, pivot]);
+
+        var taskOutputDirectory = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Web.Tailwind.Tasks",
+            "tailwind-source-proof");
+        Directory.CreateDirectory(taskOutputDirectory);
+        var unrelatedAssembly = TestPathUtils.PathUnder(taskOutputDirectory, "Unrelated.dll");
+        await File.WriteAllTextAsync(unrelatedAssembly, "stale output");
+
         await RunSourceTaskCommandAsync(repository, [
             "msbuild", sourceProject, "-nologo", "-nodeReuse:false", "-target:RunTailwindBuild",
             "-property:Configuration=Release", layout, pivot]);
@@ -87,6 +94,25 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         var taskOutput = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Web.Tailwind.Tasks",
             "tailwind-source-proof", "ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll");
         Assert.True(File.Exists(taskOutput), $"The source task did not build to {taskOutput}.");
+        Assert.True(File.Exists(unrelatedAssembly), "The unrelated DLL must remain in the source output to exercise staging.");
+
+        var stageRoot = TestPathUtils.PathUnder(artifactsPath, "obj", "TailwindConsumer",
+            "appsurface-tailwind-tasks", "TailwindConsumer", "Release", "net10.0");
+        Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "CliWrap.dll")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "ForgeTrust.AppSurface.Web.Tailwind.Tasks.deps.json")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(stageRoot, "Unrelated.dll")));
+
+        var packageDirectory = TestPathUtils.PathUnder(_tempRoot, "packages");
+        await RunSourceTaskCommandAsync(repository, [
+            "pack", tailwindProject, "--no-restore", "-c", "Release", "--output", packageDirectory, layout, pivot]);
+        AssertPackageTaskFiles(packageDirectory, stageRoot);
+
+        var noBuildPackageDirectory = TestPathUtils.PathUnder(_tempRoot, "no-build-packages");
+        await RunSourceTaskCommandAsync(repository, [
+            "pack", tailwindProject, "--no-build", "-c", "Release", "--output", noBuildPackageDirectory, layout, pivot]);
+        AssertPackageTaskFiles(noBuildPackageDirectory, stageRoot);
+        Assert.True(File.Exists(unrelatedAssembly), "Packing must leave the unrelated output in place to verify its exclusion.");
 
         File.Delete(marker);
         await RunSourceTaskCommandAsync(repository, [
@@ -96,12 +122,38 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         Assert.False(File.Exists(marker), "No-build packaging must reuse Tailwind output without running the task.");
     }
 
+    private static void AssertPackageTaskFiles(string packageDirectory, string stageRoot)
+    {
+        var package = Assert.Single(Directory.GetFiles(packageDirectory, "*.nupkg"));
+        using var archive = ZipFile.OpenRead(package);
+        var taskEntries = archive.Entries
+            .Where(entry => entry.FullName.StartsWith("build/tasks/", StringComparison.Ordinal) && entry.Name.Length > 0)
+            .ToDictionary(entry => entry.FullName["build/tasks/".Length..], StringComparer.Ordinal);
+        var stagedFiles = Directory.GetFiles(stageRoot);
+        var stagedNames = stagedFiles.Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray();
+
+        Assert.Contains("ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll", stagedNames);
+        Assert.Contains("ForgeTrust.AppSurface.Web.Tailwind.Tasks.deps.json", stagedNames);
+        Assert.Contains("CliWrap.dll", stagedNames);
+        Assert.DoesNotContain("Unrelated.dll", taskEntries.Keys);
+        Assert.Equal(stagedNames, taskEntries.Keys.Order(StringComparer.Ordinal).ToArray());
+        foreach (var stagedFile in stagedFiles)
+        {
+            using var entry = taskEntries[Path.GetFileName(stagedFile)].Open();
+            using var contents = new MemoryStream();
+            entry.CopyTo(contents);
+            Assert.Equal(File.ReadAllBytes(stagedFile), contents.ToArray());
+        }
+    }
+
     private static async Task RunSourceTaskCommandAsync(string repository, string[] arguments)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var result = await Cli.Wrap("dotnet")
             .WithWorkingDirectory(repository)
             .WithArguments(arguments)
+            // Reused MSBuild nodes can keep the redirected pipes open after dotnet exits.
+            .WithEnvironmentVariables(environment => environment.Set("MSBUILDDISABLENODEREUSE", "1"))
             .WithValidation(CommandResultValidation.None)
             .ExecuteBufferedAsync(timeout.Token);
         Assert.True(result.ExitCode == 0, $"dotnet exited with {result.ExitCode}.{Environment.NewLine}{result.StandardOutput}{Environment.NewLine}{result.StandardError}");

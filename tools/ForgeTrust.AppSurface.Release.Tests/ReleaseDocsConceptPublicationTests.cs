@@ -577,7 +577,12 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         var bootstrapHash = "sha256-" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(ReadThemeBootstrapScript())));
         Assert.Equal(ReleaseDocsStaticConceptPublication.ThemeBootstrapHash, bootstrapHash);
         Assert.Equal(bootstrapHash, CspHash(bootstrap.TextContent));
-        Assert.Contains("script-src '" + DocConceptSwitchRuntime.RuntimeCspHashSource + "' '" + bootstrapHash + "'", policy, StringComparison.Ordinal);
+        Assert.Equal(
+            "default-src 'self'; script-src '" + DocConceptSwitchRuntime.RuntimeCspHashSource + "' '" + bootstrapHash
+            + "'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; style-src 'self' 'unsafe-hashes' '"
+            + CspHash("html { color: navy; }") + "' '" + CspHash("color: red")
+            + "'; img-src 'self' data:; font-src 'self'",
+            policy);
         Assert.Contains("style-src 'self' 'unsafe-hashes'", policy, StringComparison.Ordinal);
         Assert.Contains("'" + CspHash("html { color: navy; }") + "'", policy, StringComparison.Ordinal);
         Assert.Contains("'" + CspHash("color: red") + "'", policy, StringComparison.Ordinal);
@@ -589,7 +594,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
     [Fact]
     public async Task GenerateAsync_BindsOnlyArchivedFenceModulesToTheStaticCsp()
     {
-        var fixture = await CreateFixtureAsync(includePolicyMarkup: true);
+        var fixture = await CreateFixtureAsync(includeFenceMarkup: true);
         var outputRoot = TestPathUtils.PathUnder(_root, "fence-policy-serving");
         await GenerateAsync(fixture, outputRoot, 4 * 1024 * 1024, routeRoot: "/manuals/docs");
 
@@ -615,7 +620,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
     [Fact]
     public async Task GenerateAsync_BindsMountedHtmlAndPartialsToTheSamePinnedModulesAsGuides()
     {
-        var fixture = await CreateFixtureAsync(includePolicyMarkup: true);
+        var fixture = await CreateFixtureAsync(includeFenceMarkup: true);
         var sourceTree = TestPathUtils.PathUnder(fixture.VerificationRoot, "releases", "1.0.0");
         var sourceSnapshot = SnapshotFiles(fixture.VerificationRoot);
         var sourcePartial = TestPathUtils.PathUnder(sourceTree, "export", "start.partial.html");
@@ -687,7 +692,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
 
     private async Task<Fixture> CreateFixtureAsync(string? invalidInput = null, bool includeUnavailable = false,
         bool legacyRouteManifest = false, bool includePolicyMarkup = false, bool includeRecoveryPages = false,
-        bool noSelectedLocale = false, bool includeRefreshMarkup = false)
+        bool noSelectedLocale = false, bool includeRefreshMarkup = false, bool includeFenceMarkup = false)
     {
         var verificationRoot = TestPathUtils.PathUnder(_root, "verification" + (invalidInput is null ? string.Empty : "-" + invalidInput));
         Directory.CreateDirectory(verificationRoot);
@@ -696,7 +701,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         releases.Add("1.0.0", await CreateReleaseAsync(verificationRoot, "1.0.0", "guides/start", "export/start.html",
             "Start guide", includeSidecar: true, invalidSidecar: invalidInput is "sidecar" or "sidecar-schema", privateContent: false,
             invalidSidecarSchema: invalidInput == "sidecar-schema", includePolicyMarkup: includePolicyMarkup,
-            includeRefreshMarkup: includeRefreshMarkup));
+            includeRefreshMarkup: includeRefreshMarkup, includeFenceMarkup: includeFenceMarkup));
         releases.Add("2.0.0", await CreateReleaseAsync(verificationRoot, "2.0.0", "guides/quick-start", "export/quick-start.html",
             "Quick start", includeSidecar: includeRecoveryPages || noSelectedLocale, invalidSidecar: false, privateContent: false,
             legacyRouteManifest: legacyRouteManifest, includeSearchIndex: true,
@@ -751,7 +756,8 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
     private static async Task<ReleaseEntry> CreateReleaseAsync(string root, string version, string route, string artifact,
         string title, bool includeSidecar, bool invalidSidecar, bool privateContent, bool invalidSidecarSchema = false,
         bool legacyRouteManifest = false, bool includeSearchIndex = false, bool includePolicyMarkup = false,
-        bool includeRecoveryPages = false, bool noSelectedLocale = false, bool includeRefreshMarkup = false)
+        bool includeRecoveryPages = false, bool noSelectedLocale = false, bool includeRefreshMarkup = false,
+        bool includeFenceMarkup = false)
     {
         if (legacyRouteManifest) artifact = "guides/quick-start.html";
         var exactTreePath = TestPathUtils.PathUnder(root, "releases", version);
@@ -779,14 +785,14 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         var policyMarkup = includePolicyMarkup
             ? "<script data-as-theme-preference-bootstrap nonce=\"bootstrap-nonce\">" + ReadThemeBootstrapScript()
                 + "</script><style nonce=\"style-nonce\">html { color: navy; }</style>"
-                + FenceModuleMarkup
             : string.Empty;
+        var fenceMarkup = includeFenceMarkup ? FenceModuleMarkup : string.Empty;
         var html = "<!doctype html><html lang=\"en\"><head><title>" + title + "</title>"
-            + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + refreshMarkup + policyMarkup + "</head>"
+            + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + refreshMarkup + policyMarkup + fenceMarkup + "</head>"
             + "<body><main><h1" + (includePolicyMarkup ? " style=\"color: red\" nonce=\"heading-nonce\"" : string.Empty) + ">" + title
             + "</h1><p>" + htmlContent + "</p>" + legacyAssetBody + "</main></body></html>";
         await File.WriteAllTextAsync(artifactPath, html, new UTF8Encoding(false));
-        if (includePolicyMarkup)
+        if (includeFenceMarkup)
         {
             var viewer = TestPathUtils.PathUnder(exactTreePath, "docs", "_fence-assets", "likec4", "viewer.js");
             Directory.CreateDirectory(Path.GetDirectoryName(viewer)!);

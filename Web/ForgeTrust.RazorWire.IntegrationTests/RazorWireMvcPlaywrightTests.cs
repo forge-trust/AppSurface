@@ -2151,46 +2151,4 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
     {
         return string.Join(Environment.NewLine, _appLogs);
     }
-
-    private sealed class CliWrapProcessLease : IAsyncDisposable
-    {
-        private readonly CancellationTokenSource _cancellation = new();
-        private readonly CommandTask<CliCommandResult> _commandTask;
-
-        private CliWrapProcessLease(CliWrap.Command command)
-        {
-            _commandTask = command.ExecuteAsync(_cancellation.Token);
-        }
-
-        public Task<CliCommandResult> Completion => _commandTask.Task;
-
-        public bool IsCancellationRequested => _cancellation.IsCancellationRequested;
-
-        public static CliWrapProcessLease Start(CliWrap.Command command)
-        {
-            return new CliWrapProcessLease(command);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            using var cancellation = _cancellation;
-            using var commandTask = _commandTask;
-
-            await cancellation.CancelAsync();
-
-            try
-            {
-                await commandTask.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-            {
-                // CliWrap converts cancellation into process-tree termination for this test child process.
-            }
-            catch (TimeoutException)
-            {
-                // Best-effort fixture cleanup should not hide the original test failure.
-            }
-        }
-    }
-
 }

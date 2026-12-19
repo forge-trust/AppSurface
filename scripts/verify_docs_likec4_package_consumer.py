@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
+from dataclasses import asdict, dataclass
 from html.parser import HTMLParser
 import hashlib
 import json
 import pathlib
+import xml.etree.ElementTree as ET
 from urllib.parse import unquote, urlsplit
 
 
@@ -13,6 +16,67 @@ _CONSUMER_PACKAGES = (
     "ForgeTrust.AppSurface.Docs",
     "ForgeTrust.AppSurface.Docs.LikeC4",
 )
+
+
+@dataclass(frozen=True)
+class GeneratedReceipt:
+    digest: str
+    file_count: int
+    bundles: str
+
+
+@dataclass(frozen=True)
+class StaticExportReceipt:
+    document_path: str
+    document_url: str
+    mount_count: int
+    viewer_paths: str
+
+
+def validate_fixture(
+    project_path: str | pathlib.Path,
+    pilot_path: str | pathlib.Path,
+    extension_path: str | pathlib.Path,
+    icon_path: str | pathlib.Path,
+) -> None:
+    """Require the standalone packed consumer and its checked-in model inputs."""
+    project = ET.parse(project_path).getroot()
+    references = {
+        item.attrib.get("Include"): item.attrib.get("Version")
+        for item in project.findall(".//PackageReference")
+    }
+    expected = {
+        "ForgeTrust.AppSurface.Docs": "$(AppSurfacePackageVersion)",
+        "ForgeTrust.AppSurface.Docs.LikeC4": "$(AppSurfacePackageVersion)",
+    }
+    if references != expected:
+        raise SystemExit(f"The consumer must directly reference only the packed Docs packages: {references}")
+    if project.findall(".//ProjectReference"):
+        raise SystemExit("The packed consumer fixture must not contain ProjectReference items")
+    models = project.findall(".//AppSurfaceDocsLikeC4Project")
+    if len(models) != 1 or models[0].attrib != {"Include": "Architecture", "Name": "razorwire"}:
+        raise SystemExit("The consumer must configure the razorwire LikeC4 model directory")
+    pilot = pathlib.Path(pilot_path).read_text(encoding="utf-8")
+    extension = pathlib.Path(extension_path).read_text(encoding="utf-8")
+    icon = pathlib.Path(icon_path).read_text(encoding="utf-8")
+    if not pilot.strip() or "view index" not in pilot or "dynamic view sidebar" not in pilot:
+        raise SystemExit("The consumer must stage the nonempty RazorWire pilot .c4 model")
+    if not extension.strip() or ".likec4" not in str(extension_path) or "package_deployment" not in extension:
+        raise SystemExit("The consumer fixture must add a .likec4 extension with a reachable deployment view")
+    if "icon ./icons/razorwire-runtime.svg" not in extension or "<svg" not in icon:
+        raise SystemExit("The consumer .likec4 extension must resolve its checked-in local SVG icon")
+
+
+def replace_title(model_path: str | pathlib.Path, title: str) -> None:
+    """Change the one deterministic title before rebuilding the consumer."""
+    path = pathlib.Path(model_path)
+    source = path.read_text(encoding="utf-8")
+    before = "title 'Packaged consumer overview'"
+    after = f"title '{title}'"
+    if source.count(before) != 1:
+        raise SystemExit("The deterministic LikeC4 fixture title was not found before the explicit CLI rebuild")
+    with path.open("w", encoding="utf-8", newline="\n") as updated_model:
+        updated_model.write(source.replace(before, after, 1))
 
 
 def verify_restore_graph(assets_path: str | pathlib.Path, expected_version: str) -> list[str]:
@@ -78,7 +142,7 @@ def _verify_generated_root(
     expected_version: str,
     use_generation_directory: bool,
     expected_overview_title: str | None = None,
-) -> tuple[str, int, str]:
+) -> GeneratedReceipt:
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
         raise SystemExit(f"The packaged LikeC4 build did not produce a nonempty manifest at {manifest_path}")
@@ -158,7 +222,7 @@ def _verify_generated_root(
             bundles.append(relative)
     if not bundles:
         raise SystemExit(f"The LikeC4 manifest contains no nonempty JavaScript viewer bundle: {manifest_path}")
-    return digest.hexdigest(), len(files), ",".join(bundles)
+    return GeneratedReceipt(digest.hexdigest(), len(files), ",".join(bundles))
 
 
 def verify_generated_output(
@@ -166,8 +230,8 @@ def verify_generated_output(
     expected_version: str,
     published_root: str | pathlib.Path | None = None,
     expected_overview_title: str | None = None,
-) -> str:
-    """Validate a generated manifest and return its tab-delimited proof receipt."""
+) -> GeneratedReceipt:
+    """Validate a generated manifest and return its proof receipt."""
     output_path = pathlib.Path(output_root).resolve()
     published_path = pathlib.Path(published_root).resolve() if published_root is not None else None
     current = _verify_generated_root(
@@ -189,7 +253,7 @@ def verify_generated_output(
             except SystemExit as error:
                 published_errors.append(str(error))
                 continue
-            if current[0] == published[0]:
+            if current.digest == published.digest:
                 published_matches.append(published)
         if not published_matches:
             details = "; ".join(published_errors)
@@ -197,7 +261,7 @@ def verify_generated_output(
                 "The built consumer output does not contain the current LikeC4 manifest and bundles "
                 f"at the manifest-relative or generation-relative paths: {details}"
             )
-    return "\t".join((current[0], str(current[1]), current[2]))
+    return current
 
 
 class _ExportMarkup(HTMLParser):
@@ -215,8 +279,8 @@ class _ExportMarkup(HTMLParser):
             self.viewer_paths.append(source)
 
 
-def verify_static_export(export_root: str | pathlib.Path, release_prefix: str) -> str:
-    """Validate a strict static export and return its tab-delimited proof receipt."""
+def verify_static_export(export_root: str | pathlib.Path, release_prefix: str) -> StaticExportReceipt:
+    """Validate a strict static export and return its proof receipt."""
     root = pathlib.Path(export_root).resolve()
     prefix = release_prefix.rstrip("/")
     route_manifest_path = root / ".appsurface-docs-route-manifest.json"
@@ -264,7 +328,9 @@ def verify_static_export(export_root: str | pathlib.Path, release_prefix: str) -
         )
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
             raise SystemExit(f"The static viewer reference has no nonempty exported bundle: {asset_path}")
-    return f"{document_path}\t{static_document_url}\t{markup.mount_count}\t{','.join(markup.viewer_paths)}"
+    return StaticExportReceipt(
+        str(document_path), static_document_url, markup.mount_count, ",".join(markup.viewer_paths)
+    )
 
 
 def verify_cli_display_version(display_version: str, expected_candidate_version: str) -> None:
@@ -273,3 +339,158 @@ def verify_cli_display_version(display_version: str, expected_candidate_version:
         raise SystemExit(
             f"The installed candidate CLI did not report package version {expected_candidate_version}: {display_version}"
         )
+
+
+def sha512(path: str | pathlib.Path) -> str:
+    """Hash the exact candidate archive used by the proof."""
+    digest = hashlib.sha512()
+    with open(path, "rb") as package:
+        for chunk in iter(lambda: package.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def render_report(
+    *,
+    assets_path: str,
+    consumer_lock_path: str,
+    nuget_packages_directory: str,
+    npm_cache_directory: str,
+    toolchain_cache_directory: str,
+    version: str,
+    docs_path: str,
+    likec4_path: str,
+    cli_path: str,
+    cli_version_path: str,
+    normal_receipt: GeneratedReceipt,
+    explicit_receipt: GeneratedReceipt,
+    toolchain_marker: str,
+    static_receipt: StaticExportReceipt,
+) -> str:
+    """Render the retained proof using the verified receipts and candidate hashes."""
+    expected_resolved = verify_restore_graph(assets_path, version)
+    with open(cli_version_path, encoding="utf-8") as source:
+        cli_version = source.read().strip()
+    verify_cli_display_version(cli_version, version)
+    rows = [
+        "# AppSurface Docs LikeC4 packed-consumer proof",
+        "",
+        f"- Candidate version: `{version}`",
+        "- Consumer: copied standalone ASP.NET Core project with direct PackageReference entries and no AppSurface ProjectReference entries",
+        "- Restore: isolated candidate artifact feed for ForgeTrust packages plus nuget.org for third-party packages",
+        "- Restore lock: generated with `--force-evaluate` and verified with `--locked-mode`",
+        "- Model input: the consumer declares one nonempty LikeC4 model directory containing named and sequence views",
+        "- Build: `dotnet build` completed from the packed packages and copied a nonempty manifest and viewer bundle into the consumer output",
+        f"- Normal build manifest and bundle set: `{normal_receipt.digest}` with {normal_receipt.file_count} files including `{normal_receipt.bundles}`",
+        f"- Cold toolchain build: first package-only Release build populated the private cache at `{toolchain_marker}`",
+        "- Wrong-version check: the generated-manifest verifier rejected a mismatched expected integration package version",
+        "- Explicit build: the candidate CLI rebuilt the same consumer after the model title changed with npm offline mode enabled, using the prewarmed private toolchain cache",
+        f"- Explicit build manifest and bundle set: `{explicit_receipt.digest}` with {explicit_receipt.file_count} files including `{explicit_receipt.bundles}`",
+        f"- Strict static export: installed candidate CLI published the consumer with `--strict` in CDN mode under `/product/docs/releases/{version}/docs` while npm offline mode was enabled",
+        f"- Static page and viewer mounts: canonical route-manifest artifact `{static_receipt.document_url}` at `{static_receipt.document_path}` contains {static_receipt.mount_count} nonempty LikeC4 payloads and prefixed viewer scripts `{static_receipt.viewer_paths}` with nonempty exported bundles",
+        f"- CLI version output: `{cli_version}`",
+        "- Package SHA-512 receipts:",
+    ]
+    for package_id, package_path in (
+        ("ForgeTrust.AppSurface.Docs", docs_path),
+        ("ForgeTrust.AppSurface.Docs.LikeC4", likec4_path),
+        ("ForgeTrust.AppSurface.Cli", cli_path),
+    ):
+        rows.append(f"  - `{package_id}.{version}.nupkg`: `{sha512(package_path)}`")
+    rows.extend([
+        "- Resolved AppSurface packages:",
+        *[f"  - `{identity}`" for identity in expected_resolved],
+        f"- Consumer lock file: `{consumer_lock_path}`",
+        f"- Consumer assets graph: `{assets_path}`",
+        f"- Private NuGet package cache: `{nuget_packages_directory}`",
+        f"- Private npm cache: `{npm_cache_directory}`",
+        f"- Private LikeC4 toolchain cache: `{toolchain_cache_directory}`",
+        "",
+    ])
+    return "\n".join(rows)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    fixture = commands.add_parser("validate-fixture")
+    fixture.add_argument("--project-path", required=True)
+    fixture.add_argument("--pilot-path", required=True)
+    fixture.add_argument("--extension-path", required=True)
+    fixture.add_argument("--icon-path", required=True)
+
+    title = commands.add_parser("replace-title")
+    title.add_argument("--model-path", required=True)
+    title.add_argument("--title", required=True)
+
+    restore = commands.add_parser("restore")
+    restore.add_argument("--assets-path", required=True)
+    restore.add_argument("--version", required=True)
+
+    generated = commands.add_parser("generated")
+    generated.add_argument("--output-root", required=True)
+    generated.add_argument("--version", required=True)
+    generated.add_argument("--published-root")
+    generated.add_argument("--expected-overview-title")
+
+    static = commands.add_parser("static")
+    static.add_argument("--export-root", required=True)
+    static.add_argument("--release-prefix", required=True)
+
+    compare = commands.add_parser("compare")
+    compare.add_argument("--normal-receipt", required=True)
+    compare.add_argument("--explicit-receipt", required=True)
+
+    report = commands.add_parser("report")
+    for name in (
+        "assets-path", "version", "docs-path", "likec4-path", "cli-path",
+        "consumer-lock-path", "nuget-packages-directory", "npm-cache-directory", "toolchain-cache-directory",
+        "report-path", "cli-version-path", "normal-receipt", "explicit-receipt",
+        "toolchain-marker", "static-receipt",
+    ):
+        report.add_argument("--" + name, required=True)
+
+    args = parser.parse_args()
+    if args.command == "validate-fixture":
+        validate_fixture(args.project_path, args.pilot_path, args.extension_path, args.icon_path)
+    elif args.command == "replace-title":
+        replace_title(args.model_path, args.title)
+    elif args.command == "restore":
+        verify_restore_graph(args.assets_path, args.version)
+    elif args.command == "generated":
+        receipt = verify_generated_output(
+            args.output_root, args.version, args.published_root, args.expected_overview_title
+        )
+        print(json.dumps(asdict(receipt)))
+    elif args.command == "static":
+        receipt = verify_static_export(args.export_root, args.release_prefix)
+        print(json.dumps(asdict(receipt)))
+    elif args.command == "compare":
+        normal = GeneratedReceipt(**json.loads(args.normal_receipt))
+        explicit = GeneratedReceipt(**json.loads(args.explicit_receipt))
+        if normal.digest == explicit.digest:
+            raise SystemExit("The explicit CLI build did not update generated output after the consumer model changed.")
+    elif args.command == "report":
+        content = render_report(
+            assets_path=args.assets_path,
+            consumer_lock_path=args.consumer_lock_path,
+            nuget_packages_directory=args.nuget_packages_directory,
+            npm_cache_directory=args.npm_cache_directory,
+            toolchain_cache_directory=args.toolchain_cache_directory,
+            version=args.version,
+            docs_path=args.docs_path,
+            likec4_path=args.likec4_path,
+            cli_path=args.cli_path,
+            cli_version_path=args.cli_version_path,
+            normal_receipt=GeneratedReceipt(**json.loads(args.normal_receipt)),
+            explicit_receipt=GeneratedReceipt(**json.loads(args.explicit_receipt)),
+            toolchain_marker=args.toolchain_marker,
+            static_receipt=StaticExportReceipt(**json.loads(args.static_receipt)),
+        )
+        with open(args.report_path, "w", encoding="utf-8", newline="\n") as output:
+            output.write(content)
+
+
+if __name__ == "__main__":
+    main()

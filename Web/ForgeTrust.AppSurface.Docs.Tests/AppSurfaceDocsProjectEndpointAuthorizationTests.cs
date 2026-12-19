@@ -1,9 +1,7 @@
 using ForgeTrust.AppSurface.Docs.Services;
 using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
-using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
@@ -14,10 +12,10 @@ public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
     public async Task NamedExplicitAnonymousEndpointsRemainEligibleUnderFallbackPolicy()
     {
         using var services = CreateServices(withRestrictiveFallback: true);
-        var endpoints = CreateRoleEndpoints("architecture", allowAnonymous: true)
-            .Concat(CreateRoleEndpoints("private", allowAnonymous: false));
+        var endpoints = CreateRoleEndpoints("architecture", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous)
+            .Concat(CreateRoleEndpoints("private"));
 
-        var result = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var result = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             services,
             "architecture",
             endpoints,
@@ -32,17 +30,16 @@ public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
     public async Task AnyAdditionalMatchableRoleEndpointWithPolicyIsRejected(string roleName)
     {
         using var services = CreateServices(withRestrictiveFallback: false);
-        var endpoints = CreateRoleEndpoints("architecture", allowAnonymous: true).ToList();
+        var endpoints = CreateRoleEndpoints("architecture", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous).ToList();
         var routeDependentPolicy = new AuthorizationPolicyBuilder()
             .RequireAssertion(_ => true)
             .Build();
         endpoints.Add(CreateEndpoint(
             Enum.Parse<AppSurfaceDocsProjectExportEndpointRole>(roleName),
             "architecture",
-            allowAnonymous: false,
-            policy: routeDependentPolicy));
+            (_, builder) => builder.Metadata.Add(routeDependentPolicy)));
 
-        var result = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var result = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             services,
             "architecture",
             endpoints,
@@ -56,14 +53,13 @@ public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
     public async Task UnknownNamedPolicyFailsClosed()
     {
         using var services = CreateServices(withRestrictiveFallback: false);
-        var endpoints = CreateRoleEndpoints("architecture", allowAnonymous: true).ToList();
+        var endpoints = CreateRoleEndpoints("architecture", AppSurfaceDocsProjectEndpointFixture.AllowAnonymous).ToList();
         endpoints.Add(CreateEndpoint(
             AppSurfaceDocsProjectExportEndpointRole.Details,
             "architecture",
-            allowAnonymous: false,
-            authorizeData: new AuthorizeAttribute("unregistered-policy")));
+            (_, builder) => builder.Metadata.Add(new AuthorizeAttribute("unregistered-policy"))));
 
-        var result = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var result = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             services,
             "architecture",
             endpoints,
@@ -77,9 +73,9 @@ public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
     public async Task EndpointsWithoutAuthorizationMetadataArePublicWithoutFallbackPolicy()
     {
         using var services = CreateServices(withRestrictiveFallback: false);
-        var endpoints = CreateRoleEndpoints("architecture", allowAnonymous: false);
+        var endpoints = CreateRoleEndpoints("architecture");
 
-        var result = await AppSurfaceDocsProjectHandoffService.IsAnonymousEligibleAsync(
+        var result = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
             services,
             "architecture",
             endpoints,
@@ -110,37 +106,27 @@ public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
         return services.BuildServiceProvider();
     }
 
-    private static IReadOnlyList<Endpoint> CreateRoleEndpoints(string instanceName, bool allowAnonymous) =>
-        Enum.GetValues<AppSurfaceDocsProjectExportEndpointRole>()
-            .Select(role => CreateEndpoint(role, instanceName, allowAnonymous))
-            .ToArray();
+    private static IReadOnlyList<Endpoint> CreateRoleEndpoints(
+        string instanceName,
+        Action<AppSurfaceDocsProjectExportEndpointRole, RouteEndpointBuilder>? configure = null) =>
+        AppSurfaceDocsProjectEndpointFixture.CreateEndpoints(
+            role => $"/{instanceName}/{role}/{Guid.NewGuid():N}",
+            (role, builder) =>
+            {
+                AppSurfaceDocsProjectEndpointFixture.AddInstanceMetadata(instanceName, builder);
+                configure?.Invoke(role, builder);
+            });
 
     private static RouteEndpoint CreateEndpoint(
         AppSurfaceDocsProjectExportEndpointRole role,
         string instanceName,
-        bool allowAnonymous,
-        AuthorizationPolicy? policy = null,
-        IAuthorizeData? authorizeData = null)
-    {
-        var pattern = RoutePatternFactory.Parse($"/{instanceName}/{role}/{Guid.NewGuid():N}");
-        var builder = new RouteEndpointBuilder(static _ => Task.CompletedTask, pattern, order: 0);
-        builder.Metadata.Add(new AppSurfaceDocsProjectExportEndpoint(role));
-        builder.Metadata.Add(new AppSurfaceDocsEndpointMetadata(instanceName));
-        if (allowAnonymous)
-        {
-            builder.Metadata.Add(new AllowAnonymousAttribute());
-        }
-
-        if (policy is not null)
-        {
-            builder.Metadata.Add(policy);
-        }
-
-        if (authorizeData is not null)
-        {
-            builder.Metadata.Add(authorizeData);
-        }
-
-        return (RouteEndpoint)builder.Build();
-    }
+        Action<AppSurfaceDocsProjectExportEndpointRole, RouteEndpointBuilder> configure) =>
+        AppSurfaceDocsProjectEndpointFixture.CreateEndpoint(
+            role,
+            $"/{instanceName}/{role}/{Guid.NewGuid():N}",
+            (selectedRole, builder) =>
+            {
+                AppSurfaceDocsProjectEndpointFixture.AddInstanceMetadata(instanceName, builder);
+                configure(selectedRole, builder);
+            });
 }

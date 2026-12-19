@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using CliWrap;
 using Microsoft.Playwright;
 
 namespace ForgeTrust.RazorWire.IntegrationTests;
@@ -356,15 +357,10 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
     {
         private const string ListeningAddressPrefix = "Now listening on: ";
         private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(60);
-        private readonly Process _process;
+        private CliWrapProcessLease _process = null!;
         private readonly StringBuilder _output = new();
         private readonly object _outputLock = new();
         private readonly TaskCompletionSource<string> _boundBaseUrl = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        private PackagedConsumerHost(Process process)
-        {
-            _process = process;
-        }
 
         internal string BaseUrl { get; private set; } = string.Empty;
 
@@ -383,31 +379,13 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
                     applicationPath);
             }
 
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = "dotnet",
-                WorkingDirectory = root,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            startInfo.ArgumentList.Add(applicationPath);
-            startInfo.ArgumentList.Add("--urls");
-            startInfo.ArgumentList.Add("http://127.0.0.1:0");
-
-            var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-            var host = new PackagedConsumerHost(process);
-            process.OutputDataReceived += (_, eventArgs) => host.AppendOutput(eventArgs.Data);
-            process.ErrorDataReceived += (_, eventArgs) => host.AppendOutput(eventArgs.Data);
-
-            if (!process.Start())
-            {
-                throw new InvalidOperationException("The package-only consumer process could not be started.");
-            }
-
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
+            var host = new PackagedConsumerHost();
+            host._process = CliWrapProcessLease.Start(global::CliWrap.Cli.Wrap("dotnet")
+                .WithArguments(new[] { applicationPath, "--urls", "http://127.0.0.1:0" })
+                .WithWorkingDirectory(root)
+                .WithValidation(CommandResultValidation.None)
+                .WithStandardOutputPipe(PipeTarget.ToDelegate(host.AppendOutput))
+                .WithStandardErrorPipe(PipeTarget.ToDelegate(host.AppendOutput)));
 
             try
             {
@@ -416,33 +394,21 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
             }
             catch
             {
-                await host.DisposeAsync();
+                var completion = host._process.Completion;
+                try
+                {
+                    await host.DisposeAsync();
+                }
+                catch when (completion.IsFaulted)
+                {
+                    // The startup failure already includes the command fault and captured output.
+                }
+
                 throw;
             }
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            try
-            {
-                if (!_process.HasExited)
-                {
-                    try
-                    {
-                        _process.Kill(entireProcessTree: true);
-                    }
-                    catch (InvalidOperationException) when (_process.HasExited)
-                    {
-                    }
-                }
-
-                await _process.WaitForExitAsync();
-            }
-            finally
-            {
-                _process.Dispose();
-            }
-        }
+        public ValueTask DisposeAsync() => _process.DisposeAsync();
 
         private async Task WaitForDocumentAsync()
         {
@@ -451,10 +417,21 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
 
             while (stopwatch.Elapsed < StartupTimeout)
             {
-                if (_process.HasExited)
+                if (_process.Completion.IsCompleted)
                 {
+                    CliWrap.CommandResult result;
+                    try
+                    {
+                        result = await _process.Completion;
+                    }
+                    catch (Exception exception)
+                    {
+                        throw new InvalidOperationException(
+                            $"The package-only consumer process failed.{Environment.NewLine}{GetOutput()}", exception);
+                    }
+
                     throw new InvalidOperationException(
-                        $"The package-only consumer exited with code {_process.ExitCode}.{Environment.NewLine}{GetOutput()}");
+                        $"The package-only consumer exited with code {result.ExitCode}.{Environment.NewLine}{GetOutput()}");
                 }
 
                 if (_boundBaseUrl.Task.IsCompletedSuccessfully)

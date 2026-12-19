@@ -128,7 +128,13 @@ internal sealed class DocsLikeC4PackageConsumerProof
         }
     }
 
-    private static void RequireSinglePassingLikeC4BrowserTest(string browserReportPath)
+    /// <summary>Requires the retained browser TRX to contain exactly one passing test result.</summary>
+    /// <param name="browserReportPath">Path to the TRX written by the filtered LikeC4 browser test.</param>
+    /// <exception cref="PackageIndexException">
+    /// The report is missing, contains malformed XML, or has anything other than one result with a passed outcome.
+    /// Outcome comparison is case insensitive.
+    /// </exception>
+    internal static void RequireSinglePassingLikeC4BrowserTest(string browserReportPath)
     {
         if (!File.Exists(browserReportPath))
         {

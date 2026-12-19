@@ -7,14 +7,69 @@ public sealed partial class PackageArtifactValidationTests
     private const string LikeC4Project = "Web/ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj";
     private const string LikeC4Package = "ForgeTrust.AppSurface.Docs.LikeC4";
 
+    [Fact]
+    public void RequireSinglePassingLikeC4BrowserTest_RejectsMissingReport()
+    {
+        var reportPath = TestPathUtils.PathUnder(_repositoryRoot, "browser.trx");
+
+        var error = Assert.Throws<PackageIndexException>(
+            () => DocsLikeC4PackageConsumerProof.RequireSinglePassingLikeC4BrowserTest(reportPath));
+
+        Assert.Equal($"LikeC4 packed consumer Playwright proof did not write its TRX report: {reportPath}.", error.Message);
+    }
+
+    [Fact]
+    public void RequireSinglePassingLikeC4BrowserTest_RejectsMalformedReport()
+    {
+        var reportPath = TestPathUtils.PathUnder(_repositoryRoot, "browser.trx");
+        File.WriteAllText(reportPath, "<TestRun>");
+
+        var error = Assert.Throws<PackageIndexException>(
+            () => DocsLikeC4PackageConsumerProof.RequireSinglePassingLikeC4BrowserTest(reportPath));
+
+        Assert.StartsWith($"LikeC4 packed consumer Playwright proof wrote invalid TRX results at {reportPath}: ", error.Message);
+    }
+
+    [Theory]
+    [InlineData("", 0, "")]
+    [InlineData("<UnitTestResult outcome=\"NotExecuted\" />", 1, "NotExecuted")]
+    [InlineData("<UnitTestResult outcome=\"Failed\" />", 1, "Failed")]
+    [InlineData("<UnitTestResult />", 1, "unknown")]
+    [InlineData("<UnitTestResult outcome=\"Unknown\" />", 1, "Unknown")]
+    [InlineData("<UnitTestResult outcome=\"Passed\" /><UnitTestResult outcome=\"Passed\" />", 2, "Passed, Passed")]
+    public void RequireSinglePassingLikeC4BrowserTest_RejectsInvalidResults(string results, int count, string outcomes)
+    {
+        var reportPath = TestPathUtils.PathUnder(_repositoryRoot, "browser.trx");
+        File.WriteAllText(reportPath, $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>{results}</Results></TestRun>");
+
+        var error = Assert.Throws<PackageIndexException>(
+            () => DocsLikeC4PackageConsumerProof.RequireSinglePassingLikeC4BrowserTest(reportPath));
+
+        Assert.Equal(
+            $"LikeC4 packed consumer Playwright proof must report exactly one passed test and zero skipped tests. Found {count} result(s) with outcome(s): {outcomes}. TRX: {reportPath}.",
+            error.Message);
+    }
+
+    [Theory]
+    [InlineData("Passed")]
+    [InlineData("passed")]
+    [InlineData("PASSED")]
+    public void RequireSinglePassingLikeC4BrowserTest_AcceptsOnePassedResultRegardlessOfCase(string outcome)
+    {
+        var reportPath = TestPathUtils.PathUnder(_repositoryRoot, "browser.trx");
+        File.WriteAllText(
+            reportPath,
+            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results><UnitTestResult outcome=\"{outcome}\" /></Results></TestRun>");
+
+        DocsLikeC4PackageConsumerProof.RequireSinglePassingLikeC4BrowserTest(reportPath);
+    }
+
     [Theory]
     [InlineData("passed")]
     [InlineData("command-failed")]
     [InlineData("missing-report")]
     [InlineData("browser-command-failed")]
     [InlineData("browser-skipped")]
-    [InlineData("malformed-browser-report")]
-    [InlineData("missing-browser-report")]
     public async Task LikeC4PackedConsumerRunsBeforeTheManifestAndReleasesItsPrivateWorkspace(string proofOutcome)
     {
         await WriteFileAsync("packages/package-index.yml", $$"""
@@ -105,14 +160,12 @@ public sealed partial class PackageArtifactValidationTests
                     "missing-report" => "did not write its report",
                     "browser-command-failed" => "simulated LikeC4 browser proof",
                     "browser-skipped" => "zero skipped tests",
-                    "malformed-browser-report" => "wrote invalid TRX results",
-                    "missing-browser-report" => "did not write its TRX report",
                     _ => throw new InvalidOperationException($"Unknown proof outcome '{proofOutcome}'.")
                 },
                 error.Message,
                 StringComparison.Ordinal);
             Assert.False(File.Exists(request.ArtifactManifestPath));
-            if (proofOutcome is "browser-command-failed" or "browser-skipped" or "malformed-browser-report" or "missing-browser-report")
+            if (proofOutcome is "browser-command-failed" or "browser-skipped")
             {
                 var failedProof = await File.ReadAllTextAsync(reportPath);
                 Assert.Contains("Status: **failed**", failedProof, StringComparison.Ordinal);
@@ -204,19 +257,10 @@ public sealed partial class PackageArtifactValidationTests
                     throw new PackageIndexException("simulated LikeC4 browser proof failure");
                 }
 
-                if (proofOutcome == "malformed-browser-report")
-                {
-                    File.WriteAllText(
-                        TestPathUtils.PathUnder(workflow.ArtifactsOutputPath, "docs-proof.likec4.browser.trx"),
-                        "<TestRun>");
-                }
-                else if (proofOutcome != "missing-browser-report")
-                {
-                    var outcome = proofOutcome == "browser-skipped" ? "NotExecuted" : "Passed";
-                    File.WriteAllText(
-                        TestPathUtils.PathUnder(workflow.ArtifactsOutputPath, "docs-proof.likec4.browser.trx"),
-                        $"<TestRun><Results><UnitTestResult testName=\"package browser proof\" outcome=\"{outcome}\" /></Results></TestRun>");
-                }
+                var outcome = proofOutcome == "browser-skipped" ? "NotExecuted" : "Passed";
+                File.WriteAllText(
+                    TestPathUtils.PathUnder(workflow.ArtifactsOutputPath, "docs-proof.likec4.browser.trx"),
+                    $"<TestRun><Results><UnitTestResult testName=\"package browser proof\" outcome=\"{outcome}\" /></Results></TestRun>");
             }
 
             return Task.FromResult(new CommandRunResult(string.Empty, string.Empty));

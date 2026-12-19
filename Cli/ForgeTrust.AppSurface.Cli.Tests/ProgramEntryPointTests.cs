@@ -1051,11 +1051,11 @@ public sealed class ProgramEntryPointTests
             options => RegisterRunner(options, runner));
 
         Assert.Equal(0, result.ExitCode);
-        Assert.NotNull(runner.ProjectHostArgs);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
         Assert.Equal(
             new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
-            runner.ProjectHostArgs.Value.ProjectLaunch);
-        Assert.True(runner.ProjectHostArgs.Value.StrictHarvest);
+            projectHostArgs.ProjectLaunch);
+        Assert.True(projectHostArgs.StrictHarvest);
     }
 
     [Fact]
@@ -1115,11 +1115,11 @@ public sealed class ProgramEntryPointTests
             options => RegisterRunner(options, runner));
 
         Assert.Equal(0, result.ExitCode);
-        Assert.NotNull(runner.ProjectHostArgs);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
         Assert.Equal(
             new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
-            runner.ProjectHostArgs.Value.ProjectLaunch);
-        Assert.Equal(TimeSpan.FromSeconds(180), runner.ProjectHostArgs.Value.StartupTimeout);
+            projectHostArgs.ProjectLaunch);
+        Assert.Equal(TimeSpan.FromSeconds(180), projectHostArgs.StartupTimeout);
         Assert.Contains("--urls", runner.Args!);
         Assert.Contains("http://127.0.0.1:5189", runner.Args!);
         Assert.DoesNotContain("--port", runner.Args!);
@@ -1141,10 +1141,10 @@ public sealed class ProgramEntryPointTests
             options => RegisterRunner(options, runner));
 
         Assert.Equal(0, result.ExitCode);
-        Assert.NotNull(runner.ProjectHostArgs);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
         Assert.DoesNotContain("--AppSurfaceDocs:Source:RepositoryRoot", runner.Args!);
-        Assert.Equal(TimeSpan.FromSeconds(180), runner.ProjectHostArgs.Value.StartupTimeout);
-        Assert.Equal(Path.GetDirectoryName(projectPath), runner.ProjectHostArgs.Value.RepositoryRoot);
+        Assert.Equal(TimeSpan.FromSeconds(180), projectHostArgs.StartupTimeout);
+        Assert.Equal(Path.GetDirectoryName(projectPath), projectHostArgs.RepositoryRoot);
     }
 
     [Fact]
@@ -1160,8 +1160,8 @@ public sealed class ProgramEntryPointTests
             options => RegisterRunner(options, runner));
 
         Assert.Equal(0, result.ExitCode);
-        Assert.NotNull(runner.ProjectHostArgs);
-        Assert.Null(runner.ProjectHostArgs.Value.StartupTimeout);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
+        Assert.Null(projectHostArgs.StartupTimeout);
     }
 
     [Fact]
@@ -1208,11 +1208,11 @@ public sealed class ProgramEntryPointTests
             options => RegisterRunner(options, runner));
 
         Assert.Equal(0, result.ExitCode);
-        Assert.NotNull(runner.Args);
+        var exportArgs = Assert.IsType<AppSurfaceDocsExportArgs>(runner.Args);
         Assert.Equal(
             new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
-            runner.Args.Value.HostArgs.ProjectLaunch);
-        Assert.Contains(repository.Path, runner.Args.Value.HostArgs.Args);
+            exportArgs.HostArgs.ProjectLaunch);
+        Assert.Contains(repository.Path, exportArgs.HostArgs.Args);
     }
 
     [Fact]
@@ -1304,19 +1304,22 @@ public sealed class ProgramEntryPointTests
         }
     }
 
-    [Fact]
-    public async Task DocsCommand_Should_Allow_Disabling_Startup_Timeout()
+    [Theory]
+    [InlineData("0", true)]
+    [InlineData("-0", true)]
+    [InlineData("5e-324", false)]
+    public async Task DocsCommand_Should_Only_Disable_Startup_Timeout_For_Exact_Zero(string seconds, bool disabled)
     {
         using var repository = TempDirectory.Create("appsurface-docs-repo-");
         var runner = new CapturingAppSurfaceDocsHostRunner();
 
         var result = await InvokeProgramEntryPointAsync(
-            ["docs", "--repo", repository.Path, "--startup-timeout-seconds", "0"],
+            ["docs", "--repo", repository.Path, "--startup-timeout-seconds", seconds],
             options => RegisterRunner(options, runner));
 
         Assert.Equal(0, result.ExitCode);
         Assert.NotNull(runner.Args);
-        Assert.Null(runner.StartupTimeout);
+        Assert.Equal(disabled ? (TimeSpan?)null : TimeSpan.Zero, runner.StartupTimeout);
     }
 
     [Fact]
