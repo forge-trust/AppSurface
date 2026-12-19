@@ -6,9 +6,9 @@ This dashboard is a maintainer review surface for package-index evidence. It is 
 
 ## Summary
 
-- Packages: 68
-- Evidence status: manifest evidence complete: 44; transitive package evidence complete: 7; proof-host evidence complete: 2; public preview held from publishing: 3; excluded by publish decision: 12
-- Product families: AppSurface: 45; Forge Trust: 2; Internal support: 18; RazorWire: 3
+- Packages: 71
+- Evidence status: manifest evidence complete: 45; transitive package evidence complete: 7; proof-host evidence complete: 3; public preview held from publishing: 3; excluded by publish decision: 13
+- Product families: AppSurface: 46; Forge Trust: 3; Internal support: 19; RazorWire: 3
 
 ## Package evidence matrix
 
@@ -72,6 +72,9 @@ This dashboard is a maintainer review surface for package-index evidence. It is 
 | AppSurface | `ForgeTrust.AppSurface.Cli` | public | publish | manifest evidence complete | None | None | None | [AppSurface CLI README](../Cli/ForgeTrust.AppSurface.Cli/README.md) | [notes](../releases/current.md) |
 | Internal support | `ForgeTrust.AppSurface.ReleaseContracts` | support | support publish | transitive package evidence complete | None | None | None | Not applicable | [notes](../releases/unreleased.md) |
 | Forge Trust | `ForgeTrust.AppSurface.Docs` | proof host | support publish | proof-host evidence complete | None | None | `ForgeTrust.AppSurface.Auth`<br />`ForgeTrust.AppSurface.Caching`<br />`ForgeTrust.AppSurface.Config`<br />`ForgeTrust.AppSurface.Intelligence`<br />`ForgeTrust.AppSurface.ReleaseContracts`<br />`ForgeTrust.AppSurface.Theming`<br />`ForgeTrust.AppSurface.Web`<br />`ForgeTrust.AppSurface.Web.Tailwind`<br />`ForgeTrust.RazorWire` | [AppSurface Docs README](../Web/ForgeTrust.AppSurface.Docs/README.md) | [notes](../releases/unreleased.md) |
+| AppSurface | `ForgeTrust.AppSurface.Docs.LikeC4` | public | publish | manifest evidence complete | None | `ForgeTrust.AppSurface.Docs` | `ForgeTrust.AppSurface.Docs` | [README](../Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md) | [notes](../releases/current.md) |
+| Internal support | `ForgeTrust.AppSurface.Docs.LikeC4.Tasks` | excluded | do not publish | excluded by publish decision | None | None | None | Not applicable | [notes](../releases/unreleased.md) |
+| Forge Trust | `ForgeTrust.AppSurface.Docs.RepositoryHost` | proof host | do not publish | proof-host evidence complete | None | None | None | [README](../Web/ForgeTrust.AppSurface.Docs.RepositoryHost/README.md) | [notes](../releases/unreleased.md) |
 | Forge Trust | `ForgeTrust.AppSurface.Docs.Standalone` | proof host | do not publish | proof-host evidence complete | None | None | None | [Standalone host README](../Web/ForgeTrust.AppSurface.Docs.Standalone/README.md) | [notes](../releases/unreleased.md) |
 | Internal support | `ForgeTrust.AppSurface.Docs.ConsumerFixture` | excluded | do not publish | excluded by publish decision | None | None | None | Not applicable | [notes](../releases/unreleased.md) |
 | Internal support | `PostgreSqlPreflightConsumer` | excluded | do not publish | excluded by publish decision | None | None | None | Not applicable | [notes](../releases/unreleased.md) |

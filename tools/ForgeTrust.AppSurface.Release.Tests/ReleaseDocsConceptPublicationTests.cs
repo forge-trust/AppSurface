@@ -387,6 +387,33 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             && file.GetProperty("path").GetString() == "docs/v/2.0.0/guides/quick-start.html");
     }
 
+    [Fact]
+    public async Task GenerateAsync_RebasesQuotedAndUnquotedRefreshUrlsAtTheConfiguredMount()
+    {
+        var fixture = await CreateFixtureAsync(legacyRouteManifest: true, includeRefreshMarkup: true);
+        var outputRoot = TestPathUtils.PathUnder(_root, "refresh-serving");
+
+        await GenerateAsync(fixture, outputRoot, 4 * 1024 * 1024, routeRoot: "/manual/docs");
+
+        foreach (var (version, artifact, mount) in new[]
+        {
+            ("1.0.0", "export/start.html", "/manual/docs/v/1.0.0/docs"),
+            ("2.0.0", "guides/quick-start.html", "/manual/docs/v/2.0.0")
+        })
+        {
+            var path = TestPathUtils.PathUnder(outputRoot, "manual", "docs", "v", version, artifact.Replace('/', Path.DirectorySeparatorChar));
+            var document = new HtmlParser().ParseDocument(await File.ReadAllTextAsync(path));
+            string? Content(string name) => document.QuerySelector($"meta[data-refresh='{name}']")?.GetAttribute("content");
+
+            Assert.Equal($"0; URL=\"{mount}/guides/start.html?view=full&lang=en#part\"", Content("double"));
+            Assert.Equal($"1; url='{mount}/guides/start.html'", Content("single"));
+            Assert.Equal($"2; url={mount}/guides/start.html", Content("unquoted"));
+            Assert.Equal("3; url=\"https://example.com/docs/start\"", Content("external"));
+            Assert.Equal("4; url='//cdn.example.com/docs/start'", Content("protocol"));
+            Assert.Equal("5; url=relative.html", Content("relative"));
+        }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(33554433)]
@@ -550,13 +577,109 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         var bootstrapHash = "sha256-" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(ReadThemeBootstrapScript())));
         Assert.Equal(ReleaseDocsStaticConceptPublication.ThemeBootstrapHash, bootstrapHash);
         Assert.Equal(bootstrapHash, CspHash(bootstrap.TextContent));
-        Assert.Contains("script-src '" + DocConceptSwitchRuntime.RuntimeCspHashSource + "' '" + bootstrapHash + "'", policy, StringComparison.Ordinal);
+        Assert.Equal(
+            "default-src 'self'; script-src '" + DocConceptSwitchRuntime.RuntimeCspHashSource + "' '" + bootstrapHash
+            + "'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; style-src 'self' 'unsafe-hashes' '"
+            + CspHash("html { color: navy; }") + "' '" + CspHash("color: red")
+            + "'; img-src 'self' data:; font-src 'self'",
+            policy);
         Assert.Contains("style-src 'self' 'unsafe-hashes'", policy, StringComparison.Ordinal);
         Assert.Contains("'" + CspHash("html { color: navy; }") + "'", policy, StringComparison.Ordinal);
         Assert.Contains("'" + CspHash("color: red") + "'", policy, StringComparison.Ordinal);
         Assert.Null(document.QuerySelector("style")?.GetAttribute("nonce"));
         Assert.Null(document.QuerySelector("h1")?.GetAttribute("nonce"));
     }
+
+
+    [Fact]
+    public async Task GenerateAsync_BindsOnlyArchivedFenceModulesToTheStaticCsp()
+    {
+        var fixture = await CreateFixtureAsync(includeFenceMarkup: true);
+        var outputRoot = TestPathUtils.PathUnder(_root, "fence-policy-serving");
+        await GenerateAsync(fixture, outputRoot, 4 * 1024 * 1024, routeRoot: "/manuals/docs");
+
+        var guidePath = TestPathUtils.PathUnder(
+            outputRoot, "manuals", "docs", "v", "1.0.0", "export", "start.html");
+        var document = new HtmlParser().ParseDocument(await File.ReadAllTextAsync(guidePath));
+        var policy = document.Head!.FirstElementChild!.GetAttribute("content")!;
+        var module = document.QuerySelector("script[data-appsurfacedocs-fence-asset=viewer]");
+        var unlisted = document.QuerySelector("script[data-appsurfacedocs-fence-asset=unlisted]");
+        var integrity = CspHash(FenceViewer);
+
+        Assert.Equal("/manuals/docs/v/1.0.0/docs/_fence-assets/likec4/viewer.js", module?.GetAttribute("src"));
+        Assert.Equal(integrity, module?.GetAttribute("integrity"));
+        Assert.NotNull(unlisted);
+        Assert.Null(unlisted.GetAttribute("integrity"));
+        Assert.Contains("'" + integrity + "'", policy, StringComparison.Ordinal);
+        Assert.Contains("connect-src 'none'", policy, StringComparison.Ordinal);
+        Assert.DoesNotContain("unsafe-inline", policy, StringComparison.Ordinal);
+        Assert.Equal(FenceViewer, await File.ReadAllTextAsync(TestPathUtils.PathUnder(
+            outputRoot, "manuals", "docs", "v", "1.0.0", "docs", "_fence-assets", "likec4", "viewer.js")));
+    }
+
+    [Fact]
+    public async Task GenerateAsync_BindsMountedHtmlAndPartialsToTheSamePinnedModulesAsGuides()
+    {
+        var fixture = await CreateFixtureAsync(includeFenceMarkup: true);
+        var sourceTree = TestPathUtils.PathUnder(fixture.VerificationRoot, "releases", "1.0.0");
+        var sourceSnapshot = SnapshotFiles(fixture.VerificationRoot);
+        var sourcePartial = TestPathUtils.PathUnder(sourceTree, "export", "start.partial.html");
+        var sourceViewer = TestPathUtils.PathUnder(sourceTree, "docs", "_fence-assets", "likec4", "viewer.js");
+        var viewerBytes = await File.ReadAllBytesAsync(sourceViewer);
+        var integrity = "sha256-" + Convert.ToBase64String(SHA256.HashData(viewerBytes));
+        var partialBytes = await File.ReadAllBytesAsync(sourcePartial);
+        var manifestBytes = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(sourceTree, ReleaseManifestName));
+        Assert.Equal(fixture.Releases["1.0.0"].Pin, Sha256(manifestBytes));
+        using (var manifest = JsonDocument.Parse(manifestBytes))
+        {
+            var files = manifest.RootElement.GetProperty("files").EnumerateArray().ToArray();
+            var partialPin = files.Single(file => file.GetProperty("path").GetString() == "export/start.partial.html");
+            var viewerPin = files.Single(file => file.GetProperty("path").GetString() == "docs/_fence-assets/likec4/viewer.js");
+            Assert.Equal(Sha256(partialBytes), partialPin.GetProperty("sha256").GetString());
+            Assert.Equal(Sha256(viewerBytes), viewerPin.GetProperty("sha256").GetString());
+        }
+
+        var outputRoot = TestPathUtils.PathUnder(_root, "fence-partial-serving");
+        var result = await GenerateAsync(fixture, outputRoot, 4 * 1024 * 1024, routeRoot: "/manuals/docs");
+        var mount = TestPathUtils.PathUnder(outputRoot, "manuals", "docs", "v", "1.0.0");
+        using var inventory = JsonDocument.Parse(await File.ReadAllBytesAsync(result.InventoryPath));
+        var records = inventory.RootElement.GetProperty("files").EnumerateArray().ToArray();
+        foreach (var (filename, kind) in new[]
+        {
+            ("start.html", "guide"),
+            ("landing.html", "mounted-html"),
+            ("start.partial.html", "mounted-html")
+        })
+        {
+            var path = TestPathUtils.PathUnder(mount, "export", filename);
+            var bytes = await File.ReadAllBytesAsync(path);
+            var document = new HtmlParser().ParseDocument(Encoding.UTF8.GetString(bytes));
+            var viewer = document.QuerySelector("script[data-appsurfacedocs-fence-asset=viewer]");
+            var unlisted = document.QuerySelector("script[data-appsurfacedocs-fence-asset=unlisted]");
+            Assert.NotNull(viewer);
+            Assert.NotNull(unlisted);
+            Assert.Equal("/manuals/docs/v/1.0.0/docs/_fence-assets/likec4/viewer.js", viewer.GetAttribute("src"));
+            Assert.Equal(integrity, viewer.GetAttribute("integrity"));
+            Assert.Equal("/manuals/docs/v/1.0.0/docs/_fence-assets/likec4/unlisted.js", unlisted.GetAttribute("src"));
+            Assert.Null(unlisted.GetAttribute("integrity"));
+            var relative = Path.GetRelativePath(outputRoot, path).Replace(Path.DirectorySeparatorChar, '/');
+            var record = records.Single(file => file.GetProperty("path").GetString() == relative);
+            Assert.Equal(kind, record.GetProperty("kind").GetString());
+            Assert.Equal(bytes.LongLength, record.GetProperty("length").GetInt64());
+            Assert.Equal(Sha256(bytes), record.GetProperty("sha256").GetString());
+        }
+
+        Assert.Equal(viewerBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(
+            mount, "docs", "_fence-assets", "likec4", "viewer.js")));
+        Assert.Equal(partialBytes, await File.ReadAllBytesAsync(sourcePartial));
+        Assert.Equal(sourceSnapshot, SnapshotFiles(fixture.VerificationRoot));
+    }
+
+    private const string FenceViewer = "export const archive = '1.0.0';";
+    private const string FenceModuleMarkup = """
+        <script type="module" src="/docs/_fence-assets/likec4/viewer.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="viewer"></script>
+        <script type="module" src="/docs/_fence-assets/likec4/unlisted.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="unlisted"></script>
+        """;
 
     public void Dispose()
     {
@@ -569,19 +692,20 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
 
     private async Task<Fixture> CreateFixtureAsync(string? invalidInput = null, bool includeUnavailable = false,
         bool legacyRouteManifest = false, bool includePolicyMarkup = false, bool includeRecoveryPages = false,
-        bool noSelectedLocale = false)
+        bool noSelectedLocale = false, bool includeRefreshMarkup = false, bool includeFenceMarkup = false)
     {
-        var verificationRoot = Path.Combine(_root, "verification" + (invalidInput is null ? string.Empty : "-" + invalidInput));
+        var verificationRoot = TestPathUtils.PathUnder(_root, "verification" + (invalidInput is null ? string.Empty : "-" + invalidInput));
         Directory.CreateDirectory(verificationRoot);
-        Directory.CreateDirectory(Path.Combine(verificationRoot, "bridges"));
+        Directory.CreateDirectory(TestPathUtils.PathUnder(verificationRoot, "bridges"));
         var releases = new Dictionary<string, ReleaseEntry>(StringComparer.Ordinal);
         releases.Add("1.0.0", await CreateReleaseAsync(verificationRoot, "1.0.0", "guides/start", "export/start.html",
             "Start guide", includeSidecar: true, invalidSidecar: invalidInput is "sidecar" or "sidecar-schema", privateContent: false,
-            invalidSidecarSchema: invalidInput == "sidecar-schema", includePolicyMarkup: includePolicyMarkup));
+            invalidSidecarSchema: invalidInput == "sidecar-schema", includePolicyMarkup: includePolicyMarkup,
+            includeRefreshMarkup: includeRefreshMarkup, includeFenceMarkup: includeFenceMarkup));
         releases.Add("2.0.0", await CreateReleaseAsync(verificationRoot, "2.0.0", "guides/quick-start", "export/quick-start.html",
             "Quick start", includeSidecar: includeRecoveryPages || noSelectedLocale, invalidSidecar: false, privateContent: false,
             legacyRouteManifest: legacyRouteManifest, includeSearchIndex: true,
-            includeRecoveryPages: includeRecoveryPages, noSelectedLocale: noSelectedLocale));
+            includeRecoveryPages: includeRecoveryPages, noSelectedLocale: noSelectedLocale, includeRefreshMarkup: includeRefreshMarkup));
         releases.Add("9.0.0", await CreateReleaseAsync(verificationRoot, "9.0.0", "secret", "export/secret.html",
             "Private release", includeSidecar: false, invalidSidecar: false, privateContent: true));
 
@@ -603,7 +727,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                     }
                 }
             }, WebJson);
-        var mapPath = Path.Combine(verificationRoot, "bridges", "concepts.json");
+        var mapPath = TestPathUtils.PathUnder(verificationRoot, "bridges", "concepts.json");
         if (!noSelectedLocale) await File.WriteAllBytesAsync(mapPath, mapBytes);
         var mapPin = invalidInput == "bridge-digest" ? new string('0', 64) : Sha256(mapBytes);
 
@@ -625,23 +749,35 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                 CatalogRelease(new ReleaseEntry("3.0.0", "releases/3.0.0", new string('3', 64)), "Public", null, null), WebJson));
             catalog = JsonSerializer.SerializeToUtf8Bytes(catalogNode, WebJson);
         }
-        await File.WriteAllBytesAsync(Path.Combine(verificationRoot, "versions.json"), catalog);
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(verificationRoot, "versions.json"), catalog);
         return new Fixture(verificationRoot, releases);
     }
 
     private static async Task<ReleaseEntry> CreateReleaseAsync(string root, string version, string route, string artifact,
         string title, bool includeSidecar, bool invalidSidecar, bool privateContent, bool invalidSidecarSchema = false,
         bool legacyRouteManifest = false, bool includeSearchIndex = false, bool includePolicyMarkup = false,
-        bool includeRecoveryPages = false, bool noSelectedLocale = false)
+        bool includeRecoveryPages = false, bool noSelectedLocale = false, bool includeRefreshMarkup = false,
+        bool includeFenceMarkup = false)
     {
         if (legacyRouteManifest) artifact = "guides/quick-start.html";
-        var exactTreePath = Path.Combine(root, "releases", version);
-        Directory.CreateDirectory(Path.Combine(exactTreePath, Path.GetDirectoryName(artifact)!));
+        var exactTreePath = TestPathUtils.PathUnder(root, "releases", version);
+        var artifactPath = TestPathUtils.PathUnder(exactTreePath, artifact);
+        Directory.CreateDirectory(Path.GetDirectoryName(artifactPath)!);
         var htmlContent = privateContent
             ? "private-release-content"
             : "Readable exact-version guide with a UTF-8 detail: café.";
         var legacyAssets = legacyRouteManifest
             ? "<link rel=\"stylesheet\" href=\"/docs/theme.css\"><meta http-equiv=\"refresh\" content=\"0; url=/docs/guides/quick-start.html\">"
+            : string.Empty;
+        var refreshMarkup = includeRefreshMarkup
+            ? """
+              <meta data-refresh="double" http-equiv="refresh" content="0; URL=&quot;/docs/guides/start.html?view=full&amp;lang=en#part&quot;">
+              <meta data-refresh="single" http-equiv="refresh" content="1; url='/docs/guides/start.html'">
+              <meta data-refresh="unquoted" http-equiv="refresh" content="2; url=/docs/guides/start.html">
+              <meta data-refresh="external" http-equiv="refresh" content="3; url=&quot;https://example.com/docs/start&quot;">
+              <meta data-refresh="protocol" http-equiv="refresh" content="4; url='//cdn.example.com/docs/start'">
+              <meta data-refresh="relative" http-equiv="refresh" content="5; url=relative.html">
+              """
             : string.Empty;
         var legacyAssetBody = legacyRouteManifest
             ? "<img src=\"/docs/images/logo.svg\"><form action=\"/docs/guides/quick-start.html\"><button>Continue</button></form>"
@@ -650,24 +786,38 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             ? "<script data-as-theme-preference-bootstrap nonce=\"bootstrap-nonce\">" + ReadThemeBootstrapScript()
                 + "</script><style nonce=\"style-nonce\">html { color: navy; }</style>"
             : string.Empty;
+        var fenceMarkup = includeFenceMarkup ? FenceModuleMarkup : string.Empty;
         var html = "<!doctype html><html lang=\"en\"><head><title>" + title + "</title>"
-            + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + policyMarkup + "</head>"
+            + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + refreshMarkup + policyMarkup + fenceMarkup + "</head>"
             + "<body><main><h1" + (includePolicyMarkup ? " style=\"color: red\" nonce=\"heading-nonce\"" : string.Empty) + ">" + title
             + "</h1><p>" + htmlContent + "</p>" + legacyAssetBody + "</main></body></html>";
-        await File.WriteAllTextAsync(Path.Combine(exactTreePath, artifact), html, new UTF8Encoding(false));
+        await File.WriteAllTextAsync(artifactPath, html, new UTF8Encoding(false));
+        if (includeFenceMarkup)
+        {
+            var viewer = TestPathUtils.PathUnder(exactTreePath, "docs", "_fence-assets", "likec4", "viewer.js");
+            Directory.CreateDirectory(Path.GetDirectoryName(viewer)!);
+            await File.WriteAllTextAsync(viewer, FenceViewer, new UTF8Encoding(false));
+            var partial = TestPathUtils.PathUnder(exactTreePath, "export", "start.partial.html");
+            var landing = TestPathUtils.PathUnder(exactTreePath, "export", "landing.html");
+            Directory.CreateDirectory(Path.GetDirectoryName(partial)!);
+            await File.WriteAllTextAsync(partial, "<main><h1>Start</h1>" + FenceModuleMarkup + "</main>", new UTF8Encoding(false));
+            await File.WriteAllTextAsync(landing, "<html><head><title>Landing</title>" + FenceModuleMarkup
+                + "</head><body><h1>Landing</h1></body></html>", new UTF8Encoding(false));
+        }
+
         if (legacyRouteManifest)
         {
-            await File.WriteAllTextAsync(Path.Combine(exactTreePath, "theme.css"), "main { color: black; }");
-            var imagePath = Path.Combine(exactTreePath, "images", "logo.svg");
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "theme.css"), "main { color: black; }");
+            var imagePath = TestPathUtils.PathUnder(exactTreePath, "images", "logo.svg");
             Directory.CreateDirectory(Path.GetDirectoryName(imagePath)!);
             await File.WriteAllTextAsync(imagePath, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>");
         }
         if (includeSearchIndex)
         {
             var searchIndex = """{"documents":[{"path":"/docs/guides/quick-start.html","canonical":"/docs/guides/quick-start.html"},{"path":"/other/path","nested":[{"path":"/docs/assets/related.html"},{"path":"relative/path"}]},{"path":7}]}""";
-            await File.WriteAllTextAsync(Path.Combine(exactTreePath, "search-index.json"), searchIndex, new UTF8Encoding(false));
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "search-index.json"), searchIndex, new UTF8Encoding(false));
             var searchPage = "<!doctype html><html><head><title>Search</title></head><body><h1>Search</h1></body></html>";
-            await File.WriteAllTextAsync(Path.Combine(exactTreePath, "search.html"), searchPage, new UTF8Encoding(false));
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "search.html"), searchPage, new UTF8Encoding(false));
         }
         if (includeRecoveryPages)
         {
@@ -677,7 +827,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                 ("export/guides/section.html", "<html><head><title>Section</title></head><body><h1>Section</h1></body></html>")
             })
             {
-                var path = Path.Combine(exactTreePath, extraArtifact.Replace('/', Path.DirectorySeparatorChar));
+                var path = TestPathUtils.PathUnder(exactTreePath, extraArtifact.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 await File.WriteAllTextAsync(path, content, new UTF8Encoding(false));
             }
@@ -714,7 +864,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                         RouteEntry(route, artifact)
                     }
             }, WebJson);
-        await File.WriteAllBytesAsync(Path.Combine(exactTreePath, RouteManifestName), routeManifest);
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(exactTreePath, RouteManifestName), routeManifest);
 
         if (includeSidecar)
         {
@@ -737,7 +887,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                             ? new object[] { new { canonicalRoutePath = route, locale = "fr", conceptId = (string?)null, title, anchorIds = new[] { "overview" }, sectionLanding = false } }
                             : new object[] { new { canonicalRoutePath = route, locale = "en", conceptId = (string?)"setup", title, anchorIds = new[] { "overview" }, sectionLanding = false } }
                 }, WebJson);
-            await File.WriteAllBytesAsync(Path.Combine(exactTreePath, ConceptIndexName), sidecar);
+            await File.WriteAllBytesAsync(TestPathUtils.PathUnder(exactTreePath, ConceptIndexName), sidecar);
         }
 
         var files = Directory.EnumerateFiles(exactTreePath, "*", SearchOption.AllDirectories)
@@ -760,7 +910,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             schema = "appsurface-docs-release-manifest-v1",
             files
         }, WebJson);
-        await File.WriteAllBytesAsync(Path.Combine(exactTreePath, ReleaseManifestName), releaseManifest);
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(exactTreePath, ReleaseManifestName), releaseManifest);
         return new ReleaseEntry(version, $"releases/{version}", Sha256(releaseManifest));
     }
 

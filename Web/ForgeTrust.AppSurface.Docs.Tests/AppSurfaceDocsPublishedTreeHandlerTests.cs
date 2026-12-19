@@ -495,6 +495,104 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
         Assert.Contains("<p>canonical</p>", body, StringComparison.Ordinal);
     }
 
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TryHandleAsync_ShouldBindFenceModuleToTheVerifiedMount(bool includeModule)
+    {
+        const string module = "export const archive = '1.2.3';";
+        const string mount = "/docs/v/1.2.3";
+        const string source = "/docs/_fence-assets/likec4/viewer.js";
+        const string css = ".guide { color: red; }";
+        var tree = CreatePublishedTree("fence-archive-csp");
+        var file = TestPathUtils.PathUnder(tree, "guide.html");
+        await File.WriteAllTextAsync(file,
+            $"""
+            <!DOCTYPE html><html><head>
+            <SCRIPT DATA-APPSURFACEDOCS-FENCE-ASSET=viewer TYPE=module SRC="{source}" DATA-APPSURFACEDOCS-FENCE-PROVIDER=likec4></SCRIPT>
+            <script type="module" src="/docs/_fence-assets/likec4/unlisted.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="unlisted"></script>
+            <style>{css}</style>
+            </head><body><h1 class="guide" style="color: red">Guide</h1></body></html>
+            """);
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(tree, ".appsurface-docs-route-manifest.json"),
+            """
+            {"schema":"appsurface-docs-route-manifest-v1","htmlUrlBase":"export-root","entries":[
+              {"sourcePath":"Guide.md","canonicalRoutePath":"guide","canonicalArtifactPath":"guide.html","recoveryAliases":[],"declaredAliases":[]}
+            ]}
+            """);
+        var moduleFile = TestPathUtils.PathUnder(tree, "docs", "_fence-assets", "likec4", "viewer.js");
+        if (includeModule)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(moduleFile)!);
+            await File.WriteAllTextAsync(moduleFile, module);
+        }
+
+        var handler = CreateHandler([CreateVerifiedMount(tree, mount)]);
+        var request = CreateContext(HttpMethods.Get, mount + "/guide.html");
+        request.Request.PathBase = "/product";
+
+        Assert.True(await handler.TryHandleAsync(request));
+
+        var body = ReadBody(request);
+        var csp = request.Response.Headers.ContentSecurityPolicy.ToString();
+        Assert.Contains("/product" + mount + source, body, StringComparison.Ordinal);
+        Assert.Contains("connect-src 'none'", csp, StringComparison.Ordinal);
+        if (includeModule)
+        {
+            var integrity = ToCspSha256(module);
+            Assert.Contains($"integrity=\"{integrity}\"", body, StringComparison.Ordinal);
+            Assert.Contains($"script-src '{integrity}'", csp, StringComparison.Ordinal);
+            Assert.Contains(ToCspSha256(".guide { color: red; }"), csp, StringComparison.Ordinal);
+            Assert.Contains(ToCspSha256("color: red"), csp, StringComparison.Ordinal);
+            Assert.DoesNotContain("unsafe-inline", csp, StringComparison.Ordinal);
+            var assetRequest = CreateContext(HttpMethods.Get, mount + source);
+            assetRequest.Request.PathBase = "/product";
+            Assert.True(await handler.TryHandleAsync(assetRequest));
+            Assert.Equal(module, ReadBody(assetRequest));
+
+            await File.WriteAllTextAsync(moduleFile, module.Replace("1.2.3", "9.9.9", StringComparison.Ordinal));
+            var tamperedRequest = CreateContext(HttpMethods.Get, mount + source);
+            Assert.False(await handler.TryHandleAsync(tamperedRequest));
+
+            await File.WriteAllTextAsync(file, "<html>tampered</html>");
+            var tamperedHtmlRequest = CreateContext(HttpMethods.Get, mount + "/guide.html");
+            Assert.True(await handler.TryHandleAsync(tamperedHtmlRequest));
+            Assert.Equal(StatusCodes.Status404NotFound, tamperedHtmlRequest.Response.StatusCode);
+            Assert.Empty(ReadBody(tamperedHtmlRequest));
+        }
+        else
+        {
+            Assert.Contains("script-src 'none'", csp, StringComparison.Ordinal);
+            Assert.DoesNotContain("integrity=", body, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task TryHandleAsync_ShouldKeepLegacyPolicyForFenceMarkersInAnOlderArchive()
+    {
+        var tree = CreatePublishedTree("legacy-fence-markers");
+        var file = TestPathUtils.PathUnder(tree, "guide.html");
+        await File.WriteAllTextAsync(file,
+            """
+            <!DOCTYPE html><html><head>
+            <script type="module" src="/docs/_fence-assets/likec4/viewer.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="viewer"></script>
+            </head><body>Guide</body></html>
+            """);
+        var moduleFile = TestPathUtils.PathUnder(tree, "docs", "_fence-assets", "likec4", "viewer.js");
+        Directory.CreateDirectory(Path.GetDirectoryName(moduleFile)!);
+        await File.WriteAllTextAsync(moduleFile, "export const archive = '1.2.3';");
+        var handler = CreateHandler([CreateVerifiedMount(tree, "/docs/v/1.2.3")]);
+        var request = CreateContext(HttpMethods.Get, "/docs/v/1.2.3/guide.html");
+
+        Assert.True(await handler.TryHandleAsync(request));
+
+        Assert.DoesNotContain("integrity=", ReadBody(request), StringComparison.Ordinal);
+        var csp = request.Response.Headers.ContentSecurityPolicy.ToString();
+        Assert.Contains("script-src 'none'", csp, StringComparison.Ordinal);
+        Assert.DoesNotContain("allow-scripts", csp, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task TryHandleAsync_ShouldKeepLegacyScriptPolicyForAnUnverifiedPreferenceBootstrap()
     {
@@ -551,8 +649,11 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
 
         var csp = request.Response.Headers["Content-Security-Policy"].ToString();
         Assert.Contains("sandbox allow-same-origin allow-scripts", csp, StringComparison.Ordinal);
-        Assert.Contains($"script-src '{AppSurfaceThemePreferenceCsp.ScriptHash}'", csp, StringComparison.Ordinal);
-        Assert.DoesNotContain("unsafe-hashes", csp, StringComparison.Ordinal);
+        Assert.Equal(
+            "sandbox allow-same-origin allow-scripts; default-src 'self'; script-src '"
+            + AppSurfaceThemePreferenceCsp.ScriptHash
+            + "'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'self'",
+            csp);
     }
 
     [Fact]

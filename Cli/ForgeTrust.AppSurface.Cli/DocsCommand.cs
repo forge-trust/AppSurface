@@ -562,7 +562,7 @@ internal sealed partial class DocsVerifyHealthCommand : AppSurfaceDocsRepository
         var forwardedArgs = hostArgs.Args.ToList();
         forwardedArgs.Add("--AppSurfaceDocs:Harvest:StartupMode");
         forwardedArgs.Add(nameof(AppSurfaceDocsHarvestStartupMode.Disabled));
-        forwardedArgs.Add("--AppSurfaceDocs:Harvest:FailOnFailure");
+        forwardedArgs.Add(StrictHarvestHostOption);
         forwardedArgs.Add("false");
         forwardedArgs.Add("--AppSurfaceDocs:Harvest:Health:ExposeRoutes");
         forwardedArgs.Add(nameof(AppSurfaceDocsHarvestHealthExposure.Always));
@@ -752,7 +752,14 @@ internal abstract class AppSurfaceDocsPreviewCommand : AppSurfaceDocsStrictRepos
         using var currentDirectory = CurrentDirectoryScope.ChangeTo(hostArgs.RepositoryRoot);
         try
         {
-            await _hostRunner.RunAsync(hostArgs.Args, hostArgs.StartupTimeout, cancellationToken);
+            if (hostArgs.ProjectLaunch is null)
+            {
+                await _hostRunner.RunAsync(hostArgs.Args, hostArgs.StartupTimeout, cancellationToken);
+            }
+            else
+            {
+                await _hostRunner.RunProjectAsync(hostArgs, cancellationToken);
+            }
         }
         catch (TimeoutException ex)
         {
@@ -770,6 +777,9 @@ internal abstract class AppSurfaceDocsPreviewCommand : AppSurfaceDocsStrictRepos
 /// </remarks>
 internal abstract class AppSurfaceDocsRepositoryCommand
 {
+    /// <summary>The host configuration argument used by standalone Docs and consuming-project preview.</summary>
+    internal const string StrictHarvestHostOption = "--AppSurfaceDocs:Harvest:FailOnFailure";
+
     /// <summary>
     /// Gets the repository root to harvest.
     /// </summary>
@@ -778,7 +788,7 @@ internal abstract class AppSurfaceDocsRepositoryCommand
     /// package output folder. The value must resolve to an existing directory.
     /// </remarks>
     [CommandOption("repo", 'r', Description = "Repository root to harvest (default: current directory).")]
-    public string RepositoryRoot { get; set; } = ".";
+    public string? RepositoryRoot { get; set; }
 
     /// <summary>
     /// Gets a value indicating whether startup should fail when every configured AppSurface Docs harvester fails.
@@ -831,11 +841,12 @@ internal abstract class AppSurfaceDocsRepositoryCommand
     /// Gets the number of seconds to wait for the web host to start before failing fast.
     /// </summary>
     /// <remarks>
-    /// Defaults to 10 seconds. Set to <c>0</c> to disable the startup watchdog. Negative, infinite, and NaN values are
-    /// rejected before the host starts.
+    /// Defaults to 10 seconds for repository-backed commands and 180 seconds for project-backed preview or export.
+    /// Set to <c>0</c> to disable the startup watchdog. Negative, infinite, and NaN values are rejected before the host
+    /// starts.
     /// </remarks>
     [CommandOption("startup-timeout-seconds", Description = "Seconds to wait for the AppSurface Docs web host to start before failing fast. Use 0 to disable.")]
-    public double StartupTimeoutSeconds { get; set; } = 10;
+    public double? StartupTimeoutSeconds { get; set; }
 
     /// <summary>
     /// Translates shared CLI options into standalone AppSurface Docs host arguments.
@@ -844,7 +855,7 @@ internal abstract class AppSurfaceDocsRepositoryCommand
     /// <returns>The repository root, forwarded host arguments, startup timeout, and resolved environment.</returns>
     internal AppSurfaceDocsHostArgs BuildHostArgs(string? defaultEnvironmentName)
     {
-        return BuildHostArgs(urls: null, port: null, allHosts: false, defaultEnvironmentName);
+        return BuildHostArgs(urls: null, port: null, allHosts: false, defaultEnvironmentName: defaultEnvironmentName);
     }
 
     /// <summary>
@@ -855,33 +866,57 @@ internal abstract class AppSurfaceDocsRepositoryCommand
     /// <param name="allHosts">Whether the preview port shortcut should bind all hosts instead of localhost only.</param>
     /// <param name="defaultEnvironmentName">Environment to use when <see cref="EnvironmentName"/> is blank.</param>
     /// <returns>The repository root, forwarded host arguments, startup timeout, and resolved environment.</returns>
-    internal AppSurfaceDocsHostArgs BuildHostArgs(string? urls, int? port, bool allHosts, string? defaultEnvironmentName)
+    internal AppSurfaceDocsHostArgs BuildHostArgs(
+        string? urls,
+        int? port,
+        bool allHosts,
+        string? defaultEnvironmentName)
     {
-        if (string.IsNullOrWhiteSpace(RepositoryRoot))
+        if (RepositoryRoot is not null && string.IsNullOrWhiteSpace(RepositoryRoot))
         {
             throw new CommandException("The --repo value must point to a repository directory.");
         }
 
-        var repositoryRoot = Path.GetFullPath(RepositoryRoot);
+        var projectLaunch = ResolveProjectLaunch();
+        var repositoryRoot = RepositoryRoot is not null
+            ? Path.GetFullPath(RepositoryRoot)
+            : projectLaunch is null
+                ? Directory.GetCurrentDirectory()
+                : Path.GetDirectoryName(projectLaunch.ProjectPath)!;
         if (!Directory.Exists(repositoryRoot))
         {
             throw new CommandException($"The AppSurface Docs repository root does not exist: {repositoryRoot}");
         }
 
         var environmentName = ResolveEnvironmentName(defaultEnvironmentName);
-        var args = new List<string>
+        var args = new List<string>();
+        if (RepositoryRoot is not null || projectLaunch is null)
         {
-            "--AppSurfaceDocs:Source:RepositoryRoot",
-            repositoryRoot
-        };
+            args.Add("--AppSurfaceDocs:Source:RepositoryRoot");
+            args.Add(repositoryRoot);
+        }
 
-        AddOptional(args, "--urls", urls);
+        if (projectLaunch is null)
+        {
+            AddOptional(args, "--urls", urls);
+        }
+        else
+        {
+            if (allHosts)
+            {
+                throw new CommandException("Project-backed Docs preview must bind to loopback. Omit --all-hosts.");
+            }
+
+            var projectUrls = ResolveProjectPreviewUrls(urls, port);
+            AddOptional(args, "--urls", projectUrls);
+        }
+
         if (allHosts && port is null)
         {
             throw new CommandException("The --all-hosts option requires --port.");
         }
 
-        if (port is not null)
+        if (projectLaunch is null && port is not null)
         {
             if (port is < 1 or > 65535)
             {
@@ -896,9 +931,10 @@ internal abstract class AppSurfaceDocsRepositoryCommand
             }
         }
 
-        if (StrictHarvest)
+        var strictHarvest = StrictHarvest;
+        if (projectLaunch is null && strictHarvest)
         {
-            args.Add("--AppSurfaceDocs:Harvest:FailOnFailure");
+            args.Add(StrictHarvestHostOption);
             args.Add("true");
         }
 
@@ -907,7 +943,51 @@ internal abstract class AppSurfaceDocsRepositoryCommand
         AddOptional(args, "--AppSurfaceDocs:Routing:PublicOrigin", PublicOrigin);
         AddOptional(args, "--environment", environmentName);
 
-        return new AppSurfaceDocsHostArgs(repositoryRoot, args.ToArray(), ResolveStartupTimeout(), environmentName);
+        return new AppSurfaceDocsHostArgs(
+            repositoryRoot,
+            args.ToArray(),
+            ResolveStartupTimeout(projectLaunch is not null),
+            environmentName)
+        {
+            ProjectLaunch = projectLaunch,
+            StrictHarvest = strictHarvest
+        };
+    }
+
+    /// <summary>
+    /// Selects a consuming project when the command supports project-backed Docs execution.
+    /// </summary>
+    /// <returns>The consuming project launch, or <see langword="null"/> for repository-backed execution.</returns>
+    protected virtual AppSurfaceDocsProjectLaunch? ResolveProjectLaunch() => null;
+
+    private static string? ResolveProjectPreviewUrls(string? urls, int? port)
+    {
+        if (port is not null && (port is < 1 or > 65535))
+        {
+            throw new CommandException("The --port value must be between 1 and 65535.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(urls))
+        {
+            var addresses = urls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (addresses.Length == 0 || addresses.Any(address =>
+                    !Uri.TryCreate(address, UriKind.Absolute, out var uri)
+                    || (uri.Scheme is not ("http" or "https"))
+                    || !uri.IsLoopback
+                    || uri.UserInfo.Length > 0
+                    || uri.Query.Length > 0
+                    || uri.Fragment.Length > 0
+                    || uri.AbsolutePath != "/"))
+            {
+                throw new CommandException("Project-backed Docs preview URLs must be absolute loopback HTTP or HTTPS origins.");
+            }
+
+            return urls;
+        }
+
+        return port is null
+            ? null
+            : $"http://127.0.0.1:{port.Value.ToString(CultureInfo.InvariantCulture)}";
     }
 
     private static void AddOptional(List<string> args, string name, string? value)
@@ -933,22 +1013,25 @@ internal abstract class AppSurfaceDocsRepositoryCommand
             : defaultEnvironmentName.Trim();
     }
 
-    private TimeSpan? ResolveStartupTimeout()
+    private TimeSpan? ResolveStartupTimeout(bool projectLaunchSelected)
     {
-        if (double.IsNaN(StartupTimeoutSeconds) || double.IsInfinity(StartupTimeoutSeconds) || StartupTimeoutSeconds < 0)
+        var startupTimeoutSeconds = StartupTimeoutSeconds ?? (projectLaunchSelected ? 180d : 10d);
+        if (double.IsNaN(startupTimeoutSeconds) || double.IsInfinity(startupTimeoutSeconds) || startupTimeoutSeconds < 0)
         {
             throw new CommandException("The --startup-timeout-seconds value must be a finite number greater than or equal to 0.");
         }
 
-        if (StartupTimeoutSeconds > TimeSpan.MaxValue.TotalSeconds)
+        // CancelAfter and Task.Delay use the same maximum finite delay.
+        const double maxTimerSeconds = (uint.MaxValue - 1) / 1000d;
+        if (startupTimeoutSeconds > maxTimerSeconds)
         {
             throw new CommandException(
-                $"The --startup-timeout-seconds value must be less than or equal to {TimeSpan.MaxValue.TotalSeconds.ToString(CultureInfo.InvariantCulture)}.");
+                $"The --startup-timeout-seconds value must be less than or equal to {maxTimerSeconds.ToString(CultureInfo.InvariantCulture)}.");
         }
 
-        return StartupTimeoutSeconds == 0
-            ? null
-            : TimeSpan.FromSeconds(StartupTimeoutSeconds);
+        return startupTimeoutSeconds > 0
+            ? TimeSpan.FromSeconds(startupTimeoutSeconds)
+            : null;
     }
 
     /// <summary>
@@ -994,10 +1077,31 @@ internal abstract class AppSurfaceDocsRepositoryCommand
 }
 
 /// <summary>
-/// Shared repository command options for AppSurface docs commands that expose strict harvest startup behavior.
+/// Shared repository command options for AppSurface Docs preview and export.
 /// </summary>
 internal abstract class AppSurfaceDocsStrictRepositoryCommand : AppSurfaceDocsRepositoryCommand
 {
+    /// <summary>
+    /// Gets the consuming project to publish and launch for project-backed preview or export.
+    /// </summary>
+    [CommandOption("project", Description = "Consuming .csproj to publish and launch instead of the in-process repository host.")]
+    public string? ProjectPath { get; set; }
+
+    /// <summary>
+    /// Gets the target framework selected when publishing a multi-target consuming project.
+    /// </summary>
+    [CommandOption("framework", Description = "Target framework to publish from the consuming project.")]
+    public string? TargetFramework { get; set; }
+
+    /// <summary>
+    /// Gets the Docs instance selected for project-backed preview or export.
+    /// </summary>
+    /// <remarks>
+    /// Omit this for a host's default Docs runtime. Named multi-instance hosts should pass the exact instance name.
+    /// </remarks>
+    [CommandOption("instance", Description = "Docs instance to preview or export from the consuming project.")]
+    public string? InstanceName { get; set; }
+
     /// <summary>
     /// Gets or sets a value indicating whether startup should fail when every configured AppSurface Docs harvester fails.
     /// </summary>
@@ -1011,20 +1115,74 @@ internal abstract class AppSurfaceDocsStrictRepositoryCommand : AppSurfaceDocsRe
 
     /// <inheritdoc />
     protected override bool StrictHarvest => StrictHarvestEnabled;
+
+    /// <inheritdoc />
+    protected override AppSurfaceDocsProjectLaunch? ResolveProjectLaunch()
+    {
+        if (string.IsNullOrWhiteSpace(ProjectPath))
+        {
+            if (!string.IsNullOrWhiteSpace(TargetFramework) || !string.IsNullOrWhiteSpace(InstanceName))
+            {
+                throw new CommandException("--framework and --instance require --project.");
+            }
+
+            return null;
+        }
+
+        var projectPath = Path.GetFullPath(ProjectPath);
+        if (!string.Equals(Path.GetExtension(projectPath), ".csproj", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CommandException("The --project value must point to a .csproj file.");
+        }
+
+        if (!File.Exists(projectPath))
+        {
+            throw new CommandException($"The consuming project does not exist: {projectPath}");
+        }
+
+        if (TargetFramework is not null && string.IsNullOrWhiteSpace(TargetFramework))
+        {
+            throw new CommandException("The --framework value cannot be blank.");
+        }
+
+        if (InstanceName is not null && string.IsNullOrWhiteSpace(InstanceName))
+        {
+            throw new CommandException("The --instance value cannot be blank when specified.");
+        }
+
+        return new AppSurfaceDocsProjectLaunch(
+            projectPath,
+            string.IsNullOrWhiteSpace(TargetFramework) ? null : TargetFramework.Trim(),
+            string.IsNullOrWhiteSpace(InstanceName) ? null : InstanceName.Trim());
+    }
 }
 
 /// <summary>
 /// Describes the AppSurface Docs host invocation produced by the CLI option translator.
 /// </summary>
 /// <param name="RepositoryRoot">Absolute repository root that the AppSurface Docs host should harvest.</param>
-/// <param name="Args">Command-line arguments forwarded to the standalone AppSurface Docs host.</param>
+/// <param name="Args">Host arguments. For project launches, the launcher supplies the strict-harvest setting from <see cref="StrictHarvest"/>.</param>
 /// <param name="StartupTimeout">Startup watchdog timeout, or <see langword="null"/> when disabled.</param>
 /// <param name="EnvironmentName">Resolved host environment, or <see langword="null"/> when the host should use its default.</param>
 internal readonly record struct AppSurfaceDocsHostArgs(
     string RepositoryRoot,
     string[] Args,
     TimeSpan? StartupTimeout,
-    string? EnvironmentName);
+    string? EnvironmentName)
+{
+    /// <summary>Gets the optional consuming-project launch selected by the CLI.</summary>
+    public AppSurfaceDocsProjectLaunch? ProjectLaunch { get; init; }
+
+    /// <summary>Gets whether the caller requested strict harvest. Defaults to false.</summary>
+    /// <remarks>Consuming-project preview forwards the host setting. Export applies it through the private handoff.</remarks>
+    internal bool StrictHarvest { get; init; }
+}
+
+/// <summary>Identifies the consuming project and Docs instance for project-backed preview or export.</summary>
+internal sealed record AppSurfaceDocsProjectLaunch(
+    string ProjectPath,
+    string? Framework,
+    string? InstanceName);
 
 /// <summary>
 /// Describes a one-shot AppSurface Docs static export request.
@@ -1146,6 +1304,17 @@ internal interface IAppSurfaceDocsHostRunner
     /// <param name="cancellationToken">Token that cancels before the host is started.</param>
     /// <returns>A task that completes when the host exits.</returns>
     Task RunAsync(string[] args, TimeSpan? startupTimeout, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Publishes and launches the selected consuming project for preview, then keeps it running until cancellation.
+    /// </summary>
+    /// <param name="args">Resolved host and project launch options.</param>
+    /// <param name="cancellationToken">Token that stops the launched project.</param>
+    /// <returns>A task that completes when preview is canceled or the target exits.</returns>
+    Task RunProjectAsync(AppSurfaceDocsHostArgs args, CancellationToken cancellationToken)
+    {
+        return Task.FromException(new InvalidOperationException("This Docs runner does not support consuming-project preview."));
+    }
 }
 
 /// <summary>
@@ -1253,6 +1422,7 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
     private readonly IAppSurfaceDocsBrowserLauncher _browserLauncher;
     private readonly IAppSurfaceDocsPreviewHostStarter _hostStarter;
     private readonly IAppSurfaceDocsHarvestSummaryReader _harvestSummaryReader;
+    private readonly IAppSurfaceDocsProjectHostLauncher? _projectHostLauncher;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AppSurfaceDocsStandaloneHostRunner"/> class.
@@ -1262,7 +1432,26 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
     public AppSurfaceDocsStandaloneHostRunner(
         ILogger<AppSurfaceDocsStandaloneHostRunner> logger,
         IAppSurfaceDocsBrowserLauncher browserLauncher)
-        : this(logger, browserLauncher, new AppSurfaceDocsStandalonePreviewHostStarter(), new AppSurfaceDocsHarvestSummaryReader())
+        : this(logger, browserLauncher, new AppSurfaceDocsStandalonePreviewHostStarter(), new AppSurfaceDocsHarvestSummaryReader(), null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AppSurfaceDocsStandaloneHostRunner"/> class with project publishing support.
+    /// </summary>
+    /// <param name="logger">Logger used for preview lifecycle diagnostics.</param>
+    /// <param name="browserLauncher">Browser launcher used after the docs host is listening.</param>
+    /// <param name="sourceResolver">Resolver used to publish and launch a consuming project.</param>
+    public AppSurfaceDocsStandaloneHostRunner(
+        ILogger<AppSurfaceDocsStandaloneHostRunner> logger,
+        IAppSurfaceDocsBrowserLauncher browserLauncher,
+        ExportSourceResolver sourceResolver)
+        : this(
+            logger,
+            browserLauncher,
+            new AppSurfaceDocsStandalonePreviewHostStarter(),
+            new AppSurfaceDocsHarvestSummaryReader(),
+            new AppSurfaceDocsProjectHostLauncher(sourceResolver, logger))
     {
     }
 
@@ -1292,6 +1481,16 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
         IAppSurfaceDocsBrowserLauncher browserLauncher,
         IAppSurfaceDocsPreviewHostStarter hostStarter,
         IAppSurfaceDocsHarvestSummaryReader harvestSummaryReader)
+        : this(logger, browserLauncher, hostStarter, harvestSummaryReader, null)
+    {
+    }
+
+    internal AppSurfaceDocsStandaloneHostRunner(
+        ILogger<AppSurfaceDocsStandaloneHostRunner> logger,
+        IAppSurfaceDocsBrowserLauncher browserLauncher,
+        IAppSurfaceDocsPreviewHostStarter hostStarter,
+        IAppSurfaceDocsHarvestSummaryReader harvestSummaryReader,
+        IAppSurfaceDocsProjectHostLauncher? projectHostLauncher)
     {
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(browserLauncher);
@@ -1302,6 +1501,7 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
         _browserLauncher = browserLauncher;
         _hostStarter = hostStarter;
         _harvestSummaryReader = harvestSummaryReader;
+        _projectHostLauncher = projectHostLauncher;
     }
 
     /// <inheritdoc />
@@ -1334,6 +1534,40 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
                 await StopAndDisposeHostAsync(host);
             }
         }
+    }
+
+    /// <inheritdoc />
+    public async Task RunProjectAsync(AppSurfaceDocsHostArgs args, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (args.ProjectLaunch is null)
+        {
+            throw new ArgumentException("Project-backed preview requires a consuming project.", nameof(args));
+        }
+
+        var launcher = _projectHostLauncher
+                       ?? throw new InvalidOperationException("Project-backed preview publishing is not configured.");
+        var environmentName = args.EnvironmentName ?? Environments.Development;
+        await using var project = await launcher.StartAndReadHandoffAsync(
+            new AppSurfaceDocsProjectHandoffRequest(
+                args,
+                environmentName,
+                AppSurfaceDocsProjectHandoffService.PreviewMode),
+            cancellationToken);
+        var docsUrl = AppSurfaceDocsPreviewUrlResolver.ResolveDocsUrl(
+            project.Process.BaseUrl,
+            project.Handoff.DocsRootPath);
+
+        _logger.LogInformation("AppSurface Docs project preview is ready at {DocsUrl}.", docsUrl);
+        var browserLaunch = await _browserLauncher.TryOpenAsync(docsUrl, cancellationToken);
+        if (!browserLaunch.Succeeded)
+        {
+            _logger.LogWarning("AppSurface Docs project preview is ready, but the browser could not be opened automatically: {Reason}", browserLaunch.FailureReason);
+        }
+
+        await project.Process.WaitForExitAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new InvalidOperationException("The consuming project exited and the Docs preview is no longer available.");
     }
 
     private async Task LogHarvestSummaryAsync(IHost host, CancellationToken cancellationToken)
@@ -1849,9 +2083,27 @@ internal static class AppSurfaceDocsPreviewUrlResolver
             }
         });
 
-        return new Uri(
-            new Uri(EnsureTrailingSlash(baseUrl)),
-            docsUrlBuilder.CurrentDocsRootPath.TrimStart('/'));
+        return ResolveDocsUrl(baseUrl, docsUrlBuilder.CurrentDocsRootPath);
+    }
+
+    /// <summary>Combines the bound host base URL with an app-relative Docs root from a validated project receipt.</summary>
+    /// <param name="baseUrl">Bound host base URL.</param>
+    /// <param name="docsRootPath">Validated app-relative Docs root.</param>
+    /// <returns>The absolute Docs page URL to open.</returns>
+    internal static Uri ResolveDocsUrl(string baseUrl, string docsRootPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
+        ArgumentException.ThrowIfNullOrWhiteSpace(docsRootPath);
+        if (docsRootPath[0] != '/'
+            || docsRootPath.StartsWith("//", StringComparison.Ordinal)
+            || docsRootPath.Contains('?')
+            || docsRootPath.Contains('#')
+            || docsRootPath.Contains('\\'))
+        {
+            throw new ArgumentException("The Docs root must be an app-relative path.", nameof(docsRootPath));
+        }
+
+        return new Uri(new Uri(EnsureTrailingSlash(baseUrl)), docsRootPath.TrimStart('/'));
     }
 
     private static string? ResolveOptionValue(IReadOnlyList<string> args, string optionName)
@@ -1923,6 +2175,7 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
     private readonly IRazorWireStaticExporter _exporter;
     private readonly IAppSurfaceDocsExportHostStarter _hostStarter;
     private readonly IAppSurfaceDocsExportContextConfigurator _contextConfigurator;
+    private readonly IAppSurfaceDocsProjectHostLauncher? _projectHostLauncher;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AppSurfaceDocsInProcessExportRunner"/> class.
@@ -1933,6 +2186,25 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         ILogger<AppSurfaceDocsInProcessExportRunner> logger,
         IRazorWireStaticExporter exporter)
         : this(logger, exporter, new AppSurfaceDocsStandaloneExportHostStarter(), new AppSurfaceDocsExportContextConfigurator())
+    {
+    }
+
+    /// <summary>
+    /// Initializes the export runner with consuming-project publish and launch support.
+    /// </summary>
+    /// <param name="logger">Logger used for host lifecycle diagnostics.</param>
+    /// <param name="exporter">Static exporter invoked after the project handoff is validated.</param>
+    /// <param name="sourceResolver">Resolver used to publish and launch the selected consuming project.</param>
+    public AppSurfaceDocsInProcessExportRunner(
+        ILogger<AppSurfaceDocsInProcessExportRunner> logger,
+        IRazorWireStaticExporter exporter,
+        ExportSourceResolver sourceResolver)
+        : this(
+            logger,
+            exporter,
+            new AppSurfaceDocsStandaloneExportHostStarter(),
+            new AppSurfaceDocsExportContextConfigurator(),
+            new AppSurfaceDocsProjectHostLauncher(sourceResolver, logger))
     {
     }
 
@@ -1962,6 +2234,16 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         IRazorWireStaticExporter exporter,
         IAppSurfaceDocsExportHostStarter hostStarter,
         IAppSurfaceDocsExportContextConfigurator contextConfigurator)
+        : this(logger, exporter, hostStarter, contextConfigurator, null)
+    {
+    }
+
+    internal AppSurfaceDocsInProcessExportRunner(
+        ILogger<AppSurfaceDocsInProcessExportRunner> logger,
+        IRazorWireStaticExporter exporter,
+        IAppSurfaceDocsExportHostStarter hostStarter,
+        IAppSurfaceDocsExportContextConfigurator contextConfigurator,
+        IAppSurfaceDocsProjectHostLauncher? projectHostLauncher)
     {
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(exporter);
@@ -1972,12 +2254,19 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         _exporter = exporter;
         _hostStarter = hostStarter;
         _contextConfigurator = contextConfigurator;
+        _projectHostLauncher = projectHostLauncher;
     }
 
     /// <inheritdoc />
     public async Task ExportAsync(AppSurfaceDocsExportArgs args, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        if (args.HostArgs.ProjectLaunch is not null)
+        {
+            await ExportProjectAsync(args, cancellationToken);
+            return;
+        }
 
         var environmentName = args.HostArgs.EnvironmentName ?? Environments.Production;
         IHost? host = null;
@@ -2009,6 +2298,51 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
             {
                 await StopAndDisposeHostAsync(host);
             }
+        }
+    }
+
+    private async Task ExportProjectAsync(
+        AppSurfaceDocsExportArgs args,
+        CancellationToken cancellationToken)
+    {
+        var launcher = _projectHostLauncher
+                       ?? throw new InvalidOperationException("Project-backed export publishing is not configured.");
+        var environmentName = args.HostArgs.EnvironmentName ?? Environments.Production;
+        await using var project = await launcher.StartAndReadHandoffAsync(
+            new AppSurfaceDocsProjectHandoffRequest(
+                args.HostArgs,
+                environmentName,
+                AppSurfaceDocsProjectHandoffService.ExportMode),
+            cancellationToken);
+        var exportData = project.Handoff.Export
+                         ?? throw new InvalidOperationException("The validated project handoff is missing export data.");
+
+        var initialSeedRoutes = args.SeedRoutesPath is null
+            ? new[] { project.Handoff.DocsRootPath }
+            : args.InitialSeedRoutes;
+        var context = new ExportContext(
+            args.OutputPath,
+            args.SeedRoutesPath,
+            initialSeedRoutes,
+            project.Process.BaseUrl,
+            args.Mode,
+            args.RedirectStrategy,
+            args.HybridOptions);
+
+        await AppSurfaceDocsExportContextConfigurator.StageAsync(
+            context,
+            exportData.RouteManifest,
+            exportData.ConceptPages,
+            exportData.MaxRewrittenFileSizeBytes,
+            cancellationToken);
+        context.RegisterReleaseArchiveArtifactFinalizer(
+            (export, token) => AppSurfaceDocsProjectExportAssetVerifier.VerifyAsync(export, exportData.Assets, token));
+
+        _logger.LogInformation("AppSurface Docs project export host started at {BaseUrl}.", project.Process.BaseUrl);
+        await _exporter.ExportAsync(context, cancellationToken);
+        if (context.ReleaseArchiveManifest is null)
+        {
+            throw new InvalidOperationException("The project export did not produce the required release archive manifest.");
         }
     }
 
@@ -2621,13 +2955,32 @@ internal sealed class AppSurfaceDocsExportContextConfigurator : IAppSurfaceDocsE
         ArgumentNullException.ThrowIfNull(host);
         ArgumentNullException.ThrowIfNull(context);
 
-        context.EnableReleaseArchiveManifest();
-
         var aggregator = host.Services.GetRequiredService<DocAggregator>();
         var routeManifest = await aggregator.GetRouteManifestAsync(cancellationToken);
         var conceptPages = await aggregator.GetConceptExportPagesAsync(cancellationToken);
         var maxArtifactBytes = checked((int)(host.Services.GetService<IOptions<AppSurfaceDocsOptions>>()?.Value.Versioning.MaxRewrittenFileSizeBytes
             ?? AppSurfaceDocsVersioningOptions.DefaultMaxRewrittenFileSizeBytes));
+        await StageAsync(context, routeManifest, conceptPages, maxArtifactBytes, cancellationToken);
+    }
+
+    /// <summary>Stages the route graph and archive metadata for either Docs export source.</summary>
+    /// <param name="context">The export context to configure before the crawl starts.</param>
+    /// <param name="routeManifest">Canonical routes and aliases from the selected Docs snapshot.</param>
+    /// <param name="conceptPages">Concept pages from the same snapshot.</param>
+    /// <param name="maxArtifactBytes">The source's byte limit for rewritten concept index output.</param>
+    /// <param name="cancellationToken">Cancellation observed while staging archive metadata.</param>
+    /// <returns>A task that completes once the frozen route manifest has been written.</returns>
+    /// <remarks>The exporter finalizes the staged route artifact before it hashes the archive. Source-specific asset
+    /// verification belongs to the caller.</remarks>
+    internal static Task StageAsync(
+        ExportContext context,
+        AppSurfaceDocsRouteManifest routeManifest,
+        IReadOnlyList<AppSurfaceDocsConceptExportPage> conceptPages,
+        int maxArtifactBytes,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        context.EnableReleaseArchiveManifest();
         AppSurfaceDocsConceptIndexExporter.Register(context, conceptPages, maxArtifactBytes);
 
         foreach (var entry in routeManifest.Entries)
@@ -2640,10 +2993,8 @@ internal sealed class AppSurfaceDocsExportContextConfigurator : IAppSurfaceDocsE
             }
         }
 
-        var manifestPath = AppSurfaceDocsFrozenRouteManifest.BuildManifestPath(
-            context.OutputPath,
-            AppSurfaceDocsFrozenRouteManifest.FileName);
-        await ExportAuthArtifactAuditor.WriteTextArtifactAsync(
+        var manifestPath = PathUtils.PathUnder(context.OutputPath, AppSurfaceDocsFrozenRouteManifest.FileName);
+        return ExportAuthArtifactAuditor.WriteTextArtifactAsync(
             context.OutputPath,
             manifestPath,
             "AppSurface Docs frozen route manifest",

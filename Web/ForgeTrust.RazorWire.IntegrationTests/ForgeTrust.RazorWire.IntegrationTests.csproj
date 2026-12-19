@@ -27,6 +27,7 @@
     <PackageReference Include="TextMateSharp" />
     <PackageReference Include="TextMateSharp.Grammars" />
     <PackageReference Include="xunit" />
+    <PackageReference Include="Xunit.SkippableFact" PrivateAssets="all" />
     <PackageReference Include="xunit.runner.visualstudio" />
   </ItemGroup>
 

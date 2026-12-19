@@ -14,6 +14,8 @@ public sealed class ResolvedExportSource : IAsyncDisposable
     /// </remarks>
     public string BaseUrl { get; }
 
+    internal bool HasExited => _ownedProcess?.HasExited ?? true;
+
     private readonly ITargetAppProcess? _ownedProcess;
 
     /// <summary>
@@ -35,6 +37,41 @@ public sealed class ResolvedExportSource : IAsyncDisposable
 
         BaseUrl = baseUrl;
         _ownedProcess = ownedProcess;
+    }
+
+    /// <summary>
+    /// Waits for the launched target process to exit.
+    /// </summary>
+    /// <param name="cancellationToken">Token that cancels the wait without transferring process ownership.</param>
+    /// <returns>A task that completes after the owned process exits.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when this source does not own a launched process.</exception>
+    public async Task WaitForExitAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var process = _ownedProcess
+                      ?? throw new InvalidOperationException("This resolved source does not own a launched target process.");
+        if (process.HasExited)
+        {
+            return;
+        }
+
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void CompleteWait() => exited.TrySetResult();
+
+        process.Exited += CompleteWait;
+        try
+        {
+            if (process.HasExited)
+            {
+                CompleteWait();
+            }
+
+            await exited.Task.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            process.Exited -= CompleteWait;
+        }
     }
 
     /// <summary>

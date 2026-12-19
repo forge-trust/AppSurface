@@ -3774,6 +3774,55 @@ public class DocAggregatorTests : IDisposable
     }
 
     [Fact]
+    public async Task PinProjectExportSnapshotAsync_ShouldIncludeOnlyFencesInThePublishedTypedNamespaceIntro()
+    {
+        const string namespaceName = "ForgeTrust.Web";
+        const string namespacePath = "Namespaces/ForgeTrust.Web";
+        const string supersededRoute = "/docs/_fence-assets/testviz/superseded.js";
+        const string currentRoute = "/docs/_fence-assets/testviz/current.js";
+        var namespaceMetadata = new DocMetadata { Namespace = namespaceName };
+        var harvestedDocs = new List<DocNode>
+        {
+            new("Web", namespacePath, string.Empty)
+            {
+                CSharpNamespaceDocument = new CSharpNamespaceDocument(
+                    namespaceName, "Web", [], [], [], [], [], string.Empty)
+            },
+            new(
+                "README",
+                "docs/ForgeTrust.Web/README.md",
+                """<span data-appsurfacedocs-fence-placeholder="old"></span>""")
+            {
+                MarkdownFenceMounts = [new("old", "testviz", "superseded", supersededRoute, "{}")]
+            },
+            new(
+                "Namespace intro",
+                "docs/ForgeTrust.Web/NAMESPACE.md",
+                """<span data-appsurfacedocs-fence-placeholder="new"></span>""",
+                Metadata: namespaceMetadata)
+            {
+                MarkdownFenceMounts = [new("new", "testviz", "current", currentRoute, "{}")]
+            },
+            new(
+                "Namespace metadata",
+                "docs/metadata/NAMESPACE.md",
+                string.Empty,
+                Metadata: namespaceMetadata with { Title = "Web API" })
+        };
+        A.CallTo(() => _harvesterFake.HarvestAsync(A<string>._, A<CancellationToken>._)).Returns(harvestedDocs);
+
+        var snapshot = await _aggregator.PinProjectExportSnapshotAsync();
+        var docs = await _aggregator.GetDocsAsync();
+        var namespaceNode = Assert.Single(docs, node => node.Path == namespacePath);
+        var document = Assert.IsType<CSharpNamespaceDocument>(namespaceNode.CSharpNamespaceDocument);
+
+        Assert.Equal("Web API", document.Title);
+        Assert.Contains(currentRoute, document.IntroHtml, StringComparison.Ordinal);
+        Assert.DoesNotContain(supersededRoute, document.IntroHtml, StringComparison.Ordinal);
+        Assert.Equal(currentRoute, Assert.Single(snapshot.MarkdownFenceAssets).RoutePath);
+    }
+
+    [Fact]
     public async Task GetSearchIndexPayloadAsync_ShouldOmitRichAuthoringChromeAndFencesFromTypedNamespaceIntro()
     {
         var typedDocument = new CSharpNamespaceDocument(

@@ -1,0 +1,13 @@
+{
+  "name": "@forge-trust/appsurface-docs-likec4-assets",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@fontsource-variable/ibm-plex-sans": "5.3.1",
+    "esbuild": "0.28.1",
+    "likec4": "1.61.1",
+    "motion": "14.14.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

@@ -134,6 +134,8 @@ internal sealed class PackageArtifactWorkflow
         CleanPackageArtifacts(request.ArtifactsOutputPath);
         DeleteArtifactManifest(request.ArtifactManifestPath);
         DeleteFileIfPresent(Path.Join(request.ArtifactsOutputPath, CloudTasksPackageConsumerProof.ReportFileName));
+        var likeC4Proof = new DocsLikeC4PackageConsumerProof(_commandRunner, request.DocsProofReportPath);
+        likeC4Proof.ResetReports();
 
         await RunRepositoryCommandAsync(
             request,
@@ -349,6 +351,11 @@ internal sealed class PackageArtifactWorkflow
             }
         }
 
+        if (plan.Entries.Any(entry => string.Equals(entry.PackageId, DocsLikeC4PackageConsumerProof.PackageId, StringComparison.OrdinalIgnoreCase)))
+        {
+            await likeC4Proof.RunAsync(request.RepositoryRoot, request.ArtifactsOutputPath, request.PackageVersion, cancellationToken);
+        }
+
         await _artifactManifestWriter.WriteAsync(
             report,
             request.ArtifactsOutputPath,
@@ -371,12 +378,12 @@ internal sealed class PackageArtifactWorkflow
             }
             finally
             {
-                TryDeleteProofWorkspace(tailwindProofWorkDirectory);
+                PackageProofWorkDirectory.TryDelete(tailwindProofWorkDirectory);
             }
         }
         else if (hasTailwindPackage)
         {
-            TryDeleteProofWorkspace(tailwindProofWorkDirectory);
+            PackageProofWorkDirectory.TryDelete(tailwindProofWorkDirectory);
         }
 
         return report;
@@ -549,42 +556,6 @@ internal sealed class PackageArtifactWorkflow
         foreach (var symbolPackagePath in Directory.EnumerateFiles(artifactsOutputPath, "*.snupkg", SearchOption.TopDirectoryOnly))
         {
             File.Delete(symbolPackagePath);
-        }
-    }
-
-    private static void TryDeleteProofWorkspace(string proofWorkDirectory)
-    {
-        TryDeleteProofWorkspace(
-            proofWorkDirectory,
-            Directory.Exists,
-            static directory => Directory.Delete(directory, recursive: true));
-    }
-
-    /// <summary>
-    /// Deletes a temporary proof workspace and tolerates cleanup failures after proof evidence has been published.
-    /// </summary>
-    /// <param name="proofWorkDirectory">Temporary workspace to delete.</param>
-    /// <param name="directoryExists">Directory existence probe.</param>
-    /// <param name="deleteDirectory">Recursive directory deletion operation.</param>
-    internal static void TryDeleteProofWorkspace(
-        string proofWorkDirectory,
-        Func<string, bool> directoryExists,
-        Action<string> deleteDirectory)
-    {
-        try
-        {
-            if (directoryExists(proofWorkDirectory))
-            {
-                deleteDirectory(proofWorkDirectory);
-            }
-        }
-        catch (IOException)
-        {
-            // A temporary proof workspace never participates in the uploaded package artifact.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // A temporary proof workspace never participates in the uploaded package artifact.
         }
     }
 

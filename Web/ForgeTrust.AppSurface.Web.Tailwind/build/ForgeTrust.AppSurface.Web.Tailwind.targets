@@ -21,7 +21,9 @@
     <TailwindDownloadCacheRoot Condition="'$(TailwindDownloadCacheRoot)' == '' AND '$(HOME)' != ''">$(HOME)/.cache/forgetrust/appsurface/tailwind</TailwindDownloadCacheRoot>
     <TailwindDownloadCacheRoot Condition="'$(TailwindDownloadCacheRoot)' == '' AND '$(USERPROFILE)' != ''">$(USERPROFILE)/.cache/forgetrust/appsurface/tailwind</TailwindDownloadCacheRoot>
     <_TailwindTaskTargetFramework>net10.0</_TailwindTaskTargetFramework>
-    <_TailwindTaskAssemblySource>$(MSBuildThisFileDirectory)..\..\ForgeTrust.AppSurface.Web.Tailwind.Tasks\bin\$(Configuration)\$(_TailwindTaskTargetFramework)\ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll</_TailwindTaskAssemblySource>
+    <!-- UsingTask is registered at evaluation. Stage the referenced project's evaluated build outputs there before the task runs. -->
+    <_TailwindTaskStageDirectory Condition="'$(_TailwindIsSourceTreeImport)' == 'true'">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(MSBuildProjectExtensionsPath)', 'appsurface-tailwind-tasks', '$(MSBuildProjectName)', '$(Configuration)', '$(TargetFramework)', '$(RuntimeIdentifier)'))</_TailwindTaskStageDirectory>
+    <_TailwindTaskAssemblySource Condition="'$(_TailwindTaskStageDirectory)' != ''">$([MSBuild]::NormalizePath('$(_TailwindTaskStageDirectory)', 'ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll'))</_TailwindTaskAssemblySource>
     <_TailwindTaskAssemblySourceDisplay Condition="Exists('$(_TailwindTaskAssemblySourceProject)')">$(_TailwindTaskAssemblySource)</_TailwindTaskAssemblySourceDisplay>
     <_TailwindTaskAssembly Condition="Exists('$(_TailwindTaskAssemblyPackage)')">$(_TailwindTaskAssemblyPackage)</_TailwindTaskAssembly>
     <_TailwindTaskAssembly Condition="'$(_TailwindTaskAssembly)' == '' and Exists('$(_TailwindTaskAssemblySourceProject)')">$(_TailwindTaskAssemblySource)</_TailwindTaskAssembly>
@@ -58,9 +60,7 @@
     </Content>
   </ItemGroup>
 
-  <Target Name="ValidateTailwindBuildPaths"
-          BeforeTargets="RunTailwindBuild"
-          Condition="'$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)')">
+  <Target Name="ValidateTailwindBuildPaths">
     <PropertyGroup>
       <_TailwindInputPathFull>$([System.IO.Path]::GetFullPath('$(TailwindInputPath)', '$(MSBuildProjectDirectory)'))</_TailwindInputPathFull>
       <_TailwindOutputPathFull>$([System.IO.Path]::GetFullPath('$(TailwindOutputPath)', '$(MSBuildProjectDirectory)'))</_TailwindOutputPathFull>
@@ -76,15 +76,22 @@
   </Target>
 
   <Target Name="BuildTailwindSourceTaskAssembly"
-          BeforeTargets="RunTailwindBuild"
-          Condition="'$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)') AND '$(_TailwindTaskAssembly)' == '$(_TailwindTaskAssemblySource)' AND !Exists('$(_TailwindTaskAssemblySource)')">
+          Condition="'$(_TailwindIsSourceTreeImport)' == 'true' AND '$(_TailwindTaskAssembly)' == '$(_TailwindTaskAssemblySource)'">
     <MSBuild Projects="$(_TailwindTaskAssemblySourceProject)"
-             Targets="Build"
-             Properties="Configuration=$(Configuration);TargetFramework=$(_TailwindTaskTargetFramework)" />
+             Targets="BuildTailwindTaskFiles"
+             Properties="Configuration=$(Configuration);TargetFramework=$(_TailwindTaskTargetFramework)">
+      <Output TaskParameter="TargetOutputs" ItemName="_TailwindSourceTaskFiles" />
+    </MSBuild>
+    <Copy SourceFiles="@(_TailwindSourceTaskFiles)"
+          DestinationFolder="$(_TailwindTaskStageDirectory)"
+          SkipUnchangedFiles="true">
+      <Output TaskParameter="CopiedFiles" ItemName="FileWrites" />
+    </Copy>
   </Target>
 
   <Target Name="RunTailwindBuild" AfterTargets="ResolveProjectReferences" BeforeTargets="PrepareResources;Compile"
-          Condition="'$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)')"
+          DependsOnTargets="ValidateTailwindBuildPaths;BuildTailwindSourceTaskAssembly"
+          Condition="'$(NoBuild)' != 'true' AND '$(TailwindEnabled)' == 'true' AND Exists('$(TailwindInputPath)')"
           Inputs="$(TailwindInputPath);$(_TailwindVersionFile);$(_TailwindReleaseManifest);@(_TailwindTemplates);@(_TailwindConfigs)"
           Outputs="$(TailwindOutputPath)">
     <PropertyGroup>

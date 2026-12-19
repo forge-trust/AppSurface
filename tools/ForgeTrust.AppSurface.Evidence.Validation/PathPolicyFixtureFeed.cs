@@ -20,6 +20,9 @@ internal enum PathPolicyFixturePackages
 
     /// <summary>The Docs package and its first-party dependencies built from the snapshot under analysis.</summary>
     DocsCandidate,
+
+    /// <summary>The optional LikeC4 package and the coordinated Docs packages built from the snapshot under analysis.</summary>
+    DocsLikeC4Candidate,
 }
 
 /// <summary>Prepares the matching package family for a path-policy compiler snapshot.</summary>
@@ -31,6 +34,7 @@ internal sealed class PathPolicyFixtureFeed
     private const string CandidateVersion = "0.2.0-pathpolicy";
     private const string ConfigFixtureRoot = "tests/config-key-compatibility/";
     private const string RazorWireProject = "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj";
+    private const string LikeC4Project = "Web/ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj";
     // Keep these package lists in sync with the first-party fixture dependency graphs.
     // Source mapping causes restore to fail if the snapshot feed lacks a required first-party package.
     private static readonly ImmutableArray<string> ConfigProjects =
@@ -87,8 +91,12 @@ internal sealed class PathPolicyFixtureFeed
     /// <summary>Returns the immutable list of first-party projects packed for a fixture family.</summary>
     /// <param name="family">The selected fixture package family.</param>
     /// <returns>Repository-relative project paths in pack order.</returns>
-    internal static ImmutableArray<string> GetProjectsToPack(PathPolicyFixturePackages family) =>
-        family == PathPolicyFixturePackages.DocsCandidate ? DocsProjects : ConfigProjects;
+    internal static ImmutableArray<string> GetProjectsToPack(PathPolicyFixturePackages family) => family switch
+    {
+        PathPolicyFixturePackages.DocsCandidate => DocsProjects,
+        PathPolicyFixturePackages.DocsLikeC4Candidate => DocsProjects.Add(LikeC4Project),
+        _ => ConfigProjects,
+    };
 
     /// <summary>Returns the fixture's package family, or null for ordinary project builds.</summary>
     /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
@@ -101,6 +109,7 @@ internal sealed class PathPolicyFixtureFeed
         "tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj" or
         "tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj" or
         "tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj" => PathPolicyFixturePackages.DocsCandidate,
+        "examples/appsurface-likec4-package-consumer/Consumer.csproj" => PathPolicyFixturePackages.DocsLikeC4Candidate,
         _ => null,
     };
 
@@ -207,6 +216,10 @@ internal sealed class PathPolicyFixtureFeed
             case PathPolicyFixturePackages.ConfigCandidate:
                 arguments.AddRange(CandidateVersionProperties.Select(property => "-p:" + property + "=[" + CandidateVersion + "]"));
                 break;
+            case PathPolicyFixturePackages.DocsLikeC4Candidate:
+                // This capture binds C# from the candidate packages. The packed-consumer proof stages the model and runs its generator.
+                arguments.Add("-p:AppSurfaceDocsLikeC4Enabled=false");
+                goto case PathPolicyFixturePackages.DocsCandidate;
             case PathPolicyFixturePackages.DocsCandidate:
                 // The authored projects restore from outside the monorepo in the Docs artifact proofs.
                 arguments.AddRange(["-p:AppSurfacePackageVersion=" + CandidateVersion, "-p:ManagePackageVersionsCentrally=false"]);

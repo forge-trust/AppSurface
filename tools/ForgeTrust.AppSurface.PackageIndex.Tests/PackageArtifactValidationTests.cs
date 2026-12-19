@@ -7432,11 +7432,11 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Fact]
-    public void PackageArtifactWorkflow_TryDeleteProofWorkspaceIgnoresIoException()
+    public void PackageProofWorkDirectory_TryDeleteIgnoresIoException()
     {
         var deleteCalls = 0;
 
-        PackageArtifactWorkflow.TryDeleteProofWorkspace(
+        PackageProofWorkDirectory.TryDelete(
             "temporary-proof-workspace",
             static _ => true,
             _ =>
@@ -7449,11 +7449,11 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Fact]
-    public void PackageArtifactWorkflow_TryDeleteProofWorkspaceIgnoresUnauthorizedAccessException()
+    public void PackageProofWorkDirectory_TryDeleteIgnoresUnauthorizedAccessException()
     {
         var deleteCalls = 0;
 
-        PackageArtifactWorkflow.TryDeleteProofWorkspace(
+        PackageProofWorkDirectory.TryDelete(
             "temporary-proof-workspace",
             static _ => true,
             _ =>

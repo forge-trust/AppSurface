@@ -705,6 +705,59 @@ public sealed class AppSurfaceDocsInstancesTests
     }
 
     [Fact]
+    public void NamedInstances_ShouldScopeFenceProvidersAndAuthorizationToTheirRuntime()
+    {
+        var provider = new AppSurfaceDocsTestMarkdownFenceProvider();
+        using var fixture = BuildAppWithOptions(
+            services => services.AddSingleton(provider),
+            ("Public", "/docs", TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-docs-fence-public"), new Dictionary<string, string>()),
+            ("Private", "/internal/docs", TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-docs-fence-private"), new Dictionary<string, string>()));
+        fixture.Instances[1].AddMarkdownFenceProvider<AppSurfaceDocsTestMarkdownFenceProvider>();
+
+        var endpoints = (IEndpointRouteBuilder)fixture.App;
+        fixture.Instances[0].MapEndpoints(endpoints);
+        fixture.Instances[1].MapEndpoints(endpoints).RequireAuthorization("DocsContributors");
+        endpoints.FinalizeAppSurfaceDocsInstances();
+
+        var registry = fixture.App.Services.GetRequiredService<AppSurfaceDocsInstanceRegistry>();
+        var publicRuntime = registry.GetRequiredRuntime("Public");
+        var privateRuntime = registry.GetRequiredRuntime("Private");
+        Assert.Empty(publicRuntime.MarkdownFenceProviders.ProvidersById);
+        Assert.Same(provider, privateRuntime.MarkdownFenceProviders.ProvidersById["testviz"]);
+        Assert.Equal(
+            "/internal/docs/_fence-assets/testviz/module-v1.js",
+            privateRuntime.DocsUrlBuilder.BuildMarkdownFenceAssetUrl("testviz", "module-v1"));
+
+        var fenceEndpoints = GetRouteEndpoints(fixture.App)
+            .Where(endpoint => endpoint.Metadata.GetMetadata<AppSurfaceDocsProjectExportEndpoint>()?.Role
+                == AppSurfaceDocsProjectExportEndpointRole.FenceAsset)
+            .ToArray();
+        var publicEndpoint = Assert.Single(
+            fenceEndpoints,
+            endpoint => endpoint.Metadata.GetMetadata<AppSurfaceDocsEndpointMetadata>()?.Name == "Public");
+        var privateEndpoint = Assert.Single(
+            fenceEndpoints,
+            endpoint => endpoint.Metadata.GetMetadata<AppSurfaceDocsEndpointMetadata>()?.Name == "Private");
+        Assert.Equal("docs/_fence-assets/{providerId}/{assetId}.js", publicEndpoint.RoutePattern.RawText?.TrimStart('/'));
+        Assert.Equal("internal/docs/_fence-assets/{providerId}/{assetId}.js", privateEndpoint.RoutePattern.RawText?.TrimStart('/'));
+        Assert.Empty(GetAuthorizationMetadata(publicEndpoint));
+        Assert.Contains(GetAuthorizationMetadata(privateEndpoint), authorization => authorization.Policy == "DocsContributors");
+    }
+
+    [Fact]
+    public void NamedInstances_ShouldIdentifyTheInstanceWhenAFenceProviderIsMissing()
+    {
+        using var fixture = BuildApp(("Architecture", "/architecture"));
+        var endpoints = (IEndpointRouteBuilder)fixture.App;
+        fixture.Instances[0].AddMarkdownFenceProvider<AppSurfaceDocsTestMarkdownFenceProvider>().MapEndpoints(endpoints);
+
+        var exception = Assert.Throws<InvalidOperationException>(endpoints.FinalizeAppSurfaceDocsInstances);
+
+        Assert.Contains(typeof(AppSurfaceDocsTestMarkdownFenceProvider).FullName!, exception.Message, StringComparison.Ordinal);
+        Assert.Contains("mapping instance 'Architecture'", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void NamedInstances_ShouldRejectOverlappingRouteFamilies()
     {
         using var fixture = BuildApp(
@@ -1612,7 +1665,8 @@ public sealed class AppSurfaceDocsInstancesTests
 
         configureServices?.Invoke(builder.Services);
         builder.Services.AddLogging();
-        return new NamedDocsApp(builder.Build(), handles);
+        var app = builder.Build();
+        return new NamedDocsApp(app, handles);
     }
 
     private static IConfiguration BuildConfiguration(params (string Key, string Value)[] values)

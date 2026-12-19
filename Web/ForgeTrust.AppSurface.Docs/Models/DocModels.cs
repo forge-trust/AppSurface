@@ -824,6 +824,17 @@ public record DocNode(
     public IReadOnlyList<string>? RichAuthoringTabsTokens { get; init; }
 
     /// <summary>
+    /// Gets the provider module assets emitted by this documentation page's trusted Markdown fence mounts.
+    /// </summary>
+    /// <remarks>
+    /// Each route path ends in <c>.js</c> and is rooted at this Docs instance's live surface. Exporters can inspect these
+    /// references to verify pinned asset inventories and rewrite the script route for archived output.
+    /// </remarks>
+    public IReadOnlyList<AppSurfaceDocsMarkdownFencePageAssetReference>? MarkdownFenceAssets { get; init; }
+
+    internal IReadOnlyList<AppSurfaceDocsMarkdownFenceMount>? MarkdownFenceMounts { get; init; }
+
+    /// <summary>
     /// Gets whether this node has reader-visible content through either the legacy HTML bridge or the internal C# projection.
     /// </summary>
     internal bool HasReaderContent => !string.IsNullOrWhiteSpace(Content)
@@ -1059,6 +1070,16 @@ public sealed record DocHarvestDiagnostic(
 /// </remarks>
 public static class DocHarvestDiagnosticCodes
 {
+    /// <summary>The stable prefix for provider and protocol diagnostics emitted by Markdown fences.</summary>
+    internal const string MarkdownFencePrefix = "appsurfacedocs.markdown_fence.";
+
+    /// <summary>Determines whether a Markdown fence diagnostic blocks strict harvest or export.</summary>
+    /// <param name="code">The stable diagnostic code from the harvest or handoff.</param>
+    /// <param name="severity">The validated severity. Parse serialized severities at the handoff boundary.</param>
+    /// <returns>Whether the diagnostic belongs to the fence family and has error severity or higher.</returns>
+    internal static bool IsBlockingMarkdownFence(string code, DocHarvestDiagnosticSeverity severity) =>
+        code.StartsWith(MarkdownFencePrefix, StringComparison.Ordinal) && severity >= DocHarvestDiagnosticSeverity.Error;
+
     /// <summary>
     /// A harvester exceeded AppSurface Docs' per-harvester timeout budget.
     /// </summary>

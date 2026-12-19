@@ -1745,8 +1745,6 @@ public sealed class RazorWireMvcPlaywrightTests
 
 public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
 {
-    private static readonly SemaphoreSlim PlaywrightInstallLock = new(1, 1);
-    private static bool _playwrightInstalled;
     private static readonly Regex ListeningUrlRegex = new(@"Now listening on:\s*(https?://\S+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex EmptyUserCountRegex = new(
         "id=\"user-count\"[^>]*>\\s*0(?:\\s|<)",
@@ -1807,7 +1805,7 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await EnsurePlaywrightInstalledAsync();
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
 
         _playwright = await Playwright.CreateAsync();
         Browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
@@ -1841,35 +1839,6 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
         finally
         {
             await DisposeAppProcessAsync();
-        }
-    }
-
-    private static async Task EnsurePlaywrightInstalledAsync()
-    {
-        if (_playwrightInstalled)
-        {
-            return;
-        }
-
-        await PlaywrightInstallLock.WaitAsync();
-        try
-        {
-            if (_playwrightInstalled)
-            {
-                return;
-            }
-
-            var exitCode = Microsoft.Playwright.Program.Main(new[] { "install", "chromium" });
-            if (exitCode != 0)
-            {
-                throw new InvalidOperationException($"Playwright browser install failed with exit code {exitCode}.");
-            }
-
-            _playwrightInstalled = true;
-        }
-        finally
-        {
-            PlaywrightInstallLock.Release();
         }
     }
 
@@ -2182,46 +2151,4 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
     {
         return string.Join(Environment.NewLine, _appLogs);
     }
-
-    private sealed class CliWrapProcessLease : IAsyncDisposable
-    {
-        private readonly CancellationTokenSource _cancellation = new();
-        private readonly CommandTask<CliCommandResult> _commandTask;
-
-        private CliWrapProcessLease(CliWrap.Command command)
-        {
-            _commandTask = command.ExecuteAsync(_cancellation.Token);
-        }
-
-        public Task<CliCommandResult> Completion => _commandTask.Task;
-
-        public bool IsCancellationRequested => _cancellation.IsCancellationRequested;
-
-        public static CliWrapProcessLease Start(CliWrap.Command command)
-        {
-            return new CliWrapProcessLease(command);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            using var cancellation = _cancellation;
-            using var commandTask = _commandTask;
-
-            await cancellation.CancelAsync();
-
-            try
-            {
-                await commandTask.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-            {
-                // CliWrap converts cancellation into process-tree termination for this test child process.
-            }
-            catch (TimeoutException)
-            {
-                // Best-effort fixture cleanup should not hide the original test failure.
-            }
-        }
-    }
-
 }
