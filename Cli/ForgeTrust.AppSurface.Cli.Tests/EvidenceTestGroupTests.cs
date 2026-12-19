@@ -3,6 +3,7 @@ using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
+using static ForgeTrust.AppSurface.Cli.Tests.TestProducerPolicyFixtures;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -12,7 +13,6 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// </summary>
 public sealed class EvidenceTestGroupTests
 {
-    private const string ProjectPath = "tests/Tooling.Tests/Tooling.Tests.csproj";
     private const string Group = "lifecycle-cli";
 
     [Fact]
@@ -283,44 +283,6 @@ public sealed class EvidenceTestGroupTests
 
         Assert.True(TestEvidenceProducer.SerializeReceipt(outcomes).Length <= EvidenceTestProducerContract.GetMinimumReceiptBytes(projects));
     }
-
-    private static void AssertCode(EvidenceProducerDeclaration producer, string code, string messageOrActionFragment)
-    {
-        var exception = Assert.Throws<EvidencePlanningException>(() => EvidencePlanner.ValidatePolicy(CreatePolicy(producer)));
-
-        Assert.Equal(code, exception.Code);
-        Assert.Contains(messageOrActionFragment, exception.Message + " " + exception.Fix, StringComparison.Ordinal);
-    }
-
-    private static EvidencePlan Resolve(EvidenceProducerDeclaration producer) =>
-        new EvidencePlanner().Resolve(CreatePolicy(producer), [new NormalizedDiffPath("scripts/build.sh")]);
-
-    private static EvidenceProducerDeclaration CreateProducer(params EvidenceTestProject[] projects) =>
-        new(
-            "release-tooling-tests",
-            EvidenceTestProducerContract.Kind,
-            "1.0.0",
-            [],
-            [EvidenceTestProducerContract.AssertionId],
-            [new EvidenceArtifactSlot(EvidenceTestProducerContract.ReceiptSlotLogicalName, "test", EvidenceTestProducerContract.ReceiptMediaType, true, 65536)],
-            900)
-        {
-            Test = new EvidenceTestDeclaration(projects.Length == 0 ? [new EvidenceTestProject(ProjectPath)] : projects),
-        };
-
-    private static EvidencePolicy CreatePolicy(EvidenceProducerDeclaration producer) => new(
-        "sample",
-        "1",
-        "tests",
-        [
-            new EvidenceProfile(
-                "tests",
-                EvidenceProfileScope.Targeted,
-                [],
-                [producer],
-                [new EvidenceObligation("tests-complete", "tooling", "Selected tests ran and passed.", [producer.Id], EvidenceTestProducerContract.AssertionId)]),
-        ],
-        []);
 
     /// <summary>The project entry shape of readers released before groups: <c>Filter</c> is a string.</summary>
     private sealed record ReleasedTestProject(string Path)

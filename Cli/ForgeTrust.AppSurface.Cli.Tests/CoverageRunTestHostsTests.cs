@@ -26,6 +26,44 @@ public sealed class CoverageRunTestHostsTests
         Assert.Contains(expected, exception.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// The runner and <see cref="TestHostContract"/> each read a project's host list, in assemblies that cannot share
+    /// code. This pins them together: the same names, and the same lists accepted and refused.
+    /// </summary>
+    [Theory]
+    [InlineData(" alpha ; b.c_d-9 ;; ")]
+    [InlineData("a b;c")]
+    [InlineData("alpha;Alpha")]
+    [InlineData("alpha;alpha")]
+    [InlineData("Default")]
+    [InlineData("default")]
+    [InlineData("a/b")]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    [InlineData("")]
+    public void ParseNames_AcceptsExactlyTheListsTheHostContractAccepts(string value)
+    {
+        Assert.Equal(TestHostContract.TraitName, CoverageRunTestHosts.TraitName);
+        Assert.Equal(TestHostContract.DefaultHost, CoverageRunTestHosts.DefaultHost);
+
+        var declared = TestHostContract.ParseDeclaredHosts(value);
+        var everyNameUsed = declared
+            .Distinct(StringComparer.Ordinal)
+            .Select(name => KeyValuePair.Create<string, IReadOnlyCollection<string>>($"Suite.{name}", [name]));
+        var contractProblems = TestHostContract.FindProblems(declared, everyNameUsed);
+
+        var runnerError = Record.Exception(() => CoverageRunTestHosts.ParseNames(value));
+        if (runnerError is null)
+        {
+            Assert.Empty(contractProblems);
+            Assert.Equal(CoverageRunTestHosts.ParseNames(value), declared);
+        }
+        else
+        {
+            Assert.IsType<FormatException>(runnerError);
+            Assert.NotEmpty(contractProblems);
+        }
+    }
+
     [Fact]
     public void TryReadPlan_ReadsHostsAndOutputDirectory()
     {
@@ -72,15 +110,15 @@ public sealed class CoverageRunTestHostsTests
     [InlineData("RunConfiguration.TestCaseFilter=Category=Fast", true)]
     [InlineData("-p:OutDir=/elsewhere/", true)]
     [InlineData("--blame-crash", false)]
-    public void HasCallerSelection_FindsArgumentsThatSelectListOrRelocateTests(string argument, bool expected)
+    public void CallerOwnsSelectionOrOutput_FindsArgumentsThatSelectListOrRelocateTests(string argument, bool expected)
     {
-        Assert.Equal(expected, CoverageRunTestHosts.HasCallerSelection(["--nologo", argument]));
+        Assert.Equal(expected, CoverageRunTestHosts.CallerOwnsSelectionOrOutput(["--nologo", argument]));
     }
 
     [Fact]
-    public void HasCallerSelection_IsFalseWithoutArguments()
+    public void CallerOwnsSelectionOrOutput_IsFalseWithoutArguments()
     {
-        Assert.False(CoverageRunTestHosts.HasCallerSelection([]));
+        Assert.False(CoverageRunTestHosts.CallerOwnsSelectionOrOutput([]));
     }
 
     [Theory]
@@ -123,7 +161,7 @@ public sealed class CoverageRunTestHostsTests
     [Fact]
     public void CopyOutput_CopiesFilesAndDirectoriesAndRecreatesLinks()
     {
-        using var temp = TempDirectory.Create("appsurface-test-hosts-");
+        using var temp = TestDirectory.Create();
         var source = TestPathUtils.PathUnder(temp.Path, "source");
         temp.WriteFile("source/app.dll", "app");
         temp.WriteFile("source/runtimes/unix/native.so", "native");
@@ -201,7 +239,7 @@ public sealed class CoverageRunTestHostsTests
     [Fact]
     public void MergeJunit_KeepsEverySuiteUnderOneRoot()
     {
-        using var temp = TempDirectory.Create("appsurface-test-hosts-");
+        using var temp = TestDirectory.Create();
         var single = temp.WriteFile("a.xml", "<testsuite name=\"a\" tests=\"1\"><testcase name=\"One\" /></testsuite>");
         var wrapped = temp.WriteFile("b.xml", "<testsuites><testsuite name=\"b\" /><testsuite name=\"c\" /></testsuites>");
         var destination = temp.WriteFile("junit.xml", "stale");
@@ -219,37 +257,4 @@ public sealed class CoverageRunTestHostsTests
         {
             Properties = new { TestHosts = hosts, TargetDir = targetDirectory, TargetFrameworks = targetFrameworks, TargetFramework = "net10.0" },
         });
-
-    private sealed class TempDirectory : IDisposable
-    {
-        private TempDirectory(string path)
-        {
-            Path = path;
-        }
-
-        public string Path { get; }
-
-        public static TempDirectory Create(string prefix)
-        {
-            var path = TestPathUtils.PathUnder(System.IO.Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(path);
-            return new TempDirectory(path);
-        }
-
-        public string WriteFile(string relativePath, string contents)
-        {
-            var path = TestPathUtils.PathUnder(Path, relativePath);
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, contents);
-            return path;
-        }
-
-        public void Dispose()
-        {
-            if (Directory.Exists(Path))
-            {
-                Directory.Delete(Path, recursive: true);
-            }
-        }
-    }
 }

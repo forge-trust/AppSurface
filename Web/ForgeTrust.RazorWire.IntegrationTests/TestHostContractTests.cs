@@ -3,7 +3,7 @@ namespace ForgeTrust.RazorWire.IntegrationTests;
 public sealed class TestHostContractTests
 {
     [Fact]
-    public void HostTraitsMatchTheProjectHostList()
+    public void HostsTraitsAndCollectionsAgreeWithTheProject()
     {
         var project = TestPathUtils.PathUnder(
             TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
@@ -11,14 +11,7 @@ public sealed class TestHostContractTests
             "ForgeTrust.RazorWire.IntegrationTests",
             "ForgeTrust.RazorWire.IntegrationTests.csproj");
 
-        Assert.NotEmpty(TestHostContract.ReadDeclaredHosts(project));
-        Assert.Empty(TestHostContract.FindProblems(typeof(TestHostContractTests).Assembly, project));
-    }
-
-    [Fact]
-    public void NoCollectionIsSplitAcrossHosts()
-    {
         // Every collection here owns a server and a browser, so none is claimed as process-local.
-        Assert.Empty(TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, []));
+        Assert.Empty(TestHostContract.FindAllProblems(typeof(TestHostContractTests).Assembly, project, []));
     }
 }

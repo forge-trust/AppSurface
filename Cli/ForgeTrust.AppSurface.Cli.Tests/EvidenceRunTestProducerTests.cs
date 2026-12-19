@@ -262,14 +262,7 @@ public sealed class EvidenceRunTestProducerTests
     public async Task Explain_ShouldListProjectsFiltersAndMinimumsWithThePreviewLine()
     {
         using var fixture = Fixture.Create(filter: "FullyQualifiedName~A", minimumTests: 7);
-        var command = new EvidenceExplainCommand(new EvidenceCliWorkflow(new EvidencePlanner()))
-        {
-            PolicyPath = fixture.PolicyPath,
-            Paths = ["scripts/build.sh"],
-            OutputDirectory = fixture.Output,
-        };
-
-        await command.ExecuteAsync(fixture.Console);
+        await fixture.ExplainAsync();
 
         var output = fixture.Console.ReadOutputString();
         Assert.Contains("Test producer 'tooling-tests' (timeout 900s):", output, StringComparison.Ordinal);
@@ -291,14 +284,7 @@ public sealed class EvidenceRunTestProducerTests
     public async Task Explain_ShouldShowAGroupWithTheFilterItRunsAs()
     {
         using var fixture = Fixture.Create(group: "lifecycle-cli", minimumTests: 7);
-        var command = new EvidenceExplainCommand(new EvidenceCliWorkflow(new EvidencePlanner()))
-        {
-            PolicyPath = fixture.PolicyPath,
-            Paths = ["scripts/build.sh"],
-            OutputDirectory = fixture.Output,
-        };
-
-        await command.ExecuteAsync(fixture.Console);
+        await fixture.ExplainAsync();
 
         Assert.Contains(
             "  tests/A/A.csproj | group: lifecycle-cli (filter: TestGroup=lifecycle-cli) | minimumTests: 7",
@@ -315,14 +301,7 @@ public sealed class EvidenceRunTestProducerTests
     public async Task Explain_ShouldReportANullGroupForAFilteredEntry()
     {
         using var fixture = Fixture.Create(filter: "FullyQualifiedName~A");
-        var command = new EvidenceExplainCommand(new EvidenceCliWorkflow(new EvidencePlanner()))
-        {
-            PolicyPath = fixture.PolicyPath,
-            Paths = ["scripts/build.sh"],
-            OutputDirectory = fixture.Output,
-        };
-
-        await command.ExecuteAsync(fixture.Console);
+        await fixture.ExplainAsync();
 
         using var summary = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Output, "evidence-summary.json")));
         var project = summary.RootElement.GetProperty("testProducers")[0].GetProperty("projects")[0];
@@ -682,7 +661,7 @@ public sealed class EvidenceRunTestProducerTests
                 "1.0.0",
                 [],
                 [EvidenceTestProducerContract.AssertionId],
-                isTest ? [new EvidenceArtifactSlot(EvidenceTestProducerContract.ReceiptSlotLogicalName, "test", EvidenceTestProducerContract.ReceiptMediaType, true, 65536)] : [],
+                isTest ? [TestProducerPolicyFixtures.ReceiptSlot(65536)] : [],
                 900)
             {
                 Test = isTest ? new EvidenceTestDeclaration([new EvidenceTestProject(ProjectPath) { Filter = filter, Group = group, MinimumTests = minimumTests }]) : null,
@@ -736,6 +715,14 @@ public sealed class EvidenceRunTestProducerTests
             };
             await command.ExecuteAsync(Console);
         }
+
+        public Task ExplainAsync() =>
+            new EvidenceExplainCommand(new EvidenceCliWorkflow(new EvidencePlanner()))
+            {
+                PolicyPath = PolicyPath,
+                Paths = ["scripts/build.sh"],
+                OutputDirectory = Output,
+            }.ExecuteAsync(Console).AsTask();
 
         public async Task<EvidenceManifest> VerifyAsync() =>
             (await new EvidenceCliWorkflow(new EvidencePlanner()).VerifyAsync(

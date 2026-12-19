@@ -390,7 +390,7 @@ public sealed class EvidenceNamedPlanTests
             "1",
             [],
             [EvidenceTestProducerContract.AssertionId],
-            [new EvidenceArtifactSlot(EvidenceTestProducerContract.ReceiptSlotLogicalName, "test", EvidenceTestProducerContract.ReceiptMediaType, true, 65536)],
+            [TestProducerPolicyFixtures.ReceiptSlot(65536)],
             60)
         {
             Test = new EvidenceTestDeclaration([new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli" }]),

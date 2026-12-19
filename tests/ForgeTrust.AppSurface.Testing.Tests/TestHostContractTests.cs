@@ -15,7 +15,7 @@ public sealed class TestHostContractTests : IDisposable
     }
 
     [Fact]
-    public void FindProblems_ShouldAcceptOneListedShardPerTest()
+    public void FindProblems_ShouldAcceptOneListedHostPerTest()
     {
         var problems = TestHostContract.FindProblems(
             ["alpha", "beta"],
@@ -41,6 +41,49 @@ public sealed class TestHostContractTests : IDisposable
                 "TestHosts lists 'unused', but no test carries that trait.",
             ],
             problems);
+    }
+
+    [Fact]
+    public void FindProblems_ShouldReportListedNamesTheRunnerWouldRefuse()
+    {
+        var problems = TestHostContract.FindProblems(
+            ["alpha", "Alpha", "Default", "a/b", new string('x', 65)],
+            [Test("Suite.First", "alpha")]);
+
+        Assert.Equal(
+            [
+                "TestHosts lists 'Alpha' more than once.",
+                "TestHosts lists the reserved host 'default'.",
+                "TestHosts name 'a/b' must be 1 to 64 letters, digits, '.', '_' or '-'.",
+                $"TestHosts name '{new string('x', 65)}' must be 1 to 64 letters, digits, '.', '_' or '-'.",
+            ],
+            problems);
+    }
+
+    [Fact]
+    public void ParseDeclaredHosts_ShouldRemoveAllWhiteSpaceAndEmptyEntries()
+    {
+        Assert.Equal(["alpha", "be.ta"], TestHostContract.ParseDeclaredHosts(" alpha ;\n be .ta;; "));
+        Assert.Empty(TestHostContract.ParseDeclaredHosts(null));
+    }
+
+    [Fact]
+    public void FindAllProblems_ShouldCombineBothChecksAndReportAProjectWithoutHosts()
+    {
+        var assembly = typeof(TestHostSampleTests).Assembly;
+        var declared = WriteProject("<TestHosts>sample-base</TestHosts>");
+
+        Assert.Equal(
+            [
+                .. TestHostContract.FindProblems(assembly, declared),
+                .. TestHostContract.FindCollectionProblems(assembly, []),
+            ],
+            TestHostContract.FindAllProblems(assembly, declared, []));
+        Assert.Equal(
+            "TestHosts declares no host.",
+            TestHostContract.FindAllProblems(assembly, WriteProject(string.Empty), [])[0]);
+        Assert.Throws<ArgumentNullException>(() => TestHostContract.FindAllProblems(null!, declared, []));
+        Assert.Throws<ArgumentNullException>(() => TestHostContract.FindAllProblems(assembly, declared, null!));
     }
 
     [Fact]
@@ -124,7 +167,7 @@ public sealed class TestHostContractTests : IDisposable
     }
 
     [Fact]
-    public void ReadTestHosts_ShouldSkipTestsWithoutAShardTrait()
+    public void ReadTestHosts_ShouldSkipTestsWithoutAHostTrait()
     {
         var tests = TestHostContract.ReadTestHosts(typeof(TestHostContractTests).Assembly);
 

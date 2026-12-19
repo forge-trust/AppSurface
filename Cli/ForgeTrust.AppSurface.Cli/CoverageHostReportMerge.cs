@@ -47,6 +47,7 @@ internal static class CoverageHostReportMerge
     {
         DtdProcessing = DtdProcessing.Prohibit,
         XmlResolver = null,
+        Async = true,
     };
 
     /// <summary>
@@ -78,7 +79,7 @@ internal static class CoverageHostReportMerge
 
         XDocument template;
         await using (var input = new FileStream(hosts[0].CoberturaPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true))
-        using (var reader = XmlReader.Create(input, new XmlReaderSettings { DtdProcessing = ReaderSettings.DtdProcessing, XmlResolver = null, Async = true }))
+        using (var reader = XmlReader.Create(input, ReaderSettings))
         {
             template = await XDocument.LoadAsync(reader, LoadOptions.None, cancellationToken).ConfigureAwait(false);
         }
@@ -167,25 +168,25 @@ internal static class CoverageHostReportMerge
         string host)
     {
         var index = new Dictionary<(string, string, string, string), MethodReport>();
-        foreach (var module in modules)
+        foreach (var (key, method) in Methods(modules))
         {
-            foreach (var document in module.Documents)
+            if (!index.TryAdd(key, method))
             {
-                foreach (var type in document.Classes)
-                {
-                    foreach (var method in type.Methods)
-                    {
-                        if (!index.TryAdd((module.Name, document.Path, type.Name, method.Signature), method))
-                        {
-                            throw new CoverageHostReportMergeException($"host '{host}': duplicate method '{method.Signature}'");
-                        }
-                    }
-                }
+                throw new CoverageHostReportMergeException($"host '{host}': duplicate method '{method.Signature}'");
             }
         }
 
         return index;
     }
+
+    /// <summary>Every method of a host's report with the identity two hosts must agree on.</summary>
+    private static IEnumerable<((string Module, string Document, string Class, string Method) Key, MethodReport Method)> Methods(
+        List<ModuleReport> modules) =>
+        from module in modules
+        from document in module.Documents
+        from type in document.Classes
+        from method in type.Methods
+        select ((module.Name, document.Path, type.Name, method.Signature), method);
 
     private static void Add(
         Dictionary<(string Module, string Document, string Class, string Method), MethodReport> index,
@@ -194,24 +195,15 @@ internal static class CoverageHostReportMerge
         string otherHost)
     {
         var matched = 0;
-        foreach (var module in other)
+        foreach (var (key, method) in Methods(other))
         {
-            foreach (var document in module.Documents)
+            if (!index.TryGetValue(key, out var target))
             {
-                foreach (var type in document.Classes)
-                {
-                    foreach (var method in type.Methods)
-                    {
-                        if (!index.TryGetValue((module.Name, document.Path, type.Name, method.Signature), out var target))
-                        {
-                            throw Disagreement(firstHost, otherHost, $"method '{method.Signature}' is reported by only one of them");
-                        }
-
-                        AddMethod(target, method, firstHost, otherHost);
-                        matched++;
-                    }
-                }
+                throw Disagreement(firstHost, otherHost, $"method '{method.Signature}' is reported by only one of them");
             }
+
+            AddMethod(target, method, firstHost, otherHost);
+            matched++;
         }
 
         if (matched != index.Count)

@@ -521,7 +521,7 @@ public sealed class TestEvidenceProducerTests
                 "1.0.0",
                 [],
                 [EvidenceTestProducerContract.AssertionId],
-                [new EvidenceArtifactSlot(EvidenceTestProducerContract.ReceiptSlotLogicalName, "test", EvidenceTestProducerContract.ReceiptMediaType, true, 65536)],
+                [TestProducerPolicyFixtures.ReceiptSlot(65536)],
                 900)
             {
                 Test = new EvidenceTestDeclaration(projects),

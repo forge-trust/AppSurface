@@ -175,9 +175,9 @@ internal static partial class CoverageRunTestHosts
 
         if (HostLimit(request, project, int.MaxValue) < 2)
         {
-            return project.IsExclusive || request.RunsOneProject
-                ? "--test-host-parallelism 1 allows one test process"
-                : "--parallelism or --test-host-parallelism allows one test process";
+            return SharesTestProcessSlots(request, project)
+                ? "--parallelism or --test-host-parallelism allows one test process"
+                : "--test-host-parallelism 1 allows one test process";
         }
 
         if (!testsSkipBuild)
@@ -185,15 +185,19 @@ internal static partial class CoverageRunTestHosts
             return "tests build their own output";
         }
 
-        return HasCallerSelection(request.TestArguments) ? "a test argument already selects or lists tests" : null;
+        return CallerOwnsSelectionOrOutput(request.TestArguments) ? "a test argument already selects or lists tests" : null;
     }
 
     /// <summary>
-    /// Reports whether caller test arguments filter or list tests, in which case hosts step aside.
+    /// Reports whether caller test arguments already decide what hosts must decide, in which case hosts step aside.
     /// </summary>
     /// <param name="testArguments">Exact caller tokens in their original order.</param>
-    /// <returns><see langword="true"/> for <c>--filter</c>, <c>--list-tests</c>, <c>-t</c> or any test-case-filter setting.</returns>
-    public static bool HasCallerSelection(IReadOnlyList<string> testArguments) =>
+    /// <returns>
+    /// <see langword="true"/> for <c>--filter</c>, <c>--list-tests</c>, <c>-t</c> or any test-case-filter setting,
+    /// because each host selects its tests with its own filter; and for any <c>OutDir=</c> property, because each
+    /// host runs on its own copy of the build output and passes its own <c>OutDir</c>.
+    /// </returns>
+    public static bool CallerOwnsSelectionOrOutput(IReadOnlyList<string> testArguments) =>
         testArguments.Any(argument =>
             argument is "--filter" or "--list-tests" or "-t"
             || argument.StartsWith("--filter:", StringComparison.OrdinalIgnoreCase)
@@ -223,8 +227,24 @@ internal static partial class CoverageRunTestHosts
     public static int HostLimit(CoverageRunRequest request, CoverageRunProject project, int hostCount)
     {
         var limit = Math.Min(hostCount, ResolveParallelism(request.TestHostParallelism, Environment.ProcessorCount));
-        return project.IsExclusive || request.RunsOneProject ? limit : Math.Min(limit, request.Parallelism);
+        return SharesTestProcessSlots(request, project) ? Math.Min(limit, request.Parallelism) : limit;
     }
+
+    /// <summary>
+    /// Decides whether <paramref name="project"/>'s test processes count against <c>--parallelism</c>.
+    /// </summary>
+    /// <param name="request">The validated run request.</param>
+    /// <param name="project">The project about to run.</param>
+    /// <returns>
+    /// <see langword="false"/> for an exclusive project and for the only project of a run: both have the machine to
+    /// themselves, so only <c>--test-host-parallelism</c> bounds their hosts. <see langword="true"/> otherwise.
+    /// </returns>
+    /// <remarks>
+    /// This is the one statement of that rule. The scheduler hands out slots, <see cref="HostLimit"/> caps hosts and
+    /// <see cref="StepAsideReason"/> words its message from it, so a new exemption is added here and nowhere else.
+    /// </remarks>
+    public static bool SharesTestProcessSlots(CoverageRunRequest request, CoverageRunProject project) =>
+        !project.IsExclusive && !request.RunsOneProject;
 
     /// <summary>
     /// Takes one test-process slot, waiting until one is free.
@@ -400,6 +420,12 @@ internal static partial class CoverageRunTestHosts
         return missing.Key is null ? null : $"no host lists '{Bound(missing.Key)}'";
     }
 
+    private static readonly XmlReaderSettings JunitReaderSettings = new()
+    {
+        DtdProcessing = DtdProcessing.Prohibit,
+        XmlResolver = null,
+    };
+
     /// <summary>
     /// Combines the hosts' JUnit files into the one file a project publishes.
     /// </summary>
@@ -411,7 +437,7 @@ internal static partial class CoverageRunTestHosts
         var root = new XElement("testsuites");
         foreach (var file in hostFiles)
         {
-            using var reader = XmlReader.Create(file, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+            using var reader = XmlReader.Create(file, JunitReaderSettings);
             var document = XDocument.Load(reader);
             if (document.Root is null)
             {
@@ -481,12 +507,20 @@ internal sealed partial class CoverageRunWorkflow
         return null;
     }
 
-    private async Task<CoverageRunTestHostsOutcome> RunProjectTestHostsAsync(
+    /// <summary>
+    /// One project's run across its test hosts: list, check the partition, run each host, then combine what they wrote.
+    /// </summary>
+    /// <remarks>
+    /// The type exists so each phase is a method that can be read on its own; the constructor arguments are the
+    /// project's run context and do not change between phases. <see cref="RunAsync"/> is the only entry point and
+    /// runs the phases in order. A phase that fails returns the project's outcome and no later phase runs, with one
+    /// exception: host logs and test results are combined even when a host failed, so the failure can be read.
+    /// </remarks>
+    private sealed class TestHostProjectRun(
+        CoverageRunWorkflow workflow,
         CoverageRunRequest request,
         CoverageProjectResolution resolution,
         string outputDirectory,
-        string projectOutputDirectory,
-        CoverageRunScheduleEntry entry,
         CoverageRunProjectExecutionState state,
         CoverageRunTestHostPlan plan,
         CoverageRunDriverInvocation driverInvocation,
@@ -498,17 +532,52 @@ internal sealed partial class CoverageRunWorkflow
         CoverageRunConsoleSink console,
         CancellationToken cancellationToken)
     {
-        var project = entry.Project;
-        var inventory = request.ArtifactSession?.Inventory;
-        var hostsDirectory = Path.Join(projectOutputDirectory, "hosts");
-        Directory.CreateDirectory(hostsDirectory);
-        var limit = CoverageRunTestHosts.HostLimit(request, project, plan.AllHosts.Count);
-        await console.WriteOutputAsync(
-            $"Test hosts: {project.RelativePath} runs {plan.AllHosts.Count.ToString(CultureInfo.InvariantCulture)} hosts ({string.Join(", ", plan.AllHosts)}), at most {limit.ToString(CultureInfo.InvariantCulture)} at once.",
-            cancellationToken);
-        using var gate = new SemaphoreSlim(limit);
+        private readonly CoverageRunScheduleEntry _entry = state.Entry;
+        private readonly CoverageRunProject _project = state.Entry.Project;
+        private readonly CoverageArtifactInventory? _inventory = request.ArtifactSession?.Inventory;
+        private readonly string _hostsDirectory = Path.Join(driverInvocation.ProjectOutputDirectory, "hosts");
 
-        async Task<T> GatedAsync<T>(Func<Task<T>> work)
+        internal async Task<CoverageRunTestHostsOutcome> RunAsync()
+        {
+            Directory.CreateDirectory(_hostsDirectory);
+            var limit = CoverageRunTestHosts.HostLimit(request, _project, plan.AllHosts.Count);
+            await console.WriteOutputAsync(
+                $"Test hosts: {_project.RelativePath} runs {plan.AllHosts.Count.ToString(CultureInfo.InvariantCulture)} hosts ({string.Join(", ", plan.AllHosts)}), at most {limit.ToString(CultureInfo.InvariantCulture)} at once.",
+                cancellationToken);
+            using var gate = new SemaphoreSlim(limit);
+
+            var (hostListings, planFailure) = await ListHostsAsync(gate);
+            if (planFailure is not null)
+            {
+                return await ReportPartitionFailureAsync(planFailure);
+            }
+
+            var runs = await Task.WhenAll(
+                plan.AllHosts.Select(host => GatedAsync(gate, () => RunHostAsync(host, hostListings[host].Count))));
+            await WriteCombinedLogAsync(runs);
+            await CombineTestResultsAsync(runs);
+
+            var exitCode = runs.Select(run => run.Result.ExitCode).FirstOrDefault(code => code != 0);
+            if (runs.FirstOrDefault(run => run.Result.ExitCode != 0) is { } failed)
+            {
+                // Hang diagnostics are read from one results directory; point them at the first failing host.
+                state.OwnedResultsDirectory = failed.RawResultsDirectory;
+            }
+
+            var results = runs.Select(run => run.Result).ToArray();
+            if (runs.FirstOrDefault(run => run.Normalization.Status != "produced") is { } unproduced)
+            {
+                return new CoverageRunTestHostsOutcome(
+                    exitCode,
+                    unproduced.Normalization with { Cause = $"host '{unproduced.Result.Host}': {unproduced.Normalization.Cause}" },
+                    results);
+            }
+
+            return await MergeCoverageAsync(runs, exitCode, results);
+        }
+
+        /// <summary>Runs one listing or one host inside the project's host limit and, when shared, a test process slot.</summary>
+        private async Task<T> GatedAsync<T>(SemaphoreSlim gate, Func<Task<T>> work)
         {
             await gate.WaitAsync(cancellationToken);
             try
@@ -522,18 +591,46 @@ internal sealed partial class CoverageRunWorkflow
             }
         }
 
-        // The partition check: every host's listing against the unfiltered listing, on the uninstrumented output.
-        async Task<IReadOnlyList<string>?> ListAsync(string? host)
+        /// <summary>
+        /// The partition check: every host's listing against the unfiltered listing, on the uninstrumented output.
+        /// </summary>
+        /// <returns>Each host's listed tests, or the reason the hosts do not partition the project.</returns>
+        private async Task<(Dictionary<string, IReadOnlyList<string>> Listings, string? Failure)> ListHostsAsync(SemaphoreSlim gate)
         {
-            var directory = host is null ? hostsDirectory : Path.Join(hostsDirectory, host);
+            var listings = await Task.WhenAll(
+                new string?[] { null }.Concat(plan.AllHosts).Select(host => GatedAsync(gate, () => ListAsync(host))));
+            var hostListings = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+            if (listings[0] is not { } all)
+            {
+                return (hostListings, "the project's tests could not be listed");
+            }
+
+            for (var i = 0; i < plan.AllHosts.Count; i++)
+            {
+                if (listings[i + 1] is not { Count: > 0 } names)
+                {
+                    return (hostListings, $"host '{plan.AllHosts[i]}' lists no tests, or its tests could not be listed");
+                }
+
+                hostListings[plan.AllHosts[i]] = names;
+            }
+
+            return (hostListings, CoverageRunTestHosts.PartitionFailure(all, hostListings));
+        }
+
+        /// <summary>Lists the project's tests, or one host's when <paramref name="host"/> is given.</summary>
+        /// <returns>The listed names, or <see langword="null"/> when the listing failed.</returns>
+        private async Task<IReadOnlyList<string>?> ListAsync(string? host)
+        {
+            var directory = host is null ? _hostsDirectory : Path.Join(_hostsDirectory, host);
             Directory.CreateDirectory(directory);
             var listLog = Path.Join(directory, "list-tests.log");
-            var before = inventory?.ObserveBeforeWrite(listLog);
+            var before = _inventory?.ObserveBeforeWrite(listLog);
             try
             {
                 var args = new List<string>
                 {
-                    "test", project.FullPath, "--configuration", request.Configuration, "--no-build", "--no-restore", "--nologo", "-tl:off", "--list-tests",
+                    "test", _project.FullPath, "--configuration", request.Configuration, "--no-build", "--no-restore", "--nologo", "-tl:off", "--list-tests",
                 };
                 if (host is not null)
                 {
@@ -543,11 +640,11 @@ internal sealed partial class CoverageRunWorkflow
 
                 using var operation = supervisor.Start(
                     "discovery",
-                    project.RelativePath,
-                    entry.ExecutionIndex,
-                    log: Path.GetRelativePath(outputDirectory, listLog).Replace('\\', '/'),
+                    _project.RelativePath,
+                    _entry.ExecutionIndex,
+                    log: RelativeToOutput(listLog),
                     commandOptions: ["test", "--configuration", "--list-tests", "--filter"]);
-                var listed = await _dependencies.ProcessRunner.RunAsync(
+                var listed = await workflow._dependencies.ProcessRunner.RunAsync(
                     new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, listLog, operation.ObserveBytes, operation.ReserveProcess()),
                     cancellationToken);
                 if (listed.ExitCode != 0 || !File.Exists(listLog))
@@ -559,132 +656,122 @@ internal sealed partial class CoverageRunWorkflow
             }
             finally
             {
-                inventory?.RecordAfterWrite(listLog, before);
+                _inventory?.RecordAfterWrite(listLog, before);
             }
         }
 
-        var listings = await Task.WhenAll(
-            new string?[] { null }.Concat(plan.AllHosts).Select(host => GatedAsync(() => ListAsync(host))));
-        var hostListings = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-        string? planFailure = listings[0] is null ? "the project's tests could not be listed" : null;
-        for (var i = 0; i < plan.AllHosts.Count && planFailure is null; i++)
+        private async Task<CoverageRunTestHostsOutcome> ReportPartitionFailureAsync(string planFailure)
         {
-            if (listings[i + 1] is not { Count: > 0 } names)
-            {
-                planFailure = $"host '{plan.AllHosts[i]}' lists no tests, or its tests could not be listed";
-                break;
-            }
-
-            hostListings[plan.AllHosts[i]] = names;
-        }
-
-        planFailure ??= CoverageRunTestHosts.PartitionFailure(listings[0]!, hostListings);
-        if (planFailure is not null)
-        {
-            var message = $"ASCOV141 Test hosts do not partition {project.RelativePath}: {planFailure}. No test ran. See {Path.GetRelativePath(outputDirectory, hostsDirectory).Replace('\\', '/')}/ for the listings.";
+            var message = $"ASCOV141 Test hosts do not partition {_project.RelativePath}: {planFailure}. No test ran. See {RelativeToOutput(_hostsDirectory)}/ for the listings.";
             await File.WriteAllTextAsync(logFile, message + Environment.NewLine, cancellationToken);
             await console.WriteErrorAsync(message, cancellationToken);
             return new CoverageRunTestHostsOutcome(1, new CoverageRunDriverNormalization("missing", null, "test hosts do not partition the project"), []);
         }
 
-        async Task<HostRun> RunHostAsync(string host)
+        /// <summary>Runs one host's tests on its own copy of the build output and normalizes its coverage.</summary>
+        private async Task<HostRun> RunHostAsync(string host, int listedTests)
         {
-            var hostDirectory = Path.Join(hostsDirectory, host);
+            var hostDirectory = Path.Join(_hostsDirectory, host);
             var hostLog = Path.Join(hostDirectory, "dotnet-test.log");
-            var hostCoverage = Path.Join(hostDirectory, "coverage.cobertura.xml");
+            var hostCoverage = HostCoveragePath(hostDirectory);
             var hostTestResults = testResults
-                .Select(artifact => artifact with { Path = Path.Join(hostDirectory, "junit.xml") })
+                .Select(artifact => artifact with { Path = HostTestResultPath(hostDirectory, artifact.Format) })
                 .ToArray();
             var written = new[] { hostLog, hostCoverage }.Concat(hostTestResults.Select(artifact => artifact.Path)).ToArray();
-            var before = written.ToDictionary(path => path, path => inventory?.ObserveBeforeWrite(path));
+            var before = written.ToDictionary(path => path, path => _inventory?.ObserveBeforeWrite(path));
             var invocation = CoverageRunDriverStrategy.CreateInvocation(request, hostDirectory, hangPlan);
-            inventory?.RecordFreshTree(invocation.RawResultsDirectory!);
+            _inventory?.RecordFreshTree(invocation.RawResultsDirectory!);
             var (copyRoot, copy) = CoverageRunTestHosts.OutputCopyDirectory(
                 plan.TargetDirectory,
-                Path.GetDirectoryName(project.FullPath)!,
+                Path.GetDirectoryName(_project.FullPath)!,
                 host,
                 RandomNumberGenerator.GetHexString(8).ToLowerInvariant());
-            var started = _dependencies.TimeProvider.GetTimestamp();
+            var started = workflow._dependencies.TimeProvider.GetTimestamp();
             try
             {
                 using var operation = supervisor.Start(
                     "project",
-                    project.RelativePath,
-                    entry.ExecutionIndex,
-                    log: Path.GetRelativePath(outputDirectory, hostLog).Replace('\\', '/'),
+                    _project.RelativePath,
+                    _entry.ExecutionIndex,
+                    log: RelativeToOutput(hostLog),
                     commandOptions: ["test", "--configuration", "-v", "--filter"]);
                 await Task.Run(() => CoverageRunTestHosts.CopyOutput(plan.TargetDirectory, copy, cancellationToken), cancellationToken);
                 var args = CreateTestArguments(
                     request,
-                    project,
+                    _project,
                     invocation,
                     hostTestResults,
                     skipBuildDuringTests: true,
                     hangPlan,
-                    testHostArguments:
+                    hostSelectionArguments:
                     [
                         "--filter",
                         CoverageRunTestHosts.Filter(host, plan.Hosts),
                         $"-p:OutDir={copy}{Path.DirectorySeparatorChar}",
                     ]);
-                var processResult = await _dependencies.ProcessRunner.RunAsync(
+                var processResult = await workflow._dependencies.ProcessRunner.RunAsync(
                     new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, hostLog, operation.ObserveBytes, operation.ReserveProcess()),
                     cancellationToken);
                 operation.Transition("finalizing");
-                var normalization = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
-                    invocation,
-                    cancellationToken,
-                    supervisor.Commit,
-                    deleteStagedFile: _dependencies.DeleteStagedCoverageFile);
-                string? json = null;
-                if (normalization.Status == "produced")
-                {
-                    var candidates = Directory.GetFiles(invocation.RawResultsDirectory!, "coverage.json", SearchOption.AllDirectories);
-                    if (candidates.Length == 1)
-                    {
-                        json = candidates[0];
-                    }
-                    else
-                    {
-                        normalization = new CoverageRunDriverNormalization(
-                            candidates.Length == 0 ? "missing" : "multiple",
-                            null,
-                            $"{candidates.Length.ToString(CultureInfo.InvariantCulture)} Coverlet JSON files");
-                    }
-                }
-
+                var (normalization, json) = await NormalizeHostAsync(invocation);
                 return new HostRun(
-                    new CoverageRunTestHostResult(host, ElapsedSeconds(started), processResult.ExitCode, hostLog, hostListings[host].Count),
+                    new CoverageRunTestHostResult(host, workflow.ElapsedSeconds(started), processResult.ExitCode, hostLog, listedTests),
                     normalization,
                     json,
                     invocation.RawResultsDirectory!,
-                    hostTestResults.Select(artifact => artifact.Path).ToArray());
+                    hostDirectory);
             }
             finally
             {
-                try
-                {
-                    if (Directory.Exists(copyRoot))
-                    {
-                        Directory.Delete(copyRoot, recursive: true);
-                    }
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    // The copy sits beside the build output; a leftover is removed by deleting that directory.
-                }
-
+                RemoveOutputCopy(copyRoot);
                 foreach (var path in written)
                 {
-                    inventory?.RecordAfterWrite(path, before[path]);
+                    _inventory?.RecordAfterWrite(path, before[path]);
                 }
             }
         }
 
-        var runs = await Task.WhenAll(plan.AllHosts.Select(host => GatedAsync(() => RunHostAsync(host))));
-
-        await using (var log = new FileStream(logFile, FileMode.Create, FileAccess.Write, FileShare.Read, 81920, useAsync: true))
+        /// <summary>Normalizes one host's Cobertura report and finds the Coverlet JSON the merge reads.</summary>
+        private async Task<(CoverageRunDriverNormalization Normalization, string? Json)> NormalizeHostAsync(CoverageRunDriverInvocation invocation)
         {
+            var normalization = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
+                invocation,
+                cancellationToken,
+                supervisor.Commit,
+                deleteStagedFile: workflow._dependencies.DeleteStagedCoverageFile);
+            if (normalization.Status != "produced")
+            {
+                return (normalization, null);
+            }
+
+            var candidates = Directory.GetFiles(invocation.RawResultsDirectory!, "coverage.json", SearchOption.AllDirectories);
+            return candidates.Length == 1
+                ? (normalization, candidates[0])
+                : (new CoverageRunDriverNormalization(
+                    candidates.Length == 0 ? "missing" : "multiple",
+                    null,
+                    $"{candidates.Length.ToString(CultureInfo.InvariantCulture)} Coverlet JSON files"), null);
+        }
+
+        private static void RemoveOutputCopy(string copyRoot)
+        {
+            try
+            {
+                if (Directory.Exists(copyRoot))
+                {
+                    Directory.Delete(copyRoot, recursive: true);
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // The copy sits beside the build output; a leftover is removed by deleting that directory.
+            }
+        }
+
+        /// <summary>Writes the project's log as each host's log in host order, under a header naming the host.</summary>
+        private async Task WriteCombinedLogAsync(IReadOnlyList<HostRun> runs)
+        {
+            await using var log = new FileStream(logFile, FileMode.Create, FileAccess.Write, FileShare.Read, 81920, useAsync: true);
             foreach (var run in runs)
             {
                 var header = System.Text.Encoding.UTF8.GetBytes(
@@ -698,64 +785,69 @@ internal sealed partial class CoverageRunWorkflow
             }
         }
 
-        foreach (var artifact in testResults)
+        /// <summary>Combines each requested test result artifact from the hosts' files of the same format.</summary>
+        private async Task CombineTestResultsAsync(IReadOnlyList<HostRun> runs)
         {
-            var hostFiles = runs.SelectMany(run => run.TestResultFiles).Where(File.Exists).ToArray();
-            if (hostFiles.Length == 0)
+            foreach (var artifact in testResults)
             {
-                continue;
-            }
+                var hostFiles = runs
+                    .Select(run => HostTestResultPath(run.HostDirectory, artifact.Format))
+                    .Where(File.Exists)
+                    .ToArray();
+                if (hostFiles.Length == 0)
+                {
+                    continue;
+                }
 
+                try
+                {
+                    CoverageRunTestHosts.MergeJunit(hostFiles, artifact.Path);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or XmlException)
+                {
+                    await console.WriteErrorAsync($"Test hosts: JUnit results for {_project.RelativePath} could not be combined ({exception.GetType().Name}).", cancellationToken);
+                }
+            }
+        }
+
+        /// <summary>Merges the hosts' coverage into the project's report and normalizes it as one host's would be.</summary>
+        private async Task<CoverageRunTestHostsOutcome> MergeCoverageAsync(
+            IReadOnlyList<HostRun> runs,
+            int exitCode,
+            IReadOnlyList<CoverageRunTestHostResult> results)
+        {
+            using var merge = supervisor.Start("project", _project.RelativePath, _entry.ExecutionIndex, state: "finalizing", commandOptions: ["merge-test-hosts"]);
             try
             {
-                CoverageRunTestHosts.MergeJunit(hostFiles, artifact.Path);
+                var mergedDirectory = Path.Join(driverInvocation.RawResultsDirectory!, "test-hosts");
+                Directory.CreateDirectory(mergedDirectory);
+                await CoverageHostReportMerge.MergeAsync(
+                    runs.Select(run => new CoverageHostReport(run.Result.Host, run.Json!, HostCoveragePath(run.HostDirectory))).ToArray(),
+                    Path.Join(mergedDirectory, "coverage.cobertura.xml"),
+                    cancellationToken);
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or XmlException)
+            catch (Exception exception) when (exception is CoverageHostReportMergeException or IOException or UnauthorizedAccessException or XmlException)
             {
-                await console.WriteErrorAsync($"Test hosts: JUnit results for {project.RelativePath} could not be combined ({exception.GetType().Name}).", cancellationToken);
+                var cause = exception is CoverageHostReportMergeException ? exception.Message : $"unreadable host report ({exception.GetType().Name})";
+                await console.WriteErrorAsync($"ASCOV142 Test host coverage for {_project.RelativePath} could not be combined: {cause}.", cancellationToken);
+                return new CoverageRunTestHostsOutcome(exitCode, new CoverageRunDriverNormalization("malformed", null, $"test hosts: {cause}"), results);
             }
+
+            var canonical = await workflow.NormalizeProjectAsync(request, driverInvocation, supervisor, cancellationToken);
+            return new CoverageRunTestHostsOutcome(exitCode, canonical, results);
         }
 
-        var exitCode = runs.Select(run => run.Result.ExitCode).FirstOrDefault(code => code != 0);
-        if (runs.FirstOrDefault(run => run.Result.ExitCode != 0) is { } failed)
-        {
-            // Hang diagnostics are read from one results directory; point them at the first failing host.
-            state.OwnedResultsDirectory = failed.RawResultsDirectory;
-        }
+        /// <summary>One host's canonical Cobertura report: where its normalization writes and the merge reads.</summary>
+        private static string HostCoveragePath(string hostDirectory) => Path.Join(hostDirectory, "coverage.cobertura.xml");
 
-        var results = runs.Select(run => run.Result).ToArray();
-        if (runs.FirstOrDefault(run => run.Normalization.Status != "produced") is { } unproduced)
-        {
-            return new CoverageRunTestHostsOutcome(
-                exitCode,
-                unproduced.Normalization with { Cause = $"host '{unproduced.Result.Host}': {unproduced.Normalization.Cause}" },
-                results);
-        }
+        private string RelativeToOutput(string path) => Path.GetRelativePath(outputDirectory, path).Replace('\\', '/');
 
-        using var merge = supervisor.Start("project", project.RelativePath, entry.ExecutionIndex, state: "finalizing", commandOptions: ["merge-test-hosts"]);
-        try
-        {
-            var mergedDirectory = Path.Join(driverInvocation.RawResultsDirectory!, "test-hosts");
-            Directory.CreateDirectory(mergedDirectory);
-            await CoverageHostReportMerge.MergeAsync(
-                runs.Select(run => new CoverageHostReport(run.Result.Host, run.Json!, Path.Join(hostsDirectory, run.Result.Host, "coverage.cobertura.xml"))).ToArray(),
-                Path.Join(mergedDirectory, "coverage.cobertura.xml"),
-                cancellationToken);
-        }
-        catch (Exception exception) when (exception is CoverageHostReportMergeException or IOException or UnauthorizedAccessException or XmlException)
-        {
-            var cause = exception is CoverageHostReportMergeException ? exception.Message : $"unreadable host report ({exception.GetType().Name})";
-            await console.WriteErrorAsync($"ASCOV142 Test host coverage for {project.RelativePath} could not be combined: {cause}.", cancellationToken);
-            return new CoverageRunTestHostsOutcome(exitCode, new CoverageRunDriverNormalization("malformed", null, $"test hosts: {cause}"), results);
-        }
-
-        var canonical = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
-            driverInvocation,
-            cancellationToken,
-            supervisor.Commit,
-            deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
-            removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
-        return new CoverageRunTestHostsOutcome(exitCode, canonical, results);
+        /// <summary>
+        /// One host's file for a requested test result format, such as <c>junit.xml</c>. The name carries the format so
+        /// two formats never share a file and each merged artifact reads only its own.
+        /// </summary>
+        private static string HostTestResultPath(string hostDirectory, CoverageRunTestResultFormat format) =>
+            Path.Join(hostDirectory, format.ToString().ToLowerInvariant() + ".xml");
     }
 
     private sealed record HostRun(
@@ -763,5 +855,5 @@ internal sealed partial class CoverageRunWorkflow
         CoverageRunDriverNormalization Normalization,
         string? Json,
         string RawResultsDirectory,
-        IReadOnlyList<string> TestResultFiles);
+        string HostDirectory);
 }

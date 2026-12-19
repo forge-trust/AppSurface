@@ -344,19 +344,19 @@ public sealed class CoverageRunTestHostWorkflowTests
 
     private sealed class Fixture : IDisposable
     {
-        private Fixture(string root, string hosts)
+        private readonly TestDirectory _directory;
+
+        private Fixture(TestDirectory directory, string hosts)
         {
-            Root = root;
+            _directory = directory;
             Hosts = hosts;
-            Project = TestPathUtils.PathUnder(root, "tests", "Sample.Tests", "Sample.Tests.csproj");
-            TargetDirectory = TestPathUtils.PathUnder(root, "tests", "Sample.Tests", "bin", "Debug", "net10.0") + Path.DirectorySeparatorChar;
-            Output = TestPathUtils.PathUnder(root, "coverage");
-            Directory.CreateDirectory(TargetDirectory);
-            File.WriteAllText(Project, "<Project />");
-            File.WriteAllText(TestPathUtils.PathUnder(TargetDirectory, "Sample.Tests.dll"), "assembly");
+            Project = directory.WriteFile("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
+            var assembly = directory.WriteFile("tests/Sample.Tests/bin/Debug/net10.0/Sample.Tests.dll", "assembly");
+            TargetDirectory = Path.GetDirectoryName(assembly) + Path.DirectorySeparatorChar;
+            Output = TestPathUtils.PathUnder(directory.Path, "coverage");
         }
 
-        public string Root { get; }
+        public string Root => _directory.Path;
 
         public string Hosts { get; }
 
@@ -368,9 +368,7 @@ public sealed class CoverageRunTestHostWorkflowTests
 
         public static Fixture Create(string hosts = "a;b")
         {
-            var root = TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-host-run-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(root);
-            return new Fixture(root, hosts);
+            return new Fixture(TestDirectory.Create(), hosts);
         }
 
         public HostProcessRunner Runner() => new(Hosts, TargetDirectory);
@@ -408,15 +406,13 @@ public sealed class CoverageRunTestHostWorkflowTests
             RequireNonSandbox: false)
         {
             WorkingDirectory = Root,
+
+            // One per host of the fixture. Left automatic, the limit is half the machine's logical processors, and
+            // these tests would then pass or fail by the size of the machine they run on.
+            TestHostParallelism = 3,
         };
 
-        public void Dispose()
-        {
-            if (Directory.Exists(Root))
-            {
-                Directory.Delete(Root, recursive: true);
-            }
-        }
+        public void Dispose() => _directory.Dispose();
     }
 
     /// <summary>
@@ -446,7 +442,7 @@ public sealed class CoverageRunTestHostWorkflowTests
 
         public HashSet<string> ProjectsWithoutHosts { get; } = new(StringComparer.Ordinal);
 
-        public TimeSpan TestDelay { get; set; }
+        public TimeSpan TestDelay { get; set; } = TimeSpan.FromMilliseconds(20);
 
         public int MostTestProcessesAtOnce { get; private set; }
 
@@ -518,7 +514,7 @@ public sealed class CoverageRunTestHostWorkflowTests
 
             try
             {
-                await Task.Delay(TestDelay == TimeSpan.Zero ? TimeSpan.FromMilliseconds(20) : TestDelay, cancellationToken);
+                await Task.Delay(TestDelay, cancellationToken);
             }
             finally
             {
@@ -543,34 +539,14 @@ public sealed class CoverageRunTestHostWorkflowTests
                 await File.WriteAllTextAsync(coverletOutput["/p:CoverletOutput=".Length..] + ".cobertura.xml", "<coverage />", cancellationToken);
             }
 
-            var scenario = ReportScenarios.GetValueOrDefault(filter);
             var resultsIndex = arguments.ToList().IndexOf("--results-directory");
             if (resultsIndex >= 0)
             {
-                var directory = TestPathUtils.PathUnder(arguments[resultsIndex + 1], Guid.NewGuid().ToString("D"));
-                Directory.CreateDirectory(directory);
-                var hits = filter.Length == 0 ? 1 : filter.Contains("!=", StringComparison.Ordinal) ? 1 : filter.EndsWith('a') ? 2 : 3;
-                var method = scenario == "different-shape" ? "System.Void S.A::Other()" : "System.Void S.A::M()";
-                if (scenario != "no-cobertura")
-                {
-                    await File.WriteAllTextAsync(
-                        TestPathUtils.PathUnder(directory, "coverage.cobertura.xml"),
-                        "<coverage line-rate=\"0\" branch-rate=\"0\" lines-covered=\"0\" lines-valid=\"1\" branches-covered=\"0\" branches-valid=\"0\"><packages><package name=\"S\"><classes><class name=\"S.A\" filename=\"A.cs\"><methods><method name=\"M\" signature=\"()\"><lines><line number=\"1\" hits=\"0\" branch=\"False\" /></lines></method></methods><lines><line number=\"1\" hits=\"0\" branch=\"False\" /></lines></class></classes></package></packages></coverage>",
-                        cancellationToken);
-                }
-
-                if (scenario != "no-json")
-                {
-                    var json = scenario == "unreadable-json"
-                        ? "not json"
-                        : "{\"S.dll\":{\"/s/A.cs\":{\"S.A\":{\"" + method + "\":{\"Lines\":{\"1\":" + hits.ToString(CultureInfo.InvariantCulture) + "},\"Branches\":[]}}}}}";
-                    await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory, "coverage.json"), json, cancellationToken);
-                    if (scenario == "two-json")
-                    {
-                        Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "second"));
-                        await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory, "second", "coverage.json"), json, cancellationToken);
-                    }
-                }
+                await WriteCollectorResultsAsync(
+                    TestPathUtils.PathUnder(arguments[resultsIndex + 1], Guid.NewGuid().ToString("D")),
+                    filter,
+                    ReportScenarios.GetValueOrDefault(filter),
+                    cancellationToken);
             }
 
             foreach (var logger in arguments.Where(argument => argument.StartsWith("--logger:junit;LogFilePath=", StringComparison.Ordinal)))
@@ -582,6 +558,41 @@ public sealed class CoverageRunTestHostWorkflowTests
             }
 
             return new CoverageRunProcessResult(TestExitCodes.GetValueOrDefault(filter), string.Empty);
+        }
+
+        /// <summary>
+        /// The line's hit count a run reports: 1 for the whole project or the default host, 2 for a host whose
+        /// filter ends in <c>a</c> and 3 for any other, so a merged report shows the sum of the hosts that ran.
+        /// </summary>
+        private static int HitsFor(string filter) =>
+            filter.Length == 0 || filter.Contains("!=", StringComparison.Ordinal) ? 1 : filter.EndsWith('a') ? 2 : 3;
+
+        /// <summary>Writes the collector's Cobertura and Coverlet JSON reports as <paramref name="scenario"/> shapes them.</summary>
+        private static async Task WriteCollectorResultsAsync(string directory, string filter, string? scenario, CancellationToken cancellationToken)
+        {
+            Directory.CreateDirectory(directory);
+            var hits = HitsFor(filter);
+            var method = scenario == "different-shape" ? "System.Void S.A::Other()" : "System.Void S.A::M()";
+            if (scenario != "no-cobertura")
+            {
+                await File.WriteAllTextAsync(
+                    TestPathUtils.PathUnder(directory, "coverage.cobertura.xml"),
+                    "<coverage line-rate=\"0\" branch-rate=\"0\" lines-covered=\"0\" lines-valid=\"1\" branches-covered=\"0\" branches-valid=\"0\"><packages><package name=\"S\"><classes><class name=\"S.A\" filename=\"A.cs\"><methods><method name=\"M\" signature=\"()\"><lines><line number=\"1\" hits=\"0\" branch=\"False\" /></lines></method></methods><lines><line number=\"1\" hits=\"0\" branch=\"False\" /></lines></class></classes></package></packages></coverage>",
+                    cancellationToken);
+            }
+
+            if (scenario != "no-json")
+            {
+                var json = scenario == "unreadable-json"
+                    ? "not json"
+                    : "{\"S.dll\":{\"/s/A.cs\":{\"S.A\":{\"" + method + "\":{\"Lines\":{\"1\":" + hits.ToString(CultureInfo.InvariantCulture) + "},\"Branches\":[]}}}}}";
+                await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory, "coverage.json"), json, cancellationToken);
+                if (scenario == "two-json")
+                {
+                    Directory.CreateDirectory(TestPathUtils.PathUnder(directory, "second"));
+                    await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory, "second", "coverage.json"), json, cancellationToken);
+                }
+            }
         }
     }
 

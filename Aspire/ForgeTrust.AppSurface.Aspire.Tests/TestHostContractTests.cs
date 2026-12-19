@@ -5,7 +5,7 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 public sealed class TestHostContractTests
 {
     [Fact]
-    public void ShardTraitsMatchTheProjectShardList()
+    public void HostsTraitsAndCollectionsAgreeWithTheProject()
     {
         var project = TestPathUtils.PathUnder(
             TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
@@ -13,14 +13,7 @@ public sealed class TestHostContractTests
             "ForgeTrust.AppSurface.Aspire.Tests",
             "ForgeTrust.AppSurface.Aspire.Tests.csproj");
 
-        Assert.NotEmpty(TestHostContract.ReadDeclaredHosts(project));
-        Assert.Empty(TestHostContract.FindProblems(typeof(TestHostContractTests).Assembly, project));
-    }
-
-    [Fact]
-    public void OnlyProcessLocalCollectionsAreSplitAcrossHosts()
-    {
-        Assert.Empty(TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, ProcessLocalCollections));
+        Assert.Empty(TestHostContract.FindAllProblems(typeof(TestHostContractTests).Assembly, project, ProcessLocalCollections));
     }
 
     // Each name is a claim that the collection guards only state inside one process, so its classes may run in

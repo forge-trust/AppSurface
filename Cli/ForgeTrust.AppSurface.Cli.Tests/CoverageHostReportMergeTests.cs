@@ -11,7 +11,7 @@ public sealed class CoverageHostReportMergeTests
     [Fact]
     public async Task MergeAsync_SumsLineHitsAndUnionsBranchArmsAcrossHosts()
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var first = Write(repo, "default", new Sample { RunHits = [1, 1, 0], ArmHits = [1, 0], GoHits = 0 });
         var second = Write(repo, "extra", new Sample { RunHits = [0, 2, 0], ArmHits = [0, 3], GoHits = 4 });
         var destination = TestPathUtils.PathUnder(repo.Path, "merged.xml");
@@ -53,7 +53,7 @@ public sealed class CoverageHostReportMergeTests
     [Fact]
     public async Task MergeAsync_OneHost_RecomputesTheSameReportWithCoverletRounding()
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var only = Write(repo, "default", new Sample { RunHits = [5, 0, 0], ArmHits = [0, 0], GoHits = 0 });
         var destination = TestPathUtils.PathUnder(repo.Path, "merged.xml");
 
@@ -72,7 +72,7 @@ public sealed class CoverageHostReportMergeTests
     [Fact]
     public async Task MergeAsync_SaturatesHitsAtTheCollectorMaximum()
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var first = Write(repo, "default", new Sample { GoHits = int.MaxValue });
         var second = Write(repo, "extra", new Sample { GoHits = 7 });
         var destination = TestPathUtils.PathUnder(repo.Path, "merged.xml");
@@ -86,7 +86,7 @@ public sealed class CoverageHostReportMergeTests
     [Fact]
     public async Task MergeAsync_RejectsNoHostsAndAnExistingDestination()
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var only = Write(repo, "default", new Sample());
         var destination = repo.WriteFile("merged.xml", "<coverage />");
 
@@ -116,7 +116,7 @@ public sealed class CoverageHostReportMergeTests
     [MemberData(nameof(HostDisagreements))]
     public async Task MergeAsync_RejectsHostsThatReportDifferentShapes(string change, string expected)
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var first = Write(repo, "default", new Sample());
         var second = Write(repo, "extra", new Sample { JsonChange = change });
 
@@ -137,7 +137,7 @@ public sealed class CoverageHostReportMergeTests
     [InlineData("{\"m.dll\":{\"a.cs\":{\"C\":{\"M\":{\"Lines\":{\"99999999999\":1}}}}}}", "OverflowException")]
     public async Task MergeAsync_RejectsMalformedJson(string json, string cause)
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var host = Write(repo, "default", new Sample()) with { JsonPath = repo.WriteFile("bad.json", json) };
 
         var exception = await Assert.ThrowsAsync<CoverageHostReportMergeException>(
@@ -149,7 +149,7 @@ public sealed class CoverageHostReportMergeTests
     [Fact]
     public async Task MergeAsync_RejectsDuplicateMethodsAndNegativeHits()
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var duplicate = Write(repo, "default", new Sample()) with
         {
             JsonPath = repo.WriteFile("duplicate.json", "{\"m.dll\":{\"a.cs\":{\"C\":{\"M\":{},\"M\":{}}}}}"),
@@ -189,7 +189,7 @@ public sealed class CoverageHostReportMergeTests
     [MemberData(nameof(TemplateMismatches))]
     public async Task MergeAsync_RejectsACoberturaTemplateThatDoesNotMatchItsJson(string change, string expected)
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var host = Write(repo, "default", new Sample { XmlChange = change });
 
         var exception = await Assert.ThrowsAsync<CoverageHostReportMergeException>(
@@ -202,7 +202,7 @@ public sealed class CoverageHostReportMergeTests
     [Fact]
     public async Task MergeAsync_CountsBranchArmsOfMethodsWithoutLinesTowardTheClass()
     {
-        using var repo = TempDirectory.Create("appsurface-host-merge-");
+        using var repo = TestDirectory.Create();
         var host = Write(repo, "default", new Sample { RunHits = [1, 1, 1], ArmHits = [1, 1], EmptyArmHits = 0 });
         var destination = TestPathUtils.PathUnder(repo.Path, "merged.xml");
 
@@ -213,7 +213,7 @@ public sealed class CoverageHostReportMergeTests
         Assert.Equal("0.6666", (string?)root.Descendants("class").First().Attribute("branch-rate"));
     }
 
-    private static CoverageHostReport Write(TempDirectory repo, string host, Sample sample) => new(
+    private static CoverageHostReport Write(TestDirectory repo, string host, Sample sample) => new(
         host,
         repo.WriteFile($"{host}/coverage.json", sample.Json()),
         repo.WriteFile($"{host}/coverage.cobertura.xml", sample.Cobertura()));
@@ -309,38 +309,5 @@ public sealed class CoverageHostReportMergeTests
 
         private static string Arm(int line, int offset, int end, int path, int ordinal, int hits) =>
             $"{{\"Line\":{line},\"Offset\":{offset},\"EndOffset\":{end},\"Path\":{path},\"Ordinal\":{ordinal},\"Hits\":{hits}}}";
-    }
-
-    private sealed class TempDirectory : IDisposable
-    {
-        private TempDirectory(string path)
-        {
-            Path = path;
-        }
-
-        public string Path { get; }
-
-        public static TempDirectory Create(string prefix)
-        {
-            var path = TestPathUtils.PathUnder(System.IO.Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(path);
-            return new TempDirectory(path);
-        }
-
-        public string WriteFile(string relativePath, string contents)
-        {
-            var path = TestPathUtils.PathUnder(Path, relativePath);
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, contents);
-            return path;
-        }
-
-        public void Dispose()
-        {
-            if (Directory.Exists(Path))
-            {
-                Directory.Delete(Path, recursive: true);
-            }
-        }
     }
 }

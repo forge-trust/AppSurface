@@ -1,6 +1,7 @@
 namespace ForgeTrust.AppSurface.Testing;
 
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 /// <summary>
@@ -22,12 +23,12 @@ using System.Xml.Linq;
 /// so each project names the collections it has judged process-local and every other split is reported.
 /// </para>
 /// <para>
-/// Call <see cref="FindProblems(Assembly, string)" /> from one test in each sharded project and assert that the result
-/// is empty. The repository's test-sharding guide (<c>guides/test-sharding.md</c>) explains when to add a host. Trait
+/// Call <see cref="FindAllProblems(Assembly, string, IEnumerable{string})" /> from one test in each sharded project
+/// and assert that the result is empty; it runs both checks. The repository's test-sharding guide (<c>guides/test-sharding.md</c>) explains when to add a host. Trait
 /// attributes are read by type name, so this library does not depend on xUnit.
 /// </para>
 /// </remarks>
-public static class TestHostContract
+public static partial class TestHostContract
 {
     /// <summary>The trait name that assigns a test class or method to a host.</summary>
     public const string TraitName = "TestHost";
@@ -38,6 +39,47 @@ public static class TestHostContract
     private const string TraitAttributeName = "Xunit.TraitAttribute";
     private const string FactAttributeName = "Xunit.FactAttribute";
     private const string CollectionAttributeName = "Xunit.CollectionAttribute";
+
+    // The same grammar `appsurface coverage run` accepts; CoverageRunTestHostsTests checks that the two agree.
+    [GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
+    private static partial Regex HostName();
+
+    /// <summary>
+    /// Runs every check a sharded test project needs: its hosts and traits agree, and only collections named as
+    /// process-local are split across hosts.
+    /// </summary>
+    /// <param name="testAssembly">The compiled test assembly of the project.</param>
+    /// <param name="projectFilePath">The project file that declares <c>TestHosts</c>.</param>
+    /// <param name="processLocalCollections">
+    /// Names of collections that guard only state inside one process; see
+    /// <see cref="FindCollectionProblems(Assembly, IEnumerable{string})" /> before naming one.
+    /// </param>
+    /// <returns>
+    /// One message per problem: a project that declares no host, then the results of
+    /// <see cref="FindProblems(Assembly, string)" /> and <see cref="FindCollectionProblems(Assembly, IEnumerable{string})" />.
+    /// </returns>
+    /// <remarks>
+    /// Use this from the one contract test in each sharded project, so a check added later reaches every project
+    /// without editing each test. A project that declares no host is reported because a contract test there means
+    /// the property was removed or renamed while the test was left behind.
+    /// </remarks>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="projectFilePath" /> is blank.</exception>
+    public static IReadOnlyList<string> FindAllProblems(
+        Assembly testAssembly,
+        string projectFilePath,
+        IEnumerable<string> processLocalCollections)
+    {
+        ArgumentNullException.ThrowIfNull(testAssembly);
+        ArgumentNullException.ThrowIfNull(processLocalCollections);
+
+        var declared = ReadDeclaredHosts(projectFilePath);
+        return
+        [
+            .. declared.Count == 0 ? ["TestHosts declares no host."] : Array.Empty<string>(),
+            .. FindProblems(declared, ReadTestHosts(testAssembly)),
+            .. FindCollectionProblems(testAssembly, processLocalCollections),
+        ];
+    }
 
     /// <summary>
     /// Compares the hosts declared in a project file with the host traits on the tests in an assembly.
@@ -113,8 +155,11 @@ public static class TestHostContract
     /// <param name="testHosts">Each test's display name and the distinct host names from its class and method traits.</param>
     /// <returns>One message per problem, in a stable order; empty when the inputs agree.</returns>
     /// <remarks>
-    /// Reported problems: the reserved name <c>default</c> in the list, a duplicate listed name, a listed name no test
-    /// uses, a trait value that is not listed, and a test with more than one host name.
+    /// Reported problems: a listed name that is not 1 to 64 letters, digits, dots, underscores or hyphens, the
+    /// reserved name <c>default</c> in the list, a duplicate listed name, a listed name no test uses, a trait value
+    /// that is not listed, and a test with more than one host name. The reserved name and duplicates are compared
+    /// without regard to case, because the test runner matches trait values that way and
+    /// <c>appsurface coverage run</c> refuses the same lists.
     /// </remarks>
     public static IReadOnlyList<string> FindProblems(
         IEnumerable<string> declaredHosts,
@@ -125,15 +170,24 @@ public static class TestHostContract
 
         var problems = new List<string>();
         var declared = new HashSet<string>(StringComparer.Ordinal);
+        var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var host in declaredHosts)
         {
-            if (string.Equals(host, DefaultHost, StringComparison.Ordinal))
+            if (!HostName().IsMatch(host))
+            {
+                problems.Add($"TestHosts name '{host}' must be 1 to 64 letters, digits, '.', '_' or '-'.");
+            }
+            else if (string.Equals(host, DefaultHost, StringComparison.OrdinalIgnoreCase))
             {
                 problems.Add($"TestHosts lists the reserved host '{DefaultHost}'.");
             }
-            else if (!declared.Add(host))
+            else if (!listed.Add(host))
             {
                 problems.Add($"TestHosts lists '{host}' more than once.");
+            }
+            else
+            {
+                declared.Add(host);
             }
         }
 
@@ -167,17 +221,31 @@ public static class TestHostContract
     /// Reads the host names from the first <c>TestHosts</c> property in a project file.
     /// </summary>
     /// <param name="projectFilePath">The project file to read.</param>
-    /// <returns>The listed names in file order, trimmed, without empty entries; empty when the property is absent.</returns>
+    /// <returns>The listed names as <see cref="ParseDeclaredHosts(string?)" /> splits them; empty when the property is absent.</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="projectFilePath" /> is blank.</exception>
     public static IReadOnlyList<string> ReadDeclaredHosts(string projectFilePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(projectFilePath);
 
-        var property = XDocument.Load(projectFilePath).Descendants("TestHosts").FirstOrDefault();
-        return property is null
-            ? []
-            : property.Value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return ParseDeclaredHosts(XDocument.Load(projectFilePath).Descendants("TestHosts").FirstOrDefault()?.Value);
     }
+
+    /// <summary>
+    /// Splits a <c>TestHosts</c> property value into host names the way the test runner does.
+    /// </summary>
+    /// <param name="value">A semicolon-separated list, or <see langword="null" /> when the property is absent.</param>
+    /// <returns>
+    /// The names in listed order, without empty entries. All white space is removed, inside a name as well as around
+    /// it, because MSBuild and <c>appsurface coverage run</c> remove it before they use the list.
+    /// </returns>
+    /// <remarks>Names are not validated here; pass the result to <see cref="FindProblems(IEnumerable{string}, IEnumerable{KeyValuePair{string, IReadOnlyCollection{string}}})" />.</remarks>
+    public static IReadOnlyList<string> ParseDeclaredHosts(string? value) =>
+    [
+        .. (value ?? string.Empty)
+            .Split(';')
+            .Select(raw => string.Concat(raw.Where(character => !char.IsWhiteSpace(character))))
+            .Where(name => name.Length > 0),
+    ];
 
     /// <summary>
     /// Reads the host names carried by every xUnit test method in an assembly.

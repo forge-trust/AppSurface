@@ -1142,6 +1142,40 @@ two passed.
 - Two doctor tests returned a different exit classification under heavy load (`Failed` for `Unavailable`, and exit
   4 for 1 on the caller-cancelled row of the installed-tool matrix). Neither is traced.
 
+### Maintainability pass (2026-12-18)
+
+A code-smells review of the branch found five things worth fixing, all applied with no behaviour change intended:
+
+- The rule for which projects share the `--parallelism` budget was written in four places. It is now
+  `CoverageRunTestHosts.SharesTestProcessSlots`, used by the scheduler, the host limit and the step-aside message.
+- `RunProjectTestHostsAsync` was one 275-line method. It is now a `TestHostProjectRun` class with one method per
+  phase: list, report a partition failure, run a host, combine logs, combine test results, merge coverage.
+- Each host's test result file is named for its format, and each requested artifact is merged only from files of
+  that format. JUnit is the only format today, so the file is still `junit.xml`.
+- The three places in `Cli.Tests` that built the pinned PostgreSQL container now use `DurableTestContainer`, which
+  also gives the preflight server the 60 s startup timeout it lacked.
+- The preflight fixture counts and reports to standard error when it discards its shared server, and the reuse
+  test asserts the count does not move.
+
+`CoverageRunWatchdogTests.ConsoleSink_ShouldFallbackCriticalErrorWithoutLateDuplicate` then failed one evidence run:
+the sink stops waiting for its fallback write after 20 ms, and the test read the write count before the write
+landed. The test now waits for the write, and the file's remaining one-second waits use the shared 30 s ceiling.
+
+Repeated reviews (2026-12-19) applied 22 more fixes over three passes; the fourth found nothing worth doing:
+
+- `RunProjectAsync` ends a hosted and a one-host project through one local function, and both publish the canonical
+  report through `NormalizeProjectAsync`. The forwarder in front of `TestHostProjectRun` is gone.
+- `TestHostContract` refuses the host lists `coverage run` refuses: names outside the 1 to 64 character grammar,
+  `default` or a repeat in any case, and white space inside a name. `ParseNames_AcceptsExactlyTheListsTheHostContractAccepts`
+  pins the two together. Each sharded project's contract test is one call to `FindAllProblems`.
+- The selection digest on a group entry's receipt is set in one place, after discovery.
+- `Cli.Tests` gained shared helpers for polling (`WaitUntilAsync`, which names what it waited for), temporary
+  directories, `test` producer policies and the explain command, replacing copies in the new test files.
+- The host workflow tests pin `TestHostParallelism`. Left automatic, half the logical processors, they would have
+  failed on a runner with fewer than six.
+
+`task evidence` passed on the result: all four producers, no failed tests, 2,057 s.
+
 ## GSTACK REVIEW REPORT
 
 | Review | Trigger | Why | Runs | Status | Findings |

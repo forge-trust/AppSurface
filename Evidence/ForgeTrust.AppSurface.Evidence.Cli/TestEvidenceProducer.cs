@@ -291,12 +291,28 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             return Outcome(declared, discoveryFailure, inventory.Step);
         }
 
-        var minimum = declared.MinimumTests ?? 1;
         discovered[index] = inventory.Identities.Count;
-        var selection = declared.Group is null ? null : ComputeSelectionSha256(inventory.Identities);
+
+        // Every outcome after discovery carries the digest; an outcome without one means discovery did not finish.
+        var outcome = await RunDiscoveredAsync(declared, project, inventory, index, count, scratch, cancellationToken).ConfigureAwait(false);
+        return outcome with
+        {
+            SelectionSha256 = declared.Group is null ? null : ComputeSelectionSha256(inventory.Identities),
+        };
+    }
+
+    private async Task<TestProjectOutcome> RunDiscoveredAsync(
+        EvidenceTestProject declared,
+        TestRunProject project,
+        TestRunInventory inventory,
+        int index,
+        int count,
+        string scratch,
+        CancellationToken cancellationToken)
+    {
         if (inventory.Identities.Count == 0)
         {
-            return Outcome(declared, TestRunReason.EmptyDiscovery, inventory.Step) with { SelectionSha256 = selection };
+            return Outcome(declared, TestRunReason.EmptyDiscovery, inventory.Step);
         }
 
         Report(index, count, $"running {inventory.Identities.Count} tests");
@@ -306,15 +322,13 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             return Outcome(declared, runFailure, results.Step) with
             {
                 Counts = new TestRunCounts(inventory.Identities.Count, 0, 0, 0, 0),
-                SelectionSha256 = selection,
             };
         }
 
-        var reconciliation = TestRunReconciler.Reconcile(inventory.Identities, results.Results, minimum);
+        var reconciliation = TestRunReconciler.Reconcile(inventory.Identities, results.Results, declared.MinimumTests ?? 1);
         return Outcome(declared, reconciliation.Reason, results.Step with { Phase = "reconcile" }) with
         {
             Counts = reconciliation.Counts,
-            SelectionSha256 = selection,
         };
     }
 

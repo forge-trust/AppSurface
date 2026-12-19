@@ -41,10 +41,8 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
     internal static readonly TimeSpan ReferenceStaleAfter = TimeSpan.FromSeconds(15);
     internal const int MinimumSupportedServerVersion = 160000;
 
-    private const string PostgreSqlImage = "postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877";
     private const int ContainerStartupProbeMaximumAttempts = 3;
     private static readonly TimeSpan ContainerStartupProbeRetryDelay = TimeSpan.FromMilliseconds(250);
-    private static readonly TimeSpan ContainerStartupTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan SetupCommandTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan ExternalProcessShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly SemaphoreSlim SharedServerGate = new(1, 1);
@@ -590,21 +588,11 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
 
     private static async Task<PostgreSqlTestServer> CreateSharedServerAsync()
     {
-        var repositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var recipePath = TestPathUtils.PathUnder(repositoryRoot, "Durable", "configure-postgresql-roles.sql");
-        var container = new PostgreSqlBuilder(PostgreSqlImage)
-            .WithDatabase("appsurface_durable")
-            .WithUsername("appsurface")
-            .WithPassword("appsurface-test-password")
-            .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
-            .WithResourceMapping(recipePath, "/tmp")
-            .WithCleanUp(true)
-            .Build();
+        var container = DurableTestContainer.Build("appsurface_durable");
 
         try
         {
-            using var startup = new CancellationTokenSource(ContainerStartupTimeout);
-            await container.StartAsync(startup.Token);
+            await DurableTestContainer.StartAsync(container);
             var connectionString = container.GetConnectionString();
             var server = BuildTestServer(connectionString, container);
             await ExecuteContainerStartupProbeAsync(

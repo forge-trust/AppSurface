@@ -104,11 +104,8 @@ Projects that opt in to [test sharding](../../guides/test-sharding.md) list host
 property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContract.FindProblems(assembly, projectFile)`
 compares the two and returns one message per problem: a listed name no test uses, a trait value that is not
 listed, a duplicate or reserved (`default`) listed name, and a test that carries two host names and would run in
-two hosts. Each sharded project asserts that the result is empty in one test.
-
-```csharp
-Assert.Empty(TestHostContract.FindProblems(typeof(TestHostContractTests).Assembly, projectFile));
-```
+two hosts. It also reports a listed name `appsurface coverage run` would refuse: one that is not 1 to 64 letters,
+digits, dots, underscores or hyphens, or that repeats another name or `default` in a different case.
 
 `TestHostContract.FindCollectionProblems(assembly, processLocalCollections)` is a second check for xUnit test
 collections. A collection stops its tests from running at the same time, but hosts are separate processes that run
@@ -126,4 +123,12 @@ host instead.
 
 The checks read xUnit attributes by type name, so this helper project still has no package references. They do
 not decide how tests should be grouped; the guide covers when a host is worth adding.
+
+Each sharded project runs both checks from one test with `TestHostContract.FindAllProblems`, which also reports a
+project that declares no host. Use it instead of calling the two checks separately, so a check added later reaches
+every project.
+
+```csharp
+Assert.Empty(TestHostContract.FindAllProblems(typeof(TestHostContractTests).Assembly, projectFile, ["CoverageGate process state"]));
+```
 [Contract implementation](TestHostContract.cs)

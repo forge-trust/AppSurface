@@ -23,7 +23,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
     private const string DispatcherB = "preflight_dispatcher_b";
     private const string RuntimeB = "preflight_runtime_b";
     private const string RolePassword = "durable-preflight-test-password";
-    private const string Image = "postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877";
     private readonly ITestOutputHelper _output;
 
     public DurableSchemaPreflightIntegrationTests(ITestOutputHelper output)
@@ -1676,6 +1675,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
     {
         string firstServer;
         string firstDatabase;
+        var discardedBefore = Fixture.ServersDiscarded;
         await using (var first = await Fixture.CreateAsync(pairCount: 1))
         {
             var connection = new NpgsqlConnectionStringBuilder(first.OwnerConnection);
@@ -1690,6 +1690,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
         await using var second = await Fixture.CreateAsync(pairCount: 1);
         var secondConnection = new NpgsqlConnectionStringBuilder(second.OwnerConnection);
 
+        Assert.Equal(discardedBefore, Fixture.ServersDiscarded);
         Assert.Equal(firstServer, $"{secondConnection.Host}:{secondConnection.Port}");
         Assert.NotEqual(firstDatabase, secondConnection.Database);
         Assert.Equal(0L, await second.CountAsync(
@@ -1719,7 +1720,9 @@ public sealed class DurableSchemaPreflightIntegrationTests
     /// <para>
     /// Disposal drops the clone and then every role that did not exist when the fixture began, which also covers
     /// roles a test renamed or added. If that cleanup fails, the server is discarded and the next fixture starts
-    /// a new one, so a test never sees another test's roles.
+    /// a new one, so a test never sees another test's roles. Each discard is counted in
+    /// <see cref="ServersDiscarded"/> and written to standard error, because a test that keeps forcing it makes
+    /// the suite as slow as one container per test without failing anything.
     /// </para>
     /// <para>
     /// Pitfalls: the database name is generated, so statements that name the database use the
@@ -1734,6 +1737,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
         private static readonly TimeSpan ServerGateTimeout = TimeSpan.FromMinutes(10);
         private static readonly PostgreSqlFixture TemplateDatabases = new();
         private static PostgreSqlContainer? _sharedContainer;
+        private static int _serversDiscarded;
         private readonly PostgreSqlContainer _container;
         private readonly DurableTemplateDatabase _database;
         private readonly long[] _rolesBefore;
@@ -1800,8 +1804,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         {
             Assert.InRange(pairCount, 1, 32);
             Assert.InRange(unrelatedRoleCount, 0, 512);
-            var repositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-            var recipe = TestPathUtils.PathUnder(repositoryRoot, "Durable", "configure-postgresql-roles.sql");
             if (!await ServerGate.WaitAsync(ServerGateTimeout))
             {
                 throw new TimeoutException("Another preflight fixture held the shared PostgreSQL server for too long.");
@@ -1816,14 +1818,8 @@ public sealed class DurableSchemaPreflightIntegrationTests
                 container = _sharedContainer;
                 if (container is null)
                 {
-                    container = new PostgreSqlBuilder(Image)
-                        .WithDatabase("postgres")
-                        .WithUsername("appsurface")
-                        .WithPassword("appsurface-test-password")
-                        .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
-                        .WithResourceMapping(recipe, "/tmp")
-                        .Build();
-                    await container.StartAsync();
+                    container = DurableTestContainer.Build("postgres");
+                    await DurableTestContainer.StartAsync(container);
                     _sharedContainer = container;
                 }
 
@@ -1921,16 +1917,17 @@ public sealed class DurableSchemaPreflightIntegrationTests
             DurableTemplateDatabase? database,
             long[]? rolesBefore)
         {
+            if (rolesBefore is null)
+            {
+                await DiscardServerAsync(container, "the fixture failed before it recorded the roles already present");
+                return;
+            }
+
             try
             {
                 if (database is not null)
                 {
                     await database.DropAsync();
-                }
-
-                if (rolesBefore is null)
-                {
-                    throw new InvalidOperationException("The roles present before the fixture were not recorded.");
                 }
 
                 await using var connection = new NpgsqlConnection(container.GetConnectionString());
@@ -1956,13 +1953,23 @@ public sealed class DurableSchemaPreflightIntegrationTests
             }
             catch (Exception error) when (error is NpgsqlException or PostgreSqlDatabaseCleanupException or InvalidOperationException or TimeoutException)
             {
-                if (ReferenceEquals(_sharedContainer, container))
-                {
-                    _sharedContainer = null;
-                }
-
-                await container.DisposeAsync();
+                await DiscardServerAsync(container, $"{error.GetType().Name}: {error.Message}");
             }
+        }
+
+        /// <summary>Stops sharing <paramref name="container"/> and disposes it, saying why on standard error.</summary>
+        /// <remarks>A test that keeps forcing this turns the suite back into one container per test.</remarks>
+        private static async Task DiscardServerAsync(PostgreSqlContainer container, string cause)
+        {
+            Interlocked.Increment(ref _serversDiscarded);
+            await System.Console.Error.WriteLineAsync(
+                $"Durable preflight fixture discarded its shared PostgreSQL server; the next fixture starts a new one. Cause: {cause}");
+            if (ReferenceEquals(_sharedContainer, container))
+            {
+                _sharedContainer = null;
+            }
+
+            await container.DisposeAsync();
         }
 
         internal async Task<DurablePreflightResult> RunAsync(
@@ -2328,6 +2335,12 @@ public sealed class DurableSchemaPreflightIntegrationTests
             command.Parameters.AddWithValue("pid", pid);
             Assert.True(await command.ExecuteScalarAsync() is true);
         }
+
+        /// <summary>
+        /// Gets how many times a fixture in this process gave up on the shared server and discarded it. It stays at
+        /// zero when cleanup works; a rising count means some test leaves state that cleanup cannot remove.
+        /// </summary>
+        internal static int ServersDiscarded => Volatile.Read(ref _serversDiscarded);
 
         /// <summary>Reads one count as the server administrator; <paramref name="name"/> binds <c>@name</c> when given.</summary>
         internal async Task<long> CountAsync(string sql, string? name = null)

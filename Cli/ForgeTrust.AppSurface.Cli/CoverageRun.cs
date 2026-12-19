@@ -2419,6 +2419,8 @@ internal sealed partial class CoverageRunWorkflow
         // does each of its test hosts. Exclusive projects and a run of one project have the machine to themselves and
         // take none.
         using var testProcessSlots = new SemaphoreSlim(request.Parallelism);
+        SemaphoreSlim? SlotsFor(CoverageRunScheduleEntry entry) =>
+            CoverageRunTestHosts.SharesTestProcessSlots(request, entry.Project) ? testProcessSlots : null;
 
         foreach (var entry in schedulePlan.Entries.OrderBy(entry => entry.ExecutionIndex))
         {
@@ -2439,7 +2441,7 @@ internal sealed partial class CoverageRunWorkflow
                 state.Status = "running";
                 terminalFailure = await CompleteProjectAsync(
                     state,
-                    RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, null, supervisor, console, cancellationToken),
+                    RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, SlotsFor(entry), supervisor, console, cancellationToken),
                     terminalFailure);
                 continue;
             }
@@ -2455,7 +2457,7 @@ internal sealed partial class CoverageRunWorkflow
             }
 
             state.Status = "running";
-            active.Add((state, RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, request.RunsOneProject ? null : testProcessSlots, supervisor, console, cancellationToken)));
+            active.Add((state, RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, SlotsFor(entry), supervisor, console, cancellationToken)));
         }
 
         terminalFailure = await DrainActiveAsync(active, terminalFailure);
@@ -2568,94 +2570,86 @@ internal sealed partial class CoverageRunWorkflow
         var beforeProducer = producerPaths.ToDictionary(path => path, path => request.ArtifactSession?.Inventory.ObserveBeforeWrite(path));
         if (driverInvocation.RawResultsDirectory is not null)
             request.ArtifactSession?.Inventory.RecordFreshTree(driverInvocation.RawResultsDirectory);
-        int exitCode;
-        CoverageRunDriverNormalization normalization;
-        string? cleanupLogPath = null;
-        IReadOnlyList<CoverageRunTestHostResult>? testHostResults = null;
         var selectedTestHostPlan = await SelectTestHostPlanAsync(request, project, skipBuildDuringTests, console, cancellationToken);
 
         // A project in one host holds one slot for its whole test run; a project in several hosts takes one per host.
         using var testProcessSlot = selectedTestHostPlan is null
             ? await CoverageRunTestHosts.AcquireSlotAsync(testProcessSlots, cancellationToken)
             : null;
+        int exitCode;
+        CoverageRunDriverNormalization normalization;
+        string? cleanupLogPath;
+        IReadOnlyList<CoverageRunTestHostResult>? testHostResults = null;
         if (selectedTestHostPlan is { } testHostPlan)
         {
-            try
+            (exitCode, normalization, cleanupLogPath) = await ObserveProducerAsync(async () =>
             {
-                state.InvocationId = Guid.NewGuid().ToString("N");
-                state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
-                state.HangPlan = hangPlan;
-                var hosted = await RunProjectTestHostsAsync(
-                    request, resolution, outputDirectory, projectOutputDirectory, entry, state, testHostPlan,
-                    driverInvocation, testResults, hangPlan, logFile, testProcessSlots, supervisor, console, cancellationToken);
-                exitCode = hosted.ExitCode;
+                var hosted = await new TestHostProjectRun(
+                    workflow: this,
+                    request: request,
+                    resolution: resolution,
+                    outputDirectory: outputDirectory,
+                    state: state,
+                    plan: testHostPlan,
+                    driverInvocation: driverInvocation,
+                    testResults: testResults,
+                    hangPlan: hangPlan,
+                    logFile: logFile,
+                    testProcessSlots: testProcessSlots,
+                    supervisor: supervisor,
+                    console: console,
+                    cancellationToken: cancellationToken).RunAsync();
                 testHostResults = hosted.Hosts;
                 InspectHangDiagnostics(state, outputDirectory);
-                normalization = hosted.Normalization;
-                if (normalization.Status == "produced")
-                    request.ArtifactSession?.Inventory.RecordFile(Path.Join(projectOutputDirectory, "coverage.cobertura.xml"));
-                if (normalization.CleanupDiagnostic is not null)
-                {
-                    var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
-                        cleanupLogFile,
-                        normalization.CleanupDiagnostic,
-                        cancellationToken);
-                    normalization = normalization with
-                    {
-                        CleanupDiagnostic = cleanupLog.Diagnostic,
-                    };
-                    cleanupLogPath = cleanupLog.Written ? cleanupLogFile : null;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                supervisor.ThrowIfFailed();
-                throw;
-            }
-            finally
-            {
-                foreach (var path in producerPaths) request.ArtifactSession?.Inventory.RecordAfterWrite(path, beforeProducer[path]);
-            }
+                return (hosted.ExitCode, hosted.Normalization);
+            });
         }
-        else using (var operation = supervisor.Start(
-                   "project",
-                   project.RelativePath,
-                   entry.ExecutionIndex,
-                   log: Path.GetRelativePath(outputDirectory, logFile).Replace('\\', '/'),
-                   commandOptions: ["test", "--configuration", "-v"]))
+        else
         {
-            try
+            using var operation = supervisor.Start(
+                "project",
+                project.RelativePath,
+                entry.ExecutionIndex,
+                log: Path.GetRelativePath(outputDirectory, logFile).Replace('\\', '/'),
+                commandOptions: ["test", "--configuration", "-v"]);
+            (exitCode, normalization, cleanupLogPath) = await ObserveProducerAsync(async () =>
             {
                 var args = CreateTestArguments(request, project, driverInvocation, testResults, skipBuildDuringTests, hangPlan);
-                state.InvocationId = Guid.NewGuid().ToString("N");
-                state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
-                state.HangPlan = hangPlan;
                 var processResult = await _dependencies.ProcessRunner.RunAsync(
                     new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess()),
                     cancellationToken);
-                exitCode = processResult.ExitCode;
                 InspectHangDiagnostics(state, outputDirectory);
                 operation.Transition("finalizing");
-                normalization = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
-                    driverInvocation,
-                    cancellationToken,
-                    supervisor.Commit,
-                    deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
-                    removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
-                if (normalization.Status == "produced")
+                return (processResult.ExitCode, await NormalizeProjectAsync(request, driverInvocation, supervisor, cancellationToken));
+            });
+        }
+
+        // Both ways of running a project end the same way: the canonical report and any cleanup diagnostic are
+        // recorded, a cancellation reports the watchdog's failure first, and every producer path is observed.
+        async Task<(int ExitCode, CoverageRunDriverNormalization Normalization, string? CleanupLogPath)> ObserveProducerAsync(
+            Func<Task<(int ExitCode, CoverageRunDriverNormalization Normalization)>> run)
+        {
+            try
+            {
+                state.InvocationId = Guid.NewGuid().ToString("N");
+                state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
+                state.HangPlan = hangPlan;
+                var (ranExitCode, produced) = await run();
+                if (produced.Status == "produced")
                     request.ArtifactSession?.Inventory.RecordFile(Path.Join(projectOutputDirectory, "coverage.cobertura.xml"));
-                if (normalization.CleanupDiagnostic is not null)
+                if (produced.CleanupDiagnostic is null)
                 {
-                    var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
-                        cleanupLogFile,
-                        normalization.CleanupDiagnostic,
-                        cancellationToken);
-                    normalization = normalization with
-                    {
-                        CleanupDiagnostic = cleanupLog.Diagnostic,
-                    };
-                    cleanupLogPath = cleanupLog.Written ? cleanupLogFile : null;
+                    return (ranExitCode, produced, null);
                 }
+
+                var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
+                    cleanupLogFile,
+                    produced.CleanupDiagnostic,
+                    cancellationToken);
+                return (
+                    ranExitCode,
+                    produced with { CleanupDiagnostic = cleanupLog.Diagnostic },
+                    cleanupLog.Written ? cleanupLogFile : null);
             }
             catch (OperationCanceledException)
             {
@@ -2667,6 +2661,7 @@ internal sealed partial class CoverageRunWorkflow
                 foreach (var path in producerPaths) request.ArtifactSession?.Inventory.RecordAfterWrite(path, beforeProducer[path]);
             }
         }
+
         var seconds = ElapsedSeconds(started);
 
         await console.WriteOutputAsync(
@@ -2703,6 +2698,22 @@ internal sealed partial class CoverageRunWorkflow
         };
     }
 
+    /// <summary>
+    /// Publishes a project's canonical coverage report from its raw results. A project run in one host and a project
+    /// merged from several hosts both end here, so they keep and remove the same files.
+    /// </summary>
+    private Task<CoverageRunDriverNormalization> NormalizeProjectAsync(
+        CoverageRunRequest request,
+        CoverageRunDriverInvocation driverInvocation,
+        CoverageRunWatchdogSupervisor supervisor,
+        CancellationToken cancellationToken) =>
+        CoverageRunDriverStrategy.NormalizeDetailedAsync(
+            driverInvocation,
+            cancellationToken,
+            supervisor.Commit,
+            deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
+            removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
+
     private static IReadOnlyList<string> CreateTestArguments(
         CoverageRunRequest request,
         CoverageRunProject project,
@@ -2710,7 +2721,7 @@ internal sealed partial class CoverageRunWorkflow
         IReadOnlyList<CoverageRunTestResultArtifact> testResults,
         bool skipBuildDuringTests,
         CoverageRunHangPlan hangPlan,
-        IReadOnlyList<string>? testHostArguments = null)
+        IReadOnlyList<string>? hostSelectionArguments = null)
     {
         var args = new List<string>
         {
@@ -2732,9 +2743,9 @@ internal sealed partial class CoverageRunWorkflow
         }
 
         args.AddRange(driverInvocation.OwnedArguments);
-        if (testHostArguments is not null)
+        if (hostSelectionArguments is not null)
         {
-            args.AddRange(testHostArguments);
+            args.AddRange(hostSelectionArguments);
         }
 
         if (request.NoRestore)
@@ -2749,7 +2760,7 @@ internal sealed partial class CoverageRunWorkflow
 
         AppendHangArguments(args, request.TestArguments, hangPlan);
 
-        CoverageRunDriverStrategy.AppendCollectorRunSettings(request, args, includeJson: testHostArguments is not null);
+        CoverageRunDriverStrategy.AppendCollectorRunSettings(request, args, includeJson: hostSelectionArguments is not null);
         return args;
     }
 
