@@ -1930,6 +1930,34 @@ public sealed class ProgramEntryPointTests
         Assert.Contains("--publish-root-extras", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--seeds", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--public-origin", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--browser-path", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--skip-social-cards", result.AllText, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AppSurfaceExportCommand_CanSkipCardsWithoutBrowserDiscovery(bool skip)
+    {
+        using var output = TempDirectory.Create("appsurface-cards-");
+        using var handler = new AppSurfaceExportHttpMessageHandler(
+            """<html><head><meta property="og:image" content="/card.png" data-appsurface-card-source="/card"></head></html>""");
+        string[] args = ["export", "--url", "http://localhost:5000", "--output", output.Path, "--browser-path",
+            TestPathUtils.PathUnder(output.Path, "missing")];
+        var result = await InvokeProgramEntryPointAsync(
+            skip ? [.. args, "--skip-social-cards"] : args,
+            options => options.CustomRegistrations.Add(
+                services => services.AddSingleton<IHttpClientFactory>(new FixedHttpClientFactory(handler))));
+        if (skip)
+        {
+            Assert.True(result.ExitCode == 0, result.AllText);
+            Assert.DoesNotContain("og:image", await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        }
+        else
+        {
+            Assert.NotEqual(0, result.ExitCode);
+            Assert.Contains("RWEXPORT-CARD-001", result.AllText);
+        }
     }
 
     [Fact]
@@ -4422,10 +4450,12 @@ public sealed class ProgramEntryPointTests
         private readonly Queue<HttpResponseMessage> _notFoundResponses;
         private readonly List<HttpResponseMessage> _responses;
 
-        public AppSurfaceExportHttpMessageHandler()
+        public AppSurfaceExportHttpMessageHandler(string? html = null)
         {
             _responses = Enumerable.Range(0, 8)
-                .Select(_ => CreateOkResponse())
+                .Select(_ => html is null
+                    ? CreateOkResponse()
+                    : new HttpResponseMessage { Content = new StringContent(html, Encoding.UTF8, "text/html") })
                 .Concat(Enumerable.Range(0, 8).Select(_ => CreateAssetResponse()))
                 .Concat(Enumerable.Range(0, 8).Select(_ => new HttpResponseMessage(HttpStatusCode.NotFound)))
                 .ToList();

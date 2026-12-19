@@ -1,0 +1,936 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using AngleSharp.Dom;
+using AngleSharp.Html.Parser;
+using FakeItEasy;
+using ForgeTrust.AppSurface.Web;
+using Microsoft.Extensions.Logging;
+
+namespace ForgeTrust.RazorWire.Cli.Tests;
+
+public sealed class SocialCardExportTests
+{
+    private const string BaseUrl = "http://localhost:5000";
+    private const string PublicOrigin = "https://published.example";
+
+    [Theory]
+    [InlineData(ExportMode.Cdn)]
+    [InlineData(ExportMode.Hybrid)]
+    public async Task RunAsync_RendersOneCardForRepeatedDeclarations_AndRepairsSeededImageMiss(ExportMode mode)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse(CreateMarkedCardPage().Replace(
+                "</body>",
+                "<a href=\"/other\">Other</a></body>",
+                StringComparison.Ordinal)),
+            "/other" => HtmlResponse(CreateMarkedCardPage()),
+            "/og.png" => NotFoundResponse(),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/", "/og.png"], mode, PublicOrigin, renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Equal(new ExportCardJob("/social-card", "/og.png", 2, 3), Assert.Single(renderer.Jobs));
+        Assert.Contains("/og.png", handler.RequestedPaths);
+        Assert.Contains("/other", handler.RequestedPaths);
+        Assert.DoesNotContain("/social-card", handler.RequestedPaths);
+        Assert.True(context.RouteOutcomes["/og.png"].Succeeded);
+
+        var imageBytes = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "og.png"));
+        AssertPngDimensions(imageBytes, 2, 3);
+
+        var html = await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html"));
+        var document = Parse(html);
+        Assert.Equal(PublicOrigin + "/og.png", MetaContent(document, "property", "og:image"));
+        Assert.Equal(PublicOrigin + "/og.png", MetaContent(document, "property", "og:image:secure_url"));
+        Assert.Equal(PublicOrigin + "/og.png", MetaContent(document, "name", "twitter:image"));
+        Assert.Empty(document.QuerySelectorAll("[data-appsurface-card-source], [data-appsurface-card]"));
+        Assert.Equal("2", MetaContent(document, "property", "og:image:width"));
+        Assert.Equal("3", MetaContent(document, "property", "og:image:height"));
+    }
+
+    [Fact]
+    public async Task RunAsync_LegacyMetadataWithoutRenderer_IgnoresUnmarkedMetadataWithoutFetching()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("""
+                <html><head>
+                <meta property="og:image" content="/legacy.png">
+                <meta property="og:image:secure_url" content="https://images.example/legacy.png">
+                <meta name="twitter:image" content="/legacy.png">
+                </head><body>Legacy page</body></html>
+                """),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.DoesNotContain("/legacy.png", handler.RequestedPaths);
+        Assert.DoesNotContain("https://images.example/legacy.png", handler.RequestedPaths);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "legacy.png")));
+
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal("/legacy.png", MetaContent(document, "property", "og:image"));
+        Assert.Equal("https://images.example/legacy.png", MetaContent(document, "property", "og:image:secure_url"));
+        Assert.Equal("/legacy.png", MetaContent(document, "name", "twitter:image"));
+        Assert.Empty(document.QuerySelectorAll("[data-appsurface-card-source], [data-appsurface-card]"));
+    }
+
+    [Fact]
+    public async Task RunAsync_WithRenderer_ExportsUnmarkedStaticMetaImagesAndRewritesTheirUrls()
+    {
+        using var output = new TemporaryDirectory();
+        var staticImage = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("""
+                <html><head>
+                <meta name="twitter:image" content="/static-card.png">
+                <meta property="og:image:secure_url" content="/static-card.png">
+                <meta property="og:image" content="/static-card.png">
+                <meta property="og:image" content="https://images.example/external.png">
+                </head><body>Static metadata page</body></html>
+                """),
+            "/static-card.png" => BinaryResponse(staticImage, "image/png"),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Contains("/static-card.png", handler.RequestedPaths);
+        Assert.DoesNotContain("https://images.example/external.png", handler.RequestedPaths);
+        Assert.Equal(staticImage, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "static-card.png")));
+        Assert.Empty(renderer.Jobs);
+
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal(PublicOrigin + "/static-card.png", MetaContent(document, "name", "twitter:image"));
+        Assert.Equal(PublicOrigin + "/static-card.png", MetaContent(document, "property", "og:image:secure_url"));
+        var openGraphImages = document.QuerySelectorAll("meta[property='og:image']");
+        Assert.Equal(PublicOrigin + "/static-card.png", openGraphImages[0].GetAttribute("content"));
+        Assert.Equal("https://images.example/external.png", openGraphImages[1].GetAttribute("content"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StaticImagePropertiesAreIndependentOfTheMarkedImage(bool skip)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler("""
+            <html><head>
+            <meta property="og:image" content="https://cdn.example/static.jpg">
+            <meta property="og:image:width" content="400">
+            <meta property="og:image:alt" content="Static">
+            <meta property="og:image" content="/fleet%20one/og.png" data-appsurface-card-source="/card">
+            <meta property="og:image:width" content="2">
+            <meta property="og:image:height" content="3">
+            </head></html>
+            """);
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer, skip);
+        await CreateEngine(client).RunAsync(context);
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal("Static", MetaContent(document, "property", "og:image:alt"));
+        Assert.Equal("400", document.QuerySelector("meta[property='og:image:width']")!.GetAttribute("content"));
+        Assert.Equal(!skip, File.Exists(TestPathUtils.PathUnder(output.Path, "fleet one", "og.png")));
+    }
+
+    [Fact]
+    public async Task RunAsync_SkipSocialCards_RemovesOnlyMatchingCardMetadataAndStillExportsOtherAssets()
+    {
+        using var output = new TemporaryDirectory();
+        var manualImage = CreatePng(1, 1);
+        var unrelatedImage = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("""
+                <html><head>
+                <meta name="twitter:image" content="/manual.png">
+                <meta property="og:image:alt" content="Card alternative text">
+                <meta property="og:image:height" content="3">
+                <meta property="og:image:secure_url" content="/og.png">
+                <meta name="twitter:image" content="/og.png">
+                <meta name="twitter:card" content="summary_large_image" data-appsurface-card>
+                <meta property="og:image:width" content="2">
+                <meta property="og:image" content="/og.png" data-appsurface-card-source="/social-card">
+                <meta name="twitter:card" content="summary">
+                </head><body><img src="/unrelated.png"></body></html>
+                """),
+            "/manual.png" => BinaryResponse(manualImage, "image/png"),
+            "/unrelated.png" => BinaryResponse(unrelatedImage, "image/png"),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(
+            output.Path,
+            ["/"],
+            ExportMode.Cdn,
+            cardRenderer: renderer,
+            skipSocialCards: true);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.DoesNotContain("/og.png", handler.RequestedPaths);
+        Assert.DoesNotContain("/social-card", handler.RequestedPaths);
+        Assert.Contains("/manual.png", handler.RequestedPaths);
+        Assert.Contains("/unrelated.png", handler.RequestedPaths);
+        Assert.Empty(renderer.Jobs);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+        Assert.Equal(manualImage, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "manual.png")));
+        Assert.Equal(unrelatedImage, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "unrelated.png")));
+
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Empty(document.QuerySelectorAll("meta[property^='og:image']"));
+        Assert.Equal("/manual.png", MetaContent(document, "name", "twitter:image"));
+        Assert.Equal("summary", MetaContent(document, "name", "twitter:card"));
+        Assert.Empty(document.QuerySelectorAll("meta[name='twitter:card'][data-appsurface-card]"));
+        Assert.Empty(document.QuerySelectorAll("[data-appsurface-card-source], [data-appsurface-card]"));
+    }
+
+    [Fact]
+    public async Task RunAsync_SkipSocialCards_StillFailsForMissingUnrelatedStaticImage()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse(CreateMarkedCardPage().Replace(
+                "</body>",
+                "<img src=\"/missing-unrelated.png\"></body>",
+                StringComparison.Ordinal)),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(
+            output.Path,
+            ["/"],
+            ExportMode.Cdn,
+            cardRenderer: renderer,
+            skipSocialCards: true);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("/missing-unrelated.png", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("/missing-unrelated.png", handler.RequestedPaths);
+        Assert.Empty(renderer.Jobs);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LeadingPropertiesBelongToTheFirstImageEvenWhenALaterImageIsMarked(bool skip)
+    {
+        using var output = new TemporaryDirectory();
+        var html = CreateMarkedCardPage().Replace("<head>", """
+            <head><meta property="og:image:width" content="81">
+            <meta property="og:image" content="https://other.test/static.png">
+            """, StringComparison.Ordinal);
+        using var handler = CreatePageHandler(html);
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer, skip);
+
+        await CreateEngine(client).RunAsync(context);
+
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal("81", MetaContent(document, "property", "og:image:width"));
+        if (skip)
+        {
+            Assert.Empty(renderer.Jobs);
+        }
+        else
+        {
+            Assert.Equal(new ExportCardJob("/social-card", "/og.png", 2, 3), Assert.Single(renderer.Jobs));
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_SkipSocialCards_DoesNotRequireRenderer()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(CreateMarkedCardPage());
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, skipSocialCards: true);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+        Assert.DoesNotContain("/og.png", handler.RequestedPaths);
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn)]
+    [InlineData(ExportMode.Hybrid)]
+    public async Task RunAsync_RendersCardDeclaredInConventional404Page(ExportMode mode)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("<html><body>Home</body></html>"),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => HtmlResponse(CreateMarkedCardPage(
+                source: "/not-found-card",
+                image: "/404-card.png")),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], mode, PublicOrigin, renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Equal(new ExportCardJob("/not-found-card", "/404-card.png", 2, 3), Assert.Single(renderer.Jobs));
+        Assert.DoesNotContain("/not-found-card", handler.RequestedPaths);
+        AssertPngDimensions(
+            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "404-card.png")),
+            2,
+            3);
+
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "404.html")));
+        Assert.Equal(PublicOrigin + "/404-card.png", MetaContent(document, "property", "og:image"));
+        Assert.Equal(PublicOrigin + "/404-card.png", MetaContent(document, "name", "twitter:image"));
+        Assert.Empty(document.QuerySelectorAll("[data-appsurface-card-source], [data-appsurface-card]"));
+    }
+
+    [Fact]
+    public async Task RunAsync_DoesNotFetchGeneratedImageWhenItWasNotSeeded()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(CreateMarkedCardPage());
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.DoesNotContain("/og.png", handler.RequestedPaths);
+        Assert.Single(renderer.Jobs);
+        Assert.True(context.RouteOutcomes["/og.png"].Succeeded);
+        Assert.True(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    [Fact]
+    public async Task RunAsync_UsesDefaultCardDimensionsWhenDimensionTagsAreAbsent()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(CreateMarkedCardPage(includeDimensions: false));
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Equal(new ExportCardJob("/social-card", "/og.png", 1200, 630), Assert.Single(renderer.Jobs));
+        AssertPngDimensions(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "og.png")), 1200, 630);
+    }
+
+    [Fact]
+    public async Task RunAsync_WithoutPublicOrigin_LeavesCardImagesRelativeAndLogsCardWarning()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(CreateMarkedCardPage());
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var logger = new CapturingLogger<ExportEngine>();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
+
+        await CreateEngine(client, logger).RunAsync(context);
+
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal("/og.png", MetaContent(document, "property", "og:image"));
+        Assert.Equal("/og.png", MetaContent(document, "property", "og:image:secure_url"));
+        Assert.Equal("/og.png", MetaContent(document, "name", "twitter:image"));
+        Assert.Contains(logger.Messages, message => message.Contains("RWEXPORT-CARD-002", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RunAsync_ExportsCardSourceWhenItIsIndependentlySeeded()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse(CreateMarkedCardPage()),
+            "/social-card" => HtmlResponse("<html><body>Card source route</body></html>"),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/", "/social-card"], ExportMode.Cdn, cardRenderer: renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Contains("/social-card", handler.RequestedPaths);
+        Assert.True(File.Exists(TestPathUtils.PathUnder(output.Path, "social-card.html")));
+        Assert.Single(renderer.Jobs);
+    }
+
+    [Fact]
+    public async Task RunAsync_MarkedCardWithoutRenderer_FailsWithExportValidationException()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(CreateMarkedCardPage());
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.NotEmpty(exception.Diagnostics);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    [Fact]
+    public async Task RunAsync_RejectsMultipleCardSourceMarkersOnOnePage()
+    {
+        using var output = new TemporaryDirectory();
+        var html = CreateMarkedCardPage().Replace(
+            "</head>",
+            "<meta property=\"og:image\" content=\"/second.png\" data-appsurface-card-source=\"/second-card\"></head>",
+            StringComparison.Ordinal);
+        using var handler = CreatePageHandler(html);
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("Declare only one social card per page", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(renderer.Jobs);
+    }
+
+    [Theory]
+    [InlineData(false, "Social cards need")]
+    [InlineData(true, "inside the page head")]
+    public async Task RunAsync_RejectsMisplacedMarkerBeforeWriting(bool appSurface, string diagnostic)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler("""
+            <html><head></head><body>
+            <meta property="og:image" content="/og.png" data-appsurface-card-source="/card">
+            </body></html>
+            """);
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], ExportMode.Hybrid,
+            cardRenderer: appSurface ? new RecordingCardRenderer() : null);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(() => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains(diagnostic, exception.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "index.html")));
+    }
+
+    [Fact]
+    public async Task RunAsync_RejectsSourceMarkerOnNonOpenGraphImageMeta()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler("""
+            <html><head>
+            <meta name="twitter:image" content="/og.png" data-appsurface-card-source="/social-card">
+            </head><body>Page content</body></html>
+            """);
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("source marker belongs on og:image", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(renderer.Jobs);
+    }
+
+    [Fact]
+    public async Task RunAsync_UnmarkedEmptyNullProtocolRelativeAndExternalMetadataAreIgnored()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler("""
+            <html><head>
+            <meta property="og:image" content="">
+            <meta name="twitter:image">
+            <meta property="og:image:secure_url" content="//images.example/protocol-relative.png">
+            <meta name="twitter:image" content="https://images.example/external.png">
+            </head><body>Metadata edge cases</body></html>
+            """);
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Equal(
+            new[] { BrowserStatusPageDefaults.ReservedNotFoundRoute, "/" },
+            handler.RequestedPaths);
+        Assert.Empty(renderer.Jobs);
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal(string.Empty, document.QuerySelector("meta[property='og:image']")?.GetAttribute("content"));
+        Assert.Null(document.QuerySelector("meta[name='twitter:image']:not([content])")?.GetAttribute("content"));
+        Assert.Equal("//images.example/protocol-relative.png",
+            document.QuerySelector("meta[property='og:image:secure_url']")?.GetAttribute("content"));
+        Assert.Equal("https://images.example/external.png",
+            document.QuerySelector("meta[name='twitter:image'][content^='https://']")?.GetAttribute("content"));
+    }
+
+    [Fact]
+    public async Task RunAsync_MapsAbsoluteCrawlAndPublicOriginMetaImagesToLocalAssets()
+    {
+        using var output = new TemporaryDirectory();
+        var crawlImage = CreatePng(1, 1);
+        var publicImage = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("""
+                <html><head>
+                <meta property="og:image" content="http://localhost:5000/crawl-image.png">
+                <meta name="twitter:image" content="https://published.example/public-image.png">
+                </head><body>Absolute metadata</body></html>
+                """),
+            "/crawl-image.png" => BinaryResponse(crawlImage, "image/png"),
+            "/public-image.png" => BinaryResponse(publicImage, "image/png"),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Contains("/crawl-image.png", handler.RequestedPaths);
+        Assert.Contains("/public-image.png", handler.RequestedPaths);
+        Assert.Equal(crawlImage, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "crawl-image.png")));
+        Assert.Equal(publicImage, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "public-image.png")));
+        Assert.Empty(renderer.Jobs);
+
+        var document = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal(PublicOrigin + "/crawl-image.png", MetaContent(document, "property", "og:image"));
+        Assert.Equal(PublicOrigin + "/public-image.png", MetaContent(document, "name", "twitter:image"));
+    }
+
+    [Theory]
+    [InlineData("source", "https://outside.example/card", "/og.png")]
+    [InlineData("source", "/../private/card", "/og.png")]
+    [InlineData("image", "/social-card", "//outside.example/og.png")]
+    [InlineData("image", "/social-card", "/../outside.png")]
+    public async Task RunAsync_RejectsCardRoutesOutsideExportBoundary(
+        string field,
+        string sourceOrImage,
+        string image)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(field == "source"
+            ? CreateMarkedCardPage(source: sourceOrImage)
+            : CreateMarkedCardPage(image: image));
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.NotEmpty(exception.Diagnostics);
+        Assert.Empty(renderer.Jobs);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    [Theory]
+    [InlineData("0", "3")]
+    [InlineData("-1", "3")]
+    [InlineData("wide", "3")]
+    [InlineData("2", "")]
+    public async Task RunAsync_RejectsInvalidOrEmptyCardDimensions(string width, string height)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(CreateMarkedCardPage(width: width, height: height));
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.NotEmpty(exception.Diagnostics);
+        Assert.Empty(renderer.Jobs);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    [Fact]
+    public async Task RunAsync_RejectsConflictingDimensionsOnOneCard()
+    {
+        using var output = new TemporaryDirectory();
+        var conflictingDimensions = CreateMarkedCardPage()
+            .Replace("<meta property=\"og:image:width\" content=\"2\">",
+                "<meta property=\"og:image:width\" content=\"2\"><meta property=\"og:image:width\" content=\"4\">",
+                StringComparison.Ordinal);
+        using var handler = CreatePageHandler(conflictingDimensions);
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.NotEmpty(exception.Diagnostics);
+        Assert.Empty(renderer.Jobs);
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn, false)]
+    [InlineData(ExportMode.Cdn, true)]
+    [InlineData(ExportMode.Hybrid, false)]
+    [InlineData(ExportMode.Hybrid, true)]
+    public async Task RunAsync_RejectsConflictingJobsForOneImage(ExportMode mode, bool conflictDimensions)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/one" => HtmlResponse(CreateMarkedCardPage(
+                source: "/one-card",
+                image: "/shared.png",
+                width: "2",
+                height: "3")),
+            "/two" => HtmlResponse(CreateMarkedCardPage(
+                source: conflictDimensions ? "/one-card" : "/two-card",
+                image: "/shared.png",
+                width: conflictDimensions ? "4" : "2",
+                height: "3")),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/one", "/two"], mode, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.NotEmpty(exception.Diagnostics);
+        Assert.Empty(renderer.Jobs);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "shared.png")));
+    }
+
+    [Fact]
+    public async Task RunAsync_RejectsExistingStaticArtifactAtCardImagePathWithoutOverwritingIt()
+    {
+        using var output = new TemporaryDirectory();
+        var existingBytes = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse(CreateMarkedCardPage()),
+            "/og.png" => BinaryResponse(existingBytes, "image/png"),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/", "/og.png"], ExportMode.Cdn, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.NotEmpty(exception.Diagnostics);
+        Assert.Equal(existingBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    [Fact]
+    public async Task RunAsync_ConvertsRendererFailureToExportValidationException()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(CreateMarkedCardPage());
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer((_, _) =>
+            throw new InvalidOperationException("Renderer test failure."));
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.NotEmpty(exception.Diagnostics);
+        Assert.Single(renderer.Jobs);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_RejectsInvalidOrWrongSizedPngFromRenderer(bool wrongDimensions)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = CreatePageHandler(CreateMarkedCardPage());
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer((job, _) => Task.FromResult(
+            wrongDimensions ? CreatePng(1, 1) : [0x01, 0x02, 0x03]));
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
+
+        var exception = await Assert.ThrowsAsync<ExportValidationException>(
+            () => CreateEngine(client).RunAsync(context));
+
+        Assert.NotEmpty(exception.Diagnostics);
+        Assert.Single(renderer.Jobs);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    private static ExportContext CreateContext(
+        string outputPath,
+        IEnumerable<string> seeds,
+        ExportMode mode,
+        string? publicOrigin = null,
+        IExportCardRenderer? cardRenderer = null,
+        bool skipSocialCards = false)
+    {
+        return new ExportContext(
+            outputPath,
+            seedRoutesPath: null,
+            initialSeedRoutes: seeds,
+            baseUrl: BaseUrl,
+            mode: mode,
+            redirectStrategy: ExportRedirectStrategy.Html,
+            hybridOptions: null,
+            publicOrigin: publicOrigin)
+        {
+            CardRenderer = cardRenderer,
+            SkipSocialCards = skipSocialCards
+        };
+    }
+
+    private static SocialCardHandler CreatePageHandler(string html)
+    {
+        return new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse(html),
+            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
+            _ => NotFoundResponse()
+        });
+    }
+
+    private static HttpClient CreateClient(HttpMessageHandler handler)
+    {
+        return new HttpClient(handler) { BaseAddress = new Uri(BaseUrl) };
+    }
+
+    private static ExportEngine CreateEngine(HttpClient client)
+    {
+        var clientFactory = A.Fake<IHttpClientFactory>();
+        A.CallTo(() => clientFactory.CreateClient("ExportEngine")).Returns(client);
+        return new ExportEngine(A.Fake<ILogger<ExportEngine>>(), clientFactory);
+    }
+
+    private static ExportEngine CreateEngine(HttpClient client, ILogger<ExportEngine> logger)
+    {
+        var clientFactory = A.Fake<IHttpClientFactory>();
+        A.CallTo(() => clientFactory.CreateClient("ExportEngine")).Returns(client);
+        return new ExportEngine(logger, clientFactory);
+    }
+
+    private static string CreateMarkedCardPage(
+        string source = "/social-card",
+        string image = "/og.png",
+        string width = "2",
+        string height = "3",
+        bool includeDimensions = true)
+    {
+        var dimensions = includeDimensions
+            ? $"<meta property=\"og:image:width\" content=\"{width}\"><meta property=\"og:image:height\" content=\"{height}\">"
+            : string.Empty;
+        return $"""
+            <html><head>
+            <meta name="twitter:image" content="{image}">
+            <meta property="og:image:secure_url" content="{image}">
+            <meta name="twitter:card" content="summary_large_image" data-appsurface-card>
+            <meta property="og:image" content="{image}" data-appsurface-card-source="{source}">
+            {dimensions}
+            <meta property="og:image:alt" content="A repeatable social preview">
+            </head><body>Page content</body></html>
+            """;
+    }
+
+    private static IDocument Parse(string html) => new HtmlParser().ParseDocument(html);
+
+    private static string? MetaContent(IDocument document, string attribute, string value)
+    {
+        return document.QuerySelector($"meta[{attribute}='{value}']")?.GetAttribute("content");
+    }
+
+    private static HttpResponseMessage HtmlResponse(string html, HttpStatusCode statusCode = HttpStatusCode.OK)
+    {
+        return new HttpResponseMessage(statusCode)
+        {
+            Content = new StringContent(html, Encoding.UTF8, "text/html")
+        };
+    }
+
+    private static HttpResponseMessage NotFoundResponse()
+    {
+        return new HttpResponseMessage(HttpStatusCode.NotFound)
+        {
+            Content = new StringContent("not found", Encoding.UTF8, "text/plain")
+        };
+    }
+
+    private static HttpResponseMessage BinaryResponse(byte[] bytes, string contentType)
+    {
+        var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new MediaTypeHeaderValue(contentType);
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+    }
+
+    private static byte[] CreatePng(int width, int height)
+    {
+        using var output = new MemoryStream();
+        output.Write([137, 80, 78, 71, 13, 10, 26, 10]);
+
+        var header = new byte[13];
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(0, 4), width);
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4, 4), height);
+        header[8] = 8;
+        header[9] = 2;
+        WritePngChunk(output, "IHDR", header);
+
+        var row = new byte[checked((width * 3) + 1)];
+        for (var x = 1; x < row.Length; x++)
+        {
+            row[x] = 0x55;
+        }
+
+        using var compressed = new MemoryStream();
+        using (var zlib = new ZLibStream(compressed, CompressionLevel.SmallestSize, leaveOpen: true))
+        {
+            for (var y = 0; y < height; y++)
+            {
+                zlib.Write(row);
+            }
+        }
+
+        WritePngChunk(output, "IDAT", compressed.ToArray());
+        WritePngChunk(output, "IEND", []);
+        return output.ToArray();
+    }
+
+    private static void WritePngChunk(Stream output, string type, byte[] data)
+    {
+        Span<byte> integer = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(integer, data.Length);
+        output.Write(integer);
+
+        var typeBytes = Encoding.ASCII.GetBytes(type);
+        output.Write(typeBytes);
+        output.Write(data);
+
+        var crc = 0xFFFFFFFFu;
+        foreach (var value in typeBytes.Concat(data))
+        {
+            crc ^= value;
+            for (var bit = 0; bit < 8; bit++)
+            {
+                crc = (crc & 1) == 1 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+            }
+        }
+
+        BinaryPrimitives.WriteUInt32BigEndian(integer, ~crc);
+        output.Write(integer);
+    }
+
+    private static void AssertPngDimensions(byte[] png, int width, int height)
+    {
+        Assert.True(png.Length >= 24);
+        Assert.Equal(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }, png[..8]);
+        Assert.Equal(width, BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16, 4)));
+        Assert.Equal(height, BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20, 4)));
+    }
+
+    private sealed class RecordingCardRenderer(
+        Func<ExportCardJob, CancellationToken, Task<byte[]>>? render = null) : IExportCardRenderer
+    {
+        public List<ExportCardJob> Jobs { get; } = [];
+
+        public Task<byte[]> RenderAsync(ExportCardJob job, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Jobs.Add(job);
+            return render is null
+                ? Task.FromResult(CreatePng(job.Width, job.Height))
+                : render(job, cancellationToken);
+        }
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<string> Messages { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull
+        {
+            return null;
+        }
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Messages.Add(formatter(state, exception));
+        }
+    }
+
+    private sealed class SocialCardHandler(Func<string, HttpResponseMessage> responseFactory) : HttpMessageHandler
+    {
+        public List<string> RequestedPaths { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var path = request.RequestUri?.AbsolutePath ?? "/";
+            RequestedPaths.Add(path);
+            return Task.FromResult(responseFactory(path));
+        }
+    }
+
+    private sealed class TemporaryDirectory : IDisposable
+    {
+        public TemporaryDirectory()
+        {
+            Path = TestPathUtils.PathUnder(System.IO.Path.GetTempPath(), $"social-card-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path);
+        }
+
+        public string Path { get; }
+
+        public void Dispose()
+        {
+            if (Directory.Exists(Path))
+            {
+                Directory.Delete(Path, recursive: true);
+            }
+        }
+    }
+}

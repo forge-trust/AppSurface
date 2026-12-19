@@ -12,6 +12,44 @@ await WebApp<MyRootModule>.RunAsync(args);
 
 For more advanced use cases where you need to customize the startup lifecycle beyond what the options provide, you can extend `WebStartup<TModule>`.
 
+## Social card tag helper
+
+Use `<appsurface-social-card>` in the layout’s `<head>` when you want
+[`appsurface export`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#social-card-images) to turn an HTML page
+into a link preview. Register the helpers in `_ViewImports.cshtml`.
+
+```cshtml
+@addTagHelper *, ForgeTrust.AppSurface.Web
+```
+
+For one image across the site, put this declaration in your layout.
+
+```cshtml
+<appsurface-social-card source="/social-card" image="/og.png" alt="Northstar Field Guide" />
+```
+
+For an inventory page, use the current route’s `slug` in both paths. Put this declaration in a view or
+layout used only by routes with a single-segment `slug`. A missing or invalid value throws while Razor
+renders the page, including during live requests.
+
+```cshtml
+<appsurface-social-card source="/inventory/{slug}/card" image="/inventory/{slug}/og.png"
+                        width="1200" height="630" alt="@Model.Title" />
+```
+
+- Supply one declaration per page. Both required paths start with `/` and omit the app’s mount path.
+  Placeholders take their values from MVC route data. The helper escapes each value and rejects missing
+  values, traversal and encoded separators. `SocialCardPaths.Validate(source, image)` applies the same rules
+  to concrete paths and throws `ArgumentException` for invalid input.
+- Serve `source` as a public, static MVC view or Razor page. A query string is allowed. Give the page its own
+  layout and add `<meta name="robots" content="noindex">`. You can open the page during development.
+  The `image` path must end in `.png` and have no query or fragment. Only the export creates that file.
+- Optional `width` and `height` default to 1200 and 630 CSS pixels. Both must be positive integers.
+  The helper emits `og:image`, its dimensions, optional `og:image:alt`, `twitter:card` (`summary_large_image`)
+  and `twitter:image`. It leaves titles and descriptions to your layout. The exporter removes the source
+  marker on `og:image` and the ownership marker on `twitter:card`.
+- For an existing image, write ordinary Open Graph metadata and omit the helper. This works without a browser.
+
 <!-- appsurface-release-guidance: begin -->
 ## Release Guidance
 

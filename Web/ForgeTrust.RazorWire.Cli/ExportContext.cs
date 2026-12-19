@@ -102,6 +102,15 @@ public class ExportContext
     /// </remarks>
     public string? PublicOrigin { get; }
 
+    /// <summary>Enables AppSurface image metadata handling. The caller owns the renderer lifetime.</summary>
+    internal IExportCardRenderer? CardRenderer { get; init; }
+
+    /// <summary>Removes marked cards while preserving ordinary static image validation.</summary>
+    internal bool SkipSocialCards { get; init; }
+
+    /// <summary>Unique captures by normalized publish path, populated before scheduling asset fetches.</summary>
+    internal Dictionary<string, ExportCardJob> CardJobs { get; } = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Gets the set of URLs that have already been visited during the crawl.
     /// </summary>

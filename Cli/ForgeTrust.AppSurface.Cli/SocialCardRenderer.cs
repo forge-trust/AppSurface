@@ -1,0 +1,332 @@
+using System.Net;
+using System.Text.Json;
+using ForgeTrust.AppSurface.Core;
+using ForgeTrust.RazorWire.Cli;
+using Microsoft.Extensions.Logging;
+
+namespace ForgeTrust.AppSurface.Cli;
+
+/// <summary>
+/// Lazily owns a single CDP browser for an export. A capture gets a fresh context and an isolated,
+/// cookie-free view of the public app. No browser or disk lookup occurs for an empty job list.
+/// </summary>
+internal sealed class SocialCardRenderer(
+    string baseUrl,
+    string? browserPath,
+    string outputPath,
+    ILogger logger,
+    string? cacheDirectory = null,
+    HttpMessageHandler? handler = null) : IExportCardRenderer, IAsyncDisposable
+{
+    private readonly HttpClient _client = new(handler ?? new HttpClientHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        AutomaticDecompression = DecompressionMethods.All
+    });
+
+    private CardBrowser? _browser;
+
+    /// <inheritdoc />
+    public async Task<byte[]> RenderAsync(ExportCardJob job, CancellationToken cancellationToken)
+    {
+        // Bound the uncompressed raster before allocating a Chrome surface or looking up a cache entry.
+        if (job.Width > 16384 || job.Height > 16384 || (long)job.Width * job.Height > 16_777_216)
+        {
+            throw new InvalidOperationException("A social card may contain up to 16 megapixels with at most 16384 pixels per side.");
+        }
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(60));
+        var token = deadline.Token;
+        try
+        {
+            try
+            {
+                _browser ??= await CardBrowser.LaunchAsync(CardBrowser.Discover(browserPath), token, logger);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new ExportValidationException([new ExportDiagnostic(CardBrowser.DiagnosticCode,
+                    ex.Message.Replace(CardBrowser.DiagnosticCode + ": ", "", StringComparison.Ordinal), job.Image)]);
+            }
+            var version = await _browser.SendAsync("Browser.getVersion", new { }, null, token);
+            var resources = new CardResources(new Uri(baseUrl), _client);
+            var capture = new CardCapture(_browser, resources, job, logger);
+            var directory = cacheDirectory ?? PathUtils.PathUnder(Environment.CurrentDirectory, "artifacts", "social-cards");
+            var relative = Path.GetRelativePath(outputPath, directory);
+            if (relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                && !Path.IsPathRooted(relative))
+            {
+                // Never publish cache manifests alongside the exported assets.
+                return (await capture.RunAsync([], token)).Png;
+            }
+
+            var cache = new SocialCardCache(directory, resources, logger);
+            return await cache.GetOrCaptureAsync(job, version.GetRawText(), inputs => capture.RunAsync(inputs, token), token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("Social card did not finish loading and rendering within 60 seconds.");
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        _client.Dispose();
+        if (_browser is not null)
+        {
+            await _browser.DisposeAsync();
+        }
+    }
+}
+
+/// <summary>Captures one static HTML document. All HTTP responses are supplied through CDP Fetch.</summary>
+internal sealed class CardCapture(CardBrowser browser, CardResources resources, ExportCardJob job, ILogger logger)
+{
+    // Install the override as soon as the root exists, before style resolution. The observer runs at
+    // the parser's microtask checkpoint. CSP disables author scripts, including inline event handlers.
+    private const string Freeze = """
+        const observer = new MutationObserver(() => {
+          if (!document.documentElement) return;
+          observer.disconnect();
+          const style = document.createElement('style');
+          // Important declarations in the first cascade layer outrank later author styles.
+          style.textContent = '@layer { *, *::before, *::after, *::marker, *::first-letter, *::first-line { animation: none !important; transition: none !important; } }';
+          document.documentElement.appendChild(style);
+        });
+        observer.observe(document, {childList: true});
+        """;
+
+    private const string Ready = """
+        (async () => {
+          // Inline !important animations outrank even the first stylesheet layer.
+          for (const animation of document.getAnimations()) animation.cancel();
+          await Promise.all(Array.from(document.images, img => {
+            img.loading = 'eager';
+            return img.decode();
+          }));
+          await document.fonts.ready;
+          if (Array.from(document.fonts).some(f => f.status === 'error')) throw Error('Font failed to load');
+          await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+          // Promoting lazy images to eager can trigger attribute-dependent transitions.
+          for (const animation of document.getAnimations()) animation.cancel();
+          return document.readyState === 'complete';
+        })()
+        """;
+
+    // A local() source may look like a custom font to CDP, yet loading it leaves no HTTP
+    // fingerprint. Check parsed declarations including imports, even if fallback won this time.
+    private const string PortableFonts = """
+        (() => {
+          if (document.querySelector('input,select,textarea,button,audio,video,progress,meter,details')) return false;
+          const portable = rules => Array.from(rules).every(rule => {
+            if (rule instanceof CSSFontFaceRule) return !/local\(/i.test(rule.style.getPropertyValue('src'));
+            if (rule instanceof CSSImportRule) return rule.styleSheet && portable(rule.styleSheet.cssRules);
+            return !rule.cssRules || portable(rule.cssRules);
+          });
+          try { return Array.from(document.styleSheets).every(sheet => portable(sheet.cssRules)); }
+          catch { return false; }
+        })()
+        """;
+
+    private string? _session;
+    private bool _cacheable = true;
+    private readonly TaskCompletionSource _loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Disposes the context independently of the caller's deadline even if navigation fails.</summary>
+    internal async Task<(byte[] Png, bool Cacheable)> RunAsync(Dictionary<string, string> inputs, CancellationToken token)
+    {
+        // Fail closed if a browser feature attempts to use a network channel outside Fetch interception.
+        var context = await browser.SendAsync("Target.createBrowserContext",
+            new { proxyServer = "http://127.0.0.1:0", proxyBypassList = "<-loopback>", disposeOnDetach = true }, null, token);
+        var browserContextId = context.GetProperty("browserContextId").GetString();
+        try
+        {
+            var target = await browser.SendAsync("Target.createTarget", new { url = "about:blank", browserContextId }, null, token);
+            var attached = await browser.SendAsync("Target.attachToTarget",
+                new { targetId = target.GetProperty("targetId"), flatten = true }, null, token);
+            _session = attached.GetProperty("sessionId").GetString();
+            await SendAsync("Page.enable", new { }, token);
+            await SendAsync("Network.enable", new { }, token);
+            await SendAsync("Fetch.enable", new { }, token);
+            await SendAsync("Emulation.setDeviceMetricsOverride",
+                new { width = job.Width, height = job.Height, deviceScaleFactor = 1, mobile = false }, token);
+            await SendAsync("Page.addScriptToEvaluateOnNewDocument", new { source = Freeze }, token);
+
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var events = HandleEventsAsync(inputs, stop.Token, token);
+            var render = ScreenshotAsync(stop.Token);
+            try
+            {
+                await await Task.WhenAny(events, render);
+                return (await render, _cacheable);
+            }
+            finally
+            {
+                await stop.CancelAsync();
+                await Task.WhenAll(events, render).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        }
+        finally
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                await browser.SendAsync("Target.disposeBrowserContext", new { browserContextId }, null, cleanup.Token);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or IOException or System.Net.WebSockets.WebSocketException)
+            {
+                // disposeOnDetach is also set. Preserve the capture outcome if Chrome already exited.
+                logger.LogWarning(ex, "Could not confirm disposal of the social card browser context.");
+            }
+        }
+    }
+
+    /// <summary>Drives the page while the event loop supplies the document and its subresources.</summary>
+    private async Task<byte[]> ScreenshotAsync(CancellationToken token)
+    {
+        var navigation = await SendAsync("Page.navigate", new { url = resources.Resolve(job.Source).AbsoluteUri }, token);
+        if (navigation.TryGetProperty("errorText", out var error))
+        {
+            throw new InvalidOperationException($"Card navigation failed: {error}");
+        }
+
+        await _loaded.Task.WaitAsync(token);
+        var ready = await SendAsync("Runtime.evaluate", new { expression = Ready, awaitPromise = true, returnByValue = true }, token);
+        if (ready.TryGetProperty("exceptionDetails", out _) || !ready.GetProperty("result").GetProperty("value").GetBoolean())
+        {
+            throw new InvalidOperationException("Card readiness failed. Check for broken images and fonts.");
+        }
+
+        _cacheable &= await FontsArePortableAsync(token);
+        var result = await SendAsync("Page.captureScreenshot", new
+        {
+            format = "png",
+            clip = new { x = 0, y = 0, width = job.Width, height = job.Height, scale = 1 }
+        }, token);
+        return result.GetProperty("data").GetBytesFromBase64();
+    }
+
+    /// <summary>Rejects reuse if any rendered glyph depends on an untracked local font, including fallback glyphs.</summary>
+    private async Task<bool> FontsArePortableAsync(CancellationToken token)
+    {
+        var check = await SendAsync("Runtime.evaluate", new { expression = PortableFonts, returnByValue = true }, token);
+        if (!check.GetProperty("result").TryGetProperty("value", out var portable) || portable.ValueKind != JsonValueKind.True)
+        {
+            return false;
+        }
+
+        await SendAsync("DOM.enable", new { }, token);
+        await SendAsync("CSS.enable", new { }, token);
+        var document = await SendAsync("DOM.getDocument", new { depth = -1 }, token);
+        return await CheckNodeAsync(document.GetProperty("root"));
+
+        async Task<bool> CheckNodeAsync(JsonElement node)
+        {
+            if (node.TryGetProperty("pseudoElements", out _) || node.TryGetProperty("shadowRoots", out _))
+            {
+                return false;
+            }
+
+            if (node.TryGetProperty("children", out var children))
+            {
+                foreach (var child in children.EnumerateArray())
+                {
+                    if (child.GetProperty("nodeType").GetInt32() == 3)
+                    {
+                        var fonts = await SendAsync("CSS.getPlatformFontsForNode", new { nodeId = node.GetProperty("nodeId") }, token);
+                        if (fonts.GetProperty("fonts").EnumerateArray().Any(f => !f.GetProperty("isCustomFont").GetBoolean()))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (!await CheckNodeAsync(child))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>Handles paused requests concurrently with navigation. Any failure aborts the entire capture.</summary>
+    private async Task HandleEventsAsync(Dictionary<string, string> inputs, CancellationToken stop, CancellationToken deadline)
+    {
+        await foreach (var message in browser.Events.ReadAllAsync(stop))
+        {
+            if (!message.TryGetProperty("sessionId", out var session) || session.GetString() != _session)
+            {
+                continue;
+            }
+
+            var data = message.GetProperty("params");
+            switch (message.GetProperty("method").GetString())
+            {
+                case "Fetch.requestPaused":
+                    // Stopping this event loop after a screenshot must not cancel an in-flight socket
+                    // write and abort the shared CDP connection. The original render deadline still applies.
+                    stop.ThrowIfCancellationRequested();
+                    await FulfillAsync(data, inputs, deadline);
+                    break;
+                case "Page.loadEventFired":
+                    _loaded.TrySetResult();
+                    break;
+                case "Network.loadingFailed" when data.GetProperty("type").GetString() is "Font" or "Image" or "Stylesheet":
+                    throw new InvalidOperationException($"Card asset failed to load: {data.GetProperty("errorText")}");
+            }
+        }
+
+        throw new InvalidOperationException("Browser closed before capture completed.");
+    }
+
+    /// <summary>Fulfills a browser request locally without forwarding cookies, script execution or speculative headers.</summary>
+    private async Task FulfillAsync(JsonElement data, Dictionary<string, string> inputs, CancellationToken token)
+    {
+        var requestId = data.GetProperty("requestId");
+        var url = new Uri(data.GetProperty("request").GetProperty("url").GetString()!);
+        var kind = data.GetProperty("resourceType").GetString();
+        if (kind == "Other" && url.AbsolutePath == "/favicon.ico")
+        {
+            await SendAsync("Fetch.fulfillRequest", new { requestId, responseCode = 204 }, token);
+            return;
+        }
+
+        var route = resources.Route(url);
+        var resource = await resources.ReadAsync(url, token);
+        if (inputs.TryGetValue(route, out var previous) && previous != resource.Fingerprint)
+        {
+            _cacheable = false;
+        }
+
+        inputs[route] = resource.Fingerprint;
+        var headers = new Dictionary<string, string> { ["Content-Type"] = resource.ContentType };
+        if (resource.Location != null)
+        {
+            headers["Location"] = resource.Location;
+        }
+        else if (kind == "Document")
+        {
+            if (!resource.ContentType.Split(';')[0].Trim().Equals("text/html", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The social card source must return HTML.");
+            }
+
+            headers["Content-Security-Policy"] = "script-src 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; worker-src 'none'; form-action 'none'";
+        }
+
+        await SendAsync("Fetch.fulfillRequest", new
+        {
+            requestId,
+            responseCode = resource.Status,
+            responseHeaders = headers.Select(pair => new { name = pair.Key, value = pair.Value }),
+            body = resource.Body
+        }, token);
+    }
+
+    private Task<JsonElement> SendAsync(string method, object parameters, CancellationToken token)
+        => browser.SendAsync(method, parameters, _session, token);
+}

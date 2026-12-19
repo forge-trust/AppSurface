@@ -157,6 +157,7 @@ public partial class ExportEngine
             await CrawlRouteAsync(client, route, context, cancellationToken);
         }
 
+        await RenderCardsAsync(context, cancellationToken);
         ValidateExport(context);
         await MaterializeTextRoutesAsync(context, cancellationToken);
         await RewriteAppSurfaceDocsGenericSearchIndexConfigAsync(context, cancellationToken);
@@ -833,13 +834,24 @@ public partial class ExportEngine
 
     private string ApplyPublicOriginRewrites(string html, string route, ExportContext context)
     {
-        if (string.IsNullOrWhiteSpace(context.PublicOrigin))
+        if (context.PublicOrigin is null && !html.Contains("<meta", StringComparison.OrdinalIgnoreCase))
         {
             return html;
         }
 
         var document = _htmlParser.ParseDocument(html);
-        var changed = false;
+        var images = new List<ExportReference>();
+        var changed = _referenceProcessor.ProcessSocialCards(document, route, context, images);
+        AddReferencesAndQueue(images, context);
+        // A fragment with head metadata must retain its head even when no HTML wrapper was supplied.
+        string SerializeMetadata() => document.Head?.ChildElementCount > 0 && !html.TrimStart().StartsWith("<!", StringComparison.Ordinal)
+            ? document.DocumentElement.OuterHtml
+            : SerializeDocument(document, html);
+
+        if (context.PublicOrigin is null)
+        {
+            return changed ? SerializeMetadata() : html;
+        }
 
         foreach (var link in document.QuerySelectorAll("link[rel~=\"canonical\"][href]"))
         {
@@ -856,7 +868,7 @@ public partial class ExportEngine
             }
         }
 
-        return changed ? SerializeDocument(document, html) : html;
+        return changed ? SerializeMetadata() : html;
     }
 
     private bool TrySetPublicOriginUrl(IElement element, string attributeName, string route, ExportContext context)
@@ -1362,7 +1374,7 @@ public partial class ExportEngine
             && left.Port == right.Port;
     }
 
-    private static bool TryGetAppRelativeRoute(Uri seedUri, Uri baseUri, out string route)
+    internal static bool TryGetAppRelativeRoute(Uri seedUri, Uri baseUri, out string route)
     {
         route = string.Empty;
         var basePath = baseUri.AbsolutePath.TrimEnd('/');
@@ -1463,7 +1475,7 @@ public partial class ExportEngine
         return new Uri(context.BaseUrl.TrimEnd('/') + route, UriKind.Absolute);
     }
 
-    private static bool IsWithinExportBoundary(Uri uri, Uri baseUri)
+    internal static bool IsWithinExportBoundary(Uri uri, Uri baseUri)
     {
         return uri.IsAbsoluteUri
             && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
@@ -2566,7 +2578,8 @@ public partial class ExportEngine
         foreach (var reference in references)
         {
             context.References.Add(reference);
-            if (!context.Visited.Contains(reference.Path)
+            if (!context.CardJobs.ContainsKey(reference.Path)
+                && !context.Visited.Contains(reference.Path)
                 && !context.RouteOutcomes.ContainsKey(reference.Path))
             {
                 EnqueueRoute(context, reference.Path);
