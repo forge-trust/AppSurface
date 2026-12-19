@@ -3328,7 +3328,8 @@
           "timeoutSeconds": 3600,
           "coverageScope": {
             "projects": [
-              "Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj"
+              "Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj",
+              "tools/ForgeTrust.AppSurface.PackageIndex.Tests/ForgeTrust.AppSurface.PackageIndex.Tests.csproj"
             ],
             "sources": [
               {

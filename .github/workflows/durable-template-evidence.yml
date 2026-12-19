@@ -161,14 +161,25 @@ jobs:
               --name "durable-cold-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ordinal" "$image")
             echo "$id" >> "$RUNNER_TEMP/durable-cold-container-ids"
             docker start "$id"
-            timeout 60 bash -c 'until docker exec "$1" docker info >/dev/null 2>&1; do sleep 1; done' _ "$id"
             ip=$(docker inspect --format '{{(index .NetworkSettings.Networks "bridge").IPAddress}}' "$id")
             ipv4_octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
-            if [[ ! "$ip" =~ ^${ipv4_octet}\.${ipv4_octet}\.${ipv4_octet}\.${ipv4_octet}$ ]]; then
-              echo "Docker bridge IPv4 address is missing or invalid for $id: '$ip'" >&2
+            if [[ ! "$ip" =~ ^172\.(1[6-9]|2[0-9]|3[01])\.${ipv4_octet}\.${ipv4_octet}$ ]]; then
+              echo "Docker bridge IPv4 address is missing or outside the expected private range for $id: '$ip'" >&2
               exit 1
             fi
-            echo "tcp://$ip:2375" >> "$RUNNER_TEMP/durable-cold-hosts"
+            endpoint="tcp://$ip:2375"
+            # Check from the runner with the same connection and identity query as the verifier.
+            if ! timeout 60 bash -c '
+              until daemon_id=$(timeout --foreground 5 env -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY \
+                -u DOCKER_CERT_PATH DOCKER_HOST="$1" docker info --format "{{.ID}}" 2>/dev/null) &&
+                [[ "$daemon_id" =~ [^[:space:]] ]]; do
+                sleep 1
+              done
+            ' _ "$endpoint"; then
+              echo "Cold Docker daemon $ordinal did not report its identity to the runner within 60 seconds." >&2
+              exit 1
+            fi
+            echo "$endpoint" >> "$RUNNER_TEMP/durable-cold-hosts"
           done
           echo "DURABLE_COLD_HOSTS=$(paste -sd, "$RUNNER_TEMP/durable-cold-hosts")" >> "$GITHUB_ENV"
       - name: Measure five serial install create FirstDurableWork samples

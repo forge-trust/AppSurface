@@ -906,16 +906,17 @@ public sealed class CoverageRunWatchdogTests
         await output.FirstWriteStarted.WaitAsync(SignalLimit);
 
         await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(SignalLimit);
+        // The fallback's bounded wait can return while its write is still scheduled.
+        // Keep stdout blocked until the error stream confirms that the fallback wrote.
+        await error.FirstWriteCompleted.WaitAsync(SignalLimit);
 
-        // The fallback write runs on the thread pool and the sink stops waiting for it after its 20 ms write
-        // timeout, so on a busy machine the call can return before the write lands.
-        await WaitUntilAsync(() => error.WriteCount >= 1, "the fallback critical-error write");
         Assert.Equal(1, error.WriteCount);
         Assert.Contains("critical-error", error.ReadString(), StringComparison.Ordinal);
 
         output.ReleaseFirstWrite();
         await blocked;
         await sink.WriteOutputAsync("queue-drained").WaitAsync(SignalLimit);
+        await output.SecondWriteCompleted.WaitAsync(SignalLimit);
 
         Assert.Equal(1, error.WriteCount);
         Assert.Equal(1, CountOccurrences(error.ReadString(), "critical-error"));
@@ -1455,11 +1456,14 @@ public sealed class CoverageRunWatchdogTests
         private readonly MemoryStream _capture = new();
         private readonly TaskCompletionSource _firstWriteStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _releaseFirstWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _firstWriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _secondWriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _sync = new();
         private int _writeCount;
 
         public Task FirstWriteStarted => _firstWriteStarted.Task;
+
+        public Task FirstWriteCompleted => _firstWriteCompleted.Task;
 
         public Task SecondWriteCompleted => _secondWriteCompleted.Task;
 
@@ -1516,7 +1520,11 @@ public sealed class CoverageRunWatchdogTests
                 _capture.Write(buffer.Span);
             }
 
-            if (ordinal == 2)
+            if (ordinal == 1)
+            {
+                _firstWriteCompleted.TrySetResult();
+            }
+            else if (ordinal == 2)
             {
                 _secondWriteCompleted.TrySetResult();
             }

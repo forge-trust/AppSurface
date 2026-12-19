@@ -38,6 +38,9 @@ internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation
     /// <summary>Gets whether to stop after resolving the plan.</summary>
     protected abstract bool PlanOnly { get; }
 
+    /// <summary>Gets whether to bypass reuse of the retained pass.</summary>
+    protected virtual bool ForceFresh => false;
+
     /// <inheritdoc />
     protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
         new LocalEvidenceWorkflow().RunAsync(new LocalEvidenceRequest(PlanOnly)
@@ -49,6 +52,7 @@ internal abstract class LocalCommandBase(EvidenceValidationInvocation invocation
             Dotnet = Dotnet,
             Scope = Scope,
             FullCoverage = FullCoverage,
+            Fresh = ForceFresh,
         }, cancellationToken);
 }
 
@@ -59,6 +63,13 @@ internal sealed partial class LocalCommand(EvidenceValidationInvocation invocati
 {
     /// <inheritdoc />
     protected override bool PlanOnly => false;
+
+    /// <summary>Gets or sets whether to bypass reuse of the retained pass.</summary>
+    [CommandOption("fresh", Converter = typeof(FreshConverter), Description = "Run validation even when the retained pass and inputs still match. Supply true or false.")]
+    public bool Fresh { get; set; }
+
+    /// <inheritdoc />
+    protected override bool ForceFresh => Fresh;
 }
 
 /// <summary>Resolves local changes without executing a producer.</summary>
