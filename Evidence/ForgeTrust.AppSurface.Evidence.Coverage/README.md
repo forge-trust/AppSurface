@@ -2,6 +2,18 @@
 
 `ForgeTrust.AppSurface.Evidence.Coverage` is a private implementation package shared by the [Coverage facade](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md), the [AppSurface CLI](../../Cli/ForgeTrust.AppSurface.Cli/README.md), and the first-party [Evidence workflow](../ForgeTrust.AppSurface.Evidence.Cli/README.md). It ships only as a transitive support package; it is not a consumer extension point, direct-install package, or separately supported integration package.
 
+## Run-scoped resource dispatch
+
+The shared engine resolves declared test resources and admits listing or test commands against one dispatcher owned by each `coverage run` invocation. `CoverageRunRequest.ResourceCapacities` is an `IReadOnlyDictionary<string, int>` keyed by resource ID. It defaults to an empty map. The CLI binds repeatable `--resource-capacity id=limit` options into this request. Direct internal callers use the same request property. The full option and operator contract is in the [CLI resource-capacity reference](../../Cli/ForgeTrust.AppSurface.Cli/README.md#resource-capacities-for-shared-test-environments).
+
+The resolver combines evaluated MSBuild `TestHostResource` items and static xUnit v2 `TestResource` traits. Items use `Include` for the resource ID and optional `Host` metadata for a declared host or `default`. Traits on methods, classes, base classes, and collection definitions follow effective host assignment and inherited collection membership. A resource declaration does not create a host. IDs are 1–64 ASCII letters, digits, dots, underscores, or hyphens, with ordinal case-insensitive comparison. Each workload reserves a repeated ID once. Limits are positive integers through `2147483647`.
+
+The dispatcher grants applicable process, host, and resource capacity together. A blocked command holds no partial resource grant. Resource reservations remain through command cleanup. Exclusive projects and one-project invocations bypass the global `--parallelism` budget, while host and resource limits remain active. Separate invocations do not share capacity state.
+
+For eligible split projects, identifiable standard xUnit v2 `MemberData` and `ClassData` tests contribute their effective requirements to every listing and execution, including filtered listings. Each execution also takes its host's requirements. Declare provider I/O on the provider test or its applicable class, collection, host item, or project item when its needs are uncertain. Custom or unknown discovery, and single-host fallback, reserve the project union. Static listings without provider execution need no resource reservation. `ASCOV143` warns once for each uncapped declared ID with its affected workload count. `ASCOV144` reports invalid resource options or declarations.
+
+The built-in in-process Evidence producer creates its own request and retains the empty-map default. It does not inherit CLI arguments or producer-policy settings. An EvidenceHost wrapper that invokes the CLI can pass `--resource-capacity` through to that coverage command. The [Evidence producer guide](../ForgeTrust.AppSurface.Evidence.Cli/README.md) describes its independent configuration surface. This internal request property and dispatcher do not add a consumer API or an Evidence policy field.
+
 ## Local receipt coordination
 
 The CLI workflow and [prepared EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md) share the internal receipt coordinator. Consumers use those entry points; they must not call this private assembly through reflection or build a second receipt protocol. The [reuse guide](../../guides/evidence-reuse.md) defines opt-in input, capacity, audit, output and cooperative-child rules.

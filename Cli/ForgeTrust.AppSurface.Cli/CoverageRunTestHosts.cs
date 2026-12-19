@@ -486,27 +486,6 @@ internal sealed partial class CoverageRunWorkflow
         }
     }
 
-    private static async Task<CoverageRunTestHostPlan?> SelectTestHostPlanAsync(
-        CoverageRunRequest request,
-        CoverageRunProject project,
-        bool skipBuildDuringTests,
-        CoverageRunConsoleSink console,
-        CancellationToken cancellationToken)
-    {
-        if (!request.TestHostPlans.TryGetValue(project.FullPath, out var plan))
-        {
-            return null;
-        }
-
-        if (CoverageRunTestHosts.StepAsideReason(request, project, skipBuildDuringTests) is not { } reason)
-        {
-            return plan;
-        }
-
-        await console.WriteOutputAsync($"Test hosts: {project.RelativePath} runs in one host ({reason}).", cancellationToken);
-        return null;
-    }
-
     /// <summary>
     /// One project's run across its test hosts: list, check the partition, run each host, then combine what they wrote.
     /// </summary>
@@ -552,8 +531,11 @@ internal sealed partial class CoverageRunWorkflow
                 return await ReportPartitionFailureAsync(planFailure);
             }
 
-            var runs = await Task.WhenAll(
-                plan.AllHosts.Select(host => GatedAsync(gate, () => RunHostAsync(host, hostListings[host].Count))));
+            var runs = await RunBatchAsync(gate, state.Resources!.Executions, listings: false, (index, grant) =>
+            {
+                var host = plan.AllHosts[index];
+                return RunHostAsync(host, hostListings[host].Count, grant);
+            });
             await WriteCombinedLogAsync(runs);
             await CombineTestResultsAsync(runs);
 
@@ -576,18 +558,52 @@ internal sealed partial class CoverageRunWorkflow
             return await MergeCoverageAsync(runs, exitCode, results);
         }
 
-        /// <summary>Runs one listing or one host inside the project's host limit and, when shared, a test process slot.</summary>
-        private async Task<T> GatedAsync<T>(SemaphoreSlim gate, Func<Task<T>> work)
+        /// <summary>
+        /// Publish a ready batch as a unit. Waiting sibling commands consume no permits. With no
+        /// limits, retain the original host-then-process semaphore order and observe actual starts.
+        /// </summary>
+        private Task<T[]> RunBatchAsync<T>(SemaphoreSlim gate, IReadOnlyList<CoverageResourceJob> jobs,
+            bool listings, Func<int, CoverageResourceGrant, Task<T>> work)
         {
-            await gate.WaitAsync(cancellationToken);
-            try
+            var dispatcher = request.Dispatcher!;
+            var grants = listings ? state.ListingGrants :
+                request.ResourceInputs is null ? null : dispatcher.Enqueue(jobs);
+            return Task.WhenAll(jobs.Select((job, index) => RunAsync(job, index)));
+
+            async Task<T> RunAsync(CoverageResourceJob job, int index)
             {
-                using var slot = await CoverageRunTestHosts.AcquireSlotAsync(testProcessSlots, cancellationToken);
-                return await work();
-            }
-            finally
-            {
-                gate.Release();
+                if (grants is null)
+                {
+                    await gate.WaitAsync(cancellationToken);
+                    try
+                    {
+                        using var slot = await CoverageRunTestHosts.AcquireSlotAsync(testProcessSlots, cancellationToken);
+                        using var observed = dispatcher.Observe(job);
+                        return await work(index, observed);
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }
+
+                using var grant = await grants[index];
+                state.Status = "running";
+                try
+                {
+                    return await work(index, grant);
+                }
+                catch (ResourceMismatchException)
+                {
+                    // No command was launched against the changed output. The project fails
+                    // independently, without closing admission for unrelated projects.
+                    throw;
+                }
+                catch (Exception error)
+                {
+                    await supervisor.AbortResourceRunAsync(error);
+                    throw;
+                }
             }
         }
 
@@ -597,8 +613,8 @@ internal sealed partial class CoverageRunWorkflow
         /// <returns>Each host's listed tests, or the reason the hosts do not partition the project.</returns>
         private async Task<(Dictionary<string, IReadOnlyList<string>> Listings, string? Failure)> ListHostsAsync(SemaphoreSlim gate)
         {
-            var listings = await Task.WhenAll(
-                new string?[] { null }.Concat(plan.AllHosts).Select(host => GatedAsync(gate, () => ListAsync(host))));
+            var listings = await RunBatchAsync(gate, state.Resources!.Listings, listings: true,
+                (index, grant) => ListAsync(index == 0 ? null : plan.AllHosts[index - 1], grant));
             var hostListings = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             if (listings[0] is not { } all)
             {
@@ -620,7 +636,7 @@ internal sealed partial class CoverageRunWorkflow
 
         /// <summary>Lists the project's tests, or one host's when <paramref name="host"/> is given.</summary>
         /// <returns>The listed names, or <see langword="null"/> when the listing failed.</returns>
-        private async Task<IReadOnlyList<string>?> ListAsync(string? host)
+        private async Task<IReadOnlyList<string>?> ListAsync(string? host, CoverageResourceGrant grant)
         {
             var directory = host is null ? _hostsDirectory : Path.Join(_hostsDirectory, host);
             Directory.CreateDirectory(directory);
@@ -632,6 +648,7 @@ internal sealed partial class CoverageRunWorkflow
                 {
                     "test", _project.FullPath, "--configuration", request.Configuration, "--no-build", "--no-restore", "--nologo", "-tl:off", "--list-tests",
                 };
+                if (request.ResourceInputs is { } inputs) args.AddRange(inputs.ListingArguments);
                 if (host is not null)
                 {
                     args.Add("--filter");
@@ -644,8 +661,12 @@ internal sealed partial class CoverageRunWorkflow
                     _entry.ExecutionIndex,
                     log: RelativeToOutput(listLog),
                     commandOptions: ["test", "--configuration", "--list-tests", "--filter"]);
+                VerifyLaunch(request, state.Resources!, null, cancellationToken);
                 var listed = await workflow._dependencies.ProcessRunner.RunAsync(
-                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, listLog, operation.ObserveBytes, operation.ReserveProcess()),
+                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, listLog, operation.ObserveBytes, operation.ReserveProcess())
+                    {
+                        ResourceGrant = grant,
+                    },
                     cancellationToken);
                 if (listed.ExitCode != 0 || !File.Exists(listLog))
                 {
@@ -669,7 +690,7 @@ internal sealed partial class CoverageRunWorkflow
         }
 
         /// <summary>Runs one host's tests on its own copy of the build output and normalizes its coverage.</summary>
-        private async Task<HostRun> RunHostAsync(string host, int listedTests)
+        private async Task<HostRun> RunHostAsync(string host, int listedTests, CoverageResourceGrant grant)
         {
             var hostDirectory = Path.Join(_hostsDirectory, host);
             var hostLog = Path.Join(hostDirectory, "dotnet-test.log");
@@ -709,8 +730,12 @@ internal sealed partial class CoverageRunWorkflow
                         CoverageRunTestHosts.Filter(host, plan.Hosts),
                         $"-p:OutDir={copy}{Path.DirectorySeparatorChar}",
                     ]);
+                VerifyLaunch(request, state.Resources!, copy, cancellationToken);
                 var processResult = await workflow._dependencies.ProcessRunner.RunAsync(
-                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, hostLog, operation.ObserveBytes, operation.ReserveProcess()),
+                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, hostLog, operation.ObserveBytes, operation.ReserveProcess())
+                    {
+                        ResourceGrant = grant,
+                    },
                     cancellationToken);
                 operation.Transition("finalizing");
                 var (normalization, json) = await NormalizeHostAsync(invocation);

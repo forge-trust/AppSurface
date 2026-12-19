@@ -99,9 +99,24 @@ public sealed class CoverageRunCancellationDrainTests
         using var console = new FakeInMemoryConsole();
         using var caller = new CancellationTokenSource();
         await using var supervisor = CreateSupervisor(console, caller.Token, TimeSpan.FromMilliseconds(40), _ => { });
+        using var dispatcher = new CoverageResourceDispatcher(
+            1,
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
+            TimeProvider.System,
+            TimeProvider.System.GetTimestamp(),
+            CancellationToken.None,
+            supervisor.DispatchSync);
+        supervisor.CloseAdmission = dispatcher.Close;
+        var firstJob = new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]);
+        var secondJob = new CoverageResourceJob(1, 0, 1, Shared: true, ["database"]);
+        var grants = dispatcher.Enqueue([
+            firstJob,
+            secondJob,
+        ]);
+        using var grant = await grants[0].WaitAsync(TimeSpan.FromSeconds(5));
         using var operation = supervisor.Start("project");
         var lease = operation.ReserveProcess();
-        using var process = Process.Start(CreateLongRunningProcess())!;
+        using var process = grant.Start(() => Process.Start(CreateLongRunningProcess()))!;
         lease.Attach(process);
 
         var result = await supervisor.TerminateAndDrainProcessesAsync();
@@ -110,15 +125,92 @@ public sealed class CoverageRunCancellationDrainTests
         Assert.False(result.Confirmed);
         Assert.Equal("deadline-exceeded", result.Status);
         Assert.Equal(1, supervisor.RegisteredProcessLeaseCount);
+        Assert.True(grants[1].IsCanceled);
+        Assert.False(process.HasExited);
+        Assert.Null(dispatcher.Snapshot(firstJob)!.FinishMs);
 
         process.Kill(entireProcessTree: true);
         await process.WaitForExitAsync();
         await WaitForLeaseReleaseAsync(supervisor);
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
+        grant.Dispose();
+        Assert.NotNull(dispatcher.Snapshot(firstJob)!.FinishMs);
+        supervisor.CloseAdmission = null;
     }
 
     [Fact]
-    public async Task KillerFailure_ReturnsFailedAndKeepsLeaseRegistered()
+    public async Task TerminalDrainRevokesUnstartedGrantBeforeAllowingItsStartCallback()
+    {
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console, CancellationToken.None);
+        using var dispatcher = new CoverageResourceDispatcher(
+            1,
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
+            TimeProvider.System,
+            TimeProvider.System.GetTimestamp(),
+            CancellationToken.None,
+            supervisor.DispatchSync);
+        supervisor.CloseAdmission = () =>
+        {
+            Assert.True(Monitor.IsEntered(supervisor.DispatchSync));
+            dispatcher.Close();
+        };
+        var grants = dispatcher.Enqueue([
+            new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]),
+            new CoverageResourceJob(1, 0, 1, Shared: true, ["database"]),
+        ]);
+        using var grant = await grants[0].WaitAsync(TimeSpan.FromSeconds(5));
+        var starts = 0;
+
+        var drain = await supervisor.TerminateAndDrainProcessesAsync();
+
+        Assert.True(drain.Confirmed);
+        Assert.Equal("complete", drain.Status);
+        Assert.ThrowsAny<OperationCanceledException>(() => grant.Start(() => Interlocked.Increment(ref starts)));
+        Assert.Equal(0, Volatile.Read(ref starts));
+        Assert.True(grants[1].IsCanceled);
+        supervisor.CloseAdmission = null;
+    }
+
+    [Fact]
+    public async Task WatchdogClosesAdmissionBeforeItsCancellationCallbacksRun()
+    {
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = new CoverageRunWatchdogSupervisor(
+            CoverageRunWatchdogMode.Fail,
+            TimeSpan.Zero,
+            TimeSpan.FromMilliseconds(20),
+            CoverageTextWriters.Create(console.Output, console.Error),
+            TimeProvider.System,
+            CancellationToken.None);
+        var closed = 0;
+        var callbackObservedClosed = 0;
+        supervisor.CloseAdmission = () =>
+        {
+            if (Monitor.IsEntered(supervisor.DispatchSync))
+            {
+                Interlocked.Exchange(ref closed, 1);
+            }
+        };
+        var cancellationNotified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellationCallback = supervisor.CancellationToken.Register(() =>
+        {
+            Interlocked.Exchange(ref callbackObservedClosed, Volatile.Read(ref closed));
+            cancellationNotified.TrySetResult();
+        });
+        using var operation = supervisor.Start("watchdog terminal publication");
+
+        await cancellationNotified.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var failure = Assert.Throws<CoverageExecutionException>(supervisor.ThrowIfFailed);
+
+        Assert.Contains("ASCOV121", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(1, Volatile.Read(ref closed));
+        Assert.Equal(1, Volatile.Read(ref callbackObservedClosed));
+        supervisor.CloseAdmission = null;
+    }
+
+    [Fact]
+    public async Task KillerFailure_ReturnsFailedButReleasesLeaseAfterConfirmedExit()
     {
         using var console = new FakeInMemoryConsole();
         using var caller = new CancellationTokenSource();
@@ -130,12 +222,14 @@ public sealed class CoverageRunCancellationDrainTests
 
         var result = await supervisor.TerminateAndDrainProcessesAsync();
         lease.Complete();
+        Assert.Equal(1, supervisor.RegisteredProcessLeaseCount);
         process.Kill(entireProcessTree: true);
         await process.WaitForExitAsync();
+        await WaitForLeaseReleaseAsync(supervisor);
 
         Assert.False(result.Confirmed);
         Assert.Equal("failed", result.Status);
-        Assert.Equal(1, supervisor.RegisteredProcessLeaseCount);
+        Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
     }
 
     [Fact]
@@ -179,6 +273,25 @@ public sealed class CoverageRunCancellationDrainTests
         Assert.True(drain.Confirmed);
         Assert.ThrowsAny<OperationCanceledException>(() => operation.ReserveProcess());
         Assert.ThrowsAny<OperationCanceledException>(() => supervisor.Start("project"));
+        Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
+    }
+
+    [Fact]
+    public async Task UnobservableProcessCannotReturnAConfirmedDrain()
+    {
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console, CancellationToken.None, processKiller: _ => { });
+        using var operation = supervisor.Start("project");
+        var lease = operation.ReserveProcess();
+        using var process = new Process();
+        process.Dispose();
+        lease.Attach(process);
+        lease.Complete();
+
+        var drain = await supervisor.TerminateAndDrainProcessesAsync();
+        Assert.False(drain.Confirmed);
+        Assert.Equal(1, supervisor.RegisteredProcessLeaseCount);
+        lease.Complete(processExited: true);
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
     }
 
@@ -230,4 +343,5 @@ public sealed class CoverageRunCancellationDrainTests
             await Task.Delay(10, timeout.Token);
         }
     }
+
 }

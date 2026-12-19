@@ -1,0 +1,342 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Text.Json;
+using CoverageResourceRequirements = ForgeTrust.AppSurface.Evidence.Coverage.CoverageResourceResolver.CoverageResourceRequirements;
+
+namespace ForgeTrust.AppSurface.Evidence.Coverage;
+
+/// <summary>
+/// Resource plan for one project. Listing index zero is the unfiltered listing. The remaining
+/// listings and executions follow default then declaration order. An unsplit project has just
+/// one execution and no listings. Keep job identities through terminal timing publication.
+/// </summary>
+internal sealed record CoverageProjectResources(
+    CoverageRunTestHostPlan? Plan,
+    IReadOnlyList<CoverageResourceRequirements> Targets,
+    IReadOnlyList<CoverageResourceJob> Listings,
+    IReadOnlyList<CoverageResourceJob> Executions,
+    string? Reason,
+    string? Failure,
+    bool Unresolved);
+
+internal sealed partial class CoverageRunWorkflow
+{
+    private const string ResourceHelp = "Cli/ForgeTrust.AppSurface.Cli/README.md#resource-capacities-for-shared-test-environments";
+
+    // This failure is local to one project. Keep it distinct from runner exceptions which close the run.
+    private sealed class ResourceMismatchException(string cause) : Exception(cause);
+
+    private static void VerifyLaunch(CoverageRunRequest request, CoverageProjectResources resources, string? copy,
+        CancellationToken token)
+    {
+        if (request.ResourceInputs is null) return;
+        try
+        {
+            foreach (var target in resources.Targets) target.Verify(copy, token);
+        }
+        catch (Exception exception) when (IsMetadataError(exception))
+        {
+            throw new ResourceMismatchException(MetadataError(exception));
+        }
+    }
+
+    // Snapshot even internal callers' maps. CLI options have already been validated at binding.
+    private static CoverageRunRequest PrepareResourceInputs(CoverageRunRequest request, string workingDirectory)
+    {
+        if (request.ResourceCapacities.Count == 0)
+        {
+            return request;
+        }
+
+        var limits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, count) in request.ResourceCapacities)
+        {
+            if (!CoverageResourceResolver.IsValidId(id) || count <= 0 || !limits.TryAdd(id, count))
+            {
+                throw InvalidResource("Expected distinct resource IDs and positive capacities.");
+            }
+        }
+
+        try
+        {
+            var inputs = CoverageResourceBuildInputs.Create(request.TestArguments, request.Configuration, workingDirectory);
+            if (request.Build && inputs.NoBuild)
+            {
+                throw new FormatException("--build conflicts with a test argument requesting --no-build.");
+            }
+
+            return request with
+            {
+                ResourceCapacities = new ReadOnlyDictionary<string, int>(limits),
+                ResourceInputs = inputs,
+                NoBuild = request.NoBuild || inputs.NoBuild,
+                NoRestore = request.NoRestore || inputs.NoRestore,
+            };
+        }
+        catch (Exception exception) when (exception is FormatException or ArgumentException or IOException or NotSupportedException)
+        {
+            throw InvalidResource(MetadataError(exception));
+        }
+    }
+
+    private static CoverageExecutionException InvalidResource(string reason) =>
+        CoverageRunDiagnostics.Create("ASCOV144", "Invalid coverage resource configuration.", reason,
+            "Check TestResource traits, TestHostResource items and --resource-capacity options.", ResourceHelp);
+
+    /// <summary>
+    /// Resolves every selected target without executing test code. A normal inline run can create
+    /// its first readable assembly during testing. In that case only diagnostics are updated afterwards.
+    /// </summary>
+    private async Task ResolveResourcesAsync(
+        CoverageRunRequest request,
+        CoverageProjectResolution resolution,
+        IReadOnlyList<CoverageRunProjectExecutionState> states,
+        CoverageRunWatchdogSupervisor supervisor,
+        CoverageRunConsoleSink console,
+        CancellationToken token,
+        bool afterInlineBuild = false)
+    {
+        var inline = request.InlineBuild && request.ResourceInputs is null;
+        foreach (var state in states)
+        {
+            token.ThrowIfCancellationRequested();
+            var project = state.Entry.Project;
+            var previous = state.Resources;
+            // The outer build describes project selection, not a runnable assembly. Once the
+            // preflight has reported inner builds, only those inner targets carry test metadata.
+            IReadOnlyList<string> evaluations = state.TargetEvaluations.Count > 1
+                ? state.TargetEvaluations.GetRange(1, state.TargetEvaluations.Count - 1)
+                : state.TargetEvaluations;
+            var plan = request.TestHostPlans.GetValueOrDefault(project.FullPath);
+            var reason = plan is null ? null : CoverageRunTestHosts.StepAsideReason(request, project, !request.InlineBuild);
+            if (reason is not null) plan = null;
+            var targets = new List<CoverageResourceRequirements>();
+            var known = new List<(string Id, string? Host)>();
+            string? failure = null;
+            var incomplete = false;
+            var missingOutput = false;
+            try
+            {
+                // Re-evaluate the built output, including conditional items and inner framework builds.
+                var inputs = request.ResourceInputs;
+                if (inputs is null && request.TestArguments.Count > 0)
+                {
+                    // Never change the legacy launch or reject its arguments just to emit warnings.
+                    try
+                    {
+                        var projected = CoverageResourceBuildInputs.Create(request.TestArguments, request.Configuration,
+                            resolution.SolutionDirectory);
+                        if (projected.EvaluationArguments.Count > 0 || projected.EnvironmentOverrides.Count > 0)
+                            inputs = projected;
+                    }
+                    catch (Exception error) when (error is FormatException or CoverageExecutionException)
+                    {
+                        throw new InvalidDataException("Build inputs could not be projected for resource discovery.");
+                    }
+                }
+                if (inputs is not null && (request.ResourceInputs is null || (!request.DryRun && !request.NoBuild)))
+                {
+                    var refreshed = await CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
+                        project, request.Configuration, resolution.SolutionDirectory, _dependencies.ProcessRunner,
+                        supervisor, inputs, token);
+                    if (plan is not null && (refreshed.Count != 1
+                        || CoverageRunTestHosts.TryReadPlan(refreshed[0]) is not { } actual
+                        || !actual.Hosts.SequenceEqual(plan.Hosts)
+                        // A warning-only projection can describe a caller-selected directory
+                        // different from the legacy host plan. Only enforced copies must match.
+                        || (request.ResourceInputs is not null && actual.TargetDirectory != plan.TargetDirectory)))
+                    {
+                        throw new InvalidDataException("The built output no longer matches the selected TestHosts.");
+                    }
+                    evaluations = refreshed;
+                }
+
+                if (evaluations.Count == 0) throw new InvalidDataException("Missing target evaluation.");
+                foreach (var json in evaluations)
+                {
+                    using var document = JsonDocument.Parse(json);
+                    if (!document.RootElement.TryGetProperty("Properties", out var properties)
+                        || properties.ValueKind != JsonValueKind.Object)
+                    {
+                        throw new InvalidDataException("Missing MSBuild properties.");
+                    }
+                    var hosts = CoverageRunTestHosts.ParseNames(ReadProperty(properties, "TestHosts"));
+                    var items = ReadResourceItems(document.RootElement);
+                    CoverageResourceResolver.ValidateItems(hosts, items);
+                    known.AddRange(items);
+                    var path = ReadProperty(properties, "TargetPath");
+                    if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || !File.Exists(path))
+                    {
+                        incomplete = true;
+                        missingOutput |= !string.IsNullOrEmpty(path) || items.Count != 0;
+                        continue;
+                    }
+
+                    targets.Add(CoverageResourceResolver.Resolve(path, hosts, items, token));
+                }
+                if (incomplete && !request.DryRun)
+                {
+                    const string message = "The selected TargetPath is missing or is not an absolute built assembly path.";
+                    if (request.ResourceInputs is not null)
+                        failure = message;
+                    else if (missingOutput && (!inline || afterInlineBuild))
+                        await WarnAsync(message);
+                }
+            }
+            catch (FormatException exception) when (!afterInlineBuild)
+            {
+                throw InvalidResource($"{project.RelativePath}: {exception.Message}");
+            }
+            catch (Exception exception) when (IsMetadataError(exception))
+            {
+                incomplete = true;
+                var detail = MetadataError(exception);
+                if (request.ResourceInputs is not null && !request.DryRun)
+                {
+                    failure = detail;
+                }
+                else if (!inline || afterInlineBuild || request.DryRun)
+                {
+                    await WarnAsync(detail);
+                }
+            }
+
+            async Task WarnAsync(string detail) =>
+                await console.WriteErrorAsync($"Coverage warning: {project.RelativePath} resource metadata is incomplete. {detail}", token);
+
+            if (evaluations.Count > 1) reason ??= "multiple target frameworks";
+            if (!inline || afterInlineBuild) state.TargetEvaluations.Clear();
+            var all = ResourceSet(known.Select(x => x.Id).Concat(targets.SelectMany(t => t.All)));
+            var discovery = ResourceSet(targets.SelectMany(t => t.Discovery));
+            var shared = CoverageRunTestHosts.SharesTestProcessSlots(request, project);
+            var hostLimit = CoverageRunTestHosts.HostLimit(request, project, plan?.AllHosts.Count ?? 1);
+            CoverageResourceJob Job(int rank, IReadOnlyList<string> ids) =>
+                new(state.Entry.ExecutionIndex, rank, hostLimit, shared, ids);
+            CoverageResourceJob HostJob(string host, int rank)
+            {
+                var direct = known.Where(x => string.IsNullOrEmpty(x.Host) ||
+                    string.Equals(x.Host, host, StringComparison.OrdinalIgnoreCase)).Select(x => x.Id);
+                return Job(rank, ResourceSet(direct.Concat(targets.SelectMany(t => t.Hosts[host]))));
+            }
+
+            state.Resources = new CoverageProjectResources(
+                plan, targets,
+                plan is null ? [] : Enumerable.Range(0, plan.AllHosts.Count + 1).Select(i => Job(i, discovery)).ToArray(),
+                plan is null ? [Job(0, all)] : plan.AllHosts.Select(HostJob).ToArray(),
+                reason ?? targets.Select(t => t.FallbackReason).FirstOrDefault(s => s is not null),
+                failure, incomplete);
+            if (afterInlineBuild && previous is not null)
+            {
+                // Preserve the job that actually ran. The late discovery only supplies its reported IDs.
+                state.ObservedExecution = previous.Executions[0];
+            }
+        }
+
+        if (!inline || request.DryRun || afterInlineBuild)
+        {
+            await PrintResourcePlanAsync(request, states, console, token);
+        }
+    }
+
+    private static IReadOnlyList<string> ResourceSet(IEnumerable<string> values) =>
+        values.Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    private static string ReadProperty(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var property) && property.ValueKind != JsonValueKind.Null
+            ? property.ValueKind == JsonValueKind.String ? property.GetString()! : throw new InvalidDataException($"Invalid MSBuild {name}.")
+            : string.Empty;
+
+    private static IReadOnlyList<(string Id, string? Host)> ReadResourceItems(JsonElement root)
+    {
+        if (!root.TryGetProperty("Items", out var items)) return [];
+        if (items.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Invalid MSBuild items.");
+        if (!items.TryGetProperty("TestHostResource", out var resources))
+        {
+            return [];
+        }
+        if (resources.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("Invalid MSBuild TestHostResource collection.");
+        return resources.EnumerateArray().Select(item =>
+        {
+            if (item.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Invalid MSBuild TestHostResource item.");
+            var host = ReadProperty(item, "Host");
+            return (ReadProperty(item, "Identity"), host.Length == 0 ? null : host);
+        }).ToArray();
+    }
+
+    private static bool IsMetadataError(Exception error) =>
+        error is IOException or InvalidDataException or UnauthorizedAccessException or BadImageFormatException
+            or FormatException or JsonException or ArgumentException or NotSupportedException;
+
+    private static string MetadataError(Exception error) =>
+        error is FormatException or InvalidDataException ? error.Message : $"Cannot verify test metadata ({error.GetType().Name}).";
+
+    // A cancelled command may never have produced a host result. The dispatcher still knows
+    // its interval of resource contention. Do not turn a missing launch into a zero timestamp.
+    private static object CommandTiming(CoverageRunRequest request, CoverageResourceJob job, string? host,
+        CoverageRunTestHostResult? result, string outputDirectory)
+    {
+        var timing = request.Dispatcher?.Snapshot(job);
+        return new
+        {
+            host,
+            seconds = result?.Seconds,
+            exitCode = result?.ExitCode,
+            log = result is null ? null : ToArtifactPath(outputDirectory, result.LogFile),
+            listedTests = result?.ListedTests,
+            requiredResources = job.Resources,
+            uncappedResources = job.Resources.Where(id => !request.ResourceCapacities.ContainsKey(id)),
+            launchOrdinal = timing?.LaunchOrdinal,
+            startMs = timing?.StartMs,
+            finishMs = timing?.FinishMs,
+            resourceWaitMs = timing?.ResourceWaitMs,
+            blockingResources = timing?.BlockingResources ?? [],
+        };
+    }
+
+    private static async Task PrintResourcePlanAsync(CoverageRunRequest request,
+        IReadOnlyList<CoverageRunProjectExecutionState> states, CoverageRunConsoleSink console, CancellationToken token)
+    {
+        var missing = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (request.ResourceCapacities.Count != 0)
+        {
+            var limits = request.ResourceCapacities.Select(p => $"{p.Key}={p.Value.ToString(CultureInfo.InvariantCulture)}");
+            await console.WriteOutputAsync($"Resource capacities: {string.Join(", ", limits)}", token);
+        }
+
+        foreach (var state in states)
+        {
+            var resources = state.Resources!;
+            if (!resources.Executions.Any(j => j.Resources.Count > 0) && request.ResourceCapacities.Count == 0
+                && !(request.DryRun && resources.Unresolved))
+            {
+                continue;
+            }
+
+            var label = state.Entry.Project.RelativePath;
+            var reason = resources.Reason is null ? "" : $" ({resources.Reason})";
+            var status = resources.Failure ?? (resources.Unresolved ? "unresolved" : "resolved");
+            await console.WriteOutputAsync($"Resources: {label} {status}{reason}", token);
+            if (resources.Listings.Count != 0)
+            {
+                await console.WriteOutputAsync($"  discovery: {string.Join(", ", resources.Listings[0].Resources)}", token);
+            }
+            for (var i = 0; i < resources.Executions.Count; i++)
+            {
+                var ids = resources.Executions[i].Resources;
+                var host = resources.Plan?.AllHosts[i] ?? "single host";
+                await console.WriteOutputAsync($"  {host}: {string.Join(", ", ids)}", token);
+                foreach (var id in ids.Where(id => !request.ResourceCapacities.ContainsKey(id)))
+                {
+                    missing[id] = missing.GetValueOrDefault(id) + 1;
+                }
+            }
+        }
+        foreach (var (id, count) in missing)
+        {
+            await console.WriteErrorAsync($"ASCOV143 Resource '{id}' is uncapped for {count.ToString(CultureInfo.InvariantCulture)} workload(s). " +
+                $"Contention is not considered. Set --resource-capacity {id}=<limit> to enforce a limit.", token);
+        }
+    }
+}

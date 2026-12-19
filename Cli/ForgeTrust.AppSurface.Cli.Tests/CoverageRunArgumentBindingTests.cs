@@ -10,6 +10,88 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class CoverageRunArgumentBindingTests
 {
+    private static CoverageRunCommand CreateResourceCommand()
+    {
+        var runner = new CapturingProcessRunner();
+        return new CoverageRunCommand(new CoverageRunWorkflow(runner,
+            new CoverageRunReportGenerator(runner, new ReportGeneratorPackageLocator(AppContext.BaseDirectory)), TimeProvider.System));
+    }
+
+    [Fact]
+    public void ResourceCapacity_UsesAnEmptyDefaultAndSnapshotsCaseInsensitiveLimits()
+    {
+        var command = CreateResourceCommand();
+        Assert.Empty(command.CreateRequest().ResourceCapacities);
+        var longest = new string('a', 64);
+        command.ResourceCapacities = ["A=1", "service.1_x-y=002", $"{longest}=2147483647"];
+        var limits = command.CreateRequest().ResourceCapacities;
+        command.ResourceCapacities[0] = "A=7";
+        Assert.Equal(1, limits["a"]);
+        Assert.Equal(2, limits["SERVICE.1_x-Y"]);
+        Assert.Equal(int.MaxValue, limits[longest]);
+        Assert.Throws<NotSupportedException>(() => ((IDictionary<string, int>)limits).Add("browser", 1));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("db")]
+    [InlineData("=1")]
+    [InlineData("db=")]
+    [InlineData("db=2=2")]
+    [InlineData("db=0")]
+    [InlineData("db=-1")]
+    [InlineData("db=+1")]
+    [InlineData("db= 1")]
+    [InlineData("db=1.5")]
+    [InlineData("db=2147483648")]
+    [InlineData("db=999999999999999999999999")]
+    [InlineData("my db=1")]
+    [InlineData("déb=1")]
+    [InlineData("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm=1")]
+    [InlineData("postgres=2")]
+    [InlineData("POSTGRES=1")]
+    public void ResourceCapacity_RejectsInvalidOrDuplicateLimitsBeforeDiscovery(string pair)
+    {
+        var command = CreateResourceCommand();
+        command.ResourceCapacities = ["postgres=2", pair];
+        var error = Assert.Throws<CliFx.CommandException>(() => command.CreateRequest());
+        Assert.Contains("ASCOV144", error.Message, StringComparison.Ordinal);
+        Assert.Contains("--resource-capacity", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("unused=1", true)]
+    [InlineData("browser=0", false)]
+    [InlineData("POSTGRES=1", false)]
+    public async Task PublicCommandPipeline_BindsRepeatedResourceOptionsBeforeDiscovery(string second, bool valid)
+    {
+        using var directory = new TemporaryDirectory();
+        var project = TestPathUtils.PathUnder(directory.Path, "Example.Tests.csproj");
+        await File.WriteAllTextAsync(project, "<Project />");
+        var runner = new CapturingProcessRunner();
+        using var console = new FakeInMemoryConsole();
+        await AppSurfaceCliApp.RunAsync(
+            ["coverage", "run", "--test-project", project, "--dry-run", "--resource-capacity", "postgres=2",
+                "--resource-capacity", second, "--output", TestPathUtils.PathUnder(directory.Path, "out")],
+            options => options.CustomRegistrations.Add(services =>
+            {
+                services.AddSingleton<IConsole>(console);
+                services.AddSingleton<ICoverageRunProcessRunner>(runner);
+            }));
+        if (valid)
+        {
+            Assert.Contains("postgres=2", console.ReadOutputString(), StringComparison.Ordinal);
+            Assert.Contains(second, console.ReadOutputString(), StringComparison.Ordinal);
+            Assert.Contains("unresolved", console.ReadOutputString(), StringComparison.Ordinal);
+            Assert.Empty(runner.TestCommandArguments);
+        }
+        else
+        {
+            Assert.Contains("ASCOV144", console.ReadErrorString(), StringComparison.Ordinal);
+            Assert.Empty(runner.Commands);
+        }
+    }
+
     [Fact]
     public async Task PublicCommandPipeline_ShouldForwardRestoredTestArgumentTokensInOrder()
     {

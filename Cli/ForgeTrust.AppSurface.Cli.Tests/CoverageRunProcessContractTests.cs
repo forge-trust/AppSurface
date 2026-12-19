@@ -103,6 +103,7 @@ public sealed class CoverageRunProcessContractTests
         var defaults = CreateProbeRequest(Directory.GetCurrentDirectory(), "replacement");
         Assert.Null(defaults.EnvironmentOverrides);
         Assert.Null(defaults.StandardInputBytes);
+        Assert.Null(defaults.ResourceGrant);
 
         var request = defaults with
         {
@@ -577,6 +578,139 @@ public sealed class CoverageRunProcessContractTests
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessRunner_DoesNotLaunchWhenAGrantedProcessWasRevoked(bool streamed)
+    {
+        using var directory = TestDirectory.Create();
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console);
+        using var dispatcher = new CoverageResourceDispatcher(
+            1,
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
+            TimeProvider.System,
+            TimeProvider.System.GetTimestamp(),
+            CancellationToken.None,
+            supervisor.DispatchSync);
+        supervisor.CloseAdmission = dispatcher.Close;
+
+        var readyFile = TestPathUtils.PathUnder(directory.Path, "child-ready.txt");
+        var outputFile = TestPathUtils.PathUnder(directory.Path, "process.log");
+        var grantTask = dispatcher.Enqueue([
+            new CoverageResourceJob(0, 0, 1, Shared: true, ["database"])
+        ])[0];
+        using var grant = await grantTask.WaitAsync(TimeSpan.FromSeconds(5));
+        using var operation = supervisor.Start("revoked process grant");
+        var request = CreateProbeRequest(directory.Path, "hold", readyFile) with
+        {
+            OutputFile = streamed ? outputFile : null,
+            Lease = operation.ReserveProcess(),
+            ResourceGrant = grant,
+        };
+
+        dispatcher.Close();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => new CliWrapCoverageRunProcessRunner().RunAsync(request, CancellationToken.None));
+
+        Assert.False(File.Exists(readyFile));
+        Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
+        supervisor.CloseAdmission = null;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessRunner_SynchronousStartFailureClosesAdmission(bool streamed)
+    {
+        using var directory = TestDirectory.Create();
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console);
+        using var dispatcher = new CoverageResourceDispatcher(
+            1,
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
+            TimeProvider.System,
+            TimeProvider.System.GetTimestamp(),
+            CancellationToken.None,
+            supervisor.DispatchSync);
+        supervisor.CloseAdmission = dispatcher.Close;
+        var outputFile = TestPathUtils.PathUnder(directory.Path, "failed-process.log");
+        var grants = dispatcher.Enqueue([
+            new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]),
+            new CoverageResourceJob(1, 0, 1, Shared: true, ["database"]),
+        ]);
+        using var grant = await grants[0].WaitAsync(TimeSpan.FromSeconds(5));
+        using var operation = supervisor.Start("synchronous launch failure");
+        var missingExecutable = TestPathUtils.PathUnder(directory.Path, "missing-executable");
+        var request = new CoverageRunProcessRequest(
+            missingExecutable,
+            [],
+            directory.Path,
+            streamed ? outputFile : null,
+            null,
+            operation.ReserveProcess())
+        {
+            ResourceGrant = grant,
+        };
+
+        var failure = await Assert.ThrowsAsync<CoverageExecutionException>(
+            () => new CliWrapCoverageRunProcessRunner().RunAsync(request, CancellationToken.None));
+
+        Assert.Contains("ASCOV110", failure.Message, StringComparison.Ordinal);
+        Assert.True(grants[1].IsCanceled);
+        Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
+        supervisor.CloseAdmission = null;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessRunner_RetainsStartedGrantUntilChildCancellationIsSettled(bool streamed)
+    {
+        using var directory = TestDirectory.Create();
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console);
+        using var cancellation = new CancellationTokenSource();
+        using var dispatcher = new CoverageResourceDispatcher(
+            1,
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
+            TimeProvider.System,
+            TimeProvider.System.GetTimestamp(),
+            CancellationToken.None,
+            supervisor.DispatchSync);
+        supervisor.CloseAdmission = dispatcher.Close;
+
+        var readyFile = TestPathUtils.PathUnder(directory.Path, "child-ready.txt");
+        var outputFile = TestPathUtils.PathUnder(directory.Path, "process.log");
+        var grants = dispatcher.Enqueue([
+            new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]),
+            new CoverageResourceJob(1, 0, 1, Shared: true, ["database"]),
+        ]);
+        using var grant = await grants[0].WaitAsync(TimeSpan.FromSeconds(5));
+        using var operation = supervisor.Start("running granted process");
+        var request = CreateProbeRequest(directory.Path, "hold", readyFile) with
+        {
+            OutputFile = streamed ? outputFile : null,
+            Lease = operation.ReserveProcess(),
+            ResourceGrant = grant,
+        };
+
+        var run = new CliWrapCoverageRunProcessRunner().RunAsync(request, cancellation.Token);
+        await WaitForFileAsync(readyFile);
+        Assert.False(grants[1].IsCompleted);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(15)));
+
+        Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
+        Assert.False(grants[1].IsCompleted);
+        grant.Dispose();
+        using var nextGrant = await grants[1].WaitAsync(TimeSpan.FromSeconds(5));
+        nextGrant.Dispose();
+        supervisor.CloseAdmission = null;
+    }
+
     [Fact]
     public async Task ProcessRunner_ShouldKeepStrictStreamedOutputAtAnExactLimit()
     {
@@ -722,6 +856,15 @@ public sealed class CoverageRunProcessContractTests
         }
 
         throw new InvalidOperationException("The AppSurface repository root could not be found from the test output directory.");
+    }
+
+    private static async Task WaitForFileAsync(string path)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!File.Exists(path))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(10), timeout.Token);
+        }
     }
 
     private static CoverageRunWatchdogSupervisor CreateSupervisor(FakeInMemoryConsole console)
