@@ -682,7 +682,12 @@ Use resource capacities when selected projects or test hosts share a bounded ext
 
 Declare resources at the scope that uses them. An xUnit v2 `TestResource` trait on a method, class, base class, or collection definition adds that requirement to the assigned test host. Collection membership is inherited. An override can inherit a fact or theory. The nearest method in that chain with traits supplies the method traits. When virtual overloads cannot be distinguished, the scheduler reserves the project union. A trait does not create a host. For custom trait discovery, declare runtime-only requirements project-wide. Enforcement rejects an explicit custom trait discoverer with no project-wide declaration. An evaluated MSBuild `TestHostResource` item declares a resource by its `Include` value. Without `Host`, it applies to every host. With `Host`, it applies only to that named host or `default`.
 
+Declare both [test hosts](../../guides/test-sharding.md#how-it-works) in the test project. Assign browser tests with `[Trait("TestHost", "browser-tests")]` and database tests as shown below. The project item reserves PostgreSQL for every host. Remove that item if only hosts containing tests that declare PostgreSQL need a slot.
+
 ```xml
+<PropertyGroup>
+  <TestHosts>database;browser-tests</TestHosts>
+</PropertyGroup>
 <ItemGroup>
   <TestHostResource Include="postgres" />
   <TestHostResource Include="browser" Host="browser-tests" />
