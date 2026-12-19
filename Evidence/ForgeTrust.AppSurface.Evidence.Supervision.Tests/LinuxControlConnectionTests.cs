@@ -133,7 +133,7 @@ public sealed class LinuxControlConnectionTests
         finally
         {
             stream.Release();
-            try { await first.WaitAsync(Guard); } catch (ControlLineException) { }
+            await JoinAfterCloseAsync(first);
         }
     }
 
@@ -193,8 +193,7 @@ public sealed class LinuxControlConnectionTests
         finally
         {
             stream.Release();
-            try { await first.WaitAsync(Guard); }
-            catch (ControlLineException error) when (error.Failure == ControlLineFailure.Closed) { }
+            await JoinAfterCloseAsync(first);
         }
         Assert.Equal(1, stream.WriteCalls);
     }
@@ -235,7 +234,7 @@ public sealed class LinuxControlConnectionTests
         finally
         {
             stream.Release();
-            try { await read.WaitAsync(Guard); } catch (OperationCanceledException) { }
+            await JoinAfterCancellationAsync(read, cancellation.Token);
         }
     }
 
@@ -262,7 +261,7 @@ public sealed class LinuxControlConnectionTests
         finally
         {
             stream.Release();
-            try { await write.WaitAsync(Guard); } catch (OperationCanceledException) { }
+            await JoinAfterCancellationAsync(write, cancellation.Token);
         }
     }
 
@@ -357,7 +356,7 @@ public sealed class LinuxControlConnectionTests
         finally
         {
             stream.Release();
-            try { await read.WaitAsync(Guard); } catch (OperationCanceledException) { }
+            await JoinAfterCancellationAsync(read, cancellation.Token);
         }
     }
 
@@ -404,8 +403,7 @@ public sealed class LinuxControlConnectionTests
         {
             stream.ReleaseClose();
             await closer.WaitAsync(Guard);
-            if (response is not null) try { await response.WaitAsync(Guard); } catch (ControlLineException) { }
-            if (finalClose is not null) try { await finalClose.WaitAsync(Guard); } catch (ControlLineException) { }
+            await Task.WhenAll(JoinAfterCloseAsync(response), JoinAfterCloseAsync(finalClose));
         }
     }
 
@@ -440,7 +438,7 @@ public sealed class LinuxControlConnectionTests
             transportRead.Complete();
             stream.ReleaseClose();
             if (closer is not null) await closer.WaitAsync(Guard);
-            try { await read.WaitAsync(Guard); } catch (OperationCanceledException) { }
+            await JoinAfterCancellationAsync(read, cancellation.Token);
         }
     }
 
@@ -490,6 +488,24 @@ public sealed class LinuxControlConnectionTests
                 finally { Resumed.TrySetResult(); }
             }, null, token, flags);
         }
+    }
+
+    // When an assertion fails before cancellation or close, releasing the stream can also complete the I/O normally.
+    private static async Task JoinAfterCancellationAsync(Task operation, CancellationToken token)
+    {
+        try { await operation.WaitAsync(Guard); }
+        catch (OperationCanceledException error)
+        {
+            Assert.True(token.IsCancellationRequested);
+            Assert.Equal(token, error.CancellationToken);
+        }
+    }
+
+    private static async Task JoinAfterCloseAsync(Task? operation)
+    {
+        if (operation is null) return;
+        try { await operation.WaitAsync(Guard); }
+        catch (ControlLineException error) { Assert.Equal(ControlLineFailure.Closed, error.Failure); }
     }
 
     private sealed class CloseBarrierStream(bool failClose = true) : Stream

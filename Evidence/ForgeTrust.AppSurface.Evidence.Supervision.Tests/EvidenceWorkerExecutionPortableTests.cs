@@ -891,11 +891,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         finally
         {
             supervisor.ReleasePausedPhase.TrySetResult();
-            if (!cleanup.IsCompleted)
-            {
-                try { await cleanup.WaitAsync(TestGuard); }
-                catch (InvalidOperationException) { }
-            }
+            if (!cleanup.IsCompleted) await cleanup.WaitAsync(TestGuard);
         }
 
         Assert.Equal(EvidenceWorkerTerminalCode.StageFailed, execution.TerminalCode);
@@ -1059,11 +1055,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         {
             releaseDisposer.TrySetResult();
             await disposerSettled.Task.WaitAsync(TestGuard);
-            if (!cleanup.IsCompleted)
-            {
-                try { await cleanup.WaitAsync(TestGuard); }
-                catch (InvalidOperationException) { }
-            }
+            await JoinPendingStopAsync(cleanup, expectedFailure);
         }
 
         if (faultAfterTimeout)
@@ -1274,11 +1266,15 @@ public sealed class EvidenceWorkerExecutionPortableTests
             clock.Advance(deadline);
             await cancellationStarted.Task.WaitAsync(TestGuard);
         }
-        catch
+        catch (Exception primary)
         {
             releaseCollector.TrySetResult();
             try { await collection.WaitAsync(TestGuard); }
-            catch (Exception error) when (error is not TimeoutException) { }
+            catch (Exception error) when (error is not TimeoutException)
+            {
+                // Keep the original test failure and its stack while retaining the secondary collector fault.
+                primary.Data["CollectorJoinFailure"] = error;
+            }
             throw;
         }
 
@@ -1623,11 +1619,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
             supervisor.ReleasePausedPhase.TrySetResult();
             if (supervisor.PausedPhaseStarted.Task.IsCompleted)
                 await supervisor.PausedPhaseSettled.Task.WaitAsync(TestGuard);
-            if (!stop.IsCompleted)
-            {
-                try { await stop.WaitAsync(TestGuard); }
-                catch (InvalidOperationException) { }
-            }
+            await JoinPendingStopAsync(stop, expectedFailure);
         }
 
         Assert.Equal(pausedPhase == SupervisorPause.CloseAdmission ? 0 : 1, supervisor.RequestStopCalls);
@@ -1697,6 +1689,14 @@ public sealed class EvidenceWorkerExecutionPortableTests
             fatalTermination: static message => new InvalidOperationException(message),
             collectionReserve: collectionReserve ?? TimeSpan.Zero,
             jobAllowanceSampledAt: jobAllowanceSampledAt);
+
+    private static async Task JoinPendingStopAsync(Task stop, string expectedFailure)
+    {
+        // An early assertion can release the paused operation before the simulated timeout.
+        if (stop.IsCompleted) return;
+        try { await stop.WaitAsync(TestGuard); }
+        catch (InvalidOperationException error) { Assert.Equal(expectedFailure, error.Message); }
+    }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
