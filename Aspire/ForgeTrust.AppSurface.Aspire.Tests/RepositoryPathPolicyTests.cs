@@ -315,6 +315,19 @@ public sealed class RepositoryPathPolicyTests
 
         AssertExitCode(result, 0);
         Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
+        var completedScans = result.StandardOutput.Split('\n')
+            .Where(line => line.StartsWith("C# path policy progress (+", StringComparison.Ordinal)
+                && line.TrimEnd().EndsWith(": scan complete", StringComparison.Ordinal))
+            .Select(line => line[(line.IndexOf("): ", StringComparison.Ordinal) + 3)..].TrimEnd())
+            .ToArray();
+        Assert.Equal(["head Debug: scan complete", "head Release: scan complete"],
+            completedScans.Take(2).Order(StringComparer.Ordinal));
+        Assert.Equal(["base Debug: scan complete", "base Release: scan complete"],
+            completedScans.Skip(2).Order(StringComparer.Ordinal));
+        Assert.Contains("head Release: evaluating ", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("head Release: captured project context ", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("comparison completed with 0 violations", result.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain(repository.Root, result.StandardOutput, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -14,6 +15,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     private const string ProducerId = EvidenceProducerCatalog.SolutionCoverageId;
     private const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
     private const int MaxJson = 2 * 1024 * 1024;
+    private const int MaxTimingsJson = 16 * 1024 * 1024;
     private static readonly string[] Assertions = ["coverage/solution-complete@1", "coverage/thresholds@1"];
     private readonly RepositoryCheckSettings _settings;
     private readonly Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> _command;
@@ -26,6 +28,19 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// <c>build.yml</c>, so an overrun fails here and the job can still upload diagnostics before it is cancelled.
     /// </summary>
     internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(75);
+
+    /// <summary>Time reserved within the collection budget for validating and promoting the merged report.</summary>
+    internal static TimeSpan ObservationCompositionReserve { get; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>Shares the collector's original CI budget with the optional Observation merge.</summary>
+    /// <param name="elapsed">Monotonic time since collection started, including report validation.</param>
+    /// <returns>The unspent command time after reserving time for post-merge composition.</returns>
+    internal static TimeSpan ObservationMergeTimeout(TimeSpan elapsed)
+    {
+        if (elapsed < TimeSpan.Zero || elapsed >= CollectionCommandTimeout - ObservationCompositionReserve)
+            throw new TimeoutException("No collection time remains for the Observation coverage merge.");
+        return CollectionCommandTimeout - elapsed - ObservationCompositionReserve;
+    }
 
     /// <summary>Limit for other coverage commands, including collection inside a producer run, which policy also bounds.</summary>
     internal static TimeSpan ProducerCommandTimeout { get; } = TimeSpan.FromMinutes(90);
@@ -49,14 +64,14 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (context.Artifacts is null) return Invalid("Solution coverage producer has no artifact writer.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var output = Path.GetFullPath(_settings.OutputDirectory);
-        var coverage = Path.Join(output, "coverage");
+        var coverage = PathUtils.PathUnder(output, "coverage");
         var proof = new List<CommandProof>();
         var stage = "settings";
         try
         {
             if (!Directory.Exists(root) || !File.Exists(RepositorySolution.PathIn(root))
                 || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
-                || !Path.IsPathFullyQualified(output) || !IsContained(output, coverage)
+                || !Path.IsPathFullyQualified(output) || !CoveragePaths.IsDescendant(output, coverage)
                 || (Directory.Exists(coverage) && Directory.EnumerateFileSystemEntries(coverage).Any()))
                 throw new InvalidOperationException("Invalid or non-fresh solution coverage paths.");
             var expected = RepositorySolution.ReadTestProjects(root);
@@ -82,18 +97,24 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             Directory.CreateDirectory(coverage);
 
             stage = "collection";
+            // Import and native fan-in share the same selection. Local-only gates need no runner identity.
+            IReadOnlyDictionary<string, string?>? collectionRun = null;
+            IReadOnlyDictionary<string, string?> GetCollectionRun() =>
+                collectionRun ??= CaptureWorkflowRunIdentities(_settings.EvidenceAttempt).CollectionRun;
+
             if (_settings.CoverageCollectionDirectory is { } collection)
             {
                 if (!string.IsNullOrWhiteSpace(_settings.DiffFile))
                     throw new InvalidDataException("Collected CI coverage cannot be used for a local patch.");
-                await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity, WorkflowRun(), cancellationToken).ConfigureAwait(false);
+                await SolutionCoverageHandoff.ImportAsync(collection, coverage, identity,
+                    GetCollectionRun(), cancellationToken).ConfigureAwait(false);
             }
             else
-                await CollectCoverageAsync(root, coverage, proof, ProducerCommandTimeout, cancellationToken).ConfigureAwait(false);
-            var report = Path.Join(coverage, "coverage.cobertura.xml");
-            var timings = Path.Join(coverage, "timings.json");
-            ValidateTimings(timings, expected, cancellationToken);
-            if (!File.Exists(report) || new FileInfo(report).Length == 0) throw new InvalidDataException("The merged solution coverage report is missing.");
+                await RunCoverageCollectorAsync(root, coverage, proof, expected, ProducerCommandTimeout, cancellationToken).ConfigureAwait(false);
+            var report = PathUtils.PathUnder(coverage, CoverageProjectShard.ReportFileName);
+            var timings = PathUtils.PathUnder(coverage, "timings.json");
+            using (var timingsDocument = ReadJson(timings, MaxTimingsJson, cancellationToken))
+                ValidateCollectedCoverage(timingsDocument.RootElement, expected, report);
 
             await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
 
@@ -115,7 +136,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 var fanInOutput = Path.Join(output, "coverage-fanin");
                 var nativeDirs = Directory.GetDirectories(_settings.NativeCoverageDirectory!).Order(StringComparer.Ordinal).ToArray();
                 if (nativeDirs.Length != 3) throw new InvalidDataException("Exactly three native coverage captures are required.");
-                var run = WorkflowRun();
+                var run = GetCollectionRun();
                 if (run.Values.Any(string.IsNullOrWhiteSpace) || string.IsNullOrWhiteSpace(_settings.DiffBase))
                     throw new InvalidDataException("Native fan-in requires complete workflow provenance and a pinned diff base.");
                 var dogfoodArgs = new List<string>
@@ -211,25 +232,52 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     {
         if (_settings.DiffFile is not null || _settings.NativeCoverageDirectory is not null || _settings.CoverageCollectionDirectory is not null)
             throw new ArgumentException("Collection accepts no patch override, native captures or previous collection.");
+        if (_settings.ObservationCoverageDirectory is not null && _settings.CoverageCliPath is null)
+            throw new InvalidDataException("Observation coverage intake requires the installed candidate CLI.");
         if (_settings.CoverageCliPath is { } coverageCli
             && (!Path.IsPathFullyQualified(coverageCli) || !File.Exists(coverageCli)))
             throw new ArgumentException("The installed coverage CLI must be an existing absolute executable.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
-        var coverage = Path.Join(Path.GetFullPath(_settings.OutputDirectory), "coverage");
-        if (!File.Exists(RepositorySolution.PathIn(root)) || RepositorySolution.ReadTestProjects(root).Count == 0
+        var coverage = PathUtils.PathUnder(Path.GetFullPath(_settings.OutputDirectory), "coverage");
+        var solutionPath = RepositorySolution.PathIn(root);
+        var expected = File.Exists(solutionPath) ? RepositorySolution.ReadTestProjects(root) : [];
+        if (expected.Count == 0
             || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
             || Directory.Exists(_settings.OutputDirectory) || File.Exists(_settings.OutputDirectory))
             throw new ArgumentException("Collection requires a solution, an absolute SDK host and fresh output.");
-        var run = WorkflowRun();
-        SolutionCoverageHandoff.RequireRun(run);
+        if (_settings.ObservationCoverageDirectory is { } inputDirectory)
+            ObservationCoverageSupplement.EnsureDisjoint(Path.GetFullPath(inputDirectory), coverage);
+        var workflow = CaptureWorkflowRunIdentities(_settings.EvidenceAttempt);
+        SolutionCoverageHandoff.RequireRun(workflow.CollectionRun);
         var proof = new List<CommandProof>();
         var identity = await ReadIdentityAsync(root, proof, cancellationToken).ConfigureAwait(false);
         identity.Validate();
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
+        ObservationReplayRequest? replay = null;
+        if (_settings.ObservationCoverageDirectory is { } replayDirectory)
+        {
+            replay = new ObservationReplayRequest(InputDirectory: replayDirectory, RepositoryRoot: root,
+                CoverageDirectory: coverage, Identity: identity, ReplayContext: workflow.CurrentReplayContext,
+                CoverageCliPath: _settings.CoverageCliPath!);
+            await ObservationCoverageSupplement.ValidateReplayInputsAsync(replay, cancellationToken).ConfigureAwait(false);
+        }
         Directory.CreateDirectory(coverage);
-        await CollectCoverageAsync(root, coverage, proof, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);
+        var collectionStart = Stopwatch.GetTimestamp();
+        await RunCoverageCollectorAsync(root, coverage, proof, expected, CollectionCommandTimeout, cancellationToken).ConfigureAwait(false);
+        var report = PathUtils.PathUnder(coverage, CoverageProjectShard.ReportFileName);
+        var timings = PathUtils.PathUnder(coverage, "timings.json");
+        using var timingsDocument = ReadJson(timings, MaxTimingsJson, cancellationToken);
+        var projects = ValidateCollectedCoverage(timingsDocument.RootElement, expected, report);
+        if (replay is not null)
+        {
+            var canonicalCoverageReports = ResolveCanonicalReports(coverage, projects);
+            await ObservationCoverageSupplement.ComposeAsync(replay, canonicalCoverageReports,
+                merge: (executable, arguments, token) => ExecuteAsync("observation-coverage-merge", arguments, root, proof,
+                    token, executable, ObservationMergeTimeout(Stopwatch.GetElapsedTime(collectionStart))),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
-        await SolutionCoverageHandoff.WriteAsync(coverage, identity, run, cancellationToken).ConfigureAwait(false);
+        await SolutionCoverageHandoff.WriteAsync(coverage, identity, workflow.CollectionRun, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<SolutionCoverageIdentity> ReadIdentityAsync(string root, List<CommandProof> proof, CancellationToken cancellationToken)
@@ -240,8 +288,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         return new SolutionCoverageIdentity(commit, tree, sdk);
     }
 
-    private async Task CollectCoverageAsync(string root, string coverage, List<CommandProof> proof,
-        TimeSpan commandTimeout, CancellationToken cancellationToken)
+    private async Task RunCoverageCollectorAsync(string root, string coverage, List<CommandProof> proof,
+        IReadOnlyList<string> expectedProjects, TimeSpan commandTimeout, CancellationToken cancellationToken)
     {
         var installedCli = _settings.CoverageCliPath;
         List<string> runArgs = installedCli is null
@@ -260,10 +308,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
             installedCli ?? _settings.DotnetPath, commandTimeout).ConfigureAwait(false);
-        ValidateTimings(PathUtils.PathUnder(coverage, "timings.json"), RepositorySolution.ReadTestProjects(root), cancellationToken);
-        var report = PathUtils.PathUnder(coverage, "coverage.cobertura.xml");
-        if (!File.Exists(report) || new FileInfo(report).Length == 0)
-            throw new InvalidDataException("The merged solution coverage report is missing.");
+        var currentProjects = RepositorySolution.ReadTestProjects(root);
+        if (!currentProjects.SequenceEqual(expectedProjects, StringComparer.Ordinal))
+            throw new InvalidDataException("The solution test-project inventory changed during coverage collection.");
     }
 
     private async Task ExecuteAsync(string name, IReadOnlyList<string> args, string root, List<CommandProof> proof,
@@ -298,10 +345,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (head != commit || status.Length != 0) throw new InvalidDataException("CI coverage requires the unchanged checked-out commit.");
     }
 
-    private static void ValidateTimings(string path, IReadOnlyList<string> expected, CancellationToken cancellationToken)
+    /// <summary>Returns project entries from the validated timings snapshot, owned by the caller's JSON document.</summary>
+    private static JsonElement[] ValidateCollectedCoverage(JsonElement root, IReadOnlyList<string> expected, string report)
     {
-        using var document = ReadJson(path, 16 * 1024 * 1024, cancellationToken);
-        var root = document.RootElement;
         if (root.GetProperty("configuration").GetString() != "Release"
             || root.GetProperty("coverageDriver").GetString() != "collector"
             || root.GetProperty("merge").GetProperty("exitCode").GetInt32() != 0
@@ -315,6 +361,47 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             if (project.GetProperty("executionStatus").GetString() != "completed" || project.GetProperty("exitCode").GetInt32() != 0
                 || project.GetProperty("coverageArtifactStatus").GetString() != "produced")
                 throw new InvalidDataException("A solution test project did not complete with coverage artifacts.");
+        if (!File.Exists(report) || new FileInfo(report).Length == 0)
+            throw new InvalidDataException("The merged solution coverage report is missing.");
+        return projects;
+    }
+
+    /// <summary>Resolves one unlinked, nonempty canonical raw report per attested project.</summary>
+    private static IReadOnlyList<string> ResolveCanonicalReports(string coverageDirectory, IReadOnlyList<JsonElement> projects)
+    {
+        var reportPaths = new List<string>(projects.Count);
+        var slugs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var project in projects)
+        {
+            var slug = project.GetProperty("slug").GetString();
+            var coverageFile = project.GetProperty("coverageFile").GetString();
+            if (slug is null || !CoverageProjectShard.IsSafeSlug(slug) || !slugs.Add(slug)
+                || coverageFile != $"{CoverageProjectShard.DirectoryName}/{slug}/{CoverageProjectShard.ReportFileName}")
+                throw new InvalidDataException("Coverage timings contain a missing, duplicate or noncanonical project coverage path.");
+            var report = PathUtils.PathUnder(coverageDirectory, CoverageProjectShard.DirectoryName, slug,
+                CoverageProjectShard.ReportFileName);
+            RejectCoverageTimingLinks(report, coverageDirectory);
+            if (!File.Exists(report) || Directory.Exists(report) || new FileInfo(report).Length <= 0)
+                throw new InvalidDataException("A successful solution test project is missing its canonical raw coverage report.");
+            reportPaths.Add(Path.GetFullPath(report));
+        }
+        if (reportPaths.Count != projects.Count || reportPaths.Distinct(StringComparer.Ordinal).Count() != projects.Count)
+            throw new InvalidDataException("Coverage timings do not prove one unique canonical raw report per solution test project.");
+        return reportPaths.Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private static void RejectCoverageTimingLinks(string path, string coverageDirectory)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(coverageDirectory));
+        for (var current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
+        {
+            if (!CoveragePaths.IsSameOrDescendant(root, current))
+                throw new InvalidDataException("Coverage timing report path escaped the collection directory.");
+            if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidDataException("Coverage timing reports cannot be linked or reparse points.");
+            if (string.Equals(current, root, StringComparison.Ordinal)) return;
+        }
+        throw new InvalidDataException("Coverage timing report path is not under the collection directory.");
     }
 
     private static List<string> GateArgs(string report, string root, string output, string? diffBase, string? diffFile, bool patch, bool installed)
@@ -534,32 +621,44 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     private static async Task<string> HashFileAsync(string path, CancellationToken ct)
     { await using var stream = File.OpenRead(path); return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, ct)); }
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
-    private static bool IsContained(string root, string path) => path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal);
 
     /// <summary>
-    /// Reads the workflow identity that binds collection, native captures and acceptance. A selected evidence attempt
-    /// replaces the current attempt, and is rejected unless it is this run's current attempt or an earlier one.
+    /// Captures the current workflow identity and replay context, then derives the selected collection identity.
+    /// A selected evidence attempt must be the current attempt or an earlier one. Replay retains the current attempt.
     /// </summary>
-    private IReadOnlyDictionary<string, string?> WorkflowRun()
+    private static WorkflowRunIdentities CaptureWorkflowRunIdentities(int? evidenceAttempt)
     {
-        var attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT");
-        if (_settings.EvidenceAttempt is { } evidenceAttempt)
-        {
-            if (!int.TryParse(attempt, NumberStyles.None, CultureInfo.InvariantCulture, out var current)
-                || evidenceAttempt < 1 || evidenceAttempt > current)
-                throw new InvalidDataException("The evidence attempt must be the current workflow attempt or an earlier one.");
-            attempt = evidenceAttempt.ToString(CultureInfo.InvariantCulture);
-        }
-        return new Dictionary<string, string?>(StringComparer.Ordinal)
+        var currentRun = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
             ["GITHUB_REPOSITORY"] = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY"),
             ["GITHUB_RUN_ID"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
-            ["GITHUB_RUN_ATTEMPT"] = attempt,
+            ["GITHUB_RUN_ATTEMPT"] = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
         };
+        var currentReplayContext = new ObservationCoverageSupplement.ReplayContext(
+            CurrentRun: currentRun,
+            Workspace: Environment.GetEnvironmentVariable("GITHUB_WORKSPACE"),
+            RunnerOs: Environment.GetEnvironmentVariable("RUNNER_OS"),
+            GitHubActions: Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
+        var collectionAttempt = currentRun["GITHUB_RUN_ATTEMPT"];
+        if (evidenceAttempt is { } selectedAttempt)
+        {
+            if (!int.TryParse(collectionAttempt, NumberStyles.None, CultureInfo.InvariantCulture, out var current)
+                || selectedAttempt < 1 || selectedAttempt > current)
+                throw new InvalidDataException("The evidence attempt must be the current workflow attempt or an earlier one.");
+            var collectionRun = new Dictionary<string, string?>(currentRun, StringComparer.Ordinal)
+            {
+                ["GITHUB_RUN_ATTEMPT"] = selectedAttempt.ToString(CultureInfo.InvariantCulture),
+            };
+            return new WorkflowRunIdentities(collectionRun, currentReplayContext);
+        }
+
+        return new WorkflowRunIdentities(currentRun, currentReplayContext);
     }
 
     private static EvidenceProducerResult Failed(string message) => new(ProducerId, EvidenceProducerOutcome.Failed, [], message);
     private static EvidenceProducerResult Invalid(string message) => new(ProducerId, EvidenceProducerOutcome.Invalid, [], message);
+    private sealed record WorkflowRunIdentities(IReadOnlyDictionary<string, string?> CollectionRun,
+        ObservationCoverageSupplement.ReplayContext CurrentReplayContext);
     private sealed record NativeGateProof(string ReceiptSha256, ReadOnlyMemory<byte> Primary, ReadOnlyMemory<byte> Composed);
     private sealed record CommandProof(string Name, int ExitCode, long ElapsedMilliseconds, bool Truncated, string StandardOutputSha256, string StandardErrorSha256);
 }

@@ -359,37 +359,70 @@ public sealed class DurableDoctorConcurrencyTests
         var clock = new DoctorManualClock();
         var blockedStage = fenceBlocked ? DurableDoctorStage.Fence : DurableDoctorStage.Schema;
         var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closed = Signal();
         var service = new DurableDoctorService(clock, (stage, token) =>
         {
             if (stage == blockedStage) started.TrySetResult(token);
+            if (stage == DurableDoctorStage.Closed) closed.TrySetResult();
             return ValueTask.CompletedTask;
         });
         using var testDeadline = new CancellationTokenSource(TestLimit);
+        var request = fixture.CreateRequest(timeout: TimeSpan.FromSeconds(30));
+        var budget = new DurableDoctorBudget(request.Timeout, clock);
         var call = service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, applicationName),
-            fixture.CreateRequest(timeout: TimeSpan.FromSeconds(30)), testDeadline.Token).AsTask();
-        var onlineToken = await started.Task.WaitAsync(testDeadline.Token);
-        await WaitForBlockedSessionAsync(fixture, applicationName, blocker.ProcessID, testDeadline.Token);
-
-        // The real server wait must be in flight before the virtual deadline expires.
-        var tick = TimeSpan.FromTicks(1);
-        clock.Advance(TimeSpan.FromSeconds(28) - tick);
-        Assert.False(onlineToken.IsCancellationRequested);
-        Assert.False(call.IsCompleted);
-        clock.Advance(tick);
-        Assert.True(onlineToken.IsCancellationRequested);
-
-        var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(() => call.WaitAsync(testDeadline.Token));
-        Assert.Equal(DurableDoctorFailureKind.Unavailable, failure.Kind);
-        Assert.Contains("deadline", failure.Categories);
-        if (fenceBlocked)
+            request, testDeadline.Token).AsTask();
+        var assertionsPassed = false;
+        try
         {
-            await using var release = FenceCommand(blocker, shared: false, unlock: true);
-            Assert.True((bool)(await release.ExecuteScalarAsync())!);
+            var onlineToken = await started.Task.WaitAsync(testDeadline.Token);
+            await WaitForBlockedSessionAsync(fixture, applicationName, blocker.ProcessID, testDeadline.Token);
+
+            // The real server wait must be in flight before the virtual deadline expires.
+            var tick = TimeSpan.FromTicks(1);
+            clock.Advance(budget.WorkTimeout - tick);
+            Assert.False(onlineToken.IsCancellationRequested);
+            Assert.False(call.IsCompleted);
+            clock.Advance(tick);
+            Assert.True(onlineToken.IsCancellationRequested);
+
+            var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(() => call.WaitAsync(testDeadline.Token));
+            Assert.Equal(DurableDoctorFailureKind.Unavailable, failure.Kind);
+            // Cancellation during a table read can leave the transaction or explicit fence
+            // release unconfirmed. The service still has to close the owned connector.
+            if (!fenceBlocked && failure.Categories.Count == 2)
+                Assert.Equal(["deadline", "cleanup"], failure.Categories);
+            else
+                Assert.Equal(["deadline"], failure.Categories);
+            Assert.True(closed.Task.IsCompletedSuccessfully, "Doctor returned before closing its owned session.");
+
+            if (fenceBlocked)
+            {
+                await using var release = FenceCommand(blocker, shared: false, unlock: true);
+                Assert.True((bool)(await release.ExecuteScalarAsync(testDeadline.Token))!);
+            }
+            else
+            {
+                await transaction!.RollbackAsync(testDeadline.Token);
+            }
+            assertionsPassed = true;
         }
-        else
+        finally
         {
-            await transaction!.RollbackAsync();
-            await transaction.DisposeAsync();
+            async Task CleanupAsync()
+            {
+                var cancellation = call.IsCompleted ? Task.CompletedTask : testDeadline.CancelAsync();
+                // Closing the blocker releases either kind of lock before joining the doctor.
+                await blocker.CloseAsync();
+                await ((Task)call).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await cancellation;
+                if (transaction is not null) await transaction.DisposeAsync();
+            }
+
+            try { await CleanupAsync().WaitAsync(TestLimit); }
+            catch (Exception) when (!assertionsPassed)
+            {
+                // Preserve the original test failure if cleanup also fails.
+            }
         }
         await AssertReleasedAsync(fixture, applicationName);
         Assert.True((await fixture.InspectAsync()).Schema!.IsCompatible);
@@ -469,7 +502,7 @@ public sealed class DurableDoctorConcurrencyTests
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity
-                          WHERE application_name=@name AND wait_event_type='Lock'
+                          WHERE datname=current_database() AND application_name=@name AND wait_event_type='Lock'
                             AND @blocker=ANY(pg_catalog.pg_blocking_pids(pid)))
             """, connection);
         command.Parameters.AddWithValue("name", applicationName);

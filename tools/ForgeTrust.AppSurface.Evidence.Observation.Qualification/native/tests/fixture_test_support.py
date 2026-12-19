@@ -1,0 +1,42 @@
+"""Materialize the shell files used by portable fixture tests."""
+
+import hashlib
+from pathlib import Path
+
+from procedures import fixture_source
+
+from . import REPOSITORY, ROOT
+
+
+MATERIALIZER = "procedures/fixture_source.py"
+COMMAND_RECEIPTS = "procedures/command_receipts.py"
+
+SCRIPTS = {ROOT / rel.removesuffix(".in"): case for case, rel in fixture_source.TEMPLATES.items()}
+
+
+def fixture_inputs(case):
+    """Record the renderer's source reads for a detached capture."""
+    inputs = [MATERIALIZER]
+
+    def read_source(rel):
+        inputs.append(rel)
+        return (ROOT / rel).read_bytes()
+
+    fixture_source.materialize(case, read_source)
+    return tuple(inputs)
+
+
+def command_receipt_capture():
+    """Capture the real command-receipt module for detached bridge tests."""
+    path = ROOT / COMMAND_RECEIPTS
+    relative = path.relative_to(REPOSITORY).as_posix()
+    return {"files": {relative: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}}}
+
+
+def read_fixture_text(path):
+    """Read a logical checkpoint through the same renderer as native dispatch."""
+    path = Path(path).resolve()
+    case = SCRIPTS.get(path)
+    if case is None:
+        return path.read_text()
+    return fixture_source.materialize(case, lambda rel: (ROOT / rel).read_bytes()).decode("utf-8")

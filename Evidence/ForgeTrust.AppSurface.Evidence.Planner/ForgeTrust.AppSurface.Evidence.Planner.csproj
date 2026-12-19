@@ -17,6 +17,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Aspire" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Cli" />
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Supervision" />
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Observation.Qualification" />
     <None Update="README.md" Pack="true" PackagePath="" />
   </ItemGroup>
 

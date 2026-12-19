@@ -526,16 +526,25 @@ public sealed class NativeEvidenceProgramTests
         Assert.False(Directory.Exists(output));
     }
 
-    [Fact]
-    public async Task CollectCoverage_ForwardsTheInstalledCliWithoutClosingAcceptance()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CollectCoverage_ForwardsTheInstalledCliAndOptionalObservationDirectory(bool includeObservation)
     {
         using var fixture = new NativeCaptureFixture();
-        var output = Path.Join(fixture.Root, "collection");
+        var output = TestPathUtils.PathUnder(fixture.Root, "collection");
         var host = TestDotnetHost.Resolve();
+        var observation = includeObservation ? TestPathUtils.PathUnder(fixture.Root, "observation") : null;
+        var args = new List<string> { "collect-coverage", "--repository", fixture.Repository,
+            "--dotnet", host, "--coverage-cli", host, "--output", output, "--evidence-attempt", "2" };
+        if (observation is not null)
+        {
+            Directory.CreateDirectory(observation);
+            args.AddRange(["--observation-coverage-directory", observation]);
+        }
         RepositoryCheckSettings? observed = null;
 
-        var result = await Program.RunAsync(["collect-coverage", "--repository", fixture.Repository,
-            "--dotnet", host, "--coverage-cli", host, "--output", output, "--evidence-attempt", "2"], collectCoverage: (settings, _) =>
+        var result = await Program.RunAsync(args.ToArray(), collectCoverage: (settings, _) =>
         {
             observed = settings;
             return Task.CompletedTask;
@@ -545,6 +554,41 @@ public sealed class NativeEvidenceProgramTests
         Assert.NotNull(observed);
         Assert.Equal(host, observed.CoverageCliPath);
         Assert.Equal(2, observed.EvidenceAttempt);
+        Assert.Equal(observation, observed.ObservationCoverageDirectory);
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Theory]
+    [InlineData("relative observation directory")]
+    [InlineData("missing observation directory")]
+    [InlineData("missing installed CLI")]
+    [InlineData("wrong operation")]
+    public async Task CollectCoverage_RejectsInvalidObservationInputsBeforeDispatch(string defect)
+    {
+        using var fixture = new NativeCaptureFixture();
+        var output = TestPathUtils.PathUnder(fixture.Root, "collection");
+        var observation = defect == "relative observation directory" ? "." : TestPathUtils.PathUnder(fixture.Root, "observation");
+        var host = TestDotnetHost.Resolve();
+        var args = new List<string> { defect == "wrong operation" ? "local-plan" : "collect-coverage",
+            "--repository", fixture.Repository, "--dotnet", host, "--observation-coverage-directory", observation };
+        if (defect is "missing installed CLI" or "wrong operation")
+            Directory.CreateDirectory(observation);
+        if (defect != "wrong operation")
+        {
+            args.AddRange(["--output", output]);
+            if (defect != "missing installed CLI") args.AddRange(["--coverage-cli", host]);
+        }
+        var dispatched = false;
+
+        var result = await InvokeAsync(args.ToArray(), collectCoverage: (_, _) =>
+        {
+            dispatched = true;
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("--observation-coverage-directory", result.StandardError, StringComparison.Ordinal);
+        Assert.False(dispatched);
         Assert.False(Directory.Exists(output));
     }
 

@@ -9,10 +9,23 @@ using Microsoft.CodeAnalysis.Text;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
+/// <summary>Optional inputs that tune compiler-context discovery for one repository snapshot.</summary>
+/// <param name="ExpandOwners">Project or file-based entry paths whose full C# compile sets must be included.</param>
+/// <param name="LateSourceCandidates">Requested paths eligible for nearest-project discovery when item evaluation omits them. Null uses all requested source paths.</param>
+/// <param name="Configuration">Build configuration used for SDK evaluation and compiler capture. Defaults to <c>Release</c>.</param>
+/// <param name="ConfigBaseline">Pinned Git tree providing historical Config fixture packages when required.</param>
+/// <param name="ReportProgress">Optional synchronous observer for stage and completed-context counts.</param>
+/// <remarks>Pass these inputs as a single value to <see cref="PathPolicyCompilation.LoadAsync"/>. A null value for this options object selects all documented defaults.</remarks>
+internal sealed record PathPolicyCompilationOptions(
+    IReadOnlyCollection<string>? ExpandOwners = null,
+    IReadOnlyCollection<string>? LateSourceCandidates = null,
+    string Configuration = "Release",
+    PathPolicyConfigFixtureBaseline? ConfigBaseline = null,
+    Action<string>? ReportProgress = null);
+
 /// <summary>Loads semantic models from the SDK-evaluated compiler inputs for one isolated repository snapshot.</summary>
 internal static class PathPolicyCompilation
 {
-    private const string DefaultConfiguration = "Release";
     private const string EvaluationProperties =
         "-getProperty:TargetFramework,TargetFrameworks,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot";
     private const int MaximumEvaluationConcurrency = 4;
@@ -28,33 +41,31 @@ internal static class PathPolicyCompilation
     /// <param name="dotnet">The pinned .NET SDK executable.</param>
     /// <param name="scratch">Run-owned scratch for compiler outputs and bounded process logs.</param>
     /// <param name="cancellationToken">Cancels evaluation, restore and compiler-context acquisition.</param>
-    /// <param name="expandOwners">Candidate project or file-based entry paths whose full C# Compile sets are required.</param>
-    /// <param name="lateSourceCandidates">Requested paths eligible for nearest-project discovery when item evaluation omitted them. Defaults to all requested paths.</param>
-    /// <param name="configuration">Build configuration used for evaluation and compiler capture.</param>
-    /// <param name="configBaseline">Pinned Git tree providing historical Config fixture packages, when needed.</param>
+    /// <param name="options">Optional owner expansion, late-source discovery, configuration, fixture baseline and progress inputs.</param>
     /// <returns>One context per discovered source and compiler owner, ordered by source and owner.</returns>
     /// <remarks>The verifier determines which candidates must have an owner.</remarks>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
         IReadOnlyCollection<string> sourcePaths, string dotnet, string scratch, CancellationToken cancellationToken,
-        IReadOnlyCollection<string>? expandOwners = null, IReadOnlyCollection<string>? lateSourceCandidates = null,
-        string configuration = DefaultConfiguration, PathPolicyConfigFixtureBaseline? configBaseline = null)
+        PathPolicyCompilationOptions? options = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotRoot);
         ArgumentNullException.ThrowIfNull(sourcePaths);
         ArgumentException.ThrowIfNullOrWhiteSpace(dotnet);
         ArgumentException.ThrowIfNullOrWhiteSpace(scratch);
         cancellationToken.ThrowIfCancellationRequested();
+        options ??= new PathPolicyCompilationOptions();
 
         snapshotRoot = Path.GetFullPath(snapshotRoot);
         scratch = Path.GetFullPath(scratch);
         if (!Directory.Exists(snapshotRoot))
             throw new DirectoryNotFoundException($"Compiler snapshot root does not exist: '{snapshotRoot}'.");
 
-        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration, configBaseline);
+        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, options.Configuration,
+            options.ConfigBaseline, options.ReportProgress);
         Directory.CreateDirectory(workspace.LogDirectory);
 
         var requested = NormalizePaths(snapshotRoot, sourcePaths, "source");
-        var expanded = NormalizePaths(snapshotRoot, expandOwners ?? [], "owner");
+        var expanded = NormalizePaths(snapshotRoot, options.ExpandOwners ?? [], "owner");
         foreach (var path in requested)
         {
             if (!path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -70,12 +81,13 @@ internal static class PathPolicyCompilation
         var projectPaths = requested.Length > 0 || expandedProjectPaths.Count > 0
             ? EnumerateFiles(snapshotRoot, "*.csproj").ToArray()
             : [];
+        options.ReportProgress?.Invoke($"evaluating {projectPaths.Length} projects");
         var inventories = await EvaluateProjectsAsync(workspace, projectPaths, cancellationToken)
             .ConfigureAwait(false);
 
         var requestedByFullPath = requested.ToDictionary(path => path.FullPath, path => path.RelativePath, PathComparer);
-        var lateSources = lateSourceCandidates is null ? requested
-            : NormalizePaths(snapshotRoot, lateSourceCandidates, "late source candidate");
+        var lateSources = options.LateSourceCandidates is null ? requested
+            : NormalizePaths(snapshotRoot, options.LateSourceCandidates, "late source candidate");
         ExpandReferencingProjects(inventories.Values, expandedProjectPaths, cancellationToken);
         var projectSelections = SelectProjectContexts(inventories.Values, requestedByFullPath, expandedProjectPaths, workspace);
 
@@ -92,6 +104,7 @@ internal static class PathPolicyCompilation
             ? EnumerateCSharpSources(snapshotRoot).ToHashSet(PathComparer)
             : new HashSet<string>(PathComparer);
         var scriptSelections = new List<string>();
+        options.ReportProgress?.Invoke($"evaluating {scriptCandidates.Length} file-based entries");
         foreach (var scriptPath in scriptCandidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -106,6 +119,7 @@ internal static class PathPolicyCompilation
         var result = new Dictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext>();
         var loadedProjects = new Dictionary<(string Project, string Framework), LoadedProjectContext>();
 
+        options.ReportProgress?.Invoke($"capturing {projectSelections.Count} selected project contexts and {scriptSelections.Count} file-based entries");
         foreach (var selection in projectSelections.OrderBy(item => item.Owner.ToString(), StringComparer.Ordinal))
         {
             var loaded = await GetProjectContextAsync(selection.ProjectPath, selection.TargetFramework).ConfigureAwait(false);
@@ -123,6 +137,7 @@ internal static class PathPolicyCompilation
             AddOwnedContexts(selected, loaded, result, isExpanded);
         }
 
+        options.ReportProgress?.Invoke("checking fixture and fallback source ownership");
         await AddExplicitFixtureContextsAsync(snapshotRoot, requestedByFullPath, inventories, scratch,
             GetProjectContextAsync, result, cancellationToken).ConfigureAwait(false);
         await AddNearestProjectFallbackContextsAsync(snapshotRoot, lateSources, inventories,
@@ -143,6 +158,7 @@ internal static class PathPolicyCompilation
             loaded = await LoadProjectContextAsync(workspace, projectPath, targetFramework, cancellationToken)
                 .ConfigureAwait(false);
             loadedProjects.Add(key, loaded);
+            options.ReportProgress?.Invoke($"captured project context {loadedProjects.Count}");
             return loaded;
         }
     }
@@ -329,6 +345,7 @@ internal static class PathPolicyCompilation
 
         // A prior build can let CoreCompile run incrementally without returning any arguments.
         // Force it to execute while retaining normal SDK targets and project-reference resolution.
+        workspace.ReportProgress?.Invoke("retrying compiler capture with incremental outputs disabled");
         var forceOutput = PathUtils.PathUnder(workspace.ScratchRoot, stage + ".missing");
         arguments.Add("-p:NonExistentFile=" + forceOutput);
         return await BuildAsync(stage + "-capture.log", operation + " (forced capture)").ConfigureAwait(false);
@@ -836,7 +853,7 @@ internal static class PathPolicyCompilation
 
     /// <summary>Binds one configuration's SDK stages to the same snapshot and scratch directories.</summary>
     private sealed class CompilerWorkspace(string snapshotRoot, string dotnet, string scratchRoot, string configuration,
-        PathPolicyConfigFixtureBaseline? configBaseline)
+        PathPolicyConfigFixtureBaseline? configBaseline, Action<string>? reportProgress)
     {
         private readonly Dictionary<PathPolicyFixturePackages, PathPolicyFixtureFeed> _fixtureFeeds = [];
         internal string SnapshotRoot { get; } = snapshotRoot;
@@ -844,6 +861,7 @@ internal static class PathPolicyCompilation
         internal string ScratchRoot { get; } = scratchRoot;
         internal string Configuration { get; } = configuration;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
+        internal Action<string>? ReportProgress { get; } = reportProgress;
 
         /// <summary>Prepares one feed per family for the sequential compiler captures in this workspace.</summary>
         /// <param name="family">The package family required by the selected fixture entry.</param>
@@ -853,9 +871,11 @@ internal static class PathPolicyCompilation
         {
             if (!_fixtureFeeds.TryGetValue(family, out var feed))
             {
+                ReportProgress?.Invoke($"building the {family} fixture feed");
                 feed = await PathPolicyFixtureFeed.PrepareAsync(SnapshotRoot, ScratchRoot, Dotnet, Configuration,
                     family, configBaseline, cancellationToken).ConfigureAwait(false);
                 _fixtureFeeds.Add(family, feed);
+                ReportProgress?.Invoke($"built the {family} fixture feed");
             }
             return feed;
         }
