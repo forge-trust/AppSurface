@@ -21,6 +21,7 @@ using CliCommand = CliWrap.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 
 #if EVIDENCE_COVERAGE_CORE
+using ForgeTrust.AppSurface.Evidence.Coverage.Paths;
 using CommandException = ForgeTrust.AppSurface.Evidence.Coverage.CoverageExecutionException;
 using IConsole = ForgeTrust.AppSurface.Evidence.Coverage.CoverageTextWriters;
 #endif
@@ -2649,7 +2650,7 @@ internal sealed partial class CoverageRunWorkflow
     {
         var project = entry.Project;
         var index = entry.OriginalIndex;
-        var projectOutputDirectory = Path.Join(outputDirectory, "projects", project.Slug);
+        var projectOutputDirectory = PathUtils.PathUnder(outputDirectory, "projects", project.Slug);
         try
         {
             Directory.CreateDirectory(projectOutputDirectory);
@@ -2658,7 +2659,7 @@ internal sealed partial class CoverageRunWorkflow
                 resolution.SolutionDirectory,
                 project,
                 cancellationToken);
-            request.ArtifactSession?.Inventory.RecordFile(Path.Join(projectOutputDirectory, CoverageProjectManifest.FileName));
+            request.ArtifactSession?.Inventory.RecordFile(PathUtils.PathUnder(projectOutputDirectory, CoverageProjectManifest.FileName));
         }
         catch (OperationCanceledException)
         {
@@ -2673,8 +2674,8 @@ internal sealed partial class CoverageRunWorkflow
                 "Use a writable dedicated output directory and rerun coverage run.",
                 "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
         }
-        var logFile = Path.Join(projectOutputDirectory, "dotnet-test.log");
-        var cleanupLogFile = Path.Join(projectOutputDirectory, "coverage-normalization.log");
+        var logFile = PathUtils.PathUnder(projectOutputDirectory, "dotnet-test.log");
+        var cleanupLogFile = PathUtils.PathUnder(projectOutputDirectory, "coverage-normalization.log");
         var started = readyAt ?? _dependencies.TimeProvider.GetTimestamp();
 
         await console.WriteOutputAsync(

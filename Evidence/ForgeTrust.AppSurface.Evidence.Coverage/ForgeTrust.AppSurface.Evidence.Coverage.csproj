@@ -44,6 +44,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Use Core's lexical containment rules without adding a hosting/logging dependency to this package. -->
+    <Compile Include="../../ForgeTrust.AppSurface.Core/PathUtils.cs" Link="Paths/PathUtils.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs" Link="CoverageRun.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageMerge.cs" Link="CoverageMerge.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageGate.cs" Link="CoverageGate.cs" />

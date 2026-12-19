@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Evidence.Coverage.Paths;
 
 namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
@@ -514,7 +515,7 @@ internal sealed partial class CoverageRunWorkflow
         private readonly CoverageRunScheduleEntry _entry = state.Entry;
         private readonly CoverageRunProject _project = state.Entry.Project;
         private readonly CoverageArtifactInventory? _inventory = request.ArtifactSession?.Inventory;
-        private readonly string _hostsDirectory = Path.Join(driverInvocation.ProjectOutputDirectory, "hosts");
+        private readonly string _hostsDirectory = PathUtils.PathUnder(driverInvocation.ProjectOutputDirectory, "hosts");
 
         internal async Task<CoverageRunTestHostsOutcome> RunAsync()
         {
@@ -638,9 +639,9 @@ internal sealed partial class CoverageRunWorkflow
         /// <returns>The listed names, or <see langword="null"/> when the listing failed.</returns>
         private async Task<IReadOnlyList<string>?> ListAsync(string? host, CoverageResourceGrant grant)
         {
-            var directory = host is null ? _hostsDirectory : Path.Join(_hostsDirectory, host);
+            var directory = host is null ? _hostsDirectory : PathUtils.PathUnder(_hostsDirectory, host);
             Directory.CreateDirectory(directory);
-            var listLog = Path.Join(directory, "list-tests.log");
+            var listLog = PathUtils.PathUnder(directory, "list-tests.log");
             var before = _inventory?.ObserveBeforeWrite(listLog);
             try
             {
@@ -692,8 +693,8 @@ internal sealed partial class CoverageRunWorkflow
         /// <summary>Runs one host's tests on its own copy of the build output and normalizes its coverage.</summary>
         private async Task<HostRun> RunHostAsync(string host, int listedTests, CoverageResourceGrant grant)
         {
-            var hostDirectory = Path.Join(_hostsDirectory, host);
-            var hostLog = Path.Join(hostDirectory, "dotnet-test.log");
+            var hostDirectory = PathUtils.PathUnder(_hostsDirectory, host);
+            var hostLog = PathUtils.PathUnder(hostDirectory, "dotnet-test.log");
             var hostCoverage = HostCoveragePath(hostDirectory);
             var hostTestResults = testResults
                 .Select(artifact => artifact with { Path = HostTestResultPath(hostDirectory, artifact.Format) })

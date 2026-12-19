@@ -1,4 +1,12 @@
 using System.Diagnostics.CodeAnalysis;
+#if EVIDENCE_COVERAGE_CORE
+// The private coverage engine links just the dependency-free containment helper.
+// Keep this copy internal and separate from the public Core API used by CLI consumers.
+namespace ForgeTrust.AppSurface.Evidence.Coverage.Paths;
+
+/// <summary>Resolves child paths under a known coverage artifact root.</summary>
+internal static class PathUtils
+#else
 using Microsoft.Extensions.Logging;
 
 namespace ForgeTrust.AppSurface.Core;
@@ -7,6 +15,7 @@ namespace ForgeTrust.AppSurface.Core;
 /// Provides utility methods for operations on file and directory paths.
 /// </summary>
 public static partial class PathUtils
+#endif
 {
     /// <summary>
     /// Resolves an absolute path that is the same as or a descendant of <paramref name="basePath"/>.
@@ -74,6 +83,7 @@ public static partial class PathUtils
         return candidatePath;
     }
 
+#if !EVIDENCE_COVERAGE_CORE
     /// <summary>
     /// Locates the nearest ancestor directory (starting at <paramref name="startPath"/>) that contains a `.git` directory or file, effectively identifying the repository root.
     /// </summary>
@@ -166,6 +176,7 @@ public static partial class PathUtils
         return directoryPath;
     }
 
+#endif
     /// <summary>
     /// Determines whether a path segment uses rooted syntax on the current platform or common Windows absolute syntax.
     /// </summary>
@@ -239,10 +250,11 @@ public static partial class PathUtils
     private static StringComparison GetFilesystemPathComparison() =>
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
+#if !EVIDENCE_COVERAGE_CORE
     [LoggerMessage(
         EventId = 1001,
         Level = LogLevel.Warning,
         Message = "Repository-root search started from missing path {StartPath}; continuing from nearest existing ancestor {FallbackPath}.")]
     private static partial void LogMissingPathFallback(ILogger logger, string startPath, string fallbackPath);
-
+#endif
 }
