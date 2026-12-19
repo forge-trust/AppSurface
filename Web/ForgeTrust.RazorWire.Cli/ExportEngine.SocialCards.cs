@@ -17,6 +17,7 @@ public partial class ExportEngine
     /// <summary>Reserves output before capture and replaces earlier failed seed lookups only after a successful write.</summary>
     private async Task RenderCardsAsync(ExportContext context, CancellationToken cancellationToken)
     {
+        ValidateStaticImages(context);
         if (context.CardJobs.Count == 0)
         {
             return;
@@ -59,6 +60,58 @@ public partial class ExportEngine
             {
                 throw CardFailure(job.Image, ex.Message);
             }
+        }
+    }
+
+    /// <summary>
+    /// Checks static metadata images once all declarations are known, including images crawled before
+    /// their referring pages. Missing routes still use the standard broken-reference diagnostics.
+    /// </summary>
+    private static void ValidateStaticImages(ExportContext context)
+    {
+        foreach (var (route, owner) in context.MetaImageOwners)
+        {
+            if (context.CardJobs.ContainsKey(route) || !context.RouteOutcomes.TryGetValue(route, out var outcome) || !outcome.Succeeded)
+            {
+                continue;
+            }
+
+            RequireImageResponse(owner, route, outcome.ContentType);
+            if (outcome.ArtifactPath is not { } source || outcome.ArtifactUrl != route
+                || !File.Exists(source) || new FileInfo(source).Length == 0)
+            {
+                throw CardFailure(owner, $"Expected a non-empty image artifact for '{route}'.");
+            }
+
+            // A static host decodes the URL once before opening the file. Keep the escaped URL
+            // in the reference inventory, including when this image was also an explicit seed.
+            var decoded = Uri.UnescapeDataString(route);
+            if (decoded == route)
+            {
+                continue;
+            }
+
+            try
+            {
+                var path = PathUtils.PathUnder(context.OutputPath, decoded[1..]);
+                ExportOutputPathGuards.ValidateExistingArtifactPath(context.OutputPath, source, "social image", "move");
+                ExportOutputPathGuards.EnsureWritableArtifactParent(context.OutputPath, path, "social image", route);
+                File.Move(source, path, overwrite: false);
+                context.RouteOutcomes[route] = ExportRouteOutcome.Success(route, outcome.ContentType, path, route);
+            }
+            catch (Exception ex) when (IsNonFatal(ex) && ex is not ExportValidationException)
+            {
+                throw CardFailure(owner, $"Could not publish '{route}': {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>Rejects successful fallback responses that would otherwise satisfy ordinary route validation.</summary>
+    private static void RequireImageResponse(string owner, string route, string? contentType)
+    {
+        if (contentType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            throw CardFailure(owner, $"Expected an image response for '{route}', received '{contentType ?? "unknown"}'.");
         }
     }
 

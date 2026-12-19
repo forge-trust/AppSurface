@@ -22,11 +22,14 @@ internal sealed partial class CardBrowser : IAsyncDisposable
     private readonly string? _profile;
     private readonly SemaphoreSlim _sendLock = new(1);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
+    private const int MaxPendingEvents = 4096;
+    private const int MaxPendingEventBytes = 16 * 1024 * 1024;
     // A blocked HTTP resource must not allow the browser to grow an unlimited event backlog.
-    private readonly Channel<JsonElement> _events = Channel.CreateBounded<JsonElement>(4096);
+    private readonly Channel<PendingEvent> _events = Channel.CreateBounded<PendingEvent>(MaxPendingEvents);
     private readonly Task _reader;
     private readonly CancellationTokenSource _closed = new();
     private long _nextId;
+    private long _pendingEventBytes;
     private int _disposed;
     private volatile bool _disconnected;
 
@@ -37,11 +40,12 @@ internal sealed partial class CardBrowser : IAsyncDisposable
         _process = process;
         _profile = profileDirectory;
         _logger = logger;
+        Events = new EventReader(this, _events.Reader);
         _reader = ReceiveAsync();
     }
 
     /// <summary>Unsolicited CDP messages, including their session IDs, in receive order.</summary>
-    public ChannelReader<JsonElement> Events => _events.Reader;
+    public ChannelReader<JsonElement> Events { get; }
 
     /// <summary>Explicit paths take precedence over installed browsers. Invalid overrides fail closed.</summary>
     public static string Discover(string? browserPath)
@@ -252,10 +256,10 @@ internal sealed partial class CardBrowser : IAsyncDisposable
                 {
                     _pending.GetValueOrDefault(id.GetInt64())?.TrySetResult(json);
                 }
-                else if (!_events.Writer.TryWrite(json))
+                else if (!TryQueueEvent(json, checked((int)message.Length)))
                 {
                     // Blocking here would also stop replies to Fetch.fulfillRequest.
-                    throw new InvalidOperationException("The browser exceeded the pending social card event limit.");
+                    throw new InvalidOperationException("The browser exceeded the pending social card event limit (4096 events or 16 MiB).");
                 }
             }
         }
@@ -269,6 +273,60 @@ internal sealed partial class CardBrowser : IAsyncDisposable
                 reply.TrySetException(ex);
             }
         }
+    }
+
+    /// <summary>Reserves wire bytes before publishing an event so a concurrent reader can release them.</summary>
+    private bool TryQueueEvent(JsonElement json, int byteLength)
+    {
+        var pendingBytes = Interlocked.Add(ref _pendingEventBytes, byteLength);
+        if (pendingBytes <= MaxPendingEventBytes && _events.Writer.TryWrite(new PendingEvent(json, byteLength)))
+        {
+            return true;
+        }
+
+        Interlocked.Add(ref _pendingEventBytes, -byteLength);
+        return false;
+    }
+
+    private readonly record struct PendingEvent(JsonElement Json, int ByteLength);
+
+    /// <summary>Releases the byte reservation on every read while preserving channel reader semantics.</summary>
+    private sealed class EventReader(CardBrowser owner, ChannelReader<PendingEvent> reader) : ChannelReader<JsonElement>
+    {
+        public override Task Completion => reader.Completion;
+        public override bool CanCount => reader.CanCount;
+        public override int Count => reader.Count;
+        public override bool CanPeek => reader.CanPeek;
+
+        public override bool TryPeek(out JsonElement item)
+        {
+            var found = reader.TryPeek(out var entry);
+            item = entry.Json;
+            return found;
+        }
+
+        public override bool TryRead(out JsonElement item)
+        {
+            if (reader.TryRead(out var entry))
+            {
+                Interlocked.Add(ref owner._pendingEventBytes, -entry.ByteLength);
+                item = entry.Json;
+                return true;
+            }
+
+            item = default;
+            return false;
+        }
+
+        public override async ValueTask<JsonElement> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            var entry = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            Interlocked.Add(ref owner._pendingEventBytes, -entry.ByteLength);
+            return entry.Json;
+        }
+
+        public override ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken = default) =>
+            reader.WaitToReadAsync(cancellationToken);
     }
 
     /// <inheritdoc />
@@ -290,21 +348,36 @@ internal sealed partial class CardBrowser : IAsyncDisposable
     /// <summary>Terminates only the child tree we launched and removes its private profile after exit.</summary>
     private static async Task CleanupAsync(Process? process, string? profile, ILogger? logger)
     {
+        int? processId = null;
+        var exited = process is null;
         try
         {
-            if (process is { HasExited: false })
+            if (process is not null)
             {
-                process.Kill(entireProcessTree: true);
-                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                processId = process.Id;
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                }
+
+                exited = true;
             }
         }
-        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception
+            or NotSupportedException or AggregateException)
         {
-            logger?.LogWarning(ex, "Unable to confirm that the social card browser exited.");
+            logger?.LogWarning(ex, "Unable to confirm termination of the social card browser process tree for PID {ProcessId}. " +
+                "Retaining profile {Profile}. Inspect and stop the process tree before removing the profile.", processId, profile);
         }
         finally
         {
             process?.Dispose();
+        }
+
+        if (!exited)
+        {
+            return;
         }
 
         if (profile != null)

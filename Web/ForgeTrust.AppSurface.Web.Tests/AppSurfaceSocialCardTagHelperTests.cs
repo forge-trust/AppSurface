@@ -23,6 +23,7 @@ public sealed class AppSurfaceSocialCardTagHelperTests
     [InlineData("/../private/card")]
     [InlineData("/%2e%2e/private/card")]
     [InlineData("/%252e%252e/private/card")]
+    [InlineData("/%2525252520/card")]
     [InlineData("/assets%2f..%2fcard")]
     [InlineData("/%5cprivate/card")]
     [InlineData("/card#fragment")]

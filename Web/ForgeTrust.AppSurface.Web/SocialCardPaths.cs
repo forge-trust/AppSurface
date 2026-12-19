@@ -46,7 +46,8 @@ public static class SocialCardPaths
     {
         ValidatePercentEscapes(path, parameterName);
         var current = path;
-        while (true)
+        // Route substitutions can contain user input. Bound repeated decoding even for a long chain of %25 escapes.
+        for (var depth = 0; depth <= 4; depth++)
         {
             if (current.Contains('\\') || current.Any(char.IsControl) ||
                 current.Split('/').Any(segment => segment is "." or ".."))
@@ -68,6 +69,8 @@ public static class SocialCardPaths
 
             current = decoded;
         }
+
+        throw new ArgumentException("Social-card paths cannot have more than four levels of escaping.", parameterName);
     }
 
     private static void ValidatePercentEscapes(string value, string parameterName)

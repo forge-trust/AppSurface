@@ -378,6 +378,40 @@ public sealed class SocialCardRendererTests : IDisposable
     }
 
     [ChromeFact]
+    public async Task EmbeddedSvgInMarkupAndStylesCannotHideAnUntrackedFont()
+    {
+        var svg = Box.Replace("</svg>", "<text y='6'>A</text></svg>", StringComparison.Ordinal);
+        var data = "data:image/svg+xml," + Uri.EscapeDataString(svg);
+        var site = new Site();
+        await using var renderer = Create(site);
+        foreach (var markup in new[]
+                 {
+                     $"<img src='{data}'>",
+                     $"<style>body{{background-image:url('{data}')}}</style>",
+                     $"<body style=\"background-image:url('{data}')\"></body>"
+                 })
+        {
+            site.Html(markup);
+            Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+            Assert.False(Directory.Exists(Cache));
+        }
+    }
+
+    [Fact]
+    public void CacheBypassIncludesPublishRootCaseAndPlatformAliases()
+    {
+        Assert.True(SocialCardRenderer.CacheIsPublished(Output, Output));
+        Assert.True(SocialCardRenderer.CacheIsPublished(_temp.FullName.ToUpperInvariant(), Cache));
+        Assert.False(SocialCardRenderer.CacheIsPublished(Output, Cache));
+        if (OperatingSystem.IsMacOS())
+        {
+            Assert.True(SocialCardRenderer.CacheIsPublished("/tmp/export", "/private/tmp/export/artifacts"));
+            Assert.True(SocialCardRenderer.CacheIsPublished("/private/var/tmp/export", "/var/tmp/export/artifacts"));
+            Assert.False(SocialCardRenderer.CacheIsPublished("/tmp/export", "/private/tmp/export-other"));
+        }
+    }
+
+    [ChromeFact]
     public async Task SvgTextCannotHideAnUntrackedFontInAnImage()
     {
         var site = new Site();

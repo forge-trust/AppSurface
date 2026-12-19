@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -5,6 +6,7 @@ using System.Text.Json;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Testing;
 using ForgeTrust.RazorWire.Cli;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -153,7 +155,8 @@ public sealed class CardBrowserTests
     [Theory]
     [InlineData(false, "Card navigation failed")]
     [InlineData(true, "Card asset failed to load")]
-    public async Task Failed_context_cleanup_preserves_the_original_capture_error(bool assetFailure, string expected)
+    [InlineData(null, "Context already closed")]
+    public async Task Failed_context_cleanup_preserves_the_original_capture_error(bool? assetFailure, string expected)
     {
         var socket = new FakeWebSocket();
         await using var browser = new CardBrowser(socket);
@@ -162,6 +165,7 @@ public sealed class CardBrowserTests
         var capture = new CardCapture(browser, resources, new ExportCardJob("/card", "/og.png", 1200, 630), NullLogger.Instance);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var render = capture.RunAsync([], timeout.Token);
+        var screenshotTaken = false;
         while (true)
         {
             var command = await socket.ReadSentAsync();
@@ -179,11 +183,14 @@ public sealed class CardBrowserTests
                 "Target.createBrowserContext" => new { browserContextId = "ctx" },
                 "Target.createTarget" => new { targetId = "target" },
                 "Target.attachToTarget" => new { sessionId = "session" },
-                "Page.navigate" when !assetFailure => new { errorText = "navigation refused" },
+                "Page.navigate" when assetFailure == false => new { errorText = "navigation refused" },
+                "Runtime.evaluate" when command.GetProperty("params").TryGetProperty("awaitPromise", out _) => new { result = new { value = true } },
+                "Runtime.evaluate" => new { result = new { value = false } },
+                "Page.captureScreenshot" => new { data = Convert.ToBase64String(new byte[] { 1, 2, 3 }) },
                 _ => new { }
             };
             await socket.RespondAsync(id, result);
-            if (method == "Page.navigate" && assetFailure)
+            if (method == "Page.navigate" && assetFailure == true)
             {
                 await socket.EmitAsync(new { sessionId = "session", method = "Page.frameResized" });
                 await socket.EmitAsync(new
@@ -193,10 +200,29 @@ public sealed class CardBrowserTests
                     @params = new { type = "Font", errorText = "missing font" }
                 });
             }
+            else if (method == "Page.navigate" && assetFailure is null)
+            {
+                await socket.EmitAsync(new { sessionId = "session", method = "Page.loadEventFired" });
+            }
+            else if (method == "Runtime.evaluate" && assetFailure is null)
+            {
+                var checkpoint = command.GetProperty("params").TryGetProperty("awaitPromise", out _) ? "ready" : "captured";
+                await socket.EmitAsync(new
+                {
+                    sessionId = "session",
+                    method = "Runtime.bindingCalled",
+                    @params = new { name = "__appSurfaceCardCheckpoint", payload = checkpoint }
+                });
+            }
+            else if (method == "Page.captureScreenshot")
+            {
+                screenshotTaken = true;
+            }
         }
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => render);
         Assert.Contains(expected, error.Message);
+        Assert.Equal(assetFailure is null, screenshotTaken);
     }
 
     [Fact]
@@ -253,6 +279,47 @@ public sealed class CardBrowserTests
         while (browser.Events.TryRead(out _)) { }
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => browser.Events.Completion);
         Assert.Contains("event limit", error.Message);
+    }
+
+    [Fact]
+    public async Task Events_refuse_more_than_16_mib_of_pending_messages()
+    {
+        var socket = new FakeWebSocket();
+        await using var browser = new CardBrowser(socket);
+        var content = new string('x', 8 * 1024 * 1024);
+        await socket.EmitAsync(new { method = "Test.event", content });
+        await socket.EmitAsync(new { method = "Test.event", content });
+
+        var command = browser.SendAsync("Page.enable", new { }, null, CancellationToken.None);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => command.WaitAsync(TimeSpan.FromSeconds(10)));
+        while (browser.Events.TryRead(out _)) { }
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => browser.Events.Completion);
+        Assert.Contains("16 MiB", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Reading_events_releases_their_pending_byte_budget()
+    {
+        var socket = new FakeWebSocket();
+        await using var browser = new CardBrowser(socket);
+        var content = new string('x', 8 * 1024 * 1024);
+        await socket.EmitAsync(new { method = "Test.first", content });
+        var first = await browser.Events.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("Test.first", first.GetProperty("method").GetString());
+
+        await socket.EmitAsync(new { method = "Test.second", content });
+        Assert.True(await browser.Events.WaitToReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(browser.Events.TryRead(out var second));
+        Assert.Equal("Test.second", second.GetProperty("method").GetString());
+
+        await socket.EmitAsync(new { method = "Test.third", content });
+        var third = await browser.Events.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("Test.third", third.GetProperty("method").GetString());
+
+        var command = browser.SendAsync("Page.enable", new { }, null, CancellationToken.None);
+        var request = await socket.ReadSentAsync();
+        await socket.RespondAsync(request.GetProperty("id").GetInt64(), new { });
+        await command.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]
@@ -389,6 +456,23 @@ public sealed class CardBrowserTests
     }
 
     [Fact]
+    public async Task DisposeAsync_retains_the_profile_when_process_termination_cannot_be_confirmed()
+    {
+        using var directory = new TemporaryDirectory();
+        var profile = TestPathUtils.PathUnder(directory.Path, "profile");
+        Directory.CreateDirectory(profile);
+        var logger = new RecordingLogger();
+        // An unassociated process fails before termination without touching any running process.
+        var browser = new CardBrowser(new FakeWebSocket(), new Process(), profile, logger);
+
+        await browser.DisposeAsync();
+
+        Assert.True(Directory.Exists(profile));
+        Assert.Contains(logger.Warnings, warning => warning.Contains("PID", StringComparison.Ordinal)
+            && warning.Contains(profile, StringComparison.Ordinal) && warning.Contains("Inspect", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task LaunchAsync_rejects_caller_cancellation_before_creating_a_profile()
     {
         using var cancellation = new CancellationTokenSource();
@@ -501,6 +585,23 @@ public sealed class CardBrowserTests
         }
     }
 
+    private sealed class RecordingLogger : ILogger
+    {
+        internal List<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                Warnings.Add(formatter(state, exception));
+            }
+        }
+    }
+
     private sealed class ChromeFactAttribute : FactAttribute
     {
         public ChromeFactAttribute()
@@ -525,6 +626,8 @@ public sealed class CardBrowserTests
         private WebSocketState _state = WebSocketState.Open;
         private WebSocketCloseStatus? _closeStatus;
         private string? _closeStatusDescription;
+        private SocketFrame? _currentFrame;
+        private int _frameOffset;
 
         public Exception? NextSendFailure { get; set; }
 
@@ -592,7 +695,7 @@ public sealed class CardBrowserTests
             ArraySegment<byte> buffer,
             CancellationToken cancellationToken)
         {
-            var frame = await _incoming.Reader.ReadAsync(cancellationToken);
+            var frame = _currentFrame ?? await _incoming.Reader.ReadAsync(cancellationToken);
             if (frame.Failure is not null)
             {
                 throw frame.Failure;
@@ -605,13 +708,17 @@ public sealed class CardBrowserTests
             }
 
             var payload = frame.Payload ?? [];
-            if (payload.Length > buffer.Count)
+            var count = Math.Min(buffer.Count, payload.Length - _frameOffset);
+            payload.AsMemory(_frameOffset, count).CopyTo(buffer.AsMemory());
+            _frameOffset += count;
+            var finished = _frameOffset == payload.Length;
+            _currentFrame = finished ? null : frame;
+            if (finished)
             {
-                throw new InvalidOperationException("The fake websocket frame exceeded the receive buffer.");
+                _frameOffset = 0;
             }
 
-            payload.AsMemory().CopyTo(buffer.AsMemory());
-            return new WebSocketReceiveResult(payload.Length, frame.MessageType, true);
+            return new WebSocketReceiveResult(count, frame.MessageType, finished);
         }
 
         public override async Task SendAsync(

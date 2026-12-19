@@ -111,6 +111,9 @@ public class ExportContext
     /// <summary>Unique captures by normalized publish path, populated before scheduling asset fetches.</summary>
     internal Dictionary<string, ExportCardJob> CardJobs { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>First page referencing each local social image, used to diagnose invalid responses during and after the crawl.</summary>
+    internal Dictionary<string, string> MetaImageOwners { get; } = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Gets the set of URLs that have already been visited during the crawl.
     /// </summary>

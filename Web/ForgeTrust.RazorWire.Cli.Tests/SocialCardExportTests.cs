@@ -17,6 +17,113 @@ public sealed class SocialCardExportTests
     private const string PublicOrigin = "https://published.example";
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MountedStaticImageStripsOneBaseWhileHelperPathsStayAppRelative(bool skip)
+    {
+        using var output = new TemporaryDirectory();
+        var page = CreateMarkedCardPage(image: "/shop/og.png").Replace("</head>", """
+            <meta property="og:image" content="/shop/static.png">
+            <meta property="og:image:secure_url" content="http://localhost:5000/shop/static.png">
+            <meta name="twitter:image" content="http://localhost:5000/other/outside.png">
+            </head>
+            """, StringComparison.Ordinal);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/shop/" => HtmlResponse(page),
+            "/shop/static.png" => BinaryResponse(CreatePng(1, 1), "image/png"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer, skip, BaseUrl + "/shop");
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Contains("/shop/static.png", handler.RequestedPaths);
+        Assert.DoesNotContain("/shop/shop/static.png", handler.RequestedPaths);
+        var html = await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html"));
+        Assert.Contains(PublicOrigin + "/static.png", html);
+        Assert.Contains("http://localhost:5000/other/outside.png", html);
+        Assert.Equal(!skip, html.Contains(PublicOrigin + "/shop/og.png", StringComparison.Ordinal));
+        Assert.Equal(!skip, File.Exists(TestPathUtils.PathUnder(output.Path, "shop", "og.png")));
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn)]
+    [InlineData(ExportMode.Hybrid)]
+    public async Task EarlierReferenceDefersToLaterCardDeclarationAndKeepsHeadAfterLeadingComment(ExportMode mode)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("<meta property='og:image' content='/og.png'>"),
+            "/other" => HtmlResponse("<!-- site --><!DOCTYPE html>" + CreateMarkedCardPage()),
+            "/og.png" => HtmlResponse("fallback"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/", "/other"], mode, PublicOrigin, renderer);
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.DoesNotContain("/og.png", handler.RequestedPaths);
+        Assert.Single(renderer.Jobs);
+        var page = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "other.html")));
+        Assert.NotNull(page.Doctype);
+        Assert.Equal(PublicOrigin + "/og.png", MetaContent(page, "property", "og:image"));
+        Assert.Empty(page.QuerySelectorAll("[data-appsurface-card-source], [data-appsurface-card]"));
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn)]
+    [InlineData(ExportMode.Hybrid)]
+    public async Task StaticImagePreservesTheCacheBusterAndDecodesThePublishedFilenameOnce(ExportMode mode)
+    {
+        using var output = new TemporaryDirectory();
+        var png = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("<meta name='twitter:image' content='/fleet%20one/preview.png?v=1'>"),
+            "/fleet%20one/preview.png" => BinaryResponse(png, "image/png"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/fleet%20one/preview.png", "/"], mode, PublicOrigin, new RecordingCardRenderer());
+
+        await CreateEngine(client).RunAsync(context);
+
+        var file = TestPathUtils.PathUnder(output.Path, "fleet one", "preview.png");
+        Assert.Equal(file, context.RouteOutcomes["/fleet%20one/preview.png"].ArtifactPath);
+        Assert.Equal(png, await File.ReadAllBytesAsync(file));
+        var page = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal(PublicOrigin + "/fleet%20one/preview.png?v=1", MetaContent(page, "name", "twitter:image"));
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn, false)]
+    [InlineData(ExportMode.Cdn, true)]
+    [InlineData(ExportMode.Hybrid, false)]
+    [InlineData(ExportMode.Hybrid, true)]
+    public async Task StaticImageRejectsSuccessfulHtmlFallbackOrEmptyFile(ExportMode mode, bool empty)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("<meta property='og:image' content='/preview.png'>"),
+            "/preview.png" => empty ? BinaryResponse([], "image/png") : HtmlResponse("fallback"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], mode, PublicOrigin, new RecordingCardRenderer());
+
+        var error = await Assert.ThrowsAsync<ExportValidationException>(() => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("/preview.png", Assert.Single(error.Diagnostics).Message);
+    }
+
+    [Theory]
     [InlineData(ExportMode.Cdn)]
     [InlineData(ExportMode.Hybrid)]
     public async Task RunAsync_RendersOneCardForRepeatedDeclarations_AndRepairsSeededImageMiss(ExportMode mode)
@@ -701,13 +808,14 @@ public sealed class SocialCardExportTests
         ExportMode mode,
         string? publicOrigin = null,
         IExportCardRenderer? cardRenderer = null,
-        bool skipSocialCards = false)
+        bool skipSocialCards = false,
+        string baseUrl = BaseUrl)
     {
         return new ExportContext(
             outputPath,
             seedRoutesPath: null,
             initialSeedRoutes: seeds,
-            baseUrl: BaseUrl,
+            baseUrl: baseUrl,
             mode: mode,
             redirectStrategy: ExportRedirectStrategy.Html,
             hybridOptions: null,

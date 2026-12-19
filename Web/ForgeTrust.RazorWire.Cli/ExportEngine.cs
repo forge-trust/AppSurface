@@ -132,6 +132,7 @@ public partial class ExportEngine
 
         ValidateDeploymentExtrasReleaseArchivePreflight(context);
         await QueueSeedRoutesAsync(context, cancellationToken);
+        var remainingSeeds = context.Queue.Count;
 
         _logger.LogInformation(
             "Crawl starting from {BaseUrl} with {Count} seed routes.",
@@ -149,7 +150,10 @@ public partial class ExportEngine
             var route = context.Queue.Dequeue();
             _logger.LogDebug("Processing route: {Route}", route);
 
-            if (!context.Visited.Add(route))
+            // A later page can declare a card after another page queued its image.
+            // Explicit seeds still probe for conflicting static files.
+            var isSeed = remainingSeeds-- > 0;
+            if (!context.Visited.Add(route) || (!isSeed && context.CardJobs.ContainsKey(route)))
             {
                 continue;
             }
@@ -330,6 +334,12 @@ public partial class ExportEngine
             }
 
             var contentType = response.Content.Headers.ContentType?.MediaType;
+            if (context.MetaImageOwners.TryGetValue(route, out var owner) && !context.CardJobs.ContainsKey(route))
+            {
+                // Do not crawl a login page or catch-all document as a social image.
+                RequireImageResponse(owner, route, contentType);
+            }
+
             var isHtml = string.Equals(contentType, "text/html", StringComparison.OrdinalIgnoreCase);
             var isCss = string.Equals(contentType, "text/css", StringComparison.OrdinalIgnoreCase);
 
@@ -842,15 +852,11 @@ public partial class ExportEngine
         var document = _htmlParser.ParseDocument(html);
         var images = new List<ExportReference>();
         var changed = _referenceProcessor.ProcessSocialCards(document, route, context, images);
+        var preserveHead = changed || images.Count != 0;
         AddReferencesAndQueue(images, context);
-        // A fragment with head metadata must retain its head even when no HTML wrapper was supplied.
-        string SerializeMetadata() => document.Head?.ChildElementCount > 0 && !html.TrimStart().StartsWith("<!", StringComparison.Ordinal)
-            ? document.DocumentElement.OuterHtml
-            : SerializeDocument(document, html);
-
         if (context.PublicOrigin is null)
         {
-            return changed ? SerializeMetadata() : html;
+            return changed ? SerializeDocument(document, html, preserveHead) : html;
         }
 
         foreach (var link in document.QuerySelectorAll("link[rel~=\"canonical\"][href]"))
@@ -868,7 +874,7 @@ public partial class ExportEngine
             }
         }
 
-        return changed ? SerializeMetadata() : html;
+        return changed ? SerializeDocument(document, html, preserveHead) : html;
     }
 
     private bool TrySetPublicOriginUrl(IElement element, string attributeName, string route, ExportContext context)
@@ -1239,16 +1245,18 @@ public partial class ExportEngine
         return context.Hybrid.IncludesCredentials ? "include" : "omit";
     }
 
-    private static string SerializeDocument(IDocument document, string originalHtml)
+    private static string SerializeDocument(IDocument document, string originalHtml, bool preserveHead = false)
     {
         var html = document.DocumentElement.OuterHtml;
         var trimmedOriginal = originalHtml.TrimStart();
-        if (trimmedOriginal.StartsWith("<!doctype", StringComparison.OrdinalIgnoreCase))
+        // Leading comments can precede a doctype or a head. Only genuine body fragments
+        // can be serialized without the document wrapper and its metadata.
+        if (trimmedOriginal.StartsWith("<!doctype", StringComparison.OrdinalIgnoreCase) || (preserveHead && document.Doctype is not null))
         {
             return "<!doctype html>" + Environment.NewLine + html;
         }
 
-        if (trimmedOriginal.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+        if (preserveHead || trimmedOriginal.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
         {
             return html;
         }
@@ -2578,6 +2586,11 @@ public partial class ExportEngine
         foreach (var reference in references)
         {
             context.References.Add(reference);
+            if (reference.Kind == ExportReferenceKind.MetaImage)
+            {
+                context.MetaImageOwners.TryAdd(reference.Path, reference.SourceRoute);
+            }
+
             if (!context.CardJobs.ContainsKey(reference.Path)
                 && !context.Visited.Contains(reference.Path)
                 && !context.RouteOutcomes.ContainsKey(reference.Path))

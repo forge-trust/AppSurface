@@ -1420,6 +1420,11 @@ The exporter discovers `og:image`, `og:image:secure_url` and `twitter:image` in 
 `404.html`. It crawls and validates local images even when they appear only in metadata. Absolute URLs
 under the source app or public origin also resolve locally. External images stay external. Without
 `--public-origin`, local image URLs stay relative and `RWEXPORT-CARD-002` warns that previews may omit them.
+Serve each local preview as a nonempty `image/*` response. As with [other static assets](../../Web/ForgeTrust.RazorWire.Cli/README.md),
+the exporter preserves cache-busting queries in metadata and fetches one file per path. Give different
+image variants distinct paths.
+For a mounted app, a static URL such as `/shop/preview.png` under the crawl base
+`https://example.org/shop/` exports to `/preview.png`. The tag helper always takes app-relative paths.
 
 For a generated image, add the [Web tag helper](../../Web/ForgeTrust.AppSurface.Web/README.md#social-card-tag-helper).
 The CLI captures each distinct PNG path once. Every declaration for that path must agree on the source
@@ -1429,16 +1434,17 @@ but an existing artifact at that path fails the export. Use a fresh output direc
 exit code zero. A failed export can leave partial output.
 
 The renderer looks for an installed Chrome, Chromium or Edge. Use `--browser-path` to select an executable
-or set `APPSURFACE_BROWSER`. Without an override, the CLI searches platform install locations and then
+or set `APPSURFACE_BROWSER`. Point to the browser itself. A launcher that detaches the browser and
+exits prevents the CLI from managing its lifetime. Without an override, the CLI searches platform install locations and then
 `PATH`. Missing browsers fail with `RWEXPORT-CARD-001`. For a sandboxed browser such as Snap Chromium,
 point `TMPDIR` at a writable directory shared between the CLI and the browser. For an export without generated cards,
 `--skip-social-cards` removes their metadata, leaves hand-written Twitter card settings intact and
 continues validating unrelated static images. It never opens a browser or the card cache. The legacy
 [`razorwire export`](../../Web/ForgeTrust.RazorWire.Cli/README.md) rejects card declarations.
 
-Run captures on a trusted machine or in a job with its own loopback network. The CLI launches a
-temporary browser profile and controls the browser through a loopback DevTools port. Other processes
-on the same loopback network can control that browser while it runs.
+**Captures require a trusted host or a job with an isolated loopback network.** The CLI launches a
+temporary browser profile and controls the browser through a DevTools WebSocket on a loopback port.
+Other processes sharing that loopback network can control the browser while it runs.
 
 Design for static capture. The CLI blocks page scripts and CSS animation, waits for images, fonts and
 layout, then captures at device scale 1. It selects light colors, reduced motion, normal contrast and
@@ -1454,9 +1460,11 @@ on the crawl origin (including port), app path, source, viewport, browser and re
 HTML and all fetched dependencies, including imported stylesheets, background images and web fonts.
 The CLI rechecks these against the current app.
 Use a stable `--url` for repeat builds. A new port on a project or DLL launch requires a fresh capture.
-System font fallback, SVG images containing text or nested images, and other unverifiable inputs
+System font fallback, embedded data URLs, SVG images containing text or nested images, and other unverifiable inputs
 also force a fresh capture. Keep timestamps and per-request nonces out of the card if you want
 repeatable cache hits. The cache is disposable and belongs outside the publish directory.
+Only reuse caches from trusted builds. The snapshots include dependency URLs and query strings,
+so use public routes without credentials or signed secrets.
 
 ### `appsurface docs`
 

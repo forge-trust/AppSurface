@@ -54,9 +54,7 @@ internal sealed class SocialCardRenderer(
             var resources = new CardResources(new Uri(baseUrl), _client);
             var capture = new CardCapture(_browser, resources, job, logger);
             var directory = cacheDirectory ?? PathUtils.PathUnder(Environment.CurrentDirectory, "artifacts", "social-cards");
-            var relative = Path.GetRelativePath(outputPath, directory);
-            if (relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-                && !Path.IsPathRooted(relative))
+            if (CacheIsPublished(outputPath, directory))
             {
                 // Never publish cache manifests alongside the exported assets.
                 return (await capture.RunAsync([], token)).Png;
@@ -69,6 +67,32 @@ internal sealed class SocialCardRenderer(
         {
             throw new TimeoutException("Social card did not finish loading and rendering within 60 seconds.");
         }
+    }
+
+    /// <summary>
+    /// Checks for a cache at or below the publish root. The output guards reject symlinks except
+    /// for macOS system aliases. Normalize those and err on the side of bypassing a case-only match.
+    /// </summary>
+    internal static bool CacheIsPublished(string output, string cache)
+    {
+        static string DirectoryPrefix(string path)
+        {
+            var full = Path.GetFullPath(path).Normalize();
+            if (!Path.EndsInDirectorySeparator(full))
+            {
+                full += Path.DirectorySeparatorChar;
+            }
+
+            if (OperatingSystem.IsMacOS() && (full.StartsWith("/tmp/", StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith("/var/", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "/private" + full;
+            }
+
+            return full;
+        }
+
+        return DirectoryPrefix(cache).StartsWith(DirectoryPrefix(output), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <inheritdoc />
@@ -123,7 +147,13 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     private const string PortableFonts = """
         (() => {
           if (document.querySelector('input,select,textarea,button,audio,video,progress,meter,details')) return false;
+          // Embedded SVG can render system fonts outside the inspected DOM and bypass Fetch.
+          if (Array.from(document.images).some(img => /^data:/i.test(img.currentSrc))) return false;
+          for (const node of document.querySelectorAll('[style],svg image,svg feImage,svg use')) {
+            if (/data:/i.test(node.style.cssText) || /data:/i.test(node.href?.baseVal)) return false;
+          }
           const portable = rules => Array.from(rules).every(rule => {
+            if (/data:/i.test(rule.cssText)) return false;
             if (rule instanceof CSSFontFaceRule) return !/local\(/i.test(rule.style.getPropertyValue('src'));
             if (rule instanceof CSSImportRule) return rule.styleSheet && portable(rule.styleSheet.cssRules);
             return !rule.cssRules || portable(rule.cssRules);
@@ -145,6 +175,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         var context = await browser.SendAsync("Target.createBrowserContext",
             new { proxyServer = "http://127.0.0.1:0", proxyBypassList = "<-loopback>", disposeOnDetach = true }, null, token);
         var browserContextId = context.GetProperty("browserContextId").GetString();
+        var captured = false;
         try
         {
             var target = await browser.SendAsync("Target.createTarget", new { url = "about:blank", browserContextId }, null, token);
@@ -180,6 +211,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                 var png = await render;
                 // Do not publish until all events through the screenshot have been processed.
                 await events;
+                captured = true;
                 return (png, _cacheable);
             }
             finally
@@ -195,9 +227,10 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             {
                 await browser.SendAsync("Target.disposeBrowserContext", new { browserContextId }, null, cleanup.Token);
             }
-            catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or IOException or System.Net.WebSockets.WebSocketException)
+            catch (Exception ex) when (!captured && ex is (OperationCanceledException or InvalidOperationException or IOException or System.Net.WebSockets.WebSocketException))
             {
-                // disposeOnDetach is also set. Preserve the capture outcome if Chrome already exited.
+                // Preserve the original capture error. On success, fail the export instead of reusing
+                // a browser with an unconfirmed context. disposeOnDetach remains the final fallback.
                 logger.LogWarning(ex, "Could not confirm disposal of the social card browser context.");
             }
         }
