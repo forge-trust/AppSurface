@@ -11,6 +11,13 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision;
 /// </remarks>
 internal static class EvidenceEmptyObservationFiles
 {
+    /// <summary>Canonical plan in the worker's output slot.</summary>
+    internal const string PlanFileName = "evidence-plan.json";
+    /// <summary>Informational manifest in the worker's output slot.</summary>
+    internal const string ManifestFileName = "evidence-manifest.json";
+    /// <summary>Canonical summary in the worker's output slot.</summary>
+    internal const string SummaryFileName = "evidence-summary.json";
+
     /// <summary>Gets the lower byte ceiling for the fixed seven-field canonical summary.</summary>
     internal const int MaximumSummaryBytes = 4096;
 

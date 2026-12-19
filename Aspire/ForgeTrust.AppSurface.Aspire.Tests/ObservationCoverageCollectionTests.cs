@@ -3,7 +3,7 @@ using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
-using Fixture = ForgeTrust.AppSurface.Aspire.Tests.ObservationCoverageSupplementTests.Fixture;
+using Fixture = ForgeTrust.AppSurface.Aspire.Tests.ObservationCoverageFixture;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 

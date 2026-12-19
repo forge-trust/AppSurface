@@ -45,7 +45,7 @@ public sealed class ObservationCoberturaReaderBoundaryTests
     [InlineData("methods outside class")]
     public void Read_RejectsLinesOutsideTheClassOrItsMethods(string placement)
     {
-        using var fixture = new ObservationCoverageSupplementTests.Fixture(syntheticRepositoryRoot: true);
+        using var fixture = new ObservationCoverageFixture(syntheticRepositoryRoot: true);
         var report = XDocument.Load(fixture.InputReport);
         var coverageClass = fixture.SupervisionPackage(report).Elements("classes").Elements("class").Single();
         var line = new XElement("line", new XAttribute("number", 1), new XAttribute("hits", 1));

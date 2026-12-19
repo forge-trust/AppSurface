@@ -12,7 +12,6 @@ import importlib.util
 import argparse
 import json
 import os
-import re
 import selectors
 import signal
 import stat
@@ -163,10 +162,7 @@ def publish(args):
     binding.require(not os.path.lexists(runtime / "sdk"), "publisher-runtime-only")
     dotnet = sdk / "dotnet"
     binding.require(dotnet.resolve(strict=True) == dotnet, "publisher-host-alias")
-    environment = os.environ.copy()
-    environment.update(DOTNET_ROOT=str(sdk), DOTNET_NOLOGO="1",
-        DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_CLI_USE_MSBUILD_SERVER="0",
-        MSBUILDDISABLENODEREUSE="1")
+    environment = binding.sdk_build_environment(sdk)
     version = command([str(dotnet), "--version"], "sdk-version",
         output.parent / "sdk-version.log", source_root, environment,
         min(deadline, time.monotonic() + 30))
@@ -188,7 +184,7 @@ def publish(args):
         commands.append(row)
         binding.require(row["exit"] == 0, "publisher-command-failed")
         raw = binding.read(Path(row["log_path"]), binding.MAX_LOG, deadline=deadline)
-        binding.require(not re.search(rb"\b(?:warning|error) [A-Z]+[0-9]+:", raw),
+        binding.require(binding.COMPILER_DIAGNOSTIC.search(raw) is None,
                         "publisher-compiler-diagnostic")
     binding.verify_source(capture, source_root, deadline=deadline)
     helper_path = Path(__file__).with_name("publish-helpers.py")

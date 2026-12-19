@@ -20,9 +20,9 @@ internal sealed partial class LinuxRunWorkspace
     /// <summary>Maps one fixed artifact filename to its closed custody role; the result grants no filesystem authority.</summary>
     internal static LinuxCustodyNodeKind KindForEvidenceName(string? name) => name switch
     {
-        "evidence-plan.json" => LinuxCustodyNodeKind.Plan,
-        "evidence-manifest.json" => LinuxCustodyNodeKind.Manifest,
-        "evidence-summary.json" => LinuxCustodyNodeKind.Summary,
+        EvidenceEmptyObservationFiles.PlanFileName => LinuxCustodyNodeKind.Plan,
+        EvidenceEmptyObservationFiles.ManifestFileName => LinuxCustodyNodeKind.Manifest,
+        EvidenceEmptyObservationFiles.SummaryFileName => LinuxCustodyNodeKind.Summary,
         _ => throw LinuxWorkspaceLayout.Invalid(),
     };
 

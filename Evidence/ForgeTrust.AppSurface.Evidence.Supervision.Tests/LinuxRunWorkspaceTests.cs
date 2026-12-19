@@ -461,6 +461,13 @@ public sealed class LinuxRunWorkspaceTests
     }
 
     [Fact]
+    public void UserAndGroupIdsCanReuseNumbersAcrossNamespaces()
+    {
+        var accounts = Accounts with { WorkerGid = Accounts.WorkerUid, SubjectGid = Accounts.SubjectUid };
+        Assert.Equal(accounts, LinuxWorkspaceLayout.Create(Id, accounts).AccountData);
+    }
+
+    [Fact]
     public void WorkerSubjectAndResultsCannotAliasRequiredDistinctIdentities()
     {
         foreach (var invalid in new[]

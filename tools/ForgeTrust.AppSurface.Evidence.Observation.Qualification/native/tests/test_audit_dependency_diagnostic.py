@@ -5,7 +5,6 @@ metadata. Its I/O boundaries are mocked; these tests issue no root or ownership
 capability and never establish a physical dependency resolution.
 """
 
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,12 +15,8 @@ from types import SimpleNamespace
 import unittest
 import unittest.mock as mock
 
-from . import ROOT
+from procedures import os_audit as audit
 
-
-SPEC = importlib.util.spec_from_file_location("audit_dependency_data", ROOT / "procedures/os_audit.py")
-audit = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(audit)
 
 REQUESTER = "/metadata/runtime/requester"
 SONAME = "libmetadata.so.1"

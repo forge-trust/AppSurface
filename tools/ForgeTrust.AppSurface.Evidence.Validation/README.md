@@ -493,9 +493,9 @@ The CI collector can also accept `--observation-coverage-directory <absolute-dir
 limited to `collect-coverage` and requires `--coverage-cli` so the already installed same-source candidate
 CLI performs the merge. This baseline input contains exactly one unlinked
 `observation-coverage-None-{runId}-{runAttempt}` directory. Its unlinked `receipt.json`, `result.json`, and
-`coverage.cobertura.xml` bind one completed N01–N03 replay. The closed schema-v2 receipt binds the selector,
-commit, tree, SDK, repository, run, attempt, source capture hash, completed result hash, and Cobertura report
-hash. On a [rerun](#rerunning-failed-coverage-jobs), the collector captures the current workflow identity once.
+`coverage.cobertura.xml` bind one completed N01–N03 replay. The [schema-v2 receipt reader](ObservationReplayReceipt.cs)
+binds the selector, commit, tree, SDK, repository, run, attempt, source capture hash, completed result hash,
+and Cobertura report hash. On a [rerun](#rerunning-failed-coverage-jobs), the collector captures the current workflow identity once.
 The replay must match that attempt even when `--evidence-attempt` selects an earlier attempt for the collection
 receipt. The receipt, replay result and each case reject duplicate, missing or unexpected fields.
 The result must list N01, N02, and N03 exactly once, in order, with successful case records. The SDK is

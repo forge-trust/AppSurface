@@ -1,6 +1,5 @@
 """Actual owned-file retention negatives; no root or native worker is created."""
 
-import importlib.util
 import os
 from pathlib import Path
 import tempfile
@@ -8,12 +7,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from . import ROOT
+from . import load_script
 
 
-spec = importlib.util.spec_from_file_location("c1_retention", ROOT / "check-retention.py")
-retention = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(retention)
+retention = load_script("check-retention.py")
 
 
 class RetentionControls(unittest.TestCase):

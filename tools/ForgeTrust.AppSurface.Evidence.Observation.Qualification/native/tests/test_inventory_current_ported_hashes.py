@@ -1,18 +1,15 @@
 """The fixed None inventory pins are checked without native dispatch."""
 
-import importlib.util
 import json
 from pathlib import Path
 import time
 import unittest
 from unittest.mock import patch
 
-from . import ROOT
+from . import ROOT, load_script
 
 
-spec = importlib.util.spec_from_file_location("c1_inventory_hash_driver", ROOT / "run-native.py")
-driver = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(driver)
+driver = load_script("run-native.py")
 
 
 class CurrentPortedInventoryTests(unittest.TestCase):
@@ -50,15 +47,13 @@ class CurrentPortedInventoryTests(unittest.TestCase):
                 driver.inventory_raw(time.monotonic() + 10)
         self.assertEqual(str(rejected.exception), "procedure-file-binding")
 
-    def test_slot_and_family_adapters_load_through_the_dispatcher(self):
+    def test_fixed_slot_adapter_loads_through_the_dispatcher(self):
         deadline = time.monotonic() + 10
         _, inventory = driver.inventory_raw(deadline)
-        for selector in ("None",):
-            with self.subTest(selector=selector):
-                adapter = driver.adapter(selector, inventory, deadline=deadline)
-                expected = ROOT / "procedures" / driver.ADAPTERS[selector]
-                self.assertEqual(str(expected), adapter.execute.__code__.co_filename)
-                self.assertEqual(str(expected), adapter.verify_retained_evidence.__code__.co_filename)
+        adapter = driver.adapter("None", inventory, deadline=deadline)
+        expected = ROOT / "procedures" / driver.ADAPTERS["None"]
+        self.assertEqual(str(expected), adapter.execute.__code__.co_filename)
+        self.assertEqual(str(expected), adapter.verify_retained_evidence.__code__.co_filename)
 
 
 if __name__ == "__main__":

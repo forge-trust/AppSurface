@@ -12,35 +12,27 @@ are its child directories and command logs are siblings of those images.
 
 from pathlib import Path
 import os
-import re
 import stat
 import time
 
 import binding
 
 
-DIAGNOSTIC = re.compile(rb"\b(?:warning|error) [A-Z]+[0-9]+:")
-
-
-def _require(condition, category):
-    binding.require(condition, category)
-
-
 def _private_parent(path):
     fact = path.lstat()
-    _require(stat.S_ISDIR(fact.st_mode) and fact.st_uid == os.geteuid()
-             and stat.S_IMODE(fact.st_mode) == 0o700, "helper-private-parent")
+    binding.require(stat.S_ISDIR(fact.st_mode) and fact.st_uid == os.geteuid()
+                    and stat.S_IMODE(fact.st_mode) == 0o700, "helper-private-parent")
 
 
 def _verify_command(row, expected_phase, expected_argv, deadline):
-    _require(type(row) is dict and row.get("phase") == expected_phase
-             and row.get("argv") == expected_argv and row.get("exit") == 0
-             and row.get("timed_out") is False and row.get("joined") is True,
-             "helper-command-terminal")
+    binding.require(type(row) is dict and row.get("phase") == expected_phase
+                    and row.get("argv") == expected_argv and row.get("exit") == 0
+                    and row.get("timed_out") is False and row.get("joined") is True,
+                    "helper-command-terminal")
     raw = binding.read(Path(row["log_path"]), binding.MAX_LOG, deadline=deadline)
-    _require(row.get("log_bytes") == len(raw)
-             and row.get("log_sha256") == binding.digest(raw)
-             and DIAGNOSTIC.search(raw) is None, "helper-command-log")
+    binding.require(row.get("log_bytes") == len(raw)
+                    and row.get("log_sha256") == binding.digest(raw)
+                    and binding.COMPILER_DIAGNOSTIC.search(raw) is None, "helper-command-log")
 
 
 def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, deadline, command):
@@ -58,48 +50,45 @@ def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, dea
     """
     helper_ids = sorted(binding.required_helpers(selector))
     source_root = binding.absolute(str(source_root))
-    _require(source_root.resolve(strict=True) == source_root, "helper-root-alias")
+    binding.require(source_root.resolve(strict=True) == source_root, "helper-root-alias")
     decoded_capture = binding.decode(capture_raw)
     capture = binding.validate_capture(decoded_capture, decoded_capture.get("source"))
     end = deadline
-    _require(type(end) in (int, float) and end > time.monotonic(), "helper-deadline")
+    binding.require(type(end) in (int, float) and end > time.monotonic(), "helper-deadline")
     binding.verify_source(capture, source_root, deadline=end)
     sdk_root = binding.absolute(str(sdk_root))
     output = binding.absolute(str(output))
-    _require(sdk_root.resolve(strict=True) == sdk_root
-             and output.resolve(strict=False) == output, "helper-root-alias")
-    _require(not binding.overlaps(source_root, sdk_root)
-             and not binding.overlaps(source_root, output)
-             and not binding.overlaps(sdk_root, output), "helper-root-overlap")
+    binding.require(sdk_root.resolve(strict=True) == sdk_root
+                    and output.resolve(strict=False) == output, "helper-root-alias")
+    binding.require(not binding.overlaps(source_root, sdk_root)
+                    and not binding.overlaps(source_root, output)
+                    and not binding.overlaps(sdk_root, output), "helper-root-overlap")
     parent = output.parent
     _private_parent(parent)
-    _require(not output.exists() and not output.is_symlink(), "helper-output-fresh")
+    binding.require(not output.exists() and not output.is_symlink(), "helper-output-fresh")
     sdk_stat = sdk_root.lstat()
     dotnet = sdk_root / "dotnet"
     dotnet_stat = dotnet.lstat()
-    _require(stat.S_ISDIR(sdk_stat.st_mode) and stat.S_ISREG(dotnet_stat.st_mode)
-             and stat.S_IMODE(dotnet_stat.st_mode) == 0o755 and dotnet_stat.st_nlink == 1,
-             "helper-sdk-root")
+    binding.require(stat.S_ISDIR(sdk_stat.st_mode) and stat.S_ISREG(dotnet_stat.st_mode)
+                    and stat.S_IMODE(dotnet_stat.st_mode) == 0o755 and dotnet_stat.st_nlink == 1,
+                    "helper-sdk-root")
 
     os.mkdir(output, 0o700)
     os.chmod(output, 0o700)
-    environment = os.environ.copy()
-    environment.update(DOTNET_ROOT=str(sdk_root), DOTNET_NOLOGO="1",
-        DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_CLI_USE_MSBUILD_SERVER="0",
-        MSBUILDDISABLENODEREUSE="1")
+    environment = binding.sdk_build_environment(sdk_root)
     results = {}
     for helper_id in helper_ids:
-        _require(time.monotonic() < end, "helper-deadline")
+        binding.require(time.monotonic() < end, "helper-deadline")
         project_rel, entry = binding.HELPER_PROJECTS[helper_id]
         project = source_root / project_rel
         fact = project.lstat()
-        _require(stat.S_ISREG(fact.st_mode) and fact.st_nlink == 1,
-                 "helper-project-file")
+        binding.require(stat.S_ISREG(fact.st_mode) and fact.st_nlink == 1,
+                        "helper-project-file")
         bundle = output / helper_id
         restore_log = output / (helper_id + "-locked-restore.log")
         publish_log = output / (helper_id + "-publish.log")
-        _require(not bundle.exists() and not bundle.is_symlink()
-                 and not restore_log.exists() and not publish_log.exists(), "helper-output-fresh")
+        binding.require(not bundle.exists() and not bundle.is_symlink()
+                        and not restore_log.exists() and not publish_log.exists(), "helper-output-fresh")
         restore_argv = [str(dotnet), "restore", str(project), "--locked-mode",
                         "--disable-parallel", "-p:Configuration=Release", "-warnaserror",
                         "-p:UseSharedCompilation=false", "--nologo"]
@@ -109,18 +98,18 @@ def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, dea
         command_rows = []
         for phase, argv, log in (("locked-restore", restore_argv, restore_log),
                                  ("publish", publish_argv, publish_log)):
-            row = command(argv, "helper-" + helper_id + "-" + phase, log,
-                source_root, environment, min(end, time.monotonic() + 180))
-            expected_phase = "helper-" + helper_id + "-" + phase
+            expected_phase = f"helper-{helper_id}-{phase}"
+            row = command(argv, expected_phase, log, source_root, environment,
+                          min(end, time.monotonic() + 180))
             _verify_command(row, expected_phase, argv, end)
             command_rows.append(row)
             binding.require(time.monotonic() < end, "helper-deadline")
         binding.prepare_publish_image(bundle, deadline=end)
         image = binding.inventory(bundle, entry, deadline=end)
         prefix = entry[:-4]
-        _require(prefix + ".deps.json" in image["files"]
-                 and prefix + ".runtimeconfig.json" in image["files"]
-                 and "sdk" not in image["directories"], "helper-fdd-output")
+        binding.require(prefix + ".deps.json" in image["files"]
+                        and prefix + ".runtimeconfig.json" in image["files"]
+                        and "sdk" not in image["directories"], "helper-fdd-output")
         results[helper_id] = {"image": image, "commands": command_rows}
         binding.verify_source(capture, source_root, deadline=end)
     return results

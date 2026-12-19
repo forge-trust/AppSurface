@@ -1,5 +1,4 @@
 """Exercise the fixture runner's failure handling with stub commands and real private files."""
-import importlib.util
 import os
 from pathlib import Path
 import tempfile
@@ -8,20 +7,11 @@ import types
 import unittest
 from unittest.mock import patch
 
-from . import ROOT
-
-
-def load_bridge(family):
-    path = ROOT / "procedures" / family / "bridge.py"
-    spec = importlib.util.spec_from_file_location("failed_retention_" + family, path)
-    bridge = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bridge)
-    return bridge, path
+from procedures.slot import bridge
 
 
 class FailedFixtureRetentionTests(unittest.TestCase):
     def test_passing_fixture_still_collects_when_runner_returns_after_fixture_cap(self):
-        bridge, _ = load_bridge("slot")
         clock = types.SimpleNamespace(now=334.0)
         native = types.SimpleNamespace(ROOT_PREFIX=[], root_deadline=repr)
         calls = []
@@ -44,8 +34,7 @@ class FailedFixtureRetentionTests(unittest.TestCase):
         self.assertEqual(b"archive", result)
         self.assertEqual([964.0, 995.0], calls)
 
-    def exercise(self, family, *, save_failure=None, nonzero=False, budget=700):
-        bridge, path = load_bridge(family)
+    def exercise(self, *, save_failure=None, nonzero=False, budget=700):
         with tempfile.TemporaryDirectory(prefix="c1-failed-retention-") as temporary:
             root = Path(temporary).resolve()
             output, control, reviewed = (root / name for name in ("output", "control", "reviewed"))
@@ -104,7 +93,7 @@ class FailedFixtureRetentionTests(unittest.TestCase):
                 with patch.object(bridge, "save_archive", side_effect=save), \
                         patch.object(bridge, "need", side_effect=checked_need), \
                         patch.object(bridge.time, "monotonic", return_value=now):
-                    bridge._run_fixture({"generation": "a" * 32, "selector": family}, native, runner,
+                    bridge._run_fixture({"generation": "a" * 32, "selector": "None"}, native, runner,
                                         ["--execute", "--reviewed-script-sha256", "b" * 64],
                                         reviewed, control, output, deadline=deadline)
 
@@ -137,22 +126,22 @@ class FailedFixtureRetentionTests(unittest.TestCase):
                     os.fstat(write_fds[0])
 
     def test_insufficient_reserve_never_dispatches_or_collects(self):
-        self.exercise("slot", budget=665)
+        self.exercise(budget=665)
 
     def test_original_exception_is_rethrown_after_unchanged_bytes_are_saved(self):
-        self.exercise("slot")
+        self.exercise()
 
     def test_nonzero_fixture_exit_stays_failed_after_archive_retention(self):
-        self.exercise("slot", nonzero=True)
+        self.exercise(nonzero=True)
 
     def test_expired_save_preserves_original_exception_and_creates_no_archive(self):
-        self.exercise("slot", save_failure="expired")
+        self.exercise(save_failure="expired")
 
     def test_occupied_archive_preserves_original_exception_and_sentinel(self):
-        self.exercise("slot", save_failure="occupied")
+        self.exercise(save_failure="occupied")
 
     def test_write_failure_preserves_original_exception_and_closes_the_opened_fd(self):
-        self.exercise("slot", save_failure="io")
+        self.exercise(save_failure="io")
 
 
 if __name__ == "__main__":

@@ -101,9 +101,11 @@ internal static partial class EvidenceObservationWorkerExecution
                     throw new EvidenceAdmissionException("ASEVD410", "The protected Observation did not settle.");
                 var manifest = EvidenceManifestBuilder.Build(plan, [], observationOnly: true,
                     metrics: new EvidenceExecutionMetrics(CleanupCompleted: cleanupCompleted));
-                await WriteAndVerifyAsync(root!, "evidence-plan.json", EvidenceCanonicalJson.Serialize(plan), token).ConfigureAwait(false);
-                await WriteAndVerifyAsync(root!, "evidence-manifest.json", EvidenceObservationManifest.Serialize(manifest), token).ConfigureAwait(false);
-                await WriteAndVerifyAsync(root!, "evidence-summary.json", EvidenceCanonicalJson.Serialize(new
+                await WriteAndVerifyAsync(root!, EvidenceEmptyObservationFiles.PlanFileName,
+                    EvidenceCanonicalJson.Serialize(plan), token).ConfigureAwait(false);
+                await WriteAndVerifyAsync(root!, EvidenceEmptyObservationFiles.ManifestFileName,
+                    EvidenceObservationManifest.Serialize(manifest), token).ConfigureAwait(false);
+                await WriteAndVerifyAsync(root!, EvidenceEmptyObservationFiles.SummaryFileName, EvidenceCanonicalJson.Serialize(new
                 {
                     Mode = EvidenceExecutionMode.Observation,
                     manifest.ClaimKind,

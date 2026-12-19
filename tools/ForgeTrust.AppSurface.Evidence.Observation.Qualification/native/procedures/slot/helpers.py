@@ -16,7 +16,8 @@ import time
 
 
 HERE = Path(__file__).resolve().parent
-HELPERS = {"peer": ("n03", "NativePeerBroker.dll")}
+PEER_ENTRY = "NativePeerBroker.dll"
+PEER_PARENT = Path("/var/lib/appsurface-evidence-n03-helpers")
 
 
 def require(value, category):
@@ -39,14 +40,14 @@ def load_current(path, capture, source_root, binding, *, deadline):
     return module
 
 
-def build_helper_inputs(context, prepared, binding, *, helper_id, deadline):
+def build_peer_inputs(context, prepared, binding, *, deadline):
     """Copy the fixed peer helper; never execute receipt-defined command text.
 
     The copied helper's file modes are 0444/0555 and every directory is 0555.
     The caller owns the original deadline and subsequent actual OS/ELF audit.
     A failed or partial generation is retained and never reused.
     """
-    require(helper_id in HELPERS and os.geteuid() == 0, "fixed-root-input")
+    require(os.geteuid() == 0, "fixed-root-input")
     require(time.monotonic() < deadline and re.fullmatch(r"[0-9a-f]{32}", context["generation"]),
             "generation-deadline")
     build, capture = prepared["build"], prepared["capture"]
@@ -54,11 +55,10 @@ def build_helper_inputs(context, prepared, binding, *, helper_id, deadline):
     source_root = Path(build["source_root"])
     staging = load_current(HERE.parent / "staging.py", capture, source_root, binding, deadline=deadline)
     workspace = load_current(HERE.parent / "workspace.py", capture, source_root, binding, deadline=deadline)
-    image = build["helpers"][helper_id]["image"]
-    namespace, entry = HELPERS[helper_id]
-    binding.validate_image(image, entry)
+    image = build["helpers"]["peer"]["image"]
+    binding.validate_image(image, PEER_ENTRY)
     binding.verify_image(image, deadline=deadline)
-    parent = Path("/var/lib/appsurface-evidence-" + namespace + "-helpers")
+    parent = PEER_PARENT
     workspace.safe_ancestors(parent.parent)
     if not os.path.lexists(parent):
         parent.mkdir(mode=0o755)
@@ -78,7 +78,7 @@ def build_helper_inputs(context, prepared, binding, *, helper_id, deadline):
     tsv = "".join(f"{row['mode']}\t{row['sha256']}\t{name}\n"
                   for name, row in sorted(nodes["files"].items())).encode()
     control = prepared["control"]
-    map_path, nodes_path = control / (helper_id + ".tsv"), control / (helper_id + "-nodes.json")
+    map_path, nodes_path = control / "peer.tsv", control / "peer-nodes.json"
     staging.save(map_path, tsv)
     staging.save(nodes_path, raw)
     os.chmod(map_path, 0o444)
@@ -87,9 +87,4 @@ def build_helper_inputs(context, prepared, binding, *, helper_id, deadline):
     binding.verify_image(image, deadline=deadline)
     return {"root": root, "map": map_path, "map_sha256": hashlib.sha256(tsv).hexdigest(),
             "nodes": nodes_path, "nodes_sha256": hashlib.sha256(raw).hexdigest(),
-            "entry_sha256": nodes["files"][entry]["sha256"], "generation": context["generation"]}
-
-
-def build_peer_inputs(context, prepared, binding, *, deadline):
-    """Fixed NativePeerBroker publication for real N02/N03 prerequisites."""
-    return build_helper_inputs(context, prepared, binding, helper_id="peer", deadline=deadline)
+            "entry_sha256": nodes["files"][PEER_ENTRY]["sha256"], "generation": context["generation"]}

@@ -1,6 +1,5 @@
 """Actual private archive-file controls; no fake native record or owner is issued."""
 
-import importlib.util
 import copy
 from pathlib import Path
 import tempfile
@@ -9,14 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import call, patch
 
+from procedures.slot import bridge
+
 from .fixture_test_support import COMMAND_RECEIPTS, command_receipt_capture
-
-from . import ROOT
-
-
-spec = importlib.util.spec_from_file_location("c1_slot_bytes", ROOT / "procedures/slot/bridge.py")
-bridge = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bridge)
 
 
 class SlotArchiveOutputControls(unittest.TestCase):

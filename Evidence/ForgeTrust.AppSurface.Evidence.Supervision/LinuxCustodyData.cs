@@ -104,7 +104,11 @@ internal static class LinuxCustodyData
             LinuxCustodyNodeKind.Broker => new(StringComparer.Ordinal) { "control.sock" },
             LinuxCustodyNodeKind.RawResults => new(StringComparer.Ordinal),
             LinuxCustodyNodeKind.Output => new(StringComparer.Ordinal) { "evidence" },
-            LinuxCustodyNodeKind.Slot => new(StringComparer.Ordinal) { "evidence-plan.json", "evidence-manifest.json", "evidence-summary.json" },
+            LinuxCustodyNodeKind.Slot => new(StringComparer.Ordinal)
+            {
+                EvidenceEmptyObservationFiles.PlanFileName, EvidenceEmptyObservationFiles.ManifestFileName,
+                EvidenceEmptyObservationFiles.SummaryFileName,
+            },
             _ => throw Rejected(),
         };
         if (names is null || names.Count is < 0 or > 3) throw Rejected();
@@ -117,11 +121,7 @@ internal static class LinuxCustodyData
 
     private static void RequireAccounts(LinuxRunAccountSnapshot accounts)
     {
-        if (accounts is null || accounts.WorkerUid is 0 or uint.MaxValue || accounts.SubjectUid is 0 or uint.MaxValue
-            || accounts.WorkerUid == accounts.SubjectUid || accounts.WorkerGid is 0 or uint.MaxValue
-            || accounts.SubjectGid is 0 or uint.MaxValue || accounts.ResultsGid is 0 or uint.MaxValue
-            || accounts.WorkerGid == accounts.SubjectGid || accounts.WorkerGid == accounts.ResultsGid
-            || accounts.SubjectGid == accounts.ResultsGid) throw Rejected();
+        if (accounts is null || !accounts.HasDistinctNonRootIdentities()) throw Rejected();
     }
 
     private static void RequireShape(LinuxCustodyNodeKind kind, LinuxProtectedMetadata value)

@@ -101,11 +101,7 @@ internal sealed class LinuxWorkspaceLayout
     /// <summary>Validates distinct nonroot identity data and derives only the fixed /run layout.</summary>
     internal static LinuxWorkspaceLayout Create(Guid id, LinuxRunAccountSnapshot accounts)
     {
-        if (id == Guid.Empty || accounts is null || accounts.WorkerUid is 0 or uint.MaxValue
-            || accounts.SubjectUid is 0 or uint.MaxValue || accounts.WorkerUid == accounts.SubjectUid
-            || accounts.WorkerGid is 0 or uint.MaxValue || accounts.SubjectGid is 0 or uint.MaxValue
-            || accounts.ResultsGid is 0 or uint.MaxValue || accounts.WorkerGid == accounts.SubjectGid
-            || accounts.WorkerGid == accounts.ResultsGid || accounts.SubjectGid == accounts.ResultsGid)
+        if (id == Guid.Empty || accounts is null || !accounts.HasDistinctNonRootIdentities())
             throw Invalid();
         return new(id, accounts);
     }

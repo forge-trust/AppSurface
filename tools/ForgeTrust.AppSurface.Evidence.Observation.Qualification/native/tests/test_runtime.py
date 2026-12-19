@@ -1,7 +1,6 @@
 """Filesystem fixtures for compact runtime custody; no actual .NET run is claimed."""
 
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -12,12 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from . import ROOT
+from . import load_script
 
 
-spec = importlib.util.spec_from_file_location("c1_prepare_runtime", ROOT / "prepare-runtime.py")
-runtime = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runtime)
+runtime = load_script("prepare-runtime.py")
 
 
 class RuntimeCopyControls(unittest.TestCase):

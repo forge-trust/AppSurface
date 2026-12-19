@@ -2,7 +2,6 @@
 
 import base64
 from contextlib import ExitStack
-import importlib.util
 import os
 from pathlib import Path
 import struct
@@ -15,13 +14,10 @@ from unittest.mock import MagicMock, call, patch
 import binding
 import observation_worker_hits as worker_hits
 
-from . import ROOT
+from . import load_script
 
 
-spec = importlib.util.spec_from_file_location(
-    "observation_coverage", ROOT / "observation-coverage.py")
-coverage = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(coverage)
+coverage = load_script("observation-coverage.py")
 NONE_COMPOSED_REPORT = b"""<coverage><packages>
 <package name="ForgeTrust.AppSurface.Evidence.Supervision"><classes>
   <class name="ForgeTrust.AppSurface.Evidence.Supervision.LinuxWorkerProcess"><lines><line hits="1"/></lines></class>

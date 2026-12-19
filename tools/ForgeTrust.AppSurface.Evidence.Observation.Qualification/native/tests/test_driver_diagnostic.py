@@ -2,7 +2,6 @@
 
 import contextlib
 import io
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,20 +14,12 @@ import unittest
 from unittest.mock import call, patch
 
 import binding
+from procedures import os_audit as audit, staging
 
-from . import ROOT
-
-
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from . import load_script
 
 
-driver = load("c1_driver_diagnostic", ROOT / "run-native.py")
-audit = load("c1_audit_diagnostic", ROOT / "procedures/os_audit.py")
-staging = load("c1_staging_diagnostic", ROOT / "procedures/staging.py")
+driver = load_script("run-native.py")
 
 
 class DriverDiagnosticTests(unittest.TestCase):

@@ -21,26 +21,15 @@ internal sealed record ObservationReplayRequest(string InputDirectory, string Re
 /// <summary>Validates and merges the same-attempt Observation coverage supplement used by CI collection.</summary>
 internal static class ObservationCoverageSupplement
 {
-    internal const string RequiredSdk = "10.0.402";
+    internal const string RequiredSdk = ObservationReplayReceipt.RequiredSdk;
     internal const string ReportFileName = CoverageProjectShard.ReportFileName;
     internal const string ReceiptFileName = "receipt.json";
     internal const string ResultFileName = "result.json";
     private const int MaximumReceiptBytes = 4096;
     private const int MaximumResultBytes = 64 * 1024;
     private const int FileBufferBytes = 64 * 1024;
-    private const string BaselineSelector = "None";
     private const string ComposedTemporaryFileName = "coverage-composed.tmp";
     private const string RawReportDescription = "Canonical raw coverage report";
-    private const string ReceiptDescription = "Observation coverage receipt";
-    private const string ResultDescription = "Observation replay result";
-    private static readonly string[] ReceiptFields =
-    ["schemaVersion", "commit", "tree", "sdk", "repository", "runId", "runAttempt", "reportSha256",
-        "selector", "sourceCaptureSha256", "replayResultSha256"];
-    private static readonly string[] ResultFields =
-    ["schema", "source", "source_capture_sha256", "selector", "build_receipt_sha256", "plan_sha256", "exit",
-        "skipped", "cases", "native_acceptance"];
-    private static readonly string[] ResultCaseFields =
-    ["case", "passed", "skipped", "procedure_sha256", "evidence_sha256"];
     private static readonly string[] RunKeys = ["GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"];
 
     /// <summary>The GitHub Actions context of the current attempt that produced the Observation replay.</summary>
@@ -94,7 +83,7 @@ internal static class ObservationCoverageSupplement
         await VerifyBoundedHashAsync(originalReportFile, cancellationToken).ConfigureAwait(false);
 
         Directory.CreateDirectory(retainedSupplement);
-        var retainedSelector = PathUtils.PathUnder(retainedSupplement, BaselineSelector);
+        var retainedSelector = PathUtils.PathUnder(retainedSupplement, ObservationReplayReceipt.BaselineSelector);
         Directory.CreateDirectory(retainedSelector);
         foreach (var (original, retained) in observationInput.GetRetainedFiles(retainedSelector))
         {
@@ -243,7 +232,7 @@ internal static class ObservationCoverageSupplement
             stagedReports.Add(stagedReport);
         }
         cancellationToken.ThrowIfCancellationRequested();
-        var observationDirectory = PathUtils.PathUnder(mergeSource, "observation-" + BaselineSelector);
+        var observationDirectory = PathUtils.PathUnder(mergeSource, "observation-" + ObservationReplayReceipt.BaselineSelector);
         Directory.CreateDirectory(observationDirectory);
         var stagedSupplementReport = supplement with
         {
@@ -350,7 +339,7 @@ internal static class ObservationCoverageSupplement
         var files = ReadSelectorDirectory(directory);
         var receiptBytes = await ReadBoundedRegularFileAsync(files.ReceiptPath, MaximumReceiptBytes, cancellationToken)
             .ConfigureAwait(false);
-        var receipt = ParseReceipt(receiptBytes);
+        var receipt = ObservationReplayReceipt.Parse(receiptBytes);
         var resultBytes = await ReadBoundedRegularFileAsync(files.ResultPath, MaximumResultBytes, cancellationToken)
             .ConfigureAwait(false);
         if (Hash(resultBytes) != receipt.ReplayResultSha256)
@@ -361,12 +350,14 @@ internal static class ObservationCoverageSupplement
         var reportFile = new ValidatedFile(ReportFileName, files.ReportPath, Hash(reportBytes), MaximumReportBytes,
             "Observation replay coverage report");
         var report = ObservationCoberturaReader.Read(reportBytes, repositoryRoot, ReportOrigin.NativeReplay);
-        ValidateReceipt(receipt, identity, run, reportFile.Sha256);
-        ValidateResult(resultBytes, receipt);
+        receipt.ValidateBinding(identity, run, reportFile.Sha256);
+        receipt.ValidateResult(resultBytes);
 
         return (new ObservationInput(directory,
-            new ValidatedFile(ReceiptFileName, files.ReceiptPath, Hash(receiptBytes), MaximumReceiptBytes, ReceiptDescription),
-            new ValidatedFile(ResultFileName, files.ResultPath, Hash(resultBytes), MaximumResultBytes, ResultDescription),
+            new ValidatedFile(ReceiptFileName, files.ReceiptPath, Hash(receiptBytes), MaximumReceiptBytes,
+                ObservationReplayReceipt.ReceiptDescription),
+            new ValidatedFile(ResultFileName, files.ResultPath, Hash(resultBytes), MaximumResultBytes,
+                ObservationReplayReceipt.ResultDescription),
             reportFile), report);
     }
 
@@ -378,7 +369,8 @@ internal static class ObservationCoverageSupplement
     }
 
     private static string SelectorDirectoryName(IReadOnlyDictionary<string, string?> run)
-        => "observation-coverage-" + BaselineSelector + "-" + run["GITHUB_RUN_ID"] + "-" + run["GITHUB_RUN_ATTEMPT"];
+        => "observation-coverage-" + ObservationReplayReceipt.BaselineSelector + "-"
+            + run["GITHUB_RUN_ID"] + "-" + run["GITHUB_RUN_ATTEMPT"];
 
     private static SelectorFiles ReadSelectorDirectory(string directory)
     {
@@ -525,114 +517,6 @@ internal static class ObservationCoverageSupplement
         return null;
     }
 
-    // JsonElement.GetProperty accepts the last duplicate. Reject repeats before reading any values.
-    private static void RequireExactFields(JsonElement item, string[] expected, string duplicateMessage,
-        string unexpectedMessage)
-    {
-        var fields = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var property in item.EnumerateObject())
-            if (!fields.Add(property.Name)) throw new InvalidDataException(duplicateMessage);
-        if (!fields.SetEquals(expected)) throw new InvalidDataException(unexpectedMessage);
-    }
-
-    private static string ReadRequiredString(JsonElement root, string name, string description)
-    {
-        var value = root.GetProperty(name);
-        var text = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-        if (string.IsNullOrWhiteSpace(text))
-            throw new InvalidDataException($"{description} contains an invalid string field.");
-        return text;
-    }
-
-    private static ObservationReceipt ParseReceipt(byte[] bytes)
-    {
-        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 2 });
-        var root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Observation coverage receipt must be an object.");
-        RequireExactFields(root, ReceiptFields, "Observation coverage receipt contains a duplicate property.",
-            "Observation coverage receipt has an unknown or missing property.");
-        if (root.GetProperty("schemaVersion").ValueKind != JsonValueKind.Number
-            || !root.GetProperty("schemaVersion").TryGetInt32(out var version) || version != 2)
-            throw new InvalidDataException("Observation coverage receipt schema version is unsupported.");
-        string ReadString(string name) => ReadRequiredString(root, name, ReceiptDescription);
-
-        var reportHashElement = root.GetProperty("reportSha256");
-        var reportSha256 = reportHashElement.ValueKind switch
-        {
-            JsonValueKind.Null => null,
-            JsonValueKind.String => reportHashElement.GetString(),
-            _ => throw new InvalidDataException("Observation coverage receipt contains an invalid report hash."),
-        };
-        var receipt = new ObservationReceipt(ReadString("selector"), ReadString("commit"), ReadString("tree"),
-            ReadString("sdk"), ReadString("repository"), ReadString("runId"), ReadString("runAttempt"),
-            ReadString("sourceCaptureSha256"), ReadString("replayResultSha256"), reportSha256);
-        if ((receipt.ReportSha256 is { } report && !IsLowercaseSha256(report))
-            || !IsLowercaseSha256(receipt.SourceCaptureSha256) || !IsLowercaseSha256(receipt.ReplayResultSha256))
-            throw new InvalidDataException("Observation coverage receipt hashes must be lowercase SHA-256.");
-        return receipt;
-    }
-
-    private static void ValidateReceipt(ObservationReceipt receipt, SolutionCoverageIdentity identity,
-        IReadOnlyDictionary<string, string?> run, string actualReportSha256)
-    {
-        if (receipt.Selector != BaselineSelector || receipt.Commit != identity.Commit || receipt.Tree != identity.Tree || receipt.Sdk != RequiredSdk
-            || receipt.Repository != run["GITHUB_REPOSITORY"] || receipt.RunId != run["GITHUB_RUN_ID"]
-            || receipt.RunAttempt != run["GITHUB_RUN_ATTEMPT"] || receipt.ReportSha256 != actualReportSha256)
-            throw new InvalidDataException("Observation coverage receipt is stale or does not match this workflow attempt and report.");
-    }
-
-    private static void ValidateResult(byte[] bytes, ObservationReceipt receipt)
-    {
-        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 8 });
-        var root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object)
-            throw new InvalidDataException("Observation replay result must be an object.");
-        RequireExactFields(root, ResultFields, "Observation replay result contains a duplicate property.",
-            "Observation replay result has an unknown or missing property.");
-        string ReadString(string name) => ReadRequiredString(root, name, ResultDescription);
-
-        if (ReadString("schema") != "issue779-checkpoint1-result-v1"
-            || ReadString("source") != receipt.Commit
-            || ReadString("source_capture_sha256") != receipt.SourceCaptureSha256
-            || ReadString("selector") != BaselineSelector
-            || !IsLowercaseSha256(ReadString("build_receipt_sha256"))
-            || !IsLowercaseSha256(ReadString("plan_sha256"))
-            || root.GetProperty("exit").ValueKind != JsonValueKind.Number
-            || !root.GetProperty("exit").TryGetInt32(out var exit) || exit != 0
-            || root.GetProperty("skipped").ValueKind != JsonValueKind.Number
-            || !root.GetProperty("skipped").TryGetInt32(out var skipped) || skipped != 0
-            || root.GetProperty("native_acceptance").ValueKind != JsonValueKind.False)
-            throw new InvalidDataException("Observation replay result is not a successful selector-bound measurement.");
-
-        string[] expectedCases = ["N01", "N02", "N03"];
-        var cases = root.GetProperty("cases");
-        if (cases.ValueKind != JsonValueKind.Array || cases.GetArrayLength() != expectedCases.Length)
-            throw new InvalidDataException("Observation replay result has an invalid selector case set.");
-        for (var index = 0; index < expectedCases.Length; index++)
-        {
-            var item = cases[index];
-            if (item.ValueKind != JsonValueKind.Object)
-                throw new InvalidDataException("Observation replay result contains an invalid case record.");
-            RequireExactFields(item, ResultCaseFields, "Observation replay result contains a duplicate case property.",
-                "Observation replay result contains an unknown or missing case field.");
-            var caseName = item.GetProperty("case");
-            var procedureHash = item.GetProperty("procedure_sha256");
-            var evidenceHash = item.GetProperty("evidence_sha256");
-            if (caseName.ValueKind != JsonValueKind.String
-                || caseName.GetString() != expectedCases[index]
-                || item.GetProperty("passed").ValueKind != JsonValueKind.True
-                || item.GetProperty("skipped").ValueKind != JsonValueKind.False
-                || procedureHash.ValueKind != JsonValueKind.String
-                || !IsLowercaseSha256(procedureHash.GetString() ?? "")
-                || evidenceHash.ValueKind != JsonValueKind.String
-                || !IsLowercaseSha256(evidenceHash.GetString() ?? ""))
-                throw new InvalidDataException("Observation replay result contains an unsuccessful or unbound case record.");
-        }
-    }
-
-    private static bool IsLowercaseSha256(string value) => value.Length == 64
-        && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
-
     private static Task<byte[]> ReadBoundedRegularFileAsync(string path, int maximumBytes, CancellationToken cancellationToken) =>
         WithBoundedRegularFileAsync(path, maximumBytes, "Observation coverage input file", static async (input, length, token) =>
         {
@@ -721,7 +605,4 @@ internal static class ObservationCoverageSupplement
                 => (file, file with { Path = PathUtils.PathUnder(retainedDirectory, file.Name) });
         }
     }
-
-    private sealed record ObservationReceipt(string Selector, string Commit, string Tree, string Sdk, string Repository,
-        string RunId, string RunAttempt, string SourceCaptureSha256, string ReplayResultSha256, string? ReportSha256);
 }

@@ -37,6 +37,7 @@ MAX_TREE = 4 * 1024 * 1024 * 1024
 MAX_NODES = 65536
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+COMPILER_DIAGNOSTIC = re.compile(rb"\b(?:warning|error) [A-Z]+[0-9]+:")
 NATIVE_ROOT = "tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native"
 QUALIFICATION_PROJECT = (
     "tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/"
@@ -45,11 +46,25 @@ QUALIFICATION_PROJECT = (
 HELPER_PROJECTS = {
     "peer": (f"{NATIVE_ROOT}/procedures/helpers/peer/NativePeerBroker.csproj", "NativePeerBroker.dll"),
 }
+
+
+def sdk_build_environment(sdk_root):
+    """Copy the caller's build environment for one publication using its verified SDK.
+
+    Only the unprivileged publishers inherit build settings. The protected
+    worker and root dispatcher keep their fixed, separate environments.
+    """
+    environment = os.environ.copy()
+    environment.update(DOTNET_ROOT=str(sdk_root), DOTNET_NOLOGO="1",
+                       DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_CLI_USE_MSBUILD_SERVER="0",
+                       MSBUILDDISABLENODEREUSE="1")
+    return environment
+
+
 def required_helpers(selector):
     """Fixed actual helper images required by each historical native procedure."""
     require(selector in SELECTORS, "helper-selector")
     return {"peer"}
-
 
 
 class Rejected(ValueError):
@@ -817,7 +832,7 @@ def verify_build(value, capture_raw, expected_source, selector, *, deadline):
     for row in all_commands:
         raw = read(row["log_path"], MAX_LOG, deadline=deadline)
         require(len(raw) == row["log_bytes"] and digest(raw) == row["log_sha256"], "command-log-binding")
-        require(re.search(rb"\b(?:warning|error) [A-Z]+[0-9]+:", raw) is None, "command-log-diagnostic")
+        require(COMPILER_DIAGNOSTIC.search(raw) is None, "command-log-diagnostic")
     verify_source(capture, value["source_root"], deadline=deadline)
     verify_image(value["tool"], deadline=deadline)
     verify_image(value["runtime"], deadline=deadline)

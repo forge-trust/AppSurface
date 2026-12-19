@@ -1,6 +1,5 @@
 """Actual private-file retention of modeled audit errors; no root/native outcome."""
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -11,18 +10,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from . import ROOT
+from procedures import os_audit as audit
+
+from . import load_script
 
 
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-driver = load("c1_dependency_retention_driver", ROOT / "run-native.py")
-audit = load("c1_dependency_retention_audit", ROOT / "procedures/os_audit.py")
+driver = load_script("run-native.py")
 
 
 class DependencyRetentionControls(unittest.TestCase):

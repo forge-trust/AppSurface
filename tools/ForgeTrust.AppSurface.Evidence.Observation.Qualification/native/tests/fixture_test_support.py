@@ -1,17 +1,15 @@
 """Materialize the shell files used by portable fixture tests."""
 
 import hashlib
-import importlib.util
 from pathlib import Path
+
+from procedures import fixture_source
 
 from . import REPOSITORY, ROOT
 
 
 MATERIALIZER = "procedures/fixture_source.py"
 COMMAND_RECEIPTS = "procedures/command_receipts.py"
-spec = importlib.util.spec_from_file_location("c1_fixture_test_materializer", ROOT / MATERIALIZER)
-fixture_source = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fixture_source)
 
 SCRIPTS = {ROOT / rel.removesuffix(".in"): case for case, rel in fixture_source.TEMPLATES.items()}
 

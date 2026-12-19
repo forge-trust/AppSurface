@@ -1,7 +1,6 @@
 """Source-bound materialization checks for the fixed N01–N03 baseline."""
 
 import hashlib
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -13,24 +12,15 @@ import unittest
 from unittest.mock import patch
 
 import binding
-from .fixture_test_support import fixture_inputs, fixture_source
+from procedures import dispatcher_source as dispatcher, fixture_source, retainer_source as retainer
+from procedures.parsers import check_n03_result, inspect_retained_archive
+from procedures.slot import bridge as slot
 
 from . import REPOSITORY, ROOT
+from .fixture_test_support import fixture_inputs
 
 
 SOURCE_PREFIX = ROOT.relative_to(REPOSITORY).as_posix() + "/"
-
-
-def load_module(name, relative):
-    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-slot = load_module("c1_baseline_slot", "procedures/slot/bridge.py")
-dispatcher = load_module("c1_baseline_dispatcher", "procedures/dispatcher_source.py")
-retainer = load_module("c1_baseline_retainer", "procedures/retainer_source.py")
 
 
 def retained_archive(entries):
@@ -60,13 +50,11 @@ class CapturedProcedures(unittest.TestCase):
 
 class ArchiveEndTests(unittest.TestCase):
     def test_nested_n03_receipt_uses_normal_rejection(self):
-        parser = load_module("c1_n03_result_test", "procedures/parsers/check_n03_result.py")
         raw = b"[" * 2000 + b"]" * 2000 + b"\n"
         with self.assertRaisesRegex(ValueError, "n03-closed-data-rejected"):
-            parser.require_n03_result(raw, "a" * 40)
+            check_n03_result.require_n03_result(raw, "a" * 40)
 
     def test_archive_requires_complete_zero_end_marker_and_padding(self):
-        reader = load_module("c1_archive_end", "procedures/parsers/inspect_retained_archive.py")
         entries = [
             ("fixture-stdout.log", b"x"),
             ("retention-selection.json", slot.canonical({
@@ -80,10 +68,10 @@ class ArchiveEndTests(unittest.TestCase):
             list(archive)
             end = archive.offset
         for valid in (raw, raw[:end + 1024]):
-            self.assertEqual(dict(entries), reader.unpack_members(valid, allowed, need=slot.need))
+            self.assertEqual(dict(entries), inspect_retained_archive.unpack_members(valid, allowed, need=slot.need))
         for invalid in (raw[:end + 512], raw[:-1], raw[:end + 512] + b"x" + raw[end + 513:]):
             with self.subTest(size=len(invalid)), self.assertRaisesRegex(ValueError, "archive-end"):
-                reader.unpack_members(invalid, allowed, need=slot.need)
+                inspect_retained_archive.unpack_members(invalid, allowed, need=slot.need)
 
 
 class RetainedArchiveTests(CapturedProcedures):

@@ -1,7 +1,6 @@
 """Portable checks for the slot adapter's bounded, source-bound reads."""
 
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,13 +10,8 @@ import unittest
 from unittest.mock import patch
 
 import binding
+from procedures.slot import adapter
 
-from . import ROOT
-
-
-spec = importlib.util.spec_from_file_location("c1_test_slot_adapter", ROOT / "procedures/slot/adapter.py")
-adapter = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(adapter)
 
 BRIDGE_KEY = "tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/bridge.py"
 BRIDGE_SOURCE = b"""\

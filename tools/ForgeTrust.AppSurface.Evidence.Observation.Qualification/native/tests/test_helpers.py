@@ -1,7 +1,7 @@
 """Helper build selection and custody fixtures; commands are mocked, never .NET."""
 
 import hashlib
-import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -10,22 +10,16 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import binding
+from procedures.slot import helpers as slot_helpers
 
-from . import REPOSITORY, ROOT
+from . import REPOSITORY, load_script
 
 
 PEER_PROJECT = "tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/helpers/peer/NativePeerBroker.csproj"
 PEER_ENTRY = "NativePeerBroker.dll"
 
 
-spec = importlib.util.spec_from_file_location("c1_publish_helpers", ROOT / "publish-helpers.py")
-helpers = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(helpers)
-
-slot_helpers_spec = importlib.util.spec_from_file_location(
-    "c1_slot_helpers", ROOT / "procedures/slot/helpers.py")
-slot_helpers = importlib.util.module_from_spec(slot_helpers_spec)
-slot_helpers_spec.loader.exec_module(slot_helpers)
+helpers = load_script("publish-helpers.py")
 
 
 class CurrentModuleLoading(unittest.TestCase):
@@ -36,6 +30,11 @@ class CurrentModuleLoading(unittest.TestCase):
         self.assertIn(endpoint, [(project.parent / item.attrib["Include"]).resolve() for item in linked])
         broker = project.with_name("Program.cs").read_text(encoding="utf-8")
         self.assertIn("listener.Bind(new LinuxOwnedUnixEndPoint(selected.Socket))", broker)
+
+    def test_peer_copy_rejects_unprivileged_callers_before_reading_inputs(self):
+        with patch.object(slot_helpers.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(ValueError, "^helper-fixed-root-input$"):
+                slot_helpers.build_peer_inputs({}, {}, binding, deadline=time.monotonic() + 5)
 
     def test_executes_the_verified_buffer_with_its_source_origin(self):
         with tempfile.TemporaryDirectory(prefix="c1-current-module-") as temporary:
@@ -174,6 +173,29 @@ class HelperPublicationControls(unittest.TestCase):
             self.invoke("Other")
         self.assertFalse(self.output.exists())
         self.assertEqual(self.calls, [])
+
+    def test_build_environment_keeps_the_isolated_feed_and_overrides_inherited_sdk_settings(self):
+        inherited = {"NUGET_PACKAGES": str(self.root / "packages"), "DOTNET_ROOT": "stale",
+                     "DOTNET_CLI_USE_MSBUILD_SERVER": "1"}
+        with patch.dict(os.environ, inherited, clear=True):
+            self.invoke("None")
+            self.assertEqual(inherited, dict(os.environ))
+        for _, _, _, _, environment, _ in self.calls:
+            self.assertEqual(inherited["NUGET_PACKAGES"], environment["NUGET_PACKAGES"])
+            self.assertEqual(str(self.sdk), environment["DOTNET_ROOT"])
+            self.assertEqual("0", environment["DOTNET_CLI_USE_MSBUILD_SERVER"])
+            for flag in ("MSBUILDDISABLENODEREUSE", "DOTNET_NOLOGO", "DOTNET_CLI_TELEMETRY_OPTOUT"):
+                self.assertEqual("1", environment[flag])
+
+    def test_even_a_digest_matched_successful_command_rejects_compiler_diagnostics(self):
+        value, _ = self.invoke("None")
+        command = value["peer"]["commands"][0]
+        for raw in (b"restore: warning NU1901: warning text", b"build: error CS1001: error text"):
+            with self.subTest(log=raw):
+                Path(command["log_path"]).write_bytes(raw)
+                row = {**command, "log_bytes": len(raw), "log_sha256": hashlib.sha256(raw).hexdigest()}
+                with self.assertRaisesRegex(binding.Rejected, "^helper-command-log$"):
+                    helpers._verify_command(row, command["phase"], command["argv"], time.monotonic() + 5)
 
     def test_changed_log_or_image_bytes_reject(self):
         value, _ = self.invoke("None")

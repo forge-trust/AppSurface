@@ -3,7 +3,6 @@ from pathlib import Path
 from types import SimpleNamespace
 import concurrent.futures
 import hashlib
-import importlib.util
 import json
 import os
 import subprocess
@@ -14,11 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from . import ROOT
-
-spec = importlib.util.spec_from_file_location("c1_publisher", ROOT / "publish.py")
-publisher = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(publisher)
+import publish as publisher
 
 
 class PublisherControls(unittest.TestCase):

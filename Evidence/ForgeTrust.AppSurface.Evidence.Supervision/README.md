@@ -48,6 +48,10 @@ The [worker recipe](LinuxWorkerUnit.cs) accepts generated worker and owner names
 and run identifiers match the expected pair. The [owner check](LinuxOwnerActivation.cs) independently
 verifies the exact service name sampled from systemd and the live process identity.
 
+The [NSS reader](LinuxRunAccountNss.cs) checks Linux user and group lookups in both directions.
+The [account snapshot](LinuxRunAccounts.cs) checks for distinct nonroot UIDs and distinct nonroot GIDs
+at creation, workspace setup and custody. UID and GID numbers may overlap across namespaces.
+
 If preparation fails after reserving a name, the [account owner](LinuxRunAccounts.cs) waits for rollback
 even when the caller cancels. The [account utility](LinuxAccountUtility.cs) finishes its stop, join and
 resource cleanup attempts before reporting the outcome. The first [process-level fault](SupervisionCleanup.cs)
