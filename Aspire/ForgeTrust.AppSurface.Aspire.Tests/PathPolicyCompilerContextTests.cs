@@ -2112,6 +2112,9 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(TestPathUtils.PathUnder(project, core), PathPolicyModelBuilder.ResolveReferencePath(core, project, libraries));
         Assert.Equal(TestPathUtils.PathUnder(secondLibrary, "Shared.dll"),
             PathPolicyModelBuilder.ResolveReferencePath("Shared.dll", project, libraries));
+        WriteFile(firstLibrary, "Shared.dll", "");
+        Assert.Equal(TestPathUtils.PathUnder(firstLibrary, "Shared.dll"),
+            PathPolicyModelBuilder.ResolveReferencePath("Shared.dll", project, libraries));
         Assert.Null(PathPolicyModelBuilder.ResolveReferencePath("Missing.dll", project, libraries));
         Assert.Null(PathPolicyModelBuilder.ResolveReferencePath(TestPathUtils.PathUnder(project, "Missing.dll"), project, libraries));
         Assert.Null(PathPolicyModelBuilder.ResolveReferencePath("", project, libraries));

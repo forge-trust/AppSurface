@@ -234,31 +234,37 @@ public sealed class EvidenceReceiptSettlementProcessTests
         Assert.False(Directory.Exists(tree.Root));
     }
 
-    [Fact]
-    public async Task StartAsync_RetainsTreeWhenHolderExitCannotBeConfirmed()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartAsync_RetainsTreeWhenHolderExitCannotBeConfirmed(bool fatalCleanup)
     {
         SettlementTree? tree = null;
-        try
-        {
-            var failure = await Assert.ThrowsAsync<AggregateException>(() => ReceiptSettlementFixture.StartAsync(
-                createdTree =>
-                {
-                    tree = createdTree;
-                    return new Process();
-                },
-                _ => throw new InvalidOperationException("admission failed"),
-                _ => throw new TimeoutException("holder exit unconfirmed")));
+        Exception cleanupFailure = fatalCleanup
+            ? new BadImageFormatException("invalid holder image")
+            : new TimeoutException("holder exit unconfirmed");
+        var failure = await Record.ExceptionAsync(() => ReceiptSettlementFixture.StartAsync(
+            createdTree =>
+            {
+                tree = createdTree;
+                return new Process();
+            },
+            _ => throw new InvalidOperationException("admission failed"),
+            _ => throw cleanupFailure));
 
-            Assert.Collection(failure.InnerExceptions,
-                startup => Assert.Equal("admission failed", Assert.IsType<InvalidOperationException>(startup).Message),
-                cleanup => Assert.Equal("holder exit unconfirmed", Assert.IsType<TimeoutException>(cleanup).Message));
-            Assert.NotNull(tree);
-            Assert.True(Directory.Exists(tree.Root));
-        }
-        finally
+        // The injected holder never started, so this test can safely remove the retained tree.
+        using var retainedTree = tree;
+        Assert.NotNull(retainedTree);
+        Assert.True(Directory.Exists(retainedTree.Root));
+        if (fatalCleanup)
         {
-            // The injected holder never started, so this test can safely remove the retained tree.
-            tree?.Dispose();
+            Assert.Same(cleanupFailure, failure);
+        }
+        else
+        {
+            Assert.Collection(Assert.IsType<AggregateException>(failure).InnerExceptions,
+                startup => Assert.Equal("admission failed", Assert.IsType<InvalidOperationException>(startup).Message),
+                cleanup => Assert.Same(cleanupFailure, cleanup));
         }
     }
 
@@ -314,7 +320,7 @@ public sealed class EvidenceReceiptSettlementProcessTests
                 {
                     await fixture.DisposeAsync();
                 }
-                catch (Exception cleanupFailure)
+                catch (Exception cleanupFailure) when (ExceptionFilters.IsNonFatal(cleanupFailure))
                 {
                     throw new AggregateException("Receipt settlement startup and cleanup both failed.", startupFailure, cleanupFailure);
                 }
@@ -369,11 +375,12 @@ public sealed class EvidenceReceiptSettlementProcessTests
 
         public async ValueTask DisposeAsync()
         {
+            using var holder = _holder;
             try
             {
-                if (_holder is not null)
+                if (holder is not null)
                 {
-                    await _stopHolder(_holder);
+                    await _stopHolder(holder);
                     await JoinDescendantsAsync();
                 }
 
@@ -382,9 +389,9 @@ public sealed class EvidenceReceiptSettlementProcessTests
             }
             finally
             {
+                // JoinDescendantsAsync can open either handle during failed startup.
                 _heartbeat?.Dispose();
                 _client?.Dispose();
-                _holder?.Dispose();
             }
         }
     }

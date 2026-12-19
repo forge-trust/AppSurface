@@ -90,7 +90,10 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
         return resolved;
     }
 
-    /// <summary>Resolves a recorded compiler reference in Roslyn search order.</summary>
+    /// <summary>
+    /// Checks a rooted reference directly. For a relative reference the compiler base wins,
+    /// followed by the first matching -lib directory. Returns null if no file exists.
+    /// </summary>
     internal static string? ResolveReferencePath(string reference, string baseDirectory,
         IReadOnlyList<string> referenceDirectories)
     {
@@ -104,19 +107,12 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
 
         // A compiler reference can traverse parent directories from either the base or a -lib directory.
         var baseCandidate = Path.GetFullPath(reference, baseDirectory);
-        if (File.Exists(baseCandidate))
-            return baseCandidate;
-
-        foreach (var directory in referenceDirectories)
-        {
-            // Roslyn resolves -lib directories against the compiler base before returning them.
-            var directoryCandidate = Path.GetFullPath(reference, directory);
-            if (File.Exists(directoryCandidate))
-                return directoryCandidate;
-        }
-
-        return null;
+        return File.Exists(baseCandidate) ? baseCandidate : SearchLibraries(reference, referenceDirectories);
     }
+
+    // Keep the captured name off the common rooted path. Roslyn has already resolved the -lib directories.
+    private static string? SearchLibraries(string reference, IReadOnlyList<string> directories)
+        => directories.Select(directory => Path.GetFullPath(reference, directory)).FirstOrDefault(File.Exists);
 
     /// <summary>Parses compiler inputs or explicit fixtures with the owner's language and encoding settings.</summary>
     /// <param name="nugetPackageRoot">An absolute package root admits SDK package sources. Pass an empty string for fixtures.</param>
