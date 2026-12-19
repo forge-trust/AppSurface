@@ -90,6 +90,116 @@ public sealed class CoverageFanInAsyncMethodMetadataTests
     }
 
     [Fact]
+    public void Read_RejectsNetModulesAndDocumentsWithoutSupportedChecksums()
+    {
+        const string source = """
+            using System.Threading.Tasks;
+            public sealed class Fixture
+            {
+                public async Task<int> RunAsync()
+                {
+                    await Task.Yield();
+                    return 1;
+                }
+            }
+            """;
+        using var directory = TestDirectory.Create();
+        var documentPath = TestPathUtils.PathUnder(directory.Path, "Fixture.cs");
+        var netModule = CompileWithOptions("CoverageNetModule", source, documentPath, outputKind: OutputKind.NetModule);
+        var error = Assert.Throws<InvalidDataException>(() => CoverageAsyncMethodMetadata.Read(
+            netModule.Assembly, netModule.Pdb, directory.Path));
+        Assert.Equal("Compiler symbol input is not an assembly.", error.Message);
+
+        var sha1Document = CompileWithOptions("CoverageSha1Document", source, documentPath,
+            checksumAlgorithm: SourceHashAlgorithm.Sha1);
+        Assert.Empty(CoverageAsyncMethodMetadata.Read(sha1Document.Assembly, sha1Document.Pdb, directory.Path));
+    }
+
+    [Fact]
+    public void Read_RejectsSequencePointsThatCrossDocumentsOrResolveOnlyToTheRoot()
+    {
+        const string source = """
+            using System.Threading.Tasks;
+            public sealed class Fixture
+            {
+                public async Task<int> RunAsync()
+                {
+                    await Task.Yield();
+            #line 1 "/repo/Alternate.cs"
+                    var value = 1;
+            #line default
+                    return value;
+                }
+            }
+            """;
+        var multiDocument = Compile("CoverageMultiDocument", source, "/repo/Fixture.cs");
+        Assert.Empty(CoverageAsyncMethodMetadata.Read(multiDocument.Assembly, multiDocument.Pdb, "/repo"));
+
+        const string rootDocumentSource = """
+            using System.Threading.Tasks;
+            public sealed class Fixture
+            {
+                public async Task<int> RunAsync()
+                {
+                    await Task.Yield();
+                    return 1;
+                }
+            }
+            """;
+        var rootDocument = Compile("CoverageRootDocument", rootDocumentSource, "/");
+        Assert.Empty(CoverageAsyncMethodMetadata.Read(rootDocument.Assembly, rootDocument.Pdb, "/"));
+    }
+
+    [Fact]
+    public void Read_EncodesGenericAsyncOperandsFromCompilerMetadata()
+    {
+        const string source = """
+            using System.Collections.Generic;
+            using System.Threading.Tasks;
+            namespace Fixture;
+            public sealed class Sample
+            {
+                private readonly int seed = 1;
+
+                public async Task<string> RunAsync(int value)
+                {
+                    await Task.Yield();
+                    var values = new List<int> { value, seed };
+                    var typeName = typeof(List<int>).Name;
+                    return typeName + Describe<int>(values.Count) + "!";
+                }
+
+                private static string Describe<T>(T value) => value.ToString() ?? "empty";
+            }
+            """;
+        using var directory = TestDirectory.Create();
+        var documentPath = TestPathUtils.PathUnder(directory.Path, "Fixture.cs");
+        var fixture = Compile("CoverageGenericOperands", source, documentPath);
+
+        var method = Assert.Single(CoverageAsyncMethodMetadata.Read(fixture.Assembly, fixture.Pdb, directory.Path));
+
+        Assert.Equal("Fixture.Sample", method.SourceType);
+        Assert.Equal("RunAsync", method.SourceMethod);
+        Assert.StartsWith("sha256:", method.Fingerprint, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("/repo", "/repo/src/Fixture.cs", "src/Fixture.cs")]
+    [InlineData(@"C:\repo", @"C:\repo\src\Fixture.cs", "src/Fixture.cs")]
+    [InlineData(@"\\server\share\repo", @"\\server\share\repo\src\Fixture.cs", "src/Fixture.cs")]
+    public void Repository_source_pathsNormalizePortablePosixDriveAndUncRoots(string root, string path, string expected)
+    {
+        Assert.Equal(expected, CoverageSourcePath.GetRepositoryRelativePath(path, root));
+    }
+
+    [Fact]
+    public void Repository_source_pathsRejectRelativeRootsAndParentSegments()
+    {
+        Assert.Throws<InvalidDataException>(() => CoverageSourcePath.ParseRoot("relative"));
+        Assert.Throws<InvalidDataException>(() => CoverageSourcePath.ParseRoot("/repo").NormalizeFilename("src/../outside.cs"));
+    }
+
+    [Fact]
     public void Read_PreservesAsyncFingerprintAcrossNumericCultures()
     {
         const string source = """
@@ -220,12 +330,18 @@ public sealed class CoverageFanInAsyncMethodMetadataTests
         return (body.GetILBytes()!, body.ExceptionRegions.Select(region => MetadataTokens.GetToken(region.CatchType)).ToArray());
     }
 
-    internal static CompiledFixture Compile(string assemblyName, string source, string documentPath, params string[] symbols)
+    internal static CompiledFixture Compile(string assemblyName, string source, string documentPath, params string[] symbols) =>
+        CompileWithOptions(assemblyName, source, documentPath, symbols: symbols);
+
+    private static CompiledFixture CompileWithOptions(string assemblyName, string source, string documentPath,
+        OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary,
+        SourceHashAlgorithm checksumAlgorithm = SourceHashAlgorithm.Sha256,
+        params string[] symbols)
     {
-        var sourceText = SourceText.From(source, Encoding.UTF8, SourceHashAlgorithm.Sha256);
+        var sourceText = SourceText.From(source, Encoding.UTF8, checksumAlgorithm);
         var tree = CSharpSyntaxTree.ParseText(sourceText, CSharpParseOptions.Default.WithPreprocessorSymbols(symbols), path: documentPath);
         var compilation = CSharpCompilation.Create(assemblyName, [tree], PlatformReferences,
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
+            new CSharpCompilationOptions(outputKind,
                 optimizationLevel: OptimizationLevel.Release, deterministic: true));
         using var assembly = new MemoryStream();
         using var pdb = new MemoryStream();

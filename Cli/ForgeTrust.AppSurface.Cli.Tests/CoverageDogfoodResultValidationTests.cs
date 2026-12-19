@@ -148,6 +148,37 @@ public sealed class CoverageDogfoodResultValidationTests
         }
     }
 
+    [Theory]
+    [InlineData("usedBytes", -1L, "fixed byte limit")]
+    [InlineData("usedBytes", 1025L, "fixed byte limit")]
+    [InlineData("limitBytes", 1023L, "fixed byte limit")]
+    [InlineData("xmlBytes", -1L, "Negative v3 proof accounting")]
+    [InlineData("jsonBytes", -1L, "Negative v3 proof accounting")]
+    [InlineData("xmlBytes", 101L, "unchanged admission limits")]
+    [InlineData("jsonBytes", 101L, "unchanged admission limits")]
+    [InlineData("stagedBytes", 101L, "unchanged admission limits")]
+    public void Operation_accounting_cannot_claim_unobserved_or_over_budget_bytes(string field, long value, string reason)
+    {
+        using var root = TestDirectory.Create();
+        var envelope = Envelope("collect", new());
+        envelope["result"]!["accounting"]![field] = value;
+        var path = root.WriteFile("result.json", envelope.ToJsonString());
+
+        var error = Assert.Throws<InvalidDataException>(() => CoverageDogfoodResultValidation.ReadV3OperationResult(
+            path, "collect", CoverageGateMode.AggregateOnly, OperationByteLimit));
+        Assert.Contains(reason, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Gate_result_cannot_be_qualified_against_an_unknown_gate_mode()
+    {
+        using var root = TestDirectory.Create();
+        var path = ResultFile(root, "accept", accepted: true, patchOutcome: "PatchNotRequested");
+        var error = Assert.Throws<InvalidDataException>(() => CoverageDogfoodResultValidation.ReadV3OperationResult(
+            path, "accept", (CoverageGateMode)int.MaxValue, OperationByteLimit));
+        Assert.Equal("The v3 result gate mode is invalid.", error.Message);
+    }
+
     private static string ResultFile(TestDirectory root, string operation, bool accepted, string patchOutcome,
         bool includeApplicability = false, bool nullApplicability = false, bool validApplicability = false)
     {

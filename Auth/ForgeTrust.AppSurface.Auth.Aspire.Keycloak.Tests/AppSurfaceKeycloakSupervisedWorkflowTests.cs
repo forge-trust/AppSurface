@@ -42,8 +42,10 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             UnverifiedStop: unverifiedStop,
             Storage: storage));
 
-    [Fact]
-    public async Task PersistentVolumeRejectsMissingRootGidBeforeSelectingHistoricalOwnership()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PersistentVolumeRejectsIncompleteRootOwnershipBeforeSelectingHistoricalOwnership(bool nullIncarnation)
     {
         if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64) return;
 
@@ -58,7 +60,10 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             if (args[0] != "logs") return output;
 
             var metadata = JsonNode.Parse(output)!.AsObject();
-            Assert.True(metadata.Remove(nameof(KeycloakWorkerVolumeOwnership.Gid)));
+            if (nullIncarnation)
+                metadata[nameof(KeycloakWorkerVolumeOwnership.Incarnation)] = null;
+            else
+                Assert.True(metadata.Remove(nameof(KeycloakWorkerVolumeOwnership.Gid)));
             return metadata.ToJsonString();
         });
         var volume = Assert.IsType<SupervisedVolume>(await docker.VolumeAsync(VolumeName, lifetime.Token));
@@ -70,8 +75,17 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         var ownership = new SupervisedKeycloakOwnership(docker, new AppSurfaceKeycloakSupervisedOptions().RuntimeImage, lease, active);
         ownership.Reserve();
 
-        await Assert.ThrowsAsync<JsonException>(() =>
-            ownership.PreparePersistentVolumeAsync(volume, inspectHistoricalOwnership: true, lifetime.Token));
+        if (nullIncarnation)
+        {
+            var failure = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() =>
+                ownership.PreparePersistentVolumeAsync(volume, inspectHistoricalOwnership: true, lifetime.Token));
+            Assert.Equal("StoppedInventoryUnverified", failure.Kind);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<JsonException>(() =>
+                ownership.PreparePersistentVolumeAsync(volume, inspectHistoricalOwnership: true, lifetime.Token));
+        }
 
         var observer = Assert.Single(fixture.Containers.Values);
         Assert.Equal(KeycloakWorkerProtocol.VolumeOwnership, observer.CreateArguments[^1]);
@@ -227,6 +241,12 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Failure: reservesOwnership ? WorkloadFailure.None : WorkloadFailure.UnownedProject,
             Confidential: false, UnverifiedStop: false, Storage: null, HostStopFailure: true));
 
+    [Fact]
+    public Task AspireDisposeFailureRetainsMarkerAndSkipsCleanupAfterDockerStops()
+        => RunScenarioAsync(new WorkflowScenario(
+            Failure: WorkloadFailure.None, Confidential: false, UnverifiedStop: false, Storage: null,
+            HostDisposeFailure: true));
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -289,6 +309,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         bool DelayedWebStop = false,
         bool AttachLifecycleObservation = true,
         bool HostStopFailure = false,
+        bool HostDisposeFailure = false,
         bool HoldCancellationCallback = false,
         bool? HoldHostStopSynchronously = null,
         string? OmittedServerCreateFlag = null)
@@ -331,7 +352,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             {
                 var outcome = FaultOutcome;
                 var retainMarker = outcome.RetainMarker || UnverifiedStop || InventoryDrift is not null
-                    || HoldHostStopSynchronously.HasValue || HostStopFailure && Failure != WorkloadFailure.UnownedProject;
+                    || HoldHostStopSynchronously.HasValue || HostStopFailure && Failure != WorkloadFailure.UnownedProject
+                    || HostDisposeFailure;
                 return retainMarker || HostStopFailure
                     ? outcome with { Code = "ASKEYC034", FailurePhase = outcome.FailurePhase ?? "Shutdown", RetainMarker = retainMarker }
                     : outcome;
@@ -417,7 +439,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
 
             var builder = SyntheticAspireHostFixture.CreateBuilder(physicalRoot);
             var heldHost = scenario.HoldHostStopSynchronously is { } synchronous ? new HeldHostStop(synchronous) : null;
-            var runtimeLifetime = new RuntimeLifetime(scenario.HostStopFailure);
+            var runtimeLifetime = new RuntimeLifetime(scenario.HostStopFailure, scenario.HostDisposeFailure);
             builder.Services.AddSingleton<IHostLifetime>(_ => heldHost is null ? runtimeLifetime : heldHost);
 
             var username = builder.AddParameter("test-user", () => "test-user");
@@ -656,6 +678,11 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             Assert.Equal(expected.RetainMarker, result.ActiveRetained);
             Assert.Equal(scenario.ExpectsCleanup, beforeClean);
             Assert.InRange(result.StopSeconds, 0, 30);
+            if (scenario.HostDisposeFailure)
+            {
+                lock (dockerFixture.ContainersLock)
+                    Assert.All(dockerFixture.Containers.Values, container => Assert.False(container.Running));
+            }
             if (failure == WorkloadFailure.UnownedProject)
             {
                 Assert.Empty(dockerFixture.Commands);
@@ -1464,7 +1491,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         }
     }
 
-    private sealed class RuntimeLifetime(bool failStop) : IHostLifetime, IDisposable
+    private sealed class RuntimeLifetime(bool failStop, bool failDispose) : IHostLifetime, IDisposable
     {
         private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -1472,6 +1499,10 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public Task StopAsync(CancellationToken cancellationToken) => failStop
             ? Task.FromException(new IOException("Fixture host stop failed.")) : Task.CompletedTask;
-        public void Dispose() => _disposed.TrySetResult();
+        public void Dispose()
+        {
+            _disposed.TrySetResult();
+            if (failDispose) throw new IOException("Fixture host disposal failed.");
+        }
     }
 }

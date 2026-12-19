@@ -43,10 +43,6 @@ entries:
     category: Path.Join
     path: tests/keycloak-identity-feasibility/public-capture/PublicCaptureProbe.cs
     reason: The extracted probe normalizes and validates containment with the framework so the pure Keycloak package remains its only non-framework reference.
-  - key: path-policy-v1:e5740e7cb7b41cb3804537bb917c27708f3a3e1b7222da1bc943225579f056b0
-    category: Path.Join
-    path: tools/ForgeTrust.AppSurface.Coverage.Dogfood/Program.cs
-    reason: The standalone coverage runner places a single fixed proof filename in the qualified output directory without introducing an AppSurface.Core dependency.
   - key: path-policy-v1:0bba170976e7a3ad4afc513191944b6812e00f5895b09017de58082a5d3ac5f9
     category: HandBuiltPath.Interpolation
     path: Auth/ForgeTrust.AppSurface.Auth.Keycloak/KeycloakClientCredentialMemoryCapture.cs
@@ -63,7 +59,7 @@ entries:
     category: HandBuiltPath.Interpolation
     path: tests/keycloak-identity-feasibility/sealed-memory-probe/Program.cs
     reason: The standalone probe reads a Linux procfs stat entry for a numeric process ID to verify the process identity.
-  - key: path-policy-v1:6755ff0950833f3788b7250dcafcb9cfdb26fd8d4a0fbb6e9eda57f16858d030
+  - key: path-policy-v1:ab7e968b52738f9a4aa4b6e3878bf72bd383ff23affe7413878e660318921f07
     category: Path.Join
     path: tools/ForgeTrust.AppSurface.Evidence.Validation/SolutionCoverageHandoff.cs
     reason: The coverage handoff preserves native filenames from verified directory entries, including valid Unix names that resemble Windows drive-relative paths.

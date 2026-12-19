@@ -177,6 +177,34 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
         Assert.Equal(original, lease.ReadActive());
     }
 
+    [Theory]
+    [InlineData(SupervisedKeycloakOwnership.AnchorRole)]
+    [InlineData(SupervisedKeycloakOwnership.ServerRole)]
+    [InlineData(SupervisedKeycloakOwnership.VolumeObservationRole)]
+    [InlineData(SupervisedKeycloakOwnership.VolumeInitializationRole)]
+    public async Task MemberStartRejectsInfrastructureRolesBeforeDockerOrReservation(string role)
+    {
+        if (!Supported()) return;
+        using var folder = new PrivateFolder();
+        using var lease = SupervisedVolumeLease.Acquire(folder.Path, "daemon", "volume");
+        var reservation = SupervisedKeycloakOwnership.ActiveRecord.CreateReservation(
+            "0123456789abcdef0123456789abcdef", "daemon", "volume", TestPathUtils.PathUnder(folder.Path, "run"), 42, 1234);
+        var dockerCalls = 0;
+        var docker = new SupervisedDocker("unix:///var/run/docker.sock", (_, _) =>
+        {
+            Interlocked.Increment(ref dockerCalls);
+            throw new InvalidOperationException("Rejected member roles must not call Docker.");
+        });
+        var ownership = new SupervisedKeycloakOwnership(docker, "fixture-runtime", lease, reservation);
+
+        var failure = await Assert.ThrowsAsync<QualifiedOwnershipFailure>(() => ownership.StartMemberAsync(
+            "fixture-anchor", role, [], [], [], CancellationToken.None));
+
+        Assert.Equal("StoppedInventoryUnverified", failure.Kind);
+        Assert.Equal(0, dockerCalls);
+        Assert.False(lease.HasActive);
+    }
+
     [Fact]
     public void MarkerOperationsRequireUnchangedIdentityAndBytes()
     {

@@ -482,6 +482,113 @@ public sealed class PathPolicyCompilerContextTests
             PathPolicyCompatibilityInputs.Load(scratch.Root, snapshot, configuration, CompatibilityPackageInventory));
     }
 
+    [Theory]
+    [InlineData("missing", "missing or invalid")]
+    [InlineData("oversized", "missing or invalid")]
+    [InlineData("duplicate", "invalid package record")]
+    [InlineData("unknown-family", "invalid package record")]
+    [InlineData("unknown-package", "invalid package record")]
+    [InlineData("missing-column", "invalid package record")]
+    [InlineData("short-hash", "invalid package record")]
+    [InlineData("invalid-hash", "invalid package record")]
+    public void CompatibilityInputs_RejectsInvalidManifestBeforePublishingRestoreConfiguration(string change, string message)
+    {
+        using var scratch = new ScratchDirectory();
+        WriteCompatibilityPackages(scratch.Root);
+        var manifest = TestPathUtils.PathUnder(scratch.Root, "packages.tsv");
+        var rows = File.ReadAllLines(manifest);
+        switch (change)
+        {
+            case "missing":
+                File.Delete(manifest);
+                break;
+            case "oversized":
+                File.WriteAllText(manifest, new string('x', 16 * 1024 + 1));
+                break;
+            case "duplicate":
+                rows[2] = rows[1];
+                File.WriteAllLines(manifest, rows);
+                break;
+            case "unknown-family":
+                rows[1] = rows[1].Replace("previous\t", "untrusted\t", StringComparison.Ordinal);
+                File.WriteAllLines(manifest, rows);
+                break;
+            case "unknown-package":
+            case "missing-column":
+            case "short-hash":
+            case "invalid-hash":
+                var fields = rows[1].Split('\t');
+                if (change == "unknown-package")
+                    fields[1] = "Unlisted.Package";
+                else if (change == "short-hash")
+                    fields[2] = "1234";
+                else if (change == "invalid-hash")
+                    fields[2] = new string('z', 64);
+                rows[1] = string.Join('\t', change == "missing-column" ? fields[..2] : fields);
+                File.WriteAllLines(manifest, rows);
+                break;
+        }
+
+        var error = Assert.Throws<InvalidDataException>(() =>
+            PathPolicyCompatibilityInputs.Load(scratch.Root, CompatibilitySnapshot, "Release", CompatibilityPackageInventory));
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(scratch.Root, "previous.NuGet.Config")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(scratch.Root, "candidate.NuGet.Config")));
+    }
+
+    [Theory]
+    [InlineData(0, "1")]
+    [InlineData(1, "not-a-commit")]
+    [InlineData(2, "not-a-commit")]
+    [InlineData(4, "")]
+    [InlineData(4, "1.0.0/other")]
+    [InlineData(5, "1.0.0-historical")]
+    public void CompatibilityInputs_RejectsInvalidSnapshotOrVersionHeader(int column, string value)
+    {
+        using var scratch = new ScratchDirectory();
+        WriteCompatibilityPackages(scratch.Root);
+        var manifest = TestPathUtils.PathUnder(scratch.Root, "packages.tsv");
+        var rows = File.ReadAllLines(manifest);
+        var header = rows[0].Split('\t');
+        header[column] = value;
+        rows[0] = string.Join('\t', header);
+        File.WriteAllLines(manifest, rows);
+
+        var snapshot = column == 1 ? value : CompatibilitySnapshot;
+        var error = Assert.Throws<InvalidDataException>(() =>
+            PathPolicyCompatibilityInputs.Load(scratch.Root, snapshot, "Release", CompatibilityPackageInventory));
+        Assert.Contains("does not describe this snapshot and configuration", error.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(scratch.Root, "previous.NuGet.Config")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(scratch.Root, "candidate.NuGet.Config")));
+    }
+
+    [Theory]
+    [InlineData("error fixture preparation failed", "error fixture preparation failed")]
+    [InlineData("The pinned source is unavailable", "The pinned source is unavailable")]
+    [InlineData("fixture failed", "See the package preparation diagnostics.")]
+    public async Task CompatibilityInputs_ReportsPreparationFailureWithoutPublishingRestoreConfiguration(
+        string output, string diagnostic)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // The compatibility preparation runner uses Bash on Unix.
+            return;
+        }
+
+        using var scratch = new ScratchDirectory();
+        Directory.CreateDirectory(scratch.Compiler);
+        WriteFile(scratch.Snapshot, "scripts/verify-config-compatibility.sh", $"printf '%s\\n' '{output}'\nexit 23\n");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyCompatibilityInputs.PrepareAsync(scratch.Root, scratch.Snapshot, CompatibilitySnapshot,
+                "Release", scratch.Compiler, TestDotnetHost.ResolveExisting(), CancellationToken.None));
+
+        Assert.Contains($"Release compatibility packages for '{CompatibilitySnapshot}' (exit 23)", error.Message, StringComparison.Ordinal);
+        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        var feed = TestPathUtils.PathUnder(scratch.Compiler, "compatibility-inputs");
+        Assert.False(File.Exists(TestPathUtils.PathUnder(feed, "previous.NuGet.Config")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(feed, "candidate.NuGet.Config")));
+    }
+
     private const string CompatibilitySnapshot = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     private const string PreviousPackageVersion = "1.0.0-historical";
     private const string CandidatePackageVersion = "2.0.0-candidate";

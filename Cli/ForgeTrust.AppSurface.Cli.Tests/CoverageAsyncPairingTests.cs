@@ -111,6 +111,7 @@ public sealed class CoverageFanInAsyncPairingTests
     [InlineData("repeated-method-line")]
     [InlineData("missing-method-lines")]
     [InlineData("bad-hit-count")]
+    [InlineData("malformed-line-number")]
     [InlineData("inconsistent-branch-flag")]
     [InlineData("different-branch-kind")]
     [InlineData("different-package")]
@@ -145,6 +146,9 @@ public sealed class CoverageFanInAsyncPairingTests
                 break;
             case "bad-hit-count":
                 nativeMethod.Descendants("line").Single().SetAttributeValue("hits", "-1");
+                break;
+            case "malformed-line-number":
+                nativeMethod.Descendants("line").Single().SetAttributeValue("number", "ten");
                 break;
             case "inconsistent-branch-flag":
                 nativeMethod.Descendants("line").Single().SetAttributeValue("branch", "false");
@@ -364,6 +368,49 @@ public sealed class CoverageFanInAsyncPairingTests
         Assert.Equal("100% (2/2)", Branches(SingleMethodLine(projected[0].Document)));
         Assert.Equal("0% (0/2)", Branches(primaryClassLine));
         VerifyProjection(originals, projected);
+    }
+
+    [Theory]
+    [InlineData("duplicate-row")]
+    [InlineData("duplicate-container")]
+    public void Duplicate_class_rollup_rows_do_not_block_a_unique_method_observation(string shape)
+    {
+        var method = Method();
+        var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
+        var native = Report(StateMachine, "MoveNext", 5, 2, 2);
+        var sourceClass = primary.Descendants("class").Single();
+        if (shape == "duplicate-row")
+            sourceClass.Elements("lines").Single().Add(new XElement(SingleClassLine(sourceClass)));
+        else
+            sourceClass.Add(new XElement("lines", new XElement(SingleClassLine(sourceClass))));
+
+        var projected = CoverageAsyncPairing.Project([new(primary, Root, [method]), new(native, Root, [method])]);
+
+        var projectedSourceClass = projected[0].Document.Descendants("class").Single();
+        Assert.Equal("5", SingleMethodLine(projectedSourceClass).Attribute("hits")!.Value);
+        Assert.All(projectedSourceClass.Elements("lines").Elements("line"),
+            line => Assert.Equal("0", line.Attribute("hits")!.Value));
+    }
+
+    [Fact]
+    public void Full_branch_observation_is_retained_when_another_supplement_is_partial()
+    {
+        var method = Method();
+        var primary = Report(SourceType, "WorkAsync", 0, 0, 2);
+        var fullNative = Report(StateMachine, "MoveNext", 5, 2, 2);
+        var partialNative = Report(StateMachine, "MoveNext", 7, 1, 2);
+        CoverageFanInCompositionInput[] inputs =
+        [
+            new(primary, Root, [method]),
+            new(fullNative, Root, [method]),
+            new(partialNative, Root, [method])
+        ];
+
+        var projected = CoverageAsyncPairing.Project(inputs);
+
+        var sharedLine = SingleMethodLine(projected[0].Document);
+        Assert.Equal("7", sharedLine.Attribute("hits")!.Value);
+        Assert.Equal("100% (2/2)", Branches(sharedLine));
     }
 
     [Theory]

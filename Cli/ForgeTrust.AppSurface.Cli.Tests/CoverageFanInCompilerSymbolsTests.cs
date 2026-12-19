@@ -100,6 +100,43 @@ public sealed class CoverageFanInCompilerSymbolsTests
             CoverageFanInCompilerSymbols.ValidateRetainedInventory(Policy(useAsyncProfile: false), "primary", names));
     }
 
+    [Fact]
+    public void Async_profile_selector_is_enabled_only_for_v3_policies()
+    {
+        var profile = CoverageFanInReportProfiles.CoverletCoberturaAsync;
+        var legacyVersion = new CoverageFanInExpected(JsonSerializer.SerializeToElement(new
+        {
+            contractVersion = 2,
+            reportProfileId = profile
+        }), "fixture");
+        var missingVersion = new CoverageFanInExpected(JsonSerializer.SerializeToElement(new
+        {
+            reportProfileId = profile
+        }), "fixture");
+        var missingProfile = new CoverageFanInExpected(JsonSerializer.SerializeToElement(new
+        {
+            contractVersion = 3
+        }), "fixture");
+
+        Assert.False(CoverageFanInCompilerSymbols.IsEnabled(legacyVersion));
+        Assert.False(CoverageFanInCompilerSymbols.IsEnabled(missingVersion));
+        Assert.False(CoverageFanInCompilerSymbols.IsEnabled(missingProfile));
+        Assert.True(CoverageFanInCompilerSymbols.IsEnabled(Policy(useAsyncProfile: true)));
+    }
+
+    [Fact]
+    public void Retained_symbol_inventory_rejects_more_than_eight_complete_pairs()
+    {
+        var files = Enumerable.Range(0, 9)
+            .SelectMany(index => new[] { $"compiler-{index:D4}.dll", $"compiler-{index:D4}.pdb" })
+            .ToDictionary(static name => name, static _ => "sha", StringComparer.Ordinal);
+        var inventory = JsonSerializer.SerializeToElement(files);
+
+        var error = Assert.Throws<InvalidDataException>(() => CoverageFanInCompilerSymbols.RetainedFileNames(inventory));
+
+        Assert.Equal("Compiler symbol file inventory is incomplete or exceeds its bound.", error.Message);
+    }
+
     private static CoverageFanInExpected Policy(bool useAsyncProfile) => new(JsonSerializer.SerializeToElement(new
     {
         contractVersion = 3,

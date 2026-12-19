@@ -66,6 +66,21 @@ public sealed class CoverageAsyncOperandDecodingTests
         Assert.NotEqual(left, right);
     }
 
+    [Theory]
+    [InlineData(nameof(CallIntPointer), nameof(CallLongPointer))]
+    [InlineData(nameof(PinnedByte), nameof(PinnedShort))]
+    [InlineData(nameof(LoadByteArrayType), nameof(LoadShortArrayType))]
+    [InlineData(nameof(RefWritable), nameof(RefReadOnly))]
+    public void CompiledSignatureShapesCannotShareAnIdentity(string first, string second)
+    {
+        var left = ReadFixture(methodName: first);
+        var right = ReadFixture(methodName: second);
+
+        Assert.NotNull(left);
+        Assert.NotNull(right);
+        Assert.NotEqual(left, right);
+    }
+
     [Fact]
     public void ArrayIdentityUsesInvariantBoundsAndDistinguishesDifferentBounds()
     {
@@ -133,6 +148,30 @@ public sealed class CoverageAsyncOperandDecodingTests
     private static Type CallFirstGenericMethod() => TypeOf<int>();
 
     private static Type CallSecondGenericMethod() => TypeOf<decimal>();
+
+    private static unsafe int CallIntPointer(delegate*<int, int> function) => function(1);
+
+    private static unsafe long CallLongPointer(delegate*<long, long> function) => function(1L);
+
+    private static unsafe byte PinnedByte(byte[] values)
+    {
+        fixed (byte* pointer = values)
+            return *pointer;
+    }
+
+    private static unsafe short PinnedShort(short[] values)
+    {
+        fixed (short* pointer = values)
+            return *pointer;
+    }
+
+    private static Type LoadByteArrayType() => typeof(byte[]);
+
+    private static Type LoadShortArrayType() => typeof(short[]);
+
+    private static ref int RefWritable(ref int value) => ref value;
+
+    private static ref readonly int RefReadOnly(ref int value) => ref value;
 
     private static Type TypeOf<T>() => typeof(T);
 
