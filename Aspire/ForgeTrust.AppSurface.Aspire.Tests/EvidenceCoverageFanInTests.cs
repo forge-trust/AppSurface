@@ -1385,8 +1385,13 @@ public sealed class EvidenceCoverageFanInTests
         }
     }
 
-    [Fact]
-    public async Task VerifyAsync_rejects_duplicate_project_execution_even_when_project_and_report_counts_match()
+    [Theory]
+    [InlineData(null, "Primary solution project inventory is incomplete.")]
+    [InlineData("tests/Foo.Tests/Foo.Tests.csproj", "Primary solution project inventory differs.")]
+    [InlineData("tests/Other.Tests/Other.Tests.csproj", "Primary solution project inventory differs.")]
+    [InlineData("tests/bar.IntegrationTests/Bar.IntegrationTests.csproj", "Primary solution project inventory differs.")]
+    public async Task VerifyAsync_distinguishes_incomplete_project_rows_from_different_inventory(
+        string? secondTimingProject, string expectedMessage)
     {
         using var fixture = new FanInFixture();
         await fixture.WriteMinimalBundleAsync();
@@ -1394,19 +1399,31 @@ public sealed class EvidenceCoverageFanInTests
         var solution = XDocument.Load(fixture.Solution);
         solution.Root!.Add(new XElement("Project", new XAttribute("Path", secondProject)));
         await File.WriteAllTextAsync(fixture.Solution, solution.ToString());
-        await FanInFixture.MutateJsonAsync(Path.Combine(fixture.Primary, "timings.json"), timings =>
+        await FanInFixture.MutateJsonAsync(TestPathUtils.PathUnder(fixture.Primary, "timings.json"), timings =>
         {
             var projects = timings["projects"]!.AsArray();
-            projects.Add(projects[0]!.DeepClone());
+            if (secondTimingProject is not null)
+            {
+                var secondRow = projects[0]!.DeepClone();
+                secondRow["project"] = secondTimingProject;
+                projects.Add(secondRow);
+            }
             timings["artifacts"]!["coverageFiles"] = 2;
         });
         await fixture.RefreshManifestAndReceiptAsync(fixture.Primary, "timings.json");
         var request = fixture.Request;
-        request.ExpectedTestProjects.Add(secondProject);
+        // Timing paths must match ordinally even if the caller supplies a case-insensitive set.
+        request = request with
+        {
+            ExpectedTestProjects = new HashSet<string>(request.ExpectedTestProjects, StringComparer.OrdinalIgnoreCase)
+            {
+                secondProject,
+            },
+        };
 
         var exception = await Assert.ThrowsAsync<InvalidDataException>(() => EvidenceCoverageFanIn.VerifyAsync(request).AsTask());
 
-        Assert.Contains("Primary solution project inventory differs", exception.Message);
+        Assert.Equal(expectedMessage, exception.Message);
     }
 
     [Theory]

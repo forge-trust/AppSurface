@@ -20,7 +20,9 @@ internal sealed record PathPolicyRequest(string Repository, string? Base = null,
     string? EventName = null, string? Dotnet = null);
 
 /// <summary>Groups the repository-specific inputs needed to scan one materialized path-policy snapshot.</summary>
-/// <param name="Repository">Checkout containing the historical fixture baseline.</param>
+/// <param name="Repository">Checkout containing the snapshot and historical fixture baseline.</param>
+/// <param name="Commit">Exact commit represented by this snapshot.</param>
+/// <param name="CompatibilityRunnerRoot">Materialized head containing the compatibility runner and Docs overlay.</param>
 /// <param name="Root">Materialized root for this snapshot.</param>
 /// <param name="Paths">Repository-relative sources whose compiler contexts are requested.</param>
 /// <param name="RequiredPaths">Sources that must resolve to a compiler context before the scan can pass.</param>
@@ -30,6 +32,8 @@ internal sealed record PathPolicyRequest(string Repository, string? Base = null,
 /// <param name="LateSourceCandidates">Paths eligible for nearest-project discovery. Null uses all requested paths.</param>
 internal sealed record PathPolicyScanSnapshot(
     string Repository,
+    string Commit,
+    string CompatibilityRunnerRoot,
     string Root,
     IReadOnlyCollection<string> Paths,
     IReadOnlyCollection<string> RequiredPaths,
@@ -113,11 +117,12 @@ internal static partial class PathPolicyVerifier
         {
             // The SDK and its children must agree on absolute paths even when the OS temp
             // root has a symbolic-link ancestor, as it does on macOS.
-            var scratch = PhysicalDirectory(temporary);
+            var scratch = PathUtils.ResolvePhysicalDirectory(temporary);
             var headRoot = PathUtils.PathUnder(scratch, "head");
             var headArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "head-context")).FullName;
             ReportProgress("materializing head snapshots");
             await MaterializeSnapshotsAsync(repository, headTree, headRoot, scratch, cancellationToken);
+            var compatibilityRunnerRoot = PathUtils.PathUnder(headRoot, ReleaseConfiguration);
             if (partialTypes.Count > 0)
                 await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
@@ -125,6 +130,8 @@ internal static partial class PathPolicyVerifier
             var (head, expandedHeadPaths) = await ScanAsync(
                 snapshot: new PathPolicyScanSnapshot(
                     Repository: repository,
+                    Commit: headTree.Commit,
+                    CompatibilityRunnerRoot: compatibilityRunnerRoot,
                     Root: headRoot,
                     Paths: afterPaths,
                     RequiredPaths: requiredPaths,
@@ -154,6 +161,8 @@ internal static partial class PathPolicyVerifier
                 (before, _) = await ScanAsync(
                     snapshot: new PathPolicyScanSnapshot(
                         Repository: repository,
+                        Commit: baseTree.Commit,
+                        CompatibilityRunnerRoot: compatibilityRunnerRoot,
                         Root: baseRoot,
                         Paths: beforePaths,
                         RequiredPaths: [],
@@ -228,17 +237,6 @@ internal static partial class PathPolicyVerifier
         string.Concat(text.Take(1200).Select(character => char.IsControl(character) || character is '\u2028' or '\u2029' ? ' ' : character));
 
     private static bool IsSource(string path) => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
-
-    private static string PhysicalDirectory(DirectoryInfo directory)
-    {
-        // Windows link resolution cannot query the volume root itself.
-        if (directory.Parent is not { } parent)
-            return directory.FullName;
-
-        if (directory.ResolveLinkTarget(returnFinalTarget: true) is DirectoryInfo target)
-            return PhysicalDirectory(target);
-        return PathUtils.PathUnder(PhysicalDirectory(parent), directory.Name);
-    }
 
     private static async Task VerifyHeadAsync(string repository, string head, CancellationToken cancellationToken)
     {
@@ -460,24 +458,28 @@ internal static partial class PathPolicyVerifier
         var result = new List<Occurrence>();
         var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
         var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
-        var configBaseline = new PathPolicyConfigFixtureBaseline(
-            snapshot.Repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
+        var docsTargets = PathUtils.PathUnder(snapshot.CompatibilityRunnerRoot, "tests", "fixtures", "DocsPathPolicyReferences.targets");
+        var docsOverlayPath = File.Exists(docsTargets) ? docsTargets : null;
         foreach (var configuration in Configurations)
         {
             void ReportConfiguration(string message) => reportProgress($"{snapshot.Label} {configuration}: {message}");
 
             ReportConfiguration($"loading compiler inputs for {snapshot.Paths.Count} paths");
+            var configurationScratch = PathUtils.PathUnder(snapshot.Scratch, configuration);
+            var projectSettings = new PathPolicyProjectSettings(docsOverlayPath, compatibilityInputs: token =>
+                PathPolicyCompatibilityInputs.PrepareAsync(snapshot.Repository, snapshot.CompatibilityRunnerRoot,
+                    snapshot.Commit, configuration, configurationScratch, dotnet, token));
             var contexts = await PathPolicyCompilation.LoadAsync(
                 snapshotRoot: PathUtils.PathUnder(snapshot.Root, configuration),
                 sourcePaths: snapshot.Paths,
                 dotnet: dotnet,
-                scratch: PathUtils.PathUnder(snapshot.Scratch, configuration),
+                scratch: configurationScratch,
                 cancellationToken: cancellationToken,
                 options: new PathPolicyCompilationOptions(
                     ExpandOwners: snapshot.ExpandOwners,
                     LateSourceCandidates: snapshot.LateSourceCandidates,
                     Configuration: configuration,
-                    ConfigBaseline: configBaseline,
+                    ProjectSettings: projectSettings,
                     ReportProgress: ReportConfiguration));
             ReportConfiguration($"scanning {contexts.Count} compiler contexts");
             coveredPaths.UnionWith(contexts.Select(context => context.Path));

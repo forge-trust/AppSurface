@@ -8,6 +8,7 @@ using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Xml;
 using System.Xml.Linq;
 #if !EVIDENCE_COVERAGE_CORE
@@ -592,7 +593,7 @@ internal sealed record CoverageRunRequest(
 /// <summary>Checks the exact collector package version from source-bound MSBuild capability output.</summary>
 internal static class CoverageRunCollectorVersionPreflight
 {
-    private const string CollectorPackageId = "coverlet.collector";
+    private const string CollectorPackageId = QualifiedCoverageCollectorPolicy.PackageId;
 
     /// <summary>Returns true only when the evaluated direct collector version equals the required version.</summary>
     internal static bool HasExactVersion(string capabilityJson, string? framework, string requiredVersion)
@@ -2378,7 +2379,7 @@ internal sealed class CoverageRunWorkflow
                     break;
                 }
 
-                state.Status = "running";
+                state.Status = CoverageRunProjectExecutionStatus.Running;
                 terminalFailure = await CompleteProjectAsync(
                     state,
                     RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, supervisor, console, cancellationToken),
@@ -2396,7 +2397,7 @@ internal sealed class CoverageRunWorkflow
                 break;
             }
 
-            state.Status = "running";
+            state.Status = CoverageRunProjectExecutionStatus.Running;
             active.Add((state, RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, supervisor, console, cancellationToken)));
         }
 
@@ -2440,17 +2441,17 @@ internal sealed class CoverageRunWorkflow
         try
         {
             state.Result = await task;
-            state.Status = "completed";
+            state.Status = CoverageRunProjectExecutionStatus.Completed;
         }
         catch (OperationCanceledException ex)
         {
             // Preserve cancellation as the terminal outcome after active projects have drained.
-            state.Status = "terminated";
+            state.Status = CoverageRunProjectExecutionStatus.Terminated;
             terminalFailure ??= ExceptionDispatchInfo.Capture(ex);
         }
         catch (Exception ex)
         {
-            state.Status = "terminated";
+            state.Status = CoverageRunProjectExecutionStatus.Terminated;
             terminalFailure ??= ExceptionDispatchInfo.Capture(ex);
         }
 
@@ -2951,9 +2952,9 @@ internal sealed class CoverageRunWorkflow
 
     private static void MarkPendingProjectsSkipped(IEnumerable<CoverageRunProjectExecutionState> executionStates)
     {
-        foreach (var state in executionStates.Where(state => string.Equals(state.Status, "pending", StringComparison.Ordinal)))
+        foreach (var state in executionStates.Where(state => state.Status == CoverageRunProjectExecutionStatus.Pending))
         {
-            state.Status = "skipped-after-terminal";
+            state.Status = CoverageRunProjectExecutionStatus.SkippedAfterTerminal;
         }
     }
 
@@ -3708,9 +3709,9 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
     public CoverageRunScheduleEntry Entry { get; } = entry;
 
     /// <summary>
-    /// Gets or sets the stable execution status: pending, running, completed, terminated, or skipped-after-terminal.
+    /// Gets or sets the execution status retained in the project timings.
     /// </summary>
-    public string Status { get; set; } = "pending";
+    public CoverageRunProjectExecutionStatus Status { get; set; } = CoverageRunProjectExecutionStatus.Pending;
 
     /// <summary>
     /// Gets or sets the completed project result, when execution reached normalization.
@@ -3728,6 +3729,27 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
 
     /// <summary>Gets or sets the bounded Sequence.xml inspection result.</summary>
     public CoverageRunHangDiagnosticsReader.InspectionResult? HangDiagnostics { get; set; }
+}
+
+/// <summary>Project execution statuses and their stable names in <c>timings.json</c>.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<CoverageRunProjectExecutionStatus>))]
+internal enum CoverageRunProjectExecutionStatus
+{
+    /// <summary>The project is scheduled and has yet to start.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.Pending)]
+    Pending,
+    /// <summary>The project command has started.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.Running)]
+    Running,
+    /// <summary>The project command returned a result, including nonzero exits.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.Completed)]
+    Completed,
+    /// <summary>The project ended without a completed result.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.Terminated)]
+    Terminated,
+    /// <summary>The project was still pending when the run stopped after a terminal failure.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.SkippedAfterTerminal)]
+    SkippedAfterTerminal
 }
 
 /// <summary>

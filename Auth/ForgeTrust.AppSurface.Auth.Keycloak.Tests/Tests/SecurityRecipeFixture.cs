@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Auth.Keycloak;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests.Tests;
 
@@ -39,7 +40,7 @@ internal sealed class SecurityRecipeFixture : IDisposable
 
     internal static SecurityRecipeFixture Create(bool complete = false)
     {
-        var root = Path.Combine(KeycloakSecurity.PrivateTemporaryRoot(), "keycloak-security-fixture-" + Guid.NewGuid().ToString("N"));
+        var root = TestPathUtils.PathUnder(KeycloakSecurity.PrivateTemporaryRoot(), "keycloak-security-fixture-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
         {
@@ -75,7 +76,7 @@ internal sealed class SecurityRecipeFixture : IDisposable
             if (extra is not null)
                 foreach (var item in extra.Paths) bytesById.Add(item.Key, File.ReadAllBytes(item.Value));
             var materialPaths = bytesById.ToImmutableDictionary(
-                item => item.Key, item => Path.Combine(root, item.Key), StringComparer.Ordinal);
+                item => item.Key, item => TestPathUtils.PathUnder(root, item.Key), StringComparer.Ordinal);
             foreach (var item in bytesById) File.WriteAllBytes(materialPaths[item.Key], item.Value);
 
             var remoteUri = "https://snapshot.example.test/path/";
@@ -158,7 +159,7 @@ internal sealed class SecurityRecipeFixture : IDisposable
                 [Convert.ToHexString(signed.SigningPair.PublicKey.GetFingerprint())], ["RSA/SHA512"], [], [Hex(signed.ReleaseBytes)]);
             var bindings = KeycloakCaptureInputs.Create(KeycloakSecurity.Hash(KeycloakCanonicalJson.Write(recipe)),
                 materials.Select(x => new KeycloakLocalInputBinding(x.Id, materialPaths[x.Id], x.Sha256, x.MaxBytes)));
-            return new(root, recipe, policy, bindings, new(final.ManifestDigest, final.ConfigDigest, "linux/amd64", [final.DiffId]), materialPaths, Path.Combine(root, "final-archive"));
+            return new(root, recipe, policy, bindings, new(final.ManifestDigest, final.ConfigDigest, "linux/amd64", [final.DiffId]), materialPaths, TestPathUtils.PathUnder(root, "final-archive"));
         }
         catch { try { Directory.Delete(root, true); } catch { } throw; }
     }

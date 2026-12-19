@@ -13,6 +13,14 @@ public class PathUtilsTests : IDisposable
     }
 
     [Fact]
+    public void ResolvePhysicalDirectory_PreservesAFileSystemRoot()
+    {
+        var root = new DirectoryInfo(Path.GetPathRoot(_testRoot)!);
+
+        Assert.Equal(root.FullName, PathUtils.ResolvePhysicalDirectory(root));
+    }
+
+    [Fact]
     public void FindRepositoryRoot_ShouldFindRootWithGitFolder()
     {
         // Arrange

@@ -1,0 +1,12 @@
+<Project>
+  <!-- The packed smoke tests supply AppSurfacePackageVersion and keep the package graph.
+       Path policy analyzes these same sources against the Docs project in each Git snapshot. -->
+  <PropertyGroup>
+    <_DocsPathPolicySource Condition="'$(MSBuildProjectName)' == 'DocsConceptConsumer'">../../../Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj</_DocsPathPolicySource>
+    <_DocsPathPolicySource Condition="'$(MSBuildProjectName)' == 'DocsNativeDirect' or '$(MSBuildProjectName)' == 'DocsNativeBridge'">../../../../Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj</_DocsPathPolicySource>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_DocsPathPolicySource)' != '' and '$(AppSurfacePackageVersion)' == ''">
+    <PackageReference Remove="ForgeTrust.AppSurface.Docs" />
+    <ProjectReference Include="$(_DocsPathPolicySource)" />
+  </ItemGroup>
+</Project>

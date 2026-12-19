@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Evidence.Aspire;
 
@@ -191,9 +192,7 @@ public static partial class EvidenceCoverageFanIn
             var root = Path.GetFullPath(r.RepositoryRoot);
             var solution = Path.Combine(root, "ForgeTrust.AppSurface.slnx");
             if (!File.Exists(solution)) throw new ArgumentException("The repository solution inventory is unavailable.");
-            var actual = XDocument.Load(solution).Descendants("Project").Select(x => x.Attribute("Path")?.Value)
-                .Where(x => !string.IsNullOrWhiteSpace(x) && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-                .Select(x => x!.Replace('\\', '/')).ToHashSet(StringComparer.Ordinal);
+            var actual = CoverageSolutionTestProjects.Read(solution).ToHashSet(StringComparer.Ordinal);
             if (!actual.SetEquals(r.ExpectedTestProjects)) throw new ArgumentException("The trusted solution test-project inventory differs from the actual .slnx inventory.");
         }
     }
