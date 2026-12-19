@@ -1957,44 +1957,50 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             var notApplicable = Metric("notApplicable", "no-reported-patch-points", addedLines, 0, 0, null);
             var measuredLine = Reported(100, 99, 99m);
             var measuredBranch = Reported(100, 90, 90m);
-            var lineBelow = Reported(100, 94, 94m);
-            var branchBelow = Reported(100, 80, 80m);
             var repeatingRatioLine = Reported(21, 20, 95.2381m);
-            var primaryLine = scenario switch
+            var thresholdBranch = Reported(200, 169, 84.5m);
+            var valid = new V3PatchMetrics(measuredLine, measuredBranch, measuredLine, measuredBranch);
+            var (primaryLine, primaryBranch, composedLine, composedBranch) = scenario switch
             {
-                "both-not-applicable" => notApplicable,
-                "invalid-primary-not-applicable" => Metric("notApplicable", "no-reported-patch-points", addedLines, 0, 1, null),
-                "primary-below-threshold" => Reported(100, 90, 90m),
-                "invalid-primary-metric" => Reported(100, 98, 99m),
-                "repeating-ratio" => repeatingRatioLine,
-                "negative-changed-lines" => Metric("measured", "reported-points", -1, 100, 99, 99m),
-                "negative-covered-lines" => Reported(100, -1, 99m),
-                _ => measuredLine,
-            };
-            var primaryBranch = scenario switch
-            {
-                "both-not-applicable" or "mixed" => notApplicable,
-                "primary-below-threshold" => branchBelow,
-                "exact-thresholds" => Reported(200, 169, 84.5m),
-                _ => measuredBranch,
-            };
-            var composedLine = scenario switch
-            {
-                "both-not-applicable" => notApplicable,
-                "invalid-composed-not-applicable" => Metric("notApplicable", "no-reported-patch-points", addedLines, 0, 1, null),
-                "below-threshold" => lineBelow,
-                "false-not-applicable-measured" => Metric("notApplicable", "no-reported-patch-points", addedLines, 1, 1, 100m),
-                "unverified" => Metric("unverified", "verification-failed", addedLines, 0, 0, null),
-                "exact-thresholds" => Reported(200, 189, 94.5m),
-                "repeating-ratio" => repeatingRatioLine,
-                "invalid-composed-metric" => Reported(100, 98, 99m),
-                _ => measuredLine,
-            };
-            var composedBranch = scenario switch
-            {
-                "both-not-applicable" => notApplicable,
-                "exact-thresholds" => Reported(200, 169, 84.5m),
-                _ => measuredBranch,
+                "both-not-applicable" => new(notApplicable, notApplicable, notApplicable, notApplicable),
+                "mixed" => valid with { PrimaryBranch = notApplicable },
+                "invalid-primary-not-applicable" => valid with
+                {
+                    PrimaryLine = Metric("notApplicable", "no-reported-patch-points", addedLines, 0, 1, null),
+                },
+                "primary-below-threshold" => valid with
+                {
+                    PrimaryLine = Reported(100, 90, 90m),
+                    PrimaryBranch = Reported(100, 80, 80m),
+                },
+                "invalid-primary-metric" => valid with { PrimaryLine = Reported(100, 98, 99m) },
+                "negative-changed-lines" => valid with
+                {
+                    PrimaryLine = Metric("measured", "reported-points", -1, 100, 99, 99m),
+                },
+                "negative-covered-lines" => valid with { PrimaryLine = Reported(100, -1, 99m) },
+                "invalid-composed-not-applicable" => valid with
+                {
+                    ComposedLine = Metric("notApplicable", "no-reported-patch-points", addedLines, 0, 1, null),
+                },
+                "below-threshold" => valid with { ComposedLine = Reported(100, 94, 94m) },
+                "false-not-applicable-measured" => valid with
+                {
+                    ComposedLine = Metric("notApplicable", "no-reported-patch-points", addedLines, 1, 1, 100m),
+                },
+                "unverified" => valid with
+                {
+                    ComposedLine = Metric("unverified", "verification-failed", addedLines, 0, 0, null),
+                },
+                "exact-thresholds" => valid with
+                {
+                    PrimaryBranch = thresholdBranch,
+                    ComposedLine = Reported(200, 189, 94.5m),
+                    ComposedBranch = thresholdBranch,
+                },
+                "repeating-ratio" => valid with { PrimaryLine = repeatingRatioLine, ComposedLine = repeatingRatioLine },
+                "invalid-composed-metric" => valid with { ComposedLine = Reported(100, 98, 99m) },
+                _ => valid,
             };
             var primary = new { line = primaryLine, branch = primaryBranch };
             var composedMetrics = new { line = composedLine, branch = composedBranch };
@@ -2152,6 +2158,9 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             if (tamperedPath is not null)
                 await File.AppendAllTextAsync(tamperedPath, " ");
         }
+
+        /// <summary>Holds the primary and composed claims before the fixture hashes and publishes them.</summary>
+        private sealed record V3PatchMetrics(object PrimaryLine, object PrimaryBranch, object ComposedLine, object ComposedBranch);
 
         private static string Hash(byte[] bytes) =>
             Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));

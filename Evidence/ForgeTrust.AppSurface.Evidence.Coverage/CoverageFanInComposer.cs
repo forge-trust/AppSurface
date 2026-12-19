@@ -15,7 +15,6 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 internal static class CoverageFanInComposer
 {
     private const string InvalidCoverageDataMessage = "Coverage report data is invalid.";
-    private const string InvalidCoveragePathMessage = "Coverage path is invalid.";
     private const string OutputVersion = "appsurface-verified-fanin-v1";
 
     private static readonly Regex BranchCoveragePattern = new(
@@ -45,7 +44,7 @@ internal static class CoverageFanInComposer
                 throw InvalidCoverageData();
             }
 
-            var portableRoot = ParseSourceRoot(sourceRoot);
+            var portableRoot = CoverageSourcePath.ParseRoot(sourceRoot);
             var classOccurrences = new Dictionary<ClassBaseIdentity, int>();
             long documentClassLineCount = 0;
 
@@ -123,7 +122,7 @@ internal static class CoverageFanInComposer
     internal static XDocument NormalizePaths(XDocument document, string sourceRoot)
     {
         ArgumentNullException.ThrowIfNull(document);
-        var portableRoot = ParseSourceRoot(sourceRoot);
+        var portableRoot = CoverageSourcePath.ParseRoot(sourceRoot);
         var changes = new List<(XAttribute Attribute, string RelativePath)>();
 
         foreach (var sourceClass in GetClasses(document))
@@ -131,7 +130,7 @@ internal static class CoverageFanInComposer
             var filename = sourceClass.Attribute("filename");
             if (filename is null)
             {
-                throw InvalidCoveragePath();
+                throw CoverageSourcePath.InvalidCoveragePath();
             }
 
             changes.Add((filename, ResolveFilename(document, filename.Value, portableRoot)));
@@ -349,171 +348,33 @@ internal static class CoverageFanInComposer
             .SelectMany(classes => classes.Elements("class"));
     }
 
-    /// <summary>Resolves an absolute compiler document against the producer's recorded source root.</summary>
-    internal static string GetRepositoryRelativePath(string path, string sourceRoot)
-    {
-        if (GetRootKind(path.Replace('\\', '/')) == RootKind.Relative) throw InvalidCoveragePath();
-        var relative = NormalizeFilename(path, ParseSourceRoot(sourceRoot));
-        return relative.Length > 0 ? relative : throw InvalidCoveragePath();
-    }
-
-    internal static void ValidateRepositoryRoot(string sourceRoot) => _ = ParseSourceRoot(sourceRoot);
-
-    private static PortableRoot ParseSourceRoot(string sourceRoot)
-    {
-        if (string.IsNullOrEmpty(sourceRoot) || sourceRoot.Contains('\0'))
-        {
-            throw InvalidCoveragePath();
-        }
-
-        var normalized = sourceRoot.Replace('\\', '/');
-        var kind = GetRootKind(normalized);
-        var canonical = NormalizeAbsolutePath(normalized, kind, allowTrailingSeparator: true);
-        var prefix = canonical.EndsWith('/') ? canonical : canonical + "/";
-        return new PortableRoot(prefix, kind);
-    }
-
     /// <summary>Resolves a Cobertura filename through its declared source bases and the trusted repository root.</summary>
     /// <remarks>Collector filenames can be relative to a filesystem root rather than the repository.
     /// Every accepted interpretation must identify one repository-relative file; no host filesystem probing is used.</remarks>
-    private static string ResolveFilename(XDocument document, string filename, PortableRoot sourceRoot)
+    private static string ResolveFilename(XDocument document, string filename, CoverageSourcePath.Root sourceRoot)
     {
-        if (GetRootKind(filename.Replace('\\', '/')) != RootKind.Relative)
-            return NormalizeFilename(filename, sourceRoot);
+        if (CoverageSourcePath.IsAbsolute(filename))
+            return sourceRoot.NormalizeFilename(filename);
         var sources = document.Root?.Element("sources")?.Elements("source").Select(x => x.Value).ToArray() ?? [];
-        if (sources.Length == 0) return NormalizeFilename(filename, sourceRoot);
+        if (sources.Length == 0) return sourceRoot.NormalizeFilename(filename);
         var matches = new HashSet<string>(StringComparer.Ordinal);
         foreach (var source in sources)
         {
             var spelling = source.Replace('\\', '/');
-            var basis = GetRootKind(spelling) == RootKind.Relative
+            var basis = !CoverageSourcePath.IsAbsolute(spelling)
                 ? sourceRoot.Prefix + spelling.TrimEnd('/') : spelling.TrimEnd('/');
-            try { matches.Add(NormalizeFilename(basis + "/" + filename.Replace('\\', '/'), sourceRoot)); }
+            try { matches.Add(sourceRoot.NormalizeFilename(basis + "/" + filename.Replace('\\', '/'))); }
             catch (InvalidDataException) { /* A source base outside this repository cannot resolve this point. */ }
         }
-        if (matches.Count != 1) throw InvalidCoveragePath();
+        if (matches.Count != 1) throw CoverageSourcePath.InvalidCoveragePath();
         return matches.Single();
     }
 
-
-    private static string NormalizeFilename(string filename, PortableRoot sourceRoot)
-    {
-        if (string.IsNullOrEmpty(filename) || filename.Contains('\0'))
-        {
-            throw InvalidCoveragePath();
-        }
-
-        var normalized = filename.Replace('\\', '/');
-        var kind = GetRootKind(normalized);
-        string relative;
-        if (kind == RootKind.Relative)
-        {
-            relative = normalized;
-        }
-        else
-        {
-            var absolutePath = NormalizeAbsolutePath(normalized, kind);
-            if (kind != sourceRoot.Kind || !absolutePath.StartsWith(sourceRoot.Prefix, StringComparison.Ordinal))
-            {
-                throw InvalidCoveragePath();
-            }
-
-            relative = absolutePath[sourceRoot.Prefix.Length..];
-        }
-
-        var segments = ParseSegments(relative);
-        return string.Join('/', segments);
-    }
-
-    /// <summary>Normalizes a slash-separated absolute path. Only repository roots may have one optional trailing separator.</summary>
-    private static string NormalizeAbsolutePath(string path, RootKind kind, bool allowTrailingSeparator = false)
-    {
-        var prefixLength = kind switch
-        {
-            RootKind.Posix => 1,
-            RootKind.Drive => 3,
-            RootKind.Unc => 2,
-            _ => throw InvalidCoveragePath(),
-        };
-        var remainder = path[prefixLength..];
-        if (allowTrailingSeparator && remainder.EndsWith('/'))
-        {
-            remainder = remainder[..^1];
-        }
-
-        var segments = ParseSegments(remainder);
-        if (kind == RootKind.Unc && segments.Length < 2)
-        {
-            throw InvalidCoveragePath();
-        }
-
-        return kind switch
-        {
-            RootKind.Posix => "/" + string.Join('/', segments),
-            RootKind.Drive => path[..3] + string.Join('/', segments),
-            RootKind.Unc => "//" + string.Join('/', segments),
-            _ => throw InvalidCoveragePath(),
-        };
-    }
-
-    private static string[] ParseSegments(string path)
-    {
-        if (path.Length == 0)
-        {
-            return [];
-        }
-
-        var segments = path.Split('/');
-        if (segments.Any(segment =>
-                segment.Length == 0
-                || segment is "." or ".."
-                || segment.Contains(':')))
-        {
-            throw InvalidCoveragePath();
-        }
-
-        return segments;
-    }
-
-    private static RootKind GetRootKind(string path)
-    {
-        if (path.StartsWith("//", StringComparison.Ordinal))
-        {
-            return RootKind.Unc;
-        }
-
-        if (path.Length >= 3 && IsAsciiLetter(path[0]) && path[1] == ':' && path[2] == '/')
-        {
-            return RootKind.Drive;
-        }
-
-        return path.StartsWith('/') ? RootKind.Posix : RootKind.Relative;
-    }
-
-    private static bool IsAsciiLetter(char value)
-    {
-        return value is >= 'A' and <= 'Z' or >= 'a' and <= 'z';
-    }
 
     private static InvalidDataException InvalidCoverageData()
     {
         return new InvalidDataException(InvalidCoverageDataMessage);
     }
-
-    private static InvalidDataException InvalidCoveragePath()
-    {
-        return new InvalidDataException(InvalidCoveragePathMessage);
-    }
-
-    private enum RootKind
-    {
-        Relative,
-        Posix,
-        Drive,
-        Unc,
-    }
-
-    private readonly record struct PortableRoot(string Prefix, RootKind Kind);
 
     private readonly record struct ClassBaseIdentity(string Package, string Class, string Filename);
 

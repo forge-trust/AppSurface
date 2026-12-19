@@ -6,11 +6,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Aspire.Hosting;
-using Aspire.Hosting.ApplicationModel;
-using Aspire.Hosting.Eventing;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
@@ -120,16 +117,7 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
             throw new InvalidOperationException("Unexpected synthetic Docker command.");
         });
 
-        var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = ["--environment", "Testing"],
-            DisableDashboard = true
-        });
-        builder.Configuration["ASPIRE_ALLOW_UNSECURED_TRANSPORT"] = "true";
-        builder.Configuration["DcpPublisher:CliPath"] = TestPathUtils.PathUnder(physicalRoot, "unused-dcp");
-        builder.Configuration["DcpPublisher:DashboardPath"] = TestPathUtils.PathUnder(physicalRoot, "unused-dashboard");
-        builder.Services.RemoveAll<IHostedService>();
-        builder.Services.AddSingleton<IHostedService, PublishAfterResourcesCreatedHostedService>();
+        var builder = SyntheticAspireHostFixture.CreateBuilder(physicalRoot);
         builder.Services.AddSingleton<IHostLifetime, RuntimeLifetime>();
 
         var username = builder.AddParameter("test-user", () => "test-user");
@@ -315,12 +303,4 @@ public sealed class AppSurfaceKeycloakSupervisedRuntimeTests
     }
 
     private static string ValueAfter(string[] arguments, string flag) => arguments[Array.IndexOf(arguments, flag) + 1];
-
-    private sealed class PublishAfterResourcesCreatedHostedService(IServiceProvider services) : IHostedService
-    {
-        public Task StartAsync(CancellationToken cancellationToken) => services.GetRequiredService<IDistributedApplicationEventing>()
-            .PublishAsync(new AfterResourcesCreatedEvent(services, services.GetRequiredService<DistributedApplicationModel>()), cancellationToken);
-
-        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-    }
 }

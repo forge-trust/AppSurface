@@ -11,10 +11,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
-using Aspire.Hosting.Eventing;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
@@ -417,16 +415,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
             var dockerFixture = new SyntheticDockerFixture(scenario, fixtureLifetime, keycloakPort, tlsListener);
             var docker = dockerFixture.Docker;
 
-            var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-            {
-                Args = ["--environment", "Testing"],
-                DisableDashboard = true
-            });
-            builder.Configuration["ASPIRE_ALLOW_UNSECURED_TRANSPORT"] = "true";
-            builder.Configuration["DcpPublisher:CliPath"] = TestPathUtils.PathUnder(physicalRoot, "unused-dcp");
-            builder.Configuration["DcpPublisher:DashboardPath"] = TestPathUtils.PathUnder(physicalRoot, "unused-dashboard");
-            builder.Services.RemoveAll<IHostedService>();
-            builder.Services.AddSingleton<IHostedService, PublishAfterResourcesCreatedHostedService>();
+            var builder = SyntheticAspireHostFixture.CreateBuilder(physicalRoot);
             var heldHost = scenario.HoldHostStopSynchronously is { } synchronous ? new HeldHostStop(synchronous) : null;
             var runtimeLifetime = new RuntimeLifetime(scenario.HostStopFailure);
             builder.Services.AddSingleton<IHostLifetime>(_ => heldHost is null ? runtimeLifetime : heldHost);
@@ -1484,13 +1473,5 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         public Task StopAsync(CancellationToken cancellationToken) => failStop
             ? Task.FromException(new IOException("Fixture host stop failed.")) : Task.CompletedTask;
         public void Dispose() => _disposed.TrySetResult();
-    }
-
-    private sealed class PublishAfterResourcesCreatedHostedService(IServiceProvider services) : IHostedService
-    {
-        public Task StartAsync(CancellationToken cancellationToken) => services.GetRequiredService<IDistributedApplicationEventing>()
-            .PublishAsync(new AfterResourcesCreatedEvent(services, services.GetRequiredService<DistributedApplicationModel>()), cancellationToken);
-
-        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 }

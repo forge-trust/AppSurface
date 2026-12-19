@@ -152,21 +152,18 @@ internal sealed class PathPolicyCompatibilityInputs
             PathPolicyFixturePackages.ConfigHistorical => ("previous", _previousVersion),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
-        List<string> arguments =
+        var packagesPath = PathUtils.PathUnder(_root, feed + "-restored");
+        // The compatibility runner generates a fresh lock for rebuilt package contents.
+        var lockPath = PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json");
+        return
         [
-            "-p:RestoreConfigFile=" + RestoreConfigPath(_root, feed),
-            "-p:RestorePackagesPath=" + PathUtils.PathUnder(_root, feed + "-restored"),
-            // The compatibility runner generates a fresh lock for rebuilt package contents.
-            "-p:NuGetLockFilePath=" + PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json"),
-            "-p:RestoreLockedMode=false",
+            .. PathPolicyRestoreConfig.CreateFixtureArguments(RestoreConfigPath(_root, feed), packagesPath, lockPath),
             "-p:RestoreSources=",
             "-p:RestoreAdditionalProjectSources=",
             "-p:RestoreFallbackFolders=",
             "-p:RestoreAdditionalProjectFallbackFolders=",
+            .. ConfigCompatibilityPackageInventory.GetRestoreVersionArguments(family, version, _candidateVersionProperties.Values),
         ];
-        arguments.AddRange(ConfigCompatibilityPackageInventory.GetRestoreVersionArguments(family, version,
-            _candidateVersionProperties.Values));
-        return arguments;
     }
 
     private static string RestoreConfigPath(string root, string family) =>

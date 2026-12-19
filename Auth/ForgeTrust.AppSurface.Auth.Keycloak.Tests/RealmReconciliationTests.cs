@@ -329,7 +329,7 @@ public sealed class RealmReconciliationTests
             PostLogoutRedirectUris = ["https://app.example/signed-out"]
         };
 
-        Assert.True(RealmReconciler.TrySerializeDeclaration(desired, out _));
+        Assert.True(RealmReconcileDeclaration.TrySerializeDeclaration(desired, out _));
     }
 
     [Fact]
@@ -381,7 +381,7 @@ public sealed class RealmReconciliationTests
             Mappers = [new RealmReconcileMapper("friendly name", "department", "unused", "department", "department")]
         };
 
-        Assert.False(RealmReconciler.TrySerializeDeclaration(desired, out _));
+        Assert.False(RealmReconcileDeclaration.TrySerializeDeclaration(desired, out _));
     }
 
     [Theory]
@@ -394,7 +394,7 @@ public sealed class RealmReconciliationTests
             ? Desired() with { WebOrigins = [origin] }
             : Desired() with { ApprovedHttpsOrigins = [origin] };
 
-        Assert.False(RealmReconciler.TrySerializeDeclaration(desired, out _));
+        Assert.False(RealmReconcileDeclaration.TrySerializeDeclaration(desired, out _));
     }
 
     [Theory]
@@ -2948,7 +2948,7 @@ public sealed class RealmReconciliationTests
     {
         var desired = Desired() with { Mappers = [new RealmReconcileMapper(name, "department", "sales")] };
 
-        Assert.False(RealmReconciler.TrySerializeDeclaration(desired, out var utf8Json));
+        Assert.False(RealmReconcileDeclaration.TrySerializeDeclaration(desired, out var utf8Json));
         Assert.True(utf8Json.IsEmpty);
     }
 

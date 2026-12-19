@@ -189,7 +189,8 @@ public sealed class KeycloakWorkerContractsTests
         Assert.Throws<InvalidDataException>(() => (captureBindings with { ClientSecret = "private" }).SelectClientSource(true));
         Assert.Throws<InvalidDataException>(() => (bindings with
         {
-            ClientCredentialReference = reference, ClientCredentialReferenceFile = "/private/reference.json"
+            ClientCredentialReference = reference,
+            ClientCredentialReferenceFile = "/private/reference.json"
         }).SelectClientSource(true));
     }
 

@@ -598,6 +598,78 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.assertIn({"name": "stop-under30:" + case["scenario"], "passed": True}, receipt["assertions"])
         self.assertFalse(simulation.marker.exists())
 
+    def assert_unusable_host_result_fails(self, result_text, assertion):
+        simulation = ReplaySimulation(self, HostScenario(), WorkerScenario(),
+                                      BrowserScenario(reaches_browser=True, exit_code=0),
+                                      StopInventoryScenario(container_state=STOPPED_STATE), None)
+        exit_host = simulation._exit_host
+
+        def exit_with_unusable_result(stopped_observed):
+            exit_host(stopped_observed)
+            simulation.host.returncode = 0
+            if result_text is None:
+                simulation.result_path.unlink()
+            else:
+                simulation.result_path.write_text(result_text)
+
+        with patch.object(simulation, "_exit_host", side_effect=exit_with_unusable_result), \
+                patch.object(self.replay.urllib.request, "urlopen",
+                             return_value=io.StringIO('{"authenticated":false}')):
+            _, receipt = self.run_simulation(simulation)
+
+        self.assertIs(receipt["passed"], False)
+        self.assertEqual(f"AssertionError: {assertion}", receipt["fault"])
+        self.assertIn({"name": "host-exit:success-0", "passed": True}, receipt["assertions"])
+        self.assertIn({"name": assertion, "passed": False}, receipt["assertions"])
+        self.assertEqual([], receipt["cases"])
+        shutdown, = receipt["driverFailureShutdown"]
+        self.assertEqual(0, shutdown["exit"])
+        self.assertIsNone(shutdown["result"])
+        self.assertEqual(simulation.volume_identity, shutdown["preclean"]["volumeIdentity"])
+        self.assertTrue(shutdown["preclean"]["leaseHeld"])
+        self.assertEqual([simulation.release_path], simulation.preclean_publications)
+        simulation.host.terminate.assert_not_called()
+
+    def test_success_exit_without_host_result_fails_and_retains_the_stop_observation(self):
+        self.assert_unusable_host_result_fails(None, "host-result-present:success-0")
+
+    def test_success_exit_with_null_host_result_fails_and_retains_the_stop_observation(self):
+        self.assert_unusable_host_result_fails("null", "host-result-object:success-0")
+
+    def write_fixture_host_trace(self, case):
+        host = self.apphost.parent
+        (case / "host.trace").write_text(
+            f"Property APP_CONTEXT_BASE_DIRECTORY = {host}\n"
+            f"Property PROBING_DIRECTORIES = {host}\n"
+            f"Property TRUSTED_PLATFORM_ASSEMBLIES = {self.apphost}\n"
+            f"Launch host: {self.root / 'sdk/dotnet'}, app: {self.apphost}, argc: 3\n"
+        )
+
+    def test_preflight_rejection_uses_its_own_receipt_before_the_supervised_lifecycle(self):
+        scenario = "skoolit-google-id-only"
+        profile = replace(self.replay.ACCEPTANCE_PROFILES["skoolit"], scenarios=(scenario,))
+        simulation = ReplaySimulation(self, HostScenario(), WorkerScenario(), BrowserScenario(),
+                                      StopInventoryScenario(), "skoolit")
+
+        def reject_before_build(args, _kwargs):
+            case = Path(args[2])
+            self.assertEqual(scenario, args[3])
+            (case / "registration-rejection.json").write_text(json.dumps({"Code": "ASKEYC027"}))
+            self.write_fixture_host_trace(case)
+            return Mock(returncode=44, **{"poll.return_value": 44})
+
+        with patch.dict(self.replay.ACCEPTANCE_PROFILES, {"skoolit": profile}), \
+                patch.object(simulation, "_launch_host", side_effect=reject_before_build):
+            _, receipt = self.run_simulation(simulation, expected_exit=0)
+
+        self.assertIs(receipt["passed"], True)
+        case, = receipt["cases"]
+        self.assertEqual(44, case["exit"])
+        self.assertIsNone(case["result"])
+        self.assertIsNone(case["preclean"])
+        self.assertIn({"name": "pregraph-binding-or-issuer-rejection", "passed": True}, receipt["assertions"])
+        self.assertIn({"name": "pregraph-no-preclean-needed", "passed": True}, receipt["assertions"])
+
     def test_live_reader_waits_for_published_registration(self):
         simulation, receipt = self.run_replay(
             host=HostScenario(malformed_result=True, publish_registration_after_wait=True))
@@ -640,13 +712,7 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
                 (case / "host-result.json").write_text(json.dumps({
                     "Code": "ASKEYC028", "ActiveRetained": False, "StopSeconds": 0,
                 }))
-                host = self.apphost.parent
-                (case / "host.trace").write_text(
-                    f"Property APP_CONTEXT_BASE_DIRECTORY = {host}\n"
-                    f"Property PROBING_DIRECTORIES = {host}\n"
-                    f"Property TRUSTED_PLATFORM_ASSEMBLIES = {self.apphost}\n"
-                    f"Launch host: {self.root / 'sdk/dotnet'}, app: {self.apphost}, argc: 3\n"
-                )
+                self.write_fixture_host_trace(case)
                 code = 1
             return Mock(returncode=code, **{"poll.return_value": code, "wait.return_value": code})
 

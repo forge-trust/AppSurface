@@ -1292,7 +1292,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var jobs = _buildWorkflow["jobs"].AsMapping();
         var job = jobs["path-policy"].AsMapping();
         Assert.Equal("${{ github.event_name == 'pull_request' }}", job["if"].AsScalar());
-        Assert.Equal("30", job["timeout-minutes"].AsScalar());
+        Assert.Equal("90", job["timeout-minutes"].AsScalar());
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("needs")));
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var permissions = job["permissions"].AsMapping();

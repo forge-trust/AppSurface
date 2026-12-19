@@ -61,6 +61,51 @@ def stage_frozen_fixtures(source, destination):
                 output.write(data)
 
 
+def verify_successful_capture(outcome, work, fixture, scenario, check):
+    """Require the pinned recipe identity, worker closure, and committed capture from a success."""
+    check('public-captured', outcome['status'] == 'captured'
+          and outcome['platform'] == 'linux/amd64' and outcome['mode'] == 'Security')
+    expected_identity = json.loads((fixture / 'expectation.json').read_text())
+    check('canonical-identities', outcome['recipeDigest'] == expected_identity['recipeDigest']
+          and outcome['policyDigest'] == expected_identity['policyDigest'])
+    names = [assembly['name'] for assembly in outcome['assemblies']]
+    check('dependencies-loaded', all(name in names for name in (PURE_ASSEMBLY, 'BouncyCastle.Cryptography', 'ZstdSharp')))
+    check('snapshot-after-dispose', outcome['snapshotRetainedAfterDispose']
+          and (work / 'snapshot' / 'snapshot.json').exists())
+    if scenario == 'valid':
+        check('independent-copy', outcome['independentCopy'])
+    if scenario == 'repeat':
+        check('path-independent-repeat', outcome['planDigest'] == outcome['repeatedDigest'])
+
+
+def verify_rejected_capture(outcome, expected_code, scenario, check):
+    """Require the typed rejection and preserve only a pre-existing destination."""
+    check('typed-rejection', outcome['status'] == 'rejected' and outcome['code'] == expected_code
+          and outcome['phase'] == 'Capture' and outcome['effect'] == 'None')
+    check('no-committed-snapshot', not outcome['committedSnapshot']
+          and outcome['snapshotExists'] is (scenario == 'existing-destination'))
+
+
+def verify_capture_events(outcome, fixture, variant, scenario, *, succeeded, check):
+    """Verify the public start and terminal events and the retained failure observations."""
+    if scenario == 'signal-cancel':
+        check('received-SIGTERM', outcome['signalReceived'] is True)
+    stage_events = outcome['events']
+    starts = [event for event in stage_events if event['outcome'] == 'Started']
+    terminals = [event for event in stage_events if event['outcome'] != 'Started']
+    check('public-terminal-events', len(starts) == len(terminals) == (2 if scenario == 'repeat' else 1)
+          and all(event['phase'] == 'Capture' for event in stage_events)
+          and all(event['outcome'] == ('Succeeded' if succeeded else 'Rejected') for event in terminals))
+    check('event-correlations', sorted(event['correlation'] for event in starts)
+          == sorted(event['correlation'] for event in terminals))
+    if variant in ['invalid-signature', 'invalid-zstd']:
+        bindings = json.loads((fixture / 'bindings.json').read_text())
+        check('copied-inputs-before-rejection', terminals[0]['materialCount'] == outcome.get('materialCount', len(bindings)))
+        names = [assembly['name'] for assembly in outcome['assemblies']]
+        check('deep-dependencies-loaded', 'BouncyCastle.Cryptography' in names
+              and (variant != 'invalid-zstd' or 'ZstdSharp' in names))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', type=Path, required=True)
@@ -241,31 +286,16 @@ def main():
               and not any('Aspire' in name for name in references))
         for assembly in outcome['assemblies']:
             check(role + ':assembly-origin:' + assembly['name'], assembly['location'].startswith(('/proof/payload/', '/usr/share/dotnet/shared/')))
+
+        def check_result(name, passed):
+            check(role + ':' + name, passed)
+
+        fixture = fixtures / variant
         if expected == 0:
-            check(role + ':public-captured', outcome['status'] == 'captured' and outcome['platform'] == 'linux/amd64' and outcome['mode'] == 'Security')
-            expected_identity = json.loads((fixtures / variant / 'expectation.json').read_text())
-            check(role + ':canonical-identities', outcome['recipeDigest'] == expected_identity['recipeDigest'] and outcome['policyDigest'] == expected_identity['policyDigest'])
-            check(role + ':dependencies-loaded', all(name in [a['name'] for a in outcome['assemblies']]
-                                                    for name in [PURE_ASSEMBLY, 'BouncyCastle.Cryptography', 'ZstdSharp']))
-            check(role + ':snapshot-after-dispose', outcome['snapshotRetainedAfterDispose'] and (work / 'snapshot' / 'snapshot.json').exists())
-            if scenario == 'valid':
-                check(role + ':independent-copy', outcome['independentCopy'])
-            if scenario == 'repeat':
-                check(role + ':path-independent-repeat', outcome['planDigest'] == outcome['repeatedDigest'])
+            verify_successful_capture(outcome, work, fixture, scenario, check_result)
         else:
-            check(role + ':typed-rejection', outcome['status'] == 'rejected' and outcome['code'] == code and outcome['phase'] == 'Capture' and outcome['effect'] == 'None')
-            check(role + ':no-committed-snapshot', not outcome['committedSnapshot'] and outcome['snapshotExists'] is (scenario == 'existing-destination'))
-        if scenario == 'signal-cancel':
-            check(role + ':received-SIGTERM', outcome['signalReceived'] is True)
-        stage_events = outcome['events']
-        starts = [event for event in stage_events if event['outcome'] == 'Started']
-        terminals = [event for event in stage_events if event['outcome'] != 'Started']
-        check(role + ':public-terminal-events', len(starts) == len(terminals) and len(starts) == (2 if scenario == 'repeat' else 1) and all(event['phase'] == 'Capture' for event in stage_events) and all(event['outcome'] == ('Succeeded' if expected == 0 else 'Rejected') for event in terminals))
-        check(role + ':event-correlations', sorted(event['correlation'] for event in starts) == sorted(event['correlation'] for event in terminals))
-        if variant in ['invalid-signature', 'invalid-zstd']:
-            check(role + ':copied-inputs-before-rejection', terminals[0]['materialCount'] == outcome.get('materialCount', len(json.loads((fixtures / variant / 'bindings.json').read_text()))))
-            names = [assembly['name'] for assembly in outcome['assemblies']]
-            check(role + ':deep-dependencies-loaded', 'BouncyCastle.Cryptography' in names and (variant != 'invalid-zstd' or 'ZstdSharp' in names))
+            verify_rejected_capture(outcome, code, scenario, check_result)
+        verify_capture_events(outcome, fixture, variant, scenario, succeeded=expected == 0, check=check_result)
         check(role + ':staging-removed', not list(work.glob('.capture-*')) and not list(work.glob('.capture-inputs-*')))
 
 

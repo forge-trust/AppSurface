@@ -20,11 +20,11 @@ internal static partial class ConfigCompatibilityPackageInventory
     /// <exception cref="ArgumentOutOfRangeException">The family does not contain Config compatibility packages.</exception>
     internal static IReadOnlyList<string> GetRestoreVersionArguments(PathPolicyFixturePackages family, string version,
         IEnumerable<string> candidateProperties) => family switch
-    {
-        PathPolicyFixturePackages.ConfigCandidate => candidateProperties.Select(property => $"-p:{property}=[{version}]").ToArray(),
-        PathPolicyFixturePackages.ConfigHistorical => [$"-p:AppSurfacePackageVersion=[{version}]"],
-        _ => throw new ArgumentOutOfRangeException(nameof(family))
-    };
+        {
+            PathPolicyFixturePackages.ConfigCandidate => candidateProperties.Select(property => $"-p:{property}=[{version}]").ToArray(),
+            PathPolicyFixturePackages.ConfigHistorical => [$"-p:AppSurfacePackageVersion=[{version}]"],
+            _ => throw new ArgumentOutOfRangeException(nameof(family))
+        };
 
     /// <summary>Reads package ID, project path, and candidate version property from each TSV row in pack order.</summary>
     /// <param name="reader">The caller-owned reader for the committed inventory.</param>

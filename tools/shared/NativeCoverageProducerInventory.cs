@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Coverage;
@@ -69,11 +70,11 @@ internal static class NativeCoverageProducerInventory
         [KeycloakCoreTestProject] = [KeycloakCoreTestNamespace, KeycloakCoreTestNamespace + ".Tests"]
     };
 
-    private static readonly NativeCoverageProducer[] Baseline = CreateBaseline();
+    private static readonly ImmutableArray<NativeCoverageProducer> Baseline = CreateBaseline();
 
-    private static NativeCoverageProducer[] CreateBaseline()
+    private static ImmutableArray<NativeCoverageProducer> CreateBaseline()
     {
-        var projects = NativeCoverageTestInventory.ReadNativeProjects();
+        var projects = NativeCoverageTestInventory.ReadNativeProjects().ToImmutableArray();
         var filter = NativeCoverageTestInventory.ReadFilter();
         return
         [
@@ -83,17 +84,19 @@ internal static class NativeCoverageProducerInventory
         ];
     }
 
-    private static readonly NativeCoverageProducer[] KeycloakArm64 =
+    private static readonly ImmutableArray<NativeCoverageProducer> WithKeycloak =
     [
+        .. Baseline,
         new("darwin-arm64-keycloak", "macos-15", "Darwin", "Arm64", "Arm64",
-            [KeycloakAdapterTestProject, KeycloakCoreTestProject],
+            ImmutableArray.Create(KeycloakAdapterTestProject, KeycloakCoreTestProject),
             $"FullyQualifiedName~{KeycloakAdapterTestNamespace}|FullyQualifiedName~{KeycloakCoreTestNamespace}", true),
-        new("linux-arm64-keycloak", "ubuntu-24.04-arm", "Linux", "Arm64", "Arm64", [KeycloakAdapterTestProject],
-            "FullyQualifiedName~AppSurfaceKeycloakLinuxArm64WorkerTests", true)
+        new("linux-arm64-keycloak", "ubuntu-24.04-arm", "Linux", "Arm64", "Arm64",
+            ImmutableArray.Create(KeycloakAdapterTestProject), "FullyQualifiedName~AppSurfaceKeycloakLinuxArm64WorkerTests", true)
     ];
 
+    /// <summary>Returns the immutable producer and test project inventory for the selected coverage profile.</summary>
     internal static IReadOnlyList<NativeCoverageProducer> Create(bool includeKeycloak)
-        => includeKeycloak ? [.. Baseline, .. KeycloakArm64] : Baseline;
+        => includeKeycloak ? WithKeycloak : Baseline;
 
     internal static string SelectV3ReportProfile(bool includeKeycloak)
         => includeKeycloak ? CoverageFanInReportProfiles.CoverletCoberturaAsync : CoverageFanInReportProfiles.CoverletCobertura;

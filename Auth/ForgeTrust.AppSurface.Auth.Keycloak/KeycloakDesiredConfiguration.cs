@@ -185,7 +185,7 @@ public sealed record KeycloakDesiredConfiguration(
             LoginThemeName = LoginThemeName,
         };
 
-        if (!RealmReconciler.TrySerializeDeclaration(desired, out var utf8Json))
+        if (!RealmReconcileDeclaration.TrySerializeDeclaration(desired, out var utf8Json))
             throw InvalidConfiguration();
         return utf8Json;
     }

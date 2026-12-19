@@ -15,7 +15,7 @@ internal static class CoverageAsyncMethodMetadata
     {
         ArgumentNullException.ThrowIfNull(assembly);
         ArgumentNullException.ThrowIfNull(pdb);
-        CoverageFanInComposer.ValidateRepositoryRoot(sourceRoot);
+        _ = CoverageSourcePath.ParseRoot(sourceRoot);
         try
         {
             using var pe = new PEReader(new MemoryStream(assembly, writable: false));
@@ -172,7 +172,7 @@ internal static class CoverageAsyncMethodMetadata
         {
             // Deterministic SDK builds map the checkout source root to /_/.
             var documentRoot = documentName.StartsWith("/_/", StringComparison.Ordinal) ? "/_" : sourceRoot;
-            file = CoverageFanInComposer.GetRepositoryRelativePath(documentName, documentRoot);
+            file = CoverageSourcePath.GetRepositoryRelativePath(documentName, documentRoot);
         }
         catch (InvalidDataException)
         {

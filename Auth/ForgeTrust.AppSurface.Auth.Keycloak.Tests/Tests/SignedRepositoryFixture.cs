@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -9,7 +8,7 @@ using Org.BouncyCastle.Security;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 
-// Preparation-only signing helper copied from the existing signed-repository test fixture.
+/// <summary>Builds synthetic signed repository inputs for unit tests and frozen fixture preparation.</summary>
 internal sealed record SignedRepositoryFixture(
     byte[] ReleaseBytes,
     byte[] KeyringBytes,

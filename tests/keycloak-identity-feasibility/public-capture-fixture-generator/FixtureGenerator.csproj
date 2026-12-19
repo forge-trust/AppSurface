@@ -13,5 +13,6 @@
     <ProjectReference Include="../../ForgeTrust.AppSurface.Testing/ForgeTrust.AppSurface.Testing.csproj" />
     <Compile Include="../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/Tests/SecurityRecipeFixture.cs" Link="SecurityRecipeFixture.cs" />
     <Compile Include="../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/Tests/CompleteRecipeFixture.cs" Link="CompleteRecipeFixture.cs" />
+    <Compile Include="../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/Tests/SignedRepositoryFixture.cs" Link="SignedRepositoryFixture.cs" />
   </ItemGroup>
 </Project>

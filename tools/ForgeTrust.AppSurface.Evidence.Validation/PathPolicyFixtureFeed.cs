@@ -41,7 +41,10 @@ internal sealed class PathPolicyFixtureFeed
 
     private readonly string _root;
 
-    private PathPolicyFixtureFeed(string root) => _root = root;
+    private PathPolicyFixtureFeed(string root)
+    {
+        _root = root;
+    }
 
     /// <summary>Returns the package IDs and projects packed for the Docs fixtures.</summary>
     /// <returns>Package IDs and repository-relative project paths in pack order.</returns>
@@ -112,10 +115,8 @@ internal sealed class PathPolicyFixtureFeed
         var lockRoot = Directory.CreateDirectory(PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project))).FullName;
         // The authored projects restore from outside the monorepo in the Docs artifact proofs.
         return [
-            "-p:RestoreConfigFile=" + PathUtils.PathUnder(_root, "NuGet.Config"),
-            "-p:RestorePackagesPath=" + PathUtils.PathUnder(_root, "packages"),
-            "-p:NuGetLockFilePath=" + PathUtils.PathUnder(lockRoot, "packages.lock.json"),
-            "-p:RestoreLockedMode=false",
+            .. PathPolicyRestoreConfig.CreateFixtureArguments(PathUtils.PathUnder(_root, "NuGet.Config"),
+                PathUtils.PathUnder(_root, "packages"), PathUtils.PathUnder(lockRoot, "packages.lock.json")),
             "-p:AppSurfacePackageVersion=" + CandidateVersion,
             "-p:ManagePackageVersionsCentrally=false",
         ];

@@ -16,9 +16,16 @@ const startedAt = performance.now();
 const args = process.argv.slice(2);
 const assertions = [];
 const safeNavigation = [];
-const localRoutes = [];
-const sockets = new Set();
-const localListeners = [];
+// Own network resources before starting any listener or connection, including on partial startup.
+const network = {
+    proxy: null,
+    appTls: null,
+    proxyPort: null,
+    proxyClosed: false,
+    listeners: [],
+    sockets: new Set(),
+    routes: []
+};
 const contexts = [];
 const servers = [];
 const pendingLaunches = new Set();
@@ -70,10 +77,6 @@ let pageErrors = 0;
 let consoleErrors = 0;
 const safeConsoleErrors = [];
 let expectedCallbackRejection = false;
-let proxy = null;
-let appTls = null;
-let proxyPort = null;
-let proxyClosed = false;
 let browserVersion = null;
 let playwrightVersion = null;
 let loginVerifiedSeconds = null;
@@ -207,17 +210,22 @@ function loadPlaywrightClosure() {
 }
 
 function track(socket) {
-    if (sockets.has(socket)) return socket;
-    sockets.add(socket);
+    if (network.sockets.has(socket)) return socket;
+    network.sockets.add(socket);
     socket.on('error', () => socket.destroy());
-    socket.once('close', () => sockets.delete(socket));
+    socket.once('close', () => network.sockets.delete(socket));
     return socket;
 }
 
-async function listenLocal(server) {
-    abort.signal.throwIfAborted();
+function ownLocalListener(server) {
     const listener = { server, started: null };
-    localListeners.push(listener);
+    network.listeners.push(listener);
+    return listener;
+}
+
+async function listenLocal(listener) {
+    abort.signal.throwIfAborted();
+    const { server } = listener;
     listener.started = new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(0, '127.0.0.1', resolve);
@@ -229,6 +237,7 @@ async function listenLocal(server) {
 
 async function closeLocalListener({ server, started }) {
     // Keep closure queued even if a pending bind outlasts the cleanup deadline.
+    if (!started) return;
     try { await started; } catch { return; }
     await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve());
@@ -376,7 +385,7 @@ async function makeProxy() {
         }
         settings.spki.push(createHash('sha256').update(
             new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64'));
-        appTls = https.createServer({ key, cert }, (request, response) => {
+        network.appTls = ownLocalListener(https.createServer({ key, cert }, (request, response) => {
             // This fixture accepts only origin-form requests for the exact TLS application host.
             if (request.headers.host !== settings.web.host || !request.url?.startsWith('/')
                 || request.url.startsWith('//') || !['GET', 'HEAD', 'POST'].includes(request.method)) {
@@ -389,13 +398,13 @@ async function makeProxy() {
                 if (name.startsWith('proxy-') || name === 'forwarded' || name.startsWith('x-forwarded-')) delete headers[name];
             }
             forwardWebRequest(request, response, { path: request.url, headers });
-        });
-        appTls.on('connection', track);
-        const port = await listenLocal(appTls);
+        }));
+        network.appTls.server.on('connection', track);
+        const port = await listenLocal(network.appTls);
         targets.set(settings.web.origin, { connectPort: port, workloadPort: settings.web.port });
     }
     const allowedOrigins = new Set([settings.web.origin, settings.authority.origin]);
-    proxy = http.createServer((request, response) => {
+    network.proxy = ownLocalListener(http.createServer((request, response) => {
         try {
             const url = new URL(request.url);
             if (url.origin !== settings.web.origin || url.protocol !== 'http:' || url.host !== settings.web.host
@@ -405,7 +414,7 @@ async function makeProxy() {
             delete headers['proxy-authorization'];
             delete headers['proxy-connection'];
             forwardWebRequest(request, response, { path: url.pathname + url.search, headers }, () => {
-                localRoutes.push({ origin: url.origin, transport: 'HTTP', localAddress: '127.0.0.1',
+                network.routes.push({ origin: url.origin, transport: 'HTTP', localAddress: '127.0.0.1',
                     localPort: settings.web.port, workloadPort: settings.web.port });
             });
         } catch {
@@ -413,11 +422,11 @@ async function makeProxy() {
             response.writeHead(403);
             response.end('Blocked');
         }
-    });
-    proxy.on('connection', track);
-    proxy.on('clientError', (_error, socket) => socket.destroy());
-    proxy.on('error', () => { deniedRequests++; });
-    proxy.on('connect', (request, client, head) => {
+    }));
+    network.proxy.server.on('connection', track);
+    network.proxy.server.on('clientError', (_error, socket) => socket.destroy());
+    network.proxy.server.on('error', () => { deniedRequests++; });
+    network.proxy.server.on('connect', (request, client, head) => {
         try {
             const url = new URL('https://' + request.url);
             const target = targets.get(url.origin);
@@ -425,7 +434,7 @@ async function makeProxy() {
                 || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error();
             const upstream = track(net.connect({ host: '127.0.0.1', port: target.connectPort }));
             upstream.once('connect', () => {
-                localRoutes.push({ origin: url.origin, transport: 'CONNECT', localAddress: '127.0.0.1',
+                network.routes.push({ origin: url.origin, transport: 'CONNECT', localAddress: '127.0.0.1',
                     localPort: target.connectPort, workloadPort: target.workloadPort });
                 client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
                 if (head.length) upstream.write(head);
@@ -440,7 +449,7 @@ async function makeProxy() {
             client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
         }
     });
-    proxyPort = await listenLocal(proxy);
+    network.proxyPort = await listenLocal(network.proxy);
     return allowedOrigins;
 }
 
@@ -454,7 +463,7 @@ async function launch(role, certificateException) {
         executablePath: settings.enginePath,
         headless: true,
         timeout: 8000,
-        proxy: { server: 'http://127.0.0.1:' + proxyPort },
+        proxy: { server: 'http://127.0.0.1:' + network.proxyPort },
         args: flags
     });
     let trackedLaunch;
@@ -724,17 +733,17 @@ async function browserFlow(allowedOrigins) {
     await visitLoginChallenge(page, authorizationChecks);
     check('post-logout-keycloak-form-requires-login', await page.locator('#password').isVisible());
     check('no-foreign-origin-attempts', deniedRequests === 0);
-    check('all-proxy-routes-target-observed-loopback-ports', localRoutes.length > 0
-        && localRoutes.every(route => route.localAddress === '127.0.0.1'
+    check('all-proxy-routes-target-observed-loopback-ports', network.routes.length > 0
+        && network.routes.every(route => route.localAddress === '127.0.0.1'
             && (route.origin === settings.web.origin
                 ? route.workloadPort === settings.web.port
                     && (route.transport === 'HTTP' && route.localPort === settings.web.port
                         || route.transport === 'CONNECT' && settings.web.url.protocol === 'https:'
-                            && route.localPort === appTls?.address().port)
+                            && route.localPort === network.appTls?.server.address().port)
                 : route.origin === settings.authority.origin && route.transport === 'CONNECT'
                     && route.localPort === settings.authority.port && route.workloadPort === settings.authority.port))
-        && localRoutes.some(route => route.origin === settings.web.origin)
-        && localRoutes.some(route => route.origin === settings.authority.origin && route.transport === 'CONNECT'));
+        && network.routes.some(route => route.origin === settings.web.origin)
+        && network.routes.some(route => route.origin === settings.authority.origin && route.transport === 'CONNECT'));
     check('no-unhandled-page-errors', pageErrors === 0);
     check('no-console-errors', consoleErrors === 0);
 }
@@ -788,19 +797,19 @@ async function cleanup() {
     await stopTrackedChildren('SIGTERM', Math.min(termDeadline, performance.now() + TERM_EXIT_WAIT_MS));
     await stopTrackedChildren('SIGKILL', Math.min(processDeadline, performance.now() + KILL_EXIT_WAIT_MS));
 
-    const proxyClose = Promise.all(localListeners.map(closeLocalListener));
-    const closingSockets = [...sockets].map(socket => new Promise(resolve => {
+    const proxyClose = Promise.all(network.listeners.map(closeLocalListener));
+    const closingSockets = [...network.sockets].map(socket => new Promise(resolve => {
         socket.once('close', resolve);
         socket.destroy();
     }));
-    [proxyClosed] = await Promise.all([
-        localListeners.length === 0 || withinBudget(proxyClose, Math.min(deadline, performance.now() + PROXY_CLOSE_WAIT_MS)),
+    [network.proxyClosed] = await Promise.all([
+        network.listeners.length === 0 || withinBudget(proxyClose, Math.min(deadline, performance.now() + PROXY_CLOSE_WAIT_MS)),
         withinBudget(Promise.all(closingSockets), deadline),
     ]);
 
     for (const entry of servers) entry.terminal = childHasExited(entry.child);
     resourcesClosed = pendingLaunches.size === 0 && servers.every(entry => entry.terminal)
-        && sockets.size === 0 && proxyClosed && localListeners.every(({ server }) => !server.listening);
+        && network.sockets.size === 0 && network.proxyClosed && network.listeners.every(({ server }) => !server.listening);
 }
 
 function writeReceipt(status, elapsedSeconds) {
@@ -819,12 +828,12 @@ function writeReceipt(status, elapsedSeconds) {
         resourcesClosed,
         browserProcesses: servers.map(({ role, pid, terminal }) => ({ role, pid, terminal })),
         safeNavigation,
-        localRoutes,
+        localRoutes: network.routes,
         deniedRequests,
         pageErrors,
         consoleErrors,
         safeConsoleErrors,
-        closure: { proxyClosed, trackedSockets: sockets.size },
+        closure: { proxyClosed: network.proxyClosed, trackedSockets: network.sockets.size },
         qualifiedTLS: 'negative native rejection; positive exact leaf SPKI exception'
     };
     const file = path.join(settings?.evidencePath ?? path.resolve(args[3] || '.'), 'receipt.json');

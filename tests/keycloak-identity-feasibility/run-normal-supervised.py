@@ -19,6 +19,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from types import ModuleType
 from typing import BinaryIO, Callable, Iterator, Literal, Optional, TextIO, Union
 import urllib.request
 import uuid
@@ -118,6 +119,14 @@ class PrecleanAcceptance:
     historical_uid: bool
     require_historical_server_user: bool
     theme_directory: Optional[str]
+
+
+@dataclass(frozen=True)
+class LegacyBootstrap:
+    """Keep the loaded legacy helper with the result of its priming operation."""
+
+    helper: ModuleType
+    result: dict
 
 
 @dataclass
@@ -919,8 +928,7 @@ def main():
     fixture_secrets = {name: secrets.token_urlsafe(32) for name in ('admin', 'client', 'user', 'broker')}
     cases=[];checks=[];fault=None
     children = []
-    bootstrap = None
-    module = None
+    legacy_bootstrap = None
     phase_times = {}
     daemon = None
     lease_target = None
@@ -953,7 +961,7 @@ def main():
             preclean_acceptance = PrecleanAcceptance(
                 confidential_client=not neutral,
                 historical_uid=historical_uid,
-                require_historical_server_user=historical_uid and bool(bootstrap),
+                require_historical_server_user=historical_uid and bool(legacy_bootstrap and legacy_bootstrap.result),
                 theme_directory=inputs.get('ThemeDirectory'),
             )
         (case/'input.json').write_text(json.dumps(inputs))
@@ -988,7 +996,8 @@ def main():
         except ValueError:
             checks.append({'name': assertion, 'passed': False})
             raise
-    def finish(host_run, expect):
+    def finish(host_run, expect, *, require_host_result=True):
+        """Verify the host exit and require its result for runs that enter the supervised lifecycle."""
         case = host_run.case
         wait_for_host(host_run, docker_command=docker_command, checks=checks)
         host_run.log.close()
@@ -1000,10 +1009,17 @@ def main():
         for value in fixture_secrets.values():
             safe = safe.replace(value, '[REDACTED]')
         (a.evidence/(case.name+'.log')).write_text(safe);check('secret-free-host-log',safe==text)
-        result=json.loads((case/'host-result.json').read_text()) if (case/'host-result.json').exists() else None
+        result_path = case / 'host-result.json'
+        result_present = result_path.exists()
+        if require_host_result:
+            check('host-result-present:' + case.name, result_present)
+        result = None
+        if result_present:
+            result = json.loads(result_path.read_text())
+            check('host-result-object:' + case.name, isinstance(result, dict) and bool(result))
         if acceptance:
             check_acceptance_host_trace((case / 'host.trace').read_text(), closure / 'host', dotnet, check)
-        if result:
+        if result is not None:
             check('stop-under30:'+case.name,result['StopSeconds'] < STOP_BOUND_SECONDS)
             registration=json.loads((case/'registration.json').read_text())
             data=Path(registration['RunDirectory'])
@@ -1054,17 +1070,17 @@ def main():
         check('public-client-reference-absent' if neutral else 'confidential-client-reference-present',
               (data / 'state/client-reference.json').is_file() != neutral
               and (data / 'private-anchor/input.json').is_file() != neutral)
-        if bootstrap:
-            old = bootstrap['observedBeforeMigration']
+        if legacy_bootstrap and legacy_bootstrap.result:
+            old = legacy_bootstrap.result['observedBeforeMigration']
             check('legacy-imported-realm-client-and-scaffold-users-preserved',
                   cases_identity == (old['realm']['id'], old['client']['id'])
                   and baseline['legacyUsers'] == old['legacyUsers'])
             if historical_uid:
                 server, _ = live_keycloak(host_run, registration, 'exact-live-migrated-keycloak')
                 check('exact-live-migrated-keycloak', True)
-                actual = module.observe_data_ownership(
+                actual = legacy_bootstrap.helper.observe_data_ownership(
                     lambda *args: docker_command(*args).stdout.strip(), server)
-                check('uid1000-volume-and-database-identity-preserved', actual == bootstrap['ownership'])
+                check('uid1000-volume-and-database-identity-preserved', actual == legacy_bootstrap.result['ownership'])
                 check('private-host-run-ancestor', data.stat().st_mode & 0o077 == 0)
                 timing['preservedOwnership'] = actual
         if host_run.expectation.tunnel_proof:
@@ -1184,7 +1200,7 @@ def main():
 
     def run_scenarios():
         """Execute the selected cases, retaining partial bootstrap state for failure receipts."""
-        nonlocal bootstrap, module, lease_target
+        nonlocal legacy_bootstrap, lease_target
         legacy_project = moved_project = None
         first_subject = first_identity = first_volume = None
         if acceptance:
@@ -1232,19 +1248,21 @@ def main():
                       and not list(case.glob('lifecycle-*')))
                 if scenario == 'legacy-missing':
                     check('missing-volume-leaves-no-lease-artifacts', not list(leases.iterdir()))
-                    module = importlib.util.module_from_spec(_legacy_spec)
-                    _legacy_spec.loader.exec_module(module)
-                    bootstrap = module.prime(docker, root, closure, host_run.lease.volume_name, uuid.uuid4().hex, historical_import,
-                                             port(), fixture_secrets['admin'], lambda p, cert, password: readback.observe(
-                                                 p, cert, password, realm_name=identity.realm,
-                                                 client_id=identity.client_id, legacy_users=True),
-                                             historical_uid=historical_uid)
-                    check('legacy-bootstrap-stopped-before-clean', bootstrap['activeCleared']
-                          and bootstrap['stopSeconds'] < STOP_BOUND_SECONDS)
-                    (a.evidence/'legacy-bootstrap.json').write_text(json.dumps(bootstrap, indent=2)+'\n')
+                    helper = importlib.util.module_from_spec(_legacy_spec)
+                    _legacy_spec.loader.exec_module(helper)
+                    primed = helper.prime(
+                        docker, root, closure, host_run.lease.volume_name, uuid.uuid4().hex, historical_import,
+                        port(), fixture_secrets['admin'], lambda p, cert, password: readback.observe(
+                            p, cert, password, realm_name=identity.realm,
+                            client_id=identity.client_id, legacy_users=True),
+                        historical_uid=historical_uid)
+                    legacy_bootstrap = LegacyBootstrap(helper, primed)
+                    check('legacy-bootstrap-stopped-before-clean', legacy_bootstrap.result['activeCleared']
+                          and legacy_bootstrap.result['stopSeconds'] < STOP_BOUND_SECONDS)
+                    (a.evidence/'legacy-bootstrap.json').write_text(json.dumps(legacy_bootstrap.result, indent=2)+'\n')
                 continue
             if expected_case.startup is StartupOutcome.PREFLIGHT_REJECTED:
-                result = finish(host_run, expected_case.exit_code)
+                result = finish(host_run, expected_case.exit_code, require_host_result=False)
                 check('pregraph-binding-or-issuer-rejection',
                       json.loads((case/'registration-rejection.json').read_text())['Code'] == expected_case.diagnostic
                       and not (case/'registration.json').exists() and not list(case.glob('lifecycle-*'))
@@ -1277,7 +1295,8 @@ def main():
                 if scenario=='success' and not a.pilot:
                     other=launch('contention', host_run.lease);finish(other,1)
                     check('contender-did-not-stage',not Path(json.loads((other.case/'registration.json').read_text())['RunDirectory']).exists())
-                    live=launch('recover-live', host_run.lease, expected=registration['OwnerId']);finish(live,33)
+                    live = launch('recover-live', host_run.lease, expected=registration['OwnerId'])
+                    finish(live, 33, require_host_result=False)
                     check('live-recovery-did-not-build-graph',not (live.case/'registration.json').exists())
                 host_run.start_stop(time.monotonic())
                 (case/'stop.request').write_text('stop')
@@ -1305,9 +1324,9 @@ def main():
                 if first_volume is None: first_volume = volume_identity
                 check('same-physical-volume-incarnation', volume_identity is not None and first_volume == volume_identity)
                 if historical_uid:
-                    check('same-as-primed-volume', volume_identity['Name'] == bootstrap['volume']
-                          and volume_identity['CreatedAt'] == bootstrap['createdAt']
-                          and volume_identity['Root']['Inode'] == bootstrap['ownership']['root']['inode'])
+                    check('same-as-primed-volume', volume_identity['Name'] == legacy_bootstrap.result['volume']
+                          and volume_identity['CreatedAt'] == legacy_bootstrap.result['createdAt']
+                          and volume_identity['Root']['Inode'] == legacy_bootstrap.result['ownership']['root']['inode'])
             if expected_case.startup is StartupOutcome.DRIFT_REJECTED:
                 check('post-seed-rejection-latched', startup.rejection_started is not None and startup.post_seed_verified
                       and result['result']['Code'] == expected_case.diagnostic and result['preclean'] is not None)
@@ -1322,7 +1341,7 @@ def main():
                 check('blocked-restart-did-not-stage',not Path(json.loads((other.case/'registration.json').read_text())['RunDirectory']).exists())
                 for recovery,expected in [('recover-wrong',uuid.uuid4().hex),('recover-correct',owner),('recover-stale',owner)]:
                     recovery_run=launch(recovery, host_run.lease, expected=expected)
-                    finish(recovery_run,0 if recovery=='recover-correct' else 33)
+                    finish(recovery_run, 0 if recovery == 'recover-correct' else 33, require_host_result=False)
 
     try:
         # A valid preparation owns the evidence directory even if setup cannot proceed.
@@ -1350,8 +1369,8 @@ def main():
     if acceptance:
         receipt.update(fixture=a.acceptance,driverDirectory=str(Path(__file__).resolve().parent),
                        preparationPath=str(a.preparation.resolve()),closurePath=str(closure),phaseTimes=phase_times)
-    if bootstrap:
-        receipt['legacyBootstrap'] = {key:bootstrap[key] for key in ('volume','label','createdAt','activeCleared')}
+    if legacy_bootstrap and legacy_bootstrap.result:
+        receipt['legacyBootstrap'] = {key:legacy_bootstrap.result[key] for key in ('volume','label','createdAt','activeCleared')}
     if failure_shutdown:
         receipt['driverFailureShutdown'] = failure_shutdown
     contents = (json.dumps(receipt, indent=2) + '\n').encode('utf-8')
