@@ -19,6 +19,13 @@ internal static class PathPolicyMsBuild
 
     /// <summary>Target invoked for each admitted owner after verifying its defining import.</summary>
     internal const string CaptureTarget = "PathPolicyCapture";
+
+    /// <summary>Encodes a literal path embedded in a traversal item or an MSBuild command-line property.</summary>
+    /// <param name="path">Unescaped filesystem path, including any literal percent sequences.</param>
+    /// <returns>MSBuild escapes for item syntax and the comma and semicolon property delimiters.</returns>
+    /// <remarks>Use only at the MSBuild syntax boundary. File APIs and evaluated property comparisons use the original path.</remarks>
+    internal static string EscapePath(string path) =>
+        string.Concat(path.Select(c => "%$@();,' *?".Contains(c) ? $"%{(int)c:X2}" : c.ToString()));
 }
 
 /// <summary>Global settings shared by SDK discovery and compiler capture. Equal settings identify compatible builds.</summary>
@@ -97,9 +104,11 @@ internal readonly record struct PathPolicyBuildSettings(
     /// <param name="project">Absolute project path in the snapshot.</param>
     /// <param name="output">Fresh path for the complete JSON response, independent of the bounded process log.</param>
     /// <returns>MSBuild arguments for reading the compiler's evaluated items before build targets run.</returns>
+    /// <remarks>Quote the result filename inside the switch. MSBuild splits unquoted commas and semicolons
+    /// and treats percent escapes in this filename literally.</remarks>
     internal List<string> InventoryArguments(string project, string output) =>
         ["msbuild", project, "-nologo", .. PropertyArguments(CaptureProperties()),
-            "-getProperty:TargetFramework,TargetFrameworks", "-getItem:Compile,ProjectReference", "-getResultOutputFile:" + output];
+            "-getProperty:TargetFramework,TargetFrameworks", "-getItem:Compile,ProjectReference", $"-getResultOutputFile:\"{output}\""];
 
     /// <summary>Restores an owner or traversal without compiling, so ordering can account for newly visible references.</summary>
     /// <param name="input">Absolute project or restore driver path. Individual projects retain automatic response files.</param>

@@ -1,18 +1,46 @@
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.Text;
+using static ForgeTrust.AppSurface.Evidence.Validation.PathPolicyCompilerPaths;
 using static ForgeTrust.AppSurface.Evidence.Validation.PathPolicyProjectGraph;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
+/// <summary>Classifies compiler SDK invocations independently of diagnostic filenames.</summary>
+internal enum PathPolicyStageKind
+{
+    /// <summary>Shared project or file-based item evaluation.</summary>
+    Inventory,
+    /// <summary>One discovery or framework query for a project with an automatic response file.</summary>
+    ResponseFileInventory,
+    /// <summary>Restore performed separately to determine build order.</summary>
+    Restore,
+    /// <summary>One traversal, including a traversal interrupted for replanning.</summary>
+    Batch,
+    /// <summary>Initial compiler capture for a single project or file-based entry.</summary>
+    Individual,
+    /// <summary>Recapture after an incremental build omitted compiler arguments.</summary>
+    ForcedCapture,
+}
+
+/// <summary>Controls source selection and compiler capture for a single snapshot and configuration.</summary>
+/// <param name="ExpandOwners">Project or file-based entry paths whose full authored source sets are required. Defaults to none.</param>
+/// <param name="LateSourceCandidates">Sources eligible for nearest-project discovery. Null includes all requested paths, an empty set disables it.</param>
+/// <param name="Configuration">Build configuration for evaluation and capture. Defaults to Release.</param>
+/// <param name="ConfigBaseline">Pinned Git tree required only for historical Config fixtures.</param>
+/// <param name="RecordStage">Optional per-load observer called once per observed SDK process exit, including failures.
+/// Use a separate nonthrowing observer per concurrent load. No exit is reported when startup fails.</param>
+internal sealed record PathPolicyCompilationOptions(
+    IReadOnlyCollection<string>? ExpandOwners = null,
+    IReadOnlyCollection<string>? LateSourceCandidates = null,
+    string Configuration = "Release",
+    PathPolicyConfigFixtureBaseline? ConfigBaseline = null,
+    Action<PathPolicyStageKind>? RecordStage = null);
+
 /// <summary>Loads semantic models from the SDK-evaluated compiler inputs for one isolated repository snapshot.</summary>
 internal static partial class PathPolicyCompilation
 {
-    private const string DefaultConfiguration = "Release";
     private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan CompilationTimeout = TimeSpan.FromMinutes(5);
 
@@ -22,16 +50,12 @@ internal static partial class PathPolicyCompilation
     /// <param name="dotnet">The pinned .NET SDK executable.</param>
     /// <param name="scratch">Run-owned scratch for compiler outputs and bounded process logs.</param>
     /// <param name="cancellationToken">Cancels evaluation, restore and compiler-context acquisition.</param>
-    /// <param name="expandOwners">Candidate project or file-based entry paths whose full C# Compile sets are required.</param>
-    /// <param name="lateSourceCandidates">Requested paths eligible for nearest-project discovery when item evaluation omitted them. Defaults to all requested paths.</param>
-    /// <param name="configuration">Build configuration used for evaluation and compiler capture.</param>
-    /// <param name="configBaseline">Pinned Git tree providing historical Config fixture packages, when needed.</param>
+    /// <param name="options">Selection, build and observation settings. Omit for the <see cref="PathPolicyCompilationOptions"/> defaults.</param>
     /// <returns>One context per discovered source and compiler owner, ordered by source and owner.</returns>
     /// <remarks>The verifier determines which candidates must have an owner.</remarks>
     internal static async Task<IReadOnlyList<PathPolicySourceContext>> LoadAsync(string snapshotRoot,
         IReadOnlyCollection<string> sourcePaths, string dotnet, string scratch, CancellationToken cancellationToken,
-        IReadOnlyCollection<string>? expandOwners = null, IReadOnlyCollection<string>? lateSourceCandidates = null,
-        string configuration = DefaultConfiguration, PathPolicyConfigFixtureBaseline? configBaseline = null)
+        PathPolicyCompilationOptions? options = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotRoot);
         ArgumentNullException.ThrowIfNull(sourcePaths);
@@ -44,11 +68,12 @@ internal static partial class PathPolicyCompilation
         if (!Directory.Exists(snapshotRoot))
             throw new DirectoryNotFoundException($"Compiler snapshot root does not exist: '{snapshotRoot}'.");
 
-        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, configuration, configBaseline);
+        options ??= new();
+        var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, options);
         Directory.CreateDirectory(workspace.LogDirectory);
 
         var requested = NormalizePaths(snapshotRoot, sourcePaths, "source");
-        var expanded = NormalizePaths(snapshotRoot, expandOwners ?? [], "owner");
+        var expanded = NormalizePaths(snapshotRoot, options.ExpandOwners ?? [], "owner");
         foreach (var path in requested)
         {
             if (!path.RelativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -68,8 +93,8 @@ internal static partial class PathPolicyCompilation
             .ConfigureAwait(false);
 
         var requestedByFullPath = requested.ToDictionary(path => path.FullPath, path => path.RelativePath, PathComparer);
-        var lateSources = lateSourceCandidates is null ? requested
-            : NormalizePaths(snapshotRoot, lateSourceCandidates, "late source candidate");
+        var lateSources = options.LateSourceCandidates is null ? requested
+            : NormalizePaths(snapshotRoot, options.LateSourceCandidates, "late source candidate");
         graph.ExpandConsumers(expandedProjectPaths, cancellationToken);
         var projectSelections = SelectProjectContexts(graph.Projects.Values, requestedByFullPath, expandedProjectPaths);
         var unclaimed = lateSources.Select(path => path.FullPath).ToHashSet(PathComparer);
@@ -234,11 +259,11 @@ internal static partial class PathPolicyCompilation
 
         async Task<(ProjectEvaluationContext Context, string Targets)> QueryAsync(PathPolicyBuildSettings build)
         {
-            var stage = new SdkStage(StageName("items", relative + "|" + build.TargetFramework),
+            var stage = new SdkStage(PathPolicyStageKind.ResponseFileInventory, StageName("items", relative + "|" + build.TargetFramework),
                 EvaluationTimeout, "MSBuild item evaluation", relative);
             var output = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N") + ".json");
             var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, build.InventoryArguments(project, output), workspace.SnapshotRoot);
-            await RunSdkAsync(stage, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
+            await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
             using var document = JsonDocument.Parse(await File.ReadAllTextAsync(output, cancellationToken).ConfigureAwait(false));
             var properties = document.RootElement.GetProperty("Properties");
             return (ReadEvaluationContext(document.RootElement), ReadProperty(properties, "TargetFrameworks"));
@@ -250,19 +275,20 @@ internal static partial class PathPolicyCompilation
     {
         // Keep project paths out of the MSBuild command line and item syntax. The task
         // shares imports across ordinary projects without running their build targets.
-        var stage = new SdkStage(StageName("items", Guid.NewGuid().ToString("N")),
+        var stage = new SdkStage(PathPolicyStageKind.Inventory, StageName("items", Guid.NewGuid().ToString("N")),
             EvaluationTimeout, "MSBuild item evaluation", workspace.Configuration);
         var driver = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".proj");
         var inputs = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".json");
         var output = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".result.json");
+        // MSBuildThisFileDirectory can decode a literal percent sequence in the scratch root.
+        var inputAttribute = new XAttribute(nameof(PathPolicyInventoryTask.Input), PathPolicyMsBuild.EscapePath(inputs));
+        var outputAttribute = new XAttribute(nameof(PathPolicyInventoryTask.Output), PathPolicyMsBuild.EscapePath(output));
         await File.WriteAllTextAsync(driver, $"""
             <Project>
               <UsingTask TaskName="{typeof(PathPolicyInventoryTask).FullName}"
                          AssemblyFile="{PathPolicyMsBuild.ValidatorReference}" />
               <Target Name="Inventory">
-                <{nameof(PathPolicyInventoryTask)}
-                    {nameof(PathPolicyInventoryTask.Input)}="$(MSBuildThisFileDirectory)$(MSBuildThisFileName).json"
-                    {nameof(PathPolicyInventoryTask.Output)}="$(MSBuildThisFileDirectory)$(MSBuildThisFileName).result.json" />
+                <{nameof(PathPolicyInventoryTask)} {inputAttribute} {outputAttribute} />
               </Target>
             </Project>
             """, cancellationToken);
@@ -271,7 +297,7 @@ internal static partial class PathPolicyCompilation
         var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet,
             ["msbuild", driver, "-nologo", "-verbosity:quiet", "-target:Inventory"], workspace.SnapshotRoot);
         start.Environment[PathPolicyMsBuild.ValidatorProperty] = typeof(PathPolicyCompilation).Assembly.Location;
-        await RunSdkAsync(stage, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
+        await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
         var inventories = JsonSerializer.Deserialize<ProjectInventory[]>(
             await File.ReadAllTextAsync(output, cancellationToken))!;
         if (!projectPaths.SequenceEqual(inventories.Select(item => item.ProjectPath), PathComparer))
@@ -286,7 +312,7 @@ internal static partial class PathPolicyCompilation
         var owner = workspace.OwnerFor(key);
         var relativeProject = owner.EntryPath;
         var ownerLabel = owner.ToString();
-        var stage = new SdkStage(StageName("compile", ownerLabel), CompilationTimeout,
+        var stage = new SdkStage(PathPolicyStageKind.Individual, StageName("compile", ownerLabel), CompilationTimeout,
             "SDK compiler-context acquisition", ownerLabel);
         // The snapshot already owns its bin and obj directories. Keeping the repository layout
         // lets imported tasks resolve sibling outputs through their normal paths.
@@ -295,7 +321,7 @@ internal static partial class PathPolicyCompilation
         await workspace.AddFixtureArgumentsAsync(relativeProject, arguments, cancellationToken).ConfigureAwait(false);
 
         var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
-        return await CreateLoadedContextAsync(workspace, owner, output, key.ProjectPath, cancellationToken)
+        return await workspace.Models.BuildAsync(owner, output, key.ProjectPath, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -304,7 +330,7 @@ internal static partial class PathPolicyCompilation
     {
         var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(workspace.ScratchRoot, "path-policy-artifacts", Hash("script|" + scriptRelative));
-        var stage = new SdkStage(StageName("script", scriptRelative), CompilationTimeout,
+        var stage = new SdkStage(PathPolicyStageKind.Individual, StageName("script", scriptRelative), CompilationTimeout,
             "File-based compiler-context acquisition", scriptRelative);
         var settings = PathPolicyBuildSettings.ForCapture(scriptPath, scriptRelative, workspace.Configuration);
         var arguments = settings.CaptureArguments(scriptPath);
@@ -312,15 +338,14 @@ internal static partial class PathPolicyCompilation
 
         var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
         var owner = CreateOwner(scriptRelative, output.TargetFramework, workspace.Configuration);
-        return await CreateLoadedContextAsync(workspace, owner, output, scriptPath, cancellationToken)
+        return await workspace.Models.BuildAsync(owner, output, scriptPath, cancellationToken)
             .ConfigureAwait(false);
     }
 
     private static async Task<CompilerCapture> CaptureCompilerArgumentsAsync(CompilerWorkspace workspace,
         SdkStage stage, List<string> arguments, CancellationToken cancellationToken)
     {
-        arguments.AddRange(["-getItem:CscCommandLineArgs",
-            "-getProperty:TargetFramework,IsTestProject,CompilerGeneratedFilesOutputPath,NuGetPackageRoot"]);
+        arguments.AddRange(CaptureFields.Query);
         var output = await BuildAsync(stage).ConfigureAwait(false);
         if (output.CompilerArguments.Count > 0)
             return output;
@@ -328,9 +353,10 @@ internal static partial class PathPolicyCompilation
         // A prior build can let CoreCompile run incrementally without returning any arguments.
         // Force it to execute while retaining normal SDK targets and project-reference resolution.
         var forceOutput = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".missing");
-        arguments.Add("-p:NonExistentFile=" + forceOutput);
+        arguments.Add("-p:NonExistentFile=" + PathPolicyMsBuild.EscapePath(forceOutput));
         return await BuildAsync(stage with
         {
+            Kind = PathPolicyStageKind.ForcedCapture,
             Name = stage.Name + "-capture",
             Operation = stage.Operation + " (forced capture)",
         }).ConfigureAwait(false);
@@ -338,7 +364,7 @@ internal static partial class PathPolicyCompilation
         async Task<CompilerCapture> BuildAsync(SdkStage attempt)
         {
             var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-            var json = await RunSdkAsync(attempt, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
+            var json = await RunSdkAsync(workspace, attempt, start, cancellationToken).ConfigureAwait(false);
             return ParseCompilerCapture(json);
         }
     }
@@ -348,14 +374,14 @@ internal static partial class PathPolicyCompilation
     {
         var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
         var artifacts = PathUtils.PathUnder(workspace.ScratchRoot, "path-policy-artifacts", Hash("script|" + scriptRelative));
-        var stage = new SdkStage(StageName("script-items", scriptRelative), EvaluationTimeout,
+        var stage = new SdkStage(PathPolicyStageKind.Inventory, StageName("script-items", scriptRelative), EvaluationTimeout,
             "File-based SDK item evaluation", scriptRelative);
         var settings = PathPolicyBuildSettings.ForEvaluation(scriptRelative, workspace.Configuration);
         var arguments = settings.EvaluationArguments(scriptPath);
         arguments.AddRange(["--artifacts-path", artifacts, "-getItem:Compile,ProjectReference", "-getProperty:TargetFramework"]);
 
         var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-        var json = await RunSdkAsync(stage, start, workspace.LogDirectory, cancellationToken).ConfigureAwait(false);
+        var json = await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
         return ReadEvaluationContext(document.RootElement);
     }
@@ -365,149 +391,6 @@ internal static partial class PathPolicyCompilation
         var items = root.GetProperty("Items");
         return new(ReadProperty(root.GetProperty("Properties"), "TargetFramework"),
             ReadItemPaths(items.GetProperty("Compile")), ReadItemPaths(items.GetProperty("ProjectReference")));
-    }
-
-    private static async Task<LoadedProjectContext> CreateLoadedContextAsync(CompilerWorkspace workspace, PathPolicyOwner owner,
-        CompilerCapture output, string projectPath, CancellationToken cancellationToken,
-        Dictionary<(string Path, MetadataReferenceProperties Properties), MetadataReference>? batchReferences = null)
-    {
-        var ownerLabel = owner.ToString();
-        if (output.CompilerArguments.Count == 0)
-            throw new InvalidOperationException($"SDK returned no C# compiler arguments for '{ownerLabel}'.");
-
-        var projectDirectory = Path.GetDirectoryName(projectPath)!;
-        var parsedArguments = CSharpCommandLineParser.Default.Parse(output.CompilerArguments,
-            projectDirectory, sdkDirectory: null, additionalReferenceDirectories: string.Empty);
-        if (parsedArguments.Errors.Length > 0)
-            throw new InvalidOperationException($"Roslyn could not parse SDK compiler arguments for '{ownerLabel}': "
-                + string.Join("; ", parsedArguments.Errors.Select(error => error.ToString())));
-
-        var references = ResolveMetadataReferences(parsedArguments, projectDirectory, ownerLabel, batchReferences);
-
-        var generatedFilesDirectory = ResolveGeneratedFilesDirectory(output.CompilerGeneratedFilesOutputPath,
-            projectPath, workspace.SnapshotRoot, workspace.ScratchRoot, ownerLabel);
-        if (!Directory.Exists(generatedFilesDirectory))
-            throw new DirectoryNotFoundException($"SDK did not create the compiler-generated source directory for '{ownerLabel}': '{generatedFilesDirectory}'.");
-
-        var compilerSourcePaths = parsedArguments.SourceFiles
-            .Select(source => Path.GetFullPath(source.Path, projectDirectory))
-            .Distinct(PathComparer)
-            .ToArray();
-        var generatedSources = Directory.EnumerateFiles(generatedFilesDirectory, "*.cs", SearchOption.AllDirectories)
-            .Select(Path.GetFullPath)
-            .OrderBy(path => path, PathComparer);
-        var sourcePaths = compilerSourcePaths.Concat(generatedSources).Distinct(PathComparer).ToArray();
-        var trees = await ParseSyntaxTreesAsync(workspace.SnapshotRoot, workspace.ScratchRoot, output.NuGetPackageRoot, sourcePaths,
-            parsedArguments, cancellationToken).ConfigureAwait(false);
-        var compilation = CSharpCompilation.Create(parsedArguments.CompilationName ?? Hash(ownerLabel), trees,
-            references, (CSharpCompilationOptions)parsedArguments.CompilationOptions);
-        var sourceTreeMap = trees.ToDictionary(tree => Path.GetFullPath(tree.FilePath), tree => tree, PathComparer);
-        return new(owner, output.IsTest, compilation, sourceTreeMap,
-            compilerSourcePaths.ToHashSet(PathComparer), parsedArguments);
-    }
-
-    private static IReadOnlyList<MetadataReference> ResolveMetadataReferences(
-        CSharpCommandLineArguments arguments, string baseDirectory, string owner,
-        Dictionary<(string Path, MetadataReferenceProperties Properties), MetadataReference>? batchReferences)
-    {
-        var resolved = new List<MetadataReference>(arguments.MetadataReferences.Length);
-        foreach (var reference in arguments.MetadataReferences)
-        {
-            var referencePath = ResolveReferencePath(reference.Reference, baseDirectory,
-                arguments.ReferencePaths);
-            if (referencePath is null)
-                throw new InvalidOperationException($"SDK compiler reference '{reference.Reference}' could not be resolved for '{owner}'.");
-
-            try
-            {
-                var key = (referencePath, reference.Properties);
-                if (batchReferences is null || !batchReferences.TryGetValue(key, out var metadata))
-                {
-                    metadata = MetadataReference.CreateFromFile(referencePath, reference.Properties);
-                    batchReferences?.Add(key, metadata);
-                }
-                resolved.Add(metadata);
-            }
-            catch (Exception exception) when (exception is IOException or BadImageFormatException or UnauthorizedAccessException)
-            {
-                throw new InvalidOperationException($"SDK compiler reference '{reference.Reference}' could not be loaded for '{owner}'.",
-                    exception);
-            }
-        }
-
-        return resolved;
-    }
-
-    /// <summary>Resolves a recorded compiler reference in Roslyn search order.</summary>
-    internal static string? ResolveReferencePath(string reference, string baseDirectory,
-        IReadOnlyList<string> referenceDirectories)
-    {
-        if (string.IsNullOrWhiteSpace(reference))
-            return null;
-        if (Path.IsPathRooted(reference))
-        {
-            var rootedPath = Path.GetFullPath(reference);
-            return File.Exists(rootedPath) ? rootedPath : null;
-        }
-
-        var baseCandidate = Path.GetFullPath(reference, baseDirectory);
-        if (File.Exists(baseCandidate))
-            return baseCandidate;
-
-        foreach (var directory in referenceDirectories)
-        {
-            // Roslyn resolves -lib directories against the compiler base before returning them.
-            var directoryCandidate = Path.GetFullPath(reference, directory);
-            if (File.Exists(directoryCandidate))
-                return directoryCandidate;
-        }
-
-        return null;
-    }
-
-    private static async Task<IReadOnlyList<SyntaxTree>> ParseSyntaxTreesAsync(string snapshotRoot, string scratch,
-        string nugetPackageRoot, IReadOnlyCollection<string> compilePaths, CSharpCommandLineArguments arguments,
-        CancellationToken cancellationToken)
-    {
-        // Some restored targets add package-owned sources to the real compile, such as the
-        // Microsoft.NET.Test.Sdk entry point. Use them for binding, never as candidate files.
-        var compilerRoots = new List<string> { snapshotRoot, scratch };
-        if (Path.IsPathFullyQualified(nugetPackageRoot))
-            compilerRoots.Add(Path.GetFullPath(nugetPackageRoot));
-
-        var trees = new List<SyntaxTree>(compilePaths.Count);
-        foreach (var path in compilePaths)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!compilerRoots.Any(root => IsContainedBy(root, path)))
-                throw new InvalidOperationException($"Compiler source is outside this snapshot, scratch outputs, and restored packages: '{path}'.");
-            if (!File.Exists(path))
-                throw new FileNotFoundException($"SDK compiler input is missing from its snapshot or scratch output: '{path}'.", path);
-
-            var source = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
-            var sourceText = SourceText.From(source, arguments.Encoding, arguments.ChecksumAlgorithm);
-            trees.Add(CSharpSyntaxTree.ParseText(sourceText, arguments.ParseOptions, path));
-        }
-
-        return trees;
-    }
-
-    /// <summary>Resolves the SDK's generated-source directory within the isolated compiler inputs.</summary>
-    internal static string ResolveGeneratedFilesDirectory(string generatedFilesPath, string projectPath,
-        string snapshotRoot, string scratch, string owner)
-    {
-        if (string.IsNullOrWhiteSpace(generatedFilesPath))
-            throw new InvalidOperationException($"SDK returned no compiler-generated source directory for '{owner}'.");
-
-        var projectDirectory = Path.GetDirectoryName(projectPath)!;
-        var normalizedGeneratedFilesPath = generatedFilesPath
-            .Replace('\\', Path.DirectorySeparatorChar)
-            .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
-        var generatedFilesDirectory = Path.GetFullPath(normalizedGeneratedFilesPath, projectDirectory);
-        if (!IsContainedBy(snapshotRoot, generatedFilesDirectory) && !IsContainedBy(scratch, generatedFilesDirectory))
-            throw new InvalidOperationException($"SDK compiler-generated source directory for '{owner}' is outside this snapshot and its scratch outputs: '{generatedFilesDirectory}'.");
-
-        return generatedFilesDirectory;
     }
 
     private static void AddOwnedContexts(IEnumerable<(string FullPath, string RelativePath)> selectedSources, LoadedProjectContext loaded,
@@ -651,7 +534,7 @@ internal static partial class PathPolicyCompilation
                     throw new InvalidOperationException($"Explicit compiler fixtures unexpectedly became normal Compile items in '{loaded.Owner}': "
                         + string.Join(", ", compilePaths.Select(path => RelativePath(snapshotRoot, path))));
 
-                var fixtureTrees = await ParseSyntaxTreesAsync(snapshotRoot, workspace.ScratchRoot, string.Empty, fixturePaths,
+                var fixtureTrees = await workspace.Models.ParseSyntaxTreesAsync(string.Empty, fixturePaths,
                     loaded.Arguments, cancellationToken).ConfigureAwait(false);
                 var fixtureCompilation = loaded.Compilation.AddSyntaxTrees(fixtureTrees);
                 var fixtureDirectory = RelativePath(snapshotRoot, Path.GetDirectoryName(fixturePaths[0])!);
@@ -741,18 +624,49 @@ internal static partial class PathPolicyCompilation
         return false;
     }
 
+    /// <summary>Maps SDK input names to both individual queries and batch task parameters.</summary>
+    /// <remarks>Keep compiler arguments as items so MSBuild preserves their order and escaping.</remarks>
+    private static class CaptureFields
+    {
+        internal const string Framework = "TargetFramework";
+        internal const string IsTest = "IsTestProject";
+        internal const string Generated = "CompilerGeneratedFilesOutputPath";
+        internal const string Packages = "NuGetPackageRoot";
+        internal const string Arguments = "CscCommandLineArgs";
+
+        private static readonly (string Property, string Parameter)[] Properties =
+        [
+            (Framework, nameof(PathPolicyCaptureTask.Framework)),
+            (IsTest, nameof(PathPolicyCaptureTask.IsTest)),
+            (Generated, nameof(PathPolicyCaptureTask.Generated)),
+            (Packages, nameof(PathPolicyCaptureTask.Packages)),
+        ];
+
+        /// <summary>Arguments that request the compiler response as SDK JSON after an individual build.</summary>
+        internal static readonly IReadOnlyList<string> Query =
+            ["-getItem:" + Arguments, "-getProperty:" + string.Join(',', Properties.Select(field => field.Property))];
+
+        /// <summary>Creates the equivalent task attributes for each new batch target.</summary>
+        internal static IEnumerable<XAttribute> TaskBindings()
+        {
+            foreach (var (property, parameter) in Properties)
+                yield return new XAttribute(parameter, $"$({property})");
+            yield return new XAttribute(nameof(PathPolicyCaptureTask.Arguments), $"@({Arguments})");
+        }
+    }
+
     private static CompilerCapture ParseCompilerCapture(string json)
     {
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
         var properties = root.GetProperty("Properties");
         var items = root.GetProperty("Items");
-        var targetFramework = ReadProperty(properties, "TargetFramework");
-        var isTest = bool.TryParse(ReadProperty(properties, "IsTestProject"), out var testProject) && testProject;
-        var compilerArguments = ReadItemIdentities(items, "CscCommandLineArgs");
-        var generatedFilesPath = ReadProperty(properties, "CompilerGeneratedFilesOutputPath");
-        var nugetPackageRoot = ReadProperty(properties, "NuGetPackageRoot");
-        return new(targetFramework, isTest, compilerArguments, generatedFilesPath, nugetPackageRoot);
+        return new CompilerCapture(
+            ReadProperty(properties, CaptureFields.Framework),
+            CompilerCapture.ParseTestFlag(ReadProperty(properties, CaptureFields.IsTest)),
+            ReadItemIdentities(items, CaptureFields.Arguments),
+            ReadProperty(properties, CaptureFields.Generated),
+            ReadProperty(properties, CaptureFields.Packages));
     }
 
     private static string ReadProperty(JsonElement properties, string name)
@@ -769,35 +683,19 @@ internal static partial class PathPolicyCompilation
         return values.EnumerateArray().Select(item => item.GetProperty("Identity").GetString() ?? string.Empty).ToArray();
     }
 
-    /// <summary>Checks lexical containment of a resolved SDK path without following symbolic links.</summary>
-    /// <param name="root">Absolute directory used for the boundary check.</param>
-    /// <param name="path">Absolute path of a compiler input, output or target definition.</param>
-    /// <returns>True for the root or a descendant. Siblings and paths on other volumes are outside.</returns>
-    internal static bool IsContainedBy(string root, string path)
-    {
-        var relative = Path.GetRelativePath(root, Path.GetFullPath(path));
-        return !Path.IsPathRooted(relative) && relative != ".."
-            && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
-    }
-
-    private static string RelativePath(string root, string path)
-        => Path.GetRelativePath(root, Path.GetFullPath(path)).Replace(Path.DirectorySeparatorChar, '/');
-
     private static PathPolicyOwner CreateOwner(string ownerPath, string targetFramework, string configuration)
         => new(ownerPath, targetFramework.Length == 0 ? "unspecified" : targetFramework, configuration);
 
     private static string StageName(string prefix, string stableName) => "path-policy-" + prefix + "-" + Hash(stableName);
 
-    private static string Hash(string value)
-        => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..16];
-
     /// <summary>Execution limits and failure attribution for one SDK invocation.</summary>
+    /// <param name="Kind">Work counted when the SDK process exits.</param>
     /// <param name="Name">Stable stage identifier and log filename stem within this configuration.</param>
     /// <param name="Timeout">Maximum duration of this attempt, independent of caller cancellation.</param>
     /// <param name="Operation">Diagnostic label identifying the work that failed.</param>
     /// <param name="Subject">Owner or configuration to report when a diagnostic has no more specific owner.</param>
     /// <param name="ResolveOwner">Optional lookup from the complete diagnostic to a more specific compiler owner.</param>
-    private sealed record SdkStage(string Name, TimeSpan Timeout, string Operation, string Subject,
+    private sealed record SdkStage(PathPolicyStageKind Kind, string Name, TimeSpan Timeout, string Operation, string Subject,
         Func<string, string?>? ResolveOwner = null)
     {
         /// <summary>Reports the most specific available owner before the command truncates a long diagnostic.</summary>
@@ -805,14 +703,15 @@ internal static partial class PathPolicyCompilation
             new($"{Operation} failed for '{ResolveOwner?.Invoke(detail) ?? Subject}' with exit code {exitCode}. {detail}");
     }
 
-    private static async Task<string> RunSdkAsync(SdkStage stage, System.Diagnostics.ProcessStartInfo start,
-        string logDirectory, CancellationToken cancellationToken)
+    private static async Task<string> RunSdkAsync(CompilerWorkspace workspace, SdkStage stage,
+        System.Diagnostics.ProcessStartInfo start, CancellationToken cancellationToken)
     {
-        var logPath = PathUtils.PathUnder(logDirectory, stage.Name + ".log");
+        var logPath = PathUtils.PathUnder(workspace.LogDirectory, stage.Name + ".log");
         PackedProofProcess.Result process;
         try
         {
-            process = await PackedProofProcess.RunAsync(stage.Name, start, logPath, cancellationToken, stage.Timeout)
+            process = await PackedProofProcess.RunAsync(stage.Name, start, logPath, cancellationToken, stage.Timeout,
+                recordExit: workspace.RecordStage is { } record ? _ => record(stage.Kind) : null)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -834,15 +733,19 @@ internal static partial class PathPolicyCompilation
     }
 
     /// <summary>Binds one configuration's SDK stages to the same snapshot and scratch directories.</summary>
-    private sealed class CompilerWorkspace(string snapshotRoot, string dotnet, string scratchRoot, string configuration,
-        PathPolicyConfigFixtureBaseline? configBaseline)
+    private sealed class CompilerWorkspace(string snapshotRoot, string dotnet, string scratchRoot, PathPolicyCompilationOptions options)
     {
         private readonly Dictionary<PathPolicyFixturePackages, PathPolicyFixtureFeed> _fixtureFeeds = [];
         private readonly Dictionary<ProjectCaptureKey, LoadedProjectContext> _captures = [];
         internal string SnapshotRoot { get; } = snapshotRoot;
         internal string Dotnet { get; } = dotnet;
         internal string ScratchRoot { get; } = scratchRoot;
-        internal string Configuration { get; } = configuration;
+
+        /// <summary>Builds Roslyn models only from inputs admitted for this workspace.</summary>
+        internal PathPolicyModelBuilder Models { get; } = new(snapshotRoot, scratchRoot);
+
+        internal string Configuration => options.Configuration;
+        internal Action<PathPolicyStageKind>? RecordStage => options.RecordStage;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
 
         /// <summary>Identifies a capture in repository-relative diagnostics and source results.</summary>
@@ -879,7 +782,7 @@ internal static partial class PathPolicyCompilation
             if (!_fixtureFeeds.TryGetValue(family, out var feed))
             {
                 feed = await PathPolicyFixtureFeed.PrepareAsync(SnapshotRoot, ScratchRoot, Dotnet, Configuration,
-                    family, configBaseline, cancellationToken).ConfigureAwait(false);
+                    family, options.ConfigBaseline, cancellationToken).ConfigureAwait(false);
                 _fixtureFeeds.Add(family, feed);
             }
             feed.AddCompilerArguments(entry, arguments);
@@ -888,31 +791,8 @@ internal static partial class PathPolicyCompilation
 
     private sealed record NormalizedPath(string RelativePath, string FullPath);
 
-    /// <summary>Identifies a project build within one configuration and snapshot, independent of source selection.</summary>
-    private readonly record struct ProjectCaptureKey(string ProjectPath, string TargetFramework)
-    {
-        public bool Equals(ProjectCaptureKey other) =>
-            PathComparer.Equals(ProjectPath, other.ProjectPath) && TargetFramework == other.TargetFramework;
-
-        public override int GetHashCode() => HashCode.Combine(PathComparer.GetHashCode(ProjectPath), TargetFramework);
-    }
-
     /// <summary>Controls whether source selection includes every authored compiler input for this owner.</summary>
     private sealed record ProjectSelection(ProjectCaptureKey Key, bool IsExpanded);
-
-    /// <summary>Compiler response shared by individual SDK builds and the batch capture task.</summary>
-    /// <param name="TargetFramework">Framework evaluated by the SDK.</param>
-    /// <param name="IsTest">Whether the owner is an MSBuild test project.</param>
-    /// <param name="CompilerArguments">Ordered arguments from CoreCompile, empty when compilation was skipped.</param>
-    /// <param name="CompilerGeneratedFilesOutputPath">Generated source directory as reported by the SDK.</param>
-    /// <param name="NuGetPackageRoot">Package cache root used by this build, when available.</param>
-    internal sealed record CompilerCapture(string TargetFramework, bool IsTest,
-        IReadOnlyList<string> CompilerArguments,
-        string CompilerGeneratedFilesOutputPath, string NuGetPackageRoot);
-
-    private sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,
-        CSharpCompilation Compilation, IReadOnlyDictionary<string, SyntaxTree> SyntaxTrees,
-        IReadOnlySet<string> CompilerSourcePaths, CSharpCommandLineArguments Arguments);
 }
 
 /// <summary>A semantic model associated with one source path and the SDK compiler owner that compiled it.</summary>

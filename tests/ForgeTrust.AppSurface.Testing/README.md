@@ -20,10 +20,48 @@ Use `ResolveExisting()` when the subprocess needs a host that exists on disk. It
 three sources in order, skips missing candidates, and returns a fully qualified path. Relative
 host hints, roots, and `PATH` entries resolve against the current directory. The host name under
 `DOTNET_ROOT` and `PATH` is `dotnet.exe` on Windows and `dotnet` on other platforms.
+Use `ResolveExisting()` for ordinary [coverage lease probe](../ForgeTrust.AppSurface.CoverageLeaseProbe/ProbeProcess.cs)
+launches, including self-relaunches. Preserve an explicitly selected host or renamed apphost in tests
+that exercise its identity. Pass the managed probe DLL to the host even when a native executable
+started the parent.
 
 The tests exercise both internal explicit-input overloads with temporary files and supplied
 environment values. Keep these helpers limited to test subprocess host selection. Production
 command validation follows its own rules. [Resolver tests](../ForgeTrust.AppSurface.Testing.Tests/TestDotnetHostTests.cs)
+
+## Run the coverage lease probe
+
+For tests that run the [probe](../ForgeTrust.AppSurface.CoverageLeaseProbe/Program.cs) with `dotnet`,
+use [`CoverageLeaseProbeStager.ResolveAssemblyPath()`](CoverageLeaseProbeStager.cs). It uses the test
+output's configuration and defaults to `net10.0`. Pass a target framework explicitly when the test
+must match its own framework. The resolver only computes the path. Build the probe through a project
+reference and check that the DLL exists before launch when the test needs a specific diagnostic.
+
+Use `Stage()` when the fixture needs a renamed executable. It copies the build output into the fixture
+directory. Wait for the process to exit before calling `DeleteAfterExit()` on the staged executable.
+
+## Exchange receipt settlement records
+
+The [receipt settlement protocol](ReceiptSettlementProtocol.cs) defines the test-only JSON records and
+file names used by the [probe](../ForgeTrust.AppSurface.CoverageLeaseProbe/SettlementProbe.cs) and its
+[settlement tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReceiptSettlementProcessTests.cs).
+Use its constants with `TestPathUtils.PathUnder` when locating records beneath the fixture's record root.
+The [owned-child tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceOwnedChildFailureCoverageTests.cs)
+also use the heartbeat and root markers.
+
+The [holder](../ForgeTrust.AppSurface.CoverageLeaseProbe/SettlementProbe.cs) starts the client with a
+private input pipe. It publishes the execution ID, nonce and client PID together before sending the
+execution ID through that pipe. If the holder exits first, the client sees EOF and exits with code 5
+without starting a heartbeat. During cleanup, use the PID in the holder's record to join the client.
+Its independent launch record is required for successful admission and may be absent after a failure.
+
+The probe publishes complete JSON records by moving a temporary sibling into place. Heartbeats are
+appended as newline-delimited JSON, so readers should ignore an unfinished final line. A stop request
+contains the execution ID and nonce separated by `|`. The child continues until both match, including
+when the controller has only partially written the marker. Tests should independently assert identities,
+process exits, and receipt state after reading the shared record types.
+Use `ReceiptSettlementProtocol.FormatStopMarker(executionId, nonce)` to write or compare the exact
+marker. The formatter preserves whitespace and the reader uses ordinal comparison.
 
 ## Carry the SDK selection into fixtures
 

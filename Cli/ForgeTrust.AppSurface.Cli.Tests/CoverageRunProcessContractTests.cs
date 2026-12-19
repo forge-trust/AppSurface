@@ -690,7 +690,7 @@ public sealed class CoverageRunProcessContractTests
         var arguments = new List<string> { FindProbeAssembly(), "process", mode };
         arguments.AddRange(modeArguments);
         return new CoverageRunProcessRequest(
-            "dotnet",
+            TestDotnetHost.ResolveExisting(),
             arguments,
             workingDirectory,
             null,
@@ -700,28 +700,10 @@ public sealed class CoverageRunProcessContractTests
 
     private static string FindProbeAssembly()
     {
-        var baseDirectory = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
-        var output = new DirectoryInfo(baseDirectory);
-        var configuration = output.Parent?.Name ?? "Debug";
-        var targetFramework = output.Name;
-        for (var directory = output; directory is not null; directory = directory.Parent)
-        {
-            if (File.Exists(Path.Join(directory.FullName, "Cli", "ForgeTrust.AppSurface.Cli.Tests", "ForgeTrust.AppSurface.Cli.Tests.csproj")))
-            {
-                var probeAssembly = Path.Join(
-                    directory.FullName,
-                    "tests",
-                    "ForgeTrust.AppSurface.CoverageLeaseProbe",
-                    "bin",
-                    configuration,
-                    targetFramework,
-                    "ForgeTrust.AppSurface.CoverageLeaseProbe.dll");
-                Assert.True(File.Exists(probeAssembly), $"The process probe was not built: {probeAssembly}");
-                return probeAssembly;
-            }
-        }
-
-        throw new InvalidOperationException("The AppSurface repository root could not be found from the test output directory.");
+        var targetFramework = new DirectoryInfo(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory)).Name;
+        var probeAssembly = CoverageLeaseProbeStager.ResolveAssemblyPath(targetFramework);
+        Assert.True(File.Exists(probeAssembly), $"The process probe was not built: {probeAssembly}");
+        return probeAssembly;
     }
 
     private static CoverageRunWatchdogSupervisor CreateSupervisor(FakeInMemoryConsole console)

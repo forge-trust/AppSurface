@@ -195,7 +195,7 @@ public sealed class PathPolicyInventoryTask : ITask
     {
         var sdk = project.GetPropertyValue("MSBuildToolsPath");
         return project.Targets.Values.Any(target =>
-            target.Children.Any(WritesReferences) && !PathPolicyCompilation.IsContainedBy(sdk, target.Location.File));
+            target.Children.Any(WritesReferences) && !PathPolicyCompilerPaths.IsContainedBy(sdk, target.Location.File));
     }
 
     // AssignProjectConfiguration and ResolveProjectReferences work on copies of ProjectReference.
@@ -335,7 +335,8 @@ public sealed class PathPolicyBatchFilterTask : ITask
 
         var targets = PathPolicyBatchRequest.CaptureTargets(Directory);
         var properties = request.Settings.CaptureProperties();
-        properties[PathPolicyMsBuild.CaptureImportProperty] = targets;
+        // ProjectCollection parses import lists too. Match the driver's escaped global property.
+        properties[PathPolicyMsBuild.CaptureImportProperty] = PathPolicyMsBuild.EscapePath(targets);
         return PathPolicyBatchDecision.Completed(compatible.Where(path =>
             ImportsCaptureTarget(collection.LoadProject(path, properties, toolsVersion: null), targets)).ToArray());
     }

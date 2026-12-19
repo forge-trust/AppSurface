@@ -55,14 +55,9 @@ internal static partial class PathPolicyVerifier
         var baseTree = range.HeadCommit == range.BaseCommit ? headTree
             : await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.BaseCommit, cancellationToken);
         var headFiles = headTree.Files;
-        var baseFiles = baseTree.Files;
         var exceptions = PathPolicyExceptions.Parse(await RepositoryGitChanges.ReadPathPolicyBlobAsync(
             repository, headTree.Commit, PathPolicyExceptions.RepositoryPath, cancellationToken));
 
-        var renamed = range.Paths.Where(path => path.Kind == "renamed" && path.PreviousPath is not null)
-            .ToDictionary(path => path.Path, path => path.PreviousPath!, StringComparer.Ordinal);
-        var added = range.Paths.Where(path => path.Kind is "added" or "copied")
-            .Select(path => path.Path).ToHashSet(StringComparer.Ordinal);
         var directlyChangedSources = range.Paths.Select(path => path.Path)
             .Where(path => IsSource(path) && headFiles.ContainsKey(path)).ToArray();
         var requiredPaths = directlyChangedSources.Concat(exceptions.Entries.Select(entry => entry.Path))
@@ -107,11 +102,12 @@ internal static partial class PathPolicyVerifier
                 LateSourceCandidates: requiredPaths), cancellationToken);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
-            // Pairing only needs base contexts for files with head findings to account for.
-            var beforePaths = head.Select(item => item.Path)
-                .Where(path => pathsToCompare.Contains(path) && !added.Contains(path))
-                .Select(path => renamed.GetValueOrDefault(path, path))
-                .Where(path => IsSource(path) && baseFiles.ContainsKey(path))
+            // Resolve each file once so the base scan and occurrence matching agree about copies and renames.
+            var matcher = new OccurrenceMatcher(repository, scratch, range, baseTree, headTree);
+            var files = head.Where(item => pathsToCompare.Contains(item.Path))
+                .GroupBy(item => item.Path, StringComparer.Ordinal)
+                .Select(file => (Findings: file, Comparison: matcher.FindBase(file.Key))).ToArray();
+            var beforePaths = files.Select(file => file.Comparison?.BasePath).OfType<string>()
                 .Distinct(StringComparer.Ordinal).ToArray();
 
             var before = new List<Occurrence>();
@@ -135,15 +131,12 @@ internal static partial class PathPolicyVerifier
             var approved = ValidateExceptions(exceptions, head);
             var baseByPath = before.ToLookup(item => item.Path, StringComparer.Ordinal);
             var violations = new List<Occurrence>();
-            foreach (var file in head.Where(item => pathsToCompare.Contains(item.Path)).GroupBy(item => item.Path, StringComparer.Ordinal))
+            foreach (var (findings, comparison) in files)
             {
-                var oldName = renamed.GetValueOrDefault(file.Key, file.Key);
-                var old = added.Contains(file.Key) ? [] : baseByPath[oldName].ToArray();
-                HashSet<Occurrence> matching = old.Length == 0
+                HashSet<Occurrence> matching = comparison is null || !baseByPath.Contains(comparison.BasePath)
                     ? []
-                    : await PairAsync(repository, scratch, range, oldName, file.Key, old, file.ToArray(), renamed,
-                        baseFiles[oldName].ObjectId == headFiles[file.Key].ObjectId, cancellationToken);
-                violations.AddRange(file.Where(item => !matching.Contains(item) && !approved.Contains(item.BoundPosition)));
+                    : await matcher.PairAsync(comparison, baseByPath[comparison.BasePath], findings, cancellationToken);
+                violations.AddRange(findings.Where(item => !matching.Contains(item) && !approved.Contains(item.BoundPosition)));
             }
 
             WriteViolations(violations);
@@ -496,9 +489,13 @@ internal static partial class PathPolicyVerifier
         {
             var result = new List<Occurrence>();
             var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
-            var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(request.Root, configuration), request.Paths, request.Dotnet,
-                PathUtils.PathUnder(request.Scratch, configuration), scanToken, request.ExpandOwners, request.LateSourceCandidates, configuration,
-                configBaseline);
+            var options = new PathPolicyCompilationOptions(
+                ExpandOwners: request.ExpandOwners,
+                LateSourceCandidates: request.LateSourceCandidates,
+                Configuration: configuration,
+                ConfigBaseline: configBaseline);
+            var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(request.Root, configuration),
+                request.Paths, request.Dotnet, PathUtils.PathUnder(request.Scratch, configuration), scanToken, options);
             var covered = contexts.Select(context => context.Path).ToHashSet(StringComparer.Ordinal);
             foreach (var context in contexts)
             {
@@ -574,58 +571,101 @@ internal static partial class PathPolicyVerifier
         return approved;
     }
 
-    private static async Task<HashSet<Occurrence>> PairAsync(string repository, string scratch, RepositoryChangeSet range, string oldPath,
-        string newPath, Occurrence[] before, Occurrence[] after, IReadOnlyDictionary<string, string> renamed,
-        bool unchangedText, CancellationToken cancellationToken)
+    /// <summary>Identifies one source across both snapshots. Equal blob IDs allow pairing without a line diff.</summary>
+    private sealed record SourceComparison(string BasePath, string HeadPath, bool UnchangedText);
+
+    /// <summary>Applies the same rename map to source paths and compiler owners for a single comparison.</summary>
+    /// <remarks>Pair files sequentially because line diffs reuse the verification's scratch files.</remarks>
+    private sealed class OccurrenceMatcher(string repository, string scratch, RepositoryChangeSet range,
+        RepositoryTreeSnapshot baseTree, RepositoryTreeSnapshot headTree)
     {
-        var result = new HashSet<Occurrence>();
-        var baseGroups = before.ToLookup(item => (item.Owner, item.PairingKey));
-        IReadOnlyList<Hunk>? hunks = unchangedText ? [] : null;
-        foreach (var current in after.GroupBy(item => (Owner: BaseOwner(item.Owner, renamed), item.PairingKey)))
+        private readonly Dictionary<string, string> _renamed = range.Paths.Where(path => path.Kind == "renamed" && path.PreviousPath is not null)
+            .ToDictionary(path => path.Path, path => path.PreviousPath!, StringComparer.Ordinal);
+        private readonly HashSet<string> _added = range.Paths.Where(path => path.Kind is "added" or "copied")
+            .Select(path => path.Path).ToHashSet(StringComparer.Ordinal);
+
+        /// <summary>Finds the prior C# source. New files and copies cannot inherit existing findings.</summary>
+        internal SourceComparison? FindBase(string headPath)
         {
-            var old = baseGroups[current.Key].ToList();
-            if (old.Count == 0) continue;
-            var pending = current.ToList();
-            var repeated = old.Count > 1 || pending.Count > 1;
-            hunks ??= await ReadHunksAsync(repository, scratch, range, oldPath, newPath, cancellationToken);
-            foreach (var item in pending.ToArray())
-            {
-                var mapped = MapLine(item.Line, hunks);
-                if (mapped is null) continue;
-                var sinkMapped = item.SinkLine is { } sink ? MapLine(sink, hunks) : null;
-                var sameLine = old.Where(candidate => candidate.Site == item.Site && candidate.Line == mapped && candidate.Column == item.Column &&
-                    candidate.SinkLine == sinkMapped).Take(2).ToArray();
-                if (sameLine.Length != 1) continue;
-                old.Remove(sameLine[0]);
-                pending.Remove(item);
-                result.Add(item);
-            }
+            var basePath = _renamed.GetValueOrDefault(headPath, headPath);
+            if (_added.Contains(headPath) || !IsSource(basePath) || !baseTree.Files.TryGetValue(basePath, out var blob))
+                return null;
 
-            foreach (var currentAnchor in pending.GroupBy(item => (item.Anchor, item.Site))
-                .Where(group => group.Count() == 1).ToArray())
-            {
-                var anchored = old.Where(item => (item.Anchor, item.Site) == currentAnchor.Key).Take(2).ToArray();
-                if (anchored.Length != 1) continue;
-                var item = currentAnchor.Single();
-                if (!repeated && (!Corresponds(anchored[0].Line, item.Line, hunks)
-                    || !Corresponds(anchored[0].SinkLine, item.SinkLine, hunks)))
-                    continue;
-                old.Remove(anchored[0]);
-                pending.Remove(item);
-                result.Add(item);
-            }
-            if (!repeated && old.Count == 1 && pending.Count == 1 && old[0].Site == pending[0].Site
-                && Corresponds(old[0].Line, pending[0].Line, hunks)
-                && Corresponds(old[0].SinkLine, pending[0].SinkLine, hunks))
-                result.Add(pending[0]);
-            if (repeated && old.Count > 0 && pending.Count > 0)
-                throw new InvalidOperationException($"C# path policy could not match repeated occurrences in '{newPath}' near line {pending[0].Line}. Separate the edits or make the expression's owning statement distinct.");
+            return new(basePath, headPath, blob.ObjectId == headTree.Files[headPath].ObjectId);
         }
-        return result;
-    }
 
-    private static PathPolicyOwner BaseOwner(PathPolicyOwner owner, IReadOnlyDictionary<string, string> renamed)
-        => renamed.TryGetValue(owner.EntryPath, out var previous) ? owner with { EntryPath = previous } : owner;
+        /// <summary>Matches existing findings by owner and location. Reads line changes only for plausible matches.</summary>
+        internal async Task<HashSet<Occurrence>> PairAsync(SourceComparison file, IEnumerable<Occurrence> before,
+            IEnumerable<Occurrence> after, CancellationToken cancellationToken)
+        {
+            var result = new HashSet<Occurrence>();
+            var baseGroups = before.ToLookup(item => (item.Owner, item.PairingKey));
+            IReadOnlyList<Hunk>? hunks = file.UnchangedText ? [] : null;
+            foreach (var current in after.GroupBy(item => (Owner: BaseOwner(item.Owner), item.PairingKey)))
+            {
+                var old = baseGroups[current.Key].ToList();
+                if (old.Count == 0) continue;
+                var pending = current.ToList();
+                var repeated = old.Count > 1 || pending.Count > 1;
+                hunks ??= await ReadHunksAsync(file, cancellationToken);
+                foreach (var item in pending.ToArray())
+                {
+                    var mapped = MapLine(item.Line, hunks);
+                    if (mapped is null) continue;
+                    var sinkMapped = item.SinkLine is { } sink ? MapLine(sink, hunks) : null;
+                    var sameLine = old.Where(candidate => candidate.Site == item.Site && candidate.Line == mapped && candidate.Column == item.Column &&
+                        candidate.SinkLine == sinkMapped).Take(2).ToArray();
+                    if (sameLine.Length != 1) continue;
+                    old.Remove(sameLine[0]);
+                    pending.Remove(item);
+                    result.Add(item);
+                }
+
+                foreach (var currentAnchor in pending.GroupBy(item => (item.Anchor, item.Site))
+                    .Where(group => group.Count() == 1).ToArray())
+                {
+                    var anchored = old.Where(item => (item.Anchor, item.Site) == currentAnchor.Key).Take(2).ToArray();
+                    if (anchored.Length != 1) continue;
+                    var item = currentAnchor.Single();
+                    if (!repeated && (!Corresponds(anchored[0].Line, item.Line, hunks)
+                        || !Corresponds(anchored[0].SinkLine, item.SinkLine, hunks)))
+                        continue;
+                    old.Remove(anchored[0]);
+                    pending.Remove(item);
+                    result.Add(item);
+                }
+                if (!repeated && old.Count == 1 && pending.Count == 1 && old[0].Site == pending[0].Site
+                    && Corresponds(old[0].Line, pending[0].Line, hunks)
+                    && Corresponds(old[0].SinkLine, pending[0].SinkLine, hunks))
+                    result.Add(pending[0]);
+                if (repeated && old.Count > 0 && pending.Count > 0)
+                    throw new InvalidOperationException($"C# path policy could not match repeated occurrences in '{file.HeadPath}' near line {pending[0].Line}. Separate the edits or make the expression's owning statement distinct.");
+            }
+            return result;
+        }
+
+        private PathPolicyOwner BaseOwner(PathPolicyOwner owner)
+            => _renamed.TryGetValue(owner.EntryPath, out var previous) ? owner with { EntryPath = previous } : owner;
+
+        private async Task<IReadOnlyList<Hunk>> ReadHunksAsync(SourceComparison file, CancellationToken cancellationToken)
+        {
+            var beforePath = PathUtils.PathUnder(scratch, "pairing-before.txt");
+            var afterPath = PathUtils.PathUnder(scratch, "pairing-after.txt");
+            await WriteComparisonTextAsync(baseTree.Commit, file.BasePath, beforePath);
+            await WriteComparisonTextAsync(headTree.Commit, file.HeadPath, afterPath);
+            var diff = await RepositoryGitChanges.DiffPathPolicyLinesAsync(scratch, beforePath, afterPath, cancellationToken);
+            return diff.Split('\n').Select(line => HunkHeader().Match(line)).Where(match => match.Success)
+                .Select(match => new Hunk(Number(match, 1, 0), Number(match, 2, 1), Number(match, 3, 0), Number(match, 4, 1))).ToArray();
+
+            async Task WriteComparisonTextAsync(string commit, string path, string destination)
+            {
+                var text = await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, commit, path, cancellationToken);
+                // Use the same line boundaries as Roslyn's source positions before taking Git's line diff.
+                var lines = SourceText.From(text).Lines.Select(line => line.ToString());
+                await File.WriteAllTextAsync(destination, string.Join('\n', lines), cancellationToken);
+            }
+        }
+    }
 
     private static bool Corresponds(int? before, int? after, IReadOnlyList<Hunk> hunks)
     {
@@ -636,26 +676,6 @@ internal static partial class PathPolicyVerifier
         return hunks.Any(hunk =>
             before >= hunk.OldStart && before < hunk.OldStart + hunk.OldCount
             && after >= hunk.NewStart && after < hunk.NewStart + hunk.NewCount);
-    }
-
-    private static async Task<IReadOnlyList<Hunk>> ReadHunksAsync(string repository, string scratch, RepositoryChangeSet range, string oldPath,
-        string newPath, CancellationToken cancellationToken)
-    {
-        var beforePath = PathUtils.PathUnder(scratch, "pairing-before.txt");
-        var afterPath = PathUtils.PathUnder(scratch, "pairing-after.txt");
-        await WriteComparisonTextAsync(range.BaseCommit, oldPath, beforePath);
-        await WriteComparisonTextAsync(range.HeadCommit, newPath, afterPath);
-        var diff = await RepositoryGitChanges.DiffPathPolicyLinesAsync(scratch, beforePath, afterPath, cancellationToken);
-        return diff.Split('\n').Select(line => HunkHeader().Match(line)).Where(match => match.Success)
-            .Select(match => new Hunk(Number(match, 1, 0), Number(match, 2, 1), Number(match, 3, 0), Number(match, 4, 1))).ToArray();
-
-        async Task WriteComparisonTextAsync(string commit, string path, string destination)
-        {
-            var text = await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, commit, path, cancellationToken);
-            // Use the same line boundaries as Roslyn's source positions before taking Git's line diff.
-            var lines = SourceText.From(text).Lines.Select(line => line.ToString());
-            await File.WriteAllTextAsync(destination, string.Join('\n', lines), cancellationToken);
-        }
     }
 
     private static int Number(Match match, int group, int fallback) =>

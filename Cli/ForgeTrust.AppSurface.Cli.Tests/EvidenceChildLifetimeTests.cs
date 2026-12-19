@@ -149,10 +149,7 @@ public sealed class EvidenceChildLifetimeTests
     {
         const string sentinel = "APPSURFACE_EVIDENCE_CHILD_ENVIRONMENT_CLEAR_SENTINEL";
         using var parentSentinel = new EnvironmentVariableScope(sentinel, "set-in-parent-environment");
-        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var configuration = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).Parent!.Name;
-        var probeAssembly = TestPathUtils.PathUnder(repository, "tests", "ForgeTrust.AppSurface.CoverageLeaseProbe", "bin",
-            configuration, "net10.0", "ForgeTrust.AppSurface.CoverageLeaseProbe.dll");
+        var probeAssembly = CoverageLeaseProbeStager.ResolveAssemblyPath();
         var runtimeDirectory = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
         var dotnetRoot = runtimeDirectory.Parent!.Parent!.Parent!.FullName;
         var dotnetHost = TestPathUtils.PathUnder(dotnetRoot, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");

@@ -194,9 +194,9 @@ internal sealed class PathPolicyFixtureFeed
     {
         var lockRoot = Directory.CreateDirectory(PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project))).FullName;
         arguments.AddRange([
-            "-p:RestoreConfigFile=" + PathUtils.PathUnder(_root, "NuGet.Config"),
-            "-p:RestorePackagesPath=" + PathUtils.PathUnder(_root, "packages"),
-            "-p:NuGetLockFilePath=" + PathUtils.PathUnder(lockRoot, "packages.lock.json"),
+            "-p:RestoreConfigFile=" + PathPolicyMsBuild.EscapePath(PathUtils.PathUnder(_root, "NuGet.Config")),
+            "-p:RestorePackagesPath=" + PathPolicyMsBuild.EscapePath(PathUtils.PathUnder(_root, "packages")),
+            "-p:NuGetLockFilePath=" + PathPolicyMsBuild.EscapePath(PathUtils.PathUnder(lockRoot, "packages.lock.json")),
             "-p:RestoreLockedMode=false",
         ]);
         switch (_family)

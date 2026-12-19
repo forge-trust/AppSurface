@@ -6,6 +6,7 @@ using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Testing.ReceiptSettlementProtocol;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -400,19 +401,16 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
         using var directory = TestDirectory.Create();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var caller = new CancellationTokenSource();
-        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var configuration = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).Parent!.Name;
-        var probe = TestPathUtils.PathUnder(repository, "tests", "ForgeTrust.AppSurface.CoverageLeaseProbe", "bin",
-            configuration, "net10.0", "ForgeTrust.AppSurface.CoverageLeaseProbe.dll");
+        var probe = CoverageLeaseProbeStager.ResolveAssemblyPath();
         Assert.True(File.Exists(probe));
         var session = EvidenceChildLifetimeSession.Start("drain-descendant-" + Guid.NewGuid().ToString("N"));
-        var heartbeatPath = TestPathUtils.PathUnder(directory.Path, "heartbeat.jsonl");
-        var stopPath = TestPathUtils.PathUnder(directory.Path, "stop-child.txt");
+        var heartbeatPath = TestPathUtils.PathUnder(directory.Path, HeartbeatFile);
+        var stopPath = TestPathUtils.PathUnder(directory.Path, StopFile);
         Process? heartbeat = null;
         Task<int>? ownedRoot = null;
         try
         {
-            var startInfo = new ProcessStartInfo("dotnet")
+            var startInfo = new ProcessStartInfo(TestDotnetHost.ResolveExisting())
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -427,7 +425,7 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
             if (rootExitsBeforeCancellation)
             {
                 using var rootRecord = JsonDocument.Parse(await File.ReadAllBytesAsync(
-                    TestPathUtils.PathUnder(directory.Path, "root-process.json"), deadline.Token));
+                    TestPathUtils.PathUnder(directory.Path, RootProcessFile), deadline.Token));
                 try
                 {
                     using var root = Process.GetProcessById(rootRecord.RootElement.GetProperty("ProcessId").GetInt32());
@@ -444,7 +442,7 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
             Assert.False(await session.WaitForSettlementAsync(TimeSpan.FromMilliseconds(100), deadline.Token));
 
             await File.WriteAllTextAsync(stopPath,
-                session.ExecutionId + "|" + session.Environment[EvidenceChildLifetimeSession.NonceEnvironmentName], deadline.Token);
+                FormatStopMarker(session.ExecutionId, session.Environment[EvidenceChildLifetimeSession.NonceEnvironmentName]), deadline.Token);
             await heartbeat.WaitForExitAsync(deadline.Token).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(5), deadline.Token));
             Assert.True(session.IsSettled);
@@ -456,7 +454,7 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
             try
             {
                 await File.WriteAllTextAsync(stopPath,
-                    session.ExecutionId + "|" + session.Environment[EvidenceChildLifetimeSession.NonceEnvironmentName]);
+                    FormatStopMarker(session.ExecutionId, session.Environment[EvidenceChildLifetimeSession.NonceEnvironmentName]));
                 if (ownedRoot is not null)
                 {
                     try { await ownedRoot.WaitAsync(TimeSpan.FromSeconds(5)); }
@@ -489,12 +487,9 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
         using var caller = new CancellationTokenSource();
         Process? ownedRoot = null;
         Task<int>? child = null;
-        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var configuration = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).Parent!.Name;
-        var probe = TestPathUtils.PathUnder(repository, "tests", "ForgeTrust.AppSurface.CoverageLeaseProbe", "bin",
-            configuration, "net10.0", "ForgeTrust.AppSurface.CoverageLeaseProbe.dll");
+        var probe = CoverageLeaseProbeStager.ResolveAssemblyPath();
         Assert.True(File.Exists(probe));
-        var info = new ProcessStartInfo("dotnet")
+        var info = new ProcessStartInfo(TestDotnetHost.ResolveExisting())
         {
             UseShellExecute = false,
             RedirectStandardInput = true,
@@ -508,7 +503,7 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
         try
         {
             child = EvidenceOwnedChild.RunProcessAsync(info, session.Environment, caller.Token);
-            var pid = await HeartbeatPidAsync(TestPathUtils.PathUnder(directory.Path, "heartbeat.jsonl"), deadline.Token);
+            var pid = await HeartbeatPidAsync(TestPathUtils.PathUnder(directory.Path, HeartbeatFile), deadline.Token);
             ownedRoot = Process.GetProcessById(pid);
             Assert.False(child.IsCompleted);
 
@@ -526,8 +521,8 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
             try
             {
                 // This independent fixture shutdown also works if the API's cancellation/kill path regresses.
-                await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory.Path, "stop-child.txt"),
-                    session.ExecutionId + "|" + session.Environment[EvidenceChildLifetimeSession.NonceEnvironmentName]);
+                await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory.Path, StopFile),
+                    FormatStopMarker(session.ExecutionId, session.Environment[EvidenceChildLifetimeSession.NonceEnvironmentName]));
                 if (ownedRoot is not null)
                 {
                     try { await ownedRoot.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
@@ -553,7 +548,7 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
     {
         using var directory = TestDirectory.Create();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var path = TestPathUtils.PathUnder(directory.Path, "heartbeat.jsonl");
+        var path = TestPathUtils.PathUnder(directory.Path, HeartbeatFile);
         using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
         using var writer = new StreamWriter(stream) { AutoFlush = true };
         writer.WriteLine(JsonSerializer.Serialize(new { ProcessId = Environment.ProcessId }));
