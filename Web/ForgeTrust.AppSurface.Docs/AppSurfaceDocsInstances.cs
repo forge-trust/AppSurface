@@ -922,7 +922,8 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
             options.Versioning.MaxRewrittenFileSizeBytes,
             logger,
             catalog.IsAliasNamespaceActive,
-            catalog.ConceptSwitching);
+            catalog.ConceptSwitching,
+            options.Identity.HomeHref);
     }
 
     private void ValidateDeclarationNames()
