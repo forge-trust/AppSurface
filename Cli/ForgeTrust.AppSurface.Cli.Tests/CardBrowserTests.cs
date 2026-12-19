@@ -4,6 +4,8 @@ using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Testing;
+using ForgeTrust.RazorWire.Cli;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -132,6 +134,54 @@ public sealed class CardBrowserTests
         new object[] { new[] { "9222", "/devtools/browser/9c8d0ae3-a85c-4c7c-9311-1a0e69421419/extra" } },
         new object[] { new[] { "9222", "/devtools/browser/../browser/9c8d0ae3-a85c-4c7c-9311-1a0e69421419" } }
     ];
+
+    [Theory]
+    [InlineData(false, "Card navigation failed")]
+    [InlineData(true, "Card asset failed to load")]
+    public async Task Failed_context_cleanup_preserves_the_original_capture_error(bool assetFailure, string expected)
+    {
+        var socket = new FakeWebSocket();
+        await using var browser = new CardBrowser(socket);
+        using var client = new HttpClient();
+        var resources = new CardResources(new Uri("https://app.test"), client);
+        var capture = new CardCapture(browser, resources, new ExportCardJob("/card", "/og.png", 1200, 630), NullLogger.Instance);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var render = capture.RunAsync([], timeout.Token);
+        while (true)
+        {
+            var command = await socket.ReadSentAsync();
+            var id = command.GetProperty("id").GetInt64();
+            var method = command.GetProperty("method").GetString();
+            if (method == "Target.disposeBrowserContext")
+            {
+                Assert.Equal("ctx", command.GetProperty("params").GetProperty("browserContextId").GetString());
+                await socket.RespondErrorAsync(id, -32000, "Context already closed");
+                break;
+            }
+
+            object result = method switch
+            {
+                "Target.createBrowserContext" => new { browserContextId = "ctx" },
+                "Target.createTarget" => new { targetId = "target" },
+                "Target.attachToTarget" => new { sessionId = "session" },
+                "Page.navigate" when !assetFailure => new { errorText = "navigation refused" },
+                _ => new { }
+            };
+            await socket.RespondAsync(id, result);
+            if (method == "Page.navigate" && assetFailure)
+            {
+                await socket.EmitAsync(new
+                {
+                    sessionId = "session",
+                    method = "Network.loadingFailed",
+                    @params = new { type = "Font", errorText = "missing font" }
+                });
+            }
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => render);
+        Assert.Contains(expected, error.Message);
+    }
 
     [Fact]
     public async Task SendAsync_correlates_concurrent_responses_and_preserves_session_parameters()

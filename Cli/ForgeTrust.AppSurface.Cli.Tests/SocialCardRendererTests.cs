@@ -265,12 +265,43 @@ public sealed class SocialCardRendererTests : IDisposable
         await Assert.ThrowsAsync<ExportValidationException>(() => resources.ReadAsync(resources.Resolve("/card"), default));
     }
 
+    [Fact]
+    public async Task UntypedResourcesRetainBytesAndStillAuditTextByPath()
+    {
+        var site = new Site();
+        using var client = new HttpClient(site);
+        var resources = new CardResources(new Uri(App), client);
+        site.Bytes("bg.png", [0, 128, 255]);
+        site.Bytes("page.html", "<div data-rw-auth-state='allowed'>private</div>"u8.ToArray());
+
+        var image = await resources.ReadAsync(resources.Resolve("/bg.png"), default);
+        Assert.Equal("application/octet-stream", image.ContentType);
+        Assert.Equal(new byte[] { 0, 128, 255 }, image.Body);
+        await Assert.ThrowsAsync<ExportValidationException>(() => resources.ReadAsync(resources.Resolve("/page.html"), default));
+    }
+
+    [Fact]
+    public async Task RejectsOversizedDependencyInsteadOfFingerprintingTruncatedBytes()
+    {
+        var site = new Site();
+        using var client = new HttpClient(site);
+        var resources = new CardResources(new Uri(App), client);
+        site.Bytes("bg.png", new byte[32 * 1024 * 1024 + 1]);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            resources.ReadAsync(resources.Resolve("/bg.png"), default));
+        Assert.Contains("bg.png", error.Message);
+        Assert.Contains("32 MiB", error.Message);
+    }
+
     private sealed class Site : HttpMessageHandler
     {
         private readonly Dictionary<string, Func<HttpResponseMessage>> _routes = [];
         internal List<string> Requests { get; } = [];
         internal Func<Task>? OnRequest { get; set; }
         internal void Html(string body) => Text("card", "text/html", "<!doctype html>" + body);
+        internal void Bytes(string path, byte[] body)
+            => _routes[path] = () => new HttpResponseMessage { Content = new ByteArrayContent(body) };
         internal void Text(string path, string type, string body)
             => _routes[path] = () => new HttpResponseMessage { Content = new StringContent(body, Encoding.UTF8, type) };
         internal void Font(string font)
