@@ -65,7 +65,8 @@ internal static partial class CoverageRunTestHosts
     /// <summary>The line that precedes the test names in <c>dotnet test --list-tests</c> output.</summary>
     public const string ListingMarker = "The following Tests are available:";
 
-    [GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
+    // The first character rules out "." and "..", which would name the hosts directory or its parent.
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
     private static partial Regex HostName();
 
     /// <summary>
@@ -108,8 +109,9 @@ internal static partial class CoverageRunTestHosts
     /// <param name="value">A semicolon-separated list; white space is ignored, as the MSBuild override ignores it.</param>
     /// <returns>The names in declared order; empty when the value is null or blank.</returns>
     /// <exception cref="FormatException">
-    /// A name is not 1 to 64 characters of letters, digits, dot, underscore or hyphen; is <see cref="DefaultHost"/>;
-    /// or is listed twice (compared without regard to case, because VSTest matches trait values that way).
+    /// A name does not start with a letter or digit, is not 1 to 64 characters of letters, digits, dot, underscore or
+    /// hyphen, is <see cref="DefaultHost"/>, or is listed twice (compared without regard to case, because VSTest
+    /// matches trait values that way).
     /// </exception>
     public static IReadOnlyList<string> ParseNames(string? value)
     {
@@ -124,7 +126,7 @@ internal static partial class CoverageRunTestHosts
 
             if (!HostName().IsMatch(name))
             {
-                throw new FormatException($"TestHosts name '{name}' must be 1 to 64 letters, digits, '.', '_' or '-'.");
+                throw new FormatException($"TestHosts name '{name}' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.");
             }
 
             if (string.Equals(name, DefaultHost, StringComparison.OrdinalIgnoreCase))
@@ -185,7 +187,12 @@ internal static partial class CoverageRunTestHosts
             return "tests build their own output";
         }
 
-        return CallerOwnsSelectionOrOutput(request.TestArguments) ? "a test argument already selects or lists tests" : null;
+        if (request.Loggers.Any(WritesFixedFile))
+        {
+            return "a --logger writes one fixed file";
+        }
+
+        return CallerOwnsSelectionOrOutput(request.TestArguments) ? "a test argument already selects tests or sets their output" : null;
     }
 
     /// <summary>
@@ -194,16 +201,26 @@ internal static partial class CoverageRunTestHosts
     /// <param name="testArguments">Exact caller tokens in their original order.</param>
     /// <returns>
     /// <see langword="true"/> for <c>--filter</c>, <c>--list-tests</c>, <c>-t</c> or any test-case-filter setting,
-    /// because each host selects its tests with its own filter; and for any <c>OutDir=</c> property, because each
-    /// host runs on its own copy of the build output and passes its own <c>OutDir</c>.
+    /// because each host selects its tests with its own filter; for any <c>OutDir=</c> property and for
+    /// <c>--output</c> or <c>-o</c>, because each host runs on its own copy of the build output and the partition
+    /// check lists the default output; and for a logger with a <c>LogFilePath</c>, because every host would write
+    /// that one file.
     /// </returns>
     public static bool CallerOwnsSelectionOrOutput(IReadOnlyList<string> testArguments) =>
         testArguments.Any(argument =>
-            argument is "--filter" or "--list-tests" or "-t"
-            || argument.StartsWith("--filter:", StringComparison.OrdinalIgnoreCase)
-            || argument.StartsWith("--filter=", StringComparison.OrdinalIgnoreCase)
+            argument is "--filter" or "--list-tests" or "-t" or "--output" or "-o"
+            || HasOptionValue(argument, "--filter")
+            || HasOptionValue(argument, "--output")
             || argument.Contains("TestCaseFilter", StringComparison.OrdinalIgnoreCase)
-            || argument.Contains("OutDir=", StringComparison.OrdinalIgnoreCase));
+            || argument.Contains("OutDir=", StringComparison.OrdinalIgnoreCase)
+            || WritesFixedFile(argument));
+
+    /// <summary>Whether a logger setting names one output file, which several hosts would overwrite.</summary>
+    private static bool WritesFixedFile(string logger) => logger.Contains("LogFilePath=", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasOptionValue(string argument, string option) =>
+        argument.StartsWith(option + ":", StringComparison.OrdinalIgnoreCase)
+        || argument.StartsWith(option + "=", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Resolves how many hosts of one project may run at once.
@@ -367,9 +384,8 @@ internal static partial class CoverageRunTestHosts
     {
         var names = new List<string>();
         var markers = 0;
-        foreach (var raw in output.Split('\n'))
+        foreach (var line in output.Split('\n').Select(raw => raw.EndsWith('\r') ? raw[..^1] : raw))
         {
-            var line = raw.EndsWith('\r') ? raw[..^1] : raw;
             if (line == ListingMarker)
             {
                 markers++;
@@ -435,10 +451,8 @@ internal static partial class CoverageRunTestHosts
     public static void MergeJunit(IReadOnlyList<string> hostFiles, string destination)
     {
         var root = new XElement("testsuites");
-        foreach (var file in hostFiles)
+        foreach (var document in hostFiles.Select(LoadJunit))
         {
-            using var reader = XmlReader.Create(file, JunitReaderSettings);
-            var document = XDocument.Load(reader);
             if (document.Root is null)
             {
                 continue;
@@ -448,6 +462,12 @@ internal static partial class CoverageRunTestHosts
         }
 
         new XDocument(new XDeclaration("1.0", "utf-8", null), root).Save(destination);
+    }
+
+    private static XDocument LoadJunit(string file)
+    {
+        using var reader = XmlReader.Create(file, JunitReaderSettings);
+        return XDocument.Load(reader);
     }
 
     private static string Bound(string value) => value.Length <= 160 ? value : value[..160] + "...";
@@ -469,11 +489,22 @@ internal sealed record CoverageRunTestHostsOutcome(
 
 internal sealed partial class CoverageRunWorkflow
 {
-    private static CoverageRunTestHostPlan? ReadTestHostPlan(CoverageRunProject project, string capabilityJson)
+    /// <summary>Reads a project's host plan during preflight, turning an invalid host list into ASCOV140.</summary>
+    /// <param name="project">The project whose evaluation is read.</param>
+    /// <param name="capabilityJson">The project's evaluated properties.</param>
+    /// <param name="rejectInvalid">
+    /// Whether an invalid <c>TestHosts</c> value stops the run. Under <c>--no-test-hosts</c> the list is never used,
+    /// so an invalid one only means the project has no plan.
+    /// </param>
+    private static CoverageRunTestHostPlan? ReadTestHostPlan(CoverageRunProject project, string capabilityJson, bool rejectInvalid)
     {
         try
         {
             return CoverageRunTestHosts.TryReadPlan(capabilityJson);
+        }
+        catch (FormatException) when (!rejectInvalid)
+        {
+            return null;
         }
         catch (FormatException exception)
         {
@@ -536,6 +567,9 @@ internal sealed partial class CoverageRunWorkflow
         private readonly CoverageRunProject _project = state.Entry.Project;
         private readonly CoverageArtifactInventory? _inventory = request.ArtifactSession?.Inventory;
         private readonly string _hostsDirectory = Path.Join(driverInvocation.ProjectOutputDirectory, "hosts");
+
+        private static readonly IReadOnlyDictionary<string, string?> ListingEnvironment =
+            new Dictionary<string, string?>(StringComparer.Ordinal) { ["DOTNET_CLI_UI_LANGUAGE"] = "en" };
 
         internal async Task<CoverageRunTestHostsOutcome> RunAsync()
         {
@@ -645,7 +679,11 @@ internal sealed partial class CoverageRunWorkflow
                     log: RelativeToOutput(listLog),
                     commandOptions: ["test", "--configuration", "--list-tests", "--filter"]);
                 var listed = await workflow._dependencies.ProcessRunner.RunAsync(
-                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, listLog, operation.ObserveBytes, operation.ReserveProcess()),
+                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, listLog, operation.ObserveBytes, operation.ReserveProcess())
+                    {
+                        // ParseListing reads the English header; this setting wins over VSLANG and the system language.
+                        EnvironmentOverrides = ListingEnvironment,
+                    },
                     cancellationToken);
                 if (listed.ExitCode != 0 || !File.Exists(listLog))
                 {
@@ -677,6 +715,16 @@ internal sealed partial class CoverageRunWorkflow
             var hostTestResults = testResults
                 .Select(artifact => artifact with { Path = HostTestResultPath(hostDirectory, artifact.Format) })
                 .ToArray();
+            foreach (var artifact in hostTestResults)
+            {
+                // A host can exit without writing its results. With --no-clean an earlier run's file would still be
+                // here, and the combined report would mix that run's results with this one's.
+                if (File.Exists(artifact.Path))
+                {
+                    File.Delete(artifact.Path);
+                }
+            }
+
             var written = new[] { hostLog, hostCoverage }.Concat(hostTestResults.Select(artifact => artifact.Path)).ToArray();
             var before = written.ToDictionary(path => path, path => _inventory?.ObserveBeforeWrite(path));
             var invocation = CoverageRunDriverStrategy.CreateInvocation(request, hostDirectory, hangPlan);

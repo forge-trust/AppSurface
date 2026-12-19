@@ -1184,7 +1184,7 @@ internal sealed partial class CoverageRunWorkflow
             await CoverageRunDriverPreflight.ValidateAsync(request.CoverageDriver, request.Configuration, resolution, _dependencies.ProcessRunner, supervisor, supervisedCancellationToken,
                 request.TestArguments, (project, framework, json) =>
                 {
-                    if (framework is null && ReadTestHostPlan(project, json) is { } testHostPlan)
+                    if (framework is null && ReadTestHostPlan(project, json, rejectInvalid: request.TestHosts) is { } testHostPlan)
                     {
                         testHostPlans[project.FullPath] = testHostPlan;
                     }

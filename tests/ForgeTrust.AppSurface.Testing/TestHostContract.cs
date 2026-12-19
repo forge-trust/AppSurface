@@ -41,7 +41,8 @@ public static partial class TestHostContract
     private const string CollectionAttributeName = "Xunit.CollectionAttribute";
 
     // The same grammar `appsurface coverage run` accepts; CoverageRunTestHostsTests checks that the two agree.
-    [GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
+    // Kept equal to the runner's: the first character rules out "." and "..".
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
     private static partial Regex HostName();
 
     /// <summary>
@@ -155,9 +156,9 @@ public static partial class TestHostContract
     /// <param name="testHosts">Each test's display name and the distinct host names from its class and method traits.</param>
     /// <returns>One message per problem, in a stable order; empty when the inputs agree.</returns>
     /// <remarks>
-    /// Reported problems: a listed name that is not 1 to 64 letters, digits, dots, underscores or hyphens, the
-    /// reserved name <c>default</c> in the list, a duplicate listed name, a listed name no test uses, a trait value
-    /// that is not listed, and a test with more than one host name. The reserved name and duplicates are compared
+    /// Reported problems: a listed name that does not start with a letter or digit or is not 1 to 64 letters, digits,
+    /// dots, underscores or hyphens, the reserved name <c>default</c> in the list, a duplicate listed name, a listed
+    /// name no test uses, a trait value that is not listed, and a test with more than one host name. The reserved name and duplicates are compared
     /// without regard to case, because the test runner matches trait values that way and
     /// <c>appsurface coverage run</c> refuses the same lists.
     /// </remarks>
@@ -175,7 +176,7 @@ public static partial class TestHostContract
         {
             if (!HostName().IsMatch(host))
             {
-                problems.Add($"TestHosts name '{host}' must be 1 to 64 letters, digits, '.', '_' or '-'.");
+                problems.Add($"TestHosts name '{host}' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.");
             }
             else if (string.Equals(host, DefaultHost, StringComparison.OrdinalIgnoreCase))
             {

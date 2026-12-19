@@ -271,6 +271,26 @@ public sealed class TestEvidenceProducerTests
     }
 
     [Fact]
+    public async Task InternalDeadlineDuringAGroupRun_ShouldKeepTheSelectionDigest()
+    {
+        using var fixture = Fixture.Create(
+            new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli" },
+            new EvidenceTestProject("tests/B/B.csproj") { Group = "later" });
+        fixture.Source.Inventory["tests/A/A.csproj"] = ["A.One", "A.Two"];
+        fixture.Source.HangAt = "run:tests/A/A.csproj";
+        fixture.Source.OnHang = fixture.Clock.FireTimers;
+
+        var result = await fixture.ProduceAsync();
+
+        Assert.Equal(EvidenceProducerOutcome.TimedOut, result.Outcome);
+        Assert.Equal(TestRunReason.DeadlineExceeded, fixture.Producer.LastProjects[0].Reason);
+        Assert.Equal(TestEvidenceProducer.ComputeSelectionSha256(["A.One", "A.Two"]), fixture.Producer.LastProjects[0].SelectionSha256);
+
+        // A project that was never discovered has no digest.
+        Assert.Null(fixture.Producer.LastProjects[1].SelectionSha256);
+    }
+
+    [Fact]
     public async Task InternalDeadlineDuringEvaluation_ShouldLeaveUnreachedProjectsNotRun()
     {
         using var fixture = Fixture.Create("tests/A/A.csproj", "tests/B/B.csproj");

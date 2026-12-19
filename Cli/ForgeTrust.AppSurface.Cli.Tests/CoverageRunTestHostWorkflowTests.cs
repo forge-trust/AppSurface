@@ -24,6 +24,8 @@ public sealed class CoverageRunTestHostWorkflowTests
         Assert.True(result.Success);
         var listings = runner.Commands.Where(command => command.Contains("--list-tests")).ToArray();
         Assert.Equal(4, listings.Length);
+        Assert.Equal(4, runner.ListingLanguages.Count);
+        Assert.All(runner.ListingLanguages, language => Assert.Equal("en", language));
         Assert.Equal(
             [null, "TestHost!=a&TestHost!=b", "TestHost=a", "TestHost=b"],
             listings.Select(Filter).OrderBy(filter => filter, StringComparer.Ordinal));
@@ -81,7 +83,9 @@ public sealed class CoverageRunTestHostWorkflowTests
         { "msbuild", "the msbuild coverage driver runs one host" },
         { "one-host", "--test-host-parallelism 1 allows one test process" },
         { "builds", "tests build their own output" },
-        { "filter", "a test argument already selects or lists tests" },
+        { "filter", "a test argument already selects tests or sets their output" },
+        { "output", "a test argument already selects tests or sets their output" },
+        { "logger", "a --logger writes one fixed file" },
     };
 
     [Theory]
@@ -98,6 +102,8 @@ public sealed class CoverageRunTestHostWorkflowTests
             "msbuild" => request with { CoverageDriver = CoverageRunDriver.Msbuild },
             "one-host" => request with { TestHostParallelism = 1 },
             "builds" => request with { NoBuild = false },
+            "output" => request with { TestArguments = ["-o", TestPathUtils.PathUnder(fixture.Root, "elsewhere")] },
+            "logger" => request with { Loggers = [$"junit;LogFilePath={TestPathUtils.PathUnder(fixture.Root, "caller-junit.xml")}"] },
             _ => request with { TestArguments = ["--filter", "Category=Fast"] },
         };
 
@@ -185,19 +191,31 @@ public sealed class CoverageRunTestHostWorkflowTests
         Directory.CreateDirectory(Path.GetDirectoryName(second)!);
         File.WriteAllText(second, "<Project />");
         var runner = fixture.Runner();
-        runner.TestDelay = TimeSpan.FromMilliseconds(40);
+        runner.HeldTests = new SemaphoreSlim(0);
         runner.ProjectsWithoutHosts.Add(second);
         using var console = new FakeInMemoryConsole();
 
-        var result = await fixture.Workflow(runner).RunAsync(
+        var run = fixture.Workflow(runner).RunAsync(
             fixture.Request() with { TestProjects = [fixture.Project, second], Parallelism = 2 },
             console,
             CancellationToken.None);
 
+        // Two of the four test processes start and are held; the budget keeps the other two waiting.
+        await WaitUntilAsync(() => runner.TestsStarted == 2, "two test processes to start");
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.Equal(2, runner.TestsStarted);
+
+        // Ending one frees exactly one slot.
+        runner.HeldTests.Release();
+        await WaitUntilAsync(() => runner.TestsStarted == 3, "a third test process to start");
+        runner.HeldTests.Release(2);
+        await WaitUntilAsync(() => runner.TestsStarted == 4, "the fourth test process to start");
+        runner.HeldTests.Release();
+        var result = await run;
+
         Assert.True(result.Success);
         Assert.Equal(4, runner.Commands.Count(command => command.Contains("--collect:XPlat Code Coverage")));
-        // The bound is the contract; how many actually overlap depends on timing.
-        Assert.InRange(runner.MostTestProcessesAtOnce, 1, 2);
+        Assert.Equal(2, runner.MostTestProcessesAtOnce);
         Assert.Contains("runs 3 hosts (default, a, b), at most 2 at once", console.ReadOutputString(), StringComparison.Ordinal);
     }
 
@@ -313,6 +331,38 @@ public sealed class CoverageRunTestHostWorkflowTests
     }
 
     [Fact]
+    public async Task RunAsync_IgnoresAnInvalidTestHostsListUnderNoTestHosts()
+    {
+        using var fixture = Fixture.Create(hosts: "a;default");
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+
+        var result = await fixture.Workflow(runner).RunAsync(fixture.Request() with { TestHosts = false }, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.DoesNotContain(runner.Commands, command => command.Contains("--list-tests"));
+        Assert.Single(runner.Commands, command => command[0] == "test");
+    }
+
+    [Fact]
+    public async Task RunAsync_CombinesOnlyTheTestResultsThisRunWrote()
+    {
+        using var fixture = Fixture.Create();
+        using var console = new FakeInMemoryConsole();
+        var request = fixture.Request(testResults: CoverageRunTestResultFormat.Junit) with { Clean = false };
+        Assert.True((await fixture.Workflow(fixture.Runner()).RunAsync(request, console, CancellationToken.None)).Success);
+
+        // Host a exits without writing results; the file the first run left in its directory must not stand in.
+        var runner = fixture.Runner();
+        runner.HostsWithoutResults.Add("TestHost=a");
+        var result = await fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var junit = XDocument.Load(Assert.Single(Directory.GetFiles(fixture.Output, "junit-coverage-*.xml"))).Root!;
+        Assert.Equal(["TestHost!=a&TestHost!=b", "TestHost=b"], junit.Elements("testsuite").Select(suite => (string?)suite.Attribute("name")));
+    }
+
+    [Fact]
     public void CreateRequest_MapsTheTestHostOptions()
     {
         using var fixture = Fixture.Create();
@@ -334,6 +384,21 @@ public sealed class CoverageRunTestHostWorkflowTests
         Assert.False(changed.TestHosts);
         Assert.Equal(4, changed.TestHostParallelism);
         Assert.Contains("--test-host-parallelism must be zero or a positive integer", exception.Message, StringComparison.Ordinal);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string description)
+    {
+        var limit = TimeSpan.FromSeconds(30);
+        var started = TimeProvider.System.GetTimestamp();
+        while (!condition())
+        {
+            if (TimeProvider.System.GetElapsedTime(started) > limit)
+            {
+                throw new TimeoutException($"Timed out waiting for {description}.");
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(10));
+        }
     }
 
     private static string? Filter(IReadOnlyList<string> command)
@@ -424,7 +489,9 @@ public sealed class CoverageRunTestHostWorkflowTests
         private readonly object _sync = new();
         private readonly List<IReadOnlyList<string>> _commands = [];
         private readonly List<string> _copiesSeen = [];
+        private readonly List<string?> _listingLanguages = [];
         private int _running;
+        private int _testsStarted;
 
         public Dictionary<string, string> Listings { get; } = new(StringComparer.Ordinal)
         {
@@ -442,9 +509,36 @@ public sealed class CoverageRunTestHostWorkflowTests
 
         public HashSet<string> ProjectsWithoutHosts { get; } = new(StringComparer.Ordinal);
 
-        public TimeSpan TestDelay { get; set; } = TimeSpan.FromMilliseconds(20);
+        /// <summary>Filters whose test run exits without writing its JUnit file.</summary>
+        public HashSet<string> HostsWithoutResults { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>When set, each test process waits for one release of this semaphore instead of a short delay.</summary>
+        public SemaphoreSlim? HeldTests { get; set; }
 
         public int MostTestProcessesAtOnce { get; private set; }
+
+        public int TestsStarted
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _testsStarted;
+                }
+            }
+        }
+
+        /// <summary>The <c>DOTNET_CLI_UI_LANGUAGE</c> value each listing ran with.</summary>
+        public IReadOnlyList<string?> ListingLanguages
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return [.. _listingLanguages];
+                }
+            }
+        }
 
         public IReadOnlyList<IReadOnlyList<string>> Commands
         {
@@ -502,6 +596,11 @@ public sealed class CoverageRunTestHostWorkflowTests
             var filter = Filter(arguments) ?? string.Empty;
             if (arguments.Contains("--list-tests"))
             {
+                lock (_sync)
+                {
+                    _listingLanguages.Add(request.EnvironmentOverrides?.GetValueOrDefault("DOTNET_CLI_UI_LANGUAGE"));
+                }
+
                 await File.WriteAllTextAsync(request.OutputFile!, Listings[filter], cancellationToken);
                 return new CoverageRunProcessResult(ListExitCodes.GetValueOrDefault(filter), string.Empty);
             }
@@ -509,12 +608,20 @@ public sealed class CoverageRunTestHostWorkflowTests
             lock (_sync)
             {
                 _running++;
+                _testsStarted++;
                 MostTestProcessesAtOnce = Math.Max(MostTestProcessesAtOnce, _running);
             }
 
             try
             {
-                await Task.Delay(TestDelay, cancellationToken);
+                if (HeldTests is { } held)
+                {
+                    await held.WaitAsync(cancellationToken);
+                }
+                else
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(20), cancellationToken);
+                }
             }
             finally
             {
@@ -549,7 +656,8 @@ public sealed class CoverageRunTestHostWorkflowTests
                     cancellationToken);
             }
 
-            foreach (var logger in arguments.Where(argument => argument.StartsWith("--logger:junit;LogFilePath=", StringComparison.Ordinal)))
+            foreach (var logger in arguments.Where(argument =>
+                argument.StartsWith("--logger:junit;LogFilePath=", StringComparison.Ordinal) && !HostsWithoutResults.Contains(filter)))
             {
                 await File.WriteAllTextAsync(
                     logger["--logger:junit;LogFilePath=".Length..],

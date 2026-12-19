@@ -1675,7 +1675,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
     {
         string firstServer;
         string firstDatabase;
-        var discardedBefore = Fixture.ServersDiscarded;
         await using (var first = await Fixture.CreateAsync(pairCount: 1))
         {
             var connection = new NpgsqlConnectionStringBuilder(first.OwnerConnection);
@@ -1690,7 +1689,8 @@ public sealed class DurableSchemaPreflightIntegrationTests
         await using var second = await Fixture.CreateAsync(pairCount: 1);
         var secondConnection = new NpgsqlConnectionStringBuilder(second.OwnerConnection);
 
-        Assert.Equal(discardedBefore, Fixture.ServersDiscarded);
+        // A discarded server is replaced by a new container on a new port, so the same address proves reuse. The
+        // discard count is not compared: other tests can discard the server between these two fixtures.
         Assert.Equal(firstServer, $"{secondConnection.Host}:{secondConnection.Port}");
         Assert.NotEqual(firstDatabase, secondConnection.Database);
         Assert.Equal(0L, await second.CountAsync(
@@ -1878,7 +1878,13 @@ public sealed class DurableSchemaPreflightIntegrationTests
                         await dataSource.DisposeAsync();
                     }
 
-                    if (container is not null)
+                    if (container is not null && rolesBefore is not null && database is null)
+                    {
+                        // The clone failed. CREATE DATABASE may have committed without the lease learning its name,
+                        // so nothing can drop it; the server is not reused.
+                        await DiscardServerAsync(container, "the clone failed, and a database it created may be left");
+                    }
+                    else if (container is not null)
                     {
                         await ResetServerAsync(container, database, rolesBefore);
                     }

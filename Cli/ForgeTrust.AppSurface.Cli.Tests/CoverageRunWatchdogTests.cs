@@ -986,11 +986,20 @@ public sealed class CoverageRunWatchdogTests
         var lease = CoverageRunProcessLease.Detached();
         lease.Complete();
         using var process = Process.Start(CreateLongRunningProcess())!;
+        try
+        {
+            lease.Attach(process);
+            await process.WaitForExitAsync().WaitAsync(SignalLimit);
 
-        lease.Attach(process);
-        await process.WaitForExitAsync().WaitAsync(SignalLimit);
-
-        Assert.True(process.HasExited);
+            Assert.True(process.HasExited);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill();
+            }
+        }
     }
 
     [Fact]
@@ -1313,11 +1322,13 @@ public sealed class CoverageRunWatchdogTests
             },
             $"trace text '{value}'");
 
+    // The child outlives SignalLimit several times over, so a test that waits for it to exit can only pass by the
+    // code under test ending it, never by the child finishing on its own.
     private static ProcessStartInfo CreateLongRunningProcess()
         => OperatingSystem.IsWindows()
-            ? new ProcessStartInfo("ping.exe", "127.0.0.1 -n 30") { UseShellExecute = false, CreateNoWindow = true }
+            ? new ProcessStartInfo("ping.exe", "127.0.0.1 -n 300") { UseShellExecute = false, CreateNoWindow = true }
             // Launch the process under test directly so its termination is not coupled to shell process-tree behavior.
-            : new ProcessStartInfo("/bin/sleep", "30") { UseShellExecute = false };
+            : new ProcessStartInfo("/bin/sleep", "300") { UseShellExecute = false };
 
     private static ProcessStartInfo CreateCompletedProcess()
         => OperatingSystem.IsWindows()

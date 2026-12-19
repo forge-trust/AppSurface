@@ -54,8 +54,8 @@ public sealed class TestHostContractTests : IDisposable
             [
                 "TestHosts lists 'Alpha' more than once.",
                 "TestHosts lists the reserved host 'default'.",
-                "TestHosts name 'a/b' must be 1 to 64 letters, digits, '.', '_' or '-'.",
-                $"TestHosts name '{new string('x', 65)}' must be 1 to 64 letters, digits, '.', '_' or '-'.",
+                "TestHosts name 'a/b' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.",
+                $"TestHosts name '{new string('x', 65)}' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.",
             ],
             problems);
     }

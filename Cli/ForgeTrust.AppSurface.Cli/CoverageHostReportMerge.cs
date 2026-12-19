@@ -194,8 +194,10 @@ internal static class CoverageHostReportMerge
         string firstHost,
         string otherHost)
     {
-        var matched = 0;
-        foreach (var (key, method) in Methods(other))
+        // Index the later host the same way as the first, so a method it reports twice is refused rather than
+        // standing in for one it left out.
+        var theirs = Index(other, otherHost);
+        foreach (var (key, method) in theirs)
         {
             if (!index.TryGetValue(key, out var target))
             {
@@ -203,12 +205,12 @@ internal static class CoverageHostReportMerge
             }
 
             AddMethod(target, method, firstHost, otherHost);
-            matched++;
         }
 
-        if (matched != index.Count)
+        // Every method of the later host is one of the first host's, each once; equal counts make the sets equal.
+        if (theirs.Count != index.Count)
         {
-            throw Disagreement(firstHost, otherHost, $"{index.Count} and {matched} methods");
+            throw Disagreement(firstHost, otherHost, $"{index.Count} and {theirs.Count} methods");
         }
     }
 
@@ -245,12 +247,14 @@ internal static class CoverageHostReportMerge
 
     private static long Sum(long left, long right)
     {
-        if (left < 0 || right < 0)
+        // Coverlet stores hits as nonnegative 32-bit integers. A count outside that range is not a Coverlet report,
+        // and refusing it here also keeps the sum below from overflowing.
+        if (left is < 0 or > int.MaxValue || right is < 0 or > int.MaxValue)
         {
-            throw new CoverageHostReportMergeException("negative hit count");
+            throw new CoverageHostReportMergeException("hit count outside the 32-bit range Coverlet writes");
         }
 
-        // Coverlet stores hits as 32-bit integers; saturate the same way its own multi-process merge does.
+        // Saturate the same way Coverlet's own multi-process merge does.
         return Math.Min(int.MaxValue, left + right);
     }
 
@@ -416,7 +420,7 @@ internal static class CoverageHostReportMerge
 
     // Coverlet's own rounding: floor to two decimal places, and 100 when there is nothing to cover.
     private static double Percent(double covered, double total) =>
-        total == 0 ? 100D : Math.Floor(covered / total * 10000) / 100;
+        total <= 0 ? 100D : Math.Floor(covered / total * 10000) / 100;
 
     private static CoverageHostReportMergeException Template(string host, string detail) =>
         new($"host '{host}': the Cobertura report does not match its JSON report: {detail}");

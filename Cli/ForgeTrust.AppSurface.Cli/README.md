@@ -1036,14 +1036,18 @@ Hosts are used only when all of the following hold. Otherwise the project runs i
 - **The collector driver is selected.** The `msbuild` driver stays single-host.
 - **Tests run with `--no-build`**: a solution run, `--build`, or `--no-build`. A host needs finished output to copy.
 - **The project targets one framework.**
-- **No test argument selects or lists tests** (`--filter`, `--list-tests`, a `TestCaseFilter` setting) or sets `OutDir`. A caller's filter is honored as given and is not combined with host filters.
-- **`--no-test-hosts` is not passed.**
+- **No test argument selects or lists tests** (`--filter`, `--list-tests`, a `TestCaseFilter` setting) or moves the output (`OutDir`, `--output`, `-o`). A caller's filter is honored as given and is not combined with host filters. The partition check lists the default build output, so a run whose tests read another output would check the wrong build.
+- **No logger writes one fixed file.** A `--logger` value, or a `--test-argument` logger, with `LogFilePath=` would be written by every host, and the file would end up holding one host's results. Loggers that write per run, such as `trx;LogFileName=`, go to each host's own results directory and keep hosts on.
+- **`--no-test-hosts` is not passed.** Under `--no-test-hosts` the `TestHosts` list is not checked either, so an invalid list does not stop the run.
+
+The host names are checked before the run: each is 1 to 64 letters, digits, `.`, `_` or `-`, starts with a letter or digit, is not `default` in any case, and is listed once. An invalid list fails with `ASCOV140`. The partition check runs its listings with `DOTNET_CLI_UI_LANGUAGE=en`, because it reads the English header that `dotnet test --list-tests` prints, so a machine set to another language still uses hosts.
 
 Pitfalls:
 
 - **A test with two listed `TestHost` traits fails the partition check.** It would run twice.
 - **An unlisted or mistyped trait value is not an error.** The test runs in `default`. Only names in `TestHosts` get a host.
 - **A host with no tests is an error**, not an empty success. It usually means a renamed host.
+- **Each host's JUnit file is removed before the host starts**, even under `--no-clean`. The files under `hosts/<name>/` are inputs to the project's JUnit file, so a host that exits without writing one contributes nothing rather than an earlier run's results.
 - **Automatic hang diagnostics read one results directory.** When a host fails, the last-started-test summary comes from the first failing host.
 - **A crash can leave a `bin.host-<name>-<id>` directory in the project directory.** It is safe to delete when no coverage run is active.
 - **A project's `seconds` in `timings.json` includes time its hosts waited for a slot.** In a parallel run that is longer than the same project would take alone, and `--schedule longest-first` reads that value on the next run.
@@ -1227,7 +1231,7 @@ Every `ASCOV###` diagnostic includes the problem, likely cause, exact fix, docs 
 | `ASCOV121` | Fail-mode watchdog termination claimed the run. | Inspect the reported watchdog artifact path and project logs; if the path is unavailable, use the ASCOV122 detail, then fix the stall or tune the timeout and rerun. |
 | `ASCOV122` | A bounded watchdog artifact write or promotion failed. | Use a writable dedicated output directory; the process cancellation outcome remains authoritative. |
 | `ASCOV123` | A failed collector-artifact normalization also left its staged temporary file behind. | Inspect the project's `coverageCleanupLog` in `timings.json`, then remove the `.coverage.*.tmp` file after confirming no coverage run is active. |
-| `ASCOV140` | A project's `TestHosts` property names an invalid host, lists `default`, or lists a host twice. No artifact is created. | List each host once, separated by semicolons, using letters, digits, `.`, `_` and `-` (at most 64 characters). See [test hosts](#coverage-run-test-hosts). |
+| `ASCOV140` | A project's `TestHosts` property names an invalid host, lists `default`, or lists a host twice. No artifact is created. | List each host once, separated by semicolons, using letters, digits, `.`, `_` and `-`, starting with a letter or digit (at most 64 characters). See [test hosts](#coverage-run-test-hosts). |
 | `ASCOV141` | The [test hosts](#coverage-run-test-hosts) of a project do not partition it: a listing failed, a host lists no test, a test is listed by two hosts, or no host lists it. No test of that project ran. | Read the listings under `projects/<project-name-hash>/hosts/`. Remove the second `TestHost` trait from the named test, fix or remove the empty host, or pass `--no-test-hosts`. |
 | `ASCOV142` | The coverage reports of a project's test hosts could not be combined, because two hosts report different methods, lines or branch arms, or a report is unreadable. The project publishes no report. | Rebuild so every host copies the same output, inspect `projects/<project-name-hash>/hosts/<host>/collector-results/`, or pass `--no-test-hosts`. |
 

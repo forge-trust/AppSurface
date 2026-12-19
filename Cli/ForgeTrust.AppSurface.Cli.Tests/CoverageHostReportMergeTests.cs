@@ -102,6 +102,7 @@ public sealed class CoverageHostReportMergeTests
     {
         { "missing-method", "hosts 'default' and 'extra' disagree: 4 and 3 methods" },
         { "extra-method", "is reported by only one of them" },
+        { "duplicate-method", "host 'extra': duplicate method 'System.Void Sample.A::Run()'" },
         { "line-count", "has a different number of lines or branch arms" },
         { "arm-count", "has a different number of lines or branch arms" },
         { "line-number", "reports different lines" },
@@ -147,7 +148,7 @@ public sealed class CoverageHostReportMergeTests
     }
 
     [Fact]
-    public async Task MergeAsync_RejectsDuplicateMethodsAndNegativeHits()
+    public async Task MergeAsync_RejectsDuplicateMethodsAndHitsOutsideCoverletsRange()
     {
         using var repo = TestDirectory.Create();
         var duplicate = Write(repo, "default", new Sample()) with
@@ -156,6 +157,7 @@ public sealed class CoverageHostReportMergeTests
         };
         var first = Write(repo, "first", new Sample());
         var negative = Write(repo, "negative", new Sample { GoHits = -1 });
+        var huge = Write(repo, "huge", new Sample { GoHits = long.MaxValue });
         var destination = TestPathUtils.PathUnder(repo.Path, "merged.xml");
 
         var duplicated = await Assert.ThrowsAsync<CoverageHostReportMergeException>(
@@ -163,8 +165,12 @@ public sealed class CoverageHostReportMergeTests
         var negated = await Assert.ThrowsAsync<CoverageHostReportMergeException>(
             () => CoverageHostReportMerge.MergeAsync([first, negative], destination, CancellationToken.None));
 
+        var overflowed = await Assert.ThrowsAsync<CoverageHostReportMergeException>(
+            () => CoverageHostReportMerge.MergeAsync([first, huge], destination, CancellationToken.None));
+
         Assert.Equal("host 'default': duplicate method 'M'", duplicated.Message);
-        Assert.Equal("negative hit count", negated.Message);
+        Assert.Equal("hit count outside the 32-bit range Coverlet writes", negated.Message);
+        Assert.Equal("hit count outside the 32-bit range Coverlet writes", overflowed.Message);
     }
 
     public static TheoryData<string, string> TemplateMismatches => new()
@@ -254,9 +260,14 @@ public sealed class CoverageHostReportMergeTests
                 _ => Arm(11, 5, 9, 1, 1, ArmHits[1]),
             };
             var arms = JsonChange == "arm-count" ? Arm(11, 5, 7, 0, 0, ArmHits[0]) : $"{Arm(11, 5, 7, 0, 0, ArmHits[0])},{second}";
-            var empty = JsonChange == "missing-method"
-                ? string.Empty
-                : $",\"System.Void Sample.A::Empty()\":{{\"Lines\":{{}},\"Branches\":[{Arm(20, 1, 2, 0, 0, EmptyArmHits)}]}}";
+            var empty = JsonChange switch
+            {
+                "missing-method" => string.Empty,
+
+                // The same method count as the first host, but Run twice in place of Empty.
+                "duplicate-method" => ",\"System.Void Sample.A::Run()\":{\"Lines\":{" + runLines + "},\"Branches\":[" + arms + "]}",
+                _ => $",\"System.Void Sample.A::Empty()\":{{\"Lines\":{{}},\"Branches\":[{Arm(20, 1, 2, 0, 0, EmptyArmHits)}]}}",
+            };
             var extra = JsonChange == "extra-method" ? ",\"System.Void Sample.A::Extra()\":{}" : string.Empty;
             return "{\"Sample.dll\":{"
                 + "\"/src/A.cs\":{\"Sample.A\":{"

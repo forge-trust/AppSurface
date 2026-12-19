@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -228,7 +229,8 @@ public sealed class EvidenceReceiptQuotaCapacityTests
             Assert.True(Directory.Exists(Path.Combine(root, repositoryNamespace, quarantinedKey, "payload-quarantined")));
             Assert.True(Directory.Exists(Path.Combine(root, repositoryNamespace, busyKey, "payload-busy")));
             Assert.False(Directory.Exists(Path.Combine(root, repositoryNamespace, firstSettledKey, "payload-settled-0000")));
-            Assert.True(Directory.Exists(Path.Combine(root, repositoryNamespace, Hash("quota-pressure-settled-1"), "payload-settled-0001")));
+            var secondSettledKey = Hash("quota-pressure-settled-1");
+            Assert.True(Directory.Exists(TestPathUtils.PathUnder(root, repositoryNamespace, secondSettledKey, "payload-settled-0001")));
             Assert.Equal("unknown-execution", ReadEntry(root, unknownKey)
                 .GetProperty("AuthorityState").GetProperty("InFlightExecutionId").GetString());
             Assert.True(ReadEntry(root, quarantinedKey).GetProperty("Quarantined").GetBoolean());
