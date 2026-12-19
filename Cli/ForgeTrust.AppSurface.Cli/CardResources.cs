@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml;
 using ForgeTrust.AppSurface.Web;
 using ForgeTrust.RazorWire;
@@ -136,7 +137,10 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
 
         static void CheckValue(string value)
         {
-            if (value.Contains("data:", StringComparison.OrdinalIgnoreCase) || value.Contains('\\'))
+            // XML character references can preserve whitespace inside a URL scheme. Browsers
+            // remove tabs and newlines when parsing URLs. Also reject spaces conservatively.
+            if (value.Contains('\\') || Regex.IsMatch(value, @"d[ \t\r\n]*a[ \t\r\n]*t[ \t\r\n]*a[ \t\r\n]*:",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking))
             {
                 throw new XmlException("Nested or escaped SVG URLs cannot be audited.");
             }

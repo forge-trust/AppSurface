@@ -406,13 +406,14 @@ public sealed class ExportCardPngTests
     [Theory]
     [InlineData(1)]
     [InlineData(10000)]
-    public void IsValidStatic_RejectsTrailingZlibDataEvenWhenItRepeatsTheChecksum(int trailingLength)
+    public void StaticAndGeneratedPngsRejectTrailingZlibDataEvenWhenItRepeatsTheChecksum(int trailingLength)
     {
         var compressed = Compress([0, 0]);
         byte[] withTrailingData = [.. compressed, .. new byte[trailingLength], .. compressed[^4..]];
         var png = CreatePng(1, 1, 0, compressedData: withTrailingData);
 
         Assert.False(ExportCardPng.IsValidStatic(png));
+        Assert.False(ExportCardPng.IsValid(png, 1, 1));
     }
 
     [Theory]

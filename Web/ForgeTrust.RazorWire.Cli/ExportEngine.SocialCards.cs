@@ -14,6 +14,32 @@ internal interface IExportCardRenderer
 
 public partial class ExportEngine
 {
+    /// <summary>
+    /// Applies the complete card inventory to ambiguous mounted paths before validation.
+    /// The normal text materializer writes the staged HTML once in either export mode.
+    /// </summary>
+    private void ResolveMountedImages(ExportContext context, CancellationToken cancellationToken)
+    {
+        foreach (var (route, pageUri) in context.MountedImagePages)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!context.RouteOutcomes.TryGetValue(route, out var outcome) || outcome.TextBody is not { } html)
+            {
+                throw CardFailure(route, "Could not stage the page for image resolution.");
+            }
+
+            var document = _htmlParser.ParseDocument(html);
+            var images = new List<ExportReference>();
+            if (_referenceProcessor.RewriteSocialImages(document, route, pageUri, context, images))
+            {
+                context.RouteOutcomes[route] = ExportRouteOutcome.Success(route, outcome.ContentType,
+                    outcome.ArtifactPath!, outcome.ArtifactUrl!, SerializeDocument(document, html, preserveHead: true));
+            }
+
+            AddReferencesAndQueue(images, context);
+        }
+    }
+
     /// <summary>Reserves output before capture and replaces earlier failed seed lookups only after a successful write.</summary>
     private async Task RenderCardsAsync(ExportContext context, CancellationToken cancellationToken)
     {

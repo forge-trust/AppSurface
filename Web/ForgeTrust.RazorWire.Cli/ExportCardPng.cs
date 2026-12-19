@@ -39,7 +39,7 @@ internal static class ExportCardPng
             return false;
         }
 
-        using MemoryStream imageData = expectedWidth is null ? new StaticPngDataStream() : new MemoryStream();
+        using var imageData = new PngDataStream();
         var offset = Signature.Length;
         var hasHeader = false;
         var hasImageData = false;
@@ -204,7 +204,7 @@ internal static class ExportCardPng
         return (width, height, ((long)width * header.BitsPerPixel + 7) / 8);
     }
 
-    private static bool HasValidRaster(MemoryStream imageData, PngHeader header, int paletteEntries)
+    private static bool HasValidRaster(PngDataStream imageData, PngHeader header, int paletteEntries)
     {
         try
         {
@@ -274,7 +274,7 @@ internal static class ExportCardPng
 
             var actualAdler32 = (adlerB << 16) | adlerA;
             return decompressor.ReadByte() == -1 && actualAdler32 == expectedAdler32
-                && (imageData is not StaticPngDataStream || imageData.Position == imageData.Length);
+                && imageData.Position == imageData.Length;
         }
         catch (InvalidDataException)
         {
@@ -339,7 +339,7 @@ internal static class ExportCardPng
 
     // ZLibStream can read past the end of a zlib stream. Read the final bytes individually
     // so its underlying position reveals trailing IDAT data, even when it repeats the checksum.
-    private sealed class StaticPngDataStream : MemoryStream
+    private sealed class PngDataStream : MemoryStream
     {
         public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
 

@@ -142,15 +142,26 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         })()
         """;
 
+    // SVG href.baseVal is the attribute value, whereas the browser parses it as a URL.
+    // In particular, URL parsing removes ASCII tabs and newlines from the scheme.
+    private const string NormalizeUrl = """
+        (value, base) => {
+          if (!value) return '';
+          try { return new URL(value, base).href; }
+          catch { return ''; }
+        }
+        """;
+
     // A local() source may look like a custom font to CDP, yet loading it leaves no HTTP
     // fingerprint. Check parsed declarations including imports, even if fallback won this time.
-    private const string PortableFonts = """
+    private const string PortableFonts = $$"""
         (() => {
+          const normalizeUrl = {{NormalizeUrl}};
           if (document.querySelector('input,select,textarea,button,audio,video,progress,meter,details')) return false;
           // Embedded SVG can render system fonts outside the inspected DOM and bypass Fetch.
-          if (Array.from(document.images).some(img => /^data:/i.test(img.currentSrc))) return false;
+          if (Array.from(document.images).some(img => /^data:/i.test(normalizeUrl(img.currentSrc, img.baseURI)))) return false;
           for (const node of document.querySelectorAll('[style],svg image,svg feImage,svg use')) {
-            if (/data:/i.test(node.style.cssText) || /data:/i.test(node.href?.baseVal)) return false;
+            if (/data:/i.test(node.style.cssText) || /^data:/i.test(normalizeUrl(node.href?.baseVal, node.baseURI))) return false;
           }
           const portable = rules => Array.from(rules).every(rule => {
             if (/data:/i.test(rule.cssText)) return false;
@@ -165,8 +176,9 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
 
     // Data URLs bypass Fetch. Inspect the URLs Chrome actually resolves, including CSS on
     // pseudo-elements. Unknown CSS serialization fails closed when it contains a data URL.
-    private const string EmbeddedImages = """
+    private const string EmbeddedImages = $$"""
         (() => {
+          const normalizeUrl = {{NormalizeUrl}};
           const imageProperties = [
             'background-image', 'border-image-source', 'list-style-image', 'list-style-type',
             'mask-image', '-webkit-mask-image', '-webkit-mask-box-image-source', '-webkit-box-reflect',
@@ -175,15 +187,15 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
           ];
           const urls = new Set();
           let length = 0;
-          const add = url => {
-            url = (url || '').trim();
+          const add = (url, base = document.baseURI) => {
+            url = normalizeUrl(url, base);
             if (!/^data:/i.test(url) || urls.has(url)) return;
             length += url.length;
             if (urls.size >= 256 || length > 48 * 1024 * 1024) throw Error('Embedded images exceed audit limit');
             urls.add(url);
           };
           const css = value => {
-            if (!/data:/i.test(value)) return;
+            if (!/url\(|data:/i.test(value)) return;
             const rest = value.replace(/url\("((?:\\[\s\S]|[^"\\])*)"\)/gi, (_, raw) => {
               const url = raw.replace(/\\([0-9a-fA-F]{1,6}[ \t\r\n\f]?|[\s\S])/g, (_, escape) => {
                 if (!/^[0-9a-fA-F]/.test(escape)) return escape;
@@ -199,11 +211,11 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
           const elements = document.querySelectorAll('*');
           if (elements.length > 65536) throw Error('Document exceeds image audit limit');
           for (const element of elements) {
-            if (element instanceof HTMLImageElement) add(element.currentSrc || element.src);
-            else if (element instanceof HTMLInputElement && element.type === 'image') add(element.src);
-            else if (element instanceof HTMLVideoElement) add(element.poster);
+            if (element instanceof HTMLImageElement) add(element.currentSrc || element.src, element.baseURI);
+            else if (element instanceof HTMLInputElement && element.type === 'image') add(element.src, element.baseURI);
+            else if (element instanceof HTMLVideoElement) add(element.poster, element.baseURI);
             else if (element.namespaceURI === 'http://www.w3.org/2000/svg'
-              && ['image', 'feImage', 'use'].includes(element.localName)) add(element.href?.baseVal);
+              && ['image', 'feImage', 'use'].includes(element.localName)) add(element.href?.baseVal, element.baseURI);
             for (const pseudo of [null, '::before', '::after', '::marker', '::first-letter', '::first-line', '::placeholder', '::file-selector-button']) {
               const style = getComputedStyle(element, pseudo);
               for (const property of imageProperties) css(style.getPropertyValue(property));
@@ -537,6 +549,14 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
 
         var route = resources.Route(url);
         var resource = await resources.ReadAsync(url, token);
+        // A redirect is checked when its final response is fulfilled. Reject HTML fallbacks
+        // even when Chrome would ignore them. The cache key includes this module's version ID.
+        if (resource.Location is null && kind == "Stylesheet"
+            && !resource.ContentType.Split(';')[0].Trim().Equals("text/css", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Card stylesheet must return text/css: {url.AbsolutePath}.");
+        }
+
         var image = kind == "Image" || resource.ContentType.TrimStart().StartsWith("image/", StringComparison.OrdinalIgnoreCase)
             || url.AbsolutePath.EndsWith(".svg", StringComparison.OrdinalIgnoreCase);
         if (resource.Location is null && image)

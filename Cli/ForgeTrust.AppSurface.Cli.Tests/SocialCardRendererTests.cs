@@ -272,6 +272,44 @@ public sealed class SocialCardRendererTests : IDisposable
         Assert.False(Directory.Exists(Output));
     }
 
+    [ChromeFact]
+    public async Task StylesheetsRequireCssOnTheFinalResponseIncludingImports()
+    {
+        var site = new Site();
+        site.Html("<link rel=stylesheet href='base.css'>");
+        site.Text("base.css", "TeXt/CsS", "@import 'nested.css'; body {background:navy}");
+        site.Text("nested.css", "text/css", "body {border:1px solid red}");
+        await using var renderer = Create(site);
+        var valid = await renderer.RenderAsync(Card, default);
+        Assert.True(ExportCardPng.IsValid(valid, 1200, 630));
+        var entry = Assert.Single(Directory.GetFiles(Cache));
+        var original = await File.ReadAllBytesAsync(entry);
+
+        async Task Reject(string path)
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+            Assert.Contains("stylesheet", error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(path, error.Message);
+            Assert.Equal(original, await File.ReadAllBytesAsync(entry));
+        }
+
+        site.Text("base.css", "text/html", "<html><body>Fallback</body></html>");
+        await Reject("base.css");
+        site.Bytes("base.css", "body {background:red}"u8.ToArray());
+        await Reject("base.css");
+
+        site.Text("base.css", "text/css", "@import 'nested.css'; body {background:navy}");
+        site.Text("nested.css", "text/html", "<html><body>Fallback</body></html>");
+        await Reject("nested.css");
+        site.Redirect("final.css", "nested.css");
+        site.Text("final.css", "text/html", "<html><body>Fallback</body></html>");
+        await Reject("final.css");
+
+        site.Text("final.css", "text/css", "body {border:1px solid red}");
+        Assert.Equal(valid, await renderer.RenderAsync(Card, default));
+        Assert.Contains("final.css", site.Requests);
+    }
+
     [Fact]
     public async Task RejectsOutOfBoundsUrlsBeforeFetchingAndAuditsText()
     {
@@ -409,6 +447,27 @@ public sealed class SocialCardRendererTests : IDisposable
         {
             site.Html(markup);
             Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+            Assert.False(Directory.Exists(Cache));
+        }
+    }
+
+    [ChromeFact]
+    public async Task SvgImageUrlsWithSchemeWhitespaceAreAuditedAndNeverCached()
+    {
+        var site = new Site();
+        await using var renderer = Create(site);
+        var marked = Box.Replace("</svg>", "<g data-rw-auth-state='allowed'/></svg>", StringComparison.Ordinal);
+        foreach (var scheme in new[] { "data:", "d&#9;ata:", "da&#10;ta:", "data&#13;:" })
+        {
+            string Markup(string svg)
+                => $"<svg width='8' height='8'><image width='8' height='8' href='{scheme}image/svg+xml,{Uri.EscapeDataString(svg)}'/></svg>";
+
+            site.Html(Markup(Box));
+            Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+            Assert.False(Directory.Exists(Cache));
+
+            site.Html(Markup(marked));
+            await Assert.ThrowsAsync<ExportValidationException>(() => renderer.RenderAsync(Card, default));
             Assert.False(Directory.Exists(Cache));
         }
     }
@@ -592,6 +651,11 @@ public sealed class SocialCardRendererTests : IDisposable
 
     [Theory]
     [InlineData("<image href='d&#97;ta:image/svg+xml;base64,AAAA'/>")]
+    [InlineData("<image href='d&#9;ata:image/svg+xml;base64,AAAA'/>")]
+    [InlineData("<image href='DA&#10;TA:image/svg+xml;base64,AAAA'/>")]
+    [InlineData("<image href='data&#13;:image/svg+xml;base64,AAAA'/>")]
+    [InlineData("<image href='d&#32;ata:image/svg+xml;base64,AAAA'/>")]
+    [InlineData("<style>rect{fill:url('d&#9;ata:image/svg+xml,abc')}</style>")]
     [InlineData("<style>rect{fill:url(d\\61ta:image/svg+xml,abc)}</style>")]
     [InlineData("<style>rect{fill:url(da<!--split-->ta:image/svg+xml,abc)}</style>")]
     [InlineData("<?xml-stylesheet href='other.css'?>")]
@@ -666,8 +730,8 @@ public sealed class SocialCardRendererTests : IDisposable
                 Content = new ByteArrayContent(Convert.FromBase64String(font)) { Headers = { ContentType = new("font/woff2") } }
             };
 
-        internal void Redirect(string path)
-            => _routes["card"] = () => new HttpResponseMessage(HttpStatusCode.Redirect)
+        internal void Redirect(string path, string source = "card")
+            => _routes[source] = () => new HttpResponseMessage(HttpStatusCode.Redirect)
             {
                 Headers = { Location = new Uri(path, UriKind.RelativeOrAbsolute) }
             };

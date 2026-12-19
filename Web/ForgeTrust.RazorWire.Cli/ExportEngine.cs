@@ -157,6 +157,7 @@ public partial class ExportEngine
             await CrawlRouteAsync(client, route, context, cancellationToken);
         }
 
+        ResolveMountedImages(context, cancellationToken);
         await CrawlStaticImagesAsync(client, context, cancellationToken);
         await RenderCardsAsync(context, cancellationToken);
         ValidateExport(context);
@@ -350,7 +351,8 @@ public partial class ExportEngine
                 html = ApplyPublicOriginRewrites(html, route, response.RequestMessage!.RequestUri!, context);
                 html = ApplyHybridRuntimeRewrites(html, route, context);
                 var docContentFrame = ExtractDocContentFrame(html);
-                context.RouteOutcomes[route] = context.Mode == ExportMode.Cdn
+                var stageHtml = context.Mode == ExportMode.Cdn || context.MountedImagePages.ContainsKey(route);
+                context.RouteOutcomes[route] = stageHtml
                     ? ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl, html)
                     : ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl);
 
@@ -360,7 +362,7 @@ public partial class ExportEngine
                 }
 
                 AddReferencesAndQueue(ExtractReferences(html, route, htmlScope: true), context);
-                if (context.Mode == ExportMode.Hybrid)
+                if (!stageHtml)
                 {
                     await WriteHtmlRouteAsync(route, filePath, html, context, rewriteManagedReferences: false, cancellationToken);
                 }
@@ -849,7 +851,7 @@ public partial class ExportEngine
         var document = _htmlParser.ParseDocument(html);
         var images = new List<ExportReference>();
         var changed = _referenceProcessor.ProcessSocialCards(document, route, pageUri, context, images);
-        var preserveHead = changed || images.Count != 0;
+        var preserveHead = changed || images.Count != 0 || context.MountedImagePages.ContainsKey(route);
         AddReferencesAndQueue(images, context);
         if (context.PublicOrigin is null)
         {
@@ -962,7 +964,7 @@ public partial class ExportEngine
 
         AddUnownedAntiforgeryTokenDiagnostics(document, context, route);
 
-        return changed ? SerializeDocument(document, html) : html;
+        return changed ? SerializeDocument(document, html, context.MountedImagePages.ContainsKey(route)) : html;
     }
 
     private bool TryRewriteHybridForm(IElement form, string route, ExportContext context, IDocument document)
@@ -2229,12 +2231,13 @@ public partial class ExportEngine
             var filePath = MapRouteToFilePath(route, context.OutputPath, isHtml: true);
             var artifactUrl = MapFilePathToArtifactUrl(filePath, context.OutputPath, route);
             context.ArtifactUrls[route] = artifactUrl;
-            context.RouteOutcomes[route] = context.Mode == ExportMode.Cdn
+            var stageHtml = context.Mode == ExportMode.Cdn || context.MountedImagePages.ContainsKey(route);
+            context.RouteOutcomes[route] = stageHtml
                 ? ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl, html)
                 : ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl);
             context.Visited.Add(route);
             AddReferencesAndQueue(ExtractReferences(html, route, htmlScope: true), context);
-            if (context.Mode == ExportMode.Hybrid)
+            if (!stageHtml)
             {
                 await WriteHtmlRouteAsync(route, filePath, html, context, rewriteManagedReferences: false, cancellationToken);
             }

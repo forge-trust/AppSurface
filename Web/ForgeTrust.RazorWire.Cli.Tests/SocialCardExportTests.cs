@@ -17,6 +17,48 @@ public sealed class SocialCardExportTests
     private const string PublicOrigin = "https://published.example";
 
     [Theory]
+    [InlineData(ExportMode.Cdn, true, PublicOrigin)]
+    [InlineData(ExportMode.Cdn, false, PublicOrigin)]
+    [InlineData(ExportMode.Hybrid, true, PublicOrigin)]
+    [InlineData(ExportMode.Hybrid, false, PublicOrigin)]
+    [InlineData(ExportMode.Hybrid, false, null)]
+    public async Task MountedMetadataUsesTheDeclaredPathInEitherOrder(
+        ExportMode mode, bool declarationFirst, string? origin)
+    {
+        using var output = new TemporaryDirectory();
+        const string preview = "<meta name='twitter:image' content='/shop/og.png?v=2#preview'>";
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/shop/declare" => HtmlResponse(CreateMarkedCardPage(image: "/shop/og.png")),
+            "/shop/" => HtmlResponse(preview + "<meta property='og:image' content='/shop/static.png'>"),
+            "/shop/static.png" => BinaryResponse(CreatePng(1, 1), "image/png"),
+            _ when path == "/shop" + BrowserStatusPageDefaults.ReservedNotFoundRoute => HtmlResponse(preview),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        string[] seeds = declarationFirst ? ["/declare", "/"] : ["/", "/declare"];
+        var context = CreateContext(output.Path, seeds, mode, origin, renderer, baseUrl: BaseUrl + "/shop");
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Equal("/shop/og.png", Assert.Single(renderer.Jobs).Image);
+        Assert.DoesNotContain("/shop/og.png", handler.RequestedPaths);
+        Assert.DoesNotContain("/shop/shop/og.png", handler.RequestedPaths);
+        Assert.True(File.Exists(TestPathUtils.PathUnder(output.Path, "shop", "og.png")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(output.Path, "static.png")));
+        foreach (var file in new[] { "index.html", "404.html" })
+        {
+            var page = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, file)));
+            Assert.Equal(origin + "/shop/og.png?v=2#preview", MetaContent(page, "name", "twitter:image"));
+        }
+
+        var declaration = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "declare.html")));
+        Assert.Equal(origin + "/shop/og.png", MetaContent(declaration, "property", "og:image"));
+        Assert.Empty(declaration.QuerySelectorAll("[data-appsurface-card-source], [data-appsurface-card]"));
+    }
+
+    [Theory]
     [InlineData(ExportMode.Cdn, true)]
     [InlineData(ExportMode.Cdn, false)]
     [InlineData(ExportMode.Hybrid, true)]
@@ -94,6 +136,35 @@ public sealed class SocialCardExportTests
         {
             Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "broken.png")));
         }
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn, "svg", "image/svg+xml")]
+    [InlineData(ExportMode.Hybrid, "svg", "image/svg+xml")]
+    [InlineData(ExportMode.Cdn, "avif", "image/avif")]
+    [InlineData(ExportMode.Hybrid, "avif", "image/avif")]
+    public async Task MetadataOnlyPreviewRejectsActiveSvgAndEmptyRasterBeforeWriting(
+        ExportMode mode, string extension, string mediaType)
+    {
+        using var output = new TemporaryDirectory();
+        var file = $"preview.{extension}";
+        var content = extension == "svg"
+            ? "<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>"u8.ToArray()
+            : Convert.FromHexString("00000010667479706176696600000000");
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse($"<meta property='og:image' content='/{file}'>"),
+            _ when path == "/" + file => BinaryResponse(content, mediaType),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], mode, PublicOrigin, new RecordingCardRenderer());
+
+        var error = await Assert.ThrowsAsync<ExportValidationException>(() => CreateEngine(client).RunAsync(context));
+
+        Assert.Equal("RWEXPORT-CARD-003", Assert.Single(error.Diagnostics).Code);
+        Assert.Contains(file, error.Message);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, file)));
     }
 
     [Theory]

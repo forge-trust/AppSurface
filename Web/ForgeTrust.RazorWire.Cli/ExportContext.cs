@@ -115,6 +115,12 @@ public class ExportContext
     internal Dictionary<string, string> MetaImageOwners { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Final response URIs for pages whose root-relative preview paths could include the crawl mount.
+    /// Resolve these after all app-relative card declarations are known, including in hybrid exports.
+    /// </summary>
+    internal Dictionary<string, Uri> MountedImagePages { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// Gets the set of URLs that have already been visited during the crawl.
     /// </summary>
     public HashSet<string> Visited { get; } = new();

@@ -127,14 +127,31 @@ internal sealed partial class ExportReferenceProcessor
             if (skipped != null && properties.Contains(meta))
             {
                 meta.Remove();
-                continue;
             }
+        }
 
-            if (!IsSocialImage(meta))
-            {
-                continue;
-            }
+        // A root-relative value can be a mounted static URL or the exact path of a card
+        // declared on another page. Only a complete set of declarations can disambiguate it.
+        if (!context.SkipSocialCards && new Uri(context.BaseUrl).AbsolutePath != "/"
+            && tags.Any(tag => IsSocialImage(tag) && tag.GetAttribute("content")?.TrimStart().StartsWith('/') == true))
+        {
+            context.MountedImagePages[route] = pageUri;
+            return changed;
+        }
 
+        return RewriteSocialImages(document, route, pageUri, context, images, skipped) || changed;
+    }
+
+    /// <summary>
+    /// Resolves the remaining head images and records references for validation. The declaration
+    /// pass has already registered card jobs and removed all exporter-only attributes.
+    /// </summary>
+    internal bool RewriteSocialImages(IDocument document, string route, Uri pageUri, ExportContext context,
+        List<ExportReference> images, string? skipped = null)
+    {
+        var changed = false;
+        foreach (var meta in document.QuerySelectorAll("head meta").Where(IsSocialImage))
+        {
             var reference = MetaImageReference(meta.GetAttribute("content")?.Trim(), route, pageUri, context, skipped);
             if (reference is null)
             {

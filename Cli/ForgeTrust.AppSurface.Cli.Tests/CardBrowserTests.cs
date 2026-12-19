@@ -231,7 +231,7 @@ public sealed class CardBrowserTests
     }
 
     [Fact]
-    public async Task SendAsync_correlates_concurrent_responses_and_preserves_session_parameters()
+    public async Task SendAsync_correlates_out_of_order_responses_and_preserves_session_parameters()
     {
         var socket = new FakeWebSocket();
         await using var browser = new CardBrowser(socket);
@@ -250,6 +250,7 @@ public sealed class CardBrowserTests
         }
 
         Assert.Equal(3, sentMessages.Select(static message => message.GetProperty("id").GetInt64()).Distinct().Count());
+        sentMessages.Reverse();
         foreach (var sent in sentMessages)
         {
             var sessionId = sent.GetProperty("sessionId").GetString();
@@ -264,8 +265,11 @@ public sealed class CardBrowserTests
 
         var results = await Task.WhenAll(requests);
         Assert.Equal(3, results.Length);
-        Assert.All(results, result => Assert.StartsWith("Test.command", result.GetProperty("method").GetString(), StringComparison.Ordinal));
-        Assert.Equal(3, results.Select(static result => result.GetProperty("sessionId").GetString()).Distinct().Count());
+        for (var i = 0; i < results.Length; i++)
+        {
+            Assert.Equal($"Test.command{i + 1}", results[i].GetProperty("method").GetString());
+            Assert.Equal($"session-{i + 1}", results[i].GetProperty("sessionId").GetString());
+        }
     }
 
     [Fact]

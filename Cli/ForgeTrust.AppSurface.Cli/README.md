@@ -1424,14 +1424,24 @@ Relative image URLs resolve against the final page URL after redirects. Use publ
 credentials. Missing-image diagnostics omit the query string and fragment.
 
 Serve each local preview with its correct image type and keep it within 32 MiB. The exporter checks
-PNG raster data, parses SVG documents without DTDs and checks container signatures for JPEG, GIF, WebP, AVIF,
-BMP and ICO. A signature check cannot detect every decoding error. Other image types fail validation.
-Static PNGs can have up to 33,554,432 pixels, 65,535 pixels per side and 65 MiB of decoded scanlines.
+PNG raster data and verifies the container structure and presence of image data in JPEG, GIF, WebP,
+AVIF, BMP and ICO files. These checks cannot detect every decoding error. Other binary formats fail validation.
+The raster size limits are 33,554,432 pixels and 65,535 pixels per side. Static PNGs also have a
+65 MiB limit on decoded scanlines.
+
+Use a simple, self-contained SVG for a vector preview. The exporter publishes the original file,
+so it only accepts static shapes, paths, text, groups, gradients and clipping with supported attributes
+and at most 64 levels of nesting.
+Scripts, event handlers, foreign content, external references, stylesheets, inline styles, processing
+instructions and DTDs fail validation. Export complex art as PNG instead.
+
 As with [other static assets](../../Web/ForgeTrust.RazorWire.Cli/README.md),
 the exporter preserves cache-busting queries in metadata and fetches one file per path. Give different
 image variants distinct paths.
 For a mounted app, a static URL such as `/shop/preview.png` under the crawl base
 `https://example.org/shop/` exports to `/preview.png`. The tag helper always takes app-relative paths.
+If a card declares the exact path `/shop/preview.png`, that declaration takes precedence for
+root-relative metadata on every page, regardless of crawl order.
 
 For a generated image, add the [Web tag helper](../../Web/ForgeTrust.AppSurface.Web/README.md#social-card-tag-helper).
 The CLI captures each distinct PNG path once. Every declaration for that path must agree on the source
@@ -1459,7 +1469,8 @@ Design for static capture. The CLI blocks page scripts and CSS animation, waits 
 layout, then captures at device scale 1. It selects light colors, reduced motion, normal contrast and
 no forced colors. Use still images and fixed data. Serve assets and redirects within the crawl origin
 and match the app path's letter case. Ship your own web fonts so the design works on Linux runners.
-Chrome also decodes CSS background images. Embedded image data is checked before capture, including
+Serve linked and imported stylesheets as `text/css`. A fallback HTML response fails capture even
+if it returns HTTP 200. Chrome decodes CSS background images. The exporter checks embedded image data, including
 SVG text. Serve nested images separately. Nested data URLs, escaped URLs in SVG styles, internal DTDs
 and XML processing instructions can prevent the audit and fail the export. The renderer checks up to
 65,536 elements, 256 distinct embedded URLs and 48 MiB of serialized embedded URLs per card.
