@@ -187,9 +187,9 @@ public sealed class LinuxOwnedUnixEndPointTests
         var directory = FreshDirectory();
         var path = TestPathUtils.PathUnder(directory, "control.sock");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
+            using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             listener.Bind(new LinuxOwnedUnixEndPoint(path));
             listener.Listen(1);
             var local = Assert.IsType<UnixDomainSocketEndPoint>(listener.LocalEndPoint);
@@ -206,7 +206,6 @@ public sealed class LinuxOwnedUnixEndPointTests
         }
         finally
         {
-            listener.Dispose();
             File.Delete(path); // Only this test's fresh, owned name; never product custody.
             Directory.Delete(directory);
         }
@@ -217,11 +216,11 @@ public sealed class LinuxOwnedUnixEndPointTests
     {
         var directory = FreshDirectory();
         var path = TestPathUtils.PathUnder(directory, "control.sock");
-        using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         var gate = new object();
         var closed = 0;
         try
         {
+            using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             listener.Bind(new LinuxOwnedUnixEndPoint(path));
             listener.Listen(1);
             var accept = LinuxControlListenerPolicy.AcceptSocketAsync(listener, () => Volatile.Read(ref closed) != 0, default);
@@ -234,7 +233,6 @@ public sealed class LinuxOwnedUnixEndPointTests
         }
         finally
         {
-            listener.Dispose();
             File.Delete(path);
             Directory.Delete(directory);
         }
@@ -246,21 +244,20 @@ public sealed class LinuxOwnedUnixEndPointTests
         var directory = FreshDirectory();
         var path = TestPathUtils.PathUnder(directory, "control.sock");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        using var first = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        using var second = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
             deadline.Token.ThrowIfCancellationRequested();
-            first.Bind(new LinuxOwnedUnixEndPoint(path));
-            Assert.Throws<SocketException>(() => second.Bind(new LinuxOwnedUnixEndPoint(path)));
-            second.Dispose();
-            first.Dispose();
+            using (var first = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+            using (var second = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+            {
+                first.Bind(new LinuxOwnedUnixEndPoint(path));
+                Assert.Throws<SocketException>(() => second.Bind(new LinuxOwnedUnixEndPoint(path)));
+            }
             Assert.True(File.Exists(path));
             deadline.Token.ThrowIfCancellationRequested();
         }
         finally
         {
-            second.Dispose(); first.Dispose();
             File.Delete(path);
             Directory.Delete(directory);
         }
@@ -273,21 +270,21 @@ public sealed class LinuxOwnedUnixEndPointTests
         var path = TestPathUtils.PathUnder(directory, "control.sock");
         byte[] sentinel = [7, 11, 13, 17];
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
             deadline.Token.ThrowIfCancellationRequested();
-            listener.Bind(new LinuxOwnedUnixEndPoint(path));
-            File.Delete(path); // Deliberate replacement solely inside this private test directory.
-            File.WriteAllBytes(path, sentinel);
-            listener.Dispose();
+            using (var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+            {
+                listener.Bind(new LinuxOwnedUnixEndPoint(path));
+                File.Delete(path); // Deliberate replacement solely inside this private test directory.
+                File.WriteAllBytes(path, sentinel);
+            }
             Assert.Equal(sentinel, File.ReadAllBytes(path));
             Assert.Equal((long)sentinel.Length, new FileInfo(path).Length);
             deadline.Token.ThrowIfCancellationRequested();
         }
         finally
         {
-            listener.Dispose();
             File.Delete(path);
             Directory.Delete(directory);
         }
@@ -336,17 +333,25 @@ public sealed class LinuxOwnedUnixEndPointTests
             operations.Add(eof);
             Assert.Equal(0, await eof);
         }
-        catch (Exception error) { failure = error; }
+        catch (Exception error) when (SupervisionCleanup.Recoverable(error)) { failure = error; }
         finally
         {
-            try { listener.Dispose(); } catch (Exception error) { failure ??= error; }
-            try { client.Dispose(); } catch (Exception error) { failure ??= error; }
-            try { accepted?.Dispose(); } catch (Exception error) { failure ??= error; }
-            try { await Task.WhenAll(operations); } catch (Exception error) { failure ??= error; }
-            if (accept?.IsCompletedSuccessfully == true)
-                try { accept.Result.Dispose(); } catch (Exception error) { failure ??= error; }
+            Close(listener);
+            Close(client);
+            Close(accepted);
+            try { await Task.WhenAll(operations); }
+            catch (Exception error) when (SupervisionCleanup.Recoverable(error)) { failure ??= error; }
+            // Connect can fail before the accept result is assigned above.
+            if (accepted is null && accept?.IsCompletedSuccessfully == true)
+                Close(await accept);
         }
         if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
+
+        void Close(Socket? socket)
+        {
+            try { socket?.Dispose(); }
+            catch (Exception error) when (SupervisionCleanup.Recoverable(error)) { failure ??= error; }
+        }
     }
 
     // Unsupported platforms are explicitly skipped. A skipped case is not an executed socket regression.
