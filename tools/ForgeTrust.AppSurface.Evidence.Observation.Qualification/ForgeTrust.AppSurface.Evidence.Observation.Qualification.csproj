@@ -6,6 +6,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- The native harness publishes its peer broker as a separate process. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);native/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <Import Project="ObservationQualification.props" />

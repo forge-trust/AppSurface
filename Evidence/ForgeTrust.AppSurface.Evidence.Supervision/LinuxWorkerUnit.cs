@@ -27,7 +27,7 @@ internal enum LinuxWorkerStartupState
 /// Before dispatch, the owner must authenticate its own unit, pin the deployment and paths, and verify
 /// both handles are retained write ends. <see cref="SupervisionWorkerLifetime"/> reserves the single
 /// startup attempt. <see cref="SupervisionPendingStart"/> coordinates unit dispatch with stop and join.
-/// See the <see href="../../.github/issue779-checkpoint1/README.md">Linux qualification guide</see>
+/// See the <see href="../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md">Linux qualification guide</see>
 /// for native prerequisites.
 /// BindsTo can activate its dependency: the owner must have its single-use systemd activation guard armed.
 /// Fixed env -i argv clears inherited variables before dotnet executes. Environment metadata alone cannot

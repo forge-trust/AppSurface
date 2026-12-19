@@ -6,7 +6,7 @@ It is not a separately supported or packable API and it does not load Coverage o
 
 The checkpoint-one baseline runs the empty Observation worker for N01–N03. The protected worker accepts only the
 empty Observation plan and produces an informational receipt. Full #779 qualification also requires N04–N16. Consult the in-tree
-[checkpoint-one procedure reference](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/README.md) and
+[native procedure reference](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) and
 [qualification executable guide](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/README.md)
 for current workflow requirements. The previous implementation diary and its recorded results remain in
 [PR #850](https://github.com/forge-trust/AppSurface/pull/850).
@@ -146,14 +146,14 @@ name blocks account release. Failure before slot creation may leave the output p
 custody, enrollment, or accepted consumer proof. `RootCustody.VerifyObservationFiles` first requires successful
 original server completion and natural zero-status worker exit, independently resolves the protected plan,
 then reads the final files under retained handles and rechecks the terminal tree. The C1 adapter receipt and
-its causal ordering are documented with the [checkpoint-one workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/README.md).
+its causal ordering are documented with the [qualification workflow](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md).
 
 ## Build and portable checks
 
 The library and qualifier both import `ObservationQualification.props`. It accepts
 `EvidencePrivateQualification=None` for the protected N01–N03 workload. The Linux workflow performs an
-ordinary qualification run followed by a source-bound coverage replay of the same workload. Both projects
-are excluded from package publication.
+ordinary qualification run on every pull request. When Build selects solution coverage, the workflow also
+replays the same workload to measure the supervisor and worker. Both projects are excluded from package publication.
 
 Portable Supervision tests exercise data parsing, exact receipt shapes, planner checks, lifecycle ordering and
 cleanup guards. They do not establish Linux peer authentication, process containment, root custody, or native

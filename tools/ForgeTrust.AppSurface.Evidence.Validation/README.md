@@ -589,12 +589,12 @@ measurements and uncovered code before retrying.
 | What happened | Rerun choice | Why |
 | --- | --- | --- |
 | Evidence needed from a successful job is missing, expired or suspect | **Re-run all jobs** | Every producer generates fresh evidence. |
-| Observation worker qualification failed | **Re-run failed jobs** | The worker runs again and produces a replay for the new attempt. |
+| Observation worker qualification failed | **Re-run failed jobs** | The worker runs again. If solution coverage is selected, it produces a replay for the new attempt. |
 | The worker passed, but solution coverage collection failed or could not start | **Re-run all jobs** | Collection needs a replay from its own attempt. Retaining the successful worker job would leave only the earlier replay. |
 | Collection passed and a downstream job failed transiently | **Re-run failed jobs** | The final gate can reuse the verified collection from the same run. |
 
 **Re-run failed jobs** increments `github.run_attempt` and keeps successful jobs and their outputs.
-The [Observation worker](https://github.com/forge-trust/AppSurface/blob/main/.github/issue779-checkpoint1/README.md) publishes
+When the plan requires solution coverage, the [Observation worker](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) publishes
 `observation-coverage-None-{runId}-{runAttempt}` for one day. The collector always checks the current
 `github.run_attempt` for this replay, even when the planning job succeeded on an earlier attempt.
 The [Linux native capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection)

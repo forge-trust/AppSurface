@@ -854,7 +854,9 @@ jobs:
   observation-worker-qualification:
     needs: coverage-evidence-plan
     if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.coverage-evidence-plan.outputs.requires_coverage == 'true') }}
-    uses: ./.github/workflows/issue779-checkpoint1-worker.yml
+    uses: ./.github/workflows/observation-worker.yml
+    with:
+      requires_solution_coverage: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
 
   coverage-collection:
     needs: [coverage-evidence-plan, coverage-cli-candidate, observation-worker-qualification]
