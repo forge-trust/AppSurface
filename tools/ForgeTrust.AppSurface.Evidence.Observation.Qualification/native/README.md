@@ -1,6 +1,6 @@
 # Linux qualification for the empty Observation worker
 
-The [Linux qualification workflow](../../../.github/workflows/observation-worker.yml)
+The [Linux qualification workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/observation-worker.yml)
 runs the ordinary N01–N03 baseline from the current checkout. N01 runs the
 root supervisor and authenticated nonroot worker to completion. N02 and N03
 exercise rejection at the entry and peer checks. The worker accepts only the
@@ -18,22 +18,22 @@ test, prepared plan, or coverage report cannot close the native qualification.
 
 ## Source, build, and native execution
 
-1. [Capture the source](capture-source.py) from the clean checkout. The capture
+1. [Capture the source](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/capture-source.py) from the clean checkout. The capture
    binds the current commit, tree, modes, and exact file hashes. The workflow
    rechecks the same source after build and the original native procedure.
-2. [Prepare the runtime](prepare-runtime.py) in a fresh private output tree.
+2. [Prepare the runtime](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/prepare-runtime.py) in a fresh private output tree.
    Use the actual distribution-matched, framework-dependent runtime closure.
-   The separate [pinned .NET SDK](../../../global.json) compiles the qualifier and is excluded
+   The separate [pinned .NET SDK](https://github.com/forge-trust/AppSurface/blob/main/global.json) compiles the qualifier and is excluded
    from the protected runtime. Build and runtime sources are disjoint.
-   On an SDK upgrade, update `SDK_VERSION` in [binding.py](binding.py) and `RequiredSdk` in
-   [ObservationCoverageSupplement](../../ForgeTrust.AppSurface.Evidence.Validation/ObservationCoverageSupplement.cs).
+   On an SDK upgrade, update `SDK_VERSION` in [binding.py](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/binding.py) and `RequiredSdk` in
+   [ObservationReplayReceipt](../../ForgeTrust.AppSurface.Evidence.Validation/ObservationReplayReceipt.cs).
    Tests compare both pins with `global.json`. Each validator enforces its own exact version at runtime.
-3. [Publish the qualifier](publish.py) and the fixed [peer helper](publish-helpers.py)
+3. [Publish the qualifier](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/publish.py) and the fixed [peer helper](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/publish-helpers.py)
    with locked restore and Release publish. The build receipt records the
    original successful command exits and bounded log hashes, the tool and
    runtime inventories, and the current source capture. Source and build
    records are prerequisites for the native procedure.
-4. [Prepare and run the fixed procedure](run-native.py). Preparation validates
+4. [Prepare and run the fixed procedure](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/run-native.py). Preparation validates
    all prerequisite bytes and starts no native work. The root entry runs on a
    fresh GitHub Ubuntu runner with a cleared environment. Its original
    900-second bound covers verification, staging, execution, cleanup, and
@@ -54,10 +54,10 @@ run-native.py run --plan PLAN_DIR/plan.json --output FRESH_NATIVE_DIR
 The dispatcher prepares private copies of `plan.json`, `source.json`,
 `build-receipt.json`, `procedure-inventory.json`, and `execution.json`. The
 execution record binds the original workflow identity and input generation.
-The driver loads the [fixed slot adapter](procedures/slot/adapter.py) and
-[bridge](procedures/slot/bridge.py) from the hash-checked source capture.
-[Staging](procedures/staging.py) copies the captured source, runtime, qualifier and binding
-validator. The [workspace checks](procedures/workspace.py) verify paths, deadlines, file
+The driver loads the [fixed slot adapter](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/adapter.py) and
+[bridge](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/bridge.py) from the hash-checked source capture.
+[Staging](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/staging.py) copies the captured source, runtime, qualifier and binding
+validator. The [workspace checks](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/workspace.py) verify paths, deadlines, file
 digests and sealed trees for both the qualifier and its separately published peer.
 
 The adapter executes the procedure and independently reads back the fixed
@@ -68,10 +68,10 @@ a successful `result.json` after all three records verify.
 
 Only retain the bounded result, receipts, and diagnostic files. Sealed input
 trees and installed images remain outside the artifact output. The
-[retention check](check-retention.py) runs after the original operations join
+[retention check](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/check-retention.py) runs after the original operations join
 and before upload. Native failures emit the closed
 `issue779-checkpoint1-driver-failure-v1` record. It reports the category, stage,
-error kind, and optional numeric errno. The [OS audit](procedures/os_audit.py)
+error kind, and optional numeric errno. The [OS audit](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/os_audit.py)
 reports `audit-command-group-retained` when a command's process group still
 exists after cleanup. The diagnostic omits the command and its arguments.
 Unresolved or ambiguous runtime
@@ -79,8 +79,8 @@ dependencies can also produce a bounded, private
 `native/os-audit-dependency.json` diagnostic. Preserve the original failed
 result when using either record for diagnosis.
 
-The [runtime materializer](prepare-runtime.py) and
-[image inventory helper](binding.py) check ownership, modes, identities,
+The [runtime materializer](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/prepare-runtime.py) and
+[image inventory helper](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/binding.py) check ownership, modes, identities,
 hashes, and complete node inventories. Build children use umask `022` inside
 owner-private parents to create files with the required canonical modes.
 Promoting a failed or partially prepared image is prohibited. Start with a
@@ -88,17 +88,17 @@ fresh output after a preparation failure.
 
 ## Native coverage and the Build gate
 
-[Build](../../../.github/workflows/build.yml) runs N01–N03 on every pull request.
+[Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) runs N01–N03 on every pull request.
 It passes the plan's solution coverage decision as the required boolean
 `requires_solution_coverage`. A scoped or coverage-free plan still runs the original
 qualification and retains its receipts. Only solution collection consumes a replay.
 
-When that input is true and qualification succeeds, the [coverage driver](observation-coverage.py)
+When that input is true and qualification succeeds, the [coverage driver](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/observation-coverage.py)
 runs separate supervisor and worker replays of the same N01–N03 procedure.
 Coverlet merges the supervisor JSON into the worker measurement and writes a single
 combined Cobertura report.
 The worker replay measures the authenticated body and selected Supervision
-code. The [worker observer](observation_worker_hits.py) verifies the original
+code. The [worker observer](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/observation_worker_hits.py) verifies the original
 credential and process sample against the joined worker result and binds the
 tracker output to that process. Both modules must report hits, including the
 authenticated Qualification state machine. The observer attempts to close every
@@ -114,7 +114,7 @@ validates that single supplement and merges it with the original solution
 shards. The existing solution and combined patch coverage gates then use the
 selected reports.
 
-Check **Combined patch coverage** in [Build](../../../.github/workflows/build.yml) for the
+Check **Combined patch coverage** in [Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) for the
 exact line and branch counts and any missing measurement. The
 `coverage-gate-reports` artifact carries the same-attempt evidence. Use archived
 or local-only measurements to identify targets and report which inputs they
@@ -129,8 +129,8 @@ python3 -B -m unittest discover -s tools/ForgeTrust.AppSurface.Evidence.Observat
 ```
 
 These tests verify source and inventory bindings, protocol records, shell
-materialization, and bounded artifacts. The [materialization tests](tests/test_fixture_materialization.py)
+materialization, and bounded artifacts. The [materialization tests](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/tests/test_fixture_materialization.py)
 compare the fragments used by the fixture, dispatcher and retainer with both the
-[inventory](procedures/inventory.json) and the [fragment directory](procedures/fragments/).
+[inventory](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/inventory.json) and the [fragment directory](https://github.com/forge-trust/AppSurface/tree/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/fragments).
 The protected Linux workflow exercises
 the actual UID, peer, process, and custody boundaries.
