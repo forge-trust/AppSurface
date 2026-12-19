@@ -508,13 +508,19 @@ public sealed class EvidenceObservationQualificationCoverageTests
 
 }
 
+/// <summary>Supplies an armed test lease and acknowledges stop and exit without starting a real worker.</summary>
 internal sealed class QualificationTestSupervisor : IEvidenceExecutionSupervisor
 {
+    private readonly TaskCompletionSource _admissionClosed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Signals the first admission closure. Owned callbacks may still be running at this point.</summary>
+    internal Task AdmissionClosed => _admissionClosed.Task;
+
     public bool IsArmed => true;
     public bool HasCurrentCollectionLease => IsArmed;
     public string RunId => "qualification-coverage-test";
 
-    public void CloseAdmission() { }
+    public void CloseAdmission() => _admissionClosed.TrySetResult();
 
     public ValueTask RequestStopAsync(CancellationToken stoppingToken) => ValueTask.CompletedTask;
 
