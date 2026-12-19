@@ -188,7 +188,8 @@ public class AppSurfaceDocsWebModule : IAppSurfaceWebModule
             options.Versioning.MaxRewrittenFileSizeBytes,
             app.ApplicationServices.GetService<ILogger<AppSurfaceDocsPublishedTreeHandler>>(),
             catalog.IsAliasNamespaceActive,
-            catalog.ConceptSwitching);
+            catalog.ConceptSwitching,
+            options.Identity.HomeHref);
         if (catalog.IsAliasNamespaceActive)
         {
             app.UseAppSurfaceDocsAliases();
