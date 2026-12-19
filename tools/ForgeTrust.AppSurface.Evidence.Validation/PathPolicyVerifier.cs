@@ -96,8 +96,15 @@ internal static partial class PathPolicyVerifier
                 await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
             var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
-            var (head, expandedHeadPaths) = await ScanAsync(repository, headRoot, afterPaths, requiredPaths, headOwners, dotnet, headArtifacts, cancellationToken,
-                lateSourceCandidates: requiredPaths);
+            var (head, expandedHeadPaths) = await ScanAsync(new ScanRequest(
+                Repository: repository,
+                Root: headRoot,
+                Paths: afterPaths,
+                RequiredPaths: requiredPaths,
+                ExpandOwners: headOwners,
+                Dotnet: dotnet,
+                Scratch: headArtifacts,
+                LateSourceCandidates: requiredPaths), cancellationToken);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
             // Pairing only needs base contexts for files with head findings to account for.
@@ -113,7 +120,14 @@ internal static partial class PathPolicyVerifier
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
                 await MaterializeSnapshotsAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
-                (before, _) = await ScanAsync(repository, baseRoot, beforePaths, [], [], dotnet, baseArtifacts, cancellationToken);
+                (before, _) = await ScanAsync(new ScanRequest(
+                    Repository: repository,
+                    Root: baseRoot,
+                    Paths: beforePaths,
+                    RequiredPaths: [],
+                    ExpandOwners: [],
+                    Dotnet: dotnet,
+                    Scratch: baseArtifacts), cancellationToken);
             }
 
             await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
@@ -206,19 +220,11 @@ internal static partial class PathPolicyVerifier
         var owners = new HashSet<string>(StringComparer.Ordinal);
         var partialTypes = new HashSet<string>(StringComparer.Ordinal);
         var changed = range.Paths.SelectMany(change => change.PreviousPath is { } previous
-            ? new[] { change.Path, previous } : new[] { change.Path }).Distinct(StringComparer.Ordinal);
+            ? new[] { change.Path, previous } : new[] { change.Path }).ToHashSet(StringComparer.Ordinal);
+        await AddIndirectResponseInputsAsync(repository, headTree, changed, cancellationToken);
         foreach (var path in changed)
         {
-            var fileName = Path.GetFileName(path);
-            var extension = Path.GetExtension(path);
-            var directoryBuildInput = fileName is "Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props";
-            if (extension == ".csproj") owners.Add(path);
-            if (IsRepositoryWideCompilerInput(path, extension, directoryBuildInput))
-            {
-                sources.UnionWith(headFiles.Keys.Where(IsSource));
-                continue;
-            }
-            if (fileName == "global.json" && baseTree.Files.ContainsKey(path) && headFiles.ContainsKey(path)
+            if (Path.GetFileName(path) == "global.json" && baseTree.Files.ContainsKey(path) && headFiles.ContainsKey(path)
                 && await PathPolicySdkSelection.IsUnchangedAsync(
                     await RepositoryGitChanges.ReadPathPolicyBlobBytesAsync(repository, baseTree.Commit, path, cancellationToken),
                     await RepositoryGitChanges.ReadPathPolicyBlobBytesAsync(repository, headTree.Commit, path, cancellationToken),
@@ -228,27 +234,21 @@ internal static partial class PathPolicyVerifier
                 ValidationConsole.Out.WriteLine($"SDK selection is unchanged by {SafeText(path)}; unchanged sources were not rescanned for it.");
                 continue;
             }
-            if (directoryBuildInput || fileName is "global.json" or ".editorconfig"
-                || extension is ".csproj" or ".slnx" or ".sln"
-                || fileName.Equals("nuget.config", StringComparison.OrdinalIgnoreCase)
-                || fileName == "packages.lock.json")
-            {
-                var separator = path.LastIndexOf('/');
-                var prefix = separator < 0 ? "" : path[..(separator + 1)];
-                var scopedFiles = headFiles.Keys.Where(candidate => candidate.StartsWith(prefix, StringComparison.Ordinal));
-                sources.UnionWith(scopedFiles.Where(IsSource));
-                // Directory build inputs also affect linked sources and includes outside their owners' directories.
-                if (directoryBuildInput)
-                {
-                    // Projects can explicitly import these files from outside the convention's directory scope.
-                    sources.UnionWith(headFiles.Keys.Where(IsSource));
-                    owners.UnionWith(scopedFiles.Where(candidate => IsSource(candidate)
-                        || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
-                }
-                continue;
-            }
 
-            if (!IsSource(path)) continue;
+            var (sourceScope, ownerScope) = ClassifyBuildInput(path);
+            if (sourceScope != BuildScope.None)
+            {
+                sources.UnionWith(FilesInScope(headFiles.Keys, path, sourceScope).Where(IsSource));
+                owners.UnionWith(FilesInScope(headFiles.Keys, path, ownerScope).Where(candidate =>
+                    IsSource(candidate) || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
+            }
+            else if (IsSource(path))
+                await AddDeclarationChangesAsync(path);
+        }
+        return (sources, owners, partialTypes);
+
+        async Task AddDeclarationChangesAsync(string path)
+        {
             var before = baseTree.Files.ContainsKey(path)
                 ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, baseTree.Commit, path, cancellationToken) : "";
             var after = headFiles.ContainsKey(path)
@@ -265,13 +265,71 @@ internal static partial class PathPolicyVerifier
                     partialTypes.Add(scope);
             }
         }
-        return (sources, owners, partialTypes);
     }
 
-    private static bool IsRepositoryWideCompilerInput(string path, string extension, bool directoryBuildInput) =>
-        extension is ".proj" or ".projitems" or ".razor" or ".cshtml" or ".globalconfig"
-        || extension is ".props" or ".targets" && !directoryBuildInput
-        || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal);
+    private static async Task AddIndirectResponseInputsAsync(string repository, RepositoryTreeSnapshot headTree,
+        HashSet<string> changed, CancellationToken cancellationToken)
+    {
+        if (changed.Count == 0)
+            return;
+
+        // An @include can have any extension, nest further includes, or point outside its owner's directory.
+        // Revisit only automatic files that could include others. Let the SDK resolve quoting and paths.
+        var responseFiles = headTree.Files.Keys.Where(path =>
+            ResponseFileScope(Path.GetFileName(path.AsSpan())) != BuildScope.None && !changed.Contains(path));
+        foreach (var path in responseFiles)
+        {
+            var content = await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, headTree.Commit, path, cancellationToken);
+            if (content.Contains('@'))
+                changed.Add(path);
+        }
+    }
+
+    private enum BuildScope { None, File, DirectoryOnly, Subtree, Repository }
+
+    private static BuildScope ResponseFileScope(ReadOnlySpan<char> fileName)
+    {
+        if (fileName.Equals(PathPolicyBuildSettings.DirectoryResponseFile, StringComparison.OrdinalIgnoreCase))
+            return BuildScope.Subtree;
+        if (fileName.Equals(PathPolicyBuildSettings.ProjectResponseFile, StringComparison.OrdinalIgnoreCase))
+            return BuildScope.DirectoryOnly;
+        return BuildScope.None;
+    }
+
+    // Owners also bring in linked sources and file-based includes outside the source scope.
+    private static (BuildScope Sources, BuildScope Owners) ClassifyBuildInput(string path)
+    {
+        var fileName = Path.GetFileName(path);
+        var response = ResponseFileScope(fileName);
+        if (response != BuildScope.None)
+            return (response, response);
+
+        // Projects can explicitly import directory build files from outside the conventional subtree.
+        if (fileName is "Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props")
+            return (BuildScope.Repository, BuildScope.Subtree);
+
+        var extension = Path.GetExtension(path);
+        if (extension is ".proj" or ".projitems" or ".razor" or ".cshtml" or ".globalconfig" or ".props" or ".targets"
+            || IsSource(path) && path.Contains(".Generators/", StringComparison.Ordinal))
+            return (BuildScope.Repository, BuildScope.None);
+        if (extension == ".csproj")
+            return (BuildScope.Subtree, BuildScope.File);
+        if (fileName is "global.json" or ".editorconfig" or "packages.lock.json" || extension is ".slnx" or ".sln"
+            || fileName.Equals("nuget.config", StringComparison.OrdinalIgnoreCase))
+            return (BuildScope.Subtree, BuildScope.None);
+        return (BuildScope.None, BuildScope.None);
+    }
+
+    private static IEnumerable<string> FilesInScope(IEnumerable<string> files, string input, BuildScope scope)
+    {
+        if (scope == BuildScope.None) return [];
+        if (scope == BuildScope.File) return [input];
+        if (scope == BuildScope.Repository) return files;
+
+        var prefix = input[..(input.LastIndexOf('/') + 1)];
+        return files.Where(path => path.StartsWith(prefix, StringComparison.Ordinal)
+            && (scope == BuildScope.Subtree || !path.AsSpan(prefix.Length).Contains('/')));
+    }
 
     private static async Task MaterializeSnapshotsAsync(string repository, RepositoryTreeSnapshot snapshot,
         string root, string scratch, CancellationToken cancellationToken)
@@ -402,42 +460,88 @@ internal static partial class PathPolicyVerifier
         }
     }
 
-    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(string repository, string root, IReadOnlyCollection<string> paths,
-        IReadOnlyCollection<string> requiredPaths, IReadOnlyCollection<string> expandOwners, string dotnet, string scratch,
-        CancellationToken cancellationToken, IReadOnlyCollection<string>? lateSourceCandidates = null)
+    /// <summary>Inputs for scanning one materialized repository snapshot across both configurations.</summary>
+    /// <param name="Repository">Repository used to resolve pinned history and fixture context.</param>
+    /// <param name="Root">Materialized snapshot root scanned for path-policy findings.</param>
+    /// <param name="Paths">Candidate source paths whose findings are collected.</param>
+    /// <param name="RequiredPaths">Source paths that must resolve to a compiler context.</param>
+    /// <param name="ExpandOwners">Changed project or script owners whose full source sets are scanned.</param>
+    /// <param name="Dotnet">SDK host used to acquire compiler contexts.</param>
+    /// <param name="Scratch">Scratch directory for configuration-specific compiler capture.</param>
+    /// <param name="LateSourceCandidates">Optional candidates eligible for nearest-project fallback.</param>
+    private sealed record ScanRequest(
+        string Repository,
+        string Root,
+        IReadOnlyCollection<string> Paths,
+        IReadOnlyCollection<string> RequiredPaths,
+        IReadOnlyCollection<string> ExpandOwners,
+        string Dotnet,
+        string Scratch,
+        IReadOnlyCollection<string>? LateSourceCandidates = null);
+
+    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(
+        ScanRequest request, CancellationToken cancellationToken)
     {
-        var result = new List<Occurrence>();
-        var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
-        var coveredPaths = new HashSet<string>(StringComparer.Ordinal);
-        var configBaseline = new PathPolicyConfigFixtureBaseline(repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
-        foreach (var configuration in Configurations)
+        var configBaseline = new PathPolicyConfigFixtureBaseline(request.Repository, PathPolicyFixtureFeed.ReadHistoricalCommit());
+        var scans = await ScanConfigurationsAsync(ScanConfigurationAsync, cancellationToken);
+        var coveredPaths = scans.SelectMany(scan => scan.Covered);
+        // Files may belong to a single configuration. An explicitly changed file or exception still needs an owner.
+        var missing = request.RequiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
+        if (missing is not null)
+            throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
+        return (scans.SelectMany(scan => scan.Findings).ToList(), scans.SelectMany(scan => scan.Expanded).ToHashSet(StringComparer.Ordinal));
+
+        async Task<(List<Occurrence> Findings, HashSet<string> Expanded, HashSet<string> Covered)> ScanConfigurationAsync(
+            string configuration, CancellationToken scanToken)
         {
-            var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(root, configuration), paths, dotnet,
-                PathUtils.PathUnder(scratch, configuration), cancellationToken, expandOwners, lateSourceCandidates, configuration,
+            var result = new List<Occurrence>();
+            var expandedPaths = new HashSet<string>(StringComparer.Ordinal);
+            var contexts = await PathPolicyCompilation.LoadAsync(PathUtils.PathUnder(request.Root, configuration), request.Paths, request.Dotnet,
+                PathUtils.PathUnder(request.Scratch, configuration), scanToken, request.ExpandOwners, request.LateSourceCandidates, configuration,
                 configBaseline);
-            coveredPaths.UnionWith(contexts.Select(context => context.Path));
+            var covered = contexts.Select(context => context.Path).ToHashSet(StringComparer.Ordinal);
             foreach (var context in contexts)
             {
-                if (context.ExpandedOwner || expandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
+                if (context.ExpandedOwner || request.ExpandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
                     expandedPaths.Add(context.Path);
                 // MSBuild decides whether this owner can use test helpers. The source role
                 // further limits when its diagnostics can recommend a relative fixture path.
                 var rootedHelper = context.IsTest ? PathHelper.TestPathUnder : PathHelper.ProductionPathUnder;
                 var relativeHelper = context.IsTest && IsFixtureSource(context.Model)
                     ? PathHelper.TestRelativePath : rootedHelper;
-                foreach (var finding in PathPolicyRules.Scan(context.Model, cancellationToken))
+                foreach (var finding in PathPolicyRules.Scan(context.Model, scanToken))
                 {
                     var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
-                    result.Add(Occurrence.Create(context, finding, helper, cancellationToken));
+                    result.Add(Occurrence.Create(context, finding, helper, scanToken));
                 }
             }
+            return (result, expandedPaths, covered);
         }
+    }
 
-        // Files may belong to a single configuration. An explicitly changed file or exception still needs an owner.
-        var missing = requiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
-        if (missing is not null)
-            throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
-        return (result, expandedPaths);
+    /// <summary>Runs isolated configuration scans concurrently and joins both before snapshot cleanup.</summary>
+    /// <typeparam name="T">The findings and source coverage produced by one configuration.</typeparam>
+    /// <param name="scan">Scans a configuration using the supplied token for SDK work and analysis.
+    /// Return ordinary policy violations as results. Throw only when the scan cannot complete.</param>
+    /// <param name="cancellationToken">Caller cancellation, shared by both scans.</param>
+    /// <returns>Results in configuration order. A failed scan cancels its peer and propagates the failure after both settle.</returns>
+    internal static async Task<T[]> ScanConfigurationsAsync<T>(Func<string, CancellationToken, Task<T>> scan,
+        CancellationToken cancellationToken)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        return await Task.WhenAll(Configurations.Select(async configuration =>
+        {
+            try
+            {
+                lifetime.Token.ThrowIfCancellationRequested();
+                return await scan(configuration, lifetime.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                await lifetime.CancelAsync().ConfigureAwait(false);
+                throw;
+            }
+        })).ConfigureAwait(false);
     }
 
     private static (string? DeclarationId, string NestedSymbolName) FindContainingMember(

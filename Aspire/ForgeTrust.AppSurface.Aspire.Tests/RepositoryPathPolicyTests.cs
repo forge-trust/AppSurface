@@ -10,6 +10,53 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class RepositoryPathPolicyTests
 {
+    [Theory]
+    [InlineData("Release")]
+    [InlineData("Debug")]
+    public async Task ScanConfigurationsAsync_CancelsAndJoinsThePeerOnFailure(string failingConfiguration)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var peerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peerSettled = false;
+        var failure = new InvalidOperationException("Compiler failed");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyVerifier.ScanConfigurationsAsync<int>(async (configuration, token) =>
+            {
+                if (configuration == failingConfiguration)
+                {
+                    await peerStarted.Task.WaitAsync(token);
+                    throw failure;
+                }
+
+                peerStarted.SetResult();
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    return 0;
+                }
+                finally
+                {
+                    await Task.Yield();
+                    peerSettled = true;
+                }
+            }, timeout.Token));
+
+        Assert.Same(failure, error);
+        Assert.True(peerSettled);
+        Assert.False(timeout.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task ScanConfigurationsAsync_SkipsBothScansWhenAlreadyCancelled()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            PathPolicyVerifier.ScanConfigurationsAsync<int>((_, _) => throw new InvalidOperationException("Unexpected scan"),
+                cancellation.Token));
+    }
+
     [Fact]
     public async Task Operation_UsesGitSnapshotsAndBoundPathSemanticsAcrossSourceKinds()
     {
@@ -139,11 +186,7 @@ public sealed class RepositoryPathPolicyTests
 
         var result = await repository.RunPullRequestAsync();
 
-        AssertExitCode(result, 1);
-        var diagnostics = result.StandardError.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Where(line => line.StartsWith("Path policy:", StringComparison.Ordinal))
-            .ToArray();
-        var diagnostic = Assert.Single(diagnostics);
+        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
         Assert.StartsWith("Path policy: src/DebugOnlyNewPaths.cs:", diagnostic, StringComparison.Ordinal);
         Assert.Contains("HandBuiltPath.Interpolation", diagnostic, StringComparison.Ordinal);
         Assert.Contains("Filesystem path argument at line", diagnostic, StringComparison.Ordinal);
@@ -288,11 +331,7 @@ public sealed class RepositoryPathPolicyTests
         });
         var result = await repository.RunPullRequestAsync();
 
-        AssertExitCode(result, 1);
-        var findings = result.StandardError.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
-            .Where(line => line.StartsWith("Path policy:", StringComparison.Ordinal))
-            .ToArray();
-        var finding = Assert.Single(findings);
+        var finding = AssertSinglePathPolicyDiagnostic(result);
         Assert.Contains("src/ExistingPaths.cs:", finding, StringComparison.Ordinal);
         Assert.Contains("Owner: src/ForgeTrust.Production.csproj", finding, StringComparison.Ordinal);
     }
@@ -934,9 +973,7 @@ public sealed class RepositoryPathPolicyTests
 
         var result = await repository.RunPullRequestAsync();
 
-        AssertExitCode(result, 1);
-        var diagnostic = Assert.Single(result.StandardError.Split('\n'),
-            line => line.StartsWith("Path policy:", StringComparison.Ordinal));
+        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
         Assert.Contains($"{path}:7:", diagnostic, StringComparison.Ordinal);
         Assert.Contains("newly-bound.txt", diagnostic, StringComparison.Ordinal);
         Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
@@ -989,12 +1026,150 @@ public sealed class RepositoryPathPolicyTests
 
         var result = await repository.RunPullRequestAsync();
 
-        AssertExitCode(result, 1);
-        var diagnostic = Assert.Single(result.StandardError.Split('\n'),
-            line => line.StartsWith("Path policy:", StringComparison.Ordinal));
+        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
         Assert.Contains($"{path}:7:", diagnostic, StringComparison.Ordinal);
         Assert.Contains("newly-bound.txt", diagnostic, StringComparison.Ordinal);
         Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
+    }
+
+    private const string ResponseSymbol = "PATH_POLICY_RESPONSE_FILE";
+    private const string EnabledResponse = "-p:DefineConstants=" + ResponseSymbol;
+    private const string DisabledResponse = "-p:DefineConstants=BASELINE_FLAG";
+
+    /// <summary>The Git operation applied to the last file in a response-file chain.</summary>
+    public enum ResponseFileEdit
+    {
+        /// <summary>Add or replace the file with a response that defines the test symbol.</summary>
+        Write,
+        /// <summary>Remove the tracked response file.</summary>
+        Delete,
+        /// <summary>Move the tracked response file out of automatic discovery.</summary>
+        Rename,
+    }
+
+    /// <summary>Each row specifies the edit, original contents (null for an absent file) and paths from entry to edited file.</summary>
+    public static TheoryData<ResponseFileEdit, string?, string[]> ResponseFileChanges => new()
+    {
+        { ResponseFileEdit.Write, null, ["owner/Directory.Build.rsp"] },
+        { ResponseFileEdit.Write, DisabledResponse, ["owner/Directory.Build.rsp"] },
+        { ResponseFileEdit.Delete, EnabledResponse, ["owner/Directory.Build.rsp"] },
+        { ResponseFileEdit.Rename, EnabledResponse, ["owner/Directory.Build.rsp"] },
+        { ResponseFileEdit.Write, null, ["owner/nested/MSBuild.rsp"] },
+        { ResponseFileEdit.Write, DisabledResponse, ["owner/Directory.Build.rsp", "settings.rsp"] },
+        { ResponseFileEdit.Write, DisabledResponse, ["owner/Directory.Build.rsp", "settings.args"] },
+        { ResponseFileEdit.Write, DisabledResponse, ["owner/Directory.Build.rsp", "settings.rsp", "settings"] },
+    };
+
+    [Theory]
+    [MemberData(nameof(ResponseFileChanges))]
+    public async Task Operation_ReportsExistingPathCombineWhenOnlyResponseFileChanges(
+        ResponseFileEdit edit, string? initialContents, string[] chain)
+    {
+        const string sourcePath = "shared/ResponseFilePaths.cs";
+        const string ownerPath = "owner/nested/ResponseFileOwner.csproj";
+        var responseFile = chain[^1];
+        var condition = initialContents == EnabledResponse ? "!" + ResponseSymbol : ResponseSymbol;
+        var source = $$"""
+            using System.IO;
+
+            internal static class ResponseFilePaths
+            {
+            #if {{condition}}
+                internal static string Existing() => Path.Combine("fixtures", "active.txt");
+            #endif
+            }
+            """;
+        const string project = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><Compile Include="../../shared/ResponseFilePaths.cs" Link="ResponseFilePaths.cs" /></ItemGroup>
+            </Project>
+            """;
+        var baseFiles = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [sourcePath] = source,
+            [ownerPath] = project,
+        };
+        for (var i = 1; i < chain.Length; i++)
+            baseFiles[chain[i - 1]] = "@" + chain[i];
+        if (initialContents is not null)
+            baseFiles[responseFile] = initialContents;
+
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: baseFiles);
+        const string branch = "response-file-change";
+        switch (edit)
+        {
+            case ResponseFileEdit.Write:
+                await repository.CreateBranchAsync(branch, new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    [responseFile] = EnabledResponse,
+                });
+                break;
+            case ResponseFileEdit.Delete:
+                await repository.DeleteFileBranchAsync(branch, responseFile);
+                break;
+            case ResponseFileEdit.Rename:
+                await repository.RenameFileBranchAsync(branch, responseFile, responseFile + ".disabled");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(edit));
+        }
+
+        var result = await repository.RunPullRequestAsync();
+
+        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
+        Assert.Contains($"{sourcePath}:6:", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
+        Assert.Contains($"Owner: {ownerPath}|", diagnostic, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Operation_ReportsTheOwnerWhenAnIncludedFileDisappears(bool rename)
+    {
+        const string includedPath = "settings.args";
+        const string branch = "missing-response-include";
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["tests/MSBuild.rsp"] = "@" + includedPath,
+                [includedPath] = "-p:DefineConstants=FROM_INCLUDE",
+            });
+        if (rename)
+            await repository.RenameFileBranchAsync(branch, includedPath, "renamed.args");
+        else
+            await repository.DeleteFileBranchAsync(branch, includedPath);
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 2);
+        Assert.Contains("MSBuild item evaluation failed for 'tests/ForgeTrust.Tests.csproj'", result.StandardError,
+            StringComparison.Ordinal);
+        Assert.Contains("MSB1022", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("docs/README.md", "Updated documentation.")]
+    [InlineData("docs/.editorconfig", "root = true")]
+    [InlineData("MSBuild.rsp", "-p:DefineConstants=ROOT_ONLY")]
+    public async Task Operation_SkipsCompilationForChangesOutsideTheSourceScope(string input, string content)
+    {
+        // All fixture projects are below the root. Only Directory.Build.rsp applies recursively.
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["src/Directory.Build.rsp"] = "-p:DefineConstants=UNRELATED_RESPONSE",
+            });
+        await repository.CreateBranchAsync("unrelated-change", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [input] = content,
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 0);
+        Assert.Contains("no affected source or exception entries", result.StandardOutput, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -1054,6 +1229,161 @@ public sealed class RepositoryPathPolicyTests
         var result = await repository.RunPullRequestAsync();
         AssertExitCode(result, 1);
         Assert.Contains(callerPath + ":", result.StandardError, StringComparison.Ordinal);
+    }
+
+    private const string OriginalCaller = """
+        using System.IO;
+        public class Caller : LibraryBase
+        {
+            public string Read(string root) => root;
+        }
+        """;
+
+    private static string CallerWithCombine =>
+        OriginalCaller.Replace("=> root;", "=> Path.Combine(root, \"child\");", StringComparison.Ordinal);
+
+    private static string LibraryWithConditionalPath(string condition) => $$"""
+        public class LibraryBase
+        {
+        #if {{condition}}
+            protected static class Path
+            {
+                public static string Combine(string root, string child) => root;
+            }
+        #endif
+        }
+        """;
+
+    private const string ChooseLibraryVariant = """
+        <Target Name="ChooseLibraryVariant" BeforeTargets="AssignProjectConfiguration">
+          <ItemGroup>
+            <ProjectReference>
+              <AdditionalProperties>ShadowPath=true</AdditionalProperties>
+            </ProjectReference>
+          </ItemGroup>
+        </Target>
+        """;
+
+    /// <summary>Where the overriding consumer selects its version of the shared library.</summary>
+    public enum ReferenceOverrideSource
+    {
+        /// <summary>Reference metadata present at project evaluation.</summary>
+        Metadata,
+        /// <summary>A target declared in the consumer project.</summary>
+        LocalTarget,
+        /// <summary>A target loaded through a project import.</summary>
+        ImportedTarget,
+        /// <summary>An import enabled by the assets file created during restore.</summary>
+        RestoredImport,
+    }
+
+    [Theory]
+    [InlineData(ReferenceOverrideSource.Metadata, "SHADOW", "Ordinary")]
+    [InlineData(ReferenceOverrideSource.Metadata, "!SHADOW", "Override")]
+    [InlineData(ReferenceOverrideSource.LocalTarget, "SHADOW", "Ordinary")]
+    [InlineData(ReferenceOverrideSource.LocalTarget, "!SHADOW", "Override")]
+    [InlineData(ReferenceOverrideSource.ImportedTarget, "SHADOW", "Ordinary")]
+    [InlineData(ReferenceOverrideSource.ImportedTarget, "!SHADOW", "Override")]
+    [InlineData(ReferenceOverrideSource.RestoredImport, "SHADOW", "Ordinary")]
+    [InlineData(ReferenceOverrideSource.RestoredImport, "!SHADOW", "Override")]
+    public async Task Operation_BindsEachCallerWithItsOwnReferenceProperties(
+        ReferenceOverrideSource source, string shadowCondition, string expectedCaller)
+    {
+        static string ConsumerProject(string metadata = "", string targets = "") => $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><ProjectReference Include="../Library/Library.csproj" {metadata} /></ItemGroup>
+              {targets}
+            </Project>
+            """;
+
+        var files = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Library/Library.csproj"] = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <DefineConstants Condition="'$(ShadowPath)' == 'true'">$(DefineConstants);SHADOW</DefineConstants>
+                  </PropertyGroup>
+                </Project>
+                """,
+            ["Library/LibraryBase.cs"] = LibraryWithConditionalPath(shadowCondition),
+            ["Override/Variant.targets"] = $"<Project>{ChooseLibraryVariant}</Project>",
+            ["Ordinary/Ordinary.csproj"] = ConsumerProject(),
+            ["Override/Override.csproj"] = source switch
+            {
+                ReferenceOverrideSource.Metadata => ConsumerProject(metadata: "AdditionalProperties=\"ShadowPath=true\""),
+                ReferenceOverrideSource.LocalTarget => ConsumerProject(targets: ChooseLibraryVariant),
+                ReferenceOverrideSource.ImportedTarget => ConsumerProject(targets: "<Import Project=\"Variant.targets\" />"),
+                ReferenceOverrideSource.RestoredImport => ConsumerProject(targets: """
+                    <Import Project="Variant.targets" Condition="Exists('$(BaseIntermediateOutputPath)project.assets.json')" />
+                    """),
+                _ => throw new ArgumentOutOfRangeException(nameof(source)),
+            },
+            ["Ordinary/Caller.cs"] = OriginalCaller,
+            ["Override/Caller.cs"] = OriginalCaller,
+        };
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: files);
+        await repository.CreateBranchAsync("reference-properties", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Ordinary/Caller.cs"] = CallerWithCombine,
+            ["Override/Caller.cs"] = CallerWithCombine,
+        });
+        var result = await repository.RunPullRequestAsync();
+
+        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
+        Assert.Contains($"{expectedCaller}/Caller.cs:", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
+        Assert.Contains($"{expectedCaller}/{expectedCaller}.csproj|net10.0|Debug", diagnostic, StringComparison.Ordinal);
+        Assert.Contains($"{expectedCaller}/{expectedCaller}.csproj|net10.0|Release", diagnostic, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("EXPLICIT_FRAMEWORK", 1)]
+    [InlineData("!EXPLICIT_FRAMEWORK", 0)]
+    public async Task Operation_SelectingADependencyPreservesTheConsumersPathBinding(string shadowCondition, int expectedExit)
+    {
+        const string caller = "consumer/Caller.cs";
+        const string unrelated = "library/Other.cs";
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["library/Directory.Build.props"] = """
+                    <Project>
+                      <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0'">
+                        <DefineConstants>$(DefineConstants);EXPLICIT_FRAMEWORK</DefineConstants>
+                      </PropertyGroup>
+                    </Project>
+                    """,
+                ["library/Library.csproj"] = """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                    </Project>
+                    """,
+                ["library/LibraryBase.cs"] = LibraryWithConditionalPath(shadowCondition),
+                [unrelated] = "public class Other { }",
+                ["consumer/Consumer.csproj"] = """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                      <ItemGroup><ProjectReference Include="../library/Library.csproj" /></ItemGroup>
+                    </Project>
+                    """,
+                [caller] = OriginalCaller,
+            });
+
+        var changes = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [caller] = CallerWithCombine,
+        };
+        await repository.CreateBranchAsync("caller-only", changes);
+        var alone = await repository.RunPullRequestAsync();
+        AssertExitCode(alone, expectedExit);
+
+        changes[unrelated] = "public class Other { public int Value => 1; }";
+        await repository.CreateBranchAsync("caller-and-dependency", changes);
+        var together = await repository.RunPullRequestAsync();
+        AssertExitCode(together, expectedExit);
+        Assert.Equal(alone.StandardError, together.StandardError);
     }
 
     [Fact]
@@ -1646,6 +1976,13 @@ public sealed class RepositoryPathPolicyTests
         };
     }
 
+    private static string AssertSinglePathPolicyDiagnostic(PathPolicyProcessResult result)
+    {
+        AssertExitCode(result, 1);
+        return Assert.Single(result.StandardError.ReplaceLineEndings("\n").Split('\n'),
+            line => line.StartsWith("Path policy:", StringComparison.Ordinal));
+    }
+
     private static void AssertExitCode(PathPolicyProcessResult result, int expected)
     {
         Assert.True(
@@ -1848,6 +2185,14 @@ public sealed class RepositoryPathPolicyTests
         {
             await GitAsync("checkout", "--quiet", "-B", branch, "main");
             await GitAsync("mv", oldPath, newPath);
+            await GitAsync("commit", "--quiet", "-m", branch);
+        }
+
+        /// <summary>Branches from the fixture baseline and commits only the deletion of a tracked file.</summary>
+        internal async Task DeleteFileBranchAsync(string branch, string path)
+        {
+            await GitAsync("checkout", "--quiet", "-B", branch, "main");
+            await GitAsync("rm", path);
             await GitAsync("commit", "--quiet", "-m", branch);
         }
 
