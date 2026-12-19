@@ -2,7 +2,6 @@
 import os
 from pathlib import Path
 import tempfile
-import time
 import types
 import unittest
 from unittest.mock import patch
@@ -50,7 +49,8 @@ class FailedFixtureRetentionTests(unittest.TestCase):
             if save_failure == "occupied":
                 target.write_bytes(sentinel)
             original = RuntimeError("original fixture failure")
-            now = time.monotonic()
+            # Keep the exact 665-second reserve representable across hosts.
+            now = 1024.0
             deadline = now + budget
             calls, saves, write_fds = [], [], []
             primary = []
