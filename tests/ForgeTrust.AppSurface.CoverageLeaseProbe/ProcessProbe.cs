@@ -20,18 +20,18 @@ internal static class ProcessProbe
         switch (processArgs[0])
         {
             case "echo-env" when processArgs.Length == 3:
-            {
-                var prefix = string.Concat(
-                    Environment.GetEnvironmentVariable(processArgs[1]) ?? "unset",
-                    "|",
-                    Environment.GetEnvironmentVariable(processArgs[2]) ?? "unset",
-                    "|");
-                var output = Console.OpenStandardOutput();
-                await output.WriteAsync(Encoding.UTF8.GetBytes(prefix));
-                await Console.OpenStandardInput().CopyToAsync(output);
-                await output.FlushAsync();
-                return 0;
-            }
+                {
+                    var prefix = string.Concat(
+                        Environment.GetEnvironmentVariable(processArgs[1]) ?? "unset",
+                        "|",
+                        Environment.GetEnvironmentVariable(processArgs[2]) ?? "unset",
+                        "|");
+                    var output = Console.OpenStandardOutput();
+                    await output.WriteAsync(Encoding.UTF8.GetBytes(prefix));
+                    await Console.OpenStandardInput().CopyToAsync(output);
+                    await output.FlushAsync();
+                    return 0;
+                }
             case "streams" when processArgs.Length == 2 && TryReadOutputCount(processArgs[1], maximumOutputBytes, out var streamBytes):
                 await Task.WhenAll(
                     WritePatternAsync(Console.OpenStandardOutput(), (byte)'o', streamBytes),
