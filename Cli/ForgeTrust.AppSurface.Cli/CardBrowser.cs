@@ -47,7 +47,7 @@ internal sealed class CardBrowser : IAsyncDisposable
             Candidates(OperatingSystem.IsMacOS() ? OSPlatform.OSX : OperatingSystem.IsWindows() ? OSPlatform.Windows : OSPlatform.Linux,
                 Environment.GetEnvironmentVariable("PATH") ?? ""));
 
-    /// <summary>Resolves the configured executable or the first runnable platform candidate.</summary>
+    /// <summary>Resolves the configured executable or the first executable found on the platform.</summary>
     internal static string Discover(string? browserPath, string? environment, IEnumerable<string> candidates)
     {
         var configured = browserPath ?? (string.IsNullOrWhiteSpace(environment) ? null : environment);
