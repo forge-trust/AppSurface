@@ -167,6 +167,53 @@ public sealed class SocialCardRendererTests : IDisposable
     }
 
     [ChromeFact]
+    public async Task CapturesUseFreshContextsAndDisposeThemEvenOnCancellation()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var token = deadline.Token;
+        await using var browser = await CardBrowser.LaunchAsync(CardBrowser.Discover(null), token);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var site = new Site();
+        site.Html("<body style='background:navy'>One static card</body>");
+        using var client = new HttpClient(site);
+        var resources = new CardResources(new Uri(App), client);
+        var contextsByImage = new Dictionary<string, string>();
+
+        async Task<string[]> ContextsAsync()
+        {
+            var contexts = await browser.SendAsync("Target.getBrowserContexts", new { }, null, token);
+            return contexts.GetProperty("browserContextIds").EnumerateArray().Select(id => id.GetString()!).ToArray();
+        }
+
+        async Task<byte[]> CaptureAsync(string image, CancellationTokenSource? interrupt = null)
+        {
+            site.OnRequest = async () =>
+            {
+                var id = Assert.Single(await ContextsAsync());
+                if (!contextsByImage.TryAdd(image, id))
+                {
+                    Assert.Equal(contextsByImage[image], id);
+                }
+
+                interrupt?.Cancel();
+            };
+
+            var capture = new CardCapture(browser, resources, Card with { Image = image }, NullLogger.Instance);
+            return (await capture.RunAsync([], interrupt?.Token ?? token)).Png;
+        }
+
+        var first = await CaptureAsync("/first.png");
+        Assert.Empty(await ContextsAsync());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CaptureAsync("/cancel.png", cancel));
+        Assert.Empty(await ContextsAsync());
+        var last = await CaptureAsync("/last.png");
+        Assert.Empty(await ContextsAsync());
+        Assert.Equal(3, contextsByImage.Count);
+        Assert.Distinct(contextsByImage.Values);
+        Assert.Equal(first, last);
+    }
+
+    [ChromeFact]
     public async Task FailsClosedAndDisposesFailedContextsBeforeNextCapture()
     {
         var site = new Site();
@@ -222,6 +269,7 @@ public sealed class SocialCardRendererTests : IDisposable
     {
         private readonly Dictionary<string, Func<HttpResponseMessage>> _routes = [];
         internal List<string> Requests { get; } = [];
+        internal Func<Task>? OnRequest { get; set; }
         internal void Html(string body) => Text("card", "text/html", "<!doctype html>" + body);
         internal void Text(string path, string type, string body)
             => _routes[path] = () => new HttpResponseMessage { Content = new StringContent(body, Encoding.UTF8, type) };
@@ -237,13 +285,19 @@ public sealed class SocialCardRendererTests : IDisposable
                 Headers = { Location = new Uri(path, UriKind.RelativeOrAbsolute) }
             };
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Assert.StartsWith(App + "/", request.RequestUri!.AbsoluteUri);
             Assert.Contains(RazorWireStaticExportRequest.HeaderValue, request.Headers.GetValues(RazorWireStaticExportRequest.HeaderName));
             var key = request.RequestUri.AbsoluteUri[(App.Length + 1)..];
             Requests.Add(key);
-            return Task.FromResult(_routes.TryGetValue(key, out var create) ? create() : new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (OnRequest is not null)
+            {
+                await OnRequest();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            return _routes.TryGetValue(key, out var create) ? create() : new HttpResponseMessage(HttpStatusCode.NotFound);
         }
     }
 
