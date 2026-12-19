@@ -12,7 +12,7 @@ public sealed partial class LinuxWorkerUnitTests
         using var output = BorrowedOutput();
         using var error = BorrowedError();
         var recipe = Create(output, error);
-        var stopped = Stopped(Running(recipe)) with { JobId = 0, JobPath = "/" };
+        var stopped = StoppedWithNoPendingJob(recipe);
         var reads = 0;
         var groupReads = 0;
 
@@ -25,7 +25,7 @@ public sealed partial class LinuxWorkerUnitTests
             Assert.Equal(2, reads);
             groupReads++;
             return new(false, null, null, null, null, null);
-        }, default).WaitAsync(TimeSpan.FromSeconds(5));
+        }, default).WaitAsync(TestGuard);
 
         Assert.Equal(2, reads);
         Assert.Equal(1, groupReads);
@@ -50,7 +50,7 @@ public sealed partial class LinuxWorkerUnitTests
             Assert.Equal(2, reads);
             groups++;
             return new(false, null, null, null, null, null);
-        }, default).WaitAsync(TimeSpan.FromSeconds(5));
+        }, default).WaitAsync(TestGuard);
 
         Assert.Equal(2, reads);
         Assert.Equal(1, groups);

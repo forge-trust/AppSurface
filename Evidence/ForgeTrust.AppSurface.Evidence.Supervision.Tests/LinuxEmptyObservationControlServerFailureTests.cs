@@ -39,6 +39,57 @@ public sealed class LinuxEmptyObservationControlServerFailureTests
     }
 
     [Fact]
+    public async Task FailedRequestCloseDuringStopRetainsAcceptedWorkAndForbidsAPositiveWait()
+    {
+        var ledger = new SupervisionWorkRegistry();
+        var (recorder, failures, sequence) = CreateRecorder(ledger);
+        sequence.CompleteWrite(sequence.ClaimReady(), succeeded: true);
+        using var request = ledger.BeginControl();
+        using var waitHandler = ledger.BeginControl();
+        var workload = ledger.BeginWorkload();
+        var stop = sequence.StopAsync(default);
+        var wait = sequence.JoinStartedStopAsync();
+        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = recorder.ReleaseHandlerResourcesAsync(() => close.Task, null, request, default,
+            null, _ => { }).AsTask();
+        var controls = ledger.CloseAndJoinControlsAsync();
+        try
+        {
+            Assert.False(release.IsCompleted);
+            Assert.False(controls.IsCompleted);
+            Assert.Equal(2, ledger.ActiveControls);
+            close.SetException(new IOException("private-canary"));
+            await release.WaitAsync(Guard);
+
+            Assert.Equal(1, ledger.ActiveControls);
+            Assert.Equal(1, ledger.ActiveWorkloads);
+            Assert.False(controls.IsCompleted);
+            Assert.False(stop.IsCompleted);
+            Assert.False(wait.IsCompleted);
+            Assert.Throws<EvidenceAdmissionException>(() => sequence.ClaimWait());
+            Assert.Equal(SupervisionWorkFailure.ControlFailed, ledger.FirstFailure);
+        }
+        finally
+        {
+            close.TrySetResult();
+            workload.Complete();
+            await Task.WhenAll(release, stop, wait).WaitAsync(Guard);
+        }
+
+        var reply = sequence.ClaimWait();
+        Assert.False(reply.Positive);
+        sequence.CompleteWrite(reply, succeeded: true);
+        Assert.False(sequence.PositiveWaitAcknowledged);
+        Assert.Throws<EvidenceAdmissionException>(() => sequence.ClaimExit());
+        Assert.True(waitHandler.Complete());
+        Assert.False(await controls.WaitAsync(Guard));
+        Assert.False(ledger.IsSettled);
+        var failure = Assert.IsType<LinuxControlFailure>(failures.First);
+        Assert.Equal(LinuxControlFailureStage.ConnectionRelease, failure.Stage);
+        Assert.DoesNotContain("private-canary", failure.ToJson());
+    }
+
+    [Fact]
     public async Task FatalStopStillDrainsControlsAndSurvivesReplyGateFailure()
     {
         var ledger = new SupervisionWorkRegistry();

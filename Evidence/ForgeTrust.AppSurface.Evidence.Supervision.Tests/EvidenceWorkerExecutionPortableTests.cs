@@ -371,8 +371,10 @@ public sealed class EvidenceWorkerExecutionPortableTests
         Assert.Equal(1, supervisor.WaitForOwnedExitCalls);
     }
 
-    [Fact]
-    public async Task ExecuteAsync_FailsStopWhenCallbackIgnoresCancellationPastGrace()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_FailsStopWhenCallbackIgnoresCancellationPastGrace(bool synchronousStall)
     {
         using var caller = new CancellationTokenSource();
         var supervisor = new FakeSupervisor();
@@ -381,7 +383,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         var callbackStarted = Signal();
         var callbackCancelled = Signal();
         var callbackSettled = Signal();
-        var releaseCallback = Signal();
+        using var releaseCallback = new SemaphoreSlim(0, 1);
 
         var stage = execution.ExecuteAsync(EvidenceRunStage.Admission, TimeSpan.FromSeconds(2), async token =>
         {
@@ -389,7 +391,11 @@ public sealed class EvidenceWorkerExecutionPortableTests
             callbackStarted.TrySetResult();
             try
             {
-                await releaseCallback.Task;
+                // N11: a factory can block before returning any awaitable to its caller.
+                if (synchronousStall)
+                    Assert.True(releaseCallback.Wait(TestGuard));
+                else
+                    await releaseCallback.WaitAsync();
                 return "late callback";
             }
             finally
@@ -415,6 +421,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
                 _ = await stage.WaitAsync(TestGuard);
             });
             Assert.Equal("Owned Evidence callback or write remained active after its bounded grace.", failure.Message);
+            Assert.False(callbackSettled.Task.IsCompleted);
             Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
             Assert.IsType<OperationCanceledException>(execution.TerminalException);
             Assert.True(execution.IsAdmissionClosed);
@@ -426,7 +433,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
         finally
         {
             caller.Cancel();
-            releaseCallback.TrySetResult();
+            releaseCallback.Release();
             if (callbackStarted.Task.IsCompleted)
             {
                 await callbackSettled.Task.WaitAsync(TestGuard);

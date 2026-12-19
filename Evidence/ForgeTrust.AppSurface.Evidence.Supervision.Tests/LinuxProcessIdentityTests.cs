@@ -260,11 +260,35 @@ public sealed class LinuxProcessIdentityTests
         Reject(() => LinuxProcessData.ParseCgroup([0xff, (byte)'\n']));
     }
 
+    private static LinuxProcessSample OwnerSample()
+    {
+        var ids = LinuxProcessData.ParseStatus(Status("0 0 0 0", "0 0 0 0"));
+        return Sample() with { Uids = ids.Uids, Gids = ids.Gids, ControlGroup = "/system.slice/" + Owner.Value };
+    }
+
+    [Fact]
+    public void OwnerDeathDuringCleanupPermanentlyRejectsTheOriginalIdentity()
+    {
+        var owner = OwnerSample();
+        var lifetime = new LinuxProcessIdentity.InspectionLifetime();
+        var guard = new LinuxOwnerActivationFailureGuard();
+        void Inspect(LinuxProcessSample sample) => lifetime.Recheck(default, (ref LinuxControlFailureStage stage) =>
+            LinuxProcessData.RequireExpected(sample, 123, 0, 0, Owner, LinuxProcessSamplingRole.Owner, ref stage));
+
+        // N13: the retained PID, start time and cgroup can all still match after death.
+        Inspect(owner);
+        var dead = owner with { Stat = owner.Stat with { State = 'Z' } };
+        Reject(() => guard.RunRecheck(default, duringCleanup: true, () => Inspect(dead)));
+        Assert.Equal(LinuxControlFailureStage.ProcessExpectedLiveState, lifetime.FirstFailure?.Stage);
+        Assert.Throws<EvidenceAdmissionException>(guard.RequireOpenForWork);
+        Assert.Throws<EvidenceAdmissionException>(guard.RequireOpenForCleanup);
+        Reject(() => Inspect(owner));
+    }
+
     [Fact]
     public void RootOwnerIsExplicitAndCannotBeSelectedAsWorker()
     {
-        var ids = LinuxProcessData.ParseStatus(Status("0 0 0 0", "0 0 0 0"));
-        var owner = Sample() with { Uids = ids.Uids, Gids = ids.Gids, ControlGroup = "/system.slice/" + Owner.Value };
+        var owner = OwnerSample();
         LinuxProcessData.RequireExpected(owner, 123, 0, 0, Owner, LinuxProcessSamplingRole.Owner);
         Reject(() => LinuxProcessData.RequireExpected(owner, 123, 0, 0, Owner, LinuxProcessSamplingRole.Worker));
         Reject(() => LinuxProcessData.RequireExpected(owner, 123, 65010, 65011, Owner, LinuxProcessSamplingRole.Owner));
