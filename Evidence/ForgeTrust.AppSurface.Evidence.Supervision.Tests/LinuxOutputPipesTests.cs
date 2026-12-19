@@ -995,11 +995,8 @@ public sealed class LinuxOutputPipesTests
         public OutsideRootLinuxX64FactAttribute()
         {
             if (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64
-                && GetEffectiveUid() == 0)
+                && Environment.IsPrivilegedProcess)
                 Skip = "Requires a caller outside the root Linux x64 native pipe platform.";
         }
-
-        [DllImport("libc", EntryPoint = "geteuid")]
-        private static extern uint GetEffectiveUid();
     }
 }

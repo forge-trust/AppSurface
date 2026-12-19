@@ -1,5 +1,4 @@
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Observation.Qualification;
@@ -136,11 +135,8 @@ public sealed class EvidenceWorkerNativeHandshakeTests
     {
         public LinuxUnprivilegedSocketFactAttribute()
         {
-            if (!OperatingSystem.IsLinux() || !Socket.OSSupportsUnixDomainSockets || GetEffectiveUid() == 0)
+            if (!OperatingSystem.IsLinux() || !Socket.OSSupportsUnixDomainSockets || Environment.IsPrivilegedProcess)
                 Skip = "Requires an unprivileged Linux user with Unix socket support.";
         }
-
-        [DllImport("libc", EntryPoint = "geteuid")]
-        private static extern uint GetEffectiveUid();
     }
 }

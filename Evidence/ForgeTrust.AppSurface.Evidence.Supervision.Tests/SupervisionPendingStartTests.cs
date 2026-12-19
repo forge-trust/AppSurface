@@ -157,8 +157,8 @@ public sealed class SupervisionPendingStartTests
         finally
         {
             actualStart.TrySetResult(Job);
-            await IgnoreExpectedFailure(start);
-            await IgnoreExpectedFailure(stop);
+            await JoinAfterFailureAsync(start);
+            await JoinAfterFailureAsync(stop);
         }
     }
 
@@ -194,8 +194,8 @@ public sealed class SupervisionPendingStartTests
         finally
         {
             actualStart.TrySetException(new IOException("private-procedure-canary"));
-            await IgnoreExpectedFailure(start);
-            await IgnoreExpectedFailure(stop);
+            await JoinAfterFailureAsync(start);
+            await JoinAfterFailureAsync(stop);
         }
     }
 
@@ -216,7 +216,7 @@ public sealed class SupervisionPendingStartTests
             Assert.Equal(SupervisionPendingStartFailure.StopFailed, owner.Snapshot.FirstFailure);
             Assert.False(stop.IsCompleted);
             actualStart.TrySetException(new IOException("private-procedure-canary"));
-            await IgnoreExpectedFailure(start);
+            await JoinAfterFailureAsync(start);
             AssertSanitized(await Assert.ThrowsAsync<EvidenceAdmissionException>(() => stop.WaitAsync(Guard)));
             Assert.Equal(2, calls);
             Assert.Equal(SupervisionPendingStartFailure.StopFailed, owner.Snapshot.FirstFailure);
@@ -226,8 +226,8 @@ public sealed class SupervisionPendingStartTests
         finally
         {
             actualStart.TrySetException(new IOException("private-procedure-canary"));
-            await IgnoreExpectedFailure(start);
-            await IgnoreExpectedFailure(stop);
+            await JoinAfterFailureAsync(start);
+            await JoinAfterFailureAsync(stop);
         }
     }
 
@@ -329,7 +329,7 @@ public sealed class SupervisionPendingStartTests
         finally
         {
             actualStop.TrySetResult();
-            await IgnoreExpectedFailure(stop);
+            await JoinAfterFailureAsync(stop);
         }
     }
 
@@ -360,7 +360,7 @@ public sealed class SupervisionPendingStartTests
         {
             actualStart.TrySetResult(Job);
             await start.WaitAsync(Guard);
-            await IgnoreExpectedFailure(stop);
+            await JoinAfterFailureAsync(stop);
         }
     }
 
@@ -509,10 +509,10 @@ public sealed class SupervisionPendingStartTests
         Assert.DoesNotContain("private-procedure-canary", error.ToString());
     }
 
-    private static async Task IgnoreExpectedFailure(Task task)
+    private static async Task JoinAfterFailureAsync(Task task)
     {
         try { await task.WaitAsync(Guard); }
-        catch (EvidenceAdmissionException) { }
-        catch (OperationCanceledException) { }
+        catch (EvidenceAdmissionException error) { AssertSanitized(error); }
+        catch (OperationCanceledException) { Assert.True(task.IsCanceled); }
     }
 }

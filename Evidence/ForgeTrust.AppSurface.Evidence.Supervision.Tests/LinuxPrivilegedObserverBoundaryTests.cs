@@ -60,11 +60,8 @@ public sealed class LinuxPrivilegedObserverBoundaryTests
             if (OperatingSystem.IsWindows())
                 Skip = "Requires a POSIX temporary path for Linux observer input validation.";
             else if (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64
-                && GetEffectiveUid() == 0)
+                && Environment.IsPrivilegedProcess)
                 Skip = "Avoid root Linux x64 native observer acquisition.";
         }
-
-        [DllImport("libc", EntryPoint = "geteuid")]
-        private static extern uint GetEffectiveUid();
     }
 }

@@ -304,7 +304,10 @@ public sealed class LinuxControlListenerTests
         {
             originalClose.TrySetResult();
             try { await owner.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
-            catch (EvidenceAdmissionException) when (fail) { }
+            catch (EvidenceAdmissionException error) when (fail)
+            {
+                Assert.Equal("ASEVD410", error.Code);
+            }
         }
 
         Assert.Equal(1, closeCalls);

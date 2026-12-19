@@ -811,12 +811,9 @@ public sealed class EvidenceLinuxArtifactRootTests
         public LinuxX64ArtifactFactAttribute()
         {
             if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64
-                || GetEffectiveUid() == 0)
+                || Environment.IsPrivilegedProcess)
                 Skip = "Requires non-root Linux x64 with openat2 artifact storage.";
         }
-
-        [DllImport("libc", EntryPoint = "geteuid")]
-        private static extern uint GetEffectiveUid();
     }
 
     private sealed class UnsupportedArtifactPlatformFactAttribute : FactAttribute
