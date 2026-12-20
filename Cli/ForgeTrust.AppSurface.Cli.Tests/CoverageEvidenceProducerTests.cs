@@ -386,13 +386,6 @@ public sealed partial class CoverageEvidenceProducerTests
 
     private sealed class DeadlineCoverageRunProcessRunner(DeadlineTimeProvider clock, string timeoutOperation) : ICoverageRunProcessRunner
     {
-        private const string CapabilityOutput = """
-            {
-              "Properties": { "TestingPlatformDotnetTestSupport": "false", "TargetFramework": "net10.0" },
-              "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] }
-            }
-            """;
-
         public Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
         {
             request.Lease.Complete();
@@ -405,7 +398,7 @@ public sealed partial class CoverageEvidenceProducerTests
             return Task.FromResult(request.Arguments.FirstOrDefault() switch
             {
                 "sln" => new CoverageRunProcessResult(0, "Project(s)\n----------\ntests/Sample.Tests/Sample.Tests.csproj\n"),
-                "msbuild" => new CoverageRunProcessResult(0, CapabilityOutput, StandardOutput: CapabilityOutput),
+                "msbuild" => CoverageCapabilityFixture.Evaluate(request),
                 _ => new CoverageRunProcessResult(0, "build output"),
             });
         }
@@ -447,13 +440,6 @@ public sealed partial class CoverageEvidenceProducerTests
 
     private sealed class PassingCoverageRunProcessRunner(int projectCount = 1) : ICoverageRunProcessRunner
     {
-        private const string CapabilityOutput = """
-            {
-              "Properties": { "TestingPlatformDotnetTestSupport": "false", "TargetFramework": "net10.0" },
-              "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] }
-            }
-            """;
-
         private const string Cobertura = "<coverage lines-covered=\"10\" lines-valid=\"10\" branches-covered=\"10\" branches-valid=\"10\" line-rate=\"1\" branch-rate=\"1\"><packages /></coverage>";
 
         private int _activeTests;
@@ -477,7 +463,7 @@ public sealed partial class CoverageEvidenceProducerTests
 
             if (string.Equals(operation, "msbuild", StringComparison.Ordinal))
             {
-                return new CoverageRunProcessResult(0, CapabilityOutput, StandardOutput: CapabilityOutput);
+                return CoverageCapabilityFixture.Evaluate(request);
             }
 
             if (string.Equals(operation, "test", StringComparison.Ordinal))

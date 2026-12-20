@@ -540,7 +540,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -566,7 +566,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -594,7 +594,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
         var warnings = new List<string>();
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -625,7 +625,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -661,7 +661,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1014,7 +1014,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1036,7 +1036,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1080,7 +1080,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
         using var cancellation = new CancellationTokenSource();
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1092,7 +1092,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
         var nativeFileProvider = new SynchronousTrackingFileProvider("native-file-provider", new List<string>());
         var nativeBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1147,7 +1147,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
         using var cancellation = new CancellationTokenSource();
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1195,7 +1195,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
         var disposalOrder = new List<string>();
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1217,7 +1217,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
         var disposalOrder = new List<string>();
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1238,7 +1238,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1259,7 +1259,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1489,7 +1489,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var innerBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1553,7 +1553,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true
@@ -1575,7 +1575,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
             ProjectDirectory = TestAppHost.ProjectPath,
             DisableDashboard = true

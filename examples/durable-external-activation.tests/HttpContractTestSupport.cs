@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Encodings.Web;
 using ForgeTrust.AppSurface.Durable.Provider;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -78,7 +79,7 @@ internal sealed class ActivationTestHost : IAsyncDisposable
 
     internal static WebApplicationBuilder CreateBuilder(ActivationHostOptions options)
     {
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = options.EnvironmentName,
         });

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Durable;
 using ForgeTrust.AppSurface.Durable.Provider;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -83,7 +84,7 @@ public sealed class ActivationDocumentationExamplesTests
     public async Task Adoption_keeps_an_existing_service_and_resolves_it_before_listening()
     {
         var service = new ExampleActivationService(ValidatedExample(DurableExternalActivationOutcomeKind.Completed));
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = Environments.Production });
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions { EnvironmentName = Environments.Production });
         builder.Services.AddSingleton<IDurableExternalActivationService>(service);
 
         var (builtApp, resolved) = await ExistingHostActivationExample.BuildBeforeListeningAsync(builder);
@@ -99,7 +100,7 @@ public sealed class ActivationDocumentationExamplesTests
     public async Task Adoption_eager_resolution_exposes_a_factory_failure_before_listening()
     {
         var failure = new InvalidOperationException("controlled dependency failure");
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = Environments.Production });
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions { EnvironmentName = Environments.Production });
         builder.Services.AddSingleton<IDurableExternalActivationService>(_ => throw failure);
 
         var observed = await Assert.ThrowsAsync<InvalidOperationException>(() =>

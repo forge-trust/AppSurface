@@ -28,6 +28,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../../tests/Shared/TestConfigurationReloadTests.cs" Link="TestConfigurationReloadTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

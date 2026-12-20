@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -328,7 +329,7 @@ public sealed class ConventionalExceptionPageTests
         var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        var host = builder.Build();
+        var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         var addresses = host.Services

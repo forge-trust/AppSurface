@@ -692,8 +692,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
                 return new(0, $"Project(s)\n----------\n{solutionProjectPath ?? "tests/Sample.Tests/Sample.Tests.csproj"}\n");
             if (request.Arguments[0] == "msbuild")
             {
-                const string capabilities = """{"Properties":{"TestingPlatformDotnetTestSupport":"false","TargetFramework":"net10.0"},"Items":{"PackageReference":[{"Identity":"coverlet.collector"}]}}""";
-                return new(0, capabilities, StandardOutput: capabilities);
+                return CoverageCapabilityFixture.Evaluate(request);
             }
             if (request.OutputFile is not null) await File.WriteAllTextAsync(request.OutputFile, "output", cancellationToken);
             if (request.Arguments[0] == "test")

@@ -41,10 +41,56 @@ internal static class CoverageArtifactSettings
         ArgumentNullException.ThrowIfNull(testArguments);
 
         var projectPath = SafeProject(project.RelativePath);
-        if (capabilityJson.Length > MaximumCapabilityJsonCharacters)
-            return Unknown("capability-json-over-limit");
+        if (!TryResolveSettings(project, framework, capabilityJson, configuration, testArguments,
+                out var absolutePath, out var cause))
+        {
+            return new(cause == "framework-specific-evaluation-required" ? "not-applicable" : "unknown",
+                cause, null, projectPath, framework);
+        }
 
-        string? inheritedPath;
+        if (absolutePath is null)
+            return new("absent", "settings-not-configured", null, projectPath, framework);
+
+        var risk = CoverageArtifactInspector.ReadCollectorRisk(absolutePath);
+        // A configured but missing file is not evidence that the invocation has no collector.
+        return risk.State == "absent"
+            ? new("unknown", risk.Cause, absolutePath, projectPath, framework)
+            : new(risk.State, risk.Cause, absolutePath, projectPath, framework);
+    }
+
+    /// <summary>Resolves the effective settings file for an evaluated target and its literal test arguments.</summary>
+    /// <param name="project">The selected project, used to resolve invocation-relative paths.</param>
+    /// <param name="framework">The selected inner framework, or null for an outer evaluation.</param>
+    /// <param name="capabilityJson">The bounded MSBuild property evaluation.</param>
+    /// <param name="configuration">The selected build configuration.</param>
+    /// <param name="testArguments">The original, ordered test arguments.</param>
+    /// <param name="absolutePath">The effective internal path, or null when no settings file applies.</param>
+    /// <param name="cause">A stable, redacted reason when resolution fails.</param>
+    /// <returns>True when the evaluation and overrides establish one effective file or its absence.</returns>
+    /// <remarks>
+    /// VSTestSetting takes precedence over RunSettingsFilePath after applying command-line overrides.
+    /// Paths are for internal inspection only. This method never opens a file or changes the arguments.
+    /// </remarks>
+    internal static bool TryResolveSettings(
+        CoverageRunProject project,
+        string? framework,
+        string capabilityJson,
+        string configuration,
+        IReadOnlyList<string> testArguments,
+        out string? absolutePath,
+        out string cause)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentNullException.ThrowIfNull(capabilityJson);
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(testArguments);
+        absolutePath = null;
+        cause = "capability-json-over-limit";
+        if (capabilityJson.Length > MaximumCapabilityJsonCharacters)
+            return false;
+
+        string? runSettingsFilePath;
+        string? vstestSetting;
         try
         {
             using var document = JsonDocument.Parse(capabilityJson, new JsonDocumentOptions { MaxDepth = 32 });
@@ -54,26 +100,35 @@ internal static class CoverageArtifactSettings
                 || !hasProperties
                 || properties.ValueKind != JsonValueKind.Object)
             {
-                return Unknown("capability-properties-unavailable");
+                cause = "capability-properties-unavailable";
+                return false;
             }
 
             if (!TryReadUniqueString(properties, "Configuration", required: true, out var evaluatedConfiguration)
                 || string.IsNullOrWhiteSpace(evaluatedConfiguration))
             {
-                return Unknown("configuration-evaluation-unavailable");
+                cause = "configuration-evaluation-unavailable";
+                return false;
             }
             if (!string.Equals(evaluatedConfiguration, configuration, StringComparison.OrdinalIgnoreCase))
-                return Unknown("configuration-evaluation-mismatch");
+            {
+                cause = "configuration-evaluation-mismatch";
+                return false;
+            }
 
             if (!TryReadUniqueString(properties, "TargetFrameworks", required: false, out var targetFrameworks))
-                return Unknown("framework-evaluation-unavailable");
+            {
+                cause = "framework-evaluation-unavailable";
+                return false;
+            }
             var evaluatedFrameworks = targetFrameworks?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
 
             if (framework is null && evaluatedFrameworks.Length > 0)
             {
                 // The preflight reports both the outer evaluation and each selected inner framework.
                 // The outer RunSettingsFilePath can be a global default that no selected test uses.
-                return new("not-applicable", "framework-specific-evaluation-required", null, projectPath, null);
+                cause = "framework-specific-evaluation-required";
+                return false;
             }
 
             if (framework is not null)
@@ -82,78 +137,111 @@ internal static class CoverageArtifactSettings
                     || !TryReadUniqueString(properties, "TargetFramework", required: true, out var evaluatedFramework)
                     || string.IsNullOrWhiteSpace(evaluatedFramework))
                 {
-                    return Unknown("framework-evaluation-unavailable");
+                    cause = "framework-evaluation-unavailable";
+                    return false;
                 }
                 if (!string.Equals(evaluatedFramework, framework, StringComparison.OrdinalIgnoreCase)
                     || evaluatedFrameworks.Length > 0 && !evaluatedFrameworks.Contains(framework, StringComparer.OrdinalIgnoreCase))
                 {
-                    return Unknown("framework-evaluation-mismatch");
+                    cause = "framework-evaluation-mismatch";
+                    return false;
                 }
             }
             else if (!TryReadUniqueString(properties, "TargetFramework", required: true, out var singleFramework)
                 || string.IsNullOrWhiteSpace(singleFramework))
             {
-                return Unknown("framework-evaluation-unavailable");
+                cause = "framework-evaluation-unavailable";
+                return false;
             }
 
-            if (!TryReadUniqueString(properties, "RunSettingsFilePath", required: false, out inheritedPath))
-                return Unknown("settings-property-unusable");
-            if (string.IsNullOrWhiteSpace(inheritedPath) && inheritedPath is not null)
+            if (!TryReadUniqueString(properties, "RunSettingsFilePath", required: false, out runSettingsFilePath)
+                || !TryReadUniqueString(properties, "VSTestSetting", required: false, out vstestSetting)
+                || IsBlankPath(runSettingsFilePath) || IsBlankPath(vstestSetting))
             {
-                if (inheritedPath.Length == 0) inheritedPath = null;
-                else return Unknown("settings-property-unusable");
+                cause = "settings-property-unusable";
+                return false;
+            }
+            // Inline settings passed through this MSBuild property have a separate escaping format.
+            // The literal arguments after -- can be inspected directly, but this value cannot.
+            if (!TryReadUniqueString(properties, "VSTestCLIRunSettings", required: false, out var inlineProperty)
+                || !string.IsNullOrEmpty(inlineProperty))
+            {
+                cause = "settings-inline-property-unusable";
+                return false;
             }
         }
         catch (JsonException)
         {
-            return Unknown("capability-json-invalid");
+            cause = "capability-json-invalid";
+            return false;
         }
 
-        if (!TryReadOverrides(testArguments, out var overrides, out var overrideCause))
-            return Unknown(overrideCause);
+        if (!TryReadOverrides(testArguments, out var vstestOverrides, out var fileOverrides, out cause))
+            return false;
+        if (!TryResolveOverride(project, vstestOverrides, out var resolvedVstest, out cause)
+            || !TryResolveOverride(project, fileOverrides, out var resolvedFile, out cause))
+            return false;
 
-        string? effective = inheritedPath;
-        if (overrides.Count > 0)
+        vstestSetting = vstestOverrides.Count > 0 ? resolvedVstest : vstestSetting;
+        runSettingsFilePath = fileOverrides.Count > 0 ? resolvedFile : runSettingsFilePath;
+        var effective = string.IsNullOrEmpty(vstestSetting) ? runSettingsFilePath : vstestSetting;
+        if (string.IsNullOrEmpty(effective))
         {
-            var resolvedOverrides = new List<string?>(overrides.Count);
-            foreach (var value in overrides)
-            {
-                if (value is null)
-                {
-                    resolvedOverrides.Add(null);
-                    continue;
-                }
-                if (!TryResolveSettingsPath(project, value, out var resolvedOverride))
-                    return Unknown("settings-path-unusable");
-                resolvedOverrides.Add(resolvedOverride);
-            }
-
-            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-            if (resolvedOverrides.Skip(1).Any(value => !comparer.Equals(value, resolvedOverrides[0])))
-                return Unknown("settings-overrides-conflict");
-            effective = overrides[0] is null ? null : resolvedOverrides[0];
+            cause = "settings-not-configured";
+            return true;
         }
 
-        if (effective is null)
-            return new("absent", "settings-not-configured", null, projectPath, framework);
         if (effective.Length > MaximumSettingsPathCharacters || string.IsNullOrWhiteSpace(effective))
-            return Unknown("settings-path-unusable");
+        {
+            cause = "settings-path-unusable";
+            return false;
+        }
 
-        if (!TryResolveSettingsPath(project, effective, out var absolutePath))
-            return Unknown("settings-path-unusable");
+        if (!TryResolveSettingsPath(project, effective, out var resolvedPath))
+        {
+            cause = "settings-path-unusable";
+            return false;
+        }
 
-        var risk = CoverageArtifactInspector.ReadCollectorRisk(absolutePath);
-        // A configured but missing file is not evidence that the invocation has no collector.
-        return risk.State == "absent"
-            ? new("unknown", risk.Cause, absolutePath, projectPath, framework)
-            : new(risk.State, risk.Cause, absolutePath, projectPath, framework);
+        absolutePath = resolvedPath;
+        cause = "settings-resolved";
+        return true;
 
-        CoverageArtifactSettingsResult Unknown(string cause) => new("unknown", cause, null, projectPath, framework);
+        static bool IsBlankPath(string? value) => value is { Length: > 0 } && string.IsNullOrWhiteSpace(value);
     }
 
-    private static bool TryReadOverrides(IReadOnlyList<string> arguments, out List<string?> overrides, out string cause)
+    private static bool TryResolveOverride(
+        CoverageRunProject project, List<string?> overrides, out string? resolved, out string cause)
     {
-        overrides = [];
+        resolved = null;
+        cause = "settings-path-unusable";
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        for (var index = 0; index < overrides.Count; index++)
+        {
+            var value = overrides[index];
+            string? path = null;
+            if (value is not null)
+            {
+                if (!TryResolveSettingsPath(project, value, out var fullPath)) return false;
+                path = fullPath;
+            }
+
+            if (index > 0 && !comparer.Equals(resolved, path))
+            {
+                cause = "settings-overrides-conflict";
+                return false;
+            }
+            resolved = path;
+        }
+        cause = "settings-resolved";
+        return true;
+    }
+
+    private static bool TryReadOverrides(
+        IReadOnlyList<string> arguments, out List<string?> vstestOverrides, out List<string?> fileOverrides, out string cause)
+    {
+        vstestOverrides = [];
+        fileOverrides = [];
         cause = "settings-override-unusable";
         if (arguments.Count > MaximumArgumentCount)
         {
@@ -178,31 +266,34 @@ internal static class CoverageArtifactSettings
 
             if (IsSettingsSplitOption(argument))
             {
-                if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index]))
+                if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index]) || arguments[index].StartsWith('-'))
                     return false;
                 if (!TryCountArgument(arguments[index], ref totalCharacters, out cause)) return false;
-                if (!TryAddSettingsPath(arguments[index], overrides)) return false;
+                if (!TryAddSettingsPath(arguments[index], vstestOverrides)) return false;
                 continue;
             }
 
             if (TryGetJoinedSettingsPath(argument, out var settingsPath))
             {
-                if (!TryAddSettingsPath(settingsPath, overrides)) return false;
+                if (!TryAddSettingsPath(settingsPath, vstestOverrides)) return false;
                 continue;
             }
 
+            if (argument.StartsWith("--settings", StringComparison.OrdinalIgnoreCase)) return false;
+
             if (TryGetPropertyPayload(argument, out var propertyPayload))
             {
-                if (!TryAddPropertyOverrides(propertyPayload, overrides))
+                if (!TryAddPropertyOverrides(propertyPayload, vstestOverrides, fileOverrides))
                     return false;
                 continue;
             }
 
             if (IsSplitPropertyOption(argument))
             {
-                if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index])) return false;
+                if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index])
+                    || arguments[index].StartsWith('-') || arguments[index].StartsWith('/')) return false;
                 if (!TryCountArgument(arguments[index], ref totalCharacters, out cause)) return false;
-                if (!TryAddPropertyOverrides(arguments[index], overrides))
+                if (!TryAddPropertyOverrides(arguments[index], vstestOverrides, fileOverrides))
                     return false;
             }
         }
@@ -239,7 +330,30 @@ internal static class CoverageArtifactSettings
         return true;
     }
 
-    private static bool TryGetPropertyPayload(string argument, out string payload)
+    /// <summary>Checks the size of the complete argument vector, including test-host settings.</summary>
+    /// <param name="arguments">The original test arguments, in their supplied order.</param>
+    /// <returns>True when every argument and the complete vector fit the inspection limits.</returns>
+    /// <remarks>This check never modifies the argument list or includes argument values in diagnostics.</remarks>
+    internal static bool AreArgumentsWithinLimits(IReadOnlyList<string> arguments)
+    {
+        if (arguments.Count > MaximumArgumentCount) return false;
+        var total = 0;
+        foreach (var argument in arguments)
+        {
+            if (argument is null || !TryCountArgument(argument, ref total, out _)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Recognizes a joined MSBuild property option and extracts its literal payload.</summary>
+    /// <param name="argument">One unmodified test argument.</param>
+    /// <param name="payload">The text after the option separator, including any assignments.</param>
+    /// <returns>True when the argument is a supported joined property option.</returns>
+    /// <remarks>
+    /// This identifies the option shape only. Callers must validate the payload before projecting it
+    /// into another command. A separate value follows <see cref="IsSplitPropertyOption"/> instead.
+    /// </remarks>
+    internal static bool TryGetPropertyPayload(string argument, out string payload)
     {
         foreach (var prefix in new[]
         {
@@ -256,7 +370,11 @@ internal static class CoverageArtifactSettings
         return false;
     }
 
-    private static bool IsSplitPropertyOption(string argument) => argument.Equals("--property", StringComparison.OrdinalIgnoreCase)
+    /// <summary>Identifies an MSBuild property option whose payload is the next argument.</summary>
+    /// <param name="argument">One unmodified test argument.</param>
+    /// <returns>True for a supported split property option.</returns>
+    /// <remarks>The caller must check that the following argument exists and contains valid assignments.</remarks>
+    internal static bool IsSplitPropertyOption(string argument) => argument.Equals("--property", StringComparison.OrdinalIgnoreCase)
         || argument.Equals("/property", StringComparison.OrdinalIgnoreCase)
         || argument.Equals("-property", StringComparison.OrdinalIgnoreCase)
         || argument.Equals("/p", StringComparison.OrdinalIgnoreCase)
@@ -269,10 +387,11 @@ internal static class CoverageArtifactSettings
         return true;
     }
 
-    private static bool TryAddPropertyOverrides(string payload, List<string?> overrides)
+    private static bool TryAddPropertyOverrides(string payload, List<string?> vstestOverrides, List<string?> fileOverrides)
     {
         if (string.IsNullOrWhiteSpace(payload)) return false;
-        var assignments = payload.Split(';', StringSplitOptions.None);
+        // MSBuild accepts both separators. Escaped or expanded values cannot be projected safely.
+        var assignments = payload.Split([';', ','], StringSplitOptions.None);
         foreach (var assignment in assignments)
         {
             if (string.IsNullOrWhiteSpace(assignment)) return false;
@@ -280,10 +399,16 @@ internal static class CoverageArtifactSettings
             if (separator <= 0) return false;
             var name = assignment[..separator].Trim();
             if (name.Length == 0) return false;
-            if (!name.Equals("RunSettingsFilePath", StringComparison.OrdinalIgnoreCase)) continue;
+            if (name.Equals("VSTestCLIRunSettings", StringComparison.OrdinalIgnoreCase)) return false;
+            var overrides = name.Equals("VSTestSetting", StringComparison.OrdinalIgnoreCase)
+                ? vstestOverrides
+                : name.Equals("RunSettingsFilePath", StringComparison.OrdinalIgnoreCase) ? fileOverrides : null;
+            if (overrides is null) continue;
 
             var value = assignment[(separator + 1)..];
-            if (value.Length > MaximumSettingsPathCharacters || value.Length > 0 && string.IsNullOrWhiteSpace(value))
+            if (value.Length > MaximumSettingsPathCharacters || value.Length > 0 && string.IsNullOrWhiteSpace(value)
+                || value.Contains('%') || value.Contains("$(", StringComparison.Ordinal)
+                || value.Contains("@(", StringComparison.Ordinal))
                 return false;
             // An explicit empty MSBuild property clears an inherited project default.
             overrides.Add(value.Length == 0 ? null : value);
@@ -302,7 +427,8 @@ internal static class CoverageArtifactSettings
                 return true;
             }
 
-            if (!TryGetInvocationDirectory(project, out var invocationDirectory)) return false;
+            var invocationDirectory = project.InvocationDirectory;
+            if (invocationDirectory is null && !TryGetInvocationDirectory(project, out invocationDirectory)) return false;
             absolutePath = Path.GetFullPath(path, invocationDirectory);
             return true;
         }
@@ -361,7 +487,9 @@ internal static class CoverageArtifactSettings
         if (parent.ValueKind != JsonValueKind.Object) return false;
         foreach (var property in parent.EnumerateObject())
         {
-            if (!property.NameEquals(name)) continue;
+            // MSBuild property names are case-insensitive. Differently cased duplicates
+            // in a capability response cannot establish a unique evaluated value.
+            if (!string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
             if (found) return false;
             found = true;
             value = property.Value;

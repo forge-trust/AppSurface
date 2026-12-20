@@ -359,6 +359,9 @@
           "ForgeTrust.AppSurface.Core": "[0.1.0, )"
         }
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "Autofac.Extensions.DependencyInjection": {
         "type": "CentralTransitive",
         "requested": "[11.0.0, )",

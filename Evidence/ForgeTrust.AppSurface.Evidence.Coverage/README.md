@@ -2,6 +2,36 @@
 
 `ForgeTrust.AppSurface.Evidence.Coverage` is a private implementation package shared by the [Coverage facade](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md), the [AppSurface CLI](../../Cli/ForgeTrust.AppSurface.Cli/README.md), and the first-party [Evidence workflow](../ForgeTrust.AppSurface.Evidence.Cli/README.md). It ships only as a transitive support package; it is not a consumer extension point, direct-install package, or separately supported integration package.
 
+## Test reload snapshots
+
+The [shared decision](../../tests/Shared/TestConfigurationReload.cs) and
+[TestReloadSnapshot](TestReloadSnapshot.cs) are internal inputs to the test adapters. Neither starts a process
+or inspects the environment. Capture the invocation once. For each selected framework, resolve overrides
+separately for each prefix, including inherited values, before applying .NET precedence over the web prefix.
+Pass the resulting decisions for one project to the snapshot. Exclude the outer cross-target evaluation.
+
+| Selected choices | Launch decision |
+| --- | --- |
+| All explicit, including web-only choices | Preserve the invocation. |
+| All absent | Supply the inline VSTest default. |
+| Some absent, others explicitly .NET | Supply the lower-priority default only to the test process after building. |
+| Any absent alongside web-only | Refuse the mix because a .NET fallback would mask the web setting. |
+| Missing, ambiguous or inconsistent evaluation | Refuse launch. Pass null for a failed inspection. |
+
+Preserve explicit malformed values for the framework to diagnose. An absent choice is a resolved default,
+whereas an unknown choice cannot authorize a fallback. Use the immutable, ordinally sorted target array
+for launch and the versioned `ReuseDigest` for [receipt key material](#local-receipt-coordination). For a file,
+provide a repository-relative path and the lowercase SHA-256 of the exact bytes inspected only when the
+file is a stable, declared input. Keep a path but omit its digest for a known choice from an unverified file.
+Never log file paths, raw settings or environment values. A null digest always requires a miss, including
+when the previous digest was also null. Recapture and check for drift before accepting or publishing proof.
+
+### Applying the decision to coverage
+
+[Driver preflight](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunDrivers.cs) queries the configuration, framework list and both settings properties. Only selected inner evaluations contribute to a cross-target decision. [CoverageReloadSettings](CoverageReloadSettings.cs) uses the [shared file resolver](../../Cli/ForgeTrust.AppSurface.Cli/CoverageArtifactSettings.cs) and reads at most 64 KiB of regular XML, rejecting DTDs, external entities and ambiguous settings. An oversized or unreadable file cannot establish absence. See the [CLI precedence and opt-in guide](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload).
+
+[CoverageReloadPlan](CoverageReloadPlan.cs) keeps the snapshot beside the caller's build inputs. For a mixed invocation, a supervised evaluation-only probe checks whether the private test environment changes the selected frameworks, settings or driver capabilities. It runs no restore, build or test target. Unknown or incompatible selections stop before artifact creation with `ASCOV117`. The [project workflow](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs) uses the original slot and deadline for any necessary build and test, with separate process leases. It computes blame time after building. A failed or cancelled build cannot start a test. Never add the fallback to the shared SDK process runner or to implicit build arguments.
+
 ## Local receipt coordination
 
 The CLI workflow and [prepared EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md) share the internal receipt coordinator. Consumers use those entry points; they must not call this private assembly through reflection or build a second receipt protocol. The [reuse guide](../../guides/evidence-reuse.md) defines opt-in input, capacity, audit, output and cooperative-child rules.

@@ -45,6 +45,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../tests/Shared/TestConfigurationReload.cs" Link="TestConfigurationReload.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs" Link="CoverageRun.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageMerge.cs" Link="CoverageMerge.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageGate.cs" Link="CoverageGate.cs" />

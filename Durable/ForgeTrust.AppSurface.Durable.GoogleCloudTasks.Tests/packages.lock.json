@@ -379,6 +379,7 @@
         "type": "Project",
         "dependencies": {
           "DurableExternalActivationExample": "[0.1.0, )",
+          "ForgeTrust.AppSurface.Testing": "[0.1.0, )",
           "JunitXml.TestLogger": "[8.0.0, )",
           "Microsoft.AspNetCore.TestHost": "[10.0.2, )",
           "Microsoft.Extensions.TimeProvider.Testing": "[10.9.0, )",
@@ -404,6 +405,9 @@
           "OpenTelemetry.Exporter.OpenTelemetryProtocol": "[1.17.0, )",
           "OpenTelemetry.Extensions.Hosting": "[1.17.0, )"
         }
+      },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
       },
       "forgetrust.appsurface.workers": {
         "type": "Project",

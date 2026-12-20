@@ -171,11 +171,11 @@ public sealed class CoverageArtifactCallerTests
         CoverageDriver: CoverageRunDriver.Collector,
         RequireNonSandbox: false);
 
-    private static string Capability(string framework, string targetFrameworks, string? runSettingsFilePath = null)
+    private static string Capability(string framework, string targetFrameworks, string? runSettingsFilePath = null, string configuration = "Release")
     {
         var properties = new Dictionary<string, string?>
         {
-            ["Configuration"] = "Release",
+            ["Configuration"] = configuration,
             ["TargetFrameworks"] = targetFrameworks,
         };
         if (!string.IsNullOrEmpty(framework)) properties["TargetFramework"] = framework;
@@ -212,7 +212,7 @@ public sealed class CoverageArtifactCallerTests
 
     private sealed class RecordingCoverageRunProcessRunner : ICoverageRunProcessRunner
     {
-        public string OuterCapabilityOutput { get; init; } = Capability("net10.0", "net10.0");
+        public string OuterCapabilityOutput { get; init; } = Capability("net10.0", "net10.0", configuration: "Debug");
         public Dictionary<string, string> CapabilityOutputsByFramework { get; } = [];
         public List<string[]> Commands { get; } = [];
 

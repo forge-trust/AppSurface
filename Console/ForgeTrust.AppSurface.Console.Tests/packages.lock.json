@@ -357,6 +357,9 @@
           "Microsoft.Extensions.Logging.Console": "[10.0.14, )"
         }
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "localsecretsexample": {
         "type": "Project",
         "dependencies": {

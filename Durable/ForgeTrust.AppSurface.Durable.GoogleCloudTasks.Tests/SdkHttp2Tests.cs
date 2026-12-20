@@ -13,6 +13,7 @@ using Google.Protobuf;
 using Grpc.Core;
 using Grpc.Net.Client;
 using Grpc.Net.Client.Configuration;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -100,7 +101,7 @@ public sealed class SdkHttp2Tests
         san.AddIpAddress(IPAddress.Loopback);
         certRequest.CertificateExtensions.Add(san.Build());
         using var certificate = certRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-        var builder = WebApplication.CreateSlimBuilder();
+        var builder = TestHostDefaults.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options =>
         {

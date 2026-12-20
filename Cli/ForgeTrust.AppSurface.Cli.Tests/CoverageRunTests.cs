@@ -13,7 +13,7 @@ using CommandException = ForgeTrust.AppSurface.Evidence.Coverage.CoverageExecuti
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
-public sealed class CoverageRunTests
+public sealed partial class CoverageRunTests
 {
     [Theory]
     [InlineData(false)]
@@ -44,6 +44,7 @@ public sealed class CoverageRunTests
             {
                 Properties = new
                 {
+                    Configuration = "Debug",
                     TargetFramework = "net10.0",
                     ProjectAssetsFile = assetsPath,
                     MSBuildProjectExtensionsPath = Path.GetDirectoryName(assetsPath),
@@ -244,7 +245,7 @@ public sealed class CoverageRunTests
         var separator = Array.FindIndex(args.ToArray(), argument => argument == "--");
         Assert.True(separator > 0);
         Assert.Equal(1, args.Take(separator).Count(argument => argument == "--blame-hang"));
-        Assert.Equal(new[] { "--", "--blame-hang", "literal", "--results-directory", "host-value" }, args.Skip(separator).ToArray());
+        Assert.Equal(new[] { "--", "--blame-hang", "literal", "--results-directory", "host-value", CoverageReloadPlan.InlineDefault }, args.Skip(separator).ToArray());
         using var timings = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(result.OutputDirectory, "timings.json")));
         Assert.Equal("automatic", timings.RootElement.GetProperty("projects")[0].GetProperty("hangDiagnostics").GetProperty("source").GetString());
     }
@@ -280,6 +281,7 @@ public sealed class CoverageRunTests
     public async Task RunAsync_ManualPolicy_ShouldPreserveCallerArgumentsAndReportScope(string driverName, string option)
     {
         using var repo = TempDirectory.Create("appsurface-hang-manual-");
+        repo.WriteFile("caller-value", "<RunSettings />");
         var project = repo.WriteFile("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
         using var current = PushCurrentDirectory(repo.Path);
         var runner = new RecordingCoverageRunProcessRunner();
@@ -4721,7 +4723,7 @@ public sealed class CoverageRunTests
     private static CoverageRunWorkflow CreateWorkflow(
         ICoverageRunProcessRunner runner,
         ICoverageRunReportGenerator reportGenerator)
-        => new(runner, reportGenerator, TimeProvider.System);
+        => new(runner, reportGenerator, TimeProvider.System, getEnvironmentVariable: _ => null);
 
     private static async Task<(string? Error, string Output, string[] Commands)> RunExclusivePolicyCommandAsync(
         byte[]? policyContents,
@@ -4952,7 +4954,7 @@ public sealed class CoverageRunTests
         {
             CapabilityOutput = $$"""
                 {
-                  "Properties": { "TargetFramework": "net10.0", "TestingPlatformDotnetTestSupport": true },
+                  "Properties": { "Configuration": "Debug", "TargetFramework": "net10.0", "TestingPlatformDotnetTestSupport": true },
                   "Items": { "PackageReference": [{{malformedReference}}, { "Identity": "coverlet.collector" }] }
                 }
                 """,
@@ -5058,7 +5060,7 @@ public sealed class CoverageRunTests
         var runner = new RecordingCoverageRunProcessRunner
         {
             CapabilityOutput = """
-                { "Properties": { "TargetFramework": "net10.0" }, "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] } }
+                { "Properties": { "Configuration": "Debug", "TargetFramework": "net10.0" }, "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] } }
                 """,
         };
         var workflow = CreateWorkflow(runner, new RecordingReportGenerator());
@@ -5239,11 +5241,8 @@ public sealed class CoverageRunTests
                 { "Properties": { "TargetFrameworks": "net9.0;net10.0" }, "Items": { "PackageReference": [] } }
                 """,
         };
-        const string compatible = """
-            { "Properties": {}, "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] } }
-            """;
-        runner.CapabilityOutputsByFramework["net9.0"] = compatible;
-        runner.CapabilityOutputsByFramework["net10.0"] = compatible;
+        foreach (var framework in new[] { "net9.0", "net10.0" })
+            runner.CapabilityOutputsByFramework[framework] = ReloadCapability(framework, null);
         return runner;
     }
 
@@ -6095,24 +6094,16 @@ public sealed class CoverageRunTests
         public bool WriteJunitFiles { get; init; } = true;
         public bool CancelSlnList { get; init; }
         public bool CancelCapability { get; init; }
-        public bool CancelBuild { get; init; }
+        public bool CancelBuild { get; set; }
+        public Action? BuildFinished { get; set; }
+        public string? IsolatedCapabilityOutput { get; set; }
         public bool CancelTest { get; init; }
         public int SlnExitCode { get; init; }
         public int CapabilityExitCode { get; init; }
-        public int BuildExitCode { get; init; }
+        public int BuildExitCode { get; set; }
         public int TestExitCode { get; init; }
         public string TestOutput { get; init; } = "test output";
-        public string CapabilityOutput { get; init; } = """
-            {
-              "Properties": { "TestingPlatformDotnetTestSupport": "false", "TargetFramework": "net10.0" },
-              "Items": {
-                "PackageReference": [
-                  { "Identity": "coverlet.collector" },
-                  { "Identity": "coverlet.msbuild" }
-                ]
-              }
-            }
-            """;
+        public string? CapabilityOutput { get; init; }
         public Dictionary<string, string> CapabilityOutputsByFramework { get; } = [];
         public string CapabilityError { get; init; } = string.Empty;
         public int CoverageFileCount { get; init; } = 1;
@@ -6147,7 +6138,7 @@ public sealed class CoverageRunTests
             var workingDirectory = request.WorkingDirectory;
             var outputFile = request.OutputFile;
             var outputObserver = request.OutputObserver;
-            var command = new RecordedCommand(fileName, arguments.ToArray(), workingDirectory, outputFile, Stopwatch.GetTimestamp());
+            var command = new RecordedCommand(fileName, arguments.ToArray(), workingDirectory, outputFile, Stopwatch.GetTimestamp()) { Environment = request.EnvironmentOverrides };
             lock (_commandsLock)
             {
                 _commands.Add(command);
@@ -6171,6 +6162,7 @@ public sealed class CoverageRunTests
                 }
 
                 command.Finish();
+                BuildFinished?.Invoke();
                 return new CoverageRunProcessResult(BuildExitCode, "build output");
             }
 
@@ -6185,7 +6177,9 @@ public sealed class CoverageRunTests
                 var capabilityOutput = targetFrameworkArgument is not null
                     && CapabilityOutputsByFramework.TryGetValue(targetFrameworkArgument["-property:TargetFramework=".Length..], out var frameworkOutput)
                         ? frameworkOutput
-                        : CapabilityOutput;
+                        : CapabilityOutput ?? CoverageCapabilityFixture.Evaluate(request, msbuild: true).StandardOutput!;
+                if (request.EnvironmentOverrides?.ContainsKey(ForgeTrust.AppSurface.Evidence.Coverage.TestConfigurationReload.DotNetKey) == true)
+                    capabilityOutput = IsolatedCapabilityOutput ?? capabilityOutput;
                 command.Finish();
                 return new CoverageRunProcessResult(
                     CapabilityExitCode,
@@ -6334,6 +6328,7 @@ public sealed class CoverageRunTests
         public IReadOnlyList<string> Arguments { get; } = Arguments;
         public string WorkingDirectory { get; } = WorkingDirectory;
         public string? OutputFile { get; } = OutputFile;
+        public IReadOnlyDictionary<string, string?>? Environment { get; init; }
         public long StartedTick { get; } = StartedTick;
         public long FinishedTick { get; private set; }
 

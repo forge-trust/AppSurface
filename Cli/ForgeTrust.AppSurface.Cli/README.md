@@ -754,6 +754,16 @@ Use `--coverage-driver msbuild` only as an explicit compatibility path for a pro
 
 Collector mode owns `--collect`, `--results-directory`, the `--` runsettings separator, coverage runsettings, and `--settings`/`-s`. MSBuild mode owns the Coverlet `/p:` properties. Passing conflicting tokens through `--test-argument` fails before discovery or output mutation. `--include` and `--exclude` map to the selected driver's native configuration.
 
+#### Test configuration reload
+
+Both [coverage drivers](#coverage-driver-selection), [fan-in](../../guides/coverage-fan-in.md) and the [coverage evidence producer](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/README.md#test-reload-snapshots) default automatic .NET JSON configuration reload to off in test hosts. Initial configuration still loads. To exercise file changes, set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` for the run or set that variable in the project's [VSTest runsettings](https://learn.microsoft.com/en-us/visualstudio/test/configure-unit-tests-by-using-a-dot-runsettings-file). An explicit host argument still wins.
+
+Preflight checks only the selected frameworks. It resolves `VSTestSetting` ahead of `RunSettingsFilePath`, including permitted command-line overrides. For each environment key, inline VSTest settings override file values, then caller `--environment` and inherited values apply. The .NET key wins over `ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE`. A web-only choice leaves third-party generic hosts on their usual defaults. Retain the collector's ownership of `--settings` and the separator.
+
+When every target is unset, the workflow appends one inline environment leaf after the VSTest separator. When some targets set the .NET key and others omit it, an implicit build runs separately in the same project slot. The test then runs once with `--no-build --no-restore` and a private fallback. Existing builds and `--no-build` are respected. AppSurface adds no reload variable to restore or build.
+
+If a web-only target shares a launch with an unset target, or settings cannot be verified, [ASCOV117](#coverage-run-diagnostics) stops the run before tests start. Align the choices or select a declared framework with `--test-argument=--framework --test-argument=net10.0`. The [single-report requirement](#coverage-driver-selection) still applies. Multi-target collectors can emit several attachments and MSBuild can emit framework-suffixed filenames. These remain subject to `ASCOV115`.
+
 #### Project manifests and packaged semantic proof
 
 Each executed project writes `coverage-project.json` beside its per-project `coverage.cobertura.xml`. Schema version 1 is intentionally small and dependency-free:
@@ -1170,6 +1180,7 @@ Every `ASCOV###` diagnostic includes the problem, likely cause, exact fix, docs 
 | `ASCOV114` | The package-owned ReportGenerator dependency was not found. | Restore or reinstall `ForgeTrust.AppSurface.Cli` so its package dependencies are present. |
 | `ASCOV115` | Collector output was missing, multiple, malformed, or escaped its invocation directory. | Inspect the project log and raw collector results, fix the producer, and rerun. |
 | `ASCOV116` | `--require-non-sandbox` found an enabled sandbox marker. | Run coverage outside the sandbox or omit the option when the restriction is intentional. |
+| `ASCOV117` | Selected frameworks have incompatible reload choices, settings are ambiguous or unreadable, or a mixed build cannot be isolated. | [Select one framework or align the settings](#test-configuration-reload). Check file access, overrides and build arguments. |
 | `ASCOV120` | One or more test, merge, manifest, or artifact steps failed. | Open `timings.json` and per-project logs listed above, fix the reported failure, then rerun. |
 | `ASCOV121` | Fail-mode watchdog termination claimed the run. | Inspect the reported watchdog artifact path and project logs; if the path is unavailable, use the ASCOV122 detail, then fix the stall or tune the timeout and rerun. |
 | `ASCOV122` | A bounded watchdog artifact write or promotion failed. | Use a writable dedicated output directory; the process cancellation outcome remains authoritative. |

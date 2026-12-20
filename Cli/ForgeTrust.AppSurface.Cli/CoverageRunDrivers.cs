@@ -80,9 +80,11 @@ internal static class CoverageRunDriverPreflight
     /// <param name="observeCapabilities">Optional observer called once for each successfully parsed outer or framework evaluation.</param>
     /// <param name="requiredCollectorVersion">Optional exact collector version to verify from declared and restored metadata for each selected framework before artifact creation.</param>
     /// <param name="noRestore">Uses the existing restored assets without invoking restore when true; exact-version runs must suppress subsequent implicit restore after validation.</param>
-    /// <returns>A task that completes when every project is compatible.</returns>
+    /// <param name="implicitBuild">Whether the workflow would normally build inside dotnet test.</param>
+    /// <param name="getEnvironmentVariable">Inherited environment lookup. Defaults to the invoking process.</param>
+    /// <returns>The validated launch decision for each selected project, keyed by full path.</returns>
     /// <remarks>Throws a stable coverage execution diagnostic for an engine incompatibility or aggregated project package and capability failures in stable project order.</remarks>
-    public static async Task ValidateAsync(
+    public static async Task<IReadOnlyDictionary<string, CoverageReloadPlan>> ValidateAsync(
         CoverageRunDriver driver,
         string configuration,
         CoverageProjectResolution resolution,
@@ -92,14 +94,25 @@ internal static class CoverageRunDriverPreflight
         IReadOnlyList<string>? testArguments = null,
         Action<CoverageRunProject, string?, string>? observeCapabilities = null,
         string? requiredCollectorVersion = null,
-        bool noRestore = false)
+        bool noRestore = false,
+        bool implicitBuild = true,
+        Func<string, string?>? getEnvironmentVariable = null)
     {
         ValidateEngine(resolution.SolutionDirectory);
         var requiredPackage = driver == CoverageRunDriver.Collector ? "coverlet.collector" : "coverlet.msbuild";
         var failures = new List<string>();
+        var plans = new Dictionary<string, CoverageReloadPlan>(StringComparer.Ordinal);
+        testArguments ??= [];
+        var label = resolution.Projects.FirstOrDefault()?.RelativePath ?? "coverage";
+        var inputs = new CoverageReloadArguments(label, testArguments);
+        var (dotNet, aspNetCore) = CoverageReloadPlan.ReadInherited(label,
+            getEnvironmentVariable ?? Environment.GetEnvironmentVariable, Environment.GetEnvironmentVariables().Keys.Cast<string>());
+        var inherited = TestConfigurationReload.Resolve(null, dotNet, aspNetCore);
 
         foreach (var project in resolution.Projects)
         {
+            var targets = new List<TestReloadSnapshot.Target>();
+            var evaluations = new List<(string? Framework, string Output)>();
             if (requiredCollectorVersion is not null && !noRestore)
             {
                 using var restore = supervisor.Start("restore", project.RelativePath, commandOptions: ["restore"]);
@@ -120,7 +133,7 @@ internal static class CoverageRunDriverPreflight
                 processRunner,
                 supervisor,
                 cancellationToken,
-                includePackageVersions: requiredCollectorVersion is not null);
+                inputs, includePackageVersions: requiredCollectorVersion is not null);
 
             if (result.ExitCode != 0
                 || result.StandardOutput is null
@@ -168,14 +181,23 @@ internal static class CoverageRunDriverPreflight
                 continue;
             }
 
+            if (inputs.Framework is not null && !targetFrameworks.Contains(inputs.Framework, StringComparer.OrdinalIgnoreCase))
+                throw CoverageReloadPlan.Refuse(project.RelativePath, "the requested framework is not declared by this project");
+
             if (!requiresPerFrameworkEvaluation)
             {
                 AddCapabilityFailure(project.RelativePath, hasPackage, usesMtp, driver, requiredPackage, failures);
+                targets.Add(Resolve(targetFrameworks[0], result.StandardOutput));
+                plans.Add(project.FullPath, new(new TestReloadSnapshot(project.RelativePath, inherited, targets), inputs));
                 continue;
             }
 
+            // A cross-targeting outer build can declare settings that no test host ever uses.
+            evaluations.Add((null, result.StandardOutput));
             foreach (var targetFramework in targetFrameworks)
             {
+                if (inputs.Framework is not null && !string.Equals(inputs.Framework, targetFramework, StringComparison.OrdinalIgnoreCase))
+                    continue;
                 var innerResult = await EvaluateCapabilitiesAsync(
                     project,
                     configuration,
@@ -184,7 +206,7 @@ internal static class CoverageRunDriverPreflight
                     processRunner,
                     supervisor,
                     cancellationToken,
-                    includePackageVersions: requiredCollectorVersion is not null);
+                    inputs, includePackageVersions: requiredCollectorVersion is not null);
                 if (innerResult.ExitCode != 0
                     || innerResult.StandardOutput is null
                     || !TryReadCapabilities(innerResult.StandardOutput, requiredPackage, out var innerHasPackage, out var innerHasDuplicatePackage, out var innerUsesMtp, out _, out _))
@@ -193,6 +215,8 @@ internal static class CoverageRunDriverPreflight
                     continue;
                 }
                 observeCapabilities?.Invoke(project, targetFramework, innerResult.StandardOutput);
+                evaluations.Add((targetFramework, innerResult.StandardOutput));
+                targets.Add(Resolve(targetFramework, innerResult.StandardOutput));
                 if (requiredCollectorVersion is not null && !CoverageRunCollectorVersionPreflight.HasRestoredVersion(
                     innerResult.StandardOutput, targetFramework, requiredCollectorVersion, project.FullPath))
                     failures.Add($"{project.RelativePath} [{targetFramework}]: restored coverlet.collector must be exactly {requiredCollectorVersion}");
@@ -214,6 +238,38 @@ internal static class CoverageRunDriverPreflight
 
                 AddCapabilityFailure($"{project.RelativePath} [{targetFramework}]", innerHasPackage, innerUsesMtp, driver, requiredPackage, failures);
             }
+
+            var plan = new CoverageReloadPlan(new TestReloadSnapshot(project.RelativePath, inherited, targets), inputs);
+            plans.Add(project.FullPath, plan);
+            if (failures.Count == 0 && plan.IsMixed)
+            {
+                plan.Validate(implicitBuild);
+                // Even --no-build evaluates the project. Simulate only that evaluation (no targets or
+                // restore) and refuse if the fallback itself changes selection, settings or capabilities.
+                foreach (var evaluation in evaluations)
+                {
+                    var probe = await EvaluateCapabilitiesAsync(project, configuration, evaluation.Framework,
+                        resolution.SolutionDirectory, processRunner, supervisor, cancellationToken, inputs,
+                        requiredCollectorVersion is not null, simulateTestEnvironment: true);
+                    if (probe.ExitCode != 0 || !string.Equals(probe.StandardOutput, evaluation.Output, StringComparison.Ordinal))
+                        throw CoverageReloadPlan.Refuse(project.RelativePath, "the isolated test environment changes project evaluation");
+
+                    // A differently cased Unix variable can coexist with the fallback but normalize
+                    // to the same configuration key. Verify the value the test host will actually see.
+                    if (evaluation.Framework is { } framework)
+                    {
+                        var isolated = CoverageReloadSettings.Resolve(project, framework, evaluation.Output,
+                            configuration, testArguments, "false", aspNetCore);
+                        var original = targets.Single(target => target.Framework == framework);
+                        if (isolated.Effective?.Origin != TestConfigurationReload.Source.DotNet
+                            || isolated.Effective.Enabled != original.Effective!.Enabled)
+                            throw CoverageReloadPlan.Refuse(project.RelativePath, "the isolated fallback conflicts with a framework setting");
+                    }
+                }
+            }
+
+            TestReloadSnapshot.Target Resolve(string framework, string json) =>
+                CoverageReloadSettings.Resolve(project, framework, json, configuration, testArguments, dotNet, aspNetCore);
         }
 
         if (failures.Count > 0)
@@ -225,6 +281,9 @@ internal static class CoverageRunDriverPreflight
                 $"Add {requiredPackage} to every selected VSTest project, or choose the compatible driver explicitly.",
                 "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-driver-selection");
         }
+
+        foreach (var plan in plans.Values) plan.Validate(implicitBuild);
+        return plans;
     }
 
     private static async Task<CoverageRunProcessResult> EvaluateCapabilitiesAsync(
@@ -235,7 +294,9 @@ internal static class CoverageRunDriverPreflight
         ICoverageRunProcessRunner processRunner,
         CoverageRunWatchdogSupervisor supervisor,
         CancellationToken cancellationToken,
-        bool includePackageVersions)
+        CoverageReloadArguments inputs,
+        bool includePackageVersions,
+        bool simulateTestEnvironment = false)
     {
         var args = new List<string>
         {
@@ -243,11 +304,12 @@ internal static class CoverageRunDriverPreflight
             project.FullPath,
             includePackageVersions ? "-getItem:PackageReference,PackageVersion" : "-getItem:PackageReference",
             includePackageVersions
-                ? "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration,ProjectAssetsFile,MSBuildProjectExtensionsPath,MSBuildProjectFullPath"
-                : "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration",
+                ? "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,VSTestSetting,VSTestCLIRunSettings,Configuration,ProjectAssetsFile,MSBuildProjectExtensionsPath,MSBuildProjectFullPath"
+                : "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,VSTestSetting,VSTestCLIRunSettings,Configuration",
             $"-property:Configuration={configuration}",
             "-nologo",
         };
+        args.AddRange(inputs.Properties);
         if (targetFramework is not null)
         {
             args.Insert(args.Count - 1, $"-property:TargetFramework={targetFramework}");
@@ -257,7 +319,12 @@ internal static class CoverageRunDriverPreflight
         try
         {
             return await processRunner.RunAsync(
-                new CoverageRunProcessRequest("dotnet", args, solutionDirectory, null, operation.ObserveBytes, operation.ReserveProcess()),
+                new CoverageRunProcessRequest("dotnet", args, solutionDirectory, null, operation.ObserveBytes, operation.ReserveProcess())
+                {
+                    EnvironmentOverrides = simulateTestEnvironment
+                        ? CoverageReloadPlan.WithFallback(inputs.EnvironmentOverrides)
+                        : inputs.EnvironmentOverrides,
+                },
                 cancellationToken);
         }
         catch (OperationCanceledException)

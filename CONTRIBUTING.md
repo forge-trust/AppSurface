@@ -118,6 +118,14 @@ Build first-party command-line tools, including executables under `tools/`, on [
 
 This rule covers executables that a person or workflow runs. MSBuild tasks, file-based example programs and test fixtures may use what fits. Put the reason for any other exception in the tool README. Existing tools that still need migration: [PackageIndex](https://github.com/forge-trust/AppSurface/issues/977), [Coverage.Dogfood](https://github.com/forge-trust/AppSurface/issues/978), [MarkdownSnippets](https://github.com/forge-trust/AppSurface/issues/979), [Durable.AdoptionMetrics](https://github.com/forge-trust/AppSurface/issues/980).
 
+## Test host configuration
+
+Use the [test host helpers](./tests/ForgeTrust.AppSurface.Testing/README.md#resolve-automatic-reload-before-creating-a-test-host)
+when a fixture owns the host. Apply the fallback before creating an eager web builder or building a deferred
+host. Default JSON files still load at startup. To exercise live edits, pass
+`--hostBuilder:reloadConfigOnChange=true` to the host or set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true`
+for the test invocation. Keep application entry points and caller-owned factories independent.
+
 ## Testing child processes
 
 For tests that launch a child process, use a [CliWrap-backed helper](./ForgeTrust.AppSurface.Core/README.md#process-execution-utilities)

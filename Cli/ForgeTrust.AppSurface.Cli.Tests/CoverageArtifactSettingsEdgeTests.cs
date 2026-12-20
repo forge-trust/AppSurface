@@ -83,7 +83,7 @@ public sealed class CoverageArtifactSettingsEdgeTests
         File.WriteAllText(Path.Join(temp.Path, "enabled.runsettings"), EnabledXml);
         File.WriteAllText(Path.Join(temp.Path, "disabled.runsettings"), "<RunSettings />");
         var project = Project(temp.Path);
-        var conflictingArguments = new[] { "--settings", "enabled.runsettings", "/p:RunSettingsFilePath=disabled.runsettings" };
+        var conflictingArguments = new[] { "--settings", "enabled.runsettings", "/p:VSTestSetting=disabled.runsettings" };
         var originalArguments = conflictingArguments.ToArray();
 
         var conflict = Observe(project, "net10.0", Capability("net10.0", settingsPath: "enabled.runsettings"), "Debug", conflictingArguments);

@@ -1,6 +1,46 @@
-# AppSurface test path helpers
+# AppSurface test helpers
 
-`ForgeTrust.AppSurface.Testing` provides test-only fixture paths with clear containment intent and subprocess tool selection. It is not a public package and it is not a production filesystem sandbox.
+`ForgeTrust.AppSurface.Testing` provides repository-only fixture paths, subprocess tool selection and internal test-host support.
+
+## Resolve automatic reload before creating a test host
+
+Use [TestHostDefaults](TestHostDefaults.cs) in repository-owned fixtures. It keeps default JSON files
+in their original order and turns off automatic reload unless a host or invocation requests it.
+Setting the key after creating an eager builder leaves the original subscriptions in place.
+
+| Fixture | Where to apply the default |
+| --- | --- |
+| Deferred generic host | Call `builder.WithTestConfigurationDefaults()` before `Build()`. It inserts a memory source below all host inputs, so command arguments stay intact. |
+| Deferred web startup | Call `builder.WithTestWebConfigurationDefaults().Build()` after the last `ConfigureWebHost` call. Each web callback can import the web environment again, even when it only sets the listener URL. The helper preserves higher-priority host inputs for the reload key alone. |
+| Direct Aspire test graph | Pass `TestHostDefaults.GenericArguments()` to `DistributedApplication.CreateBuilder`, or supply existing arguments to `GenericArguments(args)`. The [typed test factories](../../Aspire/ForgeTrust.AppSurface.Aspire.Testing/README.md#configuration-reload-in-typed-tests) apply the same rule themselves. |
+| Full or slim web host | Call `TestHostDefaults.CreateWebBuilder(options)` or `CreateSlimBuilder(options)`. Omit the options for a host without arguments. |
+| Wrapper that creates its own web builder | Pass `TestHostDefaults.WebOptions(options)` or `TestHostDefaults.WebArguments(args)` only to the builder. These methods make private copies and prepend a fallback when needed. Keep the original arguments for command dispatch. |
+| Repository-owned minimal API factory | Link [TestWebApplicationFactory.cs](../Shared/TestWebApplicationFactory.cs) in a test project that already references MVC Testing. Derive a configured factory with `WithWebHostBuilder` before creating a client. Leave caller-owned factories alone. |
+
+For one web host, set `Args = ["--hostBuilder:reloadConfigOnChange=true"]` on its `WebApplicationOptions`.
+For a test run, set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` on the test process.
+Explicit false works the same way. A host argument wins over the run choice. Web hosts also honor
+`ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE` when the .NET choice is absent. Generic hosts ignore
+that prefix. Manual refresh, in-memory changes and separately configured files retain their own behavior.
+Use the original application builder for an independent production control. Never set process-wide
+variables from an in-process test.
+
+[TestHostConfiguration](../Shared/TestHostConfiguration.cs) supplies the deferred fallback and prepares private
+argument arrays in the Testing and Aspire assemblies. Its provider lookups use framework normalization.
+Use the web mode only for web builders. Generic hosts, including Aspire graphs, use the .NET prefix alone.
+
+The internal [TestConfigurationReload.Resolve](../Shared/TestConfigurationReload.cs) rule takes normalized values in
+host, `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE`, `ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE` order.
+Pass null for an absent value and omit the web key for a generic host. For example,
+`Resolve("false", "true")` returns the host's explicit false. Empty or malformed text still wins its position
+and yields a null `Enabled`. Preserve that input for framework diagnostics.
+
+Only `Origin == Source.Default` allows a managed test adapter to supply false before the default JSON sources
+are created. Checking `Enabled == false` alone loses the distinction between a missing value and an explicit
+choice. Calling the rule never reads or changes the environment or installs a default. Keep the internal
+copies in Testing, [Aspire](../../Aspire/ForgeTrust.AppSurface.Aspire/README.md) and
+[Evidence.Coverage](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/README.md#test-reload-snapshots)
+inside their own assemblies. Each project selects its namespace at compile time.
 
 ## Run Git in repository fixtures
 

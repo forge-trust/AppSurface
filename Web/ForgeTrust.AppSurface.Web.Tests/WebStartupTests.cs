@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -14,6 +15,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -548,6 +550,75 @@ public class WebStartupTests
         using var host2 = builder2.Build();
     }
 
+    /// <summary>Checks the test fallback and invocation choice through the real web host.</summary>
+    [Fact]
+    public async Task CreateHostBuilder_UsesInvocationReloadChoiceOrTestDefault()
+    {
+        using var invocation = new ConfigurationManager();
+        invocation.AddEnvironmentVariables("ASPNETCORE_").AddEnvironmentVariables("DOTNET_");
+        var expectedReload = invocation.GetValue<bool>("hostBuilder:reloadConfigOnChange");
+        string[] args = ["--urls", "http://127.0.0.1:0", "--Fixture:Priority=argument"];
+        var originalArgs = args.ToArray();
+        var root = new TestWebModule();
+        var startup = (IAppSurfaceStartup)new TestWebStartup(root);
+        using var host = startup.CreateHostBuilder(new StartupContext(args, root)).Build();
+
+        await host.StartAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        try
+        {
+            AssertReloadOnChange(host, expectedReload);
+            Assert.Equal("argument", host.Services.GetRequiredService<IConfiguration>()["Fixture:Priority"]);
+            Assert.Equal(originalArgs, args);
+        }
+        finally
+        {
+            await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        }
+    }
+
+    /// <summary>Checks that repeated starts retain independent explicit reload choices and original arguments.</summary>
+    [Fact]
+    public async Task RepeatedStarts_PreserveIndependentExplicitReloadChoices()
+    {
+        var root = new TestWebModule();
+        var startup = new TestWebStartup(root);
+        string[] enabledArgs = ["--hostBuilder:reloadConfigOnChange=true", "--urls", "http://127.0.0.1:0"];
+        string[] disabledArgs = ["--hostBuilder:reloadConfigOnChange=false", "--urls", "http://127.0.0.1:0"];
+        var originalEnabledArgs = enabledArgs.ToArray();
+        var originalDisabledArgs = disabledArgs.ToArray();
+        var startupFactory = (IAppSurfaceStartup)startup;
+
+        using var enabledHost = startupFactory.CreateHostBuilder(new StartupContext(enabledArgs, root)).Build();
+        using var disabledHost = startupFactory.CreateHostBuilder(new StartupContext(disabledArgs, root)).Build();
+
+        try
+        {
+            await enabledHost.StartAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            await disabledHost.StartAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+            AssertReloadOnChange(enabledHost, true);
+            AssertReloadOnChange(disabledHost, false);
+            Assert.Equal(originalEnabledArgs, enabledArgs);
+            Assert.Equal(originalDisabledArgs, disabledArgs);
+        }
+        finally
+        {
+            await Task.WhenAll(enabledHost.StopAsync(), disabledHost.StopAsync()).WaitAsync(TimeSpan.FromSeconds(30));
+        }
+    }
+
+    private static void AssertReloadOnChange(IHost host, bool expected)
+    {
+        var configuration = Assert.IsAssignableFrom<IConfigurationRoot>(
+            host.Services.GetRequiredService<IConfiguration>());
+        var jsonProviders = configuration.Providers
+            .OfType<JsonConfigurationProvider>()
+            .ToArray();
+
+        Assert.Contains(jsonProviders, provider => string.Equals(provider.Source.Path, "appsettings.json", StringComparison.OrdinalIgnoreCase));
+        Assert.All(jsonProviders, provider => Assert.Equal(expected, provider.Source.ReloadOnChange));
+    }
+
     [Fact]
     public void ConfigureServices_AddsMultipleApplicationParts()
     {
@@ -595,7 +666,7 @@ public class WebStartupTests
         var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
 
         // Configure a dynamic port to avoid "address already in use" conflicts
-        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
+        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0")).WithTestWebConfigurationDefaults();
 
         // Using StartAsync triggers the actual WebHost initialization which calls InitializeWebApplication
         using var host = builder.Build();
@@ -843,7 +914,15 @@ public class WebStartupTests
         Assert.NotNull(host);
     }
 
-    private class TestWebStartup : WebStartup<TestWebModule>
+    /// <summary>Applies the test choice after ASP.NET registers its own deferred host sources.</summary>
+    private abstract class FixtureWebStartup<TModule> : WebStartup<TModule>
+        where TModule : IAppSurfaceWebModule, new()
+    {
+        protected override IHostBuilder ConfigureBuilderForAppType(StartupContext context, IHostBuilder builder) =>
+            base.ConfigureBuilderForAppType(context, builder).WithTestWebConfigurationDefaults();
+    }
+
+    private class TestWebStartup : FixtureWebStartup<TestWebModule>
     {
         private readonly TestWebModule _module;
 
@@ -855,7 +934,7 @@ public class WebStartupTests
         protected override TestWebModule CreateRootModule() => _module;
     }
 
-    private class TestWebStartupNoAppPart : WebStartup<TestWebModuleNoApplicationPart>
+    private class TestWebStartupNoAppPart : FixtureWebStartup<TestWebModuleNoApplicationPart>
     {
         private readonly TestWebModuleNoApplicationPart _module;
 
@@ -867,7 +946,7 @@ public class WebStartupTests
         protected override TestWebModuleNoApplicationPart CreateRootModule() => _module;
     }
 
-    private sealed class ModuleWebStartup<TModule> : WebStartup<TModule>
+    private sealed class ModuleWebStartup<TModule> : FixtureWebStartup<TModule>
         where TModule : IAppSurfaceWebModule, new()
     {
         private readonly TModule _module;
@@ -899,7 +978,7 @@ public class WebStartupTests
         {
             var context = new StartupContext([], root);
             var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
-            builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
+            builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0")).WithTestWebConfigurationDefaults();
 
             var host = builder.Build();
             await host.StartAsync();
@@ -1277,7 +1356,7 @@ public class WebStartupTests
         var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
 
         // Configure a dynamic port to avoid "address already in use" conflicts
-        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
+        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0")).WithTestWebConfigurationDefaults();
 
         using var host = builder.Build();
         await host.StartAsync();
@@ -1373,7 +1452,7 @@ public class WebStartupTests
 
     private class AnotherTestWebModuleInSameAssembly : TestWebModule;
 
-    private sealed class CapturingRunWebStartup : WebStartup<TestWebModule>
+    private sealed class CapturingRunWebStartup : FixtureWebStartup<TestWebModule>
     {
         private readonly TestWebModule _module;
         private readonly AppSurfaceWebDevelopmentPortResolution _resolution;
@@ -1405,7 +1484,7 @@ public class WebStartupTests
         }
     }
 
-    private sealed class StoppingWebStartup : WebStartup<StoppingWebModule>
+    private sealed class StoppingWebStartup : FixtureWebStartup<StoppingWebModule>
     {
         private readonly StoppingWebModule _module;
 
@@ -1417,7 +1496,7 @@ public class WebStartupTests
         protected override StoppingWebModule CreateRootModule() => _module;
     }
 
-    private sealed class HangingWebStartup : WebStartup<HangingWebModule>
+    private sealed class HangingWebStartup : FixtureWebStartup<HangingWebModule>
     {
         private readonly HangingWebModule _module;
 
@@ -1429,7 +1508,7 @@ public class WebStartupTests
         protected override HangingWebModule CreateRootModule() => _module;
     }
 
-    private sealed class HangingCancellationWebStartup : WebStartup<HangingCancellationWebModule>
+    private sealed class HangingCancellationWebStartup : FixtureWebStartup<HangingCancellationWebModule>
     {
         private readonly HangingCancellationWebModule _module;
 
@@ -1441,7 +1520,7 @@ public class WebStartupTests
         protected override HangingCancellationWebModule CreateRootModule() => _module;
     }
 
-    private sealed class DependencyTimeoutWebStartup : WebStartup<DependencyTimeoutRootModule>
+    private sealed class DependencyTimeoutWebStartup : FixtureWebStartup<DependencyTimeoutRootModule>
     {
         private readonly DependencyTimeoutRootModule _module;
 
@@ -1453,7 +1532,7 @@ public class WebStartupTests
         protected override DependencyTimeoutRootModule CreateRootModule() => _module;
     }
 
-    private sealed class CancelingWebStartup : WebStartup<CancelingWebModule>
+    private sealed class CancelingWebStartup : FixtureWebStartup<CancelingWebModule>
     {
         private readonly CancelingWebModule _module;
 
@@ -1465,7 +1544,7 @@ public class WebStartupTests
         protected override CancelingWebModule CreateRootModule() => _module;
     }
 
-    private sealed class FaultingWebStartup : WebStartup<FaultingWebModule>
+    private sealed class FaultingWebStartup : FixtureWebStartup<FaultingWebModule>
     {
         private readonly FaultingWebModule _module;
 

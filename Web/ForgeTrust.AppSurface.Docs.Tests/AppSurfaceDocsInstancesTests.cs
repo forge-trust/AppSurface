@@ -1586,7 +1586,7 @@ public sealed class AppSurfaceDocsInstancesTests
         Action<IServiceCollection>? configureServices,
         params (string Name, string DocsRootPath, string? RepositoryRoot, IReadOnlyDictionary<string, string> Options)[] instances)
     {
-        var builder = WebApplication.CreateBuilder(
+        var builder = TestHostDefaults.CreateWebBuilder(
             new WebApplicationOptions
             {
                 EnvironmentName = Environments.Development
@@ -1629,7 +1629,7 @@ public sealed class AppSurfaceDocsInstancesTests
 
     private static WebApplication BuildLegacyApp(Action<IServiceCollection>? configureServices = null)
     {
-        var builder = WebApplication.CreateBuilder(
+        var builder = TestHostDefaults.CreateWebBuilder(
             new WebApplicationOptions
             {
                 EnvironmentName = Environments.Development

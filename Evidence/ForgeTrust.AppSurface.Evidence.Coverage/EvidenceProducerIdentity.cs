@@ -493,7 +493,7 @@ internal static class EvidenceProducerIdentityBuilder
     /// <param name="value">String to inspect.</param>
     /// <param name="token">Optional cancellation token checked during long inputs.</param>
     /// <returns><see langword="true"/> when every surrogate belongs to a valid pair or is absent.</returns>
-    private static bool IsWellFormedUtf16(string value, CancellationToken token)
+    internal static bool IsWellFormedUtf16(string value, CancellationToken token)
     {
         for (var index = 0; index < value.Length; index++)
         {

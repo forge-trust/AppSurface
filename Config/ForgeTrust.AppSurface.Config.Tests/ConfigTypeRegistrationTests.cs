@@ -1,6 +1,7 @@
 using System.Reflection;
 using FakeItEasy;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -371,7 +372,7 @@ public sealed class ConfigTypeRegistrationTests
     public async Task InvalidFinalKeyPolicyStillFailsBeforeHostedServiceAfterRepeatedSelection()
     {
         var reachedHostedService = false;
-        using var host = Host.CreateDefaultBuilder().ConfigureServices(services =>
+        using var host = Host.CreateDefaultBuilder().WithTestConfigurationDefaults().ConfigureServices(services =>
         {
             services.AddAppSurfaceConfig<SelectedConfig>();
             services.AddAppSurfaceConfig<SelectedConfig>();

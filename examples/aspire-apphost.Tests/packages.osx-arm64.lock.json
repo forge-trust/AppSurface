@@ -783,6 +783,9 @@
       "forgetrust.appsurface.evidence.readiness": {
         "type": "Project"
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "Aspire.Hosting": {
         "type": "CentralTransitive",
         "requested": "[13.6.5, )",

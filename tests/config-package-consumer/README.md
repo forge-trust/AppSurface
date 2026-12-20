@@ -27,12 +27,38 @@ It generates a fresh .NET 10 console host outside the repository and copies
 [Program.cs](Program.cs), the
 [explicit registration helper](ExplicitRegistrationExample.cs),
 [worker-root wrappers](WorkerRootConfigs.cs), the
-[staged worker proof](WorkerStageProof.cs), and the
-[non-secret JSON fixture](appsettings.json). Separate NuGet package, HTTP, and
+[staged worker proof](WorkerStageProof.cs),
+[candidate inspection proof](EnvironmentCandidateInspectionProof.cs),
+[non-secret JSON fixture](appsettings.json), and the [host reload matrix](verify_host_reload.py).
+Separate NuGet package, HTTP, and
 CLI-home directories prevent an existing project reference or build cache from
 supplying an AppSurface assembly. The isolated consumer is restored and built from
 these packed packages; the verifier then executes the compiled helper in baseline
 and candidate modes.
+
+### Eager host configuration
+
+The consumer and its inspection hosts use the self-contained
+[`ConsumerHostConfiguration`](Program.cs) fixture. Each call creates a fresh
+configuration manager and inserts `hostBuilder:reloadConfigOnChange=false` as its
+first source before constructing the Generic Host. The framework then applies
+`DOTNET_` variables and the original command-line arguments above that source.
+An explicit host argument wins over the `DOTNET_` value, and either Boolean
+value is preserved. Generic hosts do not use the `ASPNETCORE_` prefix for this
+setting. Invalid Boolean values and malformed arguments retain the framework's
+exceptions. The fixture never changes the process environment.
+
+The inspection hosts normally receive no arguments. The proof also builds an
+inspection host with the consumer's original arguments to verify precedence and
+command-line handling through the same construction path. The
+[matrix](verify_host_reload.py) launches fresh processes for baseline and
+candidate modes, checks nonempty default JSON source lists and their actual
+`ReloadOnChange` flags, and compares candidate inspection results across cases.
+The verifier records the matrix in `evidence.json` and `host-reload.log`. To run
+it independently, use the generated consumer directory as the working directory
+and pass the path to its built `Consumer.dll` to `python3 verify_host_reload.py`.
+The generated consumer contains package references only and does not link to
+checkout test helpers.
 
 ### Pinned Web and worker selection
 

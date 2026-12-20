@@ -401,8 +401,7 @@ public sealed class EvidenceCoverageInventoryEdgeTests
             if (request.Arguments[0] == "sln") return new(0, $"Project(s)\n----------\n{projectPath}\n");
             if (request.Arguments[0] == "msbuild")
             {
-                const string capabilities = """{"Properties":{"TestingPlatformDotnetTestSupport":"false","TargetFramework":"net10.0"},"Items":{"PackageReference":[{"Identity":"coverlet.collector"}]}}""";
-                return new(0, capabilities, StandardOutput: capabilities);
+                return CoverageCapabilityFixture.Evaluate(request);
             }
             if (request.OutputFile is not null)
                 await File.WriteAllTextAsync(request.OutputFile, "fixture process output", cancellationToken);

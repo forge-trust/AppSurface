@@ -1,3 +1,4 @@
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
@@ -288,6 +289,7 @@ public sealed class ConfigDeclarationRegistryTests
     {
         var providerActivated = false;
         using var host = Host.CreateDefaultBuilder()
+            .WithTestConfigurationDefaults()
             .ConfigureServices(services =>
             {
                 if (typed)
@@ -313,6 +315,7 @@ public sealed class ConfigDeclarationRegistryTests
     public async Task StartupMarker_AcceptsManualOnlyDeclarationsWithoutModuleServices()
     {
         using var host = Host.CreateDefaultBuilder()
+            .WithTestConfigurationDefaults()
             .ConfigureServices(services => services.AddConfigAuditKey<string>("Manual.Option"))
             .Build();
 

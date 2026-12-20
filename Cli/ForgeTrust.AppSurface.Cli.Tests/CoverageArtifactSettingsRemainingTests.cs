@@ -130,7 +130,7 @@ public sealed class CoverageArtifactSettingsRemainingTests
             Project(temp.Path),
             "net10.0",
             Capability("inherited.runsettings"),
-            ["-p", "RunSettingsFilePath=", "--settings=selected.runsettings"]);
+            ["-p", "VSTestSetting=", "--settings=selected.runsettings"]);
 
         Assert.Equal("unknown", result.State);
         Assert.Equal("settings-overrides-conflict", result.Cause);

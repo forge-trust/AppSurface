@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Auth.AspNetCore;
 using ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -1127,7 +1128,7 @@ public sealed partial class AppSurfaceDevAuthEndpointTests
     [Fact]
     public void MapAppSurfaceDevAuth_WithEquivalentParameterNameReservedPathConflict_ThrowsSafeDiagnostic()
     {
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = Environments.Development,
         });
@@ -1145,7 +1146,7 @@ public sealed partial class AppSurfaceDevAuthEndpointTests
     [Fact]
     public void MapAppSurfaceDevAuth_WithReservedPathConflict_ThrowsSafeDiagnostic()
     {
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = Environments.Development,
         });
@@ -1163,7 +1164,7 @@ public sealed partial class AppSurfaceDevAuthEndpointTests
     [Fact]
     public void MapAppSurfaceDevAuth_WithReservedPathConflictWithoutLeadingSlash_ThrowsSafeDiagnostic()
     {
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = Environments.Development,
         });
@@ -1214,7 +1215,7 @@ public sealed partial class AppSurfaceDevAuthEndpointTests
         Action<IWebHostBuilder>? configureWebHost = null,
         Action<WebApplication>? configurePipeline = null)
     {
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = Environments.Development,
         });

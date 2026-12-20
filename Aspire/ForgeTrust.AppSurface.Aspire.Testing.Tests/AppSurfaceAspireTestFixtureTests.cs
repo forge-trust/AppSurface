@@ -4,6 +4,7 @@ using Aspire.Hosting.ApplicationModel;
 using FakeItEasy;
 using ForgeTrust.AppSurface.Aspire.Testing;
 using ForgeTrust.AppSurface.Evidence.Readiness;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Time.Testing;
@@ -375,7 +376,7 @@ public sealed partial class AppSurfaceAspireTestFixtureTests : IDisposable
     private static AppSurfaceAspireProfileTestingBuilder CreateBuilder() => new(
         DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(AppSurfaceAspireTestFixtureTests).Assembly.GetName().Name,
             ProjectDirectory = AppContext.BaseDirectory,
             DisableDashboard = true,
@@ -385,7 +386,7 @@ public sealed partial class AppSurfaceAspireTestFixtureTests : IDisposable
     private static DistributedApplication CreateApplication() =>
         DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(AppSurfaceAspireTestFixtureTests).Assembly.GetName().Name,
             ProjectDirectory = AppContext.BaseDirectory,
             DisableDashboard = true,

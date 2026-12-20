@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -146,7 +147,7 @@ public sealed class CanaryLabSettingsTests
         module.ConfigureHostBeforeServices(context, hostBuilder);
         module.ConfigureHostAfterServices(context, hostBuilder);
 
-        var builder = WebApplication.CreateBuilder(
+        var builder = TestHostDefaults.CreateWebBuilder(
             new WebApplicationOptions { EnvironmentName = Environments.Development });
         builder.WebHost.UseTestServer();
         builder.Configuration.AddInMemoryCollection(CreateValues());

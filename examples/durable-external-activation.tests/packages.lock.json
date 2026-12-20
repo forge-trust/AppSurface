@@ -511,6 +511,9 @@
           "OpenTelemetry.Extensions.Hosting": "[1.17.0, )"
         }
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "forgetrust.appsurface.workers": {
         "type": "Project",
         "dependencies": {

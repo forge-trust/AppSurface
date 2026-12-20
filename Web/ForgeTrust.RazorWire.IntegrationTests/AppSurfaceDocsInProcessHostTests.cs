@@ -1,6 +1,9 @@
 using System.Net;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Docs.ConsumerFixture;
 using ForgeTrust.AppSurface.Docs.Standalone;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -65,11 +68,60 @@ public sealed class AppSurfaceDocsInProcessHostTests
             ["--urls", "http://127.0.0.1:0"],
             environmentProvider);
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
 
         Assert.Same(
             environmentProvider,
             host.Services.GetRequiredService<IEnvironmentProvider>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConfigureHostBuilder_PreservesIndependentJsonReloadChoices(bool useConsumerFixture)
+    {
+        var repoRoot = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
+        var environmentProvider = new TestEnvironmentProvider(Environments.Development);
+
+        IHost BuildHost(bool? reload)
+        {
+            string[]? additionalArgs = reload is bool value
+                ? [$"--hostBuilder:reloadConfigOnChange={value.ToString().ToLowerInvariant()}"]
+                : null;
+            var args = AppSurfaceDocsInProcessHost.CreateHostArgs(
+                "http://127.0.0.1:0",
+                repoRoot,
+                additionalArgs);
+            var builder = useConsumerFixture
+                ? AppSurfaceDocsConsumerFixtureHost.CreateBuilder(args, environmentProvider)
+                : AppSurfaceDocsStandaloneHost.CreateBuilder(args, environmentProvider);
+
+            return AppSurfaceDocsInProcessHost.ConfigureHostBuilder(builder, repoRoot, "http://127.0.0.1:0").Build();
+        }
+
+        using var disabled = BuildHost(false);
+        using var enabled = BuildHost(true);
+        using var defaulted = BuildHost(null);
+        using var invocation = new ConfigurationManager();
+        invocation.AddEnvironmentVariables("ASPNETCORE_").AddEnvironmentVariables("DOTNET_");
+
+        AssertDefaultJsonReload(disabled, expected: false);
+        AssertDefaultJsonReload(enabled, expected: true);
+        AssertDefaultJsonReload(defaulted, expected: invocation.GetValue<bool>("hostBuilder:reloadConfigOnChange"));
+    }
+
+    private static void AssertDefaultJsonReload(IHost host, bool expected)
+    {
+        var configuration = Assert.IsAssignableFrom<IConfigurationRoot>(
+            host.Services.GetRequiredService<IConfiguration>());
+        var providers = configuration.Providers.OfType<JsonConfigurationProvider>()
+            .Where(provider => provider.Source.Path is "appsettings.json" or "appsettings.Development.json")
+            .ToArray();
+
+        Assert.Equal(2, providers.Length);
+        Assert.Contains(providers, provider => provider.Source.Path == "appsettings.json");
+        Assert.Contains(providers, provider => provider.Source.Path == "appsettings.Development.json");
+        Assert.All(providers, provider => Assert.Equal(expected, provider.Source.ReloadOnChange));
     }
 
     [Fact]

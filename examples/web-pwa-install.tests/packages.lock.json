@@ -365,6 +365,9 @@
           "Microsoft.Extensions.Logging.Console": "[10.0.14, )"
         }
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "forgetrust.appsurface.theming": {
         "type": "Project",
         "dependencies": {

@@ -273,10 +273,7 @@ public sealed class CoverageRunArgumentBindingTests
 
             if (request.Arguments.FirstOrDefault() == "msbuild")
             {
-                const string capability = """
-                    {"Properties":{"TestingPlatformDotnetTestSupport":"false","TargetFramework":"net10.0"},"Items":{"PackageReference":[{"Identity":"coverlet.collector"}]}}
-                    """;
-                return Task.FromResult(new CoverageRunProcessResult(0, capability, StandardOutput: capability));
+                return Task.FromResult(CoverageCapabilityFixture.Evaluate(request));
             }
 
             if (request.Arguments.FirstOrDefault() == "test")

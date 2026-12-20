@@ -15,7 +15,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     public void AddAppSurfaceKeycloak_WritesRealmImportAndReturnsSecretSafeWrapper()
     {
         using var directory = new TempDirectory();
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
 
         var (resource, keycloakPort) = AddWithAvailablePorts(builder, directory.Path, usePersistentDataVolume: true);
 
@@ -31,7 +31,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     public void AddAppSurfaceKeycloak_WhenPersistentVolumeDisabled_StillWritesRealmImport()
     {
         using var directory = new TempDirectory();
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
 
         var (resource, _) = AddWithAvailablePorts(builder, directory.Path, usePersistentDataVolume: false);
 
@@ -42,7 +42,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     public void AddAppSurfaceKeycloak_WhenExplicitAdministratorParametersAreProvided_UsesOnlyATypedSecretPassword()
     {
         using var directory = new TempDirectory();
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var username = builder.AddParameter("keycloak-admin-username", "admin", secret: false);
         var password = builder.AddParameter("keycloak-admin-password", "LOCAL_TEST_SECRET_SENTINEL", secret: true);
 
@@ -56,7 +56,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     public void AddAppSurfaceKeycloak_WhenExplicitAdministratorPasswordIsNotSecret_ThrowsInvalidOptions()
     {
         using var directory = new TempDirectory();
-        var nonSecretBuilder = DistributedApplication.CreateBuilder([]);
+        var nonSecretBuilder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var nonSecretUsername = nonSecretBuilder.AddParameter("keycloak-admin-username", "admin", secret: false);
         var nonSecretPassword = nonSecretBuilder.AddParameter("keycloak-admin-password", "not-secret", secret: false);
         var exception = Assert.Throws<AppSurfaceKeycloakException>(() =>
@@ -75,7 +75,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
         File.WriteAllText(Path.Join(source, "login", "theme.properties"), "parent=keycloak\n");
         File.WriteAllText(Path.Join(source, "login", "resources", "site.css"), "body { color: black; }");
         File.WriteAllText(Path.Join(source, "login", "resources", "dev-only.css"), "body { outline-color: black; }");
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var keycloakPort = GetAvailablePort();
         var webProofPort = GetAvailablePort();
         var image = AppSurfaceKeycloakImageReference.Parse($"quay.io/keycloak/keycloak:26.6@sha256:{new string('a', 64)}");
@@ -134,7 +134,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
         Directory.CreateDirectory(Path.Join(source, "login", "resources"));
         File.WriteAllText(Path.Join(source, "login", "theme.properties"), "parent=keycloak\n");
         File.WriteAllText(Path.Join(source, "login", "resources", "site.css"), "body { color: black; }");
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var keycloakPort = GetAvailablePort();
         var webProofPort = GetAvailablePort();
         var image = AppSurfaceKeycloakImageReference.Parse($"quay.io/keycloak/keycloak:26.6@sha256:{new string('b', 64)}");
@@ -178,7 +178,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     [Fact]
     public async Task Projection_ApplyToAddsAllowlistedEnvironmentVariablesToProjectResource()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var project = builder.AddProject(
             "web",
             GetCurrentTestProjectPath());
@@ -207,7 +207,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     public void AspireCompletionSpike_UsesTheDocumentedHealthyThenSuccessfulCompletionGraph()
     {
         using var directory = new TempDirectory();
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var (keycloak, _) = AddWithAvailablePorts(builder, directory.Path, usePersistentDataVolume: false);
         var gate = builder
             .AddProject("readiness-gate", GetCurrentTestProjectPath())
@@ -228,7 +228,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     public async Task AspireSecretBindingSpike_EmitsOnlyAParameterReferenceForItsDeclaredProject()
     {
         const string sentinel = "LOCAL_TEST_SECRET_SENTINEL";
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var secret = builder.AddParameter("seed-admin-secret", sentinel, secret: true);
         var seed = builder
             .AddProject("seed-worker", GetCurrentTestProjectPath())
@@ -255,7 +255,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     [Fact]
     public void ResourceConstructor_StoresWrapperValues()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var keycloak = builder.AddKeycloak("keycloak-wrapper", GetAvailablePort());
         var projection = new AppSurfaceKeycloakOptions().CreateConfigurationProjection();
         var readiness = new AppSurfaceKeycloakReadinessProbe(new AppSurfaceKeycloakOptions());
@@ -271,7 +271,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     [Fact]
     public void ResourceConstructor_WhenArgumentsInvalid_Throws()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var keycloak = builder.AddKeycloak("keycloak-wrapper", GetAvailablePort());
         var projection = new AppSurfaceKeycloakOptions().CreateConfigurationProjection();
         var readiness = new AppSurfaceKeycloakReadinessProbe(new AppSurfaceKeycloakOptions());

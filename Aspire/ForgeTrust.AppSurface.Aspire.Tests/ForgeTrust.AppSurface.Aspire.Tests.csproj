@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <DefineConstants>$(DefineConstants);ASPIRE_RELOAD_CONTRACT</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -26,6 +27,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../../tests/Shared/TestConfigurationReloadTests.cs" Link="TestConfigurationReloadTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

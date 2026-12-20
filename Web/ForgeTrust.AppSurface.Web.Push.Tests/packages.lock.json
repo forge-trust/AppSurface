@@ -134,6 +134,9 @@
           "CliWrap": "[3.10.1, )"
         }
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "forgetrust.appsurface.theming": {
         "type": "Project"
       },
