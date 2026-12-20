@@ -19,13 +19,27 @@ public sealed class EvidenceWorkerHandshakeFramingTests
         Assert.Equal(0, stream.Length);
     }
 
-    [Fact]
-    public async Task PinnedBrokerReceivesOneCanonicalControlLine()
+    [Theory]
+    [InlineData("stop")]
+    [InlineData("wait")]
+    [InlineData("exit")]
+    public async Task EachControlConnectionRequiresTheBrokerPinnedAtHandshake(string operation)
     {
-        using var stream = new MemoryStream();
-        await EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(stream, 123, 123, new { op = "wait" }, default);
+        const int broker = 123;
+        const int replacementPid = 456;
+        var request = new { op = operation };
+        using var original = new MemoryStream();
+        await EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(original, broker, broker, request, default);
+        Assert.Equal($"{{\"op\":\"{operation}\"}}\n", System.Text.Encoding.UTF8.GetString(original.ToArray()));
 
-        Assert.Equal("{\"op\":\"wait\"}\n"u8.ToArray(), stream.ToArray());
+        // N04: a previous exchange cannot authorize the peer on a new connection.
+        using var replacement = new MemoryStream();
+        var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(replacement, broker, replacementPid, request, default));
+        Assert.Equal("ASEVD402", failure.Code);
+        Assert.Equal(0, replacement.Length);
+        Assert.DoesNotContain(replacementPid.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -61,20 +75,34 @@ public sealed class EvidenceWorkerHandshakeFramingTests
             Assert.Equal("ASEVD402", (await Assert.ThrowsAsync<EvidenceAdmissionException>(() => reader.ReadAsync(default))).Code);
     }
 
-    [Fact]
-    public async Task TwoPhasesWrittenTogetherAreConsumedAsSeparateFrames()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BufferedAdmissionFrameStillRequiresTheOriginalPeer(bool originalPeerRemains)
     {
         using var reader = new CountingReadStream(
             "{\"ok\":true,\"phase\":\"pre-admission\",\"remaining_job_ms\":2500}\n{\"ok\":true,\"phase\":\"admission-start\"}\n"u8.ToArray());
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var frameReader = new EvidenceLinuxWorkerHandshakeFrameReader(reader, () => true);
+        var peerMatches = true;
+        var frameReader = new EvidenceLinuxWorkerHandshakeFrameReader(reader, () => peerMatches);
 
         var preparation = await frameReader.ReadAsync(deadline.Token);
         Assert.Equal(TimeSpan.FromMilliseconds(2500),
             EvidenceLinuxWorkerSupervisor.ParseWorkerPreparationAllowance(preparation));
 
-        var admission = await frameReader.ReadAsync(deadline.Token);
-        EvidenceLinuxWorkerSupervisor.ValidateWorkerAdmissionStart(admission);
+        Assert.Equal(reader.Length, reader.Position);
+        peerMatches = originalPeerRemains;
+        if (originalPeerRemains)
+        {
+            var admission = await frameReader.ReadAsync(deadline.Token);
+            EvidenceLinuxWorkerSupervisor.ValidateWorkerAdmissionStart(admission);
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+                frameReader.ReadAsync(deadline.Token));
+            Assert.Equal("ASEVD402", failure.Code);
+        }
         Assert.Equal(1, reader.ReadCount);
     }
 

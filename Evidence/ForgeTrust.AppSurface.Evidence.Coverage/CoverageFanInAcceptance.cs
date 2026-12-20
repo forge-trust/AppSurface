@@ -9,10 +9,10 @@ internal static partial class CoverageFanInEngine
     private static Dictionary<string, byte[]> Compose(CoverageFanInEngineRequest r, CoverageFanInIO io,
         IReadOnlyList<CoverageFanInBundle> bundles)
     {
-        var inputs = bundles.Select(x => (x.Document, x.Manifest.GetProperty("sourceRoot").GetString()!)).ToArray();
-        var composed = CoverageFanInComposer.Compose(inputs);
-        var primary = new XDocument(bundles[0].Document);
-        CoverageFanInComposer.NormalizePaths(primary, inputs[0].Item2);
+        var inputs = bundles.Select(bundle => bundle.CompositionInput).ToArray();
+        var composed = CoverageFanInComposer.Compose(CoverageAsyncPairing.Project(inputs));
+        var primary = new XDocument(inputs[0].Document);
+        CoverageFanInComposer.NormalizePaths(primary, inputs[0].SourceRoot);
         CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primary);
         var coverage = io.EncodeXml(composed); var primaryBytes = io.EncodeXml(primary);
         return new(StringComparer.Ordinal)
@@ -25,19 +25,21 @@ internal static partial class CoverageFanInEngine
                 policyDigest = r.Expected.Digest,
                 source = r.Expected.Source,
                 run = r.Expected.Run,
-                inputs = bundles.Select(x => new { producerId = x.Manifest.GetProperty("producerId").GetString(), manifestSha256 = x.ManifestHash }).ToArray(),
+                inputs = bundles.Select(x => new { producerId = x.Manifest.ProducerId, manifestSha256 = x.ManifestHash }).ToArray(),
                 coverageSha256 = CoverageFanInIO.Hash(coverage),
                 primarySha256 = CoverageFanInIO.Hash(primaryBytes)
             })
         };
     }
 
-    private static (byte[] Coverage, byte[] Primary, XDocument Document, XDocument PrimaryDocument, JsonElement Receipt)
+    /// <summary>Loads verified composition reports and the digest of the exact retained receipt used to validate them.</summary>
+    private static (byte[] Coverage, byte[] Primary, XDocument Document, XDocument PrimaryDocument, string ReceiptSha256)
         ReadComposition(CoverageFanInEngineRequest r, CoverageFanInIO io, IReadOnlyList<CoverageFanInBundle> bundles)
     {
         var directory = r.ComposedOutputDirectory!;
         VerifyGeneration(r, io, directory, "composition", [CoverageName, PrimaryName, ReceiptName]);
-        var receipt = Parse(io.Read(Path.Join(directory, ReceiptName)));
+        var receiptBytes = io.Read(Path.Join(directory, ReceiptName));
+        var receipt = Parse(receiptBytes);
         ExactProperties(receipt, ["schemaVersion", "policyDigest", "source", "run", "inputs", "coverageSha256", "primarySha256"]);
         var coverage = io.Read(Path.Join(directory, CoverageName), xml: true);
         var primary = io.Read(Path.Join(directory, PrimaryName), xml: true);
@@ -50,12 +52,12 @@ internal static partial class CoverageFanInEngine
         if (inputList.Length != bundles.Count) throw new InvalidDataException("Composition capture inventory differs.");
         for (var i = 0; i < bundles.Count; i++)
             if (inputList[i].GetProperty("manifestSha256").GetString() != bundles[i].ManifestHash
-                || inputList[i].GetProperty("producerId").GetString() != bundles[i].Manifest.GetProperty("producerId").GetString())
+                || inputList[i].GetProperty("producerId").GetString() != bundles[i].Manifest.ProducerId)
                 throw new InvalidDataException("Composition capture identity differs.");
         var document = io.Xml(coverage); var primaryDocument = io.Xml(primary);
-        CoverageFanInIndependentVerifier.VerifyComposition(bundles.Select(x =>
-            (x.Document, x.Manifest.GetProperty("sourceRoot").GetString()!)).ToArray(), document, primaryDocument);
-        return (coverage, primary, document, primaryDocument, receipt);
+        var inputs = bundles.Select(bundle => bundle.CompositionInput).ToArray();
+        CoverageFanInIndependentVerifier.VerifyComposition(inputs, document, primaryDocument);
+        return (coverage, primary, document, primaryDocument, CoverageFanInIO.Hash(receiptBytes));
     }
 
     private sealed record AcceptanceCandidate(Dictionary<string, byte[]> Files, bool Passed,
@@ -114,7 +116,7 @@ internal static partial class CoverageFanInEngine
                 source = r.Expected.Source,
                 run = r.Expected.Run,
                 evaluationIntent = r.HistoricalReplay ? "historicalReplay" : "currentTrustedRun",
-                compositionReceiptSha256 = CoverageFanInIO.Hash(io.Read(Path.Join(r.ComposedOutputDirectory!, ReceiptName))),
+                compositionReceiptSha256 = composed.ReceiptSha256,
                 inputs = bundles.Select(x => x.ManifestHash).ToArray(),
                 patchOutcome = PatchOutcome(r),
                 primaryGateSha256 = CoverageFanInIO.Hash(primaryGate),
@@ -202,7 +204,7 @@ internal static partial class CoverageFanInEngine
             || acceptance.GetProperty("policyDigest").GetString() != r.Expected.Digest
             || !Same(acceptance.GetProperty("source"), r.Expected.Source) || !Same(acceptance.GetProperty("run"), r.Expected.Run)
             || acceptance.GetProperty("evaluationIntent").GetString() != (r.HistoricalReplay ? "historicalReplay" : "currentTrustedRun")
-            || acceptance.GetProperty("compositionReceiptSha256").GetString() != CoverageFanInIO.Hash(io.Read(Path.Join(r.ComposedOutputDirectory!, ReceiptName)))
+            || acceptance.GetProperty("compositionReceiptSha256").GetString() != composed.ReceiptSha256
             || acceptance.GetProperty("primaryGateSha256").GetString() != CoverageFanInIO.Hash(primaryBytes)
             || acceptance.GetProperty("patchOutcome").GetString() != PatchOutcome(r)
             || !acceptance.GetProperty("inputs").EnumerateArray().Select(x => x.GetString()).SequenceEqual(bundles.Select(x => x.ManifestHash)))

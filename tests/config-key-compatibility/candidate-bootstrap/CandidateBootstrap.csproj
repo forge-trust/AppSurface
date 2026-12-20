@@ -6,16 +6,19 @@
     <Nullable>enable</Nullable>
     <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <_UseConfigCompatibilityPackages Condition="'$(AppSurfaceCorePackageVersion)' != '' or '$(AppSurfaceConfigPackageVersion)' != '' or
+                                                '$(AppSurfaceLocalSecretsPackageVersion)' != '' or '$(AppSurfaceGooglePackageVersion)' != ''">true</_UseConfigCompatibilityPackages>
     <AppSurfaceCorePackageVersion Condition="'$(AppSurfaceCorePackageVersion)' == ''">0.2.0-candidate</AppSurfaceCorePackageVersion>
     <AppSurfaceConfigPackageVersion Condition="'$(AppSurfaceConfigPackageVersion)' == ''">0.2.0-candidate</AppSurfaceConfigPackageVersion>
     <AppSurfaceLocalSecretsPackageVersion Condition="'$(AppSurfaceLocalSecretsPackageVersion)' == ''">0.2.0-candidate</AppSurfaceLocalSecretsPackageVersion>
     <AppSurfaceGooglePackageVersion Condition="'$(AppSurfaceGooglePackageVersion)' == ''">0.2.0-candidate</AppSurfaceGooglePackageVersion>
   </PropertyGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(_UseConfigCompatibilityPackages)' == 'true'">
     <PackageReference Include="ForgeTrust.AppSurface.Core" Version="$(AppSurfaceCorePackageVersion)" />
     <PackageReference Include="ForgeTrust.AppSurface.Config" Version="$(AppSurfaceConfigPackageVersion)" />
     <PackageReference Include="ForgeTrust.AppSurface.Config.LocalSecrets" Version="$(AppSurfaceLocalSecretsPackageVersion)" />
     <PackageReference Include="ForgeTrust.AppSurface.Config.GoogleSecretManager" Version="$(AppSurfaceGooglePackageVersion)" />
   </ItemGroup>
+  <Import Project="../ConfigCompatibilitySourceReferences.targets" Condition="'$(_UseConfigCompatibilityPackages)' != 'true'" />
 </Project>

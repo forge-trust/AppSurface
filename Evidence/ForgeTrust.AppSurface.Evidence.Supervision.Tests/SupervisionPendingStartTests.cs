@@ -127,6 +127,8 @@ public sealed class SupervisionPendingStartTests
         var owner = Create();
         using var cancellation = new CancellationTokenSource();
         var actualStart = ReplyBarrier();
+        var restopEntered = Barrier();
+        var releaseRestop = Barrier();
         var start = owner.StartAsync(token =>
         {
             Assert.Equal(cancellation.Token, token);
@@ -134,29 +136,50 @@ public sealed class SupervisionPendingStartTests
         }, cancellation.Token);
         cancellation.Cancel();
         var calls = 0;
-        var stop = owner.StopAsync(_ => { calls++; return Task.CompletedTask; }, default);
+        var stop = owner.StopAsync(_ =>
+        {
+            if (++calls == 1) return Task.CompletedTask;
+            restopEntered.TrySetResult();
+            return releaseRestop.Task;
+        }, default);
         try
         {
             Assert.False(start.IsCompleted);
             Assert.False(stop.IsCompleted);
-            Assert.True(owner.Snapshot.StartReserved);
-            Assert.False(owner.Snapshot.StartJoined);
+            var reserved = owner.Snapshot;
+            Assert.True(reserved.StartReserved);
+            Assert.False(reserved.StartJoined);
             Assert.Equal(1, calls);
             actualStart.TrySetResult(Job);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start.WaitAsync(Guard));
+
+            // N10: the late reply must not publish a running worker or count a pending stop as joined.
+            await restopEntered.Task.WaitAsync(Guard);
+            Assert.Equal(2, calls);
+            Assert.False(stop.IsCompleted);
+            var pending = owner.Snapshot;
+            Assert.True(pending.StartJoined);
+            Assert.False(pending.Started);
+            Assert.False(pending.StopJoined);
+            Assert.False(pending.ReservedStartAndStopJoined);
+            releaseRestop.SetResult();
             var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => stop.WaitAsync(Guard));
             AssertSanitized(failure);
             Assert.Equal(2, calls);
-            Assert.Equal(SupervisionPendingStartFailure.StartCancelled, owner.Snapshot.FirstFailure);
-            Assert.True(owner.Snapshot.StartReserved);
-            Assert.True(owner.Snapshot.StartJoined);
-            Assert.True(owner.Snapshot.StopJoined);
-            Assert.True(owner.Snapshot.ReservedStartAndStopJoined);
-            Assert.False(owner.Snapshot.IsSettled);
+            var joined = owner.Snapshot;
+            Assert.Equal(SupervisionPendingStartFailure.StartCancelled, joined.FirstFailure);
+            Assert.True(joined.StartReserved);
+            Assert.True(joined.StartJoined);
+            Assert.True(joined.StopJoined);
+            Assert.True(joined.ReservedStartAndStopJoined);
+            Assert.True(LinuxWorkerProcess.HasJoinedWorkerProcedures(joined, calls, containmentUnavailable: false));
+            Assert.False(joined.Started);
+            Assert.False(joined.IsSettled);
         }
         finally
         {
             actualStart.TrySetResult(Job);
+            releaseRestop.TrySetResult();
             await JoinAfterFailureAsync(start);
             await JoinAfterFailureAsync(stop);
         }

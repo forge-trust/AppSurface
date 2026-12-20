@@ -21,6 +21,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from workflow_test_support import workflow_step_script
+
 
 ROOT = Path(__file__).resolve().parents[2]
 RESOLVER = ROOT / ".github/scripts/resolve-tailwind-release-artifacts.sh"
@@ -30,18 +32,6 @@ PUBLISHERS = [
     ROOT / ".github/workflows/nuget-stable-publish.yml",
 ]
 RIDS = ["linux-x64", "linux-arm64", "osx-x64", "osx-arm64", "win-x64"]
-
-
-def workflow_step_script(source: str, name: str) -> str:
-    start = source.index(f"      - name: {name}\n")
-    end = source.find("\n      - name:", start + 1)
-    step = source[start : end if end >= 0 else len(source)]
-    body = step.split("        run: |\n", 1)[1]
-    return "\n".join(
-        line[10:] if line.startswith("          ") else ""
-        for line in body.splitlines()
-        if not line or line.startswith("          ")
-    )
 
 
 FAKE_GH = r'''#!/usr/bin/env python3
@@ -495,21 +485,7 @@ class WorkflowTransportTests(unittest.TestCase):
                 self.assertIn("linux-x64", output.read_text())
 
     def test_native_workflow_preflight_validates_runner_map_and_manual_rehearsal_scope(self) -> None:
-        workflow = NATIVE.read_text()
-        marker = "      - name: Validate configured native runner map\n"
-        self.assertIn(marker, workflow, "runner-map preflight step must exist")
-        step_start = workflow.index(marker) + len(marker)
-        step_end = workflow.find("\n      - name:", step_start)
-        body = workflow[step_start:step_end if step_end >= 0 else len(workflow)]
-        run_marker = "        run: |\n"
-        self.assertIn(run_marker, body, "preflight must contain an executable shell check")
-        run_start = body.index(run_marker) + len(run_marker)
-        script_lines = []
-        for line in body[run_start:].splitlines():
-            if line and not line.startswith("          "):
-                break
-            script_lines.append(line[10:] if line.startswith("          ") else "")
-        script = "\n".join(script_lines)
+        script = workflow_step_script(NATIVE.read_text(), "Validate configured native runner map")
         valid_map = {rid: ["self-hosted", rid] for rid in RIDS}
         for config, event, ref, repository, should_pass in [
             (json.dumps(valid_map), "push", "refs/heads/main", "forge-trust/AppSurface", True),
@@ -717,16 +693,7 @@ class WorkflowTransportTests(unittest.TestCase):
     def test_producer_binding_step_uses_recovered_or_uploaded_id_and_emits_typed_outputs(self) -> None:
         for publisher in PUBLISHERS:
             source = publisher.read_text()
-            binding_start = source.index("- name: Re-emit frozen producer binding")
-            binding_end = source.index("\n      - name:", binding_start)
-            step = source[binding_start:binding_end]
-            run_marker = "        run: |\n"
-            self.assertIn(run_marker, step)
-            script = "\n".join(
-                line[10:] if line.startswith("          ") else ""
-                for line in step.split(run_marker, 1)[1].splitlines()
-                if not line or line.startswith("          ")
-            )
+            script = workflow_step_script(source, "Re-emit frozen producer binding")
             for recovered in (True, False):
                 with self.subTest(publisher=publisher.name, recovered=recovered):
                     fixture = self.root / f"binding-{publisher.stem}-{recovered}"
@@ -843,13 +810,7 @@ class WorkflowTransportTests(unittest.TestCase):
                 start = source.index(step_marker)
                 end = source.find("\n      - name:", start + len(step_marker))
                 step = source[start:end if end >= 0 else len(source)]
-                run_marker = "        run: |\n"
-                self.assertIn(run_marker, step)
-                script = "\n".join(
-                    line[10:] if line.startswith("          ") else ""
-                    for line in step.split(run_marker, 1)[1].splitlines()
-                    if not line or line.startswith("          ")
-                )
+                script = workflow_step_script(source, "Select original producer and aggregate binding")
                 self.assertIn("RECOVERED_START_ID: ${{ steps.start-recovery.outputs.publication_artifact_id }}", step)
                 self.assertNotIn("${{ steps.start-recovery.outputs.publication_artifact_id }}", script)
                 output = self.root / f"{publisher.stem}-candidate.out"

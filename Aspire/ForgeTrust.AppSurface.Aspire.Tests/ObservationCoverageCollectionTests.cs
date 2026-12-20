@@ -121,9 +121,11 @@ public sealed class ObservationCoverageCollectionTests
             {
                 await producer.CollectAsync(CancellationToken.None);
                 var imported = TestPathUtils.PathUnder(fixture.Root, "imported");
-                var selected = new Dictionary<string, string?>(fixture.Run);
-                if (evidenceAttempt is { } attempt)
-                    selected["GITHUB_RUN_ATTEMPT"] = attempt.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var selected = new SolutionCoverageRun(
+                    fixture.Run["GITHUB_REPOSITORY"]!,
+                    fixture.Run["GITHUB_RUN_ID"]!,
+                    evidenceAttempt?.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        ?? fixture.Run["GITHUB_RUN_ATTEMPT"]!);
                 await SolutionCoverageHandoff.ImportAsync(output, imported, fixture.Identity, selected, CancellationToken.None);
                 var replayPath = TestPathUtils.PathUnder(imported, "observation-coverage-supplement", "None",
                     ObservationCoverageSupplement.ReceiptFileName);

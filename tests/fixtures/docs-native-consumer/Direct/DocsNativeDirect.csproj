@@ -13,4 +13,6 @@
     <None Include="../Shared/fixture.py" Link="fixture.py"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+  <Import Project="../../DocsPathPolicyReferences.targets"
+          Condition="'$(AppSurfacePackageVersion)' == '' and '$(CustomAfterMicrosoftCommonTargets)' == ''" />
 </Project>

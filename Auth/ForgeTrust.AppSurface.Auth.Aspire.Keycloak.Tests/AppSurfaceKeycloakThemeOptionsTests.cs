@@ -44,6 +44,19 @@ public sealed class AppSurfaceKeycloakThemeOptionsTests
     }
 
     [Theory]
+    [InlineData("")]
+    [InlineData(":26.6")]
+    public void RepositoryDigest_PreservesTheRegistryPortAndIgnoresTheTag(string tag)
+    {
+        var digest = new string('a', 64);
+        const string repository = "localhost:5000/keycloak/keycloak";
+
+        var identity = AppSurfaceKeycloakImageReference.ParseRepositoryDigest($"{repository}{tag}@sha256:{digest}");
+
+        Assert.Equal($"{repository}@sha256:{digest}", identity);
+    }
+
+    [Theory]
     [InlineData("quay..io/keycloak/keycloak:26.6@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
     [InlineData("quay.io:0/keycloak/keycloak:26.6@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
     [InlineData("quay.io:65536/keycloak/keycloak:26.6@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
@@ -69,6 +82,140 @@ public sealed class AppSurfaceKeycloakThemeOptionsTests
         var exception = Assert.Throws<AppSurfaceKeycloakException>(() => theme.CreateRegistration(directory.Path));
 
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, exception.Code);
+    }
+
+    [Fact]
+    public void RegistrationKeepsItsThemeEvidenceAfterTheSourceChanges()
+    {
+        using var directory = new TempDirectory();
+        var source = CreateTheme(directory.Path, "application");
+        var options = new AppSurfaceKeycloakOptions { LoginTheme = CreateOptions(source) };
+        var registration = options.CreateRegistrationSnapshot();
+        var theme = Assert.IsType<AppSurfaceKeycloakThemeRegistrationState>(registration.Theme);
+
+        File.Delete(TestPathUtils.PathUnder(source, "login", "theme.properties"));
+
+        Assert.Throws<AppSurfaceKeycloakException>(() => options.Validate());
+        Assert.Equal("login/theme.properties", Assert.Single(theme.Manifest.Files).RelativePath);
+        Assert.Equal(registration.Desired.Authority.AbsoluteUri, registration.Projection.Authority);
+    }
+
+    [Fact]
+    public void CreateRegistrationSnapshot_ExplicitArm64AndMatchingPinnedImage_ValidatesTheme()
+    {
+        using var directory = new TempDirectory();
+        var digest = new string('a', 64);
+        var source = CreateTheme(directory.Path, "application");
+        var theme = CreateOptions(source);
+        theme.Platform = "linux/arm64";
+        var execution = new AppSurfaceKeycloakSupervisedOptions
+        {
+            KeycloakImage = $"quay.io/keycloak/keycloak@sha256:{digest}",
+        };
+        var options = new AppSurfaceKeycloakOptions
+        {
+            LoginTheme = theme,
+            SupervisedExecution = execution,
+        };
+
+        options.Validate();
+        var snapshot = options.CreateRegistrationSnapshot();
+        var registration = Assert.IsType<AppSurfaceKeycloakThemeRegistrationState>(snapshot.Theme);
+        var capturedExecution = Assert.IsType<AppSurfaceKeycloakSupervisedOptions>(snapshot.Options.SupervisedExecution);
+
+        Assert.NotSame(execution, capturedExecution);
+        Assert.Equal(execution.KeycloakImage, capturedExecution.KeycloakImage);
+        Assert.True(Path.IsPathFullyQualified(registration.SourceDirectory));
+        Assert.Equal("linux/arm64", registration.Registration.Platform);
+        Assert.Equal(theme.BaseImage.Value, registration.Registration.BaseImage);
+        Assert.Equal(registration.Manifest.ThemeName, registration.Registration.Name);
+        Assert.Equal(registration.Manifest.Digest, registration.Registration.ManifestDigest);
+        Assert.Equal(["login/theme.properties"], registration.Manifest.Files.Select(file => file.RelativePath).ToArray());
+    }
+
+    [Fact]
+    public void Validate_SupervisedThemeRequiresExplicitArm64Platform()
+    {
+        using var directory = new TempDirectory();
+        var source = CreateTheme(directory.Path, "application");
+        var options = new AppSurfaceKeycloakOptions
+        {
+            LoginTheme = CreateOptions(source),
+            SupervisedExecution = new AppSurfaceKeycloakSupervisedOptions
+            {
+                KeycloakImage = $"quay.io/keycloak/keycloak@sha256:{new string('a', 64)}",
+            },
+        };
+
+        var exception = Assert.Throws<AppSurfaceKeycloakException>(() => options.Validate());
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, exception.Code);
+        Assert.Contains(nameof(AppSurfaceKeycloakThemeOptions.Platform), exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateRegistrationSnapshot_WhenSupervisedThemePinDoesNotMatch_ThrowsConfigurationDiagnostic()
+    {
+        using var directory = new TempDirectory();
+        var source = CreateTheme(directory.Path, "application");
+        var theme = CreateOptions(source);
+        theme.Platform = "linux/arm64";
+        var options = new AppSurfaceKeycloakOptions
+        {
+            LoginTheme = theme,
+            SupervisedExecution = new AppSurfaceKeycloakSupervisedOptions
+            {
+                KeycloakImage = $"quay.io/keycloak/keycloak@sha256:{new string('b', 64)}",
+            },
+        };
+
+        var exception = Assert.Throws<AppSurfaceKeycloakException>(() => options.CreateRegistrationSnapshot());
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, exception.Code);
+        Assert.Contains("must match the supervised Keycloak image", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateRegistrationSnapshot_WithoutSupervisedProfile_UsesLegacyThemePlatform()
+    {
+        using var directory = new TempDirectory();
+        var source = CreateTheme(directory.Path, "application");
+        var theme = CreateOptions(source);
+        theme.Platform = "linux/arm64";
+        var options = new AppSurfaceKeycloakOptions { LoginTheme = theme };
+
+        var exception = Assert.Throws<AppSurfaceKeycloakException>(() => options.CreateRegistrationSnapshot());
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, exception.Code);
+        Assert.Contains("only linux/amd64", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateRegistrationSnapshot_WhenSupervisedThemeSourceIsASymbolicLink_RejectsSource()
+    {
+        using var directory = new TempDirectory();
+        var source = CreateTheme(directory.Path, "source");
+        var symbolicLink = TestPathUtils.PathUnder(directory.Path, "linked-source");
+        if (!TryCreateDirectorySymbolicLink(symbolicLink, source))
+        {
+            return;
+        }
+
+        var theme = CreateOptions(symbolicLink);
+        theme.Platform = "linux/arm64";
+        var options = new AppSurfaceKeycloakOptions
+        {
+            LoginTheme = theme,
+            SupervisedExecution = new AppSurfaceKeycloakSupervisedOptions
+            {
+                KeycloakImage = $"quay.io/keycloak/keycloak@sha256:{new string('a', 64)}",
+            },
+        };
+
+        var exception = Assert.Throws<AppSurfaceKeycloakException>(() => options.CreateRegistrationSnapshot());
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.ThemeSourceInvalid, exception.Code);
+        Assert.Contains("symbolic link", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -119,7 +266,7 @@ public sealed class AppSurfaceKeycloakThemeOptionsTests
     {
         using var directory = new TempDirectory();
         var source = CreateTheme(directory.Path, "source");
-        var symbolicLink = Path.Join(directory.Path, "linked-source");
+        var symbolicLink = TestPathUtils.PathUnder(directory.Path, "linked-source");
         if (!TryCreateDirectorySymbolicLink(symbolicLink, source))
         {
             return;
@@ -411,6 +558,8 @@ public sealed class AppSurfaceKeycloakThemeOptionsTests
         Assert.Equal(Path.GetFullPath(destination), result);
         var containerfile = File.ReadAllText(Path.Join(destination, "Containerfile"));
         Assert.Contains(contract.Registration.BaseImage, containerfile, StringComparison.Ordinal);
+        Assert.Contains("COPY --chown=keycloak:keycloak themes/application/ /opt/keycloak/themes/application/",
+            containerfile, StringComparison.Ordinal);
         Assert.Contains(contract.Manifest.Digest, containerfile, StringComparison.Ordinal);
         Assert.Contains(contract.Digest, containerfile, StringComparison.Ordinal);
         Assert.Matches("^[a-f0-9]{64}$", contract.Digest);

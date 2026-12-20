@@ -527,9 +527,12 @@ public sealed class NativeEvidenceProgramTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CollectCoverage_ForwardsTheInstalledCliAndOptionalObservationDirectory(bool includeObservation)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task CollectCoverage_ForwardsTheInstalledCliNativeSelectionAndOptionalObservationDirectoryWithoutClosingAcceptance(
+        bool includeKeycloak, bool includeObservation)
     {
         using var fixture = new NativeCaptureFixture();
         var output = TestPathUtils.PathUnder(fixture.Root, "collection");
@@ -537,6 +540,7 @@ public sealed class NativeEvidenceProgramTests
         var observation = includeObservation ? TestPathUtils.PathUnder(fixture.Root, "observation") : null;
         var args = new List<string> { "collect-coverage", "--repository", fixture.Repository,
             "--dotnet", host, "--coverage-cli", host, "--output", output, "--evidence-attempt", "2" };
+        if (includeKeycloak) args.AddRange(["--include-keycloak-native", "true"]);
         if (observation is not null)
         {
             Directory.CreateDirectory(observation);
@@ -553,6 +557,7 @@ public sealed class NativeEvidenceProgramTests
         Assert.Equal(0, result);
         Assert.NotNull(observed);
         Assert.Equal(host, observed.CoverageCliPath);
+        Assert.Equal(includeKeycloak, observed.IncludeKeycloakNativeCoverage);
         Assert.Equal(2, observed.EvidenceAttempt);
         Assert.Equal(observation, observed.ObservationCoverageDirectory);
         Assert.False(Directory.Exists(output));
@@ -600,6 +605,7 @@ public sealed class NativeEvidenceProgramTests
     [InlineData("missing-repository")]
     [InlineData("missing-host")]
     [InlineData("missing-output")]
+    [InlineData("invalid-keycloak-selection")]
     public async Task CollectCoverage_RejectsInvalidOptionsBeforeDispatch(string failure)
     {
         using var fixture = new NativeCaptureFixture();
@@ -609,6 +615,7 @@ public sealed class NativeEvidenceProgramTests
         if (failure != "missing-host") args.AddRange(["--dotnet", TestDotnetHost.Resolve()]);
         if (failure != "missing-output") args.AddRange(["--output", output]);
         if (failure == "unsupported-option") args.AddRange(["--diff-file", "local.patch"]);
+        if (failure == "invalid-keycloak-selection") args.AddRange(["--include-keycloak-native", "false"]);
         if (failure == "zero-attempt") args.AddRange(["--evidence-attempt", "0"]);
         if (failure == "signed-attempt") args.AddRange(["--evidence-attempt", "+1"]);
         if (failure == "text-attempt") args.AddRange(["--evidence-attempt", "latest"]);
