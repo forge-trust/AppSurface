@@ -203,7 +203,8 @@ public sealed class EvidenceRunTestProducerTests
     [Theory]
     [InlineData("RunSettingsFilePath")]
     [InlineData("VSTestSetting")]
-    public async Task SettingsFile_ShouldRefuseBeforeRestoreWithoutDisclosingItsPath(string property)
+    [InlineData("VSTestCLIRunSettings")]
+    public async Task Settings_ShouldRefuseBeforeRestoreWithoutDisclosingItsValue(string property)
     {
         using var fixture = Fixture.Create();
         var evaluation = JsonSerializer.Serialize(new
@@ -224,8 +225,9 @@ public sealed class EvidenceRunTestProducerTests
         var receipt = TestPathUtils.PathUnder(fixture.Output, "artifacts", ProducerId, TestEvidenceProducer.ReceiptRelativePath);
         Assert.True(TestEvidenceRunSupport.TryReadReceipt(receipt, out var rows));
         Assert.Equal("RunSettingsUnsupported", Assert.Single(rows).Reason);
+        Assert.Contains($"detail: {property} is set", fixture.Console.ReadErrorString(), StringComparison.Ordinal);
         Assert.Equal(EvidenceClaimKind.None, (await fixture.VerifyAsync()).ClaimKind);
-        fixture.AssertNoHiddenName(exception.Message + fixture.Console.ReadErrorString() + fixture.Console.ReadOutputString());
+        fixture.AssertNoHiddenName(exception.Message + fixture.Console.ReadErrorString() + fixture.Console.ReadOutputString() + await File.ReadAllTextAsync(receipt));
     }
 
     [Fact]

@@ -4,6 +4,8 @@ On December 20, 2026, 100 ordinary test hosts produced **100 native registration
 
 ## Matched suite results
 
+The measurements below used [`b11c1238`](https://github.com/forge-trust/AppSurface/tree/b11c12386c47def0c33696a1ad266cbb21781bf9). [T7](https://github.com/forge-trust/AppSurface/commit/b6a6bb995600242e8033996e296dbb4437dc648e) added consumer checks and recorded the results. It left the measured Docs, Web and RazorWire code, the 100-host control and the Aspire packages' implementation unchanged. These counts describe the measured revision.
+
 Each number counts `fsevent_add_client` messages for one testhost PID during its observed lifetime. Pairs appear in observation order. The [decision rule](./issue-998-test-configuration-reload.md#verification-and-delivery) requires a lower candidate median in **each** suite.
 
 | Suite | Baseline pairs 1, 2, 3 | Median | Candidate pairs 1, 2, 3 | Median |

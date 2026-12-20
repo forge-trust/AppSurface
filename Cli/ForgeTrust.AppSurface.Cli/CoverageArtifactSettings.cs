@@ -26,6 +26,10 @@ internal static class CoverageArtifactSettings
     private const int MaximumSingleArgumentCharacters = 16 * 1024;
     private const int MaximumSettingsPathCharacters = 4096;
 
+    // The SDK makes --settings absolute from the invocation directory. MSBuild properties
+    // reach VSTest relative to the project directory, even when supplied with -p:.
+    private readonly record struct SettingsOverride(string? Path, bool InvocationRelative);
+
     /// <summary>Observes effective settings from evaluated MSBuild properties and recognized invocation overrides.</summary>
     /// <param name="project">The selected test project.</param>
     /// <param name="framework">The selected framework, or <see langword="null"/> for outer evaluation.</param>
@@ -59,7 +63,7 @@ internal static class CoverageArtifactSettings
     }
 
     /// <summary>Resolves the effective settings file for an evaluated target and its literal test arguments.</summary>
-    /// <param name="project">The selected project, used to resolve invocation-relative paths.</param>
+    /// <param name="project">The selected project and invocation directory used to resolve settings paths.</param>
     /// <param name="framework">The selected inner framework, or null for an outer evaluation.</param>
     /// <param name="capabilityJson">The bounded MSBuild property evaluation.</param>
     /// <param name="configuration">The selected build configuration.</param>
@@ -69,6 +73,8 @@ internal static class CoverageArtifactSettings
     /// <returns>True when the evaluation and overrides establish one effective file or its absence.</returns>
     /// <remarks>
     /// VSTestSetting takes precedence over RunSettingsFilePath after applying command-line overrides.
+    /// Evaluated properties and MSBuild overrides use the project directory. The --settings option
+    /// uses the invocation directory. Repeated overrides must resolve to the same path.
     /// Paths are for internal inspection only. This method never opens a file or changes the arguments.
     /// </remarks>
     internal static bool TryResolveSettings(
@@ -197,7 +203,9 @@ internal static class CoverageArtifactSettings
             return false;
         }
 
-        if (!TryResolveSettingsPath(project, effective, out var resolvedPath))
+        // Overrides have already been resolved against their source directory. An evaluated
+        // property is still relative to the project directory.
+        if (!TryResolveSettingsPath(project, effective, invocationRelative: false, out var resolvedPath))
         {
             cause = "settings-path-unusable";
             return false;
@@ -211,7 +219,7 @@ internal static class CoverageArtifactSettings
     }
 
     private static bool TryResolveOverride(
-        CoverageRunProject project, List<string?> overrides, out string? resolved, out string cause)
+        CoverageRunProject project, List<SettingsOverride> overrides, out string? resolved, out string cause)
     {
         resolved = null;
         cause = "settings-path-unusable";
@@ -220,9 +228,9 @@ internal static class CoverageArtifactSettings
         {
             var value = overrides[index];
             string? path = null;
-            if (value is not null)
+            if (value.Path is not null)
             {
-                if (!TryResolveSettingsPath(project, value, out var fullPath)) return false;
+                if (!TryResolveSettingsPath(project, value.Path, value.InvocationRelative, out var fullPath)) return false;
                 path = fullPath;
             }
 
@@ -238,7 +246,7 @@ internal static class CoverageArtifactSettings
     }
 
     private static bool TryReadOverrides(
-        IReadOnlyList<string> arguments, out List<string?> vstestOverrides, out List<string?> fileOverrides, out string cause)
+        IReadOnlyList<string> arguments, out List<SettingsOverride> vstestOverrides, out List<SettingsOverride> fileOverrides, out string cause)
     {
         vstestOverrides = [];
         fileOverrides = [];
@@ -380,14 +388,14 @@ internal static class CoverageArtifactSettings
         || argument.Equals("/p", StringComparison.OrdinalIgnoreCase)
         || argument.Equals("-p", StringComparison.OrdinalIgnoreCase);
 
-    private static bool TryAddSettingsPath(string value, List<string?> overrides)
+    private static bool TryAddSettingsPath(string value, List<SettingsOverride> overrides)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Length > MaximumSettingsPathCharacters) return false;
-        overrides.Add(value);
+        overrides.Add(new(value, InvocationRelative: true));
         return true;
     }
 
-    private static bool TryAddPropertyOverrides(string payload, List<string?> vstestOverrides, List<string?> fileOverrides)
+    private static bool TryAddPropertyOverrides(string payload, List<SettingsOverride> vstestOverrides, List<SettingsOverride> fileOverrides)
     {
         if (string.IsNullOrWhiteSpace(payload)) return false;
         // MSBuild accepts both separators. Escaped or expanded values cannot be projected safely.
@@ -411,25 +419,40 @@ internal static class CoverageArtifactSettings
                 || value.Contains("@(", StringComparison.Ordinal))
                 return false;
             // An explicit empty MSBuild property clears an inherited project default.
-            overrides.Add(value.Length == 0 ? null : value);
+            overrides.Add(new(value.Length == 0 ? null : value, InvocationRelative: false));
         }
         return true;
     }
 
-    private static bool TryResolveSettingsPath(CoverageRunProject project, string path, out string absolutePath)
+    private static bool TryResolveSettingsPath(
+        CoverageRunProject project, string path, bool invocationRelative, out string absolutePath)
     {
         absolutePath = string.Empty;
         try
         {
             if (Path.IsPathRooted(path))
             {
+                if (!Path.IsPathFullyQualified(path)) return false;
                 absolutePath = Path.GetFullPath(path);
                 return true;
             }
 
-            var invocationDirectory = project.InvocationDirectory;
-            if (invocationDirectory is null && !TryGetInvocationDirectory(project, out invocationDirectory)) return false;
-            absolutePath = Path.GetFullPath(path, invocationDirectory);
+            string? directory;
+            if (invocationRelative)
+            {
+                directory = project.InvocationDirectory;
+                if (directory is null && !TryGetInvocationDirectory(project, out directory)) return false;
+            }
+            else
+            {
+                if (!Path.IsPathFullyQualified(project.FullPath)) return false;
+                directory = Path.GetDirectoryName(Path.GetFullPath(project.FullPath));
+            }
+
+            if (directory is null || !Path.IsPathFullyQualified(directory)) return false;
+            // SDK settings paths can legitimately contain parent components. Resolve them here
+            // before the caller's separate declared-input and filesystem safety checks.
+            absolutePath = Path.GetFullPath(path, directory);
             return true;
         }
         catch (Exception exception) when (IsPathException(exception))

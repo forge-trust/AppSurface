@@ -138,23 +138,21 @@ public sealed class CoverageArtifactSettingsRemainingTests
     }
 
     [Fact]
-    public void RelativeSettingsCannotResolveWhenProjectDirectoryCannotBeDerived()
+    public void RelativePropertiesRequireAnAbsoluteProjectFilePath()
     {
         using var temp = TestDirectory.Create();
         var fileAtRoot = new CoverageRunProject("Sample.csproj", Path.GetPathRoot(temp.Path)!, "fixture", false);
-        var parentWouldEscapeRoot = new CoverageRunProject(
-            "nested/Sample.csproj",
-            TestPathUtils.PathUnder(Path.GetPathRoot(temp.Path)!, "Sample.csproj"),
-            "fixture",
-            false);
+        var project = new CoverageRunProject("nested/Sample.csproj", TestPathUtils.PathUnder(temp.Path, "Sample.csproj"), "fixture", false);
+        var settings = TestPathUtils.PathUnder(temp.Path, "selected.runsettings");
+        File.WriteAllText(settings, "<RunSettings />");
 
         var missingParent = Observe(fileAtRoot, "net10.0", Capability("selected.runsettings"), []);
-        var exhaustedParents = Observe(parentWouldEscapeRoot, "net10.0", Capability("selected.runsettings"), []);
+        var validProjectPath = Observe(project, "net10.0", Capability("selected.runsettings"), []);
 
         Assert.Equal("unknown", missingParent.State);
         Assert.Equal("settings-path-unusable", missingParent.Cause);
-        Assert.Equal("unknown", exhaustedParents.State);
-        Assert.Equal("settings-path-unusable", exhaustedParents.Cause);
+        Assert.Equal("disabled", validProjectPath.State);
+        Assert.Equal(settings, validProjectPath.EffectivePath);
     }
 
     [Fact]

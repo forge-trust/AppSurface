@@ -19,6 +19,44 @@ public sealed class DotnetCliTestRunSourceSdkTests
     private const string SelectedFilter = "FullyQualifiedName~Cases.Selected_host|FullyQualifiedName~Cases.Selected_second";
 
     [Fact]
+    public async Task ProjectInlineSettings_ShouldBeRefusedBeforeRestoreAndAllowAnEmptyValue()
+    {
+        using var directory = TestDirectory.Create();
+        File.WriteAllText(TestPathUtils.PathUnder(directory.Path, "Directory.Build.props"), "<Project />");
+        File.WriteAllText(TestPathUtils.PathUnder(directory.Path, "Directory.Build.targets"), "<Project />");
+        var path = TestPathUtils.PathUnder(directory.Path, "Inline.Tests.csproj");
+        const string inlineSettings = "RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true;RunConfiguration.EnvironmentVariables.PRIVATE_MARKER=preserve";
+        const string projectTemplate = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <VSTestCLIRunSettings Condition="'$(Configuration)' == 'Release'">{0}</VSTestCLIRunSettings>
+              </PropertyGroup>
+              <Target Name="NeverRun" BeforeTargets="Restore;Build"><Error Text="Unexpected target" /></Target>
+            </Project>
+            """;
+        var project = new TestRunProject("Inline.Tests.csproj", path, null);
+        var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host : "dotnet";
+        var runner = new EvaluationOnlyRunner();
+        var source = new DotnetCliTestRunSource(runner, dotnet, "Release");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+
+        File.WriteAllText(path, string.Format(System.Globalization.CultureInfo.InvariantCulture, projectTemplate, inlineSettings));
+        var refused = await source.EvaluateAsync(project, timeout.Token);
+        Assert.Equal(TestRunReason.RunSettingsUnsupported, refused.Failure);
+        Assert.Equal("VSTestCLIRunSettings is set", refused.Detail);
+        Assert.DoesNotContain(inlineSettings, string.Join(' ', refused.Command) + refused.Detail, StringComparison.Ordinal);
+
+        File.WriteAllText(path, string.Format(System.Globalization.CultureInfo.InvariantCulture, projectTemplate, string.Empty));
+        var accepted = await source.EvaluateAsync(project, timeout.Token);
+        Assert.Null(accepted.Failure);
+        Assert.Null(accepted.Detail);
+        Assert.Equal(2, runner.Requests.Count);
+        Assert.All(runner.Requests, request => Assert.Equal("msbuild", request.Arguments[0]));
+        Assert.False(Directory.Exists(TestPathUtils.PathUnder(directory.Path, "obj")));
+    }
+
+    [Fact]
     public async Task FilteredDiscoveryAndResults_ShouldUseTheSameReloadPolicyAndIdentities()
     {
         using var directory = TestDirectory.Create();
@@ -209,6 +247,20 @@ public sealed class DotnetCliTestRunSourceSdkTests
     }
 
     private sealed record Scenario(string Name, string? DotNet, string? Web, bool Generic, bool WebExpected, bool Conflict = false);
+
+    private sealed class EvaluationOnlyRunner : IChildProcessRunner
+    {
+        private readonly BoundedChildProcessRunner _inner = new();
+
+        public List<ChildProcessRequest> Requests { get; } = [];
+
+        public Task<ChildProcessResult> RunAsync(ChildProcessRequest request, CancellationToken cancellationToken)
+        {
+            Assert.Equal("msbuild", request.Arguments[0]);
+            Requests.Add(request);
+            return _inner.RunAsync(request, cancellationToken);
+        }
+    }
 
     private sealed record ObservedResult(string Identity, string Outcome);
 

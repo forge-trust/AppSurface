@@ -4328,7 +4328,7 @@ public sealed partial class CoverageRunTests
         using var repo = TempDirectory.Create("appsurface-coverage-run-");
         using var current = PushCurrentDirectory(repo.Path);
         var runner = new CliWrapCoverageRunProcessRunner();
-        var outputFile = Path.Join(repo.Path, "logs", "dotnet.log");
+        var outputFile = repo.WriteFile("logs/dotnet.log", "previous run");
 
         var result = await runner.RunAsync(
             new CoverageRunProcessRequest("dotnet", ["--version"], repo.Path, outputFile, null, CoverageRunProcessLease.Detached()),
@@ -4336,7 +4336,17 @@ public sealed partial class CoverageRunTests
 
         Assert.Equal(0, result.ExitCode);
         Assert.True(string.IsNullOrWhiteSpace(result.Output));
-        Assert.False(string.IsNullOrWhiteSpace(File.ReadAllText(outputFile)));
+        var first = File.ReadAllText(outputFile);
+        Assert.False(string.IsNullOrWhiteSpace(first));
+        Assert.DoesNotContain("previous run", first, StringComparison.Ordinal);
+
+        var appended = await runner.RunAsync(
+            new CoverageRunProcessRequest("dotnet", ["--version"], repo.Path, outputFile, null, CoverageRunProcessLease.Detached())
+            {
+                AppendOutput = true,
+            }, CancellationToken.None);
+        Assert.Equal(0, appended.ExitCode);
+        Assert.Equal(first + first, File.ReadAllText(outputFile));
     }
 
     [Fact]
@@ -6101,6 +6111,7 @@ public sealed partial class CoverageRunTests
         public int SlnExitCode { get; init; }
         public int CapabilityExitCode { get; init; }
         public int BuildExitCode { get; set; }
+        public Func<string, Task<int>>? ProjectBuild { get; set; }
         public int TestExitCode { get; init; }
         public string TestOutput { get; init; } = "test output";
         public string? CapabilityOutput { get; init; }
@@ -6161,9 +6172,12 @@ public sealed partial class CoverageRunTests
                     throw new OperationCanceledException(cancellationToken);
                 }
 
+                var exitCode = ProjectBuild is null ? BuildExitCode : await ProjectBuild(arguments[1]);
+                if (outputFile is not null)
+                    await File.WriteAllTextAsync(outputFile, "build output" + Environment.NewLine, cancellationToken);
                 command.Finish();
                 BuildFinished?.Invoke();
-                return new CoverageRunProcessResult(BuildExitCode, "build output");
+                return new CoverageRunProcessResult(exitCode, outputFile is null ? "build output" : "");
             }
 
             if (arguments.FirstOrDefault() == "msbuild")
@@ -6203,7 +6217,10 @@ public sealed partial class CoverageRunTests
                 if (outputFile is not null)
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(outputFile)!);
-                    await File.WriteAllTextAsync(outputFile, TestOutput, cancellationToken);
+                    if (request.AppendOutput)
+                        await File.AppendAllTextAsync(outputFile, TestOutput, cancellationToken);
+                    else
+                        await File.WriteAllTextAsync(outputFile, TestOutput, cancellationToken);
                     outputObserver?.Invoke(System.Text.Encoding.UTF8.GetByteCount(TestOutput));
                 }
 

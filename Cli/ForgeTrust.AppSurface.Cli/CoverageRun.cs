@@ -2480,9 +2480,9 @@ internal sealed class CoverageRunWorkflow
 
     // The project slot and producer deadline span both children. Build without the fallback,
     // then reserve a separate lease for the sole test invocation only after a successful build.
-    private async Task BuildMixedProjectAsync(
+    private async Task<CoverageRunProcessResult> BuildMixedProjectAsync(
         CoverageRunRequest request, CoverageProjectResolution resolution, CoverageRunProjectExecutionState state,
-        CoverageRunOperation operation, CoverageRunConsoleSink console, CancellationToken cancellationToken)
+        CoverageRunOperation operation, string logFile, CancellationToken cancellationToken)
     {
         var inputs = state.Reload.Inputs;
         var project = state.Entry.Project;
@@ -2492,19 +2492,13 @@ internal sealed class CoverageRunWorkflow
         args.AddRange(inputs.BuildArguments);
         operation.Transition("building");
         var result = await _dependencies.ProcessRunner.RunAsync(
-            new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, null, operation.ObserveBytes, operation.ReserveProcess())
+            new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
             {
                 EnvironmentOverrides = inputs.EnvironmentOverrides,
             }, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        await console.WriteOutputAsync(result.Output, cancellationToken, appendNewLine: false);
-        if (result.ExitCode != 0)
-            throw CoverageRunDiagnostics.Create(
-                "ASCOV110", "Test project build failed.",
-                $"dotnet build exited with {result.ExitCode.ToString(CultureInfo.InvariantCulture)} for {project.RelativePath}.",
-                "Fix the project build before running coverage.",
-                "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
-        operation.Transition("testing");
+        if (result.ExitCode == 0) operation.Transition("testing");
+        return result;
     }
 
     private async Task<CoverageProjectRunResult> RunProjectAsync(
@@ -2553,7 +2547,6 @@ internal sealed class CoverageRunWorkflow
             cancellationToken);
 
         var testResults = CreateTestResultArtifacts(request, outputDirectory, project, index);
-        CoverageRunDriverInvocation driverInvocation;
         var producerPaths = new[] { logFile, cleanupLogFile }.Concat(testResults.Select(artifact => artifact.Path)).ToArray();
         var beforeProducer = producerPaths.ToDictionary(path => path, path => request.ArtifactSession?.Inventory.ObserveBeforeWrite(path));
         CoverageRunProcessResult processResult;
@@ -2568,45 +2561,56 @@ internal sealed class CoverageRunWorkflow
         {
             try
             {
-                if (state.Reload.IsMixed && !skipBuildDuringTests && !state.Reload.Inputs.NoBuild)
-                    await BuildMixedProjectAsync(request, resolution, state, operation, console, cancellationToken);
-
-                cancellationToken.ThrowIfCancellationRequested();
-                var hangPlan = CoverageRunHangPolicy.Plan(request);
-                driverInvocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
-                if (driverInvocation.RawResultsDirectory is not null)
-                    request.ArtifactSession?.Inventory.RecordFreshTree(driverInvocation.RawResultsDirectory);
-                var args = CreateTestArguments(request, project, driverInvocation, testResults, skipBuildDuringTests, hangPlan, state.Reload);
-                state.InvocationId = Guid.NewGuid().ToString("N");
-                state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
-                state.HangPlan = hangPlan;
-                processResult = await _dependencies.ProcessRunner.RunAsync(
-                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
-                    {
-                        EnvironmentOverrides = state.Reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
-                    },
-                    cancellationToken);
-                InspectHangDiagnostics(state, outputDirectory);
-                operation.Transition("finalizing");
-                normalization = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
-                    driverInvocation,
-                    cancellationToken,
-                    supervisor.Commit,
-                    deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
-                    removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
-                if (normalization.Status == "produced")
-                    request.ArtifactSession?.Inventory.RecordFile(Path.Join(projectOutputDirectory, "coverage.cobertura.xml"));
-                if (normalization.CleanupDiagnostic is not null)
+                var build = state.Reload.IsMixed && !skipBuildDuringTests && !state.Reload.Inputs.NoBuild
+                    ? await BuildMixedProjectAsync(request, resolution, state, operation, logFile, cancellationToken)
+                    : null;
+                if (build is { ExitCode: not 0 })
                 {
-                    var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
-                        cleanupLogFile,
-                        normalization.CleanupDiagnostic,
+                    // An implicit build failure belongs to this project. Other slots can still produce coverage.
+                    processResult = build;
+                    testResults = [];
+                    normalization = new("missing", null, "Project build failed before test execution.");
+                }
+                else
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var hangPlan = CoverageRunHangPolicy.Plan(request);
+                    var driverInvocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
+                    if (driverInvocation.RawResultsDirectory is not null)
+                        request.ArtifactSession?.Inventory.RecordFreshTree(driverInvocation.RawResultsDirectory);
+                    var args = CreateTestArguments(request, project, driverInvocation, testResults, skipBuildDuringTests, hangPlan, state.Reload);
+                    state.InvocationId = Guid.NewGuid().ToString("N");
+                    state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
+                    state.HangPlan = hangPlan;
+                    processResult = await _dependencies.ProcessRunner.RunAsync(
+                        new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
+                        {
+                            AppendOutput = build is not null,
+                            EnvironmentOverrides = state.Reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
+                        },
                         cancellationToken);
-                    normalization = normalization with
+                    InspectHangDiagnostics(state, outputDirectory);
+                    operation.Transition("finalizing");
+                    normalization = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
+                        driverInvocation,
+                        cancellationToken,
+                        supervisor.Commit,
+                        deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
+                        removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
+                    if (normalization.Status == "produced")
+                        request.ArtifactSession?.Inventory.RecordFile(Path.Join(projectOutputDirectory, "coverage.cobertura.xml"));
+                    if (normalization.CleanupDiagnostic is not null)
                     {
-                        CleanupDiagnostic = cleanupLog.Diagnostic,
-                    };
-                    cleanupLogPath = cleanupLog.Written ? cleanupLogFile : null;
+                        var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
+                            cleanupLogFile,
+                            normalization.CleanupDiagnostic,
+                            cancellationToken);
+                        normalization = normalization with
+                        {
+                            CleanupDiagnostic = cleanupLog.Diagnostic,
+                        };
+                        cleanupLogPath = cleanupLog.Written ? cleanupLogFile : null;
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -2643,9 +2647,9 @@ internal sealed class CoverageRunWorkflow
             testResults,
             normalization.CoverageFile,
             CoverageRunDriverPreflight.DriverName(request.CoverageDriver),
-            driverInvocation.RawResultsDirectory is null
+            state.OwnedResultsDirectory is null
                 ? null
-                : Path.GetRelativePath(outputDirectory, driverInvocation.RawResultsDirectory).Replace('\\', '/'),
+                : Path.GetRelativePath(outputDirectory, state.OwnedResultsDirectory).Replace('\\', '/'),
             normalization.Status,
             normalization.Cause,
             cleanupLogPath,
@@ -4012,6 +4016,12 @@ internal sealed record CoverageRunProcessRequest(
     }
 
     /// <summary>
+    /// Appends the test output to the current project's successful implicit build log.
+    /// The first child always replaces any previous run's log. Ignored for buffered requests.
+    /// </summary>
+    public bool AppendOutput { get; init; }
+
+    /// <summary>
     /// Maximum standard-output bytes retained by the buffered runner before its truncation marker is added.
     /// Strict callers stop and reap the child on this limit; legacy non-strict streaming continues to write
     /// the full log, preserving existing coverage-run behavior.
@@ -4224,7 +4234,7 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
 
         await using var stream = new FileStream(
             request.OutputFile!,
-            FileMode.Create,
+            request.AppendOutput ? FileMode.Append : FileMode.Create,
             FileAccess.Write,
             FileShare.Read,
             bufferSize: 81920,

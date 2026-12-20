@@ -135,7 +135,7 @@ public sealed class CoverageReloadArgumentEdgeTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void SettingsPaths_ResolveAgainstInvocationDirectoryAndCompareNormalizedOverrides(bool explicitDirectory)
+    public void SettingsPaths_ResolvePropertiesAgainstProjectDirectoryAndCompareNormalizedOverrides(bool explicitDirectory)
     {
         using var temp = TestDirectory.Create();
         var project = new CoverageRunProject("tests/Probe.csproj", TestPathUtils.PathUnder(temp.Path, "tests", "Probe.csproj"), "probe", false)
@@ -148,7 +148,7 @@ public sealed class CoverageReloadArgumentEdgeTests
 
         Assert.True(CoverageArtifactSettings.TryResolveSettings(project, "net10.0", json, "Debug", arguments, out var path, out var cause));
         Assert.Equal("settings-resolved", cause);
-        Assert.Equal(TestPathUtils.PathUnder(temp.Path, "profile.runsettings"), path);
+        Assert.Equal(TestPathUtils.PathUnder(temp.Path, "tests", "profile.runsettings"), path);
         Assert.Equal(original, arguments);
 
         foreach (var conflicting in new[]

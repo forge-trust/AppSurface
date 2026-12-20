@@ -80,10 +80,11 @@ internal interface ITestRunSource
 /// are not detected, and names that print identically are reported as ambiguous by the reconciler.
 /// </para>
 /// <para>
-/// The preview accepts one framework and no settings file. It captures the inherited reload choices when the
+/// The preview accepts one framework and no project run settings. It captures the inherited reload choices when the
 /// source is created, then checks them before discovery and execution. With neither prefix set, both commands
 /// append the same test-host default after the VSTest separator. Explicit .NET and web choices are inherited
-/// unchanged. A changed or conflicting inherited choice stops the launch.
+/// unchanged. Project inline settings are unsupported because the appended default would replace them.
+/// A changed or conflicting inherited choice stops the launch.
 /// </para>
 /// </remarks>
 internal sealed class DotnetCliTestRunSource : ITestRunSource
@@ -135,7 +136,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         [
             "msbuild", Path.GetFileName(project.FullPath), $"-property:Configuration={_configuration}",
             "-getProperty:TargetFrameworks", "-getProperty:TargetFramework", "-getProperty:RunSettingsFilePath",
-            "-getProperty:VSTestSetting", "-getProperty:TestingPlatformDotnetTestSupport", .. BuildServerFlags,
+            "-getProperty:VSTestSetting", "-getProperty:VSTestCLIRunSettings", "-getProperty:TestingPlatformDotnetTestSupport", .. BuildServerFlags,
         ];
         var step = new TestRunStep("evaluate", Command(arguments));
         var result = await _runner.RunAsync(new ChildProcessRequest(_dotnetPath, arguments, project.Directory), cancellationToken).ConfigureAwait(false);
@@ -155,7 +156,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.ToolchainUnavailable, Detail = $"dotnet host '{_dotnetPath}'" };
         }
 
-        if (result.ExitCode != 0 || !TryReadProperties(result.StandardOutput, out var properties, out var usesVsTestSetting))
+        if (result.ExitCode != 0 || !TryReadProperties(result.StandardOutput, out var properties, out var unsupportedSetting))
         {
             return step with { Failure = TestRunReason.BuildFailed, Detail = "the project could not be evaluated" };
         }
@@ -165,13 +166,13 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.MultiTargetUnsupported, Detail = string.Join(';', properties.TargetFrameworks) };
         }
 
-        // VSTest reads VSTestSetting first and falls back to RunSettingsFilePath, so either one selects a settings file.
-        if (properties.RunSettingsFilePath is not null || usesVsTestSetting)
+        // Either file property selects a settings file. A project inline property would be replaced by the default after --.
+        if (properties.RunSettingsFilePath is not null || unsupportedSetting is not null)
         {
             return step with
             {
                 Failure = TestRunReason.RunSettingsUnsupported,
-                Detail = usesVsTestSetting ? "VSTestSetting is set" : "RunSettingsFilePath is set",
+                Detail = $"{unsupportedSetting ?? "RunSettingsFilePath"} is set",
             };
         }
 
@@ -488,10 +489,10 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         result.StandardOutput.Contains(text, StringComparison.OrdinalIgnoreCase)
         || result.StandardError.Contains(text, StringComparison.OrdinalIgnoreCase);
 
-    private static bool TryReadProperties(string standardOutput, out VsTestEvaluatedProperties properties, out bool usesVsTestSetting)
+    private static bool TryReadProperties(string standardOutput, out VsTestEvaluatedProperties properties, out string? unsupportedSetting)
     {
         properties = new VsTestEvaluatedProperties(false, [], false, null);
-        usesVsTestSetting = false;
+        unsupportedSetting = null;
         try
         {
             using var document = JsonDocument.Parse(standardOutput);
@@ -503,9 +504,10 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             }
 
             properties = VsTestRunnerProbe.ReadEvaluatedProperties(element);
-            usesVsTestSetting = element.TryGetProperty("VSTestSetting", out var setting)
-                && setting.ValueKind == JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(setting.GetString());
+            // Report only the property name. Inline values can contain environment variables and secrets.
+            unsupportedSetting = IsNonBlankStringProperty(element, "VSTestSetting") ? "VSTestSetting"
+                : IsNonBlankStringProperty(element, "VSTestCLIRunSettings") ? "VSTestCLIRunSettings"
+                : null;
             return true;
         }
         catch (JsonException)
@@ -513,4 +515,9 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return false;
         }
     }
+
+    private static bool IsNonBlankStringProperty(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value)
+        && value.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(value.GetString());
 }

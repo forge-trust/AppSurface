@@ -32,6 +32,12 @@ when the previous digest was also null. Recapture and check for drift before acc
 
 [CoverageReloadPlan](CoverageReloadPlan.cs) keeps the snapshot beside the caller's build inputs. For a mixed invocation, a supervised evaluation-only probe checks whether the private test environment changes the selected frameworks, settings or driver capabilities. It runs no restore, build or test target. Unknown or incompatible selections stop before artifact creation with `ASCOV117`. The [project workflow](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs) uses the original slot and deadline for any necessary build and test, with separate process leases. It computes blame time after building. A failed or cancelled build cannot start a test. Never add the fallback to the shared SDK process runner or to implicit build arguments.
 
+When an implicit build runs separately, it replaces any previous project log. The test child sets
+`CoverageRunProcessRequest.AppendOutput` only after that build succeeds. This keeps both streams in
+the [ordered project replay](../../Cli/ForgeTrust.AppSurface.Cli/README.md#project-log-replay).
+A nonzero build exit completes that project with its actual code and no test results. Active and queued
+projects keep their normal slots. Process startup failures and cancellation still use the terminal path.
+
 ### Checking reload inputs for reuse
 
 [CoverageReloadIdentity.CaptureAsync](CoverageReloadIdentity.cs) takes a trusted selection, a declared-file
@@ -43,6 +49,9 @@ propagates. Missing properties, ambiguous choices and unreadable inputs yield no
 
 [CoverageReloadSettings.Resolve](CoverageReloadSettings.cs) checks declared paths before opening settings for
 reuse. It hashes the same bounded bytes it parses, comparing the open file's native state with the current name.
+The [settings resolver](../../Cli/ForgeTrust.AppSurface.Cli/CoverageArtifactSettings.cs) resolves relative
+MSBuild properties in each test project's directory. Only the SDK's `--settings` and `-s` options use the
+invocation directory. Declare the resolved project file even if a same-named file exists by the solution.
 Fresh preflight can inspect external settings. Its inspection digest alone cannot authorize reuse.
 `CoverageReloadAdmission.Bind` compares fresh preflight with the immutable lookup before and after the build.
 A mismatch keeps the current launch decisions and permanently disqualifies that invocation from publication.

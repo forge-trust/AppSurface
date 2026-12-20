@@ -699,7 +699,7 @@ public sealed class EvidenceReuseCliCoverageTests
         await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         const string project = "tests/Sample.Tests/Sample.Tests.csproj";
-        const string settings = "tests/selected.runsettings";
+        const string settings = "tests/Sample.Tests/selected.runsettings";
         const string original = "<RunSettings />";
         const string changed = """
             <RunSettings><RunConfiguration><EnvironmentVariables>
@@ -711,7 +711,7 @@ public sealed class EvidenceReuseCliCoverageTests
             <Project>
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
-                <{property}>{settings}</{property}>
+                <{property}>selected.runsettings</{property}>
               </PropertyGroup>
               <ItemGroup><PackageReference Include="coverlet.collector" /></ItemGroup>
               <Target Name="NeverRun" BeforeTargets="Build;Restore"><Error Text="Unexpected target" /></Target>

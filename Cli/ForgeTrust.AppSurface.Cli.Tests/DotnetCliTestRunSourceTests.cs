@@ -172,7 +172,7 @@ public sealed class DotnetCliTestRunSourceTests
         Assert.Equal(
             TestRunReason.RunSettingsUnsupported,
             (await Evaluate(project, Ok("""{ "Properties": { "TargetFrameworks": "net10.0", "RunSettingsFilePath": "x", "TestingPlatformDotnetTestSupport": "true" } }"""))).Failure);
-        var vsTestSetting = await Evaluate(project, Ok("""{ "Properties": { "TargetFramework": "net10.0", "RunSettingsFilePath": "", "VSTestSetting": "ci.runsettings", "TestingPlatformDotnetTestSupport": "true" } }"""));
+        var vsTestSetting = await Evaluate(project, Ok("""{ "Properties": { "TargetFramework": "net10.0", "RunSettingsFilePath": "", "VSTestSetting": "ci.runsettings", "VSTestCLIRunSettings": "private", "TestingPlatformDotnetTestSupport": "true" } }"""));
         Assert.Equal(TestRunReason.RunSettingsUnsupported, vsTestSetting.Failure);
         Assert.Equal("VSTestSetting is set", vsTestSetting.Detail);
         Assert.Null((await Evaluate(project, Ok("""{ "Properties": { "TargetFramework": "net10.0", "VSTestSetting": "  " } }"""))).Failure);
@@ -187,7 +187,7 @@ public sealed class DotnetCliTestRunSourceTests
             [
                 "dotnet-x", "msbuild", "A.Tests.csproj", "-property:Configuration=Debug",
                 "-getProperty:TargetFrameworks", "-getProperty:TargetFramework", "-getProperty:RunSettingsFilePath",
-                "-getProperty:VSTestSetting", "-getProperty:TestingPlatformDotnetTestSupport",
+                "-getProperty:VSTestSetting", "-getProperty:VSTestCLIRunSettings", "-getProperty:TestingPlatformDotnetTestSupport",
                 "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo",
             ],
             supported.Command);
@@ -196,6 +196,23 @@ public sealed class DotnetCliTestRunSourceTests
         var unsupported = await Evaluate(project, Ok("""{ "Properties": { "TargetFramework": "net10.0" } }"""));
         Assert.Equal(TestRunReason.UnsupportedRunner, unsupported.Failure);
         Assert.Contains("Microsoft.Testing.Platform", unsupported.Detail, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("\"RunConfiguration.EnvironmentVariables.PRIVATE=secret\"", true)]
+    [InlineData("\"  \"", false)]
+    [InlineData("\"\"", false)]
+    [InlineData("null", false)]
+    [InlineData("5", false)]
+    public async Task EvaluateAsync_ShouldRefuseNonblankInlineSettingsWithoutDisclosingTheirValue(string value, bool refused)
+    {
+        using var directory = TestDirectory.Create();
+        var project = Project(directory.Path);
+        var result = await Evaluate(project, Ok($$"""{ "Properties": { "TargetFramework": "net10.0", "VSTestCLIRunSettings": {{value}} } }"""));
+
+        Assert.Equal<TestRunReason?>(refused ? TestRunReason.RunSettingsUnsupported : null, result.Failure);
+        Assert.Equal(refused ? "VSTestCLIRunSettings is set" : null, result.Detail);
+        Assert.DoesNotContain("secret", string.Join(' ', result.Command) + result.Detail, StringComparison.Ordinal);
     }
 
     [Theory]

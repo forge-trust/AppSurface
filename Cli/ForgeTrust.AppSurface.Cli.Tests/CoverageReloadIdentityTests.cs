@@ -48,8 +48,8 @@ public sealed class CoverageReloadIdentityTests
         using var fixture = new ProbeFixture();
         var first = Settings(DotNet, "true");
         var second = Settings(Web, "false");
-        fixture.Write("profiles/first.runsettings", first);
-        fixture.Write("profiles/second.runsettings", second);
+        fixture.Write("tests/profiles/first.runsettings", first);
+        fixture.Write("tests/profiles/second.runsettings", second);
         var calls = new ConcurrentQueue<(string Path, string? Framework)>();
         var projects = new[] { Project };
         Task<string?> Evaluate(string path, string? framework, CancellationToken token)
@@ -76,11 +76,11 @@ public sealed class CoverageReloadIdentityTests
         Assert.Equal(Source.Default, snapshot.Invocation.Origin);
         Assert.False(snapshot.Invocation.Enabled);
         Assert.Equal(["net10.0", "net9.0"], snapshot.Targets.Select(t => t.Framework));
-        AssertTarget(snapshot, "net9.0", Source.DotNet, true, "profiles/first.runsettings", first);
-        AssertTarget(snapshot, "net10.0", Source.AspNetCore, false, "profiles/second.runsettings", second);
+        AssertTarget(snapshot, "net9.0", Source.DotNet, true, "tests/profiles/first.runsettings", first);
+        AssertTarget(snapshot, "net10.0", Source.AspNetCore, false, "tests/profiles/second.runsettings", second);
         var expectedProjectDigest = ExpectedSnapshotDigest(Project, "Default", false,
-            ("net10.0", "AspNetCore", false, "profiles/second.runsettings", Hash(second)),
-            ("net9.0", "DotNet", true, "profiles/first.runsettings", Hash(first)));
+            ("net10.0", "AspNetCore", false, "tests/profiles/second.runsettings", Hash(second)),
+            ("net9.0", "DotNet", true, "tests/profiles/first.runsettings", Hash(first)));
         Assert.Equal(expectedProjectDigest, snapshot.ReuseDigest);
         Assert.Equal(Hash(JsonSerializer.Serialize(new { version = 1, projects = new[] { expectedProjectDigest } })), result.Digest);
 
@@ -98,7 +98,7 @@ public sealed class CoverageReloadIdentityTests
     {
         using var fixture = new ProbeFixture();
         var bytes = Settings("SIBLING", "kept");
-        fixture.Write("profile.runsettings", bytes);
+        fixture.Write("tests/profile.runsettings", bytes);
         var environment = new Dictionary<string, string?> { [DotNet] = dotNet, [Web] = web };
         var queried = new ConcurrentBag<string>();
         string? ReadEnvironment(string name)
@@ -113,12 +113,12 @@ public sealed class CoverageReloadIdentityTests
         var snapshot = Assert.Single(result!.Projects);
         Assert.Equal(origin, snapshot.Invocation.Origin.ToString());
         Assert.Equal(enabled, snapshot.Invocation.Enabled);
-        AssertTarget(snapshot, "net10.0", Enum.Parse<Source>(origin), enabled, "profile.runsettings", bytes);
+        AssertTarget(snapshot, "net10.0", Enum.Parse<Source>(origin), enabled, "tests/profile.runsettings", bytes);
         Assert.Contains(DotNet, queried);
         Assert.Contains(Web, queried);
         Assert.Equal(dotNet, environment[DotNet]);
         Assert.Equal(web, environment[Web]);
-        Assert.Equal(bytes, File.ReadAllText(TestPathUtils.PathUnder(fixture.Root, "profile.runsettings")));
+        Assert.Equal(bytes, File.ReadAllText(TestPathUtils.PathUnder(fixture.Root, "tests", "profile.runsettings")));
     }
 
     [Theory]
@@ -131,14 +131,14 @@ public sealed class CoverageReloadIdentityTests
     {
         using var fixture = new ProbeFixture();
         var bytes = Settings(key, value);
-        fixture.Write("profile.runsettings", bytes);
+        fixture.Write("tests/profile.runsettings", bytes);
         var environment = new Dictionary<string, string?> { [DotNet] = dotNet, [Web] = web };
         var result = await fixture.Capture((_, framework, _) => Task.FromResult<string?>(
             Evaluation(framework: framework ?? "net10.0", settings: "profile.runsettings")), environment: environment.GetValueOrDefault);
 
         var snapshot = Assert.Single(result!.Projects);
         Assert.Equal(TestConfigurationReload.Resolve(null, dotNet, web), snapshot.Invocation);
-        AssertTarget(snapshot, "net10.0", Enum.Parse<Source>(origin), enabled, "profile.runsettings", bytes);
+        AssertTarget(snapshot, "net10.0", Enum.Parse<Source>(origin), enabled, "tests/profile.runsettings", bytes);
     }
 
     [Fact]
@@ -148,9 +148,9 @@ public sealed class CoverageReloadIdentityTests
         var original = Settings(DotNet, "true");
         var edited = Settings(DotNet, "true", "<!-- revised -->");
         var disabled = Settings(DotNet, "false");
-        fixture.Write("profile.runsettings", original);
-        fixture.Write("alternate.runsettings", original);
-        fixture.Write("release.runsettings", disabled);
+        fixture.Write("tests/profile.runsettings", original);
+        fixture.Write("tests/alternate.runsettings", original);
+        fixture.Write("tests/release.runsettings", disabled);
         string? selected = "profile.runsettings";
         var configuration = "Debug";
         Task<string?> Evaluate(string _, string? framework, CancellationToken __) => Task.FromResult<string?>(
@@ -158,46 +158,70 @@ public sealed class CoverageReloadIdentityTests
                 framework: framework ?? "net10.0", vstest: selected ?? "", settings: "missing.runsettings"));
 
         var first = await fixture.Capture(Evaluate);
-        fixture.Write("profile.runsettings", edited);
+        fixture.Write("tests/profile.runsettings", edited);
         var changed = await fixture.Capture(Evaluate);
-        AssertTarget(Assert.Single(first!.Projects), "net10.0", Source.DotNet, true, "profile.runsettings", original);
-        AssertTarget(Assert.Single(changed!.Projects), "net10.0", Source.DotNet, true, "profile.runsettings", edited);
+        AssertTarget(Assert.Single(first!.Projects), "net10.0", Source.DotNet, true, "tests/profile.runsettings", original);
+        AssertTarget(Assert.Single(changed!.Projects), "net10.0", Source.DotNet, true, "tests/profile.runsettings", edited);
         Assert.NotEqual(first.Digest, changed.Digest);
 
-        fixture.Write("profile.runsettings", disabled);
+        fixture.Write("tests/profile.runsettings", disabled);
         var off = await fixture.Capture(Evaluate);
-        AssertTarget(Assert.Single(off!.Projects), "net10.0", Source.DotNet, false, "profile.runsettings", disabled);
+        AssertTarget(Assert.Single(off!.Projects), "net10.0", Source.DotNet, false, "tests/profile.runsettings", disabled);
         Assert.NotEqual(changed.Digest, off.Digest);
-        fixture.Write("profile.runsettings", original);
+        fixture.Write("tests/profile.runsettings", original);
         var restored = await fixture.Capture(Evaluate);
         Assert.Equal(first.Digest, restored!.Digest);
 
         selected = "alternate.runsettings";
         var alternate = await fixture.Capture(Evaluate);
-        AssertTarget(Assert.Single(alternate!.Projects), "net10.0", Source.DotNet, true, "alternate.runsettings", original);
+        AssertTarget(Assert.Single(alternate!.Projects), "net10.0", Source.DotNet, true, "tests/alternate.runsettings", original);
         Assert.NotEqual(first.Digest, alternate.Digest);
 
         selected = "release.runsettings";
         configuration = "Release";
         var release = await fixture.Capture(Evaluate, configuration: "Release");
-        AssertTarget(Assert.Single(release!.Projects), "net10.0", Source.DotNet, false, "release.runsettings", disabled);
+        AssertTarget(Assert.Single(release!.Projects), "net10.0", Source.DotNet, false, "tests/release.runsettings", disabled);
         Assert.NotEqual(changed.Digest, release.Digest);
     }
 
-    [Fact]
-    public async Task Capture_RelativeSettingsFollowTheInvocationDirectory()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Capture_RelativePropertiesHashTheProjectFileAndBindOnlyTheSameInput(bool vstest)
     {
         using var fixture = new ProbeFixture();
-        var bytes = Settings(DotNet, "false");
-        fixture.Write("launch/profile.runsettings", bytes);
+        var projectBytes = Settings(DotNet, "true");
+        var invocationBytes = Settings(DotNet, "true", "<!-- invocation -->");
+        fixture.Write("tests/profile.runsettings", projectBytes);
+        fixture.Write("launch/profile.runsettings", invocationBytes);
         var workingDirectory = TestPathUtils.PathUnder(fixture.Root, "launch");
+        var json = vstest ? Evaluation(vstest: "profile.runsettings") : Evaluation(settings: "profile.runsettings");
 
-        var result = await CoverageReloadIdentity.CaptureAsync(fixture.Root, workingDirectory, [Project], "Debug",
-            fixture.Declared.Contains, (_, framework, _) => Task.FromResult<string?>(
-                Evaluation(framework: framework ?? "net10.0", settings: "profile.runsettings")),
-            CancellationToken.None, _ => null);
+        Task<CoverageReloadIdentity?> Capture() => CoverageReloadIdentity.CaptureAsync(fixture.Root, workingDirectory, [Project], "Debug",
+            fixture.Declared.Contains, (_, _, _) => Task.FromResult<string?>(json), CancellationToken.None, _ => null);
+        var identity = Assert.IsType<CoverageReloadIdentity>(await Capture());
+        AssertTarget(Assert.Single(identity.Projects), "net10.0", Source.DotNet, true, "tests/profile.runsettings", projectBytes);
 
-        AssertTarget(Assert.Single(result!.Projects), "net10.0", Source.DotNet, false, "launch/profile.runsettings", bytes);
+        var project = new CoverageRunProject(Project, fixture.ProjectPath, "probe", false) { InvocationDirectory = workingDirectory };
+        IReadOnlyDictionary<string, CoverageReloadPlan> Preflight(string[] arguments)
+        {
+            var target = CoverageReloadSettings.Resolve(project, "net10.0", json, "Debug", arguments, null, null);
+            return new Dictionary<string, CoverageReloadPlan>
+            {
+                [project.FullPath] = new(new TestReloadSnapshot(Project, TestConfigurationReload.Resolve(null, null, null), [target]),
+                    new CoverageReloadArguments(Project, arguments))
+            };
+        }
+
+        Assert.True(identity.TryBind(Preflight([]), out _));
+        Assert.False(identity.TryBind(Preflight(["--settings", "profile.runsettings"]), out _));
+        fixture.Write("launch/profile.runsettings", invocationBytes + " ");
+        Assert.Equal(identity.Digest, (await Capture())!.Digest);
+        fixture.Write("tests/profile.runsettings", projectBytes + " ");
+        Assert.NotEqual(identity.Digest, (await Capture())!.Digest);
+        Assert.False(identity.TryBind(Preflight([]), out _));
+        fixture.Write("tests/profile.runsettings", projectBytes);
+        Assert.Equal(identity.Digest, (await Capture())!.Digest);
     }
 
     [Fact]
@@ -377,7 +401,7 @@ public sealed class CoverageReloadIdentityTests
     public async Task Capture_RejectsLinkedFilesAndAncestors(string kind)
     {
         using var fixture = new ProbeFixture();
-        var target = fixture.Write("profiles/actual.runsettings", Settings(DotNet, "true"));
+        var target = fixture.Write("tests/profiles/actual.runsettings", Settings(DotNet, "true"));
         var project = Project;
         var settings = "profiles/actual.runsettings";
         switch (kind)
@@ -393,16 +417,16 @@ public sealed class CoverageReloadIdentityTests
                 break;
             case "settings-file":
                 settings = "link.runsettings";
-                TestFileSystem.CreateFileLinkOrSkip(TestPathUtils.PathUnder(fixture.Root, settings), target);
+                TestFileSystem.CreateFileLinkOrSkip(TestPathUtils.PathUnder(fixture.Root, "tests", settings), target);
                 break;
             default:
                 settings = "alias/actual.runsettings";
-                TestFileSystem.CreateDirectoryLinkOrSkip(TestPathUtils.PathUnder(fixture.Root, "alias"),
-                    TestPathUtils.PathUnder(fixture.Root, "profiles"));
+                TestFileSystem.CreateDirectoryLinkOrSkip(TestPathUtils.PathUnder(fixture.Root, "tests", "alias"),
+                    TestPathUtils.PathUnder(fixture.Root, "tests", "profiles"));
                 break;
         }
         fixture.Declared.Add(project);
-        fixture.Declared.Add(settings);
+        fixture.Declared.Add("tests/" + settings);
         var calls = 0;
         var result = await fixture.Capture((_, framework, _) =>
         {
@@ -507,10 +531,10 @@ public sealed class CoverageReloadIdentityTests
     public async Task AdmissionRequiresMatchingInspectedBytesAndKeepsDriftDisqualifying()
     {
         using var fixture = new ProbeFixture();
-        const string file = "profile.runsettings";
+        const string file = "tests/profile.runsettings";
         var original = Settings(DotNet, "true");
         fixture.Write(file, original);
-        var json = Evaluation(settings: file);
+        var json = Evaluation(settings: "profile.runsettings");
         var identity = Assert.IsType<CoverageReloadIdentity>(
             await fixture.Capture((_, _, _) => Task.FromResult<string?>(json)));
         var admission = new CoverageReloadAdmission(identity);

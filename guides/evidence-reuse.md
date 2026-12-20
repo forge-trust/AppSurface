@@ -51,11 +51,14 @@ validates its archive independently.
 
 A reusable key includes the policy version, inherited choice, project and framework mapping, effective
 choices and SHA-256 of each selected file. A byte edit at the same path invalidates the old key.
+Declare the file that the [test project resolves](../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload).
+Relative `VSTestSetting` and `RunSettingsFilePath` values start in the test project's directory.
 Missing, external, ignored, linked, ambiguous or undeclared inputs prevent a hit. For `reuse.reload_unavailable`,
 check the solution, project and settings declarations and the SDK evaluation. Fresh preflight still decides
 whether tests can run. A change during the build or test run can suppress publication even after a passing gate.
 The [preview test producer](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
-always requires a fresh run.
+and [scoped patch coverage](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#scoped-coverage-pitfalls)
+always require a fresh CLI run. For `ASEVD220`, omit `--reuse` on the scoped profile.
 
 ### Practical choices and sharp edges
 

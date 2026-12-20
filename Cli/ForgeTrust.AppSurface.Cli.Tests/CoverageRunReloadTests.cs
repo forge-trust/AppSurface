@@ -205,9 +205,10 @@ public sealed partial class CoverageRunTests
         if (outcome == "failure")
         {
             var error = await Assert.ThrowsAsync<CoverageExecutionException>(() => run);
-            Assert.Contains("ASCOV110", error.Message, StringComparison.Ordinal);
-            Assert.Contains("17", error.Message, StringComparison.Ordinal);
-            Assert.Contains("build output", console.ReadOutputString(), StringComparison.Ordinal);
+            Assert.Contains("ASCOV120", error.Message, StringComparison.Ordinal);
+            var output = console.ReadOutputString();
+            Assert.Contains("build output", output, StringComparison.Ordinal);
+            Assert.Contains("Sample.Tests.csproj (exit 17) ---", output, StringComparison.Ordinal);
         }
         else
         {
@@ -217,6 +218,78 @@ public sealed partial class CoverageRunTests
         Assert.Single(runner.Commands, c => c.Arguments[0] == "build");
         Assert.DoesNotContain(runner.Commands, c => c.Arguments[0] == "test");
         Assert.Empty(reports.CoverageFiles);
+    }
+
+    [Theory]
+    [InlineData("Collector")]
+    [InlineData("Msbuild")]
+    public async Task Reload_MixedBuildFailure_PreservesLogsAndRunsActiveAndQueuedProjects(string driver)
+    {
+        using var repo = TempDirectory.Create("coverage-mixed-siblings-");
+        var first = repo.WriteFile("First.Tests.csproj", "<Project />");
+        var second = repo.WriteFile("Second.Tests.csproj", "<Project />");
+        var third = repo.WriteFile("Third.Tests.csproj", "<Project />");
+        using var current = PushCurrentDirectory(repo.Path);
+        using var console = new FakeInMemoryConsole();
+        var runner = ReloadRunner(repo, "true", null);
+        var reports = new RecordingReportGenerator();
+
+        // Hold the second slot until the queued project takes the failed build's slot.
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thirdStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        runner.ProjectBuild = async project =>
+        {
+            if (project == first)
+            {
+                await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                return 17;
+            }
+
+            if (project == second)
+            {
+                secondStarted.SetResult();
+                await thirdStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            else
+            {
+                thirdStarted.SetResult();
+            }
+
+            return 0;
+        };
+
+        var request = CreateRequest(TestProjects: [first, second, third], Parallelism: 2,
+            CoverageDriver: Enum.Parse<CoverageRunDriver>(driver), TestResults: CoverageRunTestResultFormat.Junit);
+        var result = await CreateWorkflow(runner, reports).RunAsync(request, console, CancellationToken.None);
+        Assert.False(result.Success);
+        Assert.Equal(2, reports.CoverageFiles.Count);
+        Assert.DoesNotContain(runner.Commands, command => command.Arguments is ["test", var path, ..] && path == first);
+
+        using var timings = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(result.OutputDirectory, "timings.json")));
+        var projects = timings.RootElement.GetProperty("projects").EnumerateArray().ToArray();
+        Assert.Equal([17, 0, 0], projects.Select(p => p.GetProperty("exitCode").GetInt32()));
+        Assert.All(projects, p => Assert.Equal("completed", p.GetProperty("executionStatus").GetString()));
+        Assert.Equal(["missing", "produced", "produced"], projects.Select(p => p.GetProperty("coverageArtifactStatus").GetString()));
+        Assert.Empty(projects[0].GetProperty("testResults").EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, projects[0].GetProperty("hangDiagnostics").ValueKind);
+
+        var output = console.ReadOutputString();
+        var cursor = 0;
+        foreach (var project in projects)
+        {
+            var name = project.GetProperty("project").GetString();
+            var log = TestPathUtils.PathUnder(result.OutputDirectory, project.GetProperty("log").GetString()!);
+            var exitCode = project.GetProperty("exitCode").GetInt32();
+            var contents = "build output" + Environment.NewLine + (exitCode == 0 ? "test output" : "");
+            if (exitCode != 0) Assert.Equal(result.FailureLogPath, log);
+            Assert.Equal(contents, File.ReadAllText(log));
+            var begin = output.IndexOf($"--- BEGIN {name} ---", cursor, StringComparison.Ordinal);
+            var end = output.IndexOf($"--- END {name} (exit {exitCode}) ---", cursor, StringComparison.Ordinal);
+            Assert.True(begin >= cursor && end > begin, output);
+            Assert.DoesNotContain("build output", output[cursor..begin], StringComparison.Ordinal);
+            Assert.Contains(contents, output[begin..end], StringComparison.Ordinal);
+            cursor = end;
+        }
     }
 
     [Fact]

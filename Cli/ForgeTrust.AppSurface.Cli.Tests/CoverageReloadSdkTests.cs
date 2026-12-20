@@ -91,6 +91,46 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         Assert.Equal(originalWeb, Environment.GetEnvironmentVariable(SdkFixture.WebKey));
     }
 
+    /// <summary>Checks the selected file against a real VSTest host in a nested project.</summary>
+    [Fact]
+    public async Task RunAsync_ResolvesSettingsPathsFromTheirSdkSource()
+    {
+        _fixture.RequireAvailable();
+        await _fixture.PrepareMultiTargetAsync();
+        (string Scenario, string[] Arguments, bool ProjectFile)[] cases =
+        [
+            ("paths-file", [], true),
+            ("paths-vstest", [], true),
+            ("paths-property-file", ["-p:RunSettingsFilePath=probe.runsettings"], true),
+            ("paths-property-vstest", ["-p:VSTestSetting=probe.runsettings"], true),
+            ("paths-cli", ["--settings", "probe.runsettings"], false),
+            ("paths-parent", [], false),
+            ("paths-alias", ["--settings", "Probe/probe.runsettings", "-p:VSTestSetting=probe.runsettings"], true)
+        ];
+        foreach (var (scenario, arguments, projectFile) in cases)
+        {
+            var run = await _fixture.RunAsync(CoverageRunDriver.Msbuild, scenario, noRestore: true,
+                framework: "net10.0", noBuild: scenario != "paths-file", settingsArguments: arguments);
+            _fixture.AssertHost(run.ObservationDirectory, "first", projectFile ? "true" : "false", null,
+                projectFile ? "project" : "invocation");
+
+            Assert.NotEmpty(run.Runner.Evaluations);
+            var json = run.Runner.Evaluations.Last();
+            var project = new CoverageRunProject("Probe/Probe.csproj", _fixture.Project, "probe", false)
+            {
+                InvocationDirectory = _fixture.Root
+            };
+            var expected = projectFile
+                ? TestPathUtils.PathUnder(_fixture.Root, "Probe", "probe.runsettings")
+                : TestPathUtils.PathUnder(_fixture.Root, "probe.runsettings");
+            var settings = CoverageArtifactSettings.Observe(project, "net10.0", json, "Debug", arguments);
+            var target = CoverageReloadSettings.Resolve(project, "net10.0", json, "Debug", arguments, null, null);
+            Assert.Equal(expected, settings.EffectivePath);
+            Assert.Equal(expected, target.SettingsPath);
+            Assert.Equal(projectFile, target.Effective!.Enabled);
+        }
+    }
+
     private static void AssertLaunchArguments(IReadOnlyList<string> arguments, CoverageRunDriver driver, bool inline)
     {
         var separators = arguments.Select((value, index) => (value, index)).Where(item => item.value == "--").ToArray();
@@ -116,7 +156,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         internal const string WebKey = "ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE";
         private readonly TestDirectory _directory = TestDirectory.Create();
         private string? _unavailable;
-        private string Project => TestPathUtils.PathUnder(_directory.Path, "Probe", "Probe.csproj");
+        internal string Root => _directory.Path;
+        internal string Project => TestPathUtils.PathUnder(_directory.Path, "Probe", "Probe.csproj");
 
         /// <summary>Creates and restores the probe using only packages already present in the local cache.</summary>
         public async Task InitializeAsync()
@@ -198,7 +239,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             FakeInMemoryConsole Console,
             string ObservationDirectory);
 
-        internal RunContext CreateRun(CoverageRunDriver driver, string scenario, bool build = false, bool noRestore = false, string? framework = null)
+        internal RunContext CreateRun(CoverageRunDriver driver, string scenario, bool build = false, bool noRestore = false,
+            string? framework = null, string[]? settingsArguments = null)
         {
             var name = driver + "-" + scenario + (framework is null ? "" : "-" + framework);
             var observations = TestPathUtils.PathUnder(_directory.Path, "observations", name);
@@ -214,8 +256,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 NoBuild: false, IncludeFilter: null, ExcludeFilter: "", DryRun: false, NoDiscoverExclusive: true,
                 ExclusiveTestProjects: [], Loggers: ["console;verbosity=quiet"],
                 TestArguments: framework is null
-                    ? ["--filter", "FullyQualifiedName~Selected"]
-                    : ["--framework", framework, "--filter", "FullyQualifiedName~Selected"],
+                    ? ["--filter", "FullyQualifiedName~Selected", .. (settingsArguments ?? [])]
+                    : ["--framework", framework, "--filter", "FullyQualifiedName~Selected", .. (settingsArguments ?? [])],
                 TestResults: CoverageRunTestResultFormat.None, SlowTestDiagnostics: false, Clean: true,
                 Verbosity: "minimal", HeartbeatInterval: TimeSpan.Zero, NoProgressTimeout: TimeSpan.FromMinutes(3),
                 WatchdogMode: CoverageRunWatchdogMode.Fail, CoverageDriver: driver, RequireNonSandbox: false)
@@ -227,9 +269,9 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         // reports with a framework suffix. Observe the hosts even when the existing single-report guard
         // correctly refuses publication. A test failure or a different refusal still fails this test.
         internal async Task<RunContext> RunAsync(CoverageRunDriver driver, string scenario, bool build = false,
-            bool noRestore = false, string? framework = null, bool noBuild = false)
+            bool noRestore = false, string? framework = null, bool noBuild = false, string[]? settingsArguments = null)
         {
-            var run = CreateRun(driver, scenario, build, noRestore, framework);
+            var run = CreateRun(driver, scenario, build, noRestore, framework, settingsArguments);
             using var console = run.Console;
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
             try
@@ -247,13 +289,13 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             return run;
         }
 
-        internal void AssertHost(string directory, string target, string? dotNet, string? web)
+        internal void AssertHost(string directory, string target, string? dotNet, string? web, string sibling = "kept")
         {
             using var document = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(directory, target + ".json")));
             var root = document.RootElement;
             Assert.Equal(dotNet, root.GetProperty("dotnet").GetString());
             Assert.Equal(web, root.GetProperty("web").GetString());
-            Assert.Equal("kept", root.GetProperty("sibling").GetString());
+            Assert.Equal(sibling, root.GetProperty("sibling").GetString());
         }
 
         internal void AssertBuildEnvironment(string directory, bool expectRestore)
@@ -332,6 +374,9 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'explicit' and '$(TargetFramework)' == '$(SecondFramework)'">$(MSBuildProjectDirectory)/off.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="('$(T5_CASE)' == 'web-on' or '$(T5_CASE)' == 'web-unset') and '$(TargetFramework)' == 'net10.0'">$(MSBuildProjectDirectory)/web.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'web-on' and '$(TargetFramework)' == '$(SecondFramework)'">$(MSBuildProjectDirectory)/on.runsettings</RunSettingsFilePath>
+                    <RunSettingsFilePath Condition="'$(T5_CASE)' == 'paths-file'">probe.runsettings</RunSettingsFilePath>
+                    <RunSettingsFilePath Condition="'$(T5_CASE)' == 'paths-parent'">../probe.runsettings</RunSettingsFilePath>
+                    <VSTestSetting Condition="'$(T5_CASE)' == 'paths-vstest' or '$(T5_CASE)' == 'paths-cli'">probe.runsettings</VSTestSetting>
                   </PropertyGroup>
                   <ItemGroup>
                     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.5.1" />
@@ -377,6 +422,20 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
 
         private void WriteProbe()
         {
+            // The two files deliberately share a name and disagree on both the reload value and
+            // a sibling variable, so a wrong base directory is visible at test-host startup.
+            foreach (var (path, value, marker) in new[]
+                     {
+                         ("probe.runsettings", "false", "invocation"),
+                         ("Probe/probe.runsettings", "true", "project")
+                     })
+            {
+                _directory.WriteFile(path, $$"""
+                    <RunSettings><RunConfiguration><EnvironmentVariables>
+                      <{{DotNetKey}}>{{value}}</{{DotNetKey}}><T5_SIBLING>{{marker}}</T5_SIBLING>
+                    </EnvironmentVariables></RunConfiguration></RunSettings>
+                    """);
+            }
             foreach (var (name, key, value) in new[]
                      {
                          ("unset", "", ""), ("on", DotNetKey, "true"), ("off", DotNetKey, "false"),
@@ -425,7 +484,9 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     internal sealed class ObservingRunner(string scenario, string observations) : ICoverageRunProcessRunner
     {
         private readonly ConcurrentQueue<string[]> _commands = new();
+        private readonly ConcurrentQueue<string> _evaluations = new();
         internal IReadOnlyList<string[]> Commands => _commands.ToArray();
+        internal IReadOnlyList<string> Evaluations => _evaluations.ToArray();
 
         internal static Dictionary<string, string?> EnvironmentFor(string scenario, string observations) => new(StringComparer.OrdinalIgnoreCase)
         {
@@ -441,14 +502,18 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             ["T5_SECOND"] = TestPathUtils.PathUnder(observations, "second.json")
         };
 
-        public Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
+        public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
         {
             _commands.Enqueue(request.Arguments.ToArray());
             var environment = EnvironmentFor(scenario, observations);
             if (request.EnvironmentOverrides is not null)
                 foreach (var (key, value) in request.EnvironmentOverrides) environment[key] = value;
-            return new CliWrapCoverageRunProcessRunner().RunAsync(
+            var result = await new CliWrapCoverageRunProcessRunner().RunAsync(
                 request with { EnvironmentOverrides = environment }, cancellationToken);
+            if (request.Arguments[0] == "msbuild" && request.Arguments.Contains("-property:TargetFramework=net10.0")
+                && result.StandardOutput is { } output)
+                _evaluations.Enqueue(output);
+            return result;
         }
     }
 

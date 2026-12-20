@@ -1,6 +1,8 @@
 using System.Net;
 using System.Security.Claims;
 using System.Text.Json;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Auth;
 using ForgeTrust.AppSurface.Auth.Testing;
 using ForgeTrust.AppSurface.Testing;
@@ -377,6 +379,46 @@ public sealed class WebApplicationFactoryReloadTests
     [InlineData(false)]
     public async Task PreservesReloadChoiceBeforeLoadingJson(bool? hostChoice)
     {
+        using var invocation = new ConfigurationManager();
+        invocation.AddEnvironmentVariables("ASPNETCORE_").AddEnvironmentVariables("DOTNET_");
+        var value = invocation[TestWebApplicationFactory<Program>.ReloadKey];
+        var expected = hostChoice ?? (value is not null && bool.Parse(value));
+
+        await AssertReloadChoiceAsync(hostChoice, expected);
+    }
+
+    /// <summary>Checks web-only environment precedence in a child without changing the test process environment.</summary>
+    [Fact]
+    public async Task WebOnlyInvocationPreservesReloadAndHonorsFactoryOverride()
+    {
+        var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (string name in Environment.GetEnvironmentVariables().Keys)
+        {
+            var normalized = name.Replace("__", ":", StringComparison.Ordinal);
+            if (normalized.Equals("DOTNET_" + TestWebApplicationFactory<Program>.ReloadKey, StringComparison.OrdinalIgnoreCase)
+                || normalized.Equals("ASPNETCORE_" + TestWebApplicationFactory<Program>.ReloadKey, StringComparison.OrdinalIgnoreCase))
+            {
+                environment[name] = null;
+            }
+        }
+
+        environment[WebApplicationFactoryReloadTestProcess.DotNetKey] = null;
+        environment[WebApplicationFactoryReloadTestProcess.WebKey] = "true";
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var child = await Cli.Wrap(TestDotnetHost.ResolveExisting())
+            .WithArguments([TestPathUtils.PathUnder(AppContext.BaseDirectory, "AuthWebRazorWireProofExample.Tests.dll")])
+            .WithEnvironmentVariables(environment)
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(deadline.Token);
+
+        Assert.True(child.ExitCode == 0, $"Exit {child.ExitCode}\n{child.StandardOutput}\n{child.StandardError}");
+        Assert.Contains(WebApplicationFactoryReloadTestProcess.SuccessMarker, child.StandardOutput);
+    }
+
+    /// <summary>Checks a factory and its auth clone against an explicit expected reload choice.</summary>
+    internal static async Task AssertReloadChoiceAsync(bool? hostChoice, bool expected)
+    {
         var root = Directory.CreateTempSubdirectory("appsurface-998-factory-");
         try
         {
@@ -399,10 +441,6 @@ public sealed class WebApplicationFactoryReloadTests
                 authFactory.Services.GetRequiredService<IConfiguration>());
             Assert.Equal("from file", configuration["TestProof:Value"]);
 
-            using var invocation = new ConfigurationManager();
-            invocation.AddEnvironmentVariables("ASPNETCORE_").AddEnvironmentVariables("DOTNET_");
-            var value = invocation[TestWebApplicationFactory<Program>.ReloadKey];
-            var expected = hostChoice ?? (value is not null && bool.Parse(value));
             var defaultJson = configuration.Providers.OfType<JsonConfigurationProvider>()
                 .Where(provider => string.Equals(provider.Source.Path, "appsettings.json", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(provider.Source.Path, "appsettings.Testing.json", StringComparison.OrdinalIgnoreCase))

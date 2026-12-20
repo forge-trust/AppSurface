@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using CliFx;
 using CliFx.Infrastructure;
@@ -146,6 +147,65 @@ public sealed class EvidenceReuseCommandTests
         var plan = new EvidencePlan("1.0", "policy", "", "", new("profile", EvidenceProfileScope.Targeted, [], [], []), [], [], "");
 
         EvidenceReuseCommandOptions.ValidateContext(true, plan, _ => null);
+    }
+
+    [Theory]
+    [InlineData("explain")]
+    [InlineData("run")]
+    public async Task ScopedCoverageReuseIsRefusedBeforeEitherCommandWrites(string command)
+    {
+        using var directory = TestDirectory.Create();
+        var policy = TestPathUtils.PathUnder(directory.Path, "evidence.policy.json");
+        var output = TestPathUtils.PathUnder(directory.Path, "output");
+        var store = TestPathUtils.PathUnder(directory.Path, "store");
+        var scopedPolicy = EvidenceScopedCoveragePlannerTests.CreatePolicy(EvidenceScopedCoveragePlannerTests.CreateProducer());
+        await File.WriteAllBytesAsync(policy, EvidenceCanonicalJson.Serialize(scopedPolicy));
+
+        // Isolate CI and step-summary settings. No solution or diff is supplied, so this cannot run tests.
+        var start = new ProcessStartInfo(TestDotnetHost.ResolveExisting())
+        {
+            WorkingDirectory = directory.Path,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var argument in new[]
+        {
+            "exec", "--runtimeconfig",
+            TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.Tests.runtimeconfig.json"),
+            "--depsfile", TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.Tests.deps.json"),
+            TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.dll"), "evidence", command,
+            "--policy", policy, "--path", "Config/ForgeTrust.AppSurface.Config/Feature.cs",
+            "--reuse", "--output", output, "--receipt-store", store,
+        })
+        {
+            start.ArgumentList.Add(argument);
+        }
+        start.Environment.Remove("GITHUB_ACTIONS");
+        start.Environment.Remove("GITHUB_STEP_SUMMARY");
+
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the CLI.");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var stdout = process.StandardOutput.ReadToEndAsync(deadline.Token);
+        var stderr = process.StandardError.ReadToEndAsync(deadline.Token);
+        try
+        {
+            await Task.WhenAll(process.WaitForExitAsync(deadline.Token), stdout, stderr);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+            throw;
+        }
+
+        var diagnostic = await stdout + "\n" + await stderr;
+        Assert.NotEqual(0, process.ExitCode);
+        Assert.Contains("ASEVD220", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("reuse.scoped_coverage_requires_fresh", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("without --reuse", diagnostic, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(output));
+        Assert.False(Directory.Exists(store));
     }
 
     [Theory]

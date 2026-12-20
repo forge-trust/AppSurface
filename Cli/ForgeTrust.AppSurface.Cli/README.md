@@ -760,7 +760,11 @@ Both [coverage drivers](#coverage-driver-selection), [fan-in](../../guides/cover
 
 Preflight checks only the selected frameworks. It resolves `VSTestSetting` ahead of `RunSettingsFilePath`, including permitted command-line overrides. For each environment key, inline VSTest settings override file values, then caller `--environment` and inherited values apply. The .NET key wins over `ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE`. A web-only choice leaves third-party generic hosts on their usual defaults. Retain the collector's ownership of `--settings` and the separator.
 
+Relative paths in `VSTestSetting` and `RunSettingsFilePath` start at the test project's directory, including values passed with `-p:`. In MSBuild driver mode, a relative `--settings` or `-s` argument starts at the directory where the workflow invokes `dotnet test`. This is the solution directory for solution runs and the current directory for explicit projects. Use an absolute path when these directories contain different files with the same name.
+
 When every target is unset, the workflow appends one inline environment leaf after the VSTest separator. When some targets set the .NET key and others omit it, an implicit build runs separately in the same project slot. The test then runs once with `--no-build --no-restore` and a private fallback. Existing builds and `--no-build` are respected. AppSurface adds no reload variable to restore or build.
+
+Both stages share the [project log](#project-log-replay) and deadline. A nonzero implicit build exit skips that project's tests, records the exit code in `timings.json` and fails the run. Other projects can finish or take the next available slot. Cancellation and [watchdog termination](#coverage-run-hang-diagnostics) still stop scheduling.
 
 If a web-only target shares a launch with an unset target, or settings cannot be verified, [ASCOV117](#coverage-run-diagnostics) stops the run before tests start. Align the choices or select a declared framework with `--test-argument=--framework --test-argument=net10.0`. The [single-report requirement](#coverage-driver-selection) still applies. Multi-target collectors can emit several attachments and MSBuild can emit framework-suffixed filenames. These remain subject to `ASCOV115`.
 
@@ -964,7 +968,7 @@ Artifacts are local and private by default:
 - `projects/<project-name-hash>/coverage-project.json`: Schema-versioned project identity manifest consumed by PackageIndex proof; it contains the normalized solution-relative project path and CLI-owned slug.
 - `projects/<project-name-hash>/collector-results/<run-id>/`: Unique raw collector attachment tree retained for diagnosis.
 - Invocation-owned VSTest sequence files (`Sequence.xml`, `Sequence_<id>.xml`, or `<id>_Sequence.xml`): Preserved under the current invocation's results directory when available; inspect locally alongside the safe last-started-test summary.
-- `projects/<project-name-hash>/dotnet-test.log`: Full `dotnet test` output for that project. The console shows a [bounded replay](#project-log-replay).
+- `projects/<project-name-hash>/dotnet-test.log` contains the project's full `dotnet test` output, preceded by any [separate implicit build](#test-configuration-reload) output. The console shows a [bounded replay](#project-log-replay).
 - `projects/<project-name-hash>/coverage-normalization.log`: Secondary collector-artifact cleanup diagnostics that are intentionally not replayed to the console.
 - `coverage-watchdog.json`: Latest classified watchdog warning or termination, when one occurs.
 - `.appsurface-coverage-output`: Ownership marker containing `AppSurface coverage output directory`; it allows future runs to clean only known AppSurface-owned artifacts.

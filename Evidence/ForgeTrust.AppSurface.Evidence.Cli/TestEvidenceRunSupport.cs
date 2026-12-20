@@ -280,7 +280,7 @@ internal static class TestEvidenceRunSupport
         TestRunReason.ProjectNotFound => "Policy error: correct the declared project path. Rerunning unchanged cannot help.",
         TestRunReason.ToolchainUnavailable => "Install the SDK that global.json requires or put the right dotnet on PATH. Rerunning unchanged cannot help.",
         TestRunReason.MultiTargetUnsupported => "This preview runs single-target projects only; declare a single-target test project. Rerunning unchanged cannot help.",
-        TestRunReason.RunSettingsUnsupported => "Remove RunSettingsFilePath and VSTestSetting for this project or use other evidence; a run-settings file can select tests the policy does not name. Rerunning unchanged cannot help.",
+        TestRunReason.RunSettingsUnsupported => "Clear RunSettingsFilePath, VSTestSetting and VSTestCLIRunSettings for this project or use other evidence. Project settings can change test selection, and inline settings can be overwritten. Rerunning unchanged cannot help.",
         TestRunReason.UnsupportedRunner => "Microsoft.Testing.Platform is not supported in this preview (tracked in TODOS.md); use a VSTest project. Rerunning unchanged cannot help.",
         TestRunReason.RestoreFailed => "Run the printed dotnet restore command and fix the feed, package, or lockfile error. Rerunning unchanged can help after an outage.",
         TestRunReason.BuildFailed => "Run the printed command to diagnose a build error or incomplete evaluation output. Rerunning unchanged can help after a transient drain timeout.",

@@ -240,7 +240,7 @@ The filter is public plan data: it appears in the policy, the plan, `explain` an
 For every declared project, in declaration order:
 
 1. **File check, no process.** The project file must exist and stay inside the repository after links are resolved.
-2. **Evaluate** with `dotnet msbuild -getProperty`: toolchain present, one target framework, no run-settings file (`RunSettingsFilePath` or `VSTestSetting`), VSTest runner.
+2. **Evaluate** with `dotnet msbuild -getProperty` to check the toolchain, one target framework, no run-settings file or inline property, and the VSTest runner.
 3. **Restore**, then **build** with `--no-restore`.
 4. **Discover** with `dotnet test --no-build --list-tests`. A listing with no test skips the run.
 5. **Run** with a TRX logger into a private scratch directory, then **reconcile** the listing with the results by test name.
@@ -250,7 +250,10 @@ execution and the rerun hint. With both prefixes absent it appends the [inline d
 after the VSTest separator. The filter, listing option, logger and results directory precede that separator.
 Set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` before starting Evidence to test automatic reload.
 A web-only setting remains intact. Conflicting environment aliases or a change between phases stop the launch.
-Both `VSTestSetting` and `RunSettingsFilePath` remain unsupported and cause refusal before restore.
+The producer refuses nonblank `VSTestSetting`, `RunSettingsFilePath`, and `VSTestCLIRunSettings` values before restore.
+An inline project value would be replaced when the producer appends its default after the VSTest separator,
+which could discard the project's reload choice and other settings. Diagnostics identify the property without
+including its value. Remove the setting or use another evidence approach that supports it.
 
 Steps 1 and 2 finish for every project before the first restore, so a mistake in the last declared project is reported before any build. Every project is attempted even after an earlier one is incomplete. The producer owns a deadline earlier than `timeoutSeconds` (a reserve of one tenth, between 1 and 30 seconds) so it can still write its receipt. Child processes run with standard input closed and English output. Evaluation, restore, build, discovery, and execution use the same `--disable-build-servers`, `-nodeReuse:false`, `-tl:off`, and `--nologo` flags. Disabling build servers and node reuse reduces the chance that a child holds a redirected pipe open after the command exits.
 
@@ -265,7 +268,7 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | <a id="reason-projectnotfound"></a>`ProjectNotFound` | `Unavailable` | The declared project file does not exist, or resolves outside the repository. | Policy error: correct the declared project path. Rerunning unchanged cannot help. |
 | <a id="reason-toolchainunavailable"></a>`ToolchainUnavailable` | `Unavailable` | The `dotnet` host could not start or reported no compatible SDK. | Install the SDK that global.json requires or put the right dotnet on PATH. Rerunning unchanged cannot help. |
 | <a id="reason-multitargetunsupported"></a>`MultiTargetUnsupported` | `Unavailable` | The project evaluates to more than one target framework. | This preview runs single-target projects only; declare a single-target test project. Rerunning unchanged cannot help. |
-| <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates `RunSettingsFilePath` or `VSTestSetting`. | Remove RunSettingsFilePath and VSTestSetting for this project or use other evidence; a run-settings file can select tests the policy does not name. Rerunning unchanged cannot help. |
+| <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates a nonblank `RunSettingsFilePath`, `VSTestSetting`, or `VSTestCLIRunSettings`. | Clear RunSettingsFilePath, VSTestSetting and VSTestCLIRunSettings for this project or use other evidence. Project settings can change test selection, and inline settings can be overwritten. Rerunning unchanged cannot help. |
 | <a id="reason-unsupportedrunner"></a>`UnsupportedRunner` | `Unavailable` | The nearest `global.json` or `TestingPlatformDotnetTestSupport` selects a runner other than VSTest. | Microsoft.Testing.Platform is not supported in this preview (tracked in TODOS.md); use a VSTest project. Rerunning unchanged cannot help. |
 | <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed, package, or lockfile error. Rerunning unchanged can help after an outage. |
 | <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. An incomplete evaluation capture includes a sub-reason in the receipt and the CI summary. | Run the printed command to diagnose a build error or incomplete evaluation output. Rerunning unchanged can help after a transient drain timeout. |
