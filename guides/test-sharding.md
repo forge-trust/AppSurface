@@ -47,11 +47,13 @@ The project runs in a single host, exactly as the stock SDK target would run it,
 - collects coverage through coverlet.msbuild (`-p:CollectCoverage=true`), which instruments the one build
   output in place and writes one report;
 - requests blame or diagnostics (`--blame*`, `--diag`) or passes a runsettings file;
-- names a logger output file (a `LogFileName`, `LogFilePath` or `LogFilePrefix` logger argument);
+- names a logger output file (a `LogFileName`, `LogFilePath` or `LogFilePrefix` logger argument), or uses the
+  JUnit, NUnit or xUnit logger (`--logger junit`), whose default `TestResults.xml` every host would overwrite;
 - passes `-p:TestSharding=false`.
 
-These runs already select a subset or expect one result file per project. A logger without a file
-name, such as `--logger trx`, stays sharded and writes one file per host.
+These runs already select a subset or expect one result file per project. The trx logger names each run's file
+uniquely, so `--logger trx` without a file name stays sharded and writes one file per host. Another logger that
+writes a fixed file name would keep only one host's results: pass `-p:TestSharding=false` with it.
 
 A project with `TargetFrameworks` runs its hosts inside each framework's test run: `dotnet test` tests the
 frameworks as the SDK always does, and each framework splits into its hosts.

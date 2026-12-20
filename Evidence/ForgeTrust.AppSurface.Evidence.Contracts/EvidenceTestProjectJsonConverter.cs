@@ -20,7 +20,9 @@ namespace ForgeTrust.AppSurface.Evidence.Contracts;
 /// </para>
 /// <para>
 /// A group is written as an object instead of a new sibling property so that readers released before groups fail to
-/// load it. An entry without a group is written exactly as before, so existing policy and plan digests do not change.
+/// load it. An entry without a group is written exactly as before, so existing policy and plan digests do not change. That
+/// includes the serializer's <see cref="JsonSerializerOptions.PropertyNamingPolicy"/>: callers such as the producer
+/// identity hash serialize with camelCase names, and their hashes would change if the names were fixed.
 /// An entry that sets both <see cref="EvidenceTestProject.Filter"/> and <see cref="EvidenceTestProject.Group"/> is
 /// invalid; it is written with both values in the object, which no reader accepts, so neither value is lost from a
 /// digest.
@@ -75,29 +77,32 @@ internal sealed class EvidenceTestProjectJsonConverter : JsonConverter<EvidenceT
     public override void Write(Utf8JsonWriter writer, EvidenceTestProject value, JsonSerializerOptions options)
     {
         writer.WriteStartObject();
-        writer.WriteString(PathName, value.Path);
+        writer.WriteString(Name(PathName), value.Path);
         if (value.Group is { } group)
         {
-            writer.WriteStartObject(FilterName);
+            writer.WriteStartObject(Name(FilterName));
             if (value.Filter is { } conflictingFilter)
             {
-                writer.WriteString(ExpressionName, conflictingFilter);
+                writer.WriteString(Name(ExpressionName), conflictingFilter);
             }
 
-            writer.WriteString(GroupName, group);
+            writer.WriteString(Name(GroupName), group);
             writer.WriteEndObject();
         }
         else if (value.Filter is { } filter)
         {
-            writer.WriteString(FilterName, filter);
+            writer.WriteString(Name(FilterName), filter);
         }
 
         if (value.MinimumTests is { } minimumTests)
         {
-            writer.WriteNumber(MinimumTestsName, minimumTests);
+            writer.WriteNumber(Name(MinimumTestsName), minimumTests);
         }
 
         writer.WriteEndObject();
+
+        // Applies the caller's naming policy, as the serializer would for an ordinary property.
+        string Name(string name) => options.PropertyNamingPolicy?.ConvertName(name) ?? name;
     }
 
     private static (string? Filter, string? Group) ReadSelection(ref Utf8JsonReader reader)

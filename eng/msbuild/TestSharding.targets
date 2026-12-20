@@ -18,7 +18,8 @@
 
     Sharding steps aside (one host, the SDK's stock behavior) whenever the caller filters tests, lists tests,
     collects coverage or other data (including coverlet.msbuild's `CollectCoverage=true`, which instruments the
-    shared build output in place), requests blame or diagnostics, or names a logger output file. Those
+    shared build output in place), requests blame or diagnostics, names a logger output file, or uses a JUnit, NUnit or xUnit logger, whose
+    default file name is the same for every host. Those
     runs either select a subset already or own exactly one result file per project. Pass
     -p:TestSharding=false to turn it off for any other run.
 
@@ -37,7 +38,13 @@
     -->
     <_TestHostNames>$([System.Text.RegularExpressions.Regex]::Replace('$(TestHosts)', '\s', ''))</_TestHostNames>
     <_TestHostNames>$([System.Text.RegularExpressions.Regex]::Replace('$(_TestHostNames)', ';+', ';').Trim(';'))</_TestHostNames>
+    <!--
+      A logger whose file name is fixed would be overwritten by each host in the shared results directory: one that
+      names its file, and the JUnit, NUnit and xUnit loggers, which default to TestResults.xml. trx names each run's
+      file uniquely, so it stays sharded.
+    -->
     <_TestHostLoggerNamesFile Condition="$([System.String]::Copy('$(VSTestLogger)').IndexOf('LogFile', System.StringComparison.OrdinalIgnoreCase)) &gt;= 0">true</_TestHostLoggerNamesFile>
+    <_TestHostLoggerNamesFile Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(VSTestLogger)', '(^|;)\s*(junit|nunit|xunit)\b', System.Text.RegularExpressions.RegexOptions.IgnoreCase))">true</_TestHostLoggerNamesFile>
     <_TestHostDispatch>false</_TestHostDispatch>
     <_TestHostDispatch Condition="'$(TestHost)' == ''
         and '$(TestSharding)' != 'false'

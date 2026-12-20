@@ -2596,12 +2596,17 @@ internal sealed partial class CoverageRunWorkflow
                 var hosted = await new TestHostProjectRun(
                     workflow: this,
                     context: context,
-                    state: state,
+                    entry: entry,
                     plan: testHostPlan,
                     driverInvocation: driverInvocation,
                     testResults: testResults,
                     hangPlan: hangPlan,
                     logFile: logFile).RunAsync();
+                if (hosted.HangResultsDirectory is { } hangResultsDirectory)
+                {
+                    state.OwnedResultsDirectory = hangResultsDirectory;
+                }
+
                 InspectHangDiagnostics(state, outputDirectory);
                 return (hosted.ExitCode, hosted.Normalization, hosted.Hosts);
             });
@@ -2612,7 +2617,7 @@ internal sealed partial class CoverageRunWorkflow
                 "project",
                 project.RelativePath,
                 entry.ExecutionIndex,
-                log: Path.GetRelativePath(outputDirectory, logFile).Replace('\\', '/'),
+                log: ToArtifactPath(outputDirectory, logFile),
                 commandOptions: ["test", "--configuration", "-v"]);
             (exitCode, normalization, cleanupLogPath, testHostResults) = await ObserveProducerAsync(async () =>
             {
@@ -2652,7 +2657,7 @@ internal sealed partial class CoverageRunWorkflow
             CoverageRunDriverPreflight.DriverName(request.CoverageDriver),
             driverInvocation.RawResultsDirectory is null
                 ? null
-                : Path.GetRelativePath(outputDirectory, driverInvocation.RawResultsDirectory).Replace('\\', '/'),
+                : ToArtifactPath(outputDirectory, driverInvocation.RawResultsDirectory),
             normalization.Status,
             normalization.Cause,
             cleanupLogPath,

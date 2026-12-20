@@ -15,6 +15,10 @@ public sealed class CoverageRunWatchdogTests
     // generous; it never slows a passing test.
     private static readonly TimeSpan SignalLimit = TimeSpan.FromSeconds(30);
 
+    // Ceiling for a call that must return while its writer is still blocked. The tests inject a 20 ms bound; this
+    // stays below the product's 2 s default, so a regression that ignores the injected bound still fails.
+    private static readonly TimeSpan BoundedReturnLimit = TimeSpan.FromMilliseconds(1500);
+
     [Theory]
     [InlineData("1ms", 1)]
     [InlineData("30s", 30_000)]
@@ -217,7 +221,7 @@ public sealed class CoverageRunWatchdogTests
         var artifact = TestPathUtils.PathUnder(output.Path, "coverage-watchdog.json");
 
         clock.Advance(stallTimeout);
-        Assert.True(await incidentPublished.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await incidentPublished.WaitAsync(SignalLimit));
         using (var firstIncident = JsonDocument.Parse(await File.ReadAllTextAsync(artifact)))
         {
             Assert.Equal(1, firstIncident.RootElement.GetProperty("incidentOrdinal").GetInt32());
@@ -227,7 +231,7 @@ public sealed class CoverageRunWatchdogTests
         await WaitForErrorOccurrencesAsync(console, warning, 1);
         operation.ObserveBytes(1);
         clock.Advance(stallTimeout);
-        Assert.True(await incidentPublished.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(await incidentPublished.WaitAsync(SignalLimit));
         await WaitForErrorOccurrencesAsync(console, warning, 2);
 
         using var document = JsonDocument.Parse(await File.ReadAllTextAsync(artifact));
@@ -321,7 +325,7 @@ public sealed class CoverageRunWatchdogTests
             operation.Dispose();
             disposal = supervisor.DisposeAsync().AsTask();
 
-            await disposal.WaitAsync(SignalLimit);
+            await disposal.WaitAsync(BoundedReturnLimit);
             Assert.False(resourcesDisposed.Task.IsCompleted);
         }
         finally
@@ -390,7 +394,7 @@ public sealed class CoverageRunWatchdogTests
             }
 
             // Keep the caller's continuation queue held: disposal has to return while the artifact write is blocked.
-            await disposal.WaitAsync(SignalLimit);
+            await disposal.WaitAsync(BoundedReturnLimit);
             Assert.False(resourcesDisposed.Task.IsCompleted);
             Assert.Single(Directory.EnumerateFiles(output.Path, ".coverage-watchdog.json.*.tmp"));
         }
@@ -851,8 +855,8 @@ public sealed class CoverageRunWatchdogTests
         output.ReleaseFirstWrite();
 
         await Task.WhenAll(first, second);
-        await output.FirstWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
-        await output.SecondWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.FirstWriteCompleted.WaitAsync(SignalLimit);
+        await output.SecondWriteCompleted.WaitAsync(SignalLimit);
 
         Assert.Equal(2, output.WriteCount);
         var text = output.ReadString();
@@ -876,7 +880,7 @@ public sealed class CoverageRunWatchdogTests
         await sink.WriteOutputAsync("heartbeat-3", coalesceIfWritePending: true);
         output.ReleaseFirstWrite();
         await first;
-        await output.FirstWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.FirstWriteCompleted.WaitAsync(SignalLimit);
 
         Assert.Equal(1, output.WriteCount);
         var text = output.ReadString();
@@ -895,7 +899,7 @@ public sealed class CoverageRunWatchdogTests
         var write = sink.WriteOutputAsync("bounded-output");
         await output.FirstWriteStarted.WaitAsync(SignalLimit);
 
-        await write.WaitAsync(SignalLimit);
+        await write.WaitAsync(BoundedReturnLimit);
 
         output.ReleaseFirstWrite();
         await sink.WriteOutputAsync("queue-drained").WaitAsync(SignalLimit);
@@ -916,7 +920,7 @@ public sealed class CoverageRunWatchdogTests
         var blocked = sink.WriteOutputAsync("blocked-output");
         await output.FirstWriteStarted.WaitAsync(SignalLimit);
 
-        await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(SignalLimit);
+        await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(BoundedReturnLimit);
 
         // The bounded fallback can return before stderr writes. Keep stdout blocked until the write completes.
         error.ReleaseFirstWrite();
@@ -987,7 +991,7 @@ public sealed class CoverageRunWatchdogTests
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
         await sink.WriteCriticalErrorAsync("critical");
-        await WaitForWriteCountAsync(error, 1);
+        await WaitUntilAsync(() => error.WriteCount >= 1, "the first write to the throwing critical writer");
 
         Assert.Equal(1, error.WriteCount);
     }

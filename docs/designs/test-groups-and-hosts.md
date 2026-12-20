@@ -990,7 +990,7 @@ Built before T2's `coverage run` arm, because that arm cannot be measured withou
 - Each host runs `dotnet test --no-build --filter <host filter> -p:OutDir=<copy>/` with `Format=json,cobertura`, at most `--test-host-parallelism` at once (default: half the logical processors).
 - `CoverageHostReportMerge` sums line hits and branch-arm hits from the hosts' Coverlet JSON and rewrites the first host's Cobertura with the sums and recomputed rates. The merged file is written into the project's own `collector-results/<id>/` and then goes through the unchanged normalization, so the per-project files, the four-part `invocationDirectory` and the one-raw-report rule that the fan-in checks all stay as they were.
 - `timings.json` keeps one row per project and gains `hosts` (`host`, `seconds`, `exitCode`, `log`, `listedTests`). JUnit files are combined into the project's one file.
-- New options `--no-test-hosts` and `--test-host-parallelism`; new diagnostics `ASCOV143` (invalid `TestHosts`), `ASCOV144` (hosts do not partition the project), `ASCOV145` (host reports cannot be combined), `ASCOV146` (a host cannot copy the build output). `ASCOV140` was not used because the ReportGenerator runtime locator already owns it.
+- New options `--no-test-hosts` and `--test-host-parallelism`; new diagnostics `ASCOV143` (invalid `TestHosts`), `ASCOV144` (hosts do not partition the project), `ASCOV145` (host reports cannot be combined), `ASCOV146` (a host cannot copy the build output or remove an earlier run's test results). `ASCOV140` was not used because the ReportGenerator runtime locator already owns it.
 
 **Departures from the layout above**
 

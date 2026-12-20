@@ -431,6 +431,70 @@ public sealed class CoverageRunTestHostWorkflowTests
     }
 
     [Fact]
+    public async Task RunAsync_FailsOnlyTheHostWhoseEarlierTestResultsCannotBeRemoved()
+    {
+        using var fixture = Fixture.Create();
+        var request = fixture.Request(testResults: CoverageRunTestResultFormat.Junit) with { Clean = false };
+        Assert.True((await fixture.Workflow(fixture.Runner()).RunAsync(request, new FakeInMemoryConsole(), CancellationToken.None)).Success);
+        var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
+        var staleResults = TestPathUtils.PathUnder(projectDirectory, "hosts", "a", "junit.xml");
+        File.Delete(staleResults);
+        Directory.CreateDirectory(TestPathUtils.PathUnder(staleResults, "occupied"));
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+
+        var exception = await Assert.ThrowsAsync<CoverageExecutionException>(
+            () => fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None));
+
+        Assert.Contains("ASCOV120", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("ASCOV146 Test host 'a' of tests/Sample.Tests/Sample.Tests.csproj could not remove an earlier run's test results (", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Equal(2, runner.CopiesSeen.Count);
+        using var timings = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(fixture.Output, "timings.json")));
+        Assert.Equal([0, 1, 0], timings.RootElement.GetProperty("projects")[0].GetProperty("hosts").EnumerateArray().Select(host => host.GetProperty("exitCode").GetInt32()));
+    }
+
+    [Fact]
+    public async Task RunAsync_ReadsHangDiagnosticsFromTheFirstFailingHostWhoseTestsRan()
+    {
+        using var fixture = Fixture.Create();
+        var copyBlocker = TestPathUtils.PathUnder(fixture.TargetDirectory, "Locked.dll");
+        File.WriteAllText(copyBlocker, "locked");
+        var runner = fixture.Runner();
+        var inspected = new List<string>();
+        var workflow = new CoverageRunWorkflow(
+            runner,
+            new FakeReportGenerator(),
+            TimeProvider.System,
+            processorCount: () => 6,
+            inspectHangDiagnostics: (owned, _, _) =>
+            {
+                inspected.Add(owned);
+                return new CoverageRunHangDiagnosticsReader.InspectionResult("missing", []);
+            });
+        var request = fixture.Request() with { WatchdogMode = CoverageRunWatchdogMode.Fail, NoProgressTimeout = TimeSpan.FromSeconds(180) };
+
+        // No host can copy while the file is locked, so every host fails before its tests start and the first one is read.
+        using (new FileStream(copyBlocker, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Assert.ThrowsAsync<CoverageExecutionException>(() => workflow.RunAsync(request, new FakeInMemoryConsole(), CancellationToken.None));
+        }
+
+        Assert.Contains($"{Path.DirectorySeparatorChar}hosts{Path.DirectorySeparatorChar}default{Path.DirectorySeparatorChar}", Assert.Single(inspected), StringComparison.Ordinal);
+
+        // Once copies succeed, a host whose tests ran and failed is read instead of an earlier host that did not start.
+        File.Delete(copyBlocker);
+        inspected.Clear();
+        var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
+        var staleResults = TestPathUtils.PathUnder(projectDirectory, "hosts", "a", "junit.xml");
+        Directory.CreateDirectory(TestPathUtils.PathUnder(staleResults, "occupied"));
+        runner.TestExitCodes["TestHost=b"] = 3;
+        await Assert.ThrowsAsync<CoverageExecutionException>(() => workflow.RunAsync(
+            request with { TestResults = CoverageRunTestResultFormat.Junit, Clean = false }, new FakeInMemoryConsole(), CancellationToken.None));
+
+        Assert.Contains($"{Path.DirectorySeparatorChar}hosts{Path.DirectorySeparatorChar}b{Path.DirectorySeparatorChar}", Assert.Single(inspected), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void CreateRequest_MapsTheTestHostOptions()
     {
         using var fixture = Fixture.Create();
