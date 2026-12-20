@@ -314,7 +314,9 @@ To run the release checks for information only, call `host.RunAsync(observationO
 | Default request (`ReleaseComplete`) | Pass | Pass |
 | Observation request (`ObservationOnly`) | Pass | Fail |
 
-Use `Verify(expectedPlan, manifest)` to check integrity. For a release, follow the [protected workflow's example](#named-full-runs-on-protected-main) to resolve the expected plan independently and bind the artifact to the intended run. Require both `ReleaseComplete` and a passing `VerifyForGate(expectedPlan, manifest)`. The [gate check](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#claim-rules) also accepts pull request claims.
+For a release, follow the [protected workflow's example](#named-full-runs-on-protected-main) to resolve the expected plan independently and bind the artifact to the intended run. Require `ReleaseComplete` because the [gate check](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#claim-rules) also accepts pull request claims.
+
+Run [`appsurface evidence verify`](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence) with `--plan` and `--for-gate` to check both the manifest and the retained files. In code, require `VerifyForGate(expectedPlan, manifest)` to pass and the [retained artifact check](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#retained-artifact-check) to return `Valid` for every listed artifact. Neither manifest method opens those files.
 
 Only run trusted registrations in either host. The observation flag provides no process isolation. The separate [protected Observation worker](../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#what-the-worker-can-claim) accepts only an empty plan and cannot authorize a release.
 
