@@ -92,7 +92,7 @@ before and after.
   environment variables or the current directory. A collection that guards files, ports or other
   machine-wide resources must keep all of its classes in one host, because hosts run at the same
   time. Each project's `TestHostContractTests` names its process-local collections, and
-  [`TestHostContract.FindCollectionProblems`](../tests/ForgeTrust.AppSurface.Testing/README.md#keep-test-hosts-and-traits-in-step)
+  [`TestHostContract.FindCollectionProblems`](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#keep-test-hosts-and-traits-in-step)
   fails for any other split. `Candidate packaging` in Aspire.Tests is the example of a collection
   that must stay whole: its classes share the checkout's package build outputs.
 - Prefer a class-level trait. Use method-level traits only to split one long class, and then remove
@@ -142,7 +142,7 @@ repository's own policy does not do so yet.
 - Keep `TestHosts` and the trait values in step. A renamed host that is still used in a trait is
   not lost, but it moves to the `default` host and lengthens it. Each sharded project has a
   `TestHostContractTests` class that fails on this drift and on a test with two host names; add
-  the same test, built on the [host contract helper](../tests/ForgeTrust.AppSurface.Testing/README.md#keep-test-hosts-and-traits-in-step),
+  the same test, built on the [host contract helper](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#keep-test-hosts-and-traits-in-step),
   when a new project opts in.
 - Sharding only applies to the VSTest path used by `dotnet test`. IDE test runners start their own
   single host and ignore `TestHosts`.
