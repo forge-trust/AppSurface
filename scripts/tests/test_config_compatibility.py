@@ -103,6 +103,8 @@ class ConfigCompatibilityTests(unittest.TestCase):
         inventory = [line.split("\t") for line in inventory_path.read_text(encoding="utf-8").splitlines()]
         candidate_versions = {package_id: f"$({property_name})" for package_id, _, property_name in inventory}
         historical_versions = dict.fromkeys(candidate_versions, "$(AppSurfacePackageVersion)")
+        source_targets = fixture_root / "ConfigCompatibilitySourceReferences.targets"
+        source_references = ElementTree.parse(source_targets).findall("./ItemGroup/ProjectReference")
         cases = (
             ("candidate-bootstrap/CandidateBootstrap.csproj", candidate_versions),
             ("previous-consumer/PreviousConsumer.csproj", historical_versions),
@@ -111,11 +113,19 @@ class ConfigCompatibilityTests(unittest.TestCase):
 
         for project, expected in cases:
             with self.subTest(project=project):
-                references = ElementTree.parse(fixture_root / project).findall("./ItemGroup/PackageReference")
+                project_path = fixture_root / project
+                declarations = ElementTree.parse(project_path)
+                references = declarations.findall("./ItemGroup/PackageReference")
                 self.assertCountEqual(
                     list(expected.items()),
                     [(reference.attrib["Include"], reference.get("Version")) for reference in references
                      if reference.get("Include", "").startswith("ForgeTrust.AppSurface.")],
+                )
+                source_import = declarations.find("./Import[@Project='../ConfigCompatibilitySourceReferences.targets']")
+                self.assertIsNotNone(source_import)
+                self.assertCountEqual(
+                    [REPOSITORY / path for _, path, _ in inventory],
+                    [(project_path.parent / reference.attrib["Include"]).resolve() for reference in source_references],
                 )
 
     def test_mixed_probes_use_each_historical_package_in_inventory_order(self):

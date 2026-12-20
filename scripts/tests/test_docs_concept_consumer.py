@@ -232,6 +232,21 @@ class PackageArtifactRootTests(unittest.TestCase):
 
 
 class ConsumerFixtureTests(unittest.TestCase):
+    def test_checkout_consumers_have_a_source_restore_without_a_package_version(self):
+        fixtures = VERIFIER.CONSUMER_FIXTURE.parent
+        overlay = fixtures / "DocsPathPolicyReferences.targets"
+        projects = [VERIFIER.CONSUMER_FIXTURE / "DocsConceptConsumer.csproj", *sorted(
+            (fixtures / "docs-native-consumer").glob("*/*.csproj")
+        )]
+        self.assertEqual(4, len(projects))
+        for project in projects:
+            with self.subTest(project=project.name):
+                imports = ET.parse(project).getroot().findall("Import")
+                source_import, = [item for item in imports
+                                  if (project.parent / item.attrib["Project"]).resolve() == overlay]
+                self.assertIn("'$(AppSurfacePackageVersion)' == ''", source_import.attrib["Condition"])
+                self.assertIn("'$(CustomAfterMicrosoftCommonTargets)' == ''", source_import.attrib["Condition"])
+
     def test_fixture_consumes_exact_docs_package_without_source_project_references(self):
         project = ET.parse(VERIFIER.CONSUMER_FIXTURE / "DocsConceptConsumer.csproj").getroot()
         self.assertEqual([], list(project.iter("ProjectReference")))

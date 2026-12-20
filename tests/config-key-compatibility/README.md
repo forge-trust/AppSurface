@@ -4,6 +4,10 @@ This fixture preserves a consumer compiled against the [pinned baseline commit](
 
 Each row of `package-family.tsv` gives the package ID, repository-relative project path, and candidate MSBuild version property, separated by tabs. Keep the fixture package references aligned with this inventory when changing the package family. The compatibility runner uses it to pack and restore the family, and path-policy independently uses it to check the generated package manifest before compiling each fixture. [Path-policy documentation](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#repository-filesystem-path-policy)
 
+Plain checkout restore uses the [source project references](ConfigCompatibilitySourceReferences.targets)
+for dependency discovery. The verifier supplies the package versions and a private feed when it
+compiles and runs the compatibility fixtures.
+
 Run the reproducible baseline verifier from the repository root:
 
 ```text

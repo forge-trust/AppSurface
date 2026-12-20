@@ -1,6 +1,6 @@
 <Project>
-  <!-- The packed smoke tests supply AppSurfacePackageVersion and keep the package graph.
-       Path policy analyzes these same sources against the Docs project in each Git snapshot. -->
+  <!-- Plain checkout restores and path-policy snapshots use the Docs source graph.
+       Packed smoke tests supply AppSurfacePackageVersion and keep the exact package graph. -->
   <PropertyGroup>
     <_DocsPathPolicySource Condition="'$(MSBuildProjectName)' == 'DocsConceptConsumer'">../../../Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj</_DocsPathPolicySource>
     <_DocsPathPolicySource Condition="'$(MSBuildProjectName)' == 'DocsNativeDirect' or '$(MSBuildProjectName)' == 'DocsNativeBridge'">../../../../Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj</_DocsPathPolicySource>
@@ -9,4 +9,9 @@
     <PackageReference Remove="ForgeTrust.AppSurface.Docs" />
     <ProjectReference Include="$(_DocsPathPolicySource)" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(AppSurfacePackageVersion)' == '' and '$(NuGetLockFilePath)' == '' and
+                            ('$(_DocsPathPolicySource)' != '' or '$(MSBuildProjectName)' == 'DocsNativeTransitive')">
+    <!-- A source-graph lock must not travel with a fixture copied for a package-graph proof. -->
+    <NuGetLockFilePath>$(MSBuildProjectExtensionsPath)packages.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
 </Project>
