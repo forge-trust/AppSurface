@@ -707,6 +707,7 @@ public sealed class CoverageFanInIndependentVerifierTests
     [InlineData("executionStatus", "\"skipped\"")]
     [InlineData("coverageArtifactStatus", "\"missing\"")]
     [InlineData("project", "\"checks/Other.csproj\"")]
+    [InlineData("project", "\"checks\\\\A.csproj\"")]
     public void VerifyPrimaryInventoryRejectsFailedOrSubstitutedProject(string field, string value)
     {
         var entry = JsonNode.Parse("""{"project":"checks/A.csproj","exitCode":0,"executionStatus":"completed","coverageArtifactStatus":"produced"}""")!;
@@ -722,6 +723,49 @@ public sealed class CoverageFanInIndependentVerifierTests
         using var document = JsonDocument.Parse(timings.ToJsonString());
         Assert.Throws<InvalidDataException>(() => CoverageFanInIndependentVerifier.VerifyPrimaryInventory(
             document.RootElement, ["checks/A.csproj"], "Release", "collector"));
+    }
+
+    [Theory]
+    [InlineData("\"configuration\":\"Release\"", "\"configuration\":\"Debug\",\"configuration\":\"Release\"")]
+    [InlineData("\"coverageDriver\":\"collector\"", "\"coverageDriver\":\"collector\",\"coverageDriver\":\"collector\"")]
+    [InlineData("\"merge\":{\"exitCode\":0}", "\"merge\":{},\"merge\":{\"exitCode\":0}")]
+    [InlineData("\"merge\":{\"exitCode\":0}", "\"merge\":{\"exitCode\":1,\"exitCode\":0}")]
+    [InlineData("\"artifacts\":{\"coverageFiles\":1}", "\"artifacts\":{},\"artifacts\":{\"coverageFiles\":1}")]
+    [InlineData("\"coverageFiles\":1", "\"coverageFiles\":0,\"coverageFiles\":1")]
+    [InlineData("\"projects\":[", "\"projects\":[],\"projects\":[")]
+    [InlineData("\"project\":\"checks/A.csproj\"", "\"project\":\"checks/Other.csproj\",\"project\":\"checks/A.csproj\"")]
+    [InlineData("\"project\":\"checks/A.csproj\",\"exitCode\":0", "\"project\":\"checks/A.csproj\",\"exitCode\":1,\"exitCode\":0")]
+    [InlineData("\"executionStatus\":\"completed\"", "\"executionStatus\":\"skipped\",\"executionStatus\":\"completed\"")]
+    [InlineData("\"coverageArtifactStatus\":\"produced\"", "\"coverageArtifactStatus\":\"missing\",\"coverageArtifactStatus\":\"produced\"")]
+    public void VerifyPrimaryInventoryRejectsDuplicateRequiredJsonFields(string field, string duplicate)
+    {
+        const string json = """
+            {"configuration":"Release","coverageDriver":"collector","merge":{"exitCode":0},"artifacts":{"coverageFiles":1},"projects":[
+              {"project":"checks/A.csproj","exitCode":0,"executionStatus":"completed","coverageArtifactStatus":"produced"}]}
+            """;
+        var malformed = json.Replace(field, duplicate, StringComparison.Ordinal);
+        Assert.NotEqual(json, malformed);
+        // Parse the raw JSON so duplicate properties survive until the verifier reads them.
+        using var document = JsonDocument.Parse(malformed);
+        Assert.Throws<InvalidDataException>(() => CoverageFanInIndependentVerifier.VerifyPrimaryInventory(
+            document.RootElement, ["checks/A.csproj"], "Release", "collector"));
+    }
+
+    [Theory]
+    [InlineData("{\"project\":\"checks/A.csproj\",\"exitCode\":0,\"executionStatus\":\"completed\",\"coverageArtifactStatus\":\"produced\"}")]
+    [InlineData("{\"project\":\"checks/Other.csproj\",\"exitCode\":0,\"executionStatus\":\"completed\",\"coverageArtifactStatus\":\"produced\"}")]
+    [InlineData("{\"project\":null,\"exitCode\":0,\"executionStatus\":\"completed\",\"coverageArtifactStatus\":\"produced\"}")]
+    [InlineData("{\"exitCode\":0,\"executionStatus\":\"completed\",\"coverageArtifactStatus\":\"produced\"}")]
+    [InlineData("null")]
+    public void VerifyPrimaryInventoryRejectsWrongProjectsEvenWhenCountMatches(string secondEntry)
+    {
+        var json = """
+            {"configuration":"Release","coverageDriver":"collector","merge":{"exitCode":0},"artifacts":{"coverageFiles":2},"projects":[
+              {"project":"checks/A.csproj","exitCode":0,"executionStatus":"completed","coverageArtifactStatus":"produced"},
+            """ + secondEntry + "]}";
+        using var document = JsonDocument.Parse(json);
+        Assert.Throws<InvalidDataException>(() => CoverageFanInIndependentVerifier.VerifyPrimaryInventory(
+            document.RootElement, ["checks/A.csproj", "checks/B.csproj"], "Release", "collector"));
     }
 
     [Fact]

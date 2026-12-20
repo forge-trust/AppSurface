@@ -7,6 +7,11 @@ transitive ReleaseContracts package resolves from that same feed, builds against
 the public Docs API, and checks the packed ReleaseContracts assembly contains
 internal `DocConcept*` core types without exporting any of them publicly.
 
+A restore in the checkout without `AppSurfacePackageVersion` follows the
+[Docs source graph](../DocsPathPolicyReferences.targets) used by path policy and
+dependency discovery. The verifier supplies the exact version in its isolated
+copy and generates a fresh package lock from the artifact feed.
+
 The verifier also compiles the `DocConcept*.cs` core sources in a temporary
 `net10.0` project with no PackageReferences. This keeps the existing Markdig
 dependency used by release-note composition out of the concept-core compile

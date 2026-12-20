@@ -4619,6 +4619,9 @@ public class AppSurfaceDocsViewsTests
         };
         using var services = CreateServiceProvider(docs);
 
+        // Prepare the curated-link snapshot before Search starts its cold-harvest deadline.
+        await services.GetRequiredService<DocAggregator>().GetDocsAsync();
+
         var html = await RenderDocsViewAsync(
             services,
             "Search",

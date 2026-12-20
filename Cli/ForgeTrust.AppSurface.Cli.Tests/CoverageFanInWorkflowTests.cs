@@ -274,6 +274,9 @@ public sealed class CoverageFanInWorkflowTests
         Assert.True(accepted.Accepted); Assert.True(accepted.Verified);
         Assert.True(accepted.Effects.GenerationCommitted); Assert.True(accepted.Effects.CleanupComplete);
         Assert.Equal("PatchNotRequested", accepted.PatchOutcome);
+        var compositionReceipt = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(fixture.Composed, "verification.json"));
+        using var acceptanceReceipt = JsonDocument.Parse(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
+        Assert.Equal(Hash(compositionReceipt), acceptanceReceipt.RootElement.GetProperty("compositionReceiptSha256").GetString());
         Assert.False(File.Exists(Path.Join(fixture.Accepted, "composed-gate.json")));
         Assert.True(File.Exists(Path.Join(fixture.Accepted, "primary-gate.md")));
         Assert.False(File.Exists(Path.Join(fixture.Accepted, "composed-gate.md")));
@@ -370,6 +373,9 @@ public sealed class CoverageFanInWorkflowTests
         var sourceMarker = JsonNode.Parse(File.ReadAllBytes(sourceMarkerPath))!.AsObject();
         sourceMarker["generation"] = "transport-metadata-is-not-local-custody";
         File.WriteAllText(sourceMarkerPath, sourceMarker.ToJsonString());
+        var sourceManifestPath = TestPathUtils.PathUnder(fixture.Captured, "manifest.json");
+        await File.AppendAllTextAsync(sourceManifestPath, "\n  ");
+        var sourceManifestBytes = await File.ReadAllBytesAsync(sourceManifestPath);
         var receiving = Path.Join(fixture.Temp.Path, "receiving");
         var imported = await CoverageFanIn.CaptureAsync(new(fixture.Policy, fixture.Repository, receiving, "primary",
             ImportDirectory: fixture.Captured,
@@ -378,7 +384,7 @@ public sealed class CoverageFanInWorkflowTests
         Assert.True(imported.Effects.Imported);
         Assert.Equal(CoverageObservation.TrustedProducer, imported.Observation);
         Assert.NotEqual(first.Effects.Generation, imported.Effects.Generation);
-        Assert.Equal(File.ReadAllBytes(Path.Join(fixture.Captured, "manifest.json")), File.ReadAllBytes(Path.Join(receiving, "manifest.json")));
+        Assert.Equal(sourceManifestBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(receiving, "manifest.json")));
         var receivingMarker = JsonNode.Parse(File.ReadAllBytes(Path.Join(receiving, CoverageFanInIO.CompletionName)))!.AsObject();
         Assert.Equal(imported.Effects.Generation, receivingMarker["generation"]!.GetValue<string>());
         Assert.Equal("imported", receivingMarker["materialization"]!.GetValue<string>());

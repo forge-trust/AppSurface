@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests.Tests;
 
@@ -31,7 +32,7 @@ internal sealed class CompleteRecipeFixture : IDisposable
 
     internal static CompleteRecipeFixture Create()
     {
-        var root = Path.Combine(KeycloakSecurity.PrivateTemporaryRoot(), "keycloak-complete-fixture-" + Guid.NewGuid().ToString("N"));
+        var root = TestPathUtils.PathUnder(KeycloakSecurity.PrivateTemporaryRoot(), "keycloak-complete-fixture-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
         {
@@ -50,7 +51,7 @@ internal sealed class CompleteRecipeFixture : IDisposable
                 ["theme-input"] = Encoding.UTF8.GetBytes("<#-- owned replacement theme -->\n"),
                 ["entrypoint"] = Encoding.UTF8.GetBytes("#!/bin/sh\nexec /opt/keycloak/bin/kc.sh \"$@\"\n")
             };
-            var paths = bytes.ToDictionary(x => x.Key, x => Path.Combine(root, x.Key), StringComparer.Ordinal);
+            var paths = bytes.ToDictionary(x => x.Key, x => TestPathUtils.PathUnder(root, x.Key), StringComparer.Ordinal);
             foreach (var item in bytes) File.WriteAllBytes(paths[item.Key], item.Value);
             return new(root, paths);
         }

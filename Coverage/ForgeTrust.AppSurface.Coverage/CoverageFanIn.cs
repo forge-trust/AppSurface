@@ -13,11 +13,13 @@ public static class CoverageFanIn
         CancellationToken cancellationToken = default, TextWriter? progress = null, TextWriter? diagnostics = null)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var expected = Expected(request.Policy);
+        var expected = CoveragePolicyEncoding.CreateExpected(request.Policy);
         return Execute("collect", new(expected, request.RepositoryRoot, request.OutputDirectory, request.ProducerId,
             CollectionDirectory: request.CollectionDirectory, SolutionPath: request.SolutionPath,
             DeadlineSeconds: request.DeadlineSeconds, Parallelism: request.Parallelism,
-            NoRestore: request.NoRestore, NoBuild: request.NoBuild), cancellationToken, progress, diagnostics);
+            NoRestore: request.NoRestore, NoBuild: request.NoBuild)
+        { CompilerSymbolAssemblies = FreezeOptional(request.CompilerSymbolAssemblies) },
+            cancellationToken, progress, diagnostics);
     }
     /// <summary>Validates a successful producer or imports a homogeneous v2 or v3 portable capture into fresh local custody.</summary>
     public static ValueTask<CoverageFanInResult> CaptureAsync(CoverageCaptureRequest request,
@@ -25,10 +27,13 @@ public static class CoverageFanIn
     {
         ArgumentNullException.ThrowIfNull(request);
         if (!Enum.IsDefined(request.OutputMode)) throw CoveragePolicyEncoding.Invalid("outputMode");
-        return Execute("capture", new(Expected(request.Policy), request.RepositoryRoot, request.OutputDirectory,
+        return Execute("capture", new(CoveragePolicyEncoding.CreateExpected(request.Policy), request.RepositoryRoot, request.OutputDirectory,
             request.ProducerId, request.CoveragePath, request.TimingsPath, request.RawCoveragePath,
             request.ImportDirectory, request.OriginalSourceRoot, request.OutputMode == CoverageOutputMode.ReplaceOwned)
-        { RawCoveragePaths = request.RawCoveragePaths is null ? null : new Dictionary<string, string>(request.RawCoveragePaths, StringComparer.Ordinal) },
+        {
+            RawCoveragePaths = request.RawCoveragePaths is null ? null : new Dictionary<string, string>(request.RawCoveragePaths, StringComparer.Ordinal),
+            CompilerSymbolAssemblies = FreezeOptional(request.CompilerSymbolAssemblies)
+        },
             cancellationToken, progress, diagnostics);
     }
     /// <summary>Composes the exact declared capture set conservatively; does not accept coverage.</summary>
@@ -37,7 +42,7 @@ public static class CoverageFanIn
     {
         ArgumentNullException.ThrowIfNull(request);
         ValidateModes(request.OutputMode, request.EvaluationIntent);
-        return Execute("compose", new(Expected(request.Policy), request.RepositoryRoot, request.OutputDirectory,
+        return Execute("compose", new(CoveragePolicyEncoding.CreateExpected(request.Policy), request.RepositoryRoot, request.OutputDirectory,
             ReplaceOwned: request.OutputMode == CoverageOutputMode.ReplaceOwned,
             PrimaryCaptureDirectory: request.PrimaryCaptureDirectory,
             SupplementaryCaptureDirectories: Freeze(request.SupplementaryCaptureDirectories),
@@ -52,7 +57,7 @@ public static class CoverageFanIn
     {
         ArgumentNullException.ThrowIfNull(request);
         ValidateModes(request.OutputMode, request.EvaluationIntent);
-        var expected = Expected(request.Policy);
+        var expected = CoveragePolicyEncoding.CreateExpected(request.Policy);
         var patchHash = request.ExpectedPatchSha256;
         if (expected.ContractVersion == 3 && request.Policy.Gate.Mode == CoverageGateMode.AggregateAndPatch && patchHash is null
             || patchHash is not null && (request.Policy.Gate.Mode != CoverageGateMode.AggregateAndPatch
@@ -74,7 +79,7 @@ public static class CoverageFanIn
     {
         ArgumentNullException.ThrowIfNull(request);
         if (!Enum.IsDefined(request.EvaluationIntent)) throw CoveragePolicyEncoding.Invalid("evaluationIntent");
-        return Execute("verify", new(Expected(request.Policy), request.RepositoryRoot,
+        return Execute("verify", new(CoveragePolicyEncoding.CreateExpected(request.Policy), request.RepositoryRoot,
             PrimaryCaptureDirectory: request.PrimaryCaptureDirectory,
             SupplementaryCaptureDirectories: Freeze(request.SupplementaryCaptureDirectories),
             ComposedOutputDirectory: request.ComposedOutputDirectory,
@@ -83,14 +88,11 @@ public static class CoverageFanIn
     }
     private static IReadOnlyList<string> Freeze(IReadOnlyList<string> paths) => paths is null
         ? throw CoveragePolicyEncoding.Invalid("supplementaryCaptureDirectories") : Array.AsReadOnly(paths.ToArray());
+    private static IReadOnlyList<string>? FreezeOptional(IReadOnlyList<string>? paths) =>
+        paths is null ? null : Array.AsReadOnly(paths.ToArray());
     private static void ValidateModes(CoverageOutputMode output, CoverageEvaluationIntent intent)
     {
         if (!Enum.IsDefined(output) || !Enum.IsDefined(intent)) throw CoveragePolicyEncoding.Invalid("mode");
-    }
-    private static CoverageFanInExpected Expected(CoverageFanInPolicy policy)
-    {
-        var frozen = CoveragePolicyEncoding.Freeze(policy);
-        return new(CoveragePolicyEncoding.ToElement(frozen), CoveragePolicyEncoding.Digest(frozen));
     }
     private static async ValueTask<CoverageFanInResult> Execute(string operation, CoverageFanInEngineRequest request,
         CancellationToken token, TextWriter? progress, TextWriter? diagnostics)
