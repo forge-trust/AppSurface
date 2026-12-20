@@ -7,6 +7,10 @@
     <None Update="README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
-  <!-- Runs opted-in test projects as parallel test hosts. See guides/test-sharding.md. -->
-  <Import Project="$(MSBuildThisFileDirectory)eng/msbuild/TestSharding.targets" Condition="'$(IsTestProject)' == 'true' and '$(TestHosts)' != ''" />
+  <!--
+    Runs opted-in test projects as parallel test hosts. See guides/test-sharding.md.
+    Only per-framework builds import it: the outer build of a multi-targeted project has no test platform targets,
+    so its VSTest must stay the SDK's dispatch to each framework, where the hosts then run.
+  -->
+  <Import Project="$(MSBuildThisFileDirectory)eng/msbuild/TestSharding.targets" Condition="'$(IsTestProject)' == 'true' and '$(TestHosts)' != '' and '$(TargetFramework)' != ''" />
 </Project>

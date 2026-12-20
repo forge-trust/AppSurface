@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Cli;
@@ -226,7 +227,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         var projects = new TestRunProject?[declared.Count];
         for (var index = 0; index < declared.Count; index++)
         {
-            var fullPath = Path.GetFullPath(Path.Join(root, declared[index].Path.Replace('/', Path.DirectorySeparatorChar)));
+            var fullPath = PathUtils.PathUnder(root, declared[index].Path.Replace('/', Path.DirectorySeparatorChar));
             if (File.Exists(fullPath) && IsInside(root, ResolveRealPath(fullPath)))
             {
                 projects[index] = new TestRunProject(declared[index].Path, fullPath, EvidenceTestProducerContract.GetEffectiveFilter(declared[index]));
@@ -319,7 +320,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         }
 
         Report(index, count, $"running {inventory.Identities.Count} tests");
-        var results = await _source.RunAsync(project, Path.Join(scratch, $"results-{index}"), cancellationToken).ConfigureAwait(false);
+        var results = await _source.RunAsync(project, PathUtils.PathUnder(scratch, $"results-{index}"), cancellationToken).ConfigureAwait(false);
         if (results.Step.Failure is { } runFailure)
         {
             return Outcome(declared, runFailure, results.Step) with

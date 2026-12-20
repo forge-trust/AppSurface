@@ -44,12 +44,17 @@ The project runs in a single host, exactly as the stock SDK target would run it,
   [`appsurface coverage run`](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run) the
   MSBuild targets step aside and `coverage run` starts the hosts itself; see
   [hosts under coverage run](#hosts-under-coverage-run);
+- collects coverage through coverlet.msbuild (`-p:CollectCoverage=true`), which instruments the one build
+  output in place and writes one report;
 - requests blame or diagnostics (`--blame*`, `--diag`) or passes a runsettings file;
 - names a logger output file (a `LogFileName`, `LogFilePath` or `LogFilePrefix` logger argument);
 - passes `-p:TestSharding=false`.
 
 These runs already select a subset or expect one result file per project. A logger without a file
 name, such as `--logger trx`, stays sharded and writes one file per host.
+
+A project with `TargetFrameworks` runs its hosts inside each framework's test run: `dotnet test` tests the
+frameworks as the SDK always does, and each framework splits into its hosts.
 
 ## Hosts under coverage run
 
@@ -70,8 +75,8 @@ project's hosts share the parallel budget with the other projects. The hosts of 
 project, and of the only project in a run, are bound by `--test-host-parallelism` alone. Hosts are used with the collector driver, when at least
 two may run at once, and never when the caller passes a test filter. The
 [CLI reference](../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) has the full
-list of conditions, the files written per host, the `timings.json` fields and the three diagnostics
-(`ASCOV140` to `ASCOV142`). `--no-test-hosts` turns hosts off for a run.
+list of conditions, the files written per host, the `timings.json` fields and the four diagnostics
+(`ASCOV143` to `ASCOV146`). `--no-test-hosts` turns hosts off for a run.
 
 ## When to add or change a host
 

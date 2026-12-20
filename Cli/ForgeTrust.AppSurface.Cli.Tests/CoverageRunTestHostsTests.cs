@@ -265,6 +265,33 @@ public sealed class CoverageRunTestHostsTests
         Assert.Equal("One", (string?)root.Descendants("testcase").Single().Attribute("name"));
     }
 
+    [Fact]
+    public void MergeJunit_RejectsAFileThatIsNotJunit()
+    {
+        using var temp = TestDirectory.Create();
+        var suite = temp.WriteFile("a.xml", "<testsuite name=\"a\" />");
+        var other = temp.WriteFile("b.xml", "<TestRun />");
+
+        var exception = Assert.Throws<System.Xml.XmlException>(
+            () => CoverageRunTestHosts.MergeJunit([suite, other], TestPathUtils.PathUnder(temp.Path, "junit.xml")));
+
+        Assert.Contains("'b.xml' has the root 'TestRun'", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MergeTestResults_MergesJunitAndRefusesAFormatWithoutAMerge()
+    {
+        using var temp = TestDirectory.Create();
+        var suite = temp.WriteFile("a.xml", "<testsuite name=\"a\" />");
+        var destination = TestPathUtils.PathUnder(temp.Path, "junit.xml");
+
+        CoverageRunTestHosts.MergeTestResults(CoverageRunTestResultFormat.Junit, [suite], destination);
+
+        Assert.Equal("a", (string?)XDocument.Load(destination).Root!.Element("testsuite")!.Attribute("name"));
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => CoverageRunTestHosts.MergeTestResults(CoverageRunTestResultFormat.None, [suite], destination));
+    }
+
     private static string Capabilities(string hosts, string targetDirectory, string targetFrameworks = "") =>
         System.Text.Json.JsonSerializer.Serialize(new
         {

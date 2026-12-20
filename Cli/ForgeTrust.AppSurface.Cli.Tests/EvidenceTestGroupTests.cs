@@ -96,6 +96,16 @@ public sealed class EvidenceTestGroupTests
     }
 
     [Fact]
+    public void ConverterOwnedShape_ShouldListEveryPublicProperty()
+    {
+        // EvidenceTestProjectJsonConverter writes the entry by hand, so a property it does not know is dropped from
+        // policies, plans and their digests without an error. Extend the converter before updating this list.
+        Assert.Equal(
+            ["Filter", "Group", "MinimumTests", "Path"],
+            typeof(EvidenceTestProject).GetProperties().Select(property => property.Name).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public void FilterBesideGroup_ShouldBeRejectedAndNeverSerializeToAReadableEntry()
     {
         var both = new EvidenceTestProject(ProjectPath) { Filter = "Name=A", Group = Group };

@@ -108,10 +108,11 @@ Repository scans ignore generated build output, Git metadata, gstack artifacts, 
 ## Keep test hosts and traits in step
 
 Projects that opt in to [test sharding](../../guides/test-sharding.md) list host names in a `TestHosts`
-property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContract.FindProblems(assembly, projectFile)`
+property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContract.FindProblems(declaredHosts, TestHostContract.ReadTestHosts(assembly))`
 compares the two and returns one message per problem: a listed name no test uses, a trait value that is not
-listed, a duplicate or reserved (`default`) listed name, and a test that carries two host names and would run in
-two hosts. It also reports a listed name `appsurface coverage run` would refuse: one that does not start with a
+listed, a trait value that matches a listed name except for case (the test still runs in that host, but both
+should use the same case), a duplicate or reserved (`default`) listed name, and a test that carries two host names
+and would run in two hosts. It also reports a listed name `appsurface coverage run` would refuse: one that does not start with a
 letter or digit, is not 1 to 64 letters, digits, dots, underscores or hyphens, or repeats another name or `default`
 in a different case.
 

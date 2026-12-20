@@ -1689,8 +1689,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
         await using var second = await Fixture.CreateAsync(pairCount: 1);
         var secondConnection = new NpgsqlConnectionStringBuilder(second.OwnerConnection);
 
-        // A discarded server is replaced by a new container on a new port, so the same address proves reuse. The
-        // discard count is not compared: other tests can discard the server between these two fixtures.
+        // A discarded server is replaced by a new container on a new port, so the same address proves reuse.
         Assert.Equal(firstServer, $"{secondConnection.Host}:{secondConnection.Port}");
         Assert.NotEqual(firstDatabase, secondConnection.Database);
         Assert.Equal(0L, await second.CountAsync(
@@ -1720,8 +1719,8 @@ public sealed class DurableSchemaPreflightIntegrationTests
     /// <para>
     /// Disposal drops the clone and then every role that did not exist when the fixture began, which also covers
     /// roles a test renamed or added. If that cleanup fails, the server is discarded and the next fixture starts
-    /// a new one, so a test never sees another test's roles. Each discard is counted in
-    /// <see cref="ServersDiscarded"/> and written to standard error, because a test that keeps forcing it makes
+    /// a new one, so a test never sees another test's roles. Each discard is written to standard error, because a
+    /// test that keeps forcing it makes
     /// the suite as slow as one container per test without failing anything.
     /// </para>
     /// <para>
@@ -1737,7 +1736,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         private static readonly TimeSpan ServerGateTimeout = TimeSpan.FromMinutes(10);
         private static readonly PostgreSqlFixture TemplateDatabases = new();
         private static PostgreSqlContainer? _sharedContainer;
-        private static int _serversDiscarded;
         private readonly PostgreSqlContainer _container;
         private readonly DurableTemplateDatabase _database;
         private readonly long[] _rolesBefore;
@@ -1967,7 +1965,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         /// <remarks>A test that keeps forcing this turns the suite back into one container per test.</remarks>
         private static async Task DiscardServerAsync(PostgreSqlContainer container, string cause)
         {
-            Interlocked.Increment(ref _serversDiscarded);
             await System.Console.Error.WriteLineAsync(
                 $"Durable preflight fixture discarded its shared PostgreSQL server; the next fixture starts a new one. Cause: {cause}");
             if (ReferenceEquals(_sharedContainer, container))
@@ -2342,12 +2339,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
             Assert.True(await command.ExecuteScalarAsync() is true);
         }
 
-        /// <summary>
-        /// Gets how many times a fixture in this process gave up on the shared server and discarded it. It stays at
-        /// zero when cleanup works; a rising count means some test leaves state that cleanup cannot remove.
-        /// </summary>
-        internal static int ServersDiscarded => Volatile.Read(ref _serversDiscarded);
-
         /// <summary>Reads one count as the server administrator; <paramref name="name"/> binds <c>@name</c> when given.</summary>
         internal async Task<long> CountAsync(string sql, string? name = null)
         {
@@ -2369,13 +2360,30 @@ public sealed class DurableSchemaPreflightIntegrationTests
             await command.ExecuteNonQueryAsync();
         }
 
+        /// <summary>
+        /// Drops this fixture's database and roles, then lets the next fixture use the server. Each step runs even when
+        /// an earlier one throws: a skipped reset would leave the fixed-name roles behind, and every later fixture in
+        /// the process would then fail to create them.
+        /// </summary>
         public async ValueTask DisposeAsync()
         {
             try
             {
-                await _ownerDataSource.DisposeAsync();
-                await ResetServerAsync(_container, _database, _rolesBefore);
-                _manifestDirectory.Dispose();
+                try
+                {
+                    await _ownerDataSource.DisposeAsync();
+                }
+                finally
+                {
+                    try
+                    {
+                        await ResetServerAsync(_container, _database, _rolesBefore);
+                    }
+                    finally
+                    {
+                        _manifestDirectory.Dispose();
+                    }
+                }
             }
             finally
             {

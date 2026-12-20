@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -78,7 +79,7 @@ public sealed class CoverageArtifactRepetitionTests
             Assert.Equal(OutputCount, store.GetStatus().CurrentRuns);
             Assert.Equal(OutputCount + 1, store.GetStatus().ArchivedRuns);
             Assert.True(store.GetStatus().MetadataBytes > 0);
-            var archiveIds = Directory.EnumerateDirectories(Path.Join(fixture.StoreRoot, "archives"))
+            var archiveIds = Directory.EnumerateDirectories(TestPathUtils.PathUnder(fixture.StoreRoot, "archives"))
                 .Select(path => Path.GetFileName(path)!).ToHashSet(StringComparer.Ordinal);
             Assert.Equal(protectedArchiveIds, archiveIds);
             Assert.Equal(0L, fixture.EligibleArchiveBytes(archiveIds, protectedArchiveIds));
@@ -90,9 +91,9 @@ public sealed class CoverageArtifactRepetitionTests
         using (var store = fixture.OpenStore())
         using (var restoreParent = fixture.CreatePrivateDirectory("restore-parent"))
         {
-            var destination = Path.Join(restoreParent.ArtifactDirectoryPath, "pinned-restore");
+            var destination = TestPathUtils.PathUnder(restoreParent.ArtifactDirectoryPath, "pinned-restore");
             await store.RestoreAsync(pinned.ManifestBase.RunId, destination, CancellationToken.None);
-            Assert.Equal(fixture.OriginalBytes(pinned), File.ReadAllBytes(Path.Join(destination, "coverage.xml")));
+            Assert.Equal(fixture.OriginalBytes(pinned), File.ReadAllBytes(TestPathUtils.PathUnder(destination, "coverage.xml")));
         }
         fixture.AssertProtectedSentinels();
 

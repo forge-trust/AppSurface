@@ -252,6 +252,7 @@ public sealed class NativeEvidenceProgramTests
             var sentinelFiles = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["ForgeTrust.AppSurface.Cli.1.0.0.nupkg"] = "caller-owned CLI archive",
+                ["ForgeTrust.AppSurface.Core.1.0.0.nupkg"] = "caller-owned core archive",
                 ["ForgeTrust.AppSurface.Evidence.Contracts.1.0.0.nupkg"] = "caller-owned contracts archive",
                 ["ForgeTrust.AppSurface.Evidence.Coverage.1.0.0.nupkg"] = "caller-owned evidence coverage archive",
                 ["ForgeTrust.AppSurface.Coverage.1.0.0.nupkg"] = "caller-owned coverage archive",
@@ -369,6 +370,9 @@ public sealed class NativeEvidenceProgramTests
             Directory.CreateDirectory(TestPathUtils.PathUnder(root, "input"));
             await File.WriteAllBytesAsync(suppliedArchive, suppliedBytes);
             await WritePackProjectAsync(repository,
+                "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
+                "ForgeTrust.AppSurface.Core");
+            await WritePackProjectAsync(repository,
                 "Evidence/ForgeTrust.AppSurface.Evidence.Contracts/ForgeTrust.AppSurface.Evidence.Contracts.csproj",
                 "ForgeTrust.AppSurface.Evidence.Contracts");
             await WritePackProjectAsync(repository,
@@ -384,6 +388,7 @@ public sealed class NativeEvidenceProgramTests
             Assert.Contains("Candidate feed prepared:", result.StandardOutput, StringComparison.Ordinal);
             Assert.Equal(suppliedBytes,
                 await File.ReadAllBytesAsync(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli.1.0.0.nupkg")));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Core.1.0.0.nupkg")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Evidence.Contracts.1.0.0.nupkg")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Evidence.Coverage.1.0.0.nupkg")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Coverage.1.0.0.nupkg")));

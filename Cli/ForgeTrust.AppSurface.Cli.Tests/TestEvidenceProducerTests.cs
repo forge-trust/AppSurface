@@ -192,7 +192,7 @@ public sealed class TestEvidenceProducerTests
             new EvidenceTestProject("tests/B/B.csproj") { Group = "aborted" },
             new EvidenceTestProject("tests/C/C.csproj") { Group = "unlisted" },
             new EvidenceTestProject("tests/D/D.csproj") { Group = "missing" });
-        File.Delete(Path.Join(fixture.Repository, "tests", "D", "D.csproj"));
+        File.Delete(TestPathUtils.PathUnder(fixture.Repository, "tests", "D", "D.csproj"));
         fixture.Source.Inventory["tests/A/A.csproj"] = [];
         fixture.Source.Inventory["tests/B/B.csproj"] = ["B.One"];
         fixture.Source.Failures["run:tests/B/B.csproj"] = (TestRunReason.RunAborted, null);
