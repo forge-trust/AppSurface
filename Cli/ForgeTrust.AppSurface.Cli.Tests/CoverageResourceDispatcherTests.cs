@@ -86,6 +86,36 @@ public sealed class CoverageResourceDispatcherTests
     }
 
     [Fact]
+    public void UnsharedJobsBypassOnlyTheSharedProcessLimit()
+    {
+        using var scenario = new Scenario(1, Capacities(("database", 1)));
+        var shared = Job(0, 0, []);
+        var waitingShared = Job(1, 0, []);
+        var database = Job(2, 0, ["database"], hostLimit: 1, shared: false);
+        var sibling = Job(2, 1, [], hostLimit: 1, shared: false);
+        var otherDatabase = Job(3, 0, ["database"], shared: false);
+
+        scenario.Enqueue(shared, waitingShared, database, sibling, otherDatabase);
+        scenario.Start(shared);
+        scenario.Start(database);
+        Assert.False(scenario.IsGranted(waitingShared));
+        Assert.False(scenario.IsGranted(sibling));
+        Assert.False(scenario.IsGranted(otherDatabase));
+
+        scenario.Release(database);
+        scenario.Start(sibling);
+        scenario.Start(otherDatabase);
+        Assert.False(scenario.IsGranted(waitingShared));
+
+        scenario.Release(shared);
+        scenario.Start(waitingShared);
+        scenario.Release(waitingShared);
+        scenario.Release(sibling);
+        scenario.Release(otherDatabase);
+        scenario.AssertMatchesOracle();
+    }
+
+    [Fact]
     public void U17_RepeatedAndCaseVariantRequirementsReserveOneSlot()
     {
         using var scenario = new Scenario(2, Capacities(("database", 1)));
@@ -160,7 +190,7 @@ public sealed class CoverageResourceDispatcherTests
     [Fact]
     public void U20_InputRankIsPreservedAmongEligibleJobsWhileAnEarlierRankWaits()
     {
-        using var scenario = new Scenario(4, Capacities(("database", 1)));
+        using var scenario = new Scenario(2, Capacities(("database", 1)));
         var holder = Job(9, 0, ["database"]);
         scenario.Enqueue(holder);
         scenario.Start(holder);
@@ -168,16 +198,20 @@ public sealed class CoverageResourceDispatcherTests
         var blockedEarlier = Job(0, 0, ["database"]);
         var eligibleFirst = Job(1, 0, []);
         var eligibleSecond = Job(2, 0, []);
-        scenario.Enqueue(blockedEarlier, eligibleFirst, eligibleSecond);
-        scenario.Start(eligibleFirst);
-        scenario.Start(eligibleSecond);
+        scenario.Enqueue(eligibleSecond, eligibleFirst, blockedEarlier);
+        Assert.True(scenario.IsGranted(eligibleFirst));
+        Assert.False(scenario.IsGranted(eligibleSecond));
         Assert.False(scenario.IsGranted(blockedEarlier));
-        Assert.Equal([holder, eligibleFirst, eligibleSecond], scenario.StartedJobs);
+        scenario.Start(eligibleFirst);
+
+        scenario.Release(eligibleFirst);
+        Assert.True(scenario.IsGranted(eligibleSecond));
+        Assert.False(scenario.IsGranted(blockedEarlier));
+        scenario.Start(eligibleSecond);
 
         scenario.Release(holder);
         scenario.Start(blockedEarlier);
         scenario.Release(blockedEarlier);
-        scenario.Release(eligibleFirst);
         scenario.Release(eligibleSecond);
         scenario.AssertMatchesOracle();
     }
@@ -185,19 +219,25 @@ public sealed class CoverageResourceDispatcherTests
     [Fact]
     public void U21_PreplannedLongestFirstRankIsUsedForEligibleCommands()
     {
-        using var scenario = new Scenario(3, Capacities());
+        using var scenario = new Scenario(1, Capacities());
         var longest = Job(0, 0, []);
         var measuredShorter = Job(1, 0, []);
         var unmeasured = Job(2, 0, []);
 
-        scenario.Enqueue(longest, measuredShorter, unmeasured);
+        scenario.Enqueue(unmeasured, measuredShorter, longest);
+        Assert.True(scenario.IsGranted(longest));
+        Assert.False(scenario.IsGranted(measuredShorter));
+        Assert.False(scenario.IsGranted(unmeasured));
         scenario.Start(longest);
-        scenario.Start(measuredShorter);
-        scenario.Start(unmeasured);
 
-        Assert.Equal([longest, measuredShorter, unmeasured], scenario.StartedJobs);
         scenario.Release(longest);
+        Assert.True(scenario.IsGranted(measuredShorter));
+        Assert.False(scenario.IsGranted(unmeasured));
+        scenario.Start(measuredShorter);
+
         scenario.Release(measuredShorter);
+        Assert.True(scenario.IsGranted(unmeasured));
+        scenario.Start(unmeasured);
         scenario.Release(unmeasured);
         scenario.AssertMatchesOracle();
     }
@@ -408,13 +448,13 @@ public sealed class CoverageResourceDispatcherTests
     }
 
     [Fact]
-    public void I11_PendingCancellationKeepsElapsedResourceWaitAndRevokesUnstartedGrants()
+    public void I11_PendingCancellationKeepsElapsedResourceWaitAndCancelsLaterEnqueues()
     {
         using var cancellation = new CancellationTokenSource();
         using var scenario = new Scenario(2, Capacities(("database", 1)), cancellation.Token);
         var running = Job(0, 0, ["database"]);
         var pending = Job(1, 0, ["database"]);
-        var secondGrant = Job(2, 0, []);
+        var laterJob = Job(2, 0, []);
         scenario.Enqueue(running, pending);
         scenario.Start(running);
         scenario.Clock.AdvanceMilliseconds(5);
@@ -425,8 +465,8 @@ public sealed class CoverageResourceDispatcherTests
         Assert.True(scenario.IsCanceled(pending));
         Assert.Equal(5, scenario.Timing(pending)!.ResourceWaitMs);
         Assert.Equal(["database"], scenario.Timing(pending)!.BlockingResources);
-        scenario.Enqueue(secondGrant);
-        Assert.True(scenario.IsCanceled(secondGrant));
+        scenario.Enqueue(laterJob);
+        Assert.True(scenario.IsCanceled(laterJob));
         scenario.Release(running);
         scenario.AssertMatchesOracle();
     }
@@ -615,8 +655,9 @@ public sealed class CoverageResourceDispatcherTests
         Assert.True(dispatcher.Enqueue([Job(0, 0, [])])[0].IsCanceled);
     }
 
-    private static CoverageResourceJob Job(int projectRank, int hostRank, IReadOnlyList<string> resources, int hostLimit = 8) =>
-        new(projectRank, hostRank, hostLimit, Shared: true, resources);
+    private static CoverageResourceJob Job(
+        int projectRank, int hostRank, IReadOnlyList<string> resources, int hostLimit = 8, bool shared = true) =>
+        new(projectRank, hostRank, hostLimit, shared, resources);
 
     private static IReadOnlyDictionary<string, int> Capacities(params (string Id, int Limit)[] entries) =>
         entries.ToDictionary(entry => entry.Id, entry => entry.Limit, StringComparer.OrdinalIgnoreCase);

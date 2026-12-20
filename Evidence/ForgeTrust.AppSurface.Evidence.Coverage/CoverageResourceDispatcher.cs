@@ -46,7 +46,6 @@ internal sealed class CoverageResourceDispatcher : IDisposable
     private readonly CancellationToken _cancellationToken;
     private readonly CancellationTokenRegistration _cancellationRegistration;
     private readonly Dictionary<string, ResourceBucket> _capacities = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, int> _resourceUsage = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, int> _projectUsage = [];
     private readonly Dictionary<CoverageResourceJob, JobState> _jobs = new(ReferenceEqualityComparer.Instance);
     private readonly List<JobState> _pending = [];
@@ -95,8 +94,6 @@ internal sealed class CoverageResourceDispatcher : IDisposable
             {
                 throw new ArgumentException($"Resource capacity ID '{pair.Key}' is duplicated ignoring case.", nameof(capacities));
             }
-
-            _resourceUsage.Add(pair.Key, 0);
         }
 
         if (cancellationToken.CanBeCanceled)
@@ -246,12 +243,10 @@ internal sealed class CoverageResourceDispatcher : IDisposable
                 state = new GrantState(jobState, reserved: false, completion: null);
                 _grants.Add(state);
             }
-
-            state.PublicGrant = new CoverageResourceGrant(this, state);
         }
 
         CompleteCanceled(canceled);
-        return state.PublicGrant;
+        return new CoverageResourceGrant(this, state);
     }
 
     /// <summary>Closes admission, cancels queued work, and revokes every grant that has not started.</summary>
@@ -374,7 +369,6 @@ internal sealed class CoverageResourceDispatcher : IDisposable
             _pending.RemoveAt(index);
             FinalizeWaitUnsafe(candidate);
             var grant = new GrantState(candidate, reserved: true, candidate.Completion);
-            grant.PublicGrant = new CoverageResourceGrant(this, grant);
             ReserveUnsafe(candidate);
             _grants.Add(grant);
             granted.Add(grant);
@@ -395,7 +389,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
 
         foreach (var id in state.ResourceIds)
         {
-            if (_resourceUsage[id] >= _capacities[id].Capacity)
+            if (_capacities[id].IsFull)
             {
                 return false;
             }
@@ -414,9 +408,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
         _projectUsage[state.Job.ProjectRank] = checked(_projectUsage.GetValueOrDefault(state.Job.ProjectRank) + 1);
         foreach (var id in state.ResourceIds)
         {
-            var used = checked(_resourceUsage[id] + 1);
-            _resourceUsage[id] = used;
-            _capacities[id].Peak = Math.Max(_capacities[id].Peak, used);
+            _capacities[id].Reserve();
         }
     }
 
@@ -445,7 +437,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
 
         foreach (var id in state.ResourceIds)
         {
-            _resourceUsage[id]--;
+            _capacities[id].Release();
         }
 
         grant.Reserved = false;
@@ -472,7 +464,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
         var blocking = new HashSet<string>(StringComparer.Ordinal);
         foreach (var id in state.ResourceIds)
         {
-            if (_resourceUsage[id] >= _capacities[id].Capacity)
+            if (_capacities[id].IsFull)
             {
                 blocking.Add(id);
             }
@@ -613,7 +605,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
     {
         foreach (var grant in grants)
         {
-            grant.Completion?.TrySetResult(grant.PublicGrant);
+            grant.Completion?.TrySetResult(new CoverageResourceGrant(this, grant));
         }
     }
 
@@ -638,11 +630,28 @@ internal sealed class CoverageResourceDispatcher : IDisposable
 
     private sealed record ValidatedJob(CoverageResourceJob Job, string[] ResourceIds);
 
+    /// <summary>Tracks occupancy and high-water usage for one configured resource under the admission lock.</summary>
     private sealed class ResourceBucket(string id, int capacity)
     {
+        private int _usage;
+
         internal string Id { get; } = id;
-        internal int Capacity { get; } = capacity;
-        internal int Peak { get; set; }
+
+        /// <summary>Whether this resource currently blocks a new reservation.</summary>
+        internal bool IsFull => _usage >= capacity;
+
+        /// <summary>Largest number of concurrent reservations during this run.</summary>
+        internal int Peak { get; private set; }
+
+        /// <summary>Records one slot after the dispatcher confirms every requested resource fits.</summary>
+        internal void Reserve()
+        {
+            _usage = checked(_usage + 1);
+            Peak = Math.Max(Peak, _usage);
+        }
+
+        /// <summary>Returns one slot when a reserved grant is revoked or settled.</summary>
+        internal void Release() => _usage--;
     }
 
     internal sealed class JobState(CoverageResourceJob job, string[] resourceIds)
@@ -666,7 +675,6 @@ internal sealed class CoverageResourceDispatcher : IDisposable
     {
         internal JobState JobState { get; } = jobState;
         internal TaskCompletionSource<CoverageResourceGrant>? Completion { get; } = completion;
-        internal CoverageResourceGrant PublicGrant { get; set; } = null!;
         internal bool Reserved { get; set; } = reserved;
         internal bool StartAttempted { get; set; }
         internal bool Started { get; set; }
@@ -696,7 +704,10 @@ internal sealed class CoverageResourceGrant : IDisposable
     /// <returns>The returned handle, which the caller may await after leaving the guard.</returns>
     /// <exception cref="OperationCanceledException">The grant was revoked before start.</exception>
     /// <exception cref="InvalidOperationException">The grant was already started or disposed.</exception>
-    /// <remarks>A synchronous launch exception closes admission before it is rethrown.</remarks>
+    /// <remarks>
+    /// A synchronous launch exception on a reserved grant closes admission before it is rethrown.
+    /// A passive observation propagates the exception and leaves sibling admission open.
+    /// </remarks>
     internal T Start<T>(Func<T> start) => _dispatcher.Start(_state, start);
 
     /// <summary>Settles this grant once and makes its reservation available after the caller confirms cleanup.</summary>

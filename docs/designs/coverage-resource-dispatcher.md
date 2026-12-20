@@ -85,7 +85,16 @@ Set `--parallelism 4 --resource-capacity postgres=2 --resource-capacity browser=
 
 ## Verification matrix
 
-The [CLI tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests) exercise [declarations][s1], [dispatch][s2], [diagnostics][s3] and [command parity][s4]. The cases below describe the assertion, the regression that would fail it and the limit of what that fixture establishes. Record outcomes against the tested revision in the pull request and [repository evidence][proof].
+Use the case IDs below to find the corresponding checks in the [CLI tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests).
+
+| Area | Where to start |
+| --- | --- |
+| [Declarations][s1] | [Discovery tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageResourceDiscoveryTests.cs) cover U01–U09 and U11–U12. Start with `Resolve_UsesOnlyStandardProviderRequirementsForDiscoveryAndAddsThemToEveryHost` for provider scope and `Resolve_UsesAssemblyAndModuleIdentityWhenNamesAndMethodTokensMatch` for U03. |
+| [Dispatch][s2] | [Dispatcher tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageResourceDispatcherTests.cs) use U13–U24 in their names. [Workflow tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunTestHostWorkflowTests.Resources.cs) cover U10 in `ResourceQueue_SingleHostUsesUnionAndKeepsCallerSelection` and exercise scheduling across projects. |
+| [Diagnostics][s3] | [Workflow tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunTestHostWorkflowTests.Resources.cs) check warnings and timings. Start with `ResourceQueue_CancellationPreservesPendingTimingsAndNeverStartsTheBlockedHost` for a cancelled host and [drain tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunCancellationDrainTests.cs) for process cleanup. |
+| [Command parity][s4] | [Command tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageResourceCommandTests.cs) exercise E01–E03 and I16 against compiled fixtures. |
+
+The matrix describes what each case asserts, which regression would fail it and what the fixture cannot establish. Record outcomes against the tested revision in the pull request and [repository evidence][proof].
 
 | Case | Protects | Fails when | No claim about |
 | --- | --- | --- | --- |
@@ -136,7 +145,7 @@ The [CLI tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests) exercise [declaration
 | I13 | Let the watchdog win at each launch boundary in both phases. Preserve the incident and terminal timing snapshot. | a timeout reopens admission or changes the primary cause | OS recovery from an unkillable child |
 | I14 | Force a kill failure and an unconfirmed drain in each phase. Leave capacity unavailable and report the original failure. | unknown process state is treated as free | OS recovery from an unkillable child |
 | I15 | Leave one ID uncapped across multiple hosts. Check ASCOV143 once, affected host count and remedy. Repeat cold, missing or late invalid metadata. | listings inflate the count, warnings repeat or late inspection changes the verdict | Cross-run coordination or service utilization |
-| I16 | Use direct CLI and a bounded EvidenceHost command with one configured and one missing limit. Compare actual grants, warnings and exit results. | the wrapper loses an argument, suppresses a required cap or claims success on failure | Cross-run coordination or service utilization |
+| I16 | Run the CLI directly and through [EvidenceCommandProducer](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/EvidenceCommandProducer.cs) with `postgres=1` and four uncapped resources. Compare grants, warnings and results. Verify that `postgres=0` fails without satisfying the producer assertion. | the producer loses an argument, suppresses a limit or claims success on failure | Full EvidenceHost orchestration, cross-run coordination or service utilization |
 | I17 | Try cold and warm dry runs. Show unresolved or known requirements, limits and fallback. Leave outputs untouched without build or test launch. | dry run launches work or asserts an unknown set is empty | Cross-run coordination or service utilization |
 | I18 | Block on two resources at 0–5 and 3–8 ms, with a host wait through 10. Record both IDs and 8 ms. Check pure slot waits, cancellations and never-ready rows. | overlap counts twice or a slot-only interval adds time | Cross-run coordination or service utilization |
 | I19 | Read old history, launch out of rank and skip a project. Round-trip rank, actual ordinal, offsets, seconds, nulls and peaks. Check validator and redaction. | history breaks or terminal rows invent starts or reveal private input | Cross-run coordination or service utilization |

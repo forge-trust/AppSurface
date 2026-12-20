@@ -26,6 +26,28 @@ internal sealed partial class CoverageRunWorkflow
     // This failure is local to one project. Keep it distinct from runner exceptions which close the run.
     private sealed class ResourceMismatchException(string cause) : Exception(cause);
 
+    /// <summary>
+    /// Starts a listing, a split host, or an unsplit command. Check the selected output before
+    /// reserving a process lease so a failed check cannot leave the supervisor awaiting attachment.
+    /// </summary>
+    private Task<CoverageRunProcessResult> RunVerifiedCommandAsync(
+        ProjectRunContext context,
+        IReadOnlyList<string> arguments,
+        string logFile,
+        CoverageRunOperation operation,
+        CoverageResourceGrant? grant,
+        string? copy = null)
+    {
+        VerifyLaunch(context.Request, context.Resources, copy, context.CancellationToken);
+        return _dependencies.ProcessRunner.RunAsync(
+            new CoverageRunProcessRequest("dotnet", arguments, context.Resolution.SolutionDirectory, logFile,
+                operation.ObserveBytes, operation.ReserveProcess())
+            {
+                ResourceGrant = grant,
+            },
+            context.CancellationToken);
+    }
+
     private static void VerifyLaunch(CoverageRunRequest request, CoverageProjectResources resources, string? copy,
         CancellationToken token)
     {
@@ -94,7 +116,7 @@ internal sealed partial class CoverageRunWorkflow
         var directories = new Dictionary<string, string>(ResourcePathComparer);
         foreach (var state in states)
         {
-            foreach (var json in state.TargetEvaluations.Skip(state.TargetEvaluations.Count > 1 ? 1 : 0))
+            foreach (var json in state.ResourceEvaluations)
             {
                 using var document = JsonDocument.Parse(json);
                 var properties = document.RootElement.GetProperty("Properties");
@@ -145,89 +167,28 @@ internal sealed partial class CoverageRunWorkflow
             token.ThrowIfCancellationRequested();
             var project = state.Entry.Project;
             var previous = state.Resources;
-            // The outer build describes project selection. Once the
-            // preflight has reported inner builds, only those inner targets carry test metadata.
-            IReadOnlyList<string> evaluations = state.TargetEvaluations.Count > 1
-                ? state.TargetEvaluations.GetRange(1, state.TargetEvaluations.Count - 1)
-                : state.TargetEvaluations;
+            var evaluations = state.ResourceEvaluations;
             var plan = request.TestHostPlans.GetValueOrDefault(project.FullPath);
             var reason = plan is null ? null : CoverageRunTestHosts.StepAsideReason(request, project, !request.InlineBuild);
             if (reason is not null) plan = null;
-            var targets = new List<CoverageResourceRequirements>();
-            var known = new List<(string Id, string? Host)>();
+            var discovery = new ProjectResourceDiscovery(requireItems: request.ResourceInputs is not null);
             string? failure = null;
-            var incomplete = false;
-            var missingOutput = false;
             try
             {
-                // Re-evaluate the built output, including conditional items and inner framework builds.
-                var inputs = request.ResourceInputs;
-                if (inputs is null && request.TestArguments.Count > 0)
-                {
-                    // Never change the legacy launch or reject its arguments just to emit warnings.
-                    try
-                    {
-                        var projected = CoverageResourceBuildInputs.Create(request.TestArguments, request.Configuration,
-                            resolution.SolutionDirectory);
-                        // In passive mode the collector already observes a standalone settings path.
-                        // Enforced runs always project explicit MSBuild properties, including settings.
-                        if (projected.EnvironmentOverrides.Count > 0 || projected.EvaluationArguments.Any(argument =>
-                            !argument.StartsWith("-property:RunSettingsFilePath=", StringComparison.OrdinalIgnoreCase)
-                            || argument.Contains(';')))
-                            inputs = projected;
-                    }
-                    catch (Exception error) when (error is FormatException or CoverageExecutionException)
-                    {
-                        throw new InvalidDataException("Build inputs could not be projected for resource discovery.");
-                    }
-                }
-                if (inputs is not null && (request.ResourceInputs is null || (!request.DryRun && !request.NoBuild)))
-                {
-                    var refreshed = await CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
-                        project, request.Configuration, resolution.SolutionDirectory, _dependencies.ProcessRunner,
-                        supervisor, inputs, token);
-                    if (plan is not null && (refreshed.Count != 1
-                        || CoverageRunTestHosts.TryReadPlan(refreshed[0]) is not { } actual
-                        || !actual.Hosts.SequenceEqual(plan.Hosts)
-                        // A warning-only projection can describe a caller-selected directory
-                        // different from the legacy host plan. Only enforced copies must match.
-                        || (request.ResourceInputs is not null && actual.TargetDirectory != plan.TargetDirectory)))
-                    {
-                        throw new InvalidDataException("The built output no longer matches the selected TestHosts.");
-                    }
-                    evaluations = refreshed;
-                }
-
+                evaluations = await RefreshResourceEvaluationsAsync(
+                    request, resolution.SolutionDirectory, project, plan, supervisor, token) ?? evaluations;
                 if (evaluations.Count == 0) throw new InvalidDataException("Missing target evaluation.");
                 foreach (var json in evaluations)
                 {
-                    using var document = JsonDocument.Parse(json);
-                    if (!document.RootElement.TryGetProperty("Properties", out var properties)
-                        || properties.ValueKind != JsonValueKind.Object)
-                    {
-                        throw new InvalidDataException("Missing MSBuild properties.");
-                    }
-                    var hosts = CoverageRunTestHosts.ParseNames(ReadProperty(properties, "TestHosts"));
-                    var items = ReadResourceItems(document.RootElement, required: request.ResourceInputs is not null);
-                    CoverageResourceResolver.ValidateItems(hosts, items);
-                    known.AddRange(items);
-                    var path = ReadProperty(properties, "TargetPath");
-                    if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || !File.Exists(path))
-                    {
-                        incomplete = true;
-                        missingOutput |= !string.IsNullOrEmpty(path) || items.Count != 0;
-                        continue;
-                    }
-
-                    if (outputs is not null) CheckResourceOutput(outputs, path, project.RelativePath);
-                    targets.Add(CoverageResourceResolver.Resolve(path, hosts, items, token));
+                    discovery.ReadTarget(json, project, outputs, token);
                 }
-                if (incomplete && !request.DryRun)
+
+                if (discovery.Incomplete && !request.DryRun)
                 {
                     const string message = "The selected TargetPath is missing or is not an absolute built assembly path.";
                     if (request.ResourceInputs is not null)
                         failure = message;
-                    else if (missingOutput && (!inline || afterInlineBuild))
+                    else if (discovery.MissingOutput && (!inline || afterInlineBuild))
                         await WarnAsync(message);
                 }
             }
@@ -237,7 +198,7 @@ internal sealed partial class CoverageRunWorkflow
             }
             catch (Exception exception) when (IsMetadataError(exception))
             {
-                incomplete = true;
+                discovery.Incomplete = true;
                 var detail = MetadataError(exception);
                 if (request.ResourceInputs is not null && !request.DryRun)
                 {
@@ -254,25 +215,7 @@ internal sealed partial class CoverageRunWorkflow
 
             if (evaluations.Count > 1) reason ??= "multiple target frameworks";
             if (!inline || afterInlineBuild) state.TargetEvaluations.Clear();
-            var all = ResourceSet(known.Select(x => x.Id).Concat(targets.SelectMany(t => t.All)));
-            var discovery = ResourceSet(targets.SelectMany(t => t.Discovery));
-            var shared = CoverageRunTestHosts.SharesTestProcessSlots(request, project);
-            var hostLimit = CoverageRunTestHosts.HostLimit(request, project, plan?.AllHosts.Count ?? 1);
-            CoverageResourceJob Job(int rank, IReadOnlyList<string> ids) =>
-                new(state.Entry.ExecutionIndex, rank, hostLimit, shared, ids);
-            CoverageResourceJob HostJob(string host, int rank)
-            {
-                var direct = known.Where(x => string.IsNullOrEmpty(x.Host) ||
-                    string.Equals(x.Host, host, StringComparison.OrdinalIgnoreCase)).Select(x => x.Id);
-                return Job(rank, ResourceSet(direct.Concat(targets.SelectMany(t => t.Hosts[host]))));
-            }
-
-            state.Resources = new CoverageProjectResources(
-                plan, targets,
-                plan is null ? [] : Enumerable.Range(0, plan.AllHosts.Count + 1).Select(i => Job(i, discovery)).ToArray(),
-                plan is null ? [Job(0, all)] : plan.AllHosts.Select(HostJob).ToArray(),
-                reason ?? targets.Select(t => t.FallbackReason).FirstOrDefault(s => s is not null),
-                failure, incomplete);
+            state.Resources = discovery.CreatePlan(request, state.Entry, plan, reason, failure);
             if (afterInlineBuild && previous is not null)
             {
                 // Preserve the job that actually ran. The late discovery only supplies its reported IDs.
@@ -283,6 +226,124 @@ internal sealed partial class CoverageRunWorkflow
         if (!inline || request.DryRun || afterInlineBuild)
         {
             await PrintResourcePlanAsync(request, states, console, token);
+        }
+    }
+
+    /// <summary>Returns updated inner builds, or null when the preflight already describes the selected output.</summary>
+    private async Task<IReadOnlyList<string>?> RefreshResourceEvaluationsAsync(
+        CoverageRunRequest request,
+        string solutionDirectory,
+        CoverageRunProject project,
+        CoverageRunTestHostPlan? plan,
+        CoverageRunWatchdogSupervisor supervisor,
+        CancellationToken token)
+    {
+        if (request.ResourceInputs is not null && (request.DryRun || request.NoBuild)) return null;
+        var inputs = request.ResourceInputs ?? ProjectPassiveInputs(request, solutionDirectory);
+        if (inputs is null) return null;
+
+        var refreshed = await CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
+            project, request.Configuration, solutionDirectory, _dependencies.ProcessRunner, supervisor, inputs, token);
+        if (plan is not null && (refreshed.Count != 1
+            || CoverageRunTestHosts.TryReadPlan(refreshed[0]) is not { } actual
+            || !actual.Hosts.SequenceEqual(plan.Hosts)
+            // A warning-only projection can describe a caller-selected directory
+            // different from the legacy host plan. Only enforced copies must match.
+            || (request.ResourceInputs is not null && actual.TargetDirectory != plan.TargetDirectory)))
+        {
+            throw new InvalidDataException("The built output no longer matches the selected TestHosts.");
+        }
+
+        return refreshed;
+    }
+
+    /// <summary>Projects build inputs for warnings without changing the unrestricted test command or its verdict.</summary>
+    private static CoverageResourceBuildInputs? ProjectPassiveInputs(CoverageRunRequest request, string solutionDirectory)
+    {
+        if (request.TestArguments.Count == 0) return null;
+        try
+        {
+            var projected = CoverageResourceBuildInputs.Create(request.TestArguments, request.Configuration, solutionDirectory);
+            // The collector already observes a standalone settings path in passive mode.
+            var requiresEvaluation = projected.EnvironmentOverrides.Count > 0 || projected.EvaluationArguments.Any(argument =>
+                !argument.StartsWith("-property:RunSettingsFilePath=", StringComparison.OrdinalIgnoreCase)
+                || argument.Contains(';'));
+            return requiresEvaluation ? projected : null;
+        }
+        catch (Exception error) when (error is FormatException or CoverageExecutionException)
+        {
+            throw new InvalidDataException("Build inputs could not be projected for resource discovery.");
+        }
+    }
+
+    /// <summary>
+    /// Accumulates one project's declarations and resolved targets. Earlier declarations still
+    /// contribute to the reported plan if an assembly is unavailable or a later target fails.
+    /// </summary>
+    /// <param name="requireItems">Enforced discovery requires an explicit item collection even if it is empty.</param>
+    private sealed class ProjectResourceDiscovery(bool requireItems)
+    {
+        private readonly List<CoverageResourceRequirements> _targets = [];
+        private readonly List<(string Id, string? Host)> _known = [];
+
+        /// <summary>At least one evaluation or assembly could not be resolved.</summary>
+        internal bool Incomplete { get; set; }
+
+        /// <summary>A declared path or resource has no usable assembly for passive diagnostics.</summary>
+        internal bool MissingOutput { get; private set; }
+
+        /// <summary>Reads one target and checks output isolation when the run supplies an enforced directory map.</summary>
+        internal void ReadTarget(string json, CoverageRunProject project, Dictionary<string, string>? outputs, CancellationToken token)
+        {
+            using var document = JsonDocument.Parse(json);
+            if (!document.RootElement.TryGetProperty("Properties", out var properties)
+                || properties.ValueKind != JsonValueKind.Object)
+            {
+                throw new InvalidDataException("Missing MSBuild properties.");
+            }
+            var hosts = CoverageRunTestHosts.ParseNames(ReadProperty(properties, "TestHosts"));
+            var items = ReadResourceItems(document.RootElement, required: requireItems);
+            CoverageResourceResolver.ValidateItems(hosts, items);
+            _known.AddRange(items);
+            var path = ReadProperty(properties, "TargetPath");
+            if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || !File.Exists(path))
+            {
+                Incomplete = true;
+                MissingOutput |= !string.IsNullOrEmpty(path) || items.Count != 0;
+                return;
+            }
+
+            if (outputs is not null) CheckResourceOutput(outputs, path, project.RelativePath);
+            _targets.Add(CoverageResourceResolver.Resolve(path, hosts, items, token));
+        }
+
+        /// <summary>Creates one unsplit job or a set of listings and executions in declared host order.</summary>
+        internal CoverageProjectResources CreatePlan(
+            CoverageRunRequest request,
+            CoverageRunScheduleEntry entry,
+            CoverageRunTestHostPlan? plan,
+            string? reason,
+            string? failure)
+        {
+            var all = ResourceSet(_known.Select(x => x.Id).Concat(_targets.SelectMany(t => t.All)));
+            var discovery = ResourceSet(_targets.SelectMany(t => t.Discovery));
+            var shared = CoverageRunTestHosts.SharesTestProcessSlots(request, entry.Project);
+            var hostLimit = CoverageRunTestHosts.HostLimit(request, entry.Project, plan?.AllHosts.Count ?? 1);
+            CoverageResourceJob Job(int rank, IReadOnlyList<string> ids) =>
+                new(entry.ExecutionIndex, rank, hostLimit, shared, ids);
+            CoverageResourceJob HostJob(string host, int rank)
+            {
+                var direct = _known.Where(x => string.IsNullOrEmpty(x.Host) ||
+                    string.Equals(x.Host, host, StringComparison.OrdinalIgnoreCase)).Select(x => x.Id);
+                return Job(rank, ResourceSet(direct.Concat(_targets.SelectMany(t => t.Hosts[host]))));
+            }
+
+            return new CoverageProjectResources(
+                plan, _targets,
+                plan is null ? [] : Enumerable.Range(0, plan.AllHosts.Count + 1).Select(i => Job(i, discovery)).ToArray(),
+                plan is null ? [Job(0, all)] : plan.AllHosts.Select(HostJob).ToArray(),
+                reason ?? _targets.Select(t => t.FallbackReason).FirstOrDefault(s => s is not null),
+                failure, Incomplete);
         }
     }
 

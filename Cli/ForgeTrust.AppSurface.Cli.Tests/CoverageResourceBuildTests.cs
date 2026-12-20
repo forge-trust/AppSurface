@@ -98,13 +98,14 @@ public sealed class CoverageResourceBuildTests
         await using var supervisor = CreateSupervisor(console);
         var project = Project(directory.Path);
         var targetPath = TestPathUtils.PathUnder(directory.Path, "bin", "Sample.Tests.dll");
-        var runner = new ResourceEvaluationRunner(_ => ResourceEvaluationJson("net10.0", "", targetPath));
+        var expected = ResourceEvaluationJson("net10.0", "", targetPath);
+        var runner = new ResourceEvaluationRunner(_ => expected);
         var inputs = CoverageResourceBuildInputs.Create(["--environment", "MODE=test"], "Release");
 
         var result = await CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
             project, "Release", directory.Path, runner, supervisor, inputs, CancellationToken.None);
 
-        Assert.Equal(runner.LastStandardOutput, Assert.Single(result));
+        Assert.Equal(expected, Assert.Single(result));
         var request = Assert.Single(runner.Requests);
         Assert.Contains("-getItem:TestHostResource", request.Arguments);
         Assert.Contains("-getProperty:TargetPath", request.Arguments);
@@ -305,21 +306,6 @@ public sealed class CoverageResourceBuildTests
         TimeProvider.System,
         CancellationToken.None);
 
-    private sealed class ResourceEvaluationRunner(Func<CoverageRunProcessRequest, string> outputFactory) : ICoverageRunProcessRunner
-    {
-        public List<CoverageRunProcessRequest> Requests { get; } = [];
-
-        public string? LastStandardOutput { get; private set; }
-
-        public Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
-        {
-            Requests.Add(request);
-            request.Lease.Complete(processExited: true);
-            LastStandardOutput = outputFactory(request);
-            return Task.FromResult(new CoverageRunProcessResult(0, LastStandardOutput, StandardOutput: LastStandardOutput));
-        }
-    }
-
     [Fact]
     public void Create_ResolvesOnlyCommandLinePathsAndRespectsQuotedPropertyValues()
     {
@@ -365,9 +351,13 @@ public sealed class CoverageResourceBuildTests
         Assert.Equal("", inputs.EnvironmentOverrides["MODE"]);
         Assert.True(inputs.NoRestore);
         Assert.False(inputs.NoBuild);
-        Assert.Contains(inputs.ListingArguments, argument => argument.StartsWith("--settings=", StringComparison.Ordinal));
+        Assert.Contains("--settings=runsettings.runsettings", inputs.ListingArguments);
+        Assert.Contains("-s", inputs.ListingArguments);
+        Assert.Contains("runsettings.runsettings", inputs.ListingArguments);
         Assert.Contains("--test-adapter-path=adapters", inputs.ListingArguments);
-        Assert.DoesNotContain("--settings", inputs.BuildArguments);
+        Assert.DoesNotContain(inputs.BuildArguments, argument =>
+            argument is "--settings" or "-s" or "runsettings.runsettings"
+            || argument.StartsWith("--settings=", StringComparison.Ordinal));
         Assert.Contains("--version-suffix=preview", inputs.BuildArguments);
         Assert.Contains("-property:VersionSuffix=preview", inputs.EvaluationArguments);
         Assert.Contains(inputs.BuildArguments, argument => argument.StartsWith("--verbosity=", StringComparison.Ordinal));
@@ -414,7 +404,7 @@ public sealed class CoverageResourceBuildTests
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
-        var runner = new ResourceEvaluationResultRunner(_ => new CoverageRunProcessResult(
+        var runner = new ResourceEvaluationRunner(_ => new CoverageRunProcessResult(
             exitCode, "evaluation failed", StandardOutput: standardOutput));
 
         var exception = await Assert.ThrowsAsync<InvalidDataException>(() => CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
@@ -432,7 +422,7 @@ public sealed class CoverageResourceBuildTests
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
         var path = TestPathUtils.PathUnder(directory.Path, "bin", "Sample.Tests.dll");
-        var runner = new ResourceEvaluationResultRunner(_ => Output(ResourceEvaluationJson("net10.0", "", path)));
+        var runner = new ResourceEvaluationRunner(_ => ResourceEvaluationJson("net10.0", "", path));
 
         var exception = await Assert.ThrowsAsync<InvalidDataException>(() => CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
             Project(directory.Path), "Debug", directory.Path, runner, supervisor,
@@ -454,7 +444,7 @@ public sealed class CoverageResourceBuildTests
         var project = Project(directory.Path);
         var resolution = new CoverageProjectResolution(null, directory.Path, [project], []);
         var evaluatedFramework = frameworks.Length == 0 ? singleFramework : "";
-        var runner = new ResourceEvaluationResultRunner(_ => Output(CapabilityEvaluationJson(evaluatedFramework, frameworks)));
+        var runner = new ResourceEvaluationRunner(_ => CapabilityEvaluationJson(evaluatedFramework, frameworks));
         var inputs = CoverageResourceBuildInputs.Create(["--framework", selectedFramework], "Debug");
 
         var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
@@ -473,9 +463,18 @@ public sealed class CoverageResourceBuildTests
         await using var supervisor = CreateSupervisor(console);
         var inputs = CoverageResourceBuildInputs.Create(["-p:RuntimeIdentifier=linux-x64"], "Debug");
         Assert.Equal("linux-x64", inputs.RuntimeIdentifier);
-        var runner = new ResourceEvaluationResultRunner(_ => throw new OperationCanceledException());
-        await Assert.ThrowsAsync<OperationCanceledException>(() => CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
-            Project(directory.Path), "Debug", directory.Path, runner, supervisor, inputs, CancellationToken.None));
+        using var cancellation = new CancellationTokenSource();
+        var runner = new ResourceEvaluationRunner(_ =>
+        {
+            cancellation.Cancel();
+            return "";
+        });
+
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(() => CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
+            Project(directory.Path), "Debug", directory.Path, runner, supervisor, inputs, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.Contains("-property:RuntimeIdentifier=linux-x64", Assert.Single(runner.Requests).Arguments);
     }
 
     [Theory]
@@ -493,7 +492,7 @@ public sealed class CoverageResourceBuildTests
         var frameworks = scenario == "empty-framework-list" ? ";;" : "net8.0;net10.0";
         var inputs = CoverageResourceBuildInputs.Create(
             scenario == "unselected-framework" ? ["--framework=net12.0"] : [], "Debug");
-        var runner = new ResourceEvaluationResultRunner(request =>
+        var runner = new ResourceEvaluationRunner(request =>
         {
             var framework = TargetFrameworkArgument(request.Arguments);
             if (framework is null) return Output(ResourceEvaluationJson("", frameworks, ""));
@@ -519,17 +518,24 @@ public sealed class CoverageResourceBuildTests
     private static CoverageRunProcessResult Output(string output) =>
         new(0, output, StandardOutput: output);
 
-    private sealed class ResourceEvaluationResultRunner(
+    /// <summary>Runs successful JSON queries and explicit process outcomes with the same lease and cancellation handling.</summary>
+    private sealed class ResourceEvaluationRunner(
         Func<CoverageRunProcessRequest, CoverageRunProcessResult> resultFactory) : ICoverageRunProcessRunner
     {
+        public ResourceEvaluationRunner(Func<CoverageRunProcessRequest, string> outputFactory)
+            : this(request => Output(outputFactory(request)))
+        {
+        }
+
         public List<CoverageRunProcessRequest> Requests { get; } = [];
 
         public Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
         {
             Requests.Add(request);
             request.Lease.Complete(processExited: true);
-            return Task.FromResult(resultFactory(request));
+            var result = resultFactory(request);
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(result);
         }
     }
-
 }

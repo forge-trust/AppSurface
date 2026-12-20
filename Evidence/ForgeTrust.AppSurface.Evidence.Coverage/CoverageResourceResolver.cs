@@ -123,10 +123,7 @@ internal static class CoverageResourceResolver
         var allHosts = new[] { DefaultHost }.Concat(hosts).ToArray();
         var hostSets = allHosts.ToDictionary(host => host, _ => new HashSet<string>(NameComparer), NameComparer);
         var providerRequirements = new HashSet<string>(NameComparer);
-        var fallback = DiscoveryFallback.None;
-        var sawXunitTest = false;
-        var sawPotentialTest = false;
-        var customTraitDiscovery = false;
+        var reader = new XunitMetadataReader(context, cancellationToken);
 
         foreach (var item in items)
         {
@@ -144,113 +141,24 @@ internal static class CoverageResourceResolver
             }
         }
 
-        var assemblyTraits = context.ReadTraits(targetManifest, targetManifest.Reader.GetAssemblyDefinition().GetCustomAttributes(),
-            ref customTraitDiscovery, ref fallback);
-        var targetTypes = context.GetTargetTypes(targetManifest).ToArray();
-        // Each declaring module owns its method handles. Walk them separately for each concrete
-        // class so inherited cases never collide on method token or display name.
-
-        foreach (var concreteType in targetTypes)
+        foreach (var test in reader.ReadTests(targetManifest))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var definition = concreteType.Image.Reader.GetTypeDefinition(concreteType.Handle);
-            if ((definition.Attributes & (TypeAttributes.Abstract | TypeAttributes.Interface)) != 0
-                || concreteType.FullName == "<Module>")
+            var requirements = ReadResourceIds(test.Traits, test.TypeName, test.MethodToken);
+            var assignments = ReadHostAssignments(test.Traits, hosts);
+            if (test.IsProvider)
             {
-                continue;
+                providerRequirements.UnionWith(requirements);
+                providerRequirements.UnionWith(GetApplicableItems(items, assignments));
             }
 
-            var classChain = context.GetClassChain(concreteType);
-            var classTraits = new List<TraitValue>(assemblyTraits);
-            var collectionNames = new List<string>();
-            foreach (var classType in classChain)
+            foreach (var assignedHost in assignments)
             {
-                var classDefinition = classType.Image.Reader.GetTypeDefinition(classType.Handle);
-                classTraits.AddRange(context.ReadTraits(classType.Image, classDefinition.GetCustomAttributes(),
-                    ref customTraitDiscovery, ref fallback));
-                if (collectionNames.Count == 0)
-                    collectionNames.AddRange(context.ReadCollectionNames(classType.Image, classDefinition.GetCustomAttributes()));
-            }
-
-            var overridden = new HashSet<(MetadataImage, MethodDefinitionHandle)>();
-            foreach (var methodType in classChain)
-            {
-                var declaringDefinition = methodType.Image.Reader.GetTypeDefinition(methodType.Handle);
-                foreach (var methodHandle in declaringDefinition.GetMethods())
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (overridden.Contains((methodType.Image, methodHandle))) continue;
-                    var method = methodType.Image.Reader.GetMethodDefinition(methodHandle);
-                    var methodAttributes = method.GetCustomAttributes();
-                    var methodClassification = context.ClassifyMethod(methodType.Image, methodAttributes,
-                        ref customTraitDiscovery, ref fallback, cancellationToken);
-                    List<TraitValue>? overrideTraits = null;
-                    if (IsOverride(method))
-                    {
-                        // xUnit v2 inherits the test and provider independently of its traits. The
-                        // closest method declaring traits supplies the method-level set as a whole.
-                        var ancestors = FindOverriddenMethods(classChain, methodType, method, out var ambiguous);
-                        overrideTraits = context.ReadTraits(methodType.Image, methodAttributes,
-                            ref customTraitDiscovery, ref fallback).ToList();
-                        foreach (var (image, handle) in ancestors)
-                        {
-                            if (!ambiguous) overridden.Add((image, handle));
-                            var attributes = image.Reader.GetMethodDefinition(handle).GetCustomAttributes();
-                            var inherited = context.ClassifyMethod(image, attributes,
-                                ref customTraitDiscovery, ref fallback, cancellationToken);
-                            methodClassification = new MethodClassification(
-                                methodClassification.IsTest || inherited.IsTest,
-                                methodClassification.IsProvider || inherited.IsProvider,
-                                methodClassification.PotentialTest || inherited.PotentialTest);
-                            if (overrideTraits.Count == 0 || ambiguous)
-                                overrideTraits.AddRange(context.ReadTraits(image, attributes,
-                                    ref customTraitDiscovery, ref fallback));
-                        }
-
-                        if (ambiguous && methodClassification.IsTest) fallback = DiscoveryFallback.Unknown;
-                    }
-
-                    sawPotentialTest |= methodClassification.PotentialTest;
-                    if (!methodClassification.IsTest && !methodClassification.PotentialTest)
-                    {
-                        continue;
-                    }
-
-                    sawXunitTest |= methodClassification.IsTest;
-                    var traits = new List<TraitValue>(classTraits);
-                    traits.AddRange(overrideTraits ?? context.ReadTraits(methodType.Image, methodAttributes,
-                        ref customTraitDiscovery, ref fallback));
-                    var collectionTraitValues = context.ReadCollectionTraits(collectionNames,
-                        ref customTraitDiscovery, ref fallback, cancellationToken);
-                    // xUnit v2 exposes the member's host through the adapter, never a trait
-                    // attached to its collection definition. Only resource declarations flow here.
-                    traits.AddRange(collectionTraitValues.Where(t => NameComparer.Equals(t.Name, ResourceTraitName)));
-
-                    var requirements = ReadResourceIds(traits, concreteType.FullName, MetadataTokens.GetToken(methodHandle));
-                    var assignments = ReadHostAssignments(traits, hosts);
-                    if (methodClassification.IsProvider)
-                    {
-                        providerRequirements.UnionWith(requirements);
-                        providerRequirements.UnionWith(GetApplicableItems(items, assignments));
-                    }
-
-                    foreach (var assignedHost in assignments)
-                    {
-                        hostSets[assignedHost].UnionWith(requirements);
-                    }
-                }
+                hostSets[assignedHost].UnionWith(requirements);
             }
         }
 
-        if (customTraitDiscovery && !items.Any(item => item.Host is null))
-        {
-            throw new InvalidDataException(
-                "A custom trait discoverer can produce resource requirements that are not declared project-wide.");
-        }
-
+        var fallback = reader.CompleteDiscovery(items);
         var all = hostSets.Values.SelectMany(values => values).ToHashSet(NameComparer);
-        if (!sawXunitTest && (sawPotentialTest || items.Count > 0))
-            fallback = DiscoveryFallback.Unknown;
         if (fallback != DiscoveryFallback.None)
         {
             providerRequirements.Clear();
@@ -279,57 +187,8 @@ internal static class CoverageResourceResolver
             snapshots);
     }
 
-    private static bool IsOverride(MethodDefinition method) =>
-        (method.Attributes & (MethodAttributes.Virtual | MethodAttributes.NewSlot)) == MethodAttributes.Virtual;
-
-    /// <summary>
-    /// Finds declarations compatible with a reused virtual slot. A virtual overload with the same name,
-    /// generic arity and parameter count can require type substitution across modules. In that case
-    /// keep every candidate and use the project union instead of guessing a slot by metadata token.
-    /// </summary>
-    private static List<(MetadataImage Image, MethodDefinitionHandle Handle)> FindOverriddenMethods(
-        IReadOnlyList<TypeNode> chain, TypeNode declaringType, MethodDefinition method, out bool ambiguous)
-    {
-        var candidates = new List<(MetadataImage, MethodDefinitionHandle)>();
-        var name = declaringType.Image.Reader.GetString(method.Name);
-        var shape = Shape(declaringType.Image.Reader, method);
-        ambiguous = false;
-        var seenDeclaration = false;
-        foreach (var ancestor in chain.SkipWhile(node => node != declaringType).Skip(1))
-        {
-            var reader = ancestor.Image.Reader;
-            var count = candidates.Count;
-            var introducesSlot = false;
-            foreach (var handle in reader.GetTypeDefinition(ancestor.Handle).GetMethods())
-            {
-                var candidate = reader.GetMethodDefinition(handle);
-                if ((candidate.Attributes & MethodAttributes.Virtual) == 0
-                    || !reader.StringComparer.Equals(candidate.Name, name)
-                    || Shape(reader, candidate) != shape) continue;
-                candidates.Add((ancestor.Image, handle));
-                introducesSlot |= !IsOverride(candidate);
-            }
-
-            ambiguous |= candidates.Count > count + 1 || (seenDeclaration && candidates.Count > count);
-            seenDeclaration |= introducesSlot;
-        }
-
-        return candidates;
-
-        static (int Arity, int Parameters) Shape(MetadataReader reader, MethodDefinition definition)
-        {
-            var signature = reader.GetBlobReader(definition.Signature);
-            var header = signature.ReadSignatureHeader();
-            var arity = header.IsGeneric ? signature.ReadCompressedInteger() : 0;
-            return (arity, signature.ReadCompressedInteger());
-        }
-    }
-
     private static IReadOnlyList<string> Freeze(IEnumerable<string> values) =>
         Array.AsReadOnly(values.OrderBy(value => value, NameComparer).ToArray());
-
-    private static DiscoveryFallback Max(DiscoveryFallback left, DiscoveryFallback right) =>
-        left > right ? left : right;
 
     private static HashSet<string> ReadResourceIds(IEnumerable<TraitValue> traits, string typeName, int methodToken)
     {
@@ -467,75 +326,169 @@ internal static class CoverageResourceResolver
         }
     }
 
-    private sealed class MetadataContext : IDisposable
+    /// <summary>
+    /// Reads xUnit discovery metadata for one resolution. Discovery state only grows, while the context
+    /// owns type binding and the lifetime of every image used by the reader.
+    /// </summary>
+    private sealed class XunitMetadataReader
     {
-        private readonly string _root;
+        private readonly MetadataContext _context;
         private readonly CancellationToken _cancellationToken;
-        private readonly Dictionary<string, MetadataImage> _images = new(PathComparer);
-        private readonly Dictionary<(MetadataImage Image, TypeDefinitionHandle Type), TypeNode> _types = [];
-        private readonly Dictionary<string, Dictionary<string, TypeNode>> _typesByAssembly = new(NameComparer);
-        private readonly Dictionary<string, MetadataImage> _assemblies = new(StringComparer.OrdinalIgnoreCase);
-        private readonly List<MetadataFileSnapshot> _snapshots = [];
         private readonly HashSet<MetadataImage> _scannedCollections = [];
         private readonly Dictionary<string, List<TypeNode>> _collectionDefinitions = new(StringComparer.Ordinal);
+        private bool _sawXunitTest;
+        private bool _sawPotentialTest;
+        private bool _customTraitDiscovery;
+        private DiscoveryFallback _fallback;
 
-        public MetadataContext(string root, CancellationToken cancellationToken)
+        public XunitMetadataReader(MetadataContext context, CancellationToken cancellationToken)
         {
-            _root = Path.GetFullPath(root);
+            _context = context;
             _cancellationToken = cancellationToken;
         }
 
-        public IReadOnlyList<MetadataFileSnapshot> Snapshots => _snapshots.AsReadOnly();
+        /// <summary>One effective test method with the identity used for resource diagnostics.</summary>
+        public readonly record struct DiscoveredTest(
+            string TypeName, int MethodToken, IReadOnlyList<TraitValue> Traits, bool IsProvider);
 
-        public MetadataImage ReadAssembly(string path, string? expectedSimpleName, string relativePath)
+        /// <summary>
+        /// Enumerates test methods in metadata order, applying assembly, class, collection and method traits.
+        /// Consume all methods before calling <see cref="CompleteDiscovery"/> to include every fallback.
+        /// </summary>
+        public IEnumerable<DiscoveredTest> ReadTests(MetadataImage targetManifest)
         {
-            var image = ReadImage(path, expectedSimpleName, relativePath, requireAssembly: true);
-            ReadModuleFiles(image);
-            return image;
+            var assemblyTraits = ReadTraits(targetManifest, targetManifest.Reader.GetAssemblyDefinition().GetCustomAttributes());
+            var targetTypes = _context.GetTargetTypes(targetManifest).ToArray();
+            // Each declaring module owns its method handles. Walk them separately for each concrete
+            // class so inherited cases never collide on method token or display name.
+            foreach (var concreteType in targetTypes)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+                var definition = concreteType.Image.Reader.GetTypeDefinition(concreteType.Handle);
+                if ((definition.Attributes & (TypeAttributes.Abstract | TypeAttributes.Interface)) != 0
+                    || concreteType.FullName == "<Module>")
+                {
+                    continue;
+                }
+
+                var classChain = _context.GetClassChain(concreteType);
+                var classTraits = new List<TraitValue>(assemblyTraits);
+                var collectionNames = new List<string>();
+                foreach (var classType in classChain)
+                {
+                    var classDefinition = classType.Image.Reader.GetTypeDefinition(classType.Handle);
+                    classTraits.AddRange(ReadTraits(classType.Image, classDefinition.GetCustomAttributes()));
+                    if (collectionNames.Count == 0)
+                        collectionNames.AddRange(ReadCollectionNames(classType.Image, classDefinition.GetCustomAttributes()));
+                }
+
+                var overridden = new HashSet<(MetadataImage, MethodDefinitionHandle)>();
+                foreach (var methodType in classChain)
+                {
+                    var declaringDefinition = methodType.Image.Reader.GetTypeDefinition(methodType.Handle);
+                    foreach (var methodHandle in declaringDefinition.GetMethods())
+                    {
+                        _cancellationToken.ThrowIfCancellationRequested();
+                        if (overridden.Contains((methodType.Image, methodHandle))) continue;
+                        var method = methodType.Image.Reader.GetMethodDefinition(methodHandle);
+                        var (methodClassification, methodTraits) = ReadEffectiveMethod(classChain, methodType, method, overridden);
+
+                        _sawPotentialTest |= methodClassification.PotentialTest;
+                        if (!methodClassification.IsTest && !methodClassification.PotentialTest)
+                        {
+                            continue;
+                        }
+
+                        _sawXunitTest |= methodClassification.IsTest;
+                        var traits = new List<TraitValue>(classTraits);
+                        traits.AddRange(methodTraits);
+                        var collectionTraitValues = ReadCollectionTraits(collectionNames);
+                        // xUnit v2 exposes the member's host through the adapter, never a trait
+                        // attached to its collection definition. Only resource declarations flow here.
+                        traits.AddRange(collectionTraitValues.Where(t => NameComparer.Equals(t.Name, ResourceTraitName)));
+
+                        yield return new DiscoveredTest(concreteType.FullName, MetadataTokens.GetToken(methodHandle),
+                            traits, methodClassification.IsProvider);
+                    }
+                }
+            }
         }
 
-        public IEnumerable<TypeNode> GetTargetTypes(MetadataImage manifest) =>
-            _images.Values.Where(image => image.AssemblyName == manifest.AssemblyName).SelectMany(GetTypes);
-
-        public IReadOnlyList<TypeNode> GetClassChain(TypeNode concreteType)
+        /// <summary>
+        /// Reads the effective test classification and method traits, including inherited declarations.
+        /// Traits on non-test overrides are still inspected for custom discoverers.
+        /// </summary>
+        private (MethodClassification Classification, IReadOnlyList<TraitValue> Traits) ReadEffectiveMethod(
+            IReadOnlyList<TypeNode> classChain,
+            TypeNode methodType,
+            MethodDefinition method,
+            HashSet<(MetadataImage, MethodDefinitionHandle)> overridden)
         {
-            var chain = new List<TypeNode>();
-            var seen = new HashSet<TypeIdentity>();
-            var current = concreteType;
-            while (true)
+            var methodAttributes = method.GetCustomAttributes();
+            var methodClassification = ClassifyMethod(methodType.Image, methodAttributes);
+            List<TraitValue>? overrideTraits = null;
+            if (IsOverride(method))
             {
-                if (!seen.Add(current.Identity)) throw new InvalidDataException("Cyclic test class inheritance.");
-                chain.Add(current);
-                var definition = current.Image.Reader.GetTypeDefinition(current.Handle);
-                if (definition.BaseType.IsNil)
+                // xUnit v2 inherits the test and provider independently of its traits. The
+                // closest method declaring traits supplies the method-level set as a whole.
+                var ancestors = FindOverriddenMethods(classChain, methodType, method, out var ambiguous);
+                overrideTraits = ReadTraits(methodType.Image, methodAttributes).ToList();
+                foreach (var (image, handle) in ancestors)
                 {
-                    break;
+                    if (!ambiguous) overridden.Add((image, handle));
+                    var attributes = image.Reader.GetMethodDefinition(handle).GetCustomAttributes();
+                    var inherited = ClassifyMethod(image, attributes);
+                    methodClassification = new MethodClassification(
+                        methodClassification.IsTest || inherited.IsTest,
+                        methodClassification.IsProvider || inherited.IsProvider,
+                        methodClassification.PotentialTest || inherited.PotentialTest);
+                    if (overrideTraits.Count == 0 || ambiguous)
+                        overrideTraits.AddRange(ReadTraits(image, attributes));
                 }
 
-                var baseType = ResolveType(current.Image, definition.BaseType, requireResolved: true);
-                if (baseType is null)
-                {
-                    break;
-                }
-
-                current = baseType;
+                if (ambiguous && methodClassification.IsTest) RecordDiscovery(DiscoveryFallback.Unknown);
             }
 
-            return chain;
+            if (overrideTraits is not null) return (methodClassification, overrideTraits);
+            if (!methodClassification.IsTest && !methodClassification.PotentialTest)
+                return (methodClassification, Array.Empty<TraitValue>());
+            return (methodClassification, ReadTraits(methodType.Image, methodAttributes));
         }
 
-        public IReadOnlyList<TraitValue> ReadTraits(
+        /// <summary>
+        /// Validates project-wide declarations for custom traits and returns the strongest fallback.
+        /// </summary>
+        public DiscoveryFallback CompleteDiscovery(IReadOnlyList<(string Id, string? Host)> items)
+        {
+            if (_customTraitDiscovery && !items.Any(item => item.Host is null))
+            {
+                throw new InvalidDataException(
+                    "A custom trait discoverer can produce resource requirements that are not declared project-wide.");
+            }
+
+            if (!_sawXunitTest && (_sawPotentialTest || items.Count > 0))
+                RecordDiscovery(DiscoveryFallback.Unknown);
+            return _fallback;
+        }
+
+        private void RecordDiscovery(DiscoveryFallback fallback, bool customTraitDiscovery = false)
+        {
+            // A custom trait requires a project-wide declaration even if discovery is already unknown.
+            _customTraitDiscovery |= customTraitDiscovery;
+            if (fallback > _fallback) _fallback = fallback;
+        }
+
+        /// <summary>Reads standard traits and records any custom discoverer without executing it.</summary>
+        private IReadOnlyList<TraitValue> ReadTraits(
             MetadataImage image,
-            CustomAttributeHandleCollection attributes,
-            ref bool customTraitDiscovery,
-            ref DiscoveryFallback fallback)
+            CustomAttributeHandleCollection attributes)
         {
             var traits = new List<TraitValue>();
             foreach (var handle in attributes)
             {
                 _cancellationToken.ThrowIfCancellationRequested();
                 var attribute = image.Reader.GetCustomAttribute(handle);
-                var identity = GetAttributeType(image, attribute);
+                var identity = _context.GetAttributeType(image, attribute);
                 if (IsXunitAttribute(identity, "Xunit.TraitAttribute")
                     || IsXunitAttribute(identity, "Xunit.AssemblyTraitAttribute"))
                 {
@@ -548,22 +501,22 @@ internal static class CoverageResourceResolver
 
                 if (IsCustomTraitDiscoverer(identity))
                 {
-                    customTraitDiscovery = true;
-                    fallback = Max(fallback, DiscoveryFallback.Custom);
+                    RecordDiscovery(DiscoveryFallback.Custom, customTraitDiscovery: true);
                 }
             }
 
             return traits;
         }
 
-        public IReadOnlyList<string> ReadCollectionNames(MetadataImage image, CustomAttributeHandleCollection attributes)
+        /// <summary>Reads the collection memberships declared at this class level.</summary>
+        private IReadOnlyList<string> ReadCollectionNames(MetadataImage image, CustomAttributeHandleCollection attributes)
         {
             var names = new List<string>();
             foreach (var handle in attributes)
             {
                 _cancellationToken.ThrowIfCancellationRequested();
                 var attribute = image.Reader.GetCustomAttribute(handle);
-                if (!IsXunitAttribute(GetAttributeType(image, attribute), "Xunit.CollectionAttribute"))
+                if (!IsXunitAttribute(_context.GetAttributeType(image, attribute), "Xunit.CollectionAttribute"))
                 {
                     continue;
                 }
@@ -582,11 +535,9 @@ internal static class CoverageResourceResolver
             return names;
         }
 
-        public IReadOnlyList<TraitValue> ReadCollectionTraits(
-            IReadOnlyList<string> collectionNames,
-            ref bool customTraitDiscovery,
-            ref DiscoveryFallback fallback,
-            CancellationToken cancellationToken)
+        /// <summary>Reads traits from the nearest collection memberships, indexing loaded images on demand.</summary>
+        private IReadOnlyList<TraitValue> ReadCollectionTraits(
+            IReadOnlyList<string> collectionNames)
         {
             var traits = new List<TraitValue>();
             if (collectionNames.Count == 0)
@@ -597,7 +548,7 @@ internal static class CoverageResourceResolver
             EnsureCollectionDefinitions();
             foreach (var collectionName in collectionNames.Distinct(StringComparer.Ordinal))
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                _cancellationToken.ThrowIfCancellationRequested();
                 if (!_collectionDefinitions.TryGetValue(collectionName, out var definitions))
                 {
                     continue;
@@ -605,11 +556,10 @@ internal static class CoverageResourceResolver
 
                 foreach (var definition in definitions)
                 {
-                    foreach (var type in GetClassChain(definition))
+                    foreach (var type in _context.GetClassChain(definition))
                     {
                         var metadata = type.Image.Reader.GetTypeDefinition(type.Handle);
-                        traits.AddRange(ReadTraits(type.Image, metadata.GetCustomAttributes(),
-                            ref customTraitDiscovery, ref fallback));
+                        traits.AddRange(ReadTraits(type.Image, metadata.GetCustomAttributes()));
                     }
                 }
             }
@@ -617,21 +567,18 @@ internal static class CoverageResourceResolver
             return traits;
         }
 
-        public MethodClassification ClassifyMethod(
+        private MethodClassification ClassifyMethod(
             MetadataImage image,
-            CustomAttributeHandleCollection attributes,
-            ref bool customTraitDiscovery,
-            ref DiscoveryFallback fallback,
-            CancellationToken cancellationToken)
+            CustomAttributeHandleCollection attributes)
         {
             var isTest = false;
             var isProvider = false;
             var potentialTest = false;
             foreach (var handle in attributes)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                _cancellationToken.ThrowIfCancellationRequested();
                 var attribute = image.Reader.GetCustomAttribute(handle);
-                var type = GetAttributeType(image, attribute);
+                var type = _context.GetAttributeType(image, attribute);
                 var name = type.FullName;
                 if (IsXunitAttribute(type, "Xunit.FactAttribute") || IsXunitAttribute(type, "Xunit.TheoryAttribute"))
                 {
@@ -659,15 +606,14 @@ internal static class CoverageResourceResolver
 
                 // An assembly can mix xUnit facts with another adapter's tests, including
                 // attributes that wrap an adapter attribute outside its original namespace.
-                var discovery = ClassifyAttribute(type, out var derivedTest, out var derivedData, cancellationToken);
+                var discovery = ClassifyAttribute(type, out var derivedTest, out var derivedData);
                 isTest |= derivedTest;
                 potentialTest |= discovery == DiscoveryFallback.Unknown;
-                fallback = Max(fallback, discovery);
+                RecordDiscovery(discovery);
 
                 if (IsCustomTraitDiscoverer(type))
                 {
-                    customTraitDiscovery = true;
-                    fallback = Max(fallback, DiscoveryFallback.Custom);
+                    RecordDiscovery(DiscoveryFallback.Custom, customTraitDiscovery: true);
                 }
 
                 if (derivedData)
@@ -676,7 +622,7 @@ internal static class CoverageResourceResolver
                 }
             }
 
-            if (potentialTest && !isTest && !isProvider) fallback = DiscoveryFallback.Unknown;
+            if (potentialTest && !isTest && !isProvider) RecordDiscovery(DiscoveryFallback.Unknown);
             return new MethodClassification(isTest, isProvider, potentialTest);
         }
 
@@ -687,13 +633,12 @@ internal static class CoverageResourceResolver
         private DiscoveryFallback ClassifyAttribute(
             TypeReferenceInfo attributeType,
             out bool isTest,
-            out bool isData,
-            CancellationToken cancellationToken)
+            out bool isData)
         {
             isTest = false;
             isData = false;
             if (IsOtherAdapter(attributeType.FullName)) return DiscoveryFallback.Unknown;
-            var node = ResolveTypeReference(attributeType, requireResolved: false);
+            var node = _context.ResolveTypeReference(attributeType, requireResolved: false);
             if (node is null)
             {
                 return DiscoveryFallback.None;
@@ -702,14 +647,14 @@ internal static class CoverageResourceResolver
             var seen = new HashSet<TypeIdentity>();
             while (seen.Add(node.Identity))
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                _cancellationToken.ThrowIfCancellationRequested();
                 var baseHandle = node.Image.Reader.GetTypeDefinition(node.Handle).BaseType;
                 if (baseHandle.IsNil)
                 {
                     return DiscoveryFallback.None;
                 }
 
-                var baseInfo = GetTypeInfo(node.Image, baseHandle);
+                var baseInfo = _context.GetTypeInfo(node.Image, baseHandle);
                 if (IsOtherAdapter(baseInfo.FullName)) return DiscoveryFallback.Unknown;
                 if (IsXunitAttribute(baseInfo, "Xunit.FactAttribute")
                     || IsXunitAttribute(baseInfo, "Xunit.TheoryAttribute"))
@@ -724,7 +669,7 @@ internal static class CoverageResourceResolver
                     return DiscoveryFallback.Custom;
                 }
 
-                var next = ResolveType(node.Image, baseHandle, requireResolved: true);
+                var next = _context.ResolveType(node.Image, baseHandle, requireResolved: true);
                 if (next is null)
                 {
                     return DiscoveryFallback.None;
@@ -738,19 +683,19 @@ internal static class CoverageResourceResolver
 
         private bool IsCustomTraitDiscoverer(TypeReferenceInfo attributeType)
         {
-            var node = ResolveTypeReference(attributeType, requireResolved: false);
+            var node = _context.ResolveTypeReference(attributeType, requireResolved: false);
             if (node is null)
             {
                 return false;
             }
 
-            foreach (var type in GetClassChain(node))
+            foreach (var type in _context.GetClassChain(node))
             {
                 var attributes = type.Image.Reader.GetTypeDefinition(type.Handle).GetCustomAttributes();
                 foreach (var handle in attributes)
                 {
                     var attribute = type.Image.Reader.GetCustomAttribute(handle);
-                    if (IsXunitAttribute(GetAttributeType(type.Image, attribute), "Xunit.Sdk.TraitDiscovererAttribute"))
+                    if (IsXunitAttribute(_context.GetAttributeType(type.Image, attribute), "Xunit.Sdk.TraitDiscovererAttribute"))
                         return true;
                 }
             }
@@ -760,14 +705,14 @@ internal static class CoverageResourceResolver
 
         private void EnsureCollectionDefinitions()
         {
-            foreach (var type in _images.Values.Where(_scannedCollections.Add).SelectMany(GetTypes))
+            foreach (var type in _context.LoadedImages.Where(_scannedCollections.Add).SelectMany(_context.GetTypes))
             {
                 _cancellationToken.ThrowIfCancellationRequested();
                 var definition = type.Image.Reader.GetTypeDefinition(type.Handle);
                 foreach (var handle in definition.GetCustomAttributes())
                 {
                     var attribute = type.Image.Reader.GetCustomAttribute(handle);
-                    if (!IsXunitAttribute(GetAttributeType(type.Image, attribute), "Xunit.CollectionDefinitionAttribute"))
+                    if (!IsXunitAttribute(_context.GetAttributeType(type.Image, attribute), "Xunit.CollectionDefinitionAttribute"))
                     {
                         continue;
                     }
@@ -791,7 +736,128 @@ internal static class CoverageResourceResolver
             }
         }
 
-        private TypeNode? ResolveType(MetadataImage image, EntityHandle handle, bool requireResolved)
+        private static BlobReader AttributeArguments(MetadataImage image, CustomAttribute attribute)
+        {
+            var blob = image.Reader.GetBlobReader(attribute.Value);
+            if (blob.ReadUInt16() != 1) throw new InvalidDataException("Invalid custom attribute metadata.");
+            return blob;
+        }
+
+        private static bool IsXunitAttribute(TypeReferenceInfo type, string fullName) =>
+            string.Equals(type.FullName, fullName, StringComparison.Ordinal)
+            && string.Equals(type.AssemblyName, XunitCoreAssemblyName, StringComparison.OrdinalIgnoreCase)
+            && type.AssemblyMajorVersion == 2
+            && string.Equals(type.PublicKeyToken, XunitPublicKeyToken, StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsOverride(MethodDefinition method) =>
+            (method.Attributes & (MethodAttributes.Virtual | MethodAttributes.NewSlot)) == MethodAttributes.Virtual;
+
+        /// <summary>
+        /// Finds declarations compatible with a reused virtual slot. A virtual overload with the same name,
+        /// generic arity and parameter count can require type substitution across modules. In that case
+        /// keep every candidate and use the project union instead of guessing a slot by metadata token.
+        /// </summary>
+        private static List<(MetadataImage Image, MethodDefinitionHandle Handle)> FindOverriddenMethods(
+            IReadOnlyList<TypeNode> chain, TypeNode declaringType, MethodDefinition method, out bool ambiguous)
+        {
+            var candidates = new List<(MetadataImage, MethodDefinitionHandle)>();
+            var name = declaringType.Image.Reader.GetString(method.Name);
+            var shape = Shape(declaringType.Image.Reader, method);
+            ambiguous = false;
+            var seenDeclaration = false;
+            foreach (var ancestor in chain.SkipWhile(node => node != declaringType).Skip(1))
+            {
+                var reader = ancestor.Image.Reader;
+                var count = candidates.Count;
+                var introducesSlot = false;
+                foreach (var handle in reader.GetTypeDefinition(ancestor.Handle).GetMethods())
+                {
+                    var candidate = reader.GetMethodDefinition(handle);
+                    if ((candidate.Attributes & MethodAttributes.Virtual) == 0
+                        || !reader.StringComparer.Equals(candidate.Name, name)
+                        || Shape(reader, candidate) != shape) continue;
+                    candidates.Add((ancestor.Image, handle));
+                    introducesSlot |= !IsOverride(candidate);
+                }
+
+                ambiguous |= candidates.Count > count + 1 || (seenDeclaration && candidates.Count > count);
+                seenDeclaration |= introducesSlot;
+            }
+
+            return candidates;
+
+            static (int Arity, int Parameters) Shape(MetadataReader reader, MethodDefinition definition)
+            {
+                var signature = reader.GetBlobReader(definition.Signature);
+                var header = signature.ReadSignatureHeader();
+                var arity = header.IsGeneric ? signature.ReadCompressedInteger() : 0;
+                return (arity, signature.ReadCompressedInteger());
+            }
+        }
+    }
+
+    private sealed class MetadataContext : IDisposable
+    {
+        private readonly string _root;
+        private readonly CancellationToken _cancellationToken;
+        private readonly Dictionary<string, MetadataImage> _images = new(PathComparer);
+        private readonly Dictionary<(MetadataImage Image, TypeDefinitionHandle Type), TypeNode> _types = [];
+        private readonly Dictionary<string, Dictionary<string, TypeNode>> _typesByAssembly = new(NameComparer);
+        private readonly Dictionary<string, MetadataImage> _assemblies = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<MetadataFileSnapshot> _snapshots = [];
+
+        public MetadataContext(string root, CancellationToken cancellationToken)
+        {
+            _root = Path.GetFullPath(root);
+            _cancellationToken = cancellationToken;
+        }
+
+        public IReadOnlyList<MetadataFileSnapshot> Snapshots => _snapshots.AsReadOnly();
+
+        /// <summary>Enumerates images already bound to this context in binding order.</summary>
+        public IEnumerable<MetadataImage> LoadedImages => _images.Values;
+
+        public MetadataImage ReadAssembly(string path, string? expectedSimpleName, string relativePath)
+        {
+            var image = ReadImage(path, expectedSimpleName, relativePath, requireAssembly: true);
+            ReadModuleFiles(image);
+            return image;
+        }
+
+        /// <summary>Enumerates types in the manifest and its bound modules.</summary>
+        public IEnumerable<TypeNode> GetTargetTypes(MetadataImage manifest) =>
+            _images.Values.Where(image => image.AssemblyName == manifest.AssemblyName).SelectMany(GetTypes);
+
+        /// <summary>Resolves the class chain from the concrete type toward its base types.</summary>
+        public IReadOnlyList<TypeNode> GetClassChain(TypeNode concreteType)
+        {
+            var chain = new List<TypeNode>();
+            var seen = new HashSet<TypeIdentity>();
+            var current = concreteType;
+            while (true)
+            {
+                if (!seen.Add(current.Identity)) throw new InvalidDataException("Cyclic test class inheritance.");
+                chain.Add(current);
+                var definition = current.Image.Reader.GetTypeDefinition(current.Handle);
+                if (definition.BaseType.IsNil)
+                {
+                    break;
+                }
+
+                var baseType = ResolveType(current.Image, definition.BaseType, requireResolved: true);
+                if (baseType is null)
+                {
+                    break;
+                }
+
+                current = baseType;
+            }
+
+            return chain;
+        }
+
+        /// <summary>Resolves a base type, treating signed framework types as terminal.</summary>
+        public TypeNode? ResolveType(MetadataImage image, EntityHandle handle, bool requireResolved)
         {
             var typeInfo = GetTypeInfo(image, handle);
             if (string.Equals(typeInfo.FullName, "System.Object", StringComparison.Ordinal)
@@ -803,7 +869,8 @@ internal static class CoverageResourceResolver
             return ResolveTypeReference(typeInfo, requireResolved);
         }
 
-        private TypeNode? ResolveTypeReference(TypeReferenceInfo typeInfo, bool requireResolved, int forwardDepth = 0)
+        /// <summary>Resolves a type and binds any forwarding assemblies lazily.</summary>
+        public TypeNode? ResolveTypeReference(TypeReferenceInfo typeInfo, bool requireResolved, int forwardDepth = 0)
         {
             if (IsFrameworkAssembly(typeInfo))
             {
@@ -874,7 +941,8 @@ internal static class CoverageResourceResolver
             return ReadAssembly(path, typeInfo.AssemblyName, Path.GetRelativePath(_root, path));
         }
 
-        private TypeReferenceInfo GetTypeInfo(MetadataImage image, EntityHandle handle)
+        /// <summary>Reads a type identity from the supplied image's metadata.</summary>
+        public TypeReferenceInfo GetTypeInfo(MetadataImage image, EntityHandle handle)
         {
             if (handle.Kind == HandleKind.TypeSpecification)
             {
@@ -948,7 +1016,8 @@ internal static class CoverageResourceResolver
             return new TypeReferenceInfo(fullName, assemblyName, publicKeyToken, majorVersion);
         }
 
-        private TypeReferenceInfo GetAttributeType(MetadataImage image, CustomAttribute attribute)
+        /// <summary>Reads the identity of an attribute's constructor type.</summary>
+        public TypeReferenceInfo GetAttributeType(MetadataImage image, CustomAttribute attribute)
         {
             var constructor = attribute.Constructor;
             EntityHandle typeHandle = constructor.Kind switch
@@ -959,19 +1028,6 @@ internal static class CoverageResourceResolver
             };
             return GetTypeInfo(image, typeHandle);
         }
-
-        private static BlobReader AttributeArguments(MetadataImage image, CustomAttribute attribute)
-        {
-            var blob = image.Reader.GetBlobReader(attribute.Value);
-            if (blob.ReadUInt16() != 1) throw new InvalidDataException("Invalid custom attribute metadata.");
-            return blob;
-        }
-
-        private static bool IsXunitAttribute(TypeReferenceInfo type, string fullName) =>
-            string.Equals(type.FullName, fullName, StringComparison.Ordinal)
-            && string.Equals(type.AssemblyName, XunitCoreAssemblyName, StringComparison.OrdinalIgnoreCase)
-            && type.AssemblyMajorVersion == 2
-            && string.Equals(type.PublicKeyToken, XunitPublicKeyToken, StringComparison.OrdinalIgnoreCase);
 
         // Public framework types are terminal for xUnit inheritance. Shared framework
         // assemblies need not be copied beside a framework-dependent test binary. Match
@@ -1045,7 +1101,8 @@ internal static class CoverageResourceResolver
             return image;
         }
 
-        private IEnumerable<TypeNode> GetTypes(MetadataImage image)
+        /// <summary>Enumerates the type definitions in one bound image.</summary>
+        public IEnumerable<TypeNode> GetTypes(MetadataImage image)
         {
             foreach (var handle in image.Reader.TypeDefinitions)
             {
