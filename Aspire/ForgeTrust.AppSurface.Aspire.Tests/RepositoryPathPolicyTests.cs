@@ -60,7 +60,7 @@ public sealed class RepositoryPathPolicyTests
     [Fact]
     public async Task Operation_UsesGitSnapshotsAndBoundPathSemanticsAcrossSourceKinds()
     {
-        await using var repository = await PathPolicyRepository.CreateAsync();
+        await using var repository = await PathPolicyRepository.CreateWithAllSourceKindsAsync();
 
         await repository.CreateBranchAsync("safe-path-policy", SafeCandidateFiles());
         var safe = await repository.RunLocalAsync("main");
@@ -100,14 +100,26 @@ public sealed class RepositoryPathPolicyTests
         Assert.Contains("scripts/FileBased.cs", violation.Output, StringComparison.Ordinal);
         Assert.Contains("scripts/FileBased.cs:6:", violation.Output, StringComparison.Ordinal);
         Assert.Contains("Filesystem path argument at line 7.", violation.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_ReportsACheckErrorForAMissingBase()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
 
         var invalidBase = await repository.RunLocalAsync("missing-target");
 
         AssertExitCode(invalidBase, 2);
         Assert.Contains("Path policy check error:", invalidBase.StandardError, StringComparison.Ordinal);
+    }
 
+    [Fact]
+    public async Task Operation_ReturnsTheCancellationExitCodeWhenAlreadyCancelled()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
+
         var cancellationExitCode = await Program.RunAsync(
             repository.OperationArguments("--base", "main"),
             cancelled.Token);
@@ -772,7 +784,7 @@ public sealed class RepositoryPathPolicyTests
               <ItemGroup><Compile Include="../shared/BoundSink.cs" /></ItemGroup>
             </Project>
             """;
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 [path] = "internal static class BoundSink { }",
@@ -831,7 +843,7 @@ public sealed class RepositoryPathPolicyTests
             testProject = testProject.Replace("</PropertyGroup>", "<DefineConstants>USE_DIRECTORY</DefineConstants></PropertyGroup>",
                 StringComparison.Ordinal);
 
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 [path] = "internal static class LinkedGuidance { }",
@@ -904,7 +916,7 @@ public sealed class RepositoryPathPolicyTests
     [Fact]
     public async Task Operation_UsesCompilerOwnershipForBroadChangesAndNewlyLinkedSources()
     {
-        await using var repository = await PathPolicyRepository.CreateAsync(includeUnownedSources: true);
+        await using var repository = await PathPolicyRepository.CreateWithAllSourceKindsAsync(includeUnownedSources: true);
 
         await repository.CreateBranchAsync("root-props-change", new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -965,7 +977,7 @@ public sealed class RepositoryPathPolicyTests
         var approvedCall = CSharpSyntaxTree.ParseText(source).GetRoot()
             .DescendantNodes().OfType<InvocationExpressionSyntax>().Single();
         var key = PathPolicyExceptions.Key("Path.Join", path, approvedCall);
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 [path] = source,
@@ -1021,7 +1033,7 @@ public sealed class RepositoryPathPolicyTests
               <ItemGroup><Compile Include="../../shared/LinkedBuildInput.cs" /></ItemGroup>
             </Project>
             """;
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 [path] = source,
@@ -1108,7 +1120,7 @@ public sealed class RepositoryPathPolicyTests
         if (initialContents is not null)
             baseFiles[responseFile] = initialContents;
 
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: baseFiles);
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(baseFiles);
         const string branch = "response-file-change";
         switch (edit)
         {
@@ -1143,9 +1155,10 @@ public sealed class RepositoryPathPolicyTests
     {
         const string includedPath = "settings.args";
         const string branch = "missing-response-include";
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
+                ["tests/ForgeTrust.Tests.csproj"] = PathPolicyRepository.ClassLibraryProject(isTestProject: true),
                 ["tests/MSBuild.rsp"] = "@" + includedPath,
                 [includedPath] = "-p:DefineConstants=FROM_INCLUDE",
             });
@@ -1336,7 +1349,7 @@ public sealed class RepositoryPathPolicyTests
             ["Ordinary/Caller.cs"] = OriginalCaller,
             ["Override/Caller.cs"] = OriginalCaller,
         };
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: files);
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
         await repository.CreateBranchAsync("reference-properties", new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["Ordinary/Caller.cs"] = CallerWithCombine,
@@ -1345,6 +1358,10 @@ public sealed class RepositoryPathPolicyTests
         var result = await repository.RunPullRequestAsync();
 
         var diagnostic = AssertSinglePathPolicyDiagnostic(result);
+        // Only the two consumers and their library belong to this matrix. Even an
+        // unselected nested project or script adds SDK work in every configuration.
+        Assert.Contains("head Release: evaluating 3 projects", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("head Release: evaluating 0 file-based entries", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains($"{expectedCaller}/Caller.cs:", diagnostic, StringComparison.Ordinal);
         Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
         Assert.Contains($"{expectedCaller}/{expectedCaller}.csproj|net10.0|Debug", diagnostic, StringComparison.Ordinal);
@@ -1358,7 +1375,7 @@ public sealed class RepositoryPathPolicyTests
     {
         const string caller = "consumer/Caller.cs";
         const string unrelated = "library/Other.cs";
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["library/Directory.Build.props"] = """
@@ -1515,7 +1532,7 @@ public sealed class RepositoryPathPolicyTests
               </PropertyGroup>
             </Project>
             """;
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(new Dictionary<string, string>
         {
             [declarationProject] = project,
             ["dependency/ConditionalDeclaration.cs"] = """
@@ -1558,7 +1575,7 @@ public sealed class RepositoryPathPolicyTests
     {
         const string callerPath = "client/ImportedCaller.cs";
         const string imported = "config/Directory.Build.props";
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(new Dictionary<string, string>
         {
             [imported] = "<Project />",
             ["client/Client.csproj"] = """
@@ -1603,7 +1620,7 @@ public sealed class RepositoryPathPolicyTests
                     context.AddSource("PathAlias.g.cs", "global using GeneratedPath = LocalPath;");
             }
             """;
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["global.json"] = TestSdkSelection.ReadRepositoryConfiguration(),
@@ -1668,7 +1685,7 @@ public sealed class RepositoryPathPolicyTests
             var path = Path.Combine(args[0], args[1]);
             Console.WriteLine(path);
             """;
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal) { [path] = original });
         await repository.CreateBranchAsync("shebang-file-based-source", new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -1693,7 +1710,7 @@ public sealed class RepositoryPathPolicyTests
             #:property TargetFramework=net10.0
             System.Console.WriteLine("entry point");
             """;
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 [script] = entry,
@@ -2135,43 +2152,76 @@ public sealed class RepositoryPathPolicyTests
                 reason: The fixture approves its original legacy occurrence.
             """;
 
-        internal static async Task<PathPolicyRepository> CreateAsync(bool includeUnownedSources = false,
-            IReadOnlyDictionary<string, string>? additionalBaseFiles = null)
+        /// <summary>
+        /// Creates a single production project with a legacy occurrence. Extra files can add source
+        /// or build inputs. Use <see cref="CreateFromFilesAsync"/> when a case defines its own owners.
+        /// </summary>
+        internal static Task<PathPolicyRepository> CreateAsync(IReadOnlyDictionary<string, string>? additionalBaseFiles = null)
+        {
+            var files = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["src/ForgeTrust.Production.csproj"] = ClassLibraryProject(),
+                ["src/ExistingPaths.cs"] = LegacyProductionSource,
+            };
+            if (additionalBaseFiles is not null)
+                foreach (var (path, content) in additionalBaseFiles)
+                    files.Add(path, content);
+
+            return CreateFromFilesAsync(files);
+        }
+
+        /// <summary>
+        /// Exercises production, test, linked, nested and file-based sources together. Only the broad
+        /// ownership case adds loose sources that the compiler does not initially own.
+        /// </summary>
+        internal static Task<PathPolicyRepository> CreateWithAllSourceKindsAsync(bool includeUnownedSources = false)
+        {
+            var files = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["src/ForgeTrust.Production.csproj"] = ClassLibraryProject(linkedSources: ["../shared/LinkedPaths.cs"]),
+                ["src/nested/ForgeTrust.Nested.csproj"] = ClassLibraryProject(
+                    linkedSources: ["../../shared/LinkedPaths.cs", "../GlobalUsings.cs", "../ShadowedPath.cs"]),
+                ["tests/ForgeTrust.Tests.csproj"] = ClassLibraryProject(isTestProject: true),
+                ["src/ExistingPaths.cs"] = LegacyProductionSource,
+                ["src/GlobalUsings.cs"] = GlobalUsingsSource,
+                ["src/ShadowedPath.cs"] = ShadowedPathSource,
+                ["tests/ExistingTestPaths.cs"] = LegacyTestSource,
+                ["shared/LinkedPaths.cs"] = LegacyLinkedSource,
+                ["src/nested/NestedPaths.cs"] = """
+                    namespace Fixture.Nested;
+
+                    public static class NestedPaths
+                    {
+                        public static string Existing(string root) => root;
+                    }
+                    """,
+                ["scripts/FileBased.cs"] = FileBasedSource,
+            };
+            if (includeUnownedSources)
+            {
+                files["unowned/LoosePaths.cs"] = UnownedSource;
+                files["unowned/NewlyLinkedPaths.cs"] = NewlyLinkedSource;
+            }
+
+            return CreateFromFilesAsync(files);
+        }
+
+        /// <summary>
+        /// Commits only the supplied repository-relative files plus an empty allowlist if absent.
+        /// Extra scripts require SDK evaluation on every scan. An unrelated nested project can
+        /// force a second inventory and ordering restores even for otherwise independent callers.
+        /// </summary>
+        internal static async Task<PathPolicyRepository> CreateFromFilesAsync(IReadOnlyDictionary<string, string> files)
         {
             var scratch = Directory.CreateTempSubdirectory("appsurface-repository-path-policy-").FullName;
             var root = TestPathUtils.PathUnder(scratch, "repository");
             Directory.CreateDirectory(root);
             var fixture = new PathPolicyRepository(scratch, root, string.Empty);
 
-            await fixture.WriteAsync("src/ForgeTrust.Production.csproj", ClassLibraryProject(
-                linkedSources: ["../shared/LinkedPaths.cs"]));
-            await fixture.WriteAsync("src/nested/ForgeTrust.Nested.csproj", ClassLibraryProject(
-                linkedSources: ["../../shared/LinkedPaths.cs", "../GlobalUsings.cs", "../ShadowedPath.cs"]));
-            await fixture.WriteAsync("tests/ForgeTrust.Tests.csproj", ClassLibraryProject(isTestProject: true));
-            await fixture.WriteAsync("src/ExistingPaths.cs", LegacyProductionSource);
-            await fixture.WriteAsync("src/GlobalUsings.cs", GlobalUsingsSource);
-            await fixture.WriteAsync("src/ShadowedPath.cs", ShadowedPathSource);
-            await fixture.WriteAsync("tests/ExistingTestPaths.cs", LegacyTestSource);
-            await fixture.WriteAsync("shared/LinkedPaths.cs", LegacyLinkedSource);
-            await fixture.WriteAsync("src/nested/NestedPaths.cs", """
-                namespace Fixture.Nested;
-
-                public static class NestedPaths
-                {
-                    public static string Existing(string root) => root;
-                }
-                """);
-            await fixture.WriteAsync("scripts/FileBased.cs", FileBasedSource);
-            await fixture.WriteAsync("tests/ForgeTrust.AppSurface.Testing/path-policy-allowlist.yml", "entries: []\n");
-            if (includeUnownedSources)
-            {
-                await fixture.WriteAsync("unowned/LoosePaths.cs", UnownedSource);
-                await fixture.WriteAsync("unowned/NewlyLinkedPaths.cs", NewlyLinkedSource);
-            }
-
-            if (additionalBaseFiles is not null)
-                foreach (var (relativePath, content) in additionalBaseFiles)
-                    await fixture.WriteAsync(relativePath, content);
+            if (!files.ContainsKey(PathPolicyExceptions.RepositoryPath))
+                await fixture.WriteAsync(PathPolicyExceptions.RepositoryPath, "entries: []\n");
+            foreach (var (relativePath, content) in files)
+                await fixture.WriteAsync(relativePath, content);
 
             await fixture.GitAsync("init", "--quiet");
             await fixture.GitAsync("branch", "-M", "main");
@@ -2267,7 +2317,8 @@ public sealed class RepositoryPathPolicyTests
             return result.StandardOutput.Trim();
         }
 
-        private static string ClassLibraryProject(bool isTestProject = false, params string[] linkedSources)
+        /// <summary>Creates a net10.0 SDK project with optional test classification and project-relative source links.</summary>
+        internal static string ClassLibraryProject(bool isTestProject = false, params string[] linkedSources)
         {
             var linkedItems = linkedSources.Length == 0
                 ? string.Empty

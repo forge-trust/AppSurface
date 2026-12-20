@@ -428,7 +428,7 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
                     TestPathUtils.PathUnder(directory.Path, RootProcessFile), deadline.Token));
                 try
                 {
-                    using var root = Process.GetProcessById(rootRecord.RootElement.GetProperty("ProcessId").GetInt32());
+                    using var root = Process.GetProcessById(rootRecord.RootElement.GetProperty(nameof(RootProcess.ProcessId)).GetInt32());
                     await root.WaitForExitAsync(deadline.Token);
                 }
                 catch (ArgumentException) { /* The actual root has already exited. */ }
@@ -551,7 +551,7 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
         var path = TestPathUtils.PathUnder(directory.Path, HeartbeatFile);
         using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
         using var writer = new StreamWriter(stream) { AutoFlush = true };
-        writer.WriteLine(JsonSerializer.Serialize(new { ProcessId = Environment.ProcessId }));
+        writer.WriteLine(JsonSerializer.Serialize(new Heartbeat(Environment.ProcessId, "execution", "nonce", 1, DateTimeOffset.UnixEpoch)));
         writer.Write("{incomplete");
 
         Assert.Equal(Environment.ProcessId, await HeartbeatPidAsync(path, deadline.Token));
@@ -573,7 +573,7 @@ public sealed class EvidenceOwnedChildFailureCoverageTests
                     if (newline > 0)
                     {
                         using var json = JsonDocument.Parse(contents[..newline]);
-                        return json.RootElement.GetProperty("ProcessId").GetInt32();
+                        return json.RootElement.GetProperty(nameof(Heartbeat.ProcessId)).GetInt32();
                     }
                 }
             }

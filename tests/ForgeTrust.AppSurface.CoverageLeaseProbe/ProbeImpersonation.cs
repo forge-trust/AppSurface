@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 
 /// <summary>Handles explicitly configured SDK and Git impersonation by renamed test apphosts.</summary>
 internal static class ProbeImpersonation
@@ -11,25 +12,25 @@ internal static class ProbeImpersonation
     {
         // A separately opted-in renamed apphost exercises SDK identity failures without replacing a real SDK.
         if (!string.Equals(Path.GetFileNameWithoutExtension(Environment.ProcessPath), "dotnet", StringComparison.OrdinalIgnoreCase)
-            || Environment.GetEnvironmentVariable("APPSURFACE_IDENTITY_SDK_PROBE_ROOT") is not { Length: > 0 } sdkProbeRoot)
+            || Environment.GetEnvironmentVariable(SdkRootVariable) is not { Length: > 0 } sdkProbeRoot)
             return null;
 
-        var mode = Environment.GetEnvironmentVariable("APPSURFACE_IDENTITY_SDK_PROBE_MODE");
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdkProbeRoot, "sdk-probe.observed"), mode);
+        var mode = Environment.GetEnvironmentVariable(SdkModeVariable);
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(sdkProbeRoot, SdkObservedFile), mode);
         if (mode == "count")
-            await File.AppendAllTextAsync(TestPathUtils.PathUnder(sdkProbeRoot, "sdk-probe.invocations"), "query\n");
+            await File.AppendAllTextAsync(TestPathUtils.PathUnder(sdkProbeRoot, SdkInvocationsFile), "query\n");
         if (mode == "pipe-holder")
         {
-            await PublishPidAsync(sdkProbeRoot, "sdk-probe.child-pid");
-            await WaitForStopAsync(sdkProbeRoot, "stop-sdk-probe", TimeSpan.FromSeconds(45));
+            await PublishPidAsync(sdkProbeRoot, SdkChildPidFile);
+            await WaitForStopAsync(sdkProbeRoot, SdkStopFile, TimeSpan.FromSeconds(45));
             return 0;
         }
         if (mode == "root-exits-with-pipe-child")
         {
             var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
-            start.Environment["APPSURFACE_IDENTITY_SDK_PROBE_MODE"] = "pipe-holder";
+            start.Environment[SdkModeVariable] = "pipe-holder";
             using var child = Process.Start(start) ?? throw new InvalidOperationException("The SDK pipe-holder probe did not start.");
-            await PublishPidAsync(sdkProbeRoot, "sdk-probe.root-pid");
+            await PublishPidAsync(sdkProbeRoot, SdkRootPidFile);
             await Console.Out.WriteLineAsync("10.0.402");
             return 0;
         }
@@ -42,8 +43,8 @@ internal static class ProbeImpersonation
         }
         if (mode is "cancel" or "deadline")
         {
-            await PublishPidAsync(sdkProbeRoot, "sdk-probe.pid");
-            await WaitForStopAsync(sdkProbeRoot, "stop-sdk-probe", TimeSpan.FromSeconds(45));
+            await PublishPidAsync(sdkProbeRoot, SdkPidFile);
+            await WaitForStopAsync(sdkProbeRoot, SdkStopFile, TimeSpan.FromSeconds(45));
             return 0;
         }
         if (mode == "nonzero")
@@ -67,7 +68,7 @@ internal static class ProbeImpersonation
         }
         if (mode is "change" or "fail-after-first")
         {
-            var marker = TestPathUtils.PathUnder(sdkProbeRoot, "sdk-probe.first-query");
+            var marker = TestPathUtils.PathUnder(sdkProbeRoot, SdkFirstQueryFile);
             var first = !File.Exists(marker);
             if (first) await File.WriteAllTextAsync(marker, "queried");
             if (!first && mode == "fail-after-first") return 17;
@@ -86,10 +87,10 @@ internal static class ProbeImpersonation
         // A renamed copy of this test-only apphost stands in for Git, so identity tests can verify bounded
         // process output and actual cancellation/exit without depending on a shell or a real repository's size.
         if (!string.Equals(Path.GetFileNameWithoutExtension(Environment.ProcessPath), "git", StringComparison.OrdinalIgnoreCase)
-            || Environment.GetEnvironmentVariable("APPSURFACE_IDENTITY_GIT_PROBE_ROOT") is not { Length: > 0 } gitProbeRoot)
+            || Environment.GetEnvironmentVariable(GitRootVariable) is not { Length: > 0 } gitProbeRoot)
             return null;
 
-        var mode = Environment.GetEnvironmentVariable("APPSURFACE_IDENTITY_GIT_PROBE_MODE");
+        var mode = Environment.GetEnvironmentVariable(GitModeVariable);
         if (await TryRunGitInventoryAsync(args, gitProbeRoot, mode) is { } inventoryResult) return inventoryResult;
         if (mode is "namespace-missing" or "namespace-linked")
         {
@@ -99,8 +100,8 @@ internal static class ProbeImpersonation
         }
         if (mode == "cancel")
         {
-            await PublishPidAsync(gitProbeRoot, "git-probe.pid");
-            await WaitForStopAsync(gitProbeRoot, "stop-git-probe", TimeSpan.FromSeconds(30));
+            await PublishPidAsync(gitProbeRoot, GitPidFile);
+            await WaitForStopAsync(gitProbeRoot, GitStopFile, TimeSpan.FromSeconds(30));
             return 0;
         }
         if (mode == "invalid-utf8")
@@ -173,7 +174,7 @@ internal static class ProbeImpersonation
             var listingCounter = TestPathUtils.PathUnder(gitProbeRoot, "git-probe-listing-count");
             var listings = File.Exists(listingCounter) ? int.Parse(await File.ReadAllTextAsync(listingCounter), System.Globalization.CultureInfo.InvariantCulture) : 0;
             await File.WriteAllTextAsync(listingCounter, (listings + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
-            var files = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(TestPathUtils.PathUnder(gitProbeRoot, "git-probe-files.json")))!;
+            var files = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(TestPathUtils.PathUnder(gitProbeRoot, GitInventoryFile)))!;
             if (mode == "inventory-change" && listings > 0)
             {
                 await File.WriteAllTextAsync(TestPathUtils.PathUnder(gitProbeRoot, "added.txt"), "added after input hashing");

@@ -37,8 +37,16 @@ output's configuration and defaults to `net10.0`. Pass a target framework explic
 must match its own framework. The resolver only computes the path. Build the probe through a project
 reference and check that the DLL exists before launch when the test needs a specific diagnostic.
 
-Use `Stage()` when the fixture needs a renamed executable. It copies the build output into the fixture
-directory. Wait for the process to exit before calling `DeleteAfterExit()` on the staged executable.
+Use [`Stage()`](CoverageLeaseProbeStager.cs) when the fixture needs a renamed executable. It copies
+the build output into the fixture directory. Windows always appends `.exe`, so pass the name without
+that suffix. Unix keeps the supplied name, which lets the settlement test exercise a Windows-style
+name on Unix. Wait for the process to exit before calling `DeleteAfterExit()` on the staged executable.
+
+For [SDK and Git identity tests](../ForgeTrust.AppSurface.CoverageLeaseProbe/ProbeImpersonation.cs),
+stage the probe as `dotnet` or `git`. Use the matching root and mode variables from
+[`IdentityProbeProtocol`](IdentityProbeProtocol.cs) to select a scenario. The renamed probe requires
+a nonempty root. Use `TestPathUtils.PathUnder` with that root and the protocol's file names to read
+process IDs or create the stop marker. Keep the directory until the probe and its children have exited.
 
 ## Exchange receipt settlement records
 

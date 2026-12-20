@@ -30,7 +30,8 @@ public static class CoverageLeaseProbeStager
     /// The fixture directory that will contain the copied build output. It is created when needed.
     /// </param>
     /// <param name="executableName">
-    /// The staged apphost name without an extension. Windows appends <c>.exe</c>.
+    /// A single file name. Omit the suffix on Windows because staging always appends <c>.exe</c>.
+    /// Unix uses the name verbatim, including any extension supplied by the caller.
     /// </param>
     /// <returns>The full path to the renamed apphost.</returns>
     /// <remarks>

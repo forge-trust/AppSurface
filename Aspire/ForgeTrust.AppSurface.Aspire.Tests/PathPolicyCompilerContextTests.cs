@@ -536,17 +536,17 @@ public sealed class PathPolicyCompilerContextTests
     [Fact]
     public void CapturePlan_OrdersFallbackParentsBeforeGroupingOnlyEligibleOwners()
     {
-        using var scratch = new ScratchDirectory();
-        var parent = new ProjectCaptureKey(TestPathUtils.PathUnder(scratch.Snapshot, "src", "Parent.csproj"), "net10.0");
-        var child = new ProjectCaptureKey(TestPathUtils.PathUnder(scratch.Snapshot, "src", "nested", "Child.csproj"), "net10.0");
-        var peer = new ProjectCaptureKey(TestPathUtils.PathUnder(scratch.Snapshot, "peer", "Peer.csproj"), "net10.0");
-        var isolated = new ProjectCaptureKey(TestPathUtils.PathUnder(scratch.Snapshot, "other", "Other.csproj"), "net10.0");
+        var root = NewRootPath();
+        var parent = new ProjectCaptureKey(TestPathUtils.PathUnder(root, "src", "Parent.csproj"), "net10.0");
+        var child = new ProjectCaptureKey(TestPathUtils.PathUnder(root, "src", "nested", "Child.csproj"), "net10.0");
+        var peer = new ProjectCaptureKey(TestPathUtils.PathUnder(root, "peer", "Peer.csproj"), "net10.0");
+        var isolated = new ProjectCaptureKey(TestPathUtils.PathUnder(root, "other", "Other.csproj"), "net10.0");
         ProjectCaptureKey[] pending = [child, isolated, peer, parent];
         var graph = new PathPolicyProjectGraph(pending.Select(key =>
             new ProjectInventory(key.ProjectPath, true, [new(key.TargetFramework, [], [])])));
         var eligible = new HashSet<ProjectCaptureKey> { peer, child };
 
-        var plan = PathPolicyCapturePlan.Create(scratch.Snapshot, "Debug", graph, pending, eligible, CancellationToken.None);
+        var plan = PathPolicyCapturePlan.Create(root, "Debug", graph, pending, eligible, CancellationToken.None);
 
         Assert.Equal([parent], plan.IndividualFirst);
         var batch = Assert.Single(plan.Batches);
@@ -555,7 +555,7 @@ public sealed class PathPolicyCompilerContextTests
         Assert.True(plan.RequiresOrderingRestore);
 
         // After the individual owners finish, the one remaining traversal restores both owners itself.
-        var remaining = PathPolicyCapturePlan.Create(scratch.Snapshot, "Debug", graph, [child, peer], eligible,
+        var remaining = PathPolicyCapturePlan.Create(root, "Debug", graph, [child, peer], eligible,
             CancellationToken.None);
         Assert.Empty(remaining.IndividualFirst);
         Assert.Equal([child, peer], Assert.Single(remaining.Batches).Projects);
@@ -565,11 +565,11 @@ public sealed class PathPolicyCompilerContextTests
     [Fact]
     public void ProjectGraph_TraversesBothDirectionsAcrossFrameworksAndCycles()
     {
-        using var scratch = new ScratchDirectory();
-        var app = TestPathUtils.PathUnder(scratch.Root, "App.csproj");
-        var bridge = TestPathUtils.PathUnder(scratch.Root, "Bridge.csproj");
-        var library = TestPathUtils.PathUnder(scratch.Root, "Library.csproj");
-        var external = TestPathUtils.PathUnder(scratch.Root, "External.csproj");
+        var root = NewRootPath();
+        var app = TestPathUtils.PathUnder(root, "App.csproj");
+        var bridge = TestPathUtils.PathUnder(root, "Bridge.csproj");
+        var library = TestPathUtils.PathUnder(root, "Library.csproj");
+        var external = TestPathUtils.PathUnder(root, "External.csproj");
         var graph = new PathPolicyProjectGraph([
             new(app, false, [
                 new("net10.0", [], [bridge]),
@@ -597,10 +597,10 @@ public sealed class PathPolicyCompilerContextTests
     [Fact]
     public void ProjectGraph_UsesPlatformPathIdentityAndHonorsCancellation()
     {
-        using var scratch = new ScratchDirectory();
-        var app = TestPathUtils.PathUnder(scratch.Root, "App.csproj");
-        var alternateCase = TestPathUtils.PathUnder(scratch.Root, "app.csproj");
-        var library = TestPathUtils.PathUnder(scratch.Root, "Library.csproj");
+        var root = NewRootPath();
+        var app = TestPathUtils.PathUnder(root, "App.csproj");
+        var alternateCase = TestPathUtils.PathUnder(root, "app.csproj");
+        var library = TestPathUtils.PathUnder(root, "Library.csproj");
         var graph = new PathPolicyProjectGraph([new(app, true, [new("net10.0", [], [library])])]);
 
         Assert.Equal(OperatingSystem.IsWindows(), graph.Projects.ContainsKey(alternateCase));
@@ -618,10 +618,10 @@ public sealed class PathPolicyCompilerContextTests
     [Fact]
     public void ReconcileReferences_UsesPlatformPathIdentityAndKeepsInnerBuildsSeparate()
     {
-        using var scratch = new ScratchDirectory();
-        var direct = TestPathUtils.PathUnder(scratch.Root, "Direct.csproj");
-        var alternateCase = TestPathUtils.PathUnder(scratch.Root, "direct.csproj");
-        var dependency = TestPathUtils.PathUnder(scratch.Root, "Dependency.csproj");
+        var root = NewRootPath();
+        var direct = TestPathUtils.PathUnder(root, "Direct.csproj");
+        var alternateCase = TestPathUtils.PathUnder(root, "direct.csproj");
+        var dependency = TestPathUtils.PathUnder(root, "Dependency.csproj");
         var context = new ProjectEvaluationContext("net10.0", [], [direct]);
         string[] initial = [direct, alternateCase, dependency];
 
@@ -1121,8 +1121,8 @@ public sealed class PathPolicyCompilerContextTests
               </Target>
             </Project>
             """);
-        WriteSelectedConsumer("First", metadata: "GlobalPropertiesToRemove=\";WebPublishProfileFile\"");
-        WriteSelectedConsumer("Second", metadata: "AdditionalProperties=\"\" SkipGetTargetFrameworkProperties=\"false\"");
+        WriteSelectedConsumer("WebProfileOnly", metadata: "GlobalPropertiesToRemove=\";WebPublishProfileFile\"");
+        WriteSelectedConsumer("EmptyOverrides", metadata: "AdditionalProperties=\"\" SkipGetTargetFrameworkProperties=\"false\"");
         WriteSelectedConsumer("Replace", metadata: "Properties=\"Variant=Custom\"", dependencyType: "CustomLibrary");
         WriteSelectedConsumer("Platform", metadata: "SetPlatform=\"Platform=AnyCPU\"");
         WriteSelectedConsumer("Config", metadata: "SetConfiguration=\"Configuration=Release\"");
@@ -1137,7 +1137,7 @@ public sealed class PathPolicyCompilerContextTests
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
         var batchOwners = Directory.EnumerateFiles(snapshot, "batch-owner.txt", SearchOption.AllDirectories)
             .SelectMany(File.ReadAllLines).Order(StringComparer.Ordinal);
-        string[] expectedBatchOwners = ["First", "Second"];
+        string[] expectedBatchOwners = ["EmptyOverrides", "WebProfileOnly"];
         Assert.Equal(expectedBatchOwners, batchOwners);
         Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1,
             Individual: selected.Count - expectedBatchOwners.Length, ForcedCaptures: 0), scratch.Stages);
@@ -2123,9 +2123,9 @@ public sealed class PathPolicyCompilerContextTests
     [Fact]
     public void ResolveGeneratedFilesDirectory_UsesSdkPathSeparatorsAndRejectsExternalOutputs()
     {
-        using var scratch = new ScratchDirectory();
-        var snapshot = scratch.Snapshot;
-        var compilerScratch = scratch.CompilerScratch;
+        var root = NewRootPath();
+        var snapshot = TestPathUtils.PathUnder(root, "snapshot");
+        var compilerScratch = TestPathUtils.PathUnder(root, "compiler");
         var project = TestPathUtils.PathUnder(snapshot, "Project", "Example.csproj");
         const string owner = "Project/Example.csproj|net10.0|Release";
 
@@ -2135,7 +2135,7 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(approved,
             PathPolicyModelBuilder.ResolveGeneratedFilesDirectory(approved, project, snapshot, compilerScratch, owner));
         var external = Assert.Throws<InvalidOperationException>(() => PathPolicyModelBuilder.ResolveGeneratedFilesDirectory(
-            TestPathUtils.PathUnder(scratch.Root, "outside"), project, snapshot, compilerScratch, owner));
+            TestPathUtils.PathUnder(root, "outside"), project, snapshot, compilerScratch, owner));
         Assert.Contains("outside this snapshot and its scratch outputs", external.Message, StringComparison.Ordinal);
         var missing = Assert.Throws<InvalidOperationException>(() =>
             PathPolicyModelBuilder.ResolveGeneratedFilesDirectory("", project, snapshot, compilerScratch, owner));
@@ -2183,6 +2183,10 @@ public sealed class PathPolicyCompilerContextTests
     private static string FindRepositoryRoot([CallerFilePath] string sourceFile = "")
         => TestPathUtils.FindRepoRoot(sourceFile);
 
+    // Pure path and graph tests only need a unique name. ScratchDirectory creates it for SDK tests.
+    private static string NewRootPath() => TestPathUtils.PathUnder(PhysicalTemporaryDirectory(),
+        "appsurface-path-policy-context-" + Guid.NewGuid().ToString("N"));
+
     private static string PhysicalTemporaryDirectory()
     {
         var temporaryDirectory = Path.GetFullPath(Path.GetTempPath());
@@ -2197,8 +2201,7 @@ public sealed class PathPolicyCompilerContextTests
 
     private sealed class ScratchDirectory : IDisposable
     {
-        internal string Root { get; } = TestPathUtils.PathUnder(PhysicalTemporaryDirectory(),
-            "appsurface-path-policy-context-" + Guid.NewGuid().ToString("N"));
+        internal string Root { get; } = NewRootPath();
 
         // Keep both paths lazy on disk so absent-snapshot and SDK startup tests control what exists.
         internal string Snapshot { get; }
