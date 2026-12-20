@@ -317,7 +317,7 @@ public sealed class PathPolicyCompilerContextTests
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        var compilerScratch = scratch.Compiler;
+        var compilerScratch = scratch.CompilerScratch;
         WriteDocsPackageProjects(snapshot, includeLikeC4: true);
         WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4FixtureApi.cs",
             "public sealed class LikeC4FixtureApi { }");
