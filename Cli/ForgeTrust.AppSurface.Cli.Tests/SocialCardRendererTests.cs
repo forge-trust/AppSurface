@@ -837,19 +837,4 @@ public sealed class SocialCardRendererTests : IDisposable
             return response;
         }
     }
-
-    private sealed class ChromeFactAttribute : FactAttribute
-    {
-        public ChromeFactAttribute()
-        {
-            try
-            {
-                CardBrowser.Discover(null);
-            }
-            catch (InvalidOperationException ex) when (Environment.GetEnvironmentVariable("CI") != "true")
-            {
-                Skip = ex.Message;
-            }
-        }
-    }
 }

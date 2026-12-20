@@ -8,6 +8,7 @@ using AngleSharp.Html.Parser;
 using FakeItEasy;
 using ForgeTrust.AppSurface.Web;
 using Microsoft.Extensions.Logging;
+using static ForgeTrust.RazorWire.Cli.Tests.PngFixture;
 
 namespace ForgeTrust.RazorWire.Cli.Tests;
 
@@ -611,7 +612,6 @@ public sealed class SocialCardExportTests
                 StringComparison.Ordinal)),
             "/other" => HtmlResponse(CreateMarkedCardPage()),
             "/og.png" => NotFoundResponse(),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -652,7 +652,6 @@ public sealed class SocialCardExportTests
                 <meta name="twitter:image" content="/legacy.png">
                 </head><body>Legacy page</body></html>
                 """),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -687,7 +686,6 @@ public sealed class SocialCardExportTests
                 </head><body>Static metadata page</body></html>
                 """),
             "/static-card.png" => BinaryResponse(staticImage, "image/png"),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -759,7 +757,6 @@ public sealed class SocialCardExportTests
                 """),
             "/manual.png" => BinaryResponse(manualImage, "image/png"),
             "/unrelated.png" => BinaryResponse(unrelatedImage, "image/png"),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -800,7 +797,6 @@ public sealed class SocialCardExportTests
                 "</body>",
                 "<img src=\"/missing-unrelated.png\"></body>",
                 StringComparison.Ordinal)),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -956,7 +952,6 @@ public sealed class SocialCardExportTests
         {
             "/" => HtmlResponse(CreateMarkedCardPage()),
             "/social-card" => HtmlResponse("<html><body>Card source route</body></html>"),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -988,21 +983,13 @@ public sealed class SocialCardExportTests
     [Fact]
     public async Task RunAsync_RejectsMultipleCardSourceMarkersOnOnePage()
     {
-        using var output = new TemporaryDirectory();
         var html = CreateMarkedCardPage().Replace(
             "</head>",
             "<meta property=\"og:image\" content=\"/second.png\" data-appsurface-card-source=\"/second-card\"></head>",
             StringComparison.Ordinal);
-        using var handler = CreatePageHandler(html);
-        using var client = CreateClient(handler);
-        var renderer = new RecordingCardRenderer();
-        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
 
-        var exception = await Assert.ThrowsAsync<ExportValidationException>(
-            () => CreateEngine(client).RunAsync(context));
-
+        var exception = await AssertInvalidDeclarationAsync(html);
         Assert.Contains("Declare only one social card per page", exception.Message, StringComparison.Ordinal);
-        Assert.Empty(renderer.Jobs);
     }
 
     [Theory]
@@ -1029,21 +1016,12 @@ public sealed class SocialCardExportTests
     [Fact]
     public async Task RunAsync_RejectsSourceMarkerOnNonOpenGraphImageMeta()
     {
-        using var output = new TemporaryDirectory();
-        using var handler = CreatePageHandler("""
+        var exception = await AssertInvalidDeclarationAsync("""
             <html><head>
             <meta name="twitter:image" content="/og.png" data-appsurface-card-source="/social-card">
             </head><body>Page content</body></html>
             """);
-        using var client = CreateClient(handler);
-        var renderer = new RecordingCardRenderer();
-        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
-
-        var exception = await Assert.ThrowsAsync<ExportValidationException>(
-            () => CreateEngine(client).RunAsync(context));
-
         Assert.Contains("source marker belongs on og:image", exception.Message, StringComparison.Ordinal);
-        Assert.Empty(renderer.Jobs);
     }
 
     [Fact]
@@ -1093,7 +1071,6 @@ public sealed class SocialCardExportTests
                 """),
             "/crawl-image.png" => BinaryResponse(crawlImage, "image/png"),
             "/public-image.png" => BinaryResponse(publicImage, "image/png"),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -1114,31 +1091,15 @@ public sealed class SocialCardExportTests
     }
 
     [Theory]
-    [InlineData("source", "https://outside.example/card", "/og.png")]
-    [InlineData("source", "/../private/card", "/og.png")]
-    [InlineData("image", "/social-card", "//outside.example/og.png")]
-    [InlineData("image", "/social-card", "/../outside.png")]
-    [InlineData("image", "/social-card", "/catalog/CON.png")]
-    [InlineData("image", "/social-card", "/catalog/a%3Ab.png")]
-    public async Task RunAsync_RejectsCardRoutesOutsideExportBoundary(
-        string field,
-        string sourceOrImage,
-        string image)
+    [InlineData("https://outside.example/card", "/og.png")]
+    [InlineData("/../private/card", "/og.png")]
+    [InlineData("/social-card", "//outside.example/og.png")]
+    [InlineData("/social-card", "/../outside.png")]
+    [InlineData("/social-card", "/catalog/CON.png")]
+    [InlineData("/social-card", "/catalog/a%3Ab.png")]
+    public async Task RunAsync_RejectsCardRoutesOutsideExportBoundary(string source, string image)
     {
-        using var output = new TemporaryDirectory();
-        using var handler = CreatePageHandler(field == "source"
-            ? CreateMarkedCardPage(source: sourceOrImage)
-            : CreateMarkedCardPage(image: image));
-        using var client = CreateClient(handler);
-        var renderer = new RecordingCardRenderer();
-        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
-
-        var exception = await Assert.ThrowsAsync<ExportValidationException>(
-            () => CreateEngine(client).RunAsync(context));
-
-        Assert.NotEmpty(exception.Diagnostics);
-        Assert.Empty(renderer.Jobs);
-        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+        await AssertInvalidDeclarationAsync(CreateMarkedCardPage(source: source, image: image));
     }
 
     [Theory]
@@ -1148,8 +1109,24 @@ public sealed class SocialCardExportTests
     [InlineData("2", "")]
     public async Task RunAsync_RejectsInvalidOrEmptyCardDimensions(string width, string height)
     {
+        await AssertInvalidDeclarationAsync(CreateMarkedCardPage(width: width, height: height));
+    }
+
+    [Fact]
+    public async Task RunAsync_RejectsConflictingDimensionsOnOneCard()
+    {
+        var conflictingDimensions = CreateMarkedCardPage()
+            .Replace("<meta property=\"og:image:width\" content=\"2\">",
+                "<meta property=\"og:image:width\" content=\"2\"><meta property=\"og:image:width\" content=\"4\">",
+                StringComparison.Ordinal);
+
+        await AssertInvalidDeclarationAsync(conflictingDimensions);
+    }
+
+    private static async Task<ExportValidationException> AssertInvalidDeclarationAsync(string html)
+    {
         using var output = new TemporaryDirectory();
-        using var handler = CreatePageHandler(CreateMarkedCardPage(width: width, height: height));
+        using var handler = CreatePageHandler(html);
         using var client = CreateClient(handler);
         var renderer = new RecordingCardRenderer();
         var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
@@ -1160,26 +1137,7 @@ public sealed class SocialCardExportTests
         Assert.NotEmpty(exception.Diagnostics);
         Assert.Empty(renderer.Jobs);
         Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
-    }
-
-    [Fact]
-    public async Task RunAsync_RejectsConflictingDimensionsOnOneCard()
-    {
-        using var output = new TemporaryDirectory();
-        var conflictingDimensions = CreateMarkedCardPage()
-            .Replace("<meta property=\"og:image:width\" content=\"2\">",
-                "<meta property=\"og:image:width\" content=\"2\"><meta property=\"og:image:width\" content=\"4\">",
-                StringComparison.Ordinal);
-        using var handler = CreatePageHandler(conflictingDimensions);
-        using var client = CreateClient(handler);
-        var renderer = new RecordingCardRenderer();
-        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, cardRenderer: renderer);
-
-        var exception = await Assert.ThrowsAsync<ExportValidationException>(
-            () => CreateEngine(client).RunAsync(context));
-
-        Assert.NotEmpty(exception.Diagnostics);
-        Assert.Empty(renderer.Jobs);
+        return exception;
     }
 
     [Theory]
@@ -1202,7 +1160,6 @@ public sealed class SocialCardExportTests
                 image: "/shared.png",
                 width: conflictDimensions ? "4" : "2",
                 height: "3")),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -1226,7 +1183,6 @@ public sealed class SocialCardExportTests
         {
             "/" => HtmlResponse(CreateMarkedCardPage()),
             "/og.png" => BinaryResponse(existingBytes, "image/png"),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
         using var client = CreateClient(handler);
@@ -1307,7 +1263,6 @@ public sealed class SocialCardExportTests
         return new SocialCardHandler(path => path switch
         {
             "/" => HtmlResponse(html),
-            BrowserStatusPageDefaults.ReservedNotFoundRoute => NotFoundResponse(),
             _ => NotFoundResponse()
         });
     }
@@ -1385,16 +1340,6 @@ public sealed class SocialCardExportTests
 
     private static byte[] CreatePng(int width, int height)
     {
-        using var output = new MemoryStream();
-        output.Write([137, 80, 78, 71, 13, 10, 26, 10]);
-
-        var header = new byte[13];
-        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(0, 4), width);
-        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4, 4), height);
-        header[8] = 8;
-        header[9] = 2;
-        WritePngChunk(output, "IHDR", header);
-
         var row = new byte[checked((width * 3) + 1)];
         for (var x = 1; x < row.Length; x++)
         {
@@ -1410,33 +1355,10 @@ public sealed class SocialCardExportTests
             }
         }
 
-        WritePngChunk(output, "IDAT", compressed.ToArray());
-        WritePngChunk(output, "IEND", []);
-        return output.ToArray();
-    }
-
-    private static void WritePngChunk(Stream output, string type, byte[] data)
-    {
-        Span<byte> integer = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(integer, data.Length);
-        output.Write(integer);
-
-        var typeBytes = Encoding.ASCII.GetBytes(type);
-        output.Write(typeBytes);
-        output.Write(data);
-
-        var crc = 0xFFFFFFFFu;
-        foreach (var value in typeBytes.Concat(data))
-        {
-            crc ^= value;
-            for (var bit = 0; bit < 8; bit++)
-            {
-                crc = (crc & 1) == 1 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
-            }
-        }
-
-        BinaryPrimitives.WriteUInt32BigEndian(integer, ~crc);
-        output.Write(integer);
+        return EncodePng(
+            new PngChunk("IHDR", CreateHeader(width, height, colorType: 2)),
+            new PngChunk("IDAT", compressed.ToArray()),
+            new PngChunk("IEND", []));
     }
 
     private static void AssertPngDimensions(byte[] png, int width, int height)

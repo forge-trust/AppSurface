@@ -2,13 +2,12 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 using ForgeTrust.RazorWire.Cli;
+using static ForgeTrust.RazorWire.Cli.Tests.PngFixture;
 
 namespace ForgeTrust.RazorWire.Cli.Tests;
 
 public sealed class ExportCardPngTests
 {
-    private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
-
     [Theory]
     [InlineData(0, 1)]
     [InlineData(2, 3)]
@@ -675,55 +674,12 @@ public sealed class ExportCardPngTests
         return EncodePng([.. chunks]);
     }
 
-    private static byte[] CreateHeader(
-        int width,
-        int height,
-        byte colorType,
-        byte bitDepth = 8,
-        byte compression = 0,
-        byte filter = 0,
-        byte interlace = 0)
-    {
-        var header = new byte[13];
-        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)width);
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4), (uint)height);
-        header[8] = bitDepth;
-        header[9] = colorType;
-        header[10] = compression;
-        header[11] = filter;
-        header[12] = interlace;
-        return header;
-    }
-
     private static byte[] Compress(byte[] raster)
     {
         using var output = new MemoryStream();
         using (var compressor = new ZLibStream(output, CompressionLevel.SmallestSize, leaveOpen: true))
         {
             compressor.Write(raster);
-        }
-
-        return output.ToArray();
-    }
-
-    private static byte[] EncodePng(params PngChunk[] chunks)
-    {
-        using var output = new MemoryStream();
-        output.Write(PngSignature);
-        Span<byte> number = stackalloc byte[4];
-        foreach (var chunk in chunks)
-        {
-            var type = Encoding.ASCII.GetBytes(chunk.Type);
-            var crcInput = new byte[type.Length + chunk.Data.Length];
-            type.CopyTo(crcInput, 0);
-            chunk.Data.CopyTo(crcInput, type.Length);
-
-            BinaryPrimitives.WriteUInt32BigEndian(number, (uint)chunk.Data.Length);
-            output.Write(number);
-            output.Write(type);
-            output.Write(chunk.Data);
-            BinaryPrimitives.WriteUInt32BigEndian(number, CalculateCrc32(crcInput));
-            output.Write(number);
         }
 
         return output.ToArray();
@@ -748,21 +704,4 @@ public sealed class ExportCardPngTests
 
         throw new InvalidOperationException($"Chunk '{targetType}' was not found.");
     }
-
-    private static uint CalculateCrc32(ReadOnlySpan<byte> bytes)
-    {
-        var crc = uint.MaxValue;
-        foreach (var value in bytes)
-        {
-            crc ^= value;
-            for (var bit = 0; bit < 8; bit++)
-            {
-                crc = (crc & 1) == 0 ? crc >> 1 : (crc >> 1) ^ 0xEDB88320u;
-            }
-        }
-
-        return ~crc;
-    }
-
-    private sealed record PngChunk(string Type, byte[] Data);
 }

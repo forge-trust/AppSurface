@@ -10,8 +10,6 @@ internal static class ExportCardPng
     // Static images have no expected dimensions, so bound the work spent reading and decoding them.
     // Allow room for scanline filters and PNG/zlib overhead on a 4096 x 4096 RGBA image.
     private const int MaxStaticPngBytes = 65 * 1024 * 1024;
-    private const int MaxStaticDimension = 65535;
-    private const long MaxStaticPixels = 32L * 1024 * 1024;
     private const long MaxStaticRasterBytes = 65L * 1024 * 1024;
     private const int MaxColorProfileBytes = 4 * 1024 * 1024;
 
@@ -241,8 +239,7 @@ internal static class ExportCardPng
         var width = BinaryPrimitives.ReadUInt32BigEndian(data[..4]);
         var height = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(4, 4));
         if (width is 0 or > int.MaxValue || height is 0 or > int.MaxValue
-            || (allowStaticFormats && (width > MaxStaticDimension || height > MaxStaticDimension
-                || (long)width * height > MaxStaticPixels)))
+            || (allowStaticFormats && !SocialImageLimits.HasValidDimensions(width, height)))
         {
             return false;
         }

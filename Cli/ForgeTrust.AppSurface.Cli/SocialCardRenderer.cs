@@ -109,152 +109,6 @@ internal sealed class SocialCardRenderer(
 /// <summary>Captures one static HTML document. All HTTP responses are supplied through CDP Fetch.</summary>
 internal sealed class CardCapture(CardBrowser browser, CardResources resources, ExportCardJob job, ILogger logger)
 {
-    // Install the override as soon as the root exists, before style resolution. The observer runs at
-    // the parser's microtask checkpoint. CSP disables author scripts, including inline event handlers.
-    private const string Freeze = """
-        document.addEventListener('securitypolicyviolation', event => {
-          if (event.effectiveDirective.startsWith('style-src') && event.blockedURI === 'data')
-            window.__appSurfaceCardCheckpoint('blocked-style');
-        });
-        const observer = new MutationObserver(() => {
-          if (!document.documentElement) return;
-          observer.disconnect();
-          const style = document.createElement('style');
-          // Important declarations in the first cascade layer outrank later author styles.
-          style.textContent = '@layer { *, *::before, *::after, *::marker, *::first-letter, *::first-line { animation: none !important; transition: none !important; } }';
-          document.documentElement.appendChild(style);
-        });
-        observer.observe(document, {childList: true});
-        """;
-
-    private const string Ready = """
-        (async () => {
-          // Inline !important animations outrank even the first stylesheet layer.
-          for (const animation of document.getAnimations()) animation.cancel();
-          await Promise.all(Array.from(document.images, img => {
-            img.loading = 'eager';
-            return img.decode();
-          }));
-          await document.fonts.ready;
-          if (Array.from(document.fonts).some(f => f.status === 'error')) throw Error('Font failed to load');
-          await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
-          // Promoting lazy images to eager can trigger attribute-dependent transitions.
-          for (const animation of document.getAnimations()) animation.cancel();
-          // Deliver a checkpoint through the same ordered CDP stream as intercepted requests.
-          window.__appSurfaceCardCheckpoint('ready');
-          return document.readyState === 'complete';
-        })()
-        """;
-
-    // SVG href.baseVal is the attribute value, whereas the browser parses it as a URL.
-    // In particular, URL parsing removes ASCII tabs and newlines from the scheme.
-    private const string NormalizeUrl = """
-        (value, base) => {
-          if (!value) return '';
-          try { return new URL(value, base).href; }
-          catch { return ''; }
-        }
-        """;
-
-    // A local() source may look like a custom font to CDP, yet loading it leaves no HTTP
-    // fingerprint. Check parsed declarations including imports, even if fallback won this time.
-    private const string PortableFonts = $$"""
-        (() => {
-          const normalizeUrl = {{NormalizeUrl}};
-          if (document.querySelector('input,select,textarea,button,audio,video,progress,meter,details')) return false;
-          // Embedded SVG can render system fonts outside the inspected DOM and bypass Fetch.
-          if (Array.from(document.images).some(img => /^data:/i.test(normalizeUrl(img.currentSrc, img.baseURI)))) return false;
-          for (const node of document.querySelectorAll('[style],svg image,svg feImage,svg use')) {
-            if (/data:/i.test(node.style.cssText) || /^data:/i.test(normalizeUrl(node.href?.baseVal, node.baseURI))) return false;
-          }
-          const portable = rules => Array.from(rules).every(rule => {
-            if (/data:/i.test(rule.cssText)) return false;
-            if (rule instanceof CSSFontFaceRule) return !/local\(/i.test(rule.style.getPropertyValue('src'));
-            if (rule instanceof CSSImportRule) return rule.styleSheet && portable(rule.styleSheet.cssRules);
-            return !rule.cssRules || portable(rule.cssRules);
-          });
-          try { return Array.from(document.styleSheets).every(sheet => portable(sheet.cssRules)); }
-          catch { return false; }
-        })()
-        """;
-
-    // Data URLs bypass Fetch. Inspect the URLs Chrome actually resolves, including CSS on
-    // pseudo-elements. Unknown CSS serialization fails closed when it contains a data URL.
-    private const string EmbeddedImages = $$"""
-        (() => {
-          const normalizeUrl = {{NormalizeUrl}};
-          const imageProperties = [
-            'background-image', 'border-image-source', 'list-style-image', 'list-style-type',
-            'mask-image', '-webkit-mask-image', '-webkit-mask-box-image-source', '-webkit-box-reflect',
-            'content', 'cursor', 'shape-outside', 'clip-path', 'filter', 'fill', 'stroke',
-            'marker-start', 'marker-mid', 'marker-end', 'offset-path'
-          ];
-          const urls = new Set();
-          let length = 0;
-          const add = (url, base = document.baseURI) => {
-            url = normalizeUrl(url, base);
-            if (!/^data:/i.test(url) || urls.has(url)) return;
-            length += url.length;
-            if (urls.size >= 256 || length > 48 * 1024 * 1024) throw Error('Embedded images exceed audit limit');
-            urls.add(url);
-          };
-          const css = value => {
-            if (!/url\(|data:/i.test(value)) return;
-            const rest = value.replace(/url\("((?:\\[\s\S]|[^"\\])*)"\)/gi, (_, raw) => {
-              const url = raw.replace(/\\([0-9a-fA-F]{1,6}[ \t\r\n\f]?|[\s\S])/g, (_, escape) => {
-                if (!/^[0-9a-fA-F]/.test(escape)) return escape;
-                const point = parseInt(escape.trim(), 16);
-                return point && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)
-                  ? String.fromCodePoint(point) : '\ufffd';
-              });
-              add(url);
-              return '';
-            });
-            if (/data:/i.test(rest)) throw Error('Unverified CSS data URL');
-          };
-          const elements = document.querySelectorAll('*');
-          if (elements.length > 65536) throw Error('Document exceeds image audit limit');
-          for (const element of elements) {
-            if (element instanceof HTMLImageElement) add(element.currentSrc || element.src, element.baseURI);
-            else if (element instanceof HTMLInputElement && element.type === 'image') add(element.src, element.baseURI);
-            else if (element instanceof HTMLVideoElement) add(element.poster, element.baseURI);
-            else if (element.namespaceURI === 'http://www.w3.org/2000/svg'
-              && ['image', 'feImage', 'use'].includes(element.localName)) add(element.href?.baseVal, element.baseURI);
-            for (const pseudo of [null, '::before', '::after', '::marker', '::first-letter', '::first-line', '::placeholder', '::file-selector-button']) {
-              const style = getComputedStyle(element, pseudo);
-              for (const property of imageProperties) css(style.getPropertyValue(property));
-            }
-          }
-          return Array.from(urls);
-        })()
-        """;
-
-    // Decode bytes in a separate about:blank target in the same restricted browser context.
-    // The page's CSP and author DOM cannot affect this target, and it performs no HTTP requests.
-    private const string DecodeImage = """
-        (async (data, type) => {
-          const raw = atob(data);
-          const bytes = new Uint8Array(raw.length);
-          for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-          const blob = new Blob([bytes], {type});
-          // A background target may suspend HTML image decoding until its next paint.
-          // Bitmap decoding needs no visible frame. SVGs can omit intrinsic dimensions.
-          if (!/^image\/svg\+xml/i.test(type)) {
-            const bitmap = await createImageBitmap(blob);
-            try { return bitmap.width > 0 && bitmap.height > 0; }
-            finally { bitmap.close(); }
-          }
-          const url = URL.createObjectURL(blob);
-          try {
-            const image = new Image();
-            image.src = url;
-            await image.decode();
-            return image.naturalWidth > 0 && image.naturalHeight > 0;
-          } catch { return false; }
-          finally { URL.revokeObjectURL(url); }
-        })
-        """;
-
     private string? _session;
     private string? _contextId;
     private string? _decoderSession;
@@ -298,7 +152,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                     new { name = "forced-colors", value = "none" }
                 }
             }, token);
-            await SendAsync("Page.addScriptToEvaluateOnNewDocument", new { source = Freeze }, token);
+            await SendAsync("Page.addScriptToEvaluateOnNewDocument", new { source = CardCaptureScripts.Freeze }, token);
 
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
             var events = HandleEventsAsync(inputs, stop.Token, token);
@@ -350,7 +204,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             throw new InvalidOperationException("Card navigation loaded a different document.");
         }
 
-        var ready = await SendAsync("Runtime.evaluate", new { expression = Ready, awaitPromise = true, returnByValue = true }, token);
+        var ready = await SendAsync("Runtime.evaluate", new { expression = CardCaptureScripts.Ready, awaitPromise = true, returnByValue = true }, token);
         if (ready.TryGetProperty("exceptionDetails", out _) || !ready.GetProperty("result").GetProperty("value").GetBoolean())
         {
             throw new InvalidOperationException("Card readiness failed. Check for broken images and fonts.");
@@ -364,7 +218,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             format = "png",
             clip = new { x = 0, y = 0, width = job.Width, height = job.Height, scale = 1 }
         }, token);
-        await SendAsync("Runtime.evaluate", new { expression = "window.__appSurfaceCardCheckpoint('captured')" }, token);
+        await SendAsync("Runtime.evaluate", new { expression = CardCaptureScripts.Captured }, token);
         if (!portable)
         {
             _cacheable = false;
@@ -392,7 +246,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             }
         }
 
-        var result = await SendAsync("Runtime.evaluate", new { expression = EmbeddedImages, returnByValue = true }, token);
+        var result = await SendAsync("Runtime.evaluate", new { expression = CardCaptureScripts.EmbeddedImages, returnByValue = true }, token);
         if (result.TryGetProperty("exceptionDetails", out _) ||
             !result.GetProperty("result").TryGetProperty("value", out var urls) || urls.ValueKind != JsonValueKind.Array)
         {
@@ -432,7 +286,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                 _decoderSession = attached.GetProperty("sessionId").GetString();
             }
 
-            var expression = DecodeImage + "(" + JsonSerializer.Serialize(Convert.ToBase64String(resource.Body))
+            var expression = CardCaptureScripts.DecodeImage + "(" + JsonSerializer.Serialize(Convert.ToBase64String(resource.Body))
                 + "," + JsonSerializer.Serialize(resource.ContentType) + ")";
             var result = await browser.SendAsync("Runtime.evaluate",
                 new { expression, awaitPromise = true, returnByValue = true }, _decoderSession, token);
@@ -453,7 +307,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     /// <summary>Rejects reuse if any rendered glyph depends on an untracked local font, including fallback glyphs.</summary>
     private async Task<bool> FontsArePortableAsync(CancellationToken token)
     {
-        var check = await SendAsync("Runtime.evaluate", new { expression = PortableFonts, returnByValue = true }, token);
+        var check = await SendAsync("Runtime.evaluate", new { expression = CardCaptureScripts.PortableFonts, returnByValue = true }, token);
         if (!check.GetProperty("result").TryGetProperty("value", out var portable) || portable.ValueKind != JsonValueKind.True)
         {
             return false;
@@ -603,7 +457,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         // A redirect is checked when its final response is fulfilled. Reject HTML fallbacks
         // even when Chrome would ignore them. The cache key includes this module's version ID.
         if (resource.Location is null && kind == "Stylesheet"
-            && !resource.ContentType.Split(';')[0].Trim().Equals("text/css", StringComparison.OrdinalIgnoreCase))
+            && !resource.HasMediaType("text/css"))
         {
             throw new InvalidOperationException($"Card stylesheet must return text/css: {url.AbsolutePath}.");
         }
@@ -620,12 +474,27 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         {
             _cacheable = false;
         }
-        if (inputs.TryGetValue(route, out var previous) && previous != resource.Fingerprint)
+
+        var fingerprint = resource.Fingerprint;
+        if (inputs.TryGetValue(route, out var previous) && previous != fingerprint)
         {
             _cacheable = false;
         }
 
-        inputs[route] = resource.Fingerprint;
+        inputs[route] = fingerprint;
+        var headers = ResponseHeaders(resource, kind);
+        await SendAsync("Fetch.fulfillRequest", new
+        {
+            requestId,
+            responseCode = resource.Status,
+            responseHeaders = headers.Select(pair => new { name = pair.Key, value = pair.Value }),
+            body = resource.Body
+        }, token);
+    }
+
+    /// <summary>Preserves redirects and adds capture restrictions only to the final HTML document.</summary>
+    private static Dictionary<string, string> ResponseHeaders(CardResource resource, string? kind)
+    {
         var headers = new Dictionary<string, string> { ["Content-Type"] = resource.ContentType };
         if (resource.Location != null)
         {
@@ -633,7 +502,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         }
         else if (kind == "Document")
         {
-            if (!resource.ContentType.Split(';')[0].Trim().Equals("text/html", StringComparison.OrdinalIgnoreCase))
+            if (!resource.HasMediaType("text/html"))
             {
                 throw new InvalidOperationException("The social card source must return HTML.");
             }
@@ -646,13 +515,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                 : restrictions;
         }
 
-        await SendAsync("Fetch.fulfillRequest", new
-        {
-            requestId,
-            responseCode = resource.Status,
-            responseHeaders = headers.Select(pair => new { name = pair.Key, value = pair.Value }),
-            body = resource.Body
-        }, token);
+        return headers;
     }
 
     private Task<JsonElement> SendAsync(string method, object parameters, CancellationToken token)

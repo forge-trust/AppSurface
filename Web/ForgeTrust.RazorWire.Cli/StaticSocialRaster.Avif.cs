@@ -348,6 +348,21 @@ internal static partial class StaticSocialRaster
         internal ReadOnlySpan<byte> Slice(ReadOnlySpan<byte> data) => data.Slice(Start, Length);
     }
 
+    [Flags]
+    private enum AvifProperty
+    {
+        None = 0,
+        SpatialExtents = 1 << 0,
+        Av1Configuration = 1 << 1,
+        PixelInformation = 1 << 2,
+        ColourInformation = 1 << 3,
+        Rotation = 1 << 4,
+        Mirror = 1 << 5,
+        ContentLightLevel = 1 << 6,
+        PixelAspectRatio = 1 << 7,
+        Required = SpatialExtents | Av1Configuration
+    }
+
     private static bool ReadProperties(ReadOnlySpan<byte> data, uint primary, out AvifProperties image)
     {
         image = default;
@@ -364,7 +379,7 @@ internal static partial class StaticSocialRaster
         var container = containerBox.Slice(contents);
         var associations = associationsBox.Slice(contents);
         // Keep property bodies as offsets into the bounded property container.
-        var properties = new (int Start, int Length, int Kind)[MaxAvifProperties];
+        var properties = new (AvifBox Box, AvifProperty Kind)[MaxAvifProperties];
         var rest = container;
         var count = 0;
         while (!rest.IsEmpty)
@@ -374,7 +389,7 @@ internal static partial class StaticSocialRaster
             {
                 return false;
             }
-            properties[count++] = (container.Length - rest.Length - box.Length, box.Length, kind);
+            properties[count++] = (new AvifBox(container.Length - rest.Length - box.Length, box.Length), kind);
         }
         if (count == 0 || associations.Length < 4 || associations[0] > 1 || associations[1] != 0
             || associations[2] != 0 || associations[3] > 1)
@@ -390,7 +405,8 @@ internal static partial class StaticSocialRaster
         {
             return false;
         }
-        uint indexes = 0, kinds = 0;
+        uint indexes = 0;
+        var kinds = AvifProperty.None;
         for (ulong i = 0; i < associationCount; i++)
         {
             if (!ReadNumber(ref associations, wide ? 2 : 1, out var association)) return false;
@@ -398,66 +414,66 @@ internal static partial class StaticSocialRaster
             if (index == 0 || index > count) return false;
             var bit = 1u << (index - 1);
             var property = properties[index - 1];
-            var kindBit = 1u << property.Kind;
-            if ((indexes & bit) != 0 || (kinds & kindBit) != 0) return false;
+            if ((indexes & bit) != 0 || (kinds & property.Kind) != 0) return false;
             indexes |= bit;
-            kinds |= kindBit;
-            var box = container.Slice(property.Start, property.Length);
-            if (property.Kind == 0)
+            kinds |= property.Kind;
+            var box = property.Box.Slice(container);
+            if (property.Kind == AvifProperty.SpatialExtents)
             {
                 image = image with { Width = ReadUInt32BigEndian(box[4..]), Height = ReadUInt32BigEndian(box[8..]) };
             }
-            else if (property.Kind == 1)
+            else if (property.Kind == AvifProperty.Av1Configuration)
             {
                 image = image with { Profile = box[1] >> 5, Level = box[1] & 31, Tier = box[2] >> 7 };
             }
         }
-        return associations.IsEmpty && (kinds & 3) == 3 && IsSize(image.Width, image.Height);
+        return associations.IsEmpty && (kinds & AvifProperty.Required) == AvifProperty.Required
+            && SocialImageLimits.HasValidDimensions(image.Width, image.Height);
     }
 
-    private static bool ReadProperty(ReadOnlySpan<byte> type, ReadOnlySpan<byte> box, out int kind)
+    private static bool ReadProperty(ReadOnlySpan<byte> type, ReadOnlySpan<byte> box, out AvifProperty kind)
     {
-        kind = -1;
+        kind = AvifProperty.None;
         if (type.SequenceEqual("ispe"u8))
         {
-            kind = 0;
+            kind = AvifProperty.SpatialExtents;
             return box.Length == 12 && ReadUInt32BigEndian(box) == 0;
         }
         if (type.SequenceEqual("av1C"u8))
         {
-            kind = 1;
+            kind = AvifProperty.Av1Configuration;
             return box.Length == 4 && box[0] == 0x81 && (box[1] >> 5) <= 2
                 && (box[1] & 31) <= 23 && box[3] == 0;
         }
         if (type.SequenceEqual("pixi"u8))
         {
-            kind = 2;
+            kind = AvifProperty.PixelInformation;
             return box.Length >= 6 && ReadUInt32BigEndian(box) == 0 && box[4] is 1 or 3
                 && box.Length == 5 + box[4] && !box[5..].ContainsAnyExcept((ReadOnlySpan<byte>)[8, 10, 12]);
         }
         if (type.SequenceEqual("colr"u8))
         {
-            kind = 3;
+            kind = AvifProperty.ColourInformation;
             return box.Length == 11 && box.StartsWith("nclx"u8) && (box[10] & 0x7f) == 0;
         }
         if (type.SequenceEqual("irot"u8))
         {
-            kind = 4;
+            kind = AvifProperty.Rotation;
             return box.Length == 1 && (box[0] & 0xfc) == 0;
         }
         if (type.SequenceEqual("imir"u8))
         {
-            kind = 5;
+            kind = AvifProperty.Mirror;
             return box.Length == 1 && (box[0] & 0xfe) == 0;
         }
         if (type.SequenceEqual("clli"u8))
         {
-            kind = 6;
+            kind = AvifProperty.ContentLightLevel;
             return box.Length == 4;
         }
         if (type.SequenceEqual("pasp"u8))
         {
-            kind = 7;
+            kind = AvifProperty.PixelAspectRatio;
             return box.Length == 8 && ReadUInt32BigEndian(box) != 0
                 && ReadUInt32BigEndian(box) == ReadUInt32BigEndian(box[4..]);
         }

@@ -108,6 +108,9 @@ public class ExportContext
     /// <summary>Removes marked cards while preserving ordinary static image validation.</summary>
     internal bool SkipSocialCards { get; init; }
 
+    /// <summary>AppSurface validates static previews even when generated cards are skipped.</summary>
+    internal bool ProcessesSocialImages => CardRenderer is not null || SkipSocialCards;
+
     /// <summary>Unique captures by normalized publish path, populated before scheduling asset fetches.</summary>
     internal Dictionary<string, ExportCardJob> CardJobs { get; } = new(StringComparer.Ordinal);
 

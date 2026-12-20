@@ -192,7 +192,7 @@ public sealed class CardBrowserTests
                 "Page.navigate" => new { frameId = "main", loaderId = navigation == "wrong-loader" ? "other" : "requested" },
                 "DOMSnapshot.captureSnapshot" => new { documents = new[] { new { nodes = new { } } } },
                 "Runtime.evaluate" when command.GetProperty("params").TryGetProperty("awaitPromise", out _) => new { result = new { value = true } },
-                "Runtime.evaluate" when expression.Contains("Array.from(urls)", StringComparison.Ordinal)
+                "Runtime.evaluate" when expression == CardCaptureScripts.EmbeddedImages
                     => new { result = new { value = Array.Empty<string>() } },
                 "Runtime.evaluate" => new { result = new { value = false } },
                 "Page.captureScreenshot" => new { data = Convert.ToBase64String(new byte[] { 1, 2, 3 }) },
@@ -235,7 +235,7 @@ public sealed class CardBrowserTests
                     await Load("requested");
                 }
             }
-            else if (expression.Contains("__appSurfaceCardCheckpoint", StringComparison.Ordinal) && assetFailure is null)
+            else if (assetFailure is null && expression is CardCaptureScripts.Ready or CardCaptureScripts.Captured)
             {
                 var checkpoint = command.GetProperty("params").TryGetProperty("awaitPromise", out _) ? "ready" : "captured";
                 await socket.EmitAsync(new
@@ -320,7 +320,7 @@ public sealed class CardBrowserTests
             var parameters = command.GetProperty("params");
             var session = command.TryGetProperty("sessionId", out var sessionId) ? sessionId.GetString() : null;
             var expression = method == "Runtime.evaluate" ? parameters.GetProperty("expression").GetString()! : "";
-            var isReady = method == "Runtime.evaluate" && session == "session" && parameters.TryGetProperty("awaitPromise", out _);
+            var isReady = expression == CardCaptureScripts.Ready && session == "session" && parameters.TryGetProperty("awaitPromise", out _);
             var isDecoder = method == "Runtime.evaluate" && session == "decoder";
             if (isDecoder)
             {
@@ -342,7 +342,7 @@ public sealed class CardBrowserTests
                 "Runtime.evaluate" when isDecoder && scenario == "decode-exception" => new { exceptionDetails = new { text = "decode failed" } },
                 "Runtime.evaluate" when isDecoder && scenario == "decode-missing" => new { result = new { type = "undefined" } },
                 "Runtime.evaluate" when isDecoder => new { result = new { value = scenario != "decode-false" } },
-                "Runtime.evaluate" when expression.Contains("Array.from(urls)", StringComparison.Ordinal) => scenario switch
+                "Runtime.evaluate" when expression == CardCaptureScripts.EmbeddedImages => scenario switch
                 {
                     "audit-exception" => new { exceptionDetails = new { text = "audit failed" } },
                     "audit-missing" => new { result = new { type = "undefined" } },
@@ -351,7 +351,7 @@ public sealed class CardBrowserTests
                     "decode-false" or "decode-exception" or "decode-missing" => new { result = new { value = new[] { $"data:image/png;base64,{Pixel}" } } },
                     _ => new { result = new { value = Array.Empty<string>() } }
                 },
-                "Runtime.evaluate" when expression.Contains("const portable = rules", StringComparison.Ordinal)
+                "Runtime.evaluate" when expression == CardCaptureScripts.PortableFonts
                     => new { result = new { value = true } },
                 "Page.captureScreenshot" => new { data = Convert.ToBase64String(new byte[] { 1, 2, 3 }) },
                 _ => new { }
@@ -406,7 +406,7 @@ public sealed class CardBrowserTests
                     await Event("Network.requestWillBeSent", new { type = scenario[5..], requestId = "late" });
                 }
             }
-            else if (method == "Runtime.evaluate" && expression == "window.__appSurfaceCardCheckpoint('captured')")
+            else if (method == "Runtime.evaluate" && expression == CardCaptureScripts.Captured)
             {
                 await Checkpoint("captured");
             }
@@ -818,21 +818,6 @@ public sealed class CardBrowserTests
             if (logLevel == LogLevel.Warning)
             {
                 Warnings.Add(formatter(state, exception));
-            }
-        }
-    }
-
-    private sealed class ChromeFactAttribute : FactAttribute
-    {
-        public ChromeFactAttribute()
-        {
-            try
-            {
-                CardBrowser.Discover(null);
-            }
-            catch (InvalidOperationException exception) when (Environment.GetEnvironmentVariable("CI") != "true")
-            {
-                Skip = exception.Message;
             }
         }
     }

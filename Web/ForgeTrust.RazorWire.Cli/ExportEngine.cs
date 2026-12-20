@@ -333,7 +333,7 @@ public partial class ExportEngine
 
             var contentType = response.Content.Headers.ContentType?.MediaType;
             var isImage = contentType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) == true;
-            var socialExport = context.CardRenderer is not null || context.SkipSocialCards;
+            var socialExport = context.ProcessesSocialImages;
             if (context.MetaImageOwners.TryGetValue(route, out var owner) && !context.CardJobs.ContainsKey(route))
             {
                 // Do not crawl a login page or catch-all document as a social image.
@@ -359,25 +359,14 @@ public partial class ExportEngine
 
             if (isHtml)
             {
-                var html = StripAppSurfaceDocsDiagnosticsChrome(await response.Content.ReadAsStringAsync(cancellationToken));
-                html = ApplyPublicOriginRewrites(html, route, response.RequestMessage!.RequestUri!, context);
-                html = ApplyHybridRuntimeRewrites(html, route, context);
+                var html = await ReadExportHtmlAsync(response, route, context, cancellationToken);
                 var docContentFrame = ExtractDocContentFrame(html);
-                var stageHtml = context.Mode == ExportMode.Cdn || context.DeferredImagePages.ContainsKey(route);
-                context.RouteOutcomes[route] = stageHtml
-                    ? ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl, html)
-                    : ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl);
-
                 if (IsDocsExportPage(route, html, docContentFrame) && !string.IsNullOrWhiteSpace(docContentFrame))
                 {
                     context.PartialArtifactUrls[route] = MapHtmlArtifactUrlToPartialUrl(artifactUrl);
                 }
 
-                AddReferencesAndQueue(ExtractReferences(html, route, htmlScope: true), context);
-                if (!stageHtml)
-                {
-                    await WriteHtmlRouteAsync(route, filePath, html, context, rewriteManagedReferences: false, cancellationToken);
-                }
+                await StageHtmlRouteAsync(route, filePath, contentType, html, context, cancellationToken);
             }
             else if (isCss)
             {
@@ -853,7 +842,30 @@ public partial class ExportEngine
         }
     }
 
-    private string ApplyPublicOriginRewrites(string html, string route, Uri pageUri, ExportContext context)
+    /// <summary>Rewrites both page kinds against their final response URI while retaining the requested route for diagnostics.</summary>
+    private async Task<string> ReadExportHtmlAsync(
+        HttpResponseMessage response, string route, ExportContext context, CancellationToken cancellationToken)
+    {
+        var html = StripAppSurfaceDocsDiagnosticsChrome(await response.Content.ReadAsStringAsync(cancellationToken));
+        html = RewriteHeadMetadata(html, route, response.RequestMessage!.RequestUri!, context);
+        return ApplyHybridRuntimeRewrites(html, route, context);
+    }
+
+    /// <summary>Queues references from a registered HTML route and writes it once its image destinations are known.</summary>
+    private async Task StageHtmlRouteAsync(
+        string route, string filePath, string? contentType, string html, ExportContext context, CancellationToken cancellationToken)
+    {
+        var defer = context.Mode == ExportMode.Cdn || context.DeferredImagePages.ContainsKey(route);
+        context.RouteOutcomes[route] = ExportRouteOutcome.Success(
+            route, contentType, filePath, context.ArtifactUrls[route], defer ? html : null);
+        AddReferencesAndQueue(ExtractReferences(html, route, htmlScope: true), context);
+        if (!defer)
+        {
+            await WriteHtmlRouteAsync(route, filePath, html, context, rewriteManagedReferences: false, cancellationToken);
+        }
+    }
+
+    private string RewriteHeadMetadata(string html, string route, Uri pageUri, ExportContext context)
     {
         if (context.PublicOrigin is null && !html.Contains("<meta", StringComparison.OrdinalIgnoreCase))
         {
@@ -2237,23 +2249,13 @@ public partial class ExportEngine
             }
 
             const string route = "/404.html";
-            var html = StripAppSurfaceDocsDiagnosticsChrome(await response.Content.ReadAsStringAsync(cancellationToken));
-            html = ApplyPublicOriginRewrites(html, route, response.RequestMessage!.RequestUri!, context);
-            html = ApplyHybridRuntimeRewrites(html, route, context);
+            var html = await ReadExportHtmlAsync(response, route, context, cancellationToken);
             var filePath = MapRouteToFilePath(route, context.OutputPath, isHtml: true);
             var artifactUrl = MapFilePathToArtifactUrl(filePath, context.OutputPath, route);
             ReserveSocialExportPath(context, filePath, route, isImage: false);
             context.ArtifactUrls[route] = artifactUrl;
-            var stageHtml = context.Mode == ExportMode.Cdn || context.DeferredImagePages.ContainsKey(route);
-            context.RouteOutcomes[route] = stageHtml
-                ? ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl, html)
-                : ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl);
             context.Visited.Add(route);
-            AddReferencesAndQueue(ExtractReferences(html, route, htmlScope: true), context);
-            if (!stageHtml)
-            {
-                await WriteHtmlRouteAsync(route, filePath, html, context, rewriteManagedReferences: false, cancellationToken);
-            }
+            await StageHtmlRouteAsync(route, filePath, contentType, html, context, cancellationToken);
         }
         catch (OperationCanceledException)
         {

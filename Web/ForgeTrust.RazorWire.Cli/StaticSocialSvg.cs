@@ -8,7 +8,7 @@ internal static class StaticSocialSvg
     private const string SvgNamespace = "http://www.w3.org/2000/svg";
     private const string XlinkNamespace = "http://www.w3.org/1999/xlink";
     private const string XmlnsNamespace = "http://www.w3.org/2000/xmlns/";
-    private const int MaxBytes = 32 * 1024 * 1024;
+    private const int MaxXmlCharacters = 32 * 1024 * 1024;
     private const int MaxDepth = 64;
 
     /// <summary>Checks a complete SVG document before its original bytes are exported.</summary>
@@ -21,7 +21,7 @@ internal static class StaticSocialSvg
     /// </remarks>
     internal static bool IsSafe(byte[] bytes)
     {
-        if (bytes is null || bytes.Length is 0 or > MaxBytes)
+        if (bytes is null || bytes.Length is 0 or > SocialImageLimits.MaxImageBytes)
         {
             return false;
         }
@@ -35,7 +35,7 @@ internal static class StaticSocialSvg
                 {
                     DtdProcessing = DtdProcessing.Prohibit,
                     XmlResolver = null,
-                    MaxCharactersInDocument = MaxBytes
+                    MaxCharactersInDocument = MaxXmlCharacters
                 });
             var hasRoot = false;
 

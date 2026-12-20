@@ -2,6 +2,18 @@ using System.Buffers.Binary;
 
 namespace ForgeTrust.RazorWire.Cli;
 
+/// <summary>Bounds shared by static previews and the images used in browser captures.</summary>
+internal static class SocialImageLimits
+{
+    /// <summary>Maximum bytes per image response or decoded data URL, including images discovered before their metadata.</summary>
+    internal const int MaxImageBytes = 32 * 1024 * 1024;
+
+    /// <summary>Enforces the shared static image limits before parsing or allocating a raster.</summary>
+    internal static bool HasValidDimensions(long width, long height)
+        => width is > 0 and <= 65535 && height is > 0 and <= 65535
+            && width * height <= 32L * 1024 * 1024;
+}
+
 /// <summary>
 /// Checks the format of an unmarked preview without launching a browser. PNGs use the
 /// raster validator, SVGs must pass the SVG safety check, and other formats use bounded container checks.
@@ -9,16 +21,41 @@ namespace ForgeTrust.RazorWire.Cli;
 /// </summary>
 internal static class StaticSocialImage
 {
+    private static string NormalizeMediaType(string mediaType) => mediaType.ToLowerInvariant() switch
+    {
+        "image/jpg" => "image/jpeg",
+        "image/x-icon" => "image/vnd.microsoft.icon",
+        var type => type
+    };
+
+    /// <summary>Checks the static host filename after one URL decode. Extensionless image routes are allowed.</summary>
+    internal static bool HasCompatibleFileName(string route, string mediaType)
+    {
+        var name = Path.GetFileName(Uri.UnescapeDataString(route));
+        var extension = Path.GetExtension(name).ToLowerInvariant();
+        return !string.IsNullOrEmpty(name) && !name.EndsWith('.')
+            && (extension.Length == 0 || (NormalizeMediaType(mediaType) switch
+            {
+                "image/png" => extension == ".png",
+                "image/jpeg" => extension is ".jpg" or ".jpeg",
+                "image/svg+xml" => extension == ".svg",
+                "image/gif" => extension == ".gif",
+                "image/webp" => extension == ".webp",
+                "image/avif" => extension == ".avif",
+                "image/bmp" => extension == ".bmp",
+                "image/vnd.microsoft.icon" => extension == ".ico",
+                _ => false
+            }));
+    }
+
     /// <summary>Rejects unknown formats and non-image responses carrying an image media type.</summary>
     internal static bool Matches(string mediaType, byte[] bytes)
     {
-        var type = mediaType.ToLowerInvariant();
+        var type = NormalizeMediaType(mediaType);
         return type switch
         {
             "image/svg+xml" => StaticSocialSvg.IsSafe(bytes),
             "image/png" => ExportCardPng.IsValidStatic(bytes),
-            "image/jpg" => StaticSocialRaster.IsValid("image/jpeg", bytes),
-            "image/x-icon" => StaticSocialRaster.IsValid("image/vnd.microsoft.icon", bytes),
             _ => StaticSocialRaster.IsValid(type, bytes)
         };
     }

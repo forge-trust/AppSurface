@@ -23,7 +23,7 @@ internal sealed partial class ExportReferenceProcessor
     {
         var tags = document.QuerySelectorAll("meta");
         var declarations = tags.Where(m => m.HasAttribute(SourceMarker)).ToArray();
-        if (context.CardRenderer is null && !context.SkipSocialCards)
+        if (!context.ProcessesSocialImages)
         {
             if (declarations.Length != 0)
             {
@@ -52,84 +52,9 @@ internal sealed partial class ExportReferenceProcessor
             throw ExportEngine.CardFailure(route, "Declare only one social card per page.");
         }
 
-        var changed = false;
-        string? skipped = null;
-        HashSet<IElement> properties = [];
-        if (declarations.Length == 1)
-        {
-            var marker = declarations[0];
-            var source = marker.GetAttribute(SourceMarker)!;
-            var image = marker.GetAttribute("content") ?? "";
-            if (!IsProperty(marker, "og:image"))
-            {
-                throw ExportEngine.CardFailure(route, "The source marker belongs on og:image.");
-            }
-
-            try
-            {
-                SocialCardPaths.Validate(source, image);
-            }
-            catch (ArgumentException ex)
-            {
-                throw ExportEngine.CardFailure(route, ex.Message);
-            }
-
-            image = new Uri(ManagedUrlBase, image).AbsolutePath;
-            // Structured Open Graph properties belong to the preceding image. Also accept
-            // leading properties when the marked image comes first, as in hand-written heads.
-            var current = tags.First(t => IsProperty(t, "og:image")) == marker;
-            foreach (var tag in tags)
-            {
-                if (IsProperty(tag, "og:image"))
-                {
-                    current = tag == marker;
-                }
-                else if (current && tag.GetAttribute("property")?.StartsWith("og:image:", StringComparison.OrdinalIgnoreCase) == true)
-                {
-                    properties.Add(tag);
-                }
-            }
-
-            if (context.SkipSocialCards)
-            {
-                skipped = image;
-                context.SkippedCardImages.Add(image);
-                _logger.LogWarning("Skipping social card {Image} on {Route} (--skip-social-cards).", image, route);
-            }
-            else
-            {
-                var job = new ExportCardJob(source, image,
-                    Dimension(properties, route, "og:image:width", 1200),
-                    Dimension(properties, route, "og:image:height", 630));
-                if (!context.CardJobs.TryAdd(image, job) && context.CardJobs[image] != job)
-                {
-                    throw ExportEngine.CardFailure(route, $"Conflicting sources or dimensions for '{image}'.");
-                }
-            }
-
-            marker.RemoveAttribute(SourceMarker);
-            changed = true;
-        }
-
-        foreach (var meta in tags)
-        {
-            if (meta.HasAttribute(CardMarker))
-            {
-                changed = true;
-                meta.RemoveAttribute(CardMarker);
-                if (skipped != null && IsNamed(meta, "twitter:card"))
-                {
-                    meta.Remove();
-                    continue;
-                }
-            }
-
-            // A structured secure URL can point to a different host from its parent image.
-            if (skipped != null && properties.Contains(meta))
-            {
-                meta.Remove();
-            }
-        }
+        var marker = declarations.SingleOrDefault();
+        var properties = marker is null ? null : RegisterCard(marker, tags, route, context);
+        var changed = RemoveCardMarkers(tags, marker, context.SkipSocialCards ? properties : null);
 
         // Skip decisions and mounted paths can depend on declarations found on later pages.
         if (tags.Any(tag => IsSocialImage(tag) && (context.SkipSocialCards
@@ -142,6 +67,96 @@ internal sealed partial class ExportReferenceProcessor
 
         return RewriteSocialImages(document, route, pageUri, context, images) || changed;
     }
+
+    /// <summary>Validates the declaration before changing the head and records one job per destination.</summary>
+    private HashSet<IElement> RegisterCard(IElement marker, IEnumerable<IElement> tags, string route, ExportContext context)
+    {
+        if (!IsProperty(marker, "og:image"))
+        {
+            throw ExportEngine.CardFailure(route, "The source marker belongs on og:image.");
+        }
+
+        var source = marker.GetAttribute(SourceMarker)!;
+        var image = marker.GetAttribute("content") ?? "";
+        try
+        {
+            SocialCardPaths.Validate(source, image);
+        }
+        catch (ArgumentException ex)
+        {
+            throw ExportEngine.CardFailure(route, ex.Message);
+        }
+
+        image = new Uri(ManagedUrlBase, image).AbsolutePath;
+        var properties = CardProperties(tags, marker);
+        if (context.SkipSocialCards)
+        {
+            context.SkippedCardImages.Add(image);
+            _logger.LogWarning("Skipping social card {Image} on {Route} (--skip-social-cards).", image, route);
+            return properties;
+        }
+
+        var job = new ExportCardJob(source, image,
+            Dimension(properties, route, "og:image:width", 1200),
+            Dimension(properties, route, "og:image:height", 630));
+        if (!context.CardJobs.TryAdd(image, job) && context.CardJobs[image] != job)
+        {
+            throw ExportEngine.CardFailure(route, $"Conflicting sources or dimensions for '{image}'.");
+        }
+
+        return properties;
+    }
+
+    /// <summary>Collects structured properties of the marked image, including leading ones if the marker comes first.</summary>
+    private static HashSet<IElement> CardProperties(IEnumerable<IElement> tags, IElement marker)
+    {
+        HashSet<IElement> properties = [];
+        var current = tags.First(t => IsProperty(t, "og:image")) == marker;
+        foreach (var tag in tags)
+        {
+            if (IsProperty(tag, "og:image"))
+            {
+                current = tag == marker;
+            }
+            else if (current && IsImageProperty(tag))
+            {
+                properties.Add(tag);
+            }
+        }
+
+        return properties;
+    }
+
+    /// <summary>Strips internal markers. Only a skipped declaration owns the associated properties and generated Twitter card.</summary>
+    private static bool RemoveCardMarkers(IEnumerable<IElement> tags, IElement? marker, HashSet<IElement>? skippedProperties)
+    {
+        marker?.RemoveAttribute(SourceMarker);
+        var changed = marker is not null;
+        foreach (var meta in tags)
+        {
+            if (meta.HasAttribute(CardMarker))
+            {
+                changed = true;
+                meta.RemoveAttribute(CardMarker);
+                if (skippedProperties is not null && IsNamed(meta, "twitter:card"))
+                {
+                    meta.Remove();
+                    continue;
+                }
+            }
+
+            // A structured secure URL can point to a different host from its parent image.
+            if (skippedProperties?.Contains(meta) == true)
+            {
+                meta.Remove();
+            }
+        }
+
+        return changed;
+    }
+
+    private static bool IsImageProperty(IElement tag)
+        => tag.GetAttribute("property")?.StartsWith("og:image:", StringComparison.OrdinalIgnoreCase) == true;
 
     /// <summary>
     /// Resolves the remaining head images and records references for validation. The declaration
@@ -156,7 +171,7 @@ internal sealed partial class ExportReferenceProcessor
         {
             if (!IsSocialImage(meta))
             {
-                if (removeProperties && meta.GetAttribute("property")?.StartsWith("og:image:", StringComparison.OrdinalIgnoreCase) == true)
+                if (removeProperties && IsImageProperty(meta))
                 {
                     meta.Remove();
                     changed = true;

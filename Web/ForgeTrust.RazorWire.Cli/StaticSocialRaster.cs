@@ -26,10 +26,6 @@ internal static partial class StaticSocialRaster
         _ => false
     });
 
-    private static bool IsSize(uint width, uint height)
-        => width is > 0 and <= 65535 && height is > 0 and <= 65535
-            && (long)width * height <= 32L * 1024 * 1024;
-
     private static bool IsJpeg(ReadOnlySpan<byte> data)
     {
         if (!data.StartsWith((ReadOnlySpan<byte>)[0xff, 0xd8]))
@@ -70,7 +66,7 @@ internal static partial class StaticSocialRaster
             if (marker is >= 0xc0 and <= 0xcf and not (0xc4 or 0xc8 or 0xcc))
             {
                 hasFrame = segment.Length >= 6 && segment[5] != 0 && segment.Length == 6 + 3 * segment[5]
-                    && IsSize(ReadUInt16BigEndian(segment[3..]), ReadUInt16BigEndian(segment[1..]));
+                    && SocialImageLimits.HasValidDimensions(ReadUInt16BigEndian(segment[3..]), ReadUInt16BigEndian(segment[1..]));
                 if (!hasFrame)
                 {
                     return false;
@@ -143,7 +139,7 @@ internal static partial class StaticSocialRaster
     private static bool IsGif(ReadOnlySpan<byte> data)
     {
         if (data.Length < 13 || !(data.StartsWith("GIF87a"u8) || data.StartsWith("GIF89a"u8))
-            || !IsSize(ReadUInt16LittleEndian(data[6..]), ReadUInt16LittleEndian(data[8..])))
+            || !SocialImageLimits.HasValidDimensions(ReadUInt16LittleEndian(data[6..]), ReadUInt16LittleEndian(data[8..])))
         {
             return false;
         }
@@ -183,7 +179,7 @@ internal static partial class StaticSocialRaster
                 var top = ReadUInt16LittleEndian(data[(offset + 2)..]);
                 var frameWidth = ReadUInt16LittleEndian(data[(offset + 4)..]);
                 var frameHeight = ReadUInt16LittleEndian(data[(offset + 6)..]);
-                if (!IsSize(frameWidth, frameHeight) || left + frameWidth > width || top + frameHeight > height)
+                if (!SocialImageLimits.HasValidDimensions(frameWidth, frameHeight) || left + frameWidth > width || top + frameHeight > height)
                 {
                     return false;
                 }
@@ -269,7 +265,7 @@ internal static partial class StaticSocialRaster
                 }
                 width = 1 + UInt24(chunk[4..]);
                 height = 1 + UInt24(chunk[7..]);
-                if (!IsSize(width, height))
+                if (!SocialImageLimits.HasValidDimensions(width, height))
                 {
                     return false;
                 }
@@ -395,7 +391,7 @@ internal static partial class StaticSocialRaster
             var bits = ReadUInt32LittleEndian(chunk[1..]);
             width = 1 + (bits & 0x3fff);
             height = 1 + ((bits >> 14) & 0x3fff);
-            return bits >> 29 == 0 && IsSize(width, height);
+            return bits >> 29 == 0 && SocialImageLimits.HasValidDimensions(width, height);
         }
         if (chunk.Length <= 10 || (chunk[0] & 1) != 0
             || !chunk[3..].StartsWith((ReadOnlySpan<byte>)[0x9d, 1, 0x2a]))
@@ -405,7 +401,7 @@ internal static partial class StaticSocialRaster
         var partition = UInt24(chunk) >> 5;
         width = (uint)(ReadUInt16LittleEndian(chunk[6..]) & 0x3fff);
         height = (uint)(ReadUInt16LittleEndian(chunk[8..]) & 0x3fff);
-        return partition > 0 && partition <= chunk.Length - 10 && IsSize(width, height);
+        return partition > 0 && partition <= chunk.Length - 10 && SocialImageLimits.HasValidDimensions(width, height);
     }
 
     private static bool IsWebPAlpha(ReadOnlySpan<byte> alpha)
@@ -521,7 +517,7 @@ internal static partial class StaticSocialRaster
             height /= 2;
         }
 
-        if (width is <= 0 or > 65535 || height is <= 0 or > 65535 || !IsSize((uint)width, (uint)height)
+        if (!SocialImageLimits.HasValidDimensions(width, height)
             || planes != 1 || bits is not (1 or 4 or 8 or 16 or 24 or 32) || compression is not (0 or 1 or 2 or 3 or 6)
             || (compression is 1 or 2 && topDown)
             || (compression == 1 && bits != 8) || (compression == 2 && bits != 4)

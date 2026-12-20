@@ -114,8 +114,7 @@ public partial class ExportEngine
                 continue;
             }
 
-            RequireImageResponse(owner, route, outcome.ContentType);
-            RequireImagePublishPath(owner, route, outcome.ContentType!);
+            var imageType = RequireImageResponse(owner, route, outcome.ContentType);
             if (outcome.ArtifactPath is not { } source || outcome.ArtifactUrl != route
                 || !File.Exists(source))
             {
@@ -126,16 +125,14 @@ public partial class ExportEngine
             if (existing)
             {
                 ExportOutputPathGuards.ValidateExistingArtifactPath(context.OutputPath, source, "social image", "validate");
-                if (new FileInfo(source).Length > MaxStaticImageBytes
-                    || !StaticSocialImage.Matches(outcome.ContentType!, await File.ReadAllBytesAsync(source, cancellationToken)))
+                if (new FileInfo(source).Length > SocialImageLimits.MaxImageBytes
+                    || !StaticSocialImage.Matches(imageType, await File.ReadAllBytesAsync(source, cancellationToken)))
                 {
                     throw CardFailure(owner, $"Invalid or oversized image artifact for '{route}'.");
                 }
             }
         }
     }
-
-    private const int MaxStaticImageBytes = 32 * 1024 * 1024;
 
     /// <summary>Maps an image URL to the file a static host opens after one URL decode.</summary>
     private string MapSocialImagePath(string route, string outputPath)
@@ -148,7 +145,7 @@ public partial class ExportEngine
     /// <summary>Reserves physical paths before any route can write an image over another artifact.</summary>
     private static void ReserveSocialExportPath(ExportContext context, string path, string route, bool isImage)
     {
-        if (context.CardRenderer is null && !context.SkipSocialCards)
+        if (!context.ProcessesSocialImages)
         {
             return;
         }
@@ -172,7 +169,7 @@ public partial class ExportEngine
     {
         try
         {
-            await content.LoadIntoBufferAsync(MaxStaticImageBytes, token);
+            await content.LoadIntoBufferAsync(SocialImageLimits.MaxImageBytes, token);
         }
         catch (HttpRequestException)
         {
@@ -183,48 +180,29 @@ public partial class ExportEngine
     /// <summary>Rejects mislabeled content before the normal artifact writer opens a file.</summary>
     private static async Task ValidateImageResponseAsync(HttpContent content, string owner, string route, CancellationToken token)
     {
-        var type = content.Headers.ContentType?.MediaType;
-        RequireImageResponse(owner, route, type);
-        RequireImagePublishPath(owner, route, type!);
+        var type = RequireImageResponse(owner, route, content.Headers.ContentType?.MediaType);
         await BufferImageResponseAsync(content, owner, route, token);
 
-        if (!StaticSocialImage.Matches(type!, await content.ReadAsByteArrayAsync(token)))
+        if (!StaticSocialImage.Matches(type, await content.ReadAsByteArrayAsync(token)))
         {
             throw CardFailure(owner, $"Invalid or unsupported image data for '{route}' ({type}).");
         }
     }
 
     /// <summary>Rejects successful fallback responses that would otherwise satisfy ordinary route validation.</summary>
-    private static void RequireImageResponse(string owner, string route, string? contentType)
+    private static string RequireImageResponse(string owner, string route, string? contentType)
     {
         if (contentType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) != true)
         {
             throw CardFailure(owner, $"Expected an image response for '{route}', received '{contentType ?? "unknown"}'.");
         }
-    }
 
-    /// <summary>Allows extensionless images and requires other names to match their validated media type.</summary>
-    private static void RequireImagePublishPath(string owner, string route, string contentType)
-    {
-        var name = Path.GetFileName(Uri.UnescapeDataString(route));
-        var extension = Path.GetExtension(name).ToLowerInvariant();
-        var valid = !string.IsNullOrEmpty(name) && !name.EndsWith('.')
-            && (extension.Length == 0 || (contentType.ToLowerInvariant() switch
-            {
-                "image/png" => extension == ".png",
-                "image/jpeg" or "image/jpg" => extension is ".jpg" or ".jpeg",
-                "image/svg+xml" => extension == ".svg",
-                "image/gif" => extension == ".gif",
-                "image/webp" => extension == ".webp",
-                "image/avif" => extension == ".avif",
-                "image/bmp" => extension == ".bmp",
-                "image/x-icon" or "image/vnd.microsoft.icon" => extension == ".ico",
-                _ => false
-            }));
-        if (!valid)
+        if (!StaticSocialImage.HasCompatibleFileName(route, contentType))
         {
             throw CardFailure(owner, $"Image path '{route}' is not compatible with '{contentType}'.");
         }
+
+        return contentType;
     }
 
     /// <summary>Reports invalid declarations and capture failures consistently on the owning route.</summary>
