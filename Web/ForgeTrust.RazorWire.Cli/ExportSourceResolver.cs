@@ -7,6 +7,7 @@ using System.Threading;
 using System.Xml;
 using System.Xml.Linq;
 using CliFx;
+using ForgeTrust.AppSurface.Core;
 using Microsoft.Extensions.Logging;
 
 namespace ForgeTrust.RazorWire.Cli;
@@ -50,7 +51,8 @@ public sealed class ExportSourceResolver
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>
-    /// Gets or sets the maximum time to wait for the launched target app to emit a listening URL.
+    /// Gets or sets the maximum time to wait for an ordinary launched target app to emit a listening URL.
+    /// Private handoff launches use the caller's cancellation token for the entire startup budget.
     /// </summary>
     public TimeSpan ListeningUrlTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
@@ -113,7 +115,8 @@ public sealed class ExportSourceResolver
     /// explicit URL argument is present. DLL sources are launched directly. The returned
     /// <see cref="ResolvedExportSource"/> must be disposed by the caller so any process launched for the export is
     /// stopped after crawling. If the resolver cannot observe a listening URL or the app does not become reachable
-    /// before the configured timeouts, any launched process is disposed before the exception is rethrown.
+    /// before the configured timeouts, cleanup is attempted before the exception is rethrown.
+    /// A cleanup failure is logged as a warning and preserves the original startup error or cancellation.
     /// </remarks>
     /// <exception cref="CommandException">
     /// Thrown when a direct URL source is not reachable, times out, or a project launch cannot be prepared.
@@ -187,9 +190,70 @@ public sealed class ExportSourceResolver
         }
         catch
         {
-            await process.DisposeAsync();
-
+            await DisposeAfterStartupFailureAsync(process);
             throw;
+        }
+    }
+
+    /// <summary>Publishes and starts a target whose caller reads its private readiness receipt.</summary>
+    /// <remarks>
+    /// The caller owns the returned process and must check its exit state, validate the receipt's bound
+    /// origin and dispose the process on every exit path. Before ownership transfers, cleanup failures
+    /// cannot replace the startup error or cancellation. Logs are diagnostic only. No HTTP probe runs.
+    /// </remarks>
+    /// <param name="request">Project or DLL to launch.</param>
+    /// <param name="cancellationToken">Startup budget shared with the caller's receipt wait.</param>
+    internal async Task<ITargetAppProcess> StartForPrivateHandoffAsync(
+        ExportSourceRequest request,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (request.SourceKind is not (ExportSourceKind.Project or ExportSourceKind.Dll))
+        {
+            throw new ArgumentException("A private handoff requires a project or DLL.", nameof(request));
+        }
+
+        var launch = await ResolveLaunchRequestAsync(request, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        var process = _processFactory.Create(BuildProcessLaunchSpec(launch));
+        try
+        {
+            process.OutputLineReceived += LogOutput;
+            process.ErrorLineReceived += LogOutput;
+            process.Start();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (process.HasExited)
+            {
+                throw new InvalidOperationException("Target application exited before it became ready.");
+            }
+
+            return process;
+        }
+        catch
+        {
+            await DisposeAfterStartupFailureAsync(process);
+            throw;
+        }
+
+        void LogOutput(string line) => _logger.LogInformation("{TargetAppLog}", line);
+    }
+
+    private async ValueTask DisposeAfterStartupFailureAsync(ITargetAppProcess process)
+    {
+        try
+        {
+            await process.DisposeAsync();
+        }
+        catch (Exception cleanupFailure)
+        {
+            try
+            {
+                _logger.LogWarning(cleanupFailure, "Could not dispose the target application after startup failed.");
+            }
+            catch (Exception)
+            {
+                // A failing log provider must also leave the original startup exception intact.
+            }
         }
     }
 
@@ -213,16 +277,16 @@ public sealed class ExportSourceResolver
         var projectDirectory = Path.GetDirectoryName(projectPath) ?? Directory.GetCurrentDirectory();
         var projectName = Path.GetFileNameWithoutExtension(projectPath);
         var assemblyName = await TryResolveAssemblyNameAsync(projectPath, projectName, request.Framework, cancellationToken);
-        var publishOutputDirectory = Path.Combine(projectDirectory, "bin", ExportPublishFolder);
+        var privateRunDirectory = string.IsNullOrWhiteSpace(request.PrivateRunDirectory)
+            ? null
+            : Path.GetFullPath(request.PrivateRunDirectory);
+        var publishOutputDirectory = privateRunDirectory is null
+            ? PathUtils.PathUnder(projectDirectory, "bin", ExportPublishFolder)
+            : PathUtils.PathUnder(privateRunDirectory, "publish");
 
         if (!request.NoBuild)
         {
-            if (Directory.Exists(publishOutputDirectory))
-            {
-                Directory.Delete(publishOutputDirectory, true);
-            }
-
-            Directory.CreateDirectory(publishOutputDirectory);
+            await PreparePublishDirectoryAsync(publishOutputDirectory, privateRunDirectory);
             _logger.LogInformation(
                 "Publishing project for export: {ProjectPath} -> {OutputPath}",
                 projectPath,
@@ -239,6 +303,12 @@ public sealed class ExportSourceResolver
                 "-o",
                 publishOutputDirectory
             };
+            if (privateRunDirectory is not null)
+            {
+                publishArgs.Add("--artifacts-path");
+                publishArgs.Add(PathUtils.PathUnder(privateRunDirectory, "artifacts"));
+            }
+
             if (!string.IsNullOrWhiteSpace(request.Framework))
             {
                 publishArgs.Add("-f");
@@ -270,6 +340,48 @@ public sealed class ExportSourceResolver
         };
     }
 
+    private static async Task PreparePublishDirectoryAsync(string publishOutputDirectory, string? privateRunDirectory)
+    {
+        if (privateRunDirectory is null)
+        {
+            if (Directory.Exists(publishOutputDirectory))
+            {
+                Directory.Delete(publishOutputDirectory, true);
+            }
+        }
+        else
+        {
+            Directory.CreateDirectory(privateRunDirectory);
+            var runLockPath = PathUtils.PathUnder(privateRunDirectory, "razorwire-project-publish.lock");
+            try
+            {
+                await using var runLock = new FileStream(
+                    runLockPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 1,
+                    useAsync: true);
+            }
+            catch (IOException exception)
+            {
+                throw new CommandException(
+                    $"The private project run directory is already in use or contains stale publish output: {privateRunDirectory}. "
+                    + "Use a fresh directory for each project launch.",
+                    innerException: exception);
+            }
+
+            if (Directory.Exists(publishOutputDirectory))
+            {
+                throw new CommandException(
+                    $"The isolated project publish directory already exists: {publishOutputDirectory}. "
+                    + "Use a fresh private run directory for each project launch.");
+            }
+        }
+
+        Directory.CreateDirectory(publishOutputDirectory);
+    }
+
     internal ProcessLaunchSpec BuildProcessLaunchSpec(ExportSourceRequest request)
     {
         var effectiveAppArgs = BuildEffectiveAppArgs(request.AppArgs);
@@ -286,11 +398,20 @@ public sealed class ExportSourceResolver
         dllArgs.AddRange(effectiveAppArgs);
         // Deliberately force production hosting for launched export targets so middleware/static-asset
         // behavior matches deployed runtime semantics. Keep both keys in dllEnvironmentOverrides.
-        var dllEnvironmentOverrides = new Dictionary<string, string>
+        var dllEnvironmentOverrides = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["ASPNETCORE_ENVIRONMENT"] = "Production",
             ["DOTNET_ENVIRONMENT"] = "Production"
         };
+        foreach (var (key, value) in request.EnvironmentOverrides)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                throw new ArgumentException("Environment override names cannot be blank.", nameof(request));
+            }
+
+            dllEnvironmentOverrides[key] = value;
+        }
 
         return new ProcessLaunchSpec
         {

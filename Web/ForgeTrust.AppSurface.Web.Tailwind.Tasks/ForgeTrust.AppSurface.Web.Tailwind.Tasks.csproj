@@ -30,4 +30,14 @@
       <Private>false</Private>
     </Reference>
   </ItemGroup>
+
+  <!-- Resolve the same runtime files for source staging and packing without building the project. -->
+  <Target Name="ResolveTailwindTaskFiles" DependsOnTargets="ResolveReferences" Returns="@(_TailwindTaskFiles)">
+    <ItemGroup>
+      <_TailwindTaskFiles Include="$(TargetPath);$(ProjectDepsFilePath)" />
+      <_TailwindTaskFiles Include="@(ReferenceCopyLocalPaths)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="BuildTailwindTaskFiles" DependsOnTargets="Build;ResolveTailwindTaskFiles" Returns="@(_TailwindTaskFiles)" />
 </Project>

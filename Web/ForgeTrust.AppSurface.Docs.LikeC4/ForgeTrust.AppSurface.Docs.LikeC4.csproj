@@ -1,0 +1,111 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PackageId>ForgeTrust.AppSurface.Docs.LikeC4</PackageId>
+    <PackageDescription>Interactive LikeC4 architecture diagrams for AppSurface Docs.</PackageDescription>
+    <PackageTags>appsurface;docs;likec4;architecture;diagrams</PackageTags>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddAppSurfaceDocsLikeC4BuildFilesToPackage</TargetsForTfmSpecificContentInPackage>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="Tasks/**/*.cs" />
+    <EmbeddedResource Remove="Tasks/**" />
+    <None Remove="Tasks/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Docs.Tests" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>AppSurfaceDocsLikeC4PackageVersion</_Parameter1>
+      <_Parameter2>$(PackageVersion)</_Parameter2>
+    </AssemblyAttribute>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj" />
+    <ProjectReference Include="Tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.csproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="buildTransitive/ForgeTrust.AppSurface.Docs.LikeC4.targets" Pack="true" PackagePath="buildTransitive/" />
+    <None Include="assets/package.json" Pack="true" PackagePath="buildTransitive/assets/" />
+    <None Include="assets/package-lock.json" Pack="true" PackagePath="buildTransitive/assets/" />
+    <None Include="assets/scripts/**/*.mjs" Pack="true" PackagePath="buildTransitive/assets/scripts/%(RecursiveDir)" />
+    <None Include="assets/src/**/*.mjs" Pack="true" PackagePath="buildTransitive/assets/src/%(RecursiveDir)" />
+    <None Include="assets/src/viewer.css" Pack="true" PackagePath="buildTransitive/assets/src/" />
+    <None Include="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="" />
+  </ItemGroup>
+
+  <!-- Assign the task reference's solution configuration without requiring a build or restore. -->
+  <Target Name="_FindAppSurfaceDocsLikeC4TaskReference" DependsOnTargets="AssignProjectConfiguration">
+    <ItemGroup>
+      <_AppSurfaceDocsLikeC4TaskReference Include="@(ProjectReferenceWithConfiguration)"
+          Condition="'%(ProjectReferenceWithConfiguration.Filename)' == 'ForgeTrust.AppSurface.Docs.LikeC4.Tasks'" />
+    </ItemGroup>
+    <Error Condition="'@(_AppSurfaceDocsLikeC4TaskReference)' == ''"
+           Text="ASLC4B004: The LikeC4 task project reference could not be resolved." />
+    <PropertyGroup>
+      <!-- Direct project builds have no solution mapping. Use the integration configuration
+           as a fallback, then apply the reference's assigned properties. -->
+      <_AppSurfaceDocsLikeC4TaskProperties>Configuration=$(Configuration);Platform=$(Platform);@(_AppSurfaceDocsLikeC4TaskReference->'%(SetConfiguration)');@(_AppSurfaceDocsLikeC4TaskReference->'%(SetPlatform)');@(_AppSurfaceDocsLikeC4TaskReference->'%(SetTargetFramework)')</_AppSurfaceDocsLikeC4TaskProperties>
+      <_AppSurfaceDocsLikeC4TaskRemoveProperties>@(_AppSurfaceDocsLikeC4TaskReference->'%(GlobalPropertiesToRemove)');$(_GlobalPropertiesToRemoveFromProjectReferences);SkipResolvePackageAssets</_AppSurfaceDocsLikeC4TaskRemoveProperties>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="GetAppSurfaceDocsLikeC4TaskFiles" DependsOnTargets="_FindAppSurfaceDocsLikeC4TaskReference"
+          Returns="@(_AppSurfaceDocsLikeC4TaskFiles)">
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="GetAppSurfaceDocsLikeC4TaskFiles"
+             Properties="$(_AppSurfaceDocsLikeC4TaskProperties)"
+             RemoveProperties="$(_AppSurfaceDocsLikeC4TaskRemoveProperties)">
+      <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4TaskFiles" />
+    </MSBuild>
+  </Target>
+
+  <Target Name="BuildAppSurfaceDocsLikeC4TaskFiles" DependsOnTargets="_FindAppSurfaceDocsLikeC4TaskReference"
+          Returns="@(_AppSurfaceDocsLikeC4BuiltTaskFiles)">
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="GetAppSurfaceDocsLikeC4TaskAssets"
+             Properties="$(_AppSurfaceDocsLikeC4TaskProperties)"
+             RemoveProperties="$(_AppSurfaceDocsLikeC4TaskRemoveProperties)">
+      <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4TaskAssets" />
+    </MSBuild>
+    <!-- Source imports can be used after a host-only restore. -->
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="Restore" Condition="!Exists('@(_AppSurfaceDocsLikeC4TaskAssets)')"
+             Properties="$(_AppSurfaceDocsLikeC4TaskProperties)"
+             RemoveProperties="$(_AppSurfaceDocsLikeC4TaskRemoveProperties)" />
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="Build"
+             Properties="$(_AppSurfaceDocsLikeC4TaskProperties)"
+             RemoveProperties="$(_AppSurfaceDocsLikeC4TaskRemoveProperties)" />
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4TaskReference)"
+             Targets="GetAppSurfaceDocsLikeC4TaskFiles"
+             Properties="$(_AppSurfaceDocsLikeC4TaskProperties)"
+             RemoveProperties="$(_AppSurfaceDocsLikeC4TaskRemoveProperties)">
+      <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4BuiltTaskFiles" />
+    </MSBuild>
+  </Target>
+
+  <!-- The NuGet cache path loses version metadata and prerelease casing. Keep the exact
+       value used by the provider's assembly metadata beside the consumer targets. -->
+  <Target Name="_StampAppSurfaceDocsLikeC4Version">
+    <WriteLinesToFile File="$(IntermediateOutputPath)likec4.version" Lines="$(PackageVersion)"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(IntermediateOutputPath)likec4.version" PackagePath="buildTransitive/" />
+      <FileWrites Include="$(IntermediateOutputPath)likec4.version" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="AddAppSurfaceDocsLikeC4BuildFilesToPackage" DependsOnTargets="GetAppSurfaceDocsLikeC4TaskFiles;_StampAppSurfaceDocsLikeC4Version">
+    <Error Condition="!Exists('%(_AppSurfaceDocsLikeC4TaskFiles.Identity)')"
+           Text="ASLC4B004: The LikeC4 task output '%(_AppSurfaceDocsLikeC4TaskFiles.Identity)' is missing. Build the project before packing." />
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="@(_AppSurfaceDocsLikeC4TaskFiles)" PackagePath="buildTransitive/tasks/" />
+    </ItemGroup>
+  </Target>
+
+  <!-- Return the same evaluated version used by the assembly metadata above. -->
+  <Target Name="GetAppSurfaceDocsLikeC4PackageVersion" Returns="$(PackageVersion)" />
+</Project>

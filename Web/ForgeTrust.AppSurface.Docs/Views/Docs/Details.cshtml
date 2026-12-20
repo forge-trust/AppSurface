@@ -57,7 +57,9 @@
         ?? [];
     var isTypedCSharpNamespace = Model.CSharpRenderKind == ForgeTrust.AppSurface.Docs.Models.CSharpRenderKind.TypedNamespace
                                  && Model.Document.CSharpNamespaceDocument is not null;
-    var documentContent = isTypedCSharpNamespace ? string.Empty : ResolveGeneratedContentHrefs(Model.Document.Content);
+    var documentContent = isTypedCSharpNamespace
+        ? string.Empty
+        : ResolveGeneratedContentHrefs(Model.Document.Content, docsUrlBuilder.CurrentDocsRootPath);
     var visibleDocumentContent = ForgeTrust.AppSurface.Docs.Services.AppSurfaceDocsHeadingSuppressor.SuppressLeadingMarkdownH1(
         documentContent,
         shellOwnsH1: true);
@@ -80,32 +82,37 @@
         System.Text.RegularExpressions.RegexOptions.IgnoreCase
         | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
 
-    private string ResolveGeneratedContentHrefs(string content)
+    private string ResolveGeneratedContentHrefs(string content, string docsRootPath)
     {
-        if (string.IsNullOrEmpty(content)
-            || !Context.Request.PathBase.HasValue
-            || content.IndexOf("doc-symbol-source-link", StringComparison.Ordinal) < 0
-            || !RootedSymbolSourceLinkRegex.IsMatch(content))
+        if (string.IsNullOrEmpty(content) || !Context.Request.PathBase.HasValue)
         {
             return content;
         }
 
-        return RootedSymbolSourceLinkRegex.Replace(
-            content,
-            match =>
-            {
-                var encodedHref = match.Groups["hrefBefore"].Success
-                    ? match.Groups["hrefBefore"].Value
-                    : match.Groups["hrefAfter"].Value;
-                var href = System.Net.WebUtility.HtmlDecode(encodedHref);
-                if (href.StartsWith("//", StringComparison.Ordinal))
+        var resolvedContent = content;
+        if (content.IndexOf("doc-symbol-source-link", StringComparison.Ordinal) >= 0
+            && RootedSymbolSourceLinkRegex.IsMatch(content))
+        {
+            resolvedContent = RootedSymbolSourceLinkRegex.Replace(
+                resolvedContent,
+                match =>
                 {
-                    return match.Value;
-                }
+                    var encodedHref = match.Groups["hrefBefore"].Success
+                        ? match.Groups["hrefBefore"].Value
+                        : match.Groups["hrefAfter"].Value;
+                    var href = System.Net.WebUtility.HtmlDecode(encodedHref);
+                    if (href.StartsWith("//", StringComparison.Ordinal))
+                    {
+                        return match.Value;
+                    }
 
-                var resolvedHref = Url.Content($"~{href}");
-                return match.Value.Replace(encodedHref, System.Net.WebUtility.HtmlEncode(resolvedHref), StringComparison.Ordinal);
-            });
+                    var resolvedHref = Url.Content($"~{href}");
+                    return match.Value.Replace(encodedHref, System.Net.WebUtility.HtmlEncode(resolvedHref), StringComparison.Ordinal);
+                });
+        }
+
+        return ForgeTrust.AppSurface.Docs.Services.DocContentLinkRewriter.PrefixPathBaseForFenceModules(
+            resolvedContent, docsRootPath, href => Url.PathBaseAware(href));
     }
 }
 

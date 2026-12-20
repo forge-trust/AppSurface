@@ -995,8 +995,7 @@ internal sealed class PathPolicyProjectSettings(
             var inputs = await _preparedCompatibilityInputs.ConfigureAwait(false);
             resolved = inputs.GetRestoreArguments(project);
         }
-
-        if (family == PathPolicyFixturePackages.DocsCandidate && resolved is null && overlay is null)
+        else if (family is (PathPolicyFixturePackages.DocsCandidate or PathPolicyFixturePackages.DocsLikeC4Candidate) && overlay is null)
         {
             var feed = await prepareDocsFeed(cancellationToken).ConfigureAwait(false);
             resolved = feed.GetRestoreArguments(project);

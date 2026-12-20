@@ -1930,16 +1930,19 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(SolutionCoverageProducer.CollectionCommandTimeout > TimeSpan.FromMinutes(60));
     }
 
-    [Fact]
-    public void BrowserCoverageJobsUseTheSupportedPlaywrightUbuntuImage()
+    [Theory]
+    [InlineData("build.yml", "coverage-collection")]
+    [InlineData("build.yml", "build")]
+    [InlineData("package-gate.yml", "package-gate")]
+    [InlineData("package-artifacts.yml", "package-artifacts")]
+    [InlineData("nuget-prerelease-publish.yml", "pack-and-verify")]
+    [InlineData("nuget-stable-publish.yml", "pack-and-verify")]
+    public void BrowserProofJobsUseTheSupportedPlaywrightUbuntuImage(string workflow, string job)
     {
-        // Protects real browser execution when ubuntu-latest advances beyond the pinned Playwright host table.
-        // The native security matrix still exercises its declared platforms; no test or gate is omitted.
-        // The build job runs the same browser suites when a pull request takes a scoped route.
-        var jobs = _buildWorkflow["jobs"].AsMapping();
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var jobs = LoadWorkflow(repository, workflow)["jobs"].AsMapping();
 
-        Assert.Equal("ubuntu-24.04", jobs["coverage-collection"].AsMapping()["runs-on"].AsScalar());
-        Assert.Equal("ubuntu-24.04", jobs["build"].AsMapping()["runs-on"].AsScalar());
+        Assert.Equal("ubuntu-24.04", jobs[job].AsMapping()["runs-on"].AsScalar());
     }
 
     [Fact]

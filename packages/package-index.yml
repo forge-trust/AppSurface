@@ -937,6 +937,45 @@ packages:
       - ForgeTrust.AppSurface.Web
       - ForgeTrust.AppSurface.Web.Tailwind
       - ForgeTrust.RazorWire
+  - project: Web/ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj
+    release_guidance_variant: default
+    classification: public
+    publish_decision: publish
+    product_family: appsurface
+    release_status: public_preview
+    commercial_status: commercial_ready
+    release_track: coordinated
+    order: 205
+    use_when: Add interactive LikeC4 architecture views to Markdown in an AppSurface Docs instance.
+    includes: An optional Docs fence provider, pinned model and viewer generation through an MSBuild target, and runtime assets for preview and static export.
+    does_not_include: Node.js for build agents, hosted diagram generation, or static export of protected Docs instances.
+    start_here_path: Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md
+    recipe_summary: Add `ForgeTrust.AppSurface.Docs.LikeC4` to the Docs host and enable it on the instance that renders LikeC4 fences.
+    depends_on:
+      - ForgeTrust.AppSurface.Docs
+    expected_dependency_package_ids:
+      - ForgeTrust.AppSurface.Docs
+  - project: Web/ForgeTrust.AppSurface.Docs.LikeC4/Tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.csproj
+    classification: excluded
+    publish_decision: do_not_publish
+    product_family: internal_support
+    publish_reason: This private MSBuild task is shipped within the optional LikeC4 package.
+    release_status: excluded
+    commercial_status: not_applicable
+    release_notes_path: releases/unreleased.md
+    order: 206
+    note: Builds and validates LikeC4 assets in the consuming project.
+  - project: Web/ForgeTrust.AppSurface.Docs.RepositoryHost/ForgeTrust.AppSurface.Docs.RepositoryHost.csproj
+    classification: proof_host
+    publish_decision: do_not_publish
+    product_family: forge_trust
+    publish_reason: The repository Docs host publishes the AppSurface documentation site and is not distributed as a library.
+    release_status: proof_host
+    commercial_status: not_applicable
+    release_notes_path: releases/unreleased.md
+    order: 209
+    note: Source-backed Docs host used for the RazorWire LikeC4 pilot and repository publication.
+    start_here_path: Web/ForgeTrust.AppSurface.Docs.RepositoryHost/README.md
   - project: Web/ForgeTrust.AppSurface.Docs.Standalone/ForgeTrust.AppSurface.Docs.Standalone.csproj
     classification: proof_host
     publish_decision: do_not_publish
