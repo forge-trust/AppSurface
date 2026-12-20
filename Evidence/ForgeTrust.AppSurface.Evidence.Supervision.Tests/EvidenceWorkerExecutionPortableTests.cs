@@ -393,7 +393,7 @@ public sealed class EvidenceWorkerExecutionPortableTests
             {
                 // N11: a factory can block before returning any awaitable to its caller.
                 if (synchronousStall)
-                    Assert.True(releaseCallback.Wait(TestGuard));
+                    releaseCallback.Wait();
                 else
                     await releaseCallback.WaitAsync();
                 return "late callback";

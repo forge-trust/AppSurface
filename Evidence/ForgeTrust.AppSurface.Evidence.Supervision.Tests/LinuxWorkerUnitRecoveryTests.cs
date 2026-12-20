@@ -26,30 +26,24 @@ public sealed partial class LinuxWorkerUnitTests
             throw new IOException("transport closed during read");
         };
         var replacement = new UnitConnection(stopped);
-        var connects = 0;
         var checks = 0;
         using (var reader = new LinuxWorkerProcess.RetainedUnitReader(original, recipe, ct =>
         {
             Assert.Equal(token, ct);
             checks++;
-        }, ct =>
-        {
-            Assert.Equal(token, ct);
-            connects++;
-            return Task.FromResult<IWorkerUnitConnection>(replacement);
-        }))
+        }, replacement.ConnectAsync))
         {
             replacement.BeforeRead = () => Assert.Same(recipe, replacement.Referenced);
             Assert.Same(stopped, await reader.ReadAsync(token));
             Assert.Same(stopped, await reader.ReadAsync(token));
             Assert.False(replacement.IsClosed);
+            Assert.Equal(token, replacement.ConnectToken);
             Assert.Equal(token, replacement.ReferenceToken);
             Assert.Equal(token, replacement.ReadToken);
             Assert.Equal(recipe.Unit, replacement.Unit);
         }
         Assert.Equal(closedBeforeRead ? 0 : 1, original.ReadCount);
         Assert.Equal(4, checks);
-        Assert.Equal(1, connects);
         AssertReplacementLifetime(original, replacement, expectedReads: 2);
     }
 
@@ -85,17 +79,11 @@ public sealed partial class LinuxWorkerUnitTests
         {
             OnReferenceAsync = _ => throw LinuxSystemdBackend.InvalidControl()
         };
-        var connects = 0;
-        using (var reader = new LinuxWorkerProcess.RetainedUnitReader(original, recipe, _ => { }, _ =>
-        {
-            connects++;
-            return Task.FromResult<IWorkerUnitConnection>(replacement);
-        }))
+        using (var reader = new LinuxWorkerProcess.RetainedUnitReader(original, recipe, _ => { }, replacement.ConnectAsync))
         {
             await Assert.ThrowsAsync<EvidenceAdmissionException>(() => reader.ReadAsync(default));
             await Assert.ThrowsAsync<EvidenceAdmissionException>(() => reader.ReadAsync(default));
         }
-        Assert.Equal(1, connects);
         AssertReplacementLifetime(original, replacement, expectedReads: 0);
     }
 
@@ -139,12 +127,7 @@ public sealed partial class LinuxWorkerUnitTests
         var stopped = StoppedWithNoPendingJob(recipe);
         var original = new UnitConnection(stopped) { IsClosed = true };
         var replacement = new UnitConnection(stopped);
-        var connects = 0;
-        using (var reader = new LinuxWorkerProcess.RetainedUnitReader(original, recipe, _ => { }, _ =>
-        {
-            connects++;
-            return Task.FromResult<IWorkerUnitConnection>(replacement);
-        }))
+        using (var reader = new LinuxWorkerProcess.RetainedUnitReader(original, recipe, _ => { }, replacement.ConnectAsync))
         {
             Assert.Same(stopped, await reader.ReadAsync(default));
             var lost = new IOException("replacement closed");
@@ -161,7 +144,6 @@ public sealed partial class LinuxWorkerUnitTests
             Assert.Same(stillClosed, await Assert.ThrowsAsync<IOException>(() => reader.ReadAsync(default)));
         }
 
-        Assert.Equal(1, connects);
         AssertReplacementLifetime(original, replacement, expectedReads: 3);
     }
 
@@ -184,7 +166,7 @@ public sealed partial class LinuxWorkerUnitTests
             }
         };
         using (var reader = new LinuxWorkerProcess.RetainedUnitReader(original, recipe,
-            token => token.ThrowIfCancellationRequested(), _ => Task.FromResult<IWorkerUnitConnection>(replacement)))
+            token => token.ThrowIfCancellationRequested(), replacement.ConnectAsync))
         {
             var read = reader.ReadAsync(deadline.Token);
             try
@@ -234,8 +216,7 @@ public sealed partial class LinuxWorkerUnitTests
         {
             checkedAt.Add(now);
             owner.RequireDeadline(now, TimeSpan.FromSeconds(1), allowStopping: true);
-        },
-            _ => Task.FromResult<IWorkerUnitConnection>(replacement)))
+        }, replacement.ConnectAsync))
         {
             var expired = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => reader.ReadAsync(default));
             Assert.Equal("ASEVD402", expired.Code);
@@ -264,7 +245,7 @@ public sealed partial class LinuxWorkerUnitTests
         var original = new UnitConnection(stopped) { IsClosed = true };
         var replacement = new UnitConnection(stopped);
         using (var reader = new LinuxWorkerProcess.RetainedUnitReader(original, recipe, RequireCleanup,
-            _ => Task.FromResult<IWorkerUnitConnection>(replacement)))
+            replacement.ConnectAsync))
         {
             Assert.Same(stopped, await reader.ReadAsync(default));
             observed = owner with { Stat = owner.Stat with { StartTimeTicks = owner.Stat.StartTimeTicks + 1 } };
@@ -329,6 +310,7 @@ public sealed partial class LinuxWorkerUnitTests
     private static void AssertReplacementLifetime(UnitConnection original, UnitConnection replacement, int expectedReads)
     {
         Assert.Equal(0, original.Disposals);
+        Assert.Equal(1, replacement.ConnectCalls);
         Assert.Equal(1, replacement.References);
         Assert.Equal(expectedReads, replacement.ReadCount);
         Assert.Equal(1, replacement.Disposals);
@@ -342,11 +324,20 @@ public sealed partial class LinuxWorkerUnitTests
         public Func<CancellationToken, Task>? OnReferenceAsync { get; init; }
         public LinuxWorkerUnit? Referenced { get; private set; }
         public LinuxUnitName? Unit { get; private set; }
+        public CancellationToken ConnectToken { get; private set; }
         public CancellationToken ReferenceToken { get; private set; }
         public CancellationToken ReadToken { get; private set; }
+        public int ConnectCalls { get; private set; }
         public int Disposals { get; private set; }
         public int References { get; private set; }
         public int ReadCount { get; private set; }
+
+        public Task<IWorkerUnitConnection> ConnectAsync(CancellationToken token)
+        {
+            ConnectCalls++;
+            ConnectToken = token;
+            return Task.FromResult<IWorkerUnitConnection>(this);
+        }
 
         public Task ReferenceWorkerAsync(LinuxWorkerUnit recipe, CancellationToken token)
         {

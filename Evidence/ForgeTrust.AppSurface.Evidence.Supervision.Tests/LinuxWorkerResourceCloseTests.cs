@@ -270,7 +270,7 @@ public sealed class LinuxWorkerResourceCloseTests
         var calls = new List<string>();
         var monitor = Signal();
         var waitStarted = Signal();
-        var outputStarted = Signal();
+        var monitorCompletedAtOutput = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var outputClosed = Signal();
         using var backend = new DeadlineClose(() => calls.Add("backend-close"));
 
@@ -287,9 +287,9 @@ public sealed class LinuxWorkerResourceCloseTests
             monitor: monitor.Task,
             finalizeOutput: async () =>
             {
-                Assert.True(monitor.Task.IsCompleted);
+                var monitorCompleted = monitor.Task.IsCompleted;
                 calls.Add("output");
-                outputStarted.SetResult();
+                monitorCompletedAtOutput.SetResult(monitorCompleted);
                 await outputClosed.Task;
                 return (Closed: true, Failed: false);
             },
@@ -319,7 +319,7 @@ public sealed class LinuxWorkerResourceCloseTests
 
             // N12: a descendant can keep a pipe open after the leader exits.
             monitor.SetResult();
-            await outputStarted.Task.WaitAsync(Guard);
+            Assert.True(await monitorCompletedAtOutput.Task.WaitAsync(Guard));
             Assert.False(finalization.IsCompleted);
             Assert.Equal(["unit-group", "output"], calls);
             outputClosed.SetResult();

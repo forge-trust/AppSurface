@@ -8,6 +8,8 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed partial class LinuxWorkerUnitTests
 {
     private static readonly TimeSpan TestGuard = TimeSpan.FromSeconds(5);
+    private static readonly LinuxCgroupSample AbsentGroup = new(false, null, null, null, null, null);
+    private static readonly LinuxCgroupSample EmptyGroup = new(true, false, false, 0, 28, 100);
 
     [Fact]
     public void FixedArgumentsAndPolicyCannotAddCallerWorkOrWritablePaths()
@@ -698,8 +700,8 @@ public sealed partial class LinuxWorkerUnitTests
         var stopped = Stopped(running);
         var samples = new Queue<LinuxUnitProperties>(
             [running, stopped with { ExecMainPid = stopped.ExecMainPid + 1 }, stopped, stopped, stopped]);
-        var empty = new LinuxCgroupSample(true, false, false, 0, 28, 100);
-        var groups = new Queue<LinuxCgroupSample>([empty with { Populated = true }, empty with { Frozen = true }, empty]);
+        var groups = new Queue<LinuxCgroupSample>(
+            [EmptyGroup with { Populated = true }, EmptyGroup with { Frozen = true }, EmptyGroup]);
         var calls = new List<string>();
 
         await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, running.MainPid, token =>
@@ -847,11 +849,11 @@ public sealed partial class LinuxWorkerUnitTests
         var probes = 0;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, null, _ => Task.FromResult(failed),
-                _ => { probes++; return new(false, null, null, null, null, null); }, cancelled.Token));
+                _ => { probes++; return AbsentGroup; }, cancelled.Token));
         Assert.Equal(0, probes);
 
         await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, null, _ => Task.FromResult(failed),
-            _ => { probes++; return new(false, null, null, null, null, null); }, default,
+            _ => { probes++; return AbsentGroup; }, default,
             allowPreSpawnFailure: true).WaitAsync(TestGuard);
         Assert.Equal(1, probes);
     }
@@ -869,7 +871,7 @@ public sealed partial class LinuxWorkerUnitTests
         {
             Assert.Equal(1, ++reads);
             return Task.FromResult(stopped);
-        }, _ => new LinuxCgroupSample(false, null, null, null, null, null), default).WaitAsync(TestGuard);
+        }, _ => AbsentGroup, default).WaitAsync(TestGuard);
 
         Assert.Equal(1, reads);
     }
@@ -884,7 +886,7 @@ public sealed partial class LinuxWorkerUnitTests
 
         var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
             LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, stopped.ExecMainPid, _ => Task.FromResult(stopped),
-                _ => new LinuxCgroupSample(true, false, false, 0, 28, null), default).WaitAsync(TestGuard));
+                _ => EmptyGroup with { KernelInode = null }, default).WaitAsync(TestGuard));
 
         Assert.Equal("ASEVD410", failure.Code);
     }
@@ -914,7 +916,7 @@ public sealed partial class LinuxWorkerUnitTests
         {
             probes++;
             Assert.Equal(cleanup.Token, token);
-            return new LinuxCgroupSample(true, false, false, 0, 28, 100);
+            return EmptyGroup;
         }, cleanup.Token);
 
         if (cancelDuringRead)
@@ -952,7 +954,7 @@ public sealed partial class LinuxWorkerUnitTests
                 Assert.Equal(cleanup.Token, token);
                 cleanup.Cancel();
                 // Even an empty group cannot authorize settlement after cancellation.
-                return new LinuxCgroupSample(true, populated, false, 0, 28, 100);
+                return EmptyGroup with { Populated = populated };
             }, cleanup.Token).WaitAsync(TestGuard));
 
         Assert.Equal(cleanup.Token, cancelled.CancellationToken);

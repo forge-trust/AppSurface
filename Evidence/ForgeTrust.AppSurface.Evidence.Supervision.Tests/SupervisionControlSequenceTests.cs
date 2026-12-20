@@ -106,12 +106,11 @@ public sealed class SupervisionControlSequenceTests
         var workload = ledger.BeginWorkload();
         using var stopHandler = ledger.BeginControl();
         using var waitHandler = ledger.BeginControl();
-        var stopEntered = Gate();
+        var admissionClosedAtStop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStop = Gate();
         var sequence = new SupervisionControlSequence(ledger, async _ =>
         {
-            Assert.True(ledger.IsWorkloadAdmissionClosed);
-            stopEntered.TrySetResult();
+            admissionClosedAtStop.TrySetResult(ledger.IsWorkloadAdmissionClosed);
             await releaseStop.Task;
             return Joined();
         });
@@ -121,7 +120,7 @@ public sealed class SupervisionControlSequenceTests
         var wait = sequence.JoinStartedStopAsync();
         try
         {
-            await stopEntered.Task.WaitAsync(Guard);
+            Assert.True(await admissionClosedAtStop.Task.WaitAsync(Guard));
             var concurrentStop = sequence.StopAsync(new CancellationToken(canceled: true));
             Assert.Same(stop, concurrentStop);
             Assert.False(wait.IsCompleted);
@@ -167,13 +166,12 @@ public sealed class SupervisionControlSequenceTests
         var workload = ledger.BeginWorkload();
         using var owner = new CancellationTokenSource();
         using var observer = new CancellationTokenSource();
-        var entered = Gate();
+        var stopEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStop = Gate();
         var failures = new LinuxControlFailureLatch();
         var sequence = new SupervisionControlSequence(ledger, async token =>
         {
-            Assert.Equal(owner.Token, token);
-            entered.SetResult();
+            stopEntered.SetResult(token);
             await releaseStop.Task;
             return Joined();
         }, failures);
@@ -183,11 +181,12 @@ public sealed class SupervisionControlSequenceTests
         var interrupted = ledger.CloseAndJoinControlsAsync(observer.Token);
         try
         {
-            await entered.Task.WaitAsync(Guard);
+            var stopToken = await stopEntered.Task.WaitAsync(Guard);
+            Assert.Equal(owner.Token, stopToken);
             observer.Cancel();
             var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => interrupted.WaitAsync(Guard));
             Assert.Equal(observer.Token, cancelled.CancellationToken);
-            Assert.False(owner.IsCancellationRequested);
+            Assert.False(stopToken.IsCancellationRequested);
             Assert.False(sequence.Failed);
             Assert.Same(stop, sequence.StopAsync(observer.Token));
             Assert.Equal(2, ledger.ActiveControls);

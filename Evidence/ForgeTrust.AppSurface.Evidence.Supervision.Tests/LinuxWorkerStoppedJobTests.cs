@@ -13,22 +13,9 @@ public sealed partial class LinuxWorkerUnitTests
         using var error = BorrowedError();
         var recipe = Create(output, error);
         var stopped = StoppedWithNoPendingJob(recipe);
-        var reads = 0;
-        var groupReads = 0;
+        var first = stopped with { JobId = checked((uint)jobId), JobPath = jobPath };
 
-        await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, stopped.ExecMainPid, _ =>
-        {
-            reads++;
-            return Task.FromResult(reads == 1 ? stopped with { JobId = checked((uint)jobId), JobPath = jobPath } : stopped);
-        }, _ =>
-        {
-            Assert.Equal(2, reads);
-            groupReads++;
-            return new(false, null, null, null, null, null);
-        }, default).WaitAsync(TestGuard);
-
-        Assert.Equal(2, reads);
-        Assert.Equal(1, groupReads);
+        await AssertGroupProbedOnlyAfterRetryAsync(recipe, first, stopped);
     }
 
     [Fact]
@@ -38,18 +25,26 @@ public sealed partial class LinuxWorkerUnitTests
         using var error = BorrowedError();
         var recipe = Create(output, error);
         var stopped = Stopped(Running(recipe));
+        var wrongPid = stopped with { ExecMainPid = stopped.ExecMainPid + 1 };
+
+        await AssertGroupProbedOnlyAfterRetryAsync(recipe, wrongPid, stopped);
+    }
+
+    private static async Task AssertGroupProbedOnlyAfterRetryAsync(
+        LinuxWorkerUnit recipe, LinuxUnitProperties first, LinuxUnitProperties stopped)
+    {
         var reads = 0;
         var groups = 0;
 
         await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, stopped.ExecMainPid, _ =>
         {
             reads++;
-            return Task.FromResult(reads == 1 ? stopped with { ExecMainPid = stopped.ExecMainPid + 1 } : stopped);
+            return Task.FromResult(reads == 1 ? first : stopped);
         }, _ =>
         {
             Assert.Equal(2, reads);
             groups++;
-            return new(false, null, null, null, null, null);
+            return AbsentGroup;
         }, default).WaitAsync(TestGuard);
 
         Assert.Equal(2, reads);
