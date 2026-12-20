@@ -3,6 +3,8 @@ using System.IO.Compression;
 
 namespace ForgeTrust.RazorWire.Cli;
 
+/// <summary>Validates still PNGs used by generated cards and static social images.</summary>
+/// <remarks>Checks raster data and bounds compressed color profiles without decoding their contents.</remarks>
 internal static class ExportCardPng
 {
     // Static images have no expected dimensions, so bound the work spent reading and decoding them.
@@ -11,6 +13,7 @@ internal static class ExportCardPng
     private const int MaxStaticDimension = 65535;
     private const long MaxStaticPixels = 32L * 1024 * 1024;
     private const long MaxStaticRasterBytes = 65L * 1024 * 1024;
+    private const int MaxColorProfileBytes = 4 * 1024 * 1024;
 
     private static readonly (int X, int Y, int StepX, int StepY)[] Adam7Passes =
     [
@@ -20,14 +23,23 @@ internal static class ExportCardPng
 
     private static ReadOnlySpan<byte> Signature => [137, 80, 78, 71, 13, 10, 26, 10];
 
-    /// <summary>Checks a noninterlaced, 8-bit PNG and its decoded raster dimensions.</summary>
+    /// <summary>Checks a noninterlaced, 8-bit PNG against the expected card dimensions.</summary>
+    /// <param name="bytes">The complete PNG file.</param>
+    /// <param name="width">The expected positive width in pixels.</param>
+    /// <param name="height">The expected positive height in pixels.</param>
+    /// <returns>Whether the PNG has a valid still raster and supported ancillary data.</returns>
+    /// <remarks>Use <see cref="IsValidStatic"/> when the dimensions are supplied by an untrusted image.</remarks>
     public static bool IsValid(ReadOnlySpan<byte> bytes, int width, int height)
         => width > 0 && height > 0 && IsValidCore(bytes, width, height);
 
     /// <summary>Checks a static PNG using the dimensions and pixel format in its header.</summary>
+    /// <param name="bytes">The complete PNG file.</param>
+    /// <returns>Whether the PNG satisfies the still-image, format, and size checks.</returns>
     /// <remarks>
     /// Supports the PNG grayscale, truecolor, indexed and alpha formats, including Adam7 interlacing.
     /// Limits are 65 MiB of input and decoded scanlines, 65,535 pixels per dimension, and 32 Mi pixels.
+    /// Animation, compressed text, and color profiles exceeding 4 MiB compressed or decoded are rejected.
+    /// Color profile contents are bounded and checked for zlib integrity without interpreting the profile.
     /// </remarks>
     internal static bool IsValidStatic(ReadOnlySpan<byte> bytes) => IsValidCore(bytes, null, null);
 
@@ -44,6 +56,7 @@ internal static class ExportCardPng
         var hasHeader = false;
         var hasImageData = false;
         var imageDataClosed = false;
+        var hasColorProfile = false;
         var paletteEntries = 0;
         PngHeader header = default;
 
@@ -124,6 +137,25 @@ internal static class ExportCardPng
 
                     paletteEntries = dataLength / 3;
                 }
+                else if (chunkType.SequenceEqual("acTL"u8) || chunkType.SequenceEqual("fcTL"u8)
+                    || chunkType.SequenceEqual("fdAT"u8) || chunkType.SequenceEqual("zTXt"u8))
+                {
+                    // Animation frames and compressed text have independent, unbounded zlib streams.
+                    return false;
+                }
+                else if (chunkType.SequenceEqual("iCCP"u8))
+                {
+                    if (hasColorProfile || hasImageData || paletteEntries != 0 || !HasValidColorProfile(chunkData))
+                    {
+                        return false;
+                    }
+
+                    hasColorProfile = true;
+                }
+                else if (chunkType.SequenceEqual("iTXt"u8) && !IsUncompressedInternationalText(chunkData))
+                {
+                    return false;
+                }
                 else if ((chunkType[0] & 0x20) == 0)
                 {
                     return false;
@@ -134,6 +166,66 @@ internal static class ExportCardPng
         }
 
         return false;
+    }
+
+    private static bool IsUncompressedInternationalText(ReadOnlySpan<byte> data)
+    {
+        var keywordEnd = data.IndexOf((byte)0);
+        if (keywordEnd is < 1 or > 79 || data.Length < keywordEnd + 5
+            || data[keywordEnd + 1] != 0 || data[keywordEnd + 2] != 0)
+        {
+            return false;
+        }
+
+        var languageAndKeyword = data[(keywordEnd + 3)..];
+        var languageEnd = languageAndKeyword.IndexOf((byte)0);
+        return languageEnd >= 0 && languageAndKeyword[(languageEnd + 1)..].Contains((byte)0);
+    }
+
+    private static bool HasValidColorProfile(ReadOnlySpan<byte> data)
+    {
+        var keywordEnd = data.IndexOf((byte)0);
+        if (keywordEnd is < 1 or > 79 || data.Length < keywordEnd + 3 || data[keywordEnd + 1] != 0)
+        {
+            return false;
+        }
+
+        var compressed = data[(keywordEnd + 2)..];
+        if (compressed.Length is < 6 or > MaxColorProfileBytes)
+        {
+            return false;
+        }
+
+        using var profileData = new PngDataStream();
+        profileData.Write(compressed);
+        profileData.Position = 0;
+        var expectedAdler32 = BinaryPrimitives.ReadUInt32BigEndian(compressed[^4..]);
+        try
+        {
+            using var decompressor = new ZLibStream(profileData, CompressionMode.Decompress, leaveOpen: true);
+            Span<byte> buffer = stackalloc byte[8192];
+            uint adlerA = 1;
+            uint adlerB = 0;
+            var total = 0;
+            int count;
+            while ((count = decompressor.Read(buffer)) != 0)
+            {
+                total += count;
+                if (total > MaxColorProfileBytes)
+                {
+                    return false;
+                }
+
+                UpdateAdler32(buffer[..count], ref adlerA, ref adlerB);
+            }
+
+            return total > 0 && ((adlerB << 16) | adlerA) == expectedAdler32
+                && profileData.Position == profileData.Length;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
     }
 
     private static bool TryReadHeader(ReadOnlySpan<byte> data, bool allowStaticFormats, out PngHeader header)

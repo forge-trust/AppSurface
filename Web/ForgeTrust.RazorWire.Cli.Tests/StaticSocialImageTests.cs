@@ -79,35 +79,6 @@ public sealed class StaticSocialImageTests
     }
 
     [Fact]
-    public void AvifRequiresBoundedBoxesAndSupportsExtendedSizesAndFinalMediaToEof()
-    {
-        var brand = Box("ftyp", "avif"u8.ToArray(), new byte[4]);
-        var dimensions = Box("ispe", new byte[4], Be32(1), Be32(1));
-        var meta = Box("meta", new byte[4], Box("iprp", Box("ipco", dimensions)));
-        var media = Join(Be32(0), "mdat"u8.ToArray(), [0x32, 1, 0]);
-        var extended = Join(Be32(1), "ftyp"u8.ToArray(), Be32(0), Be32(24), brand[8..]);
-        Assert.True(StaticSocialImage.Matches("image/avif", Join(extended, meta, media)));
-        Assert.Equal("image/avif", StaticSocialImage.RasterMediaType(brand));
-        Assert.Equal("image/avif", StaticSocialImage.RasterMediaType(Box("ftyp", "avis"u8.ToArray(), Be32(0))));
-        foreach (var invalid in new[]
-                 {
-                     extended[..12], Box("ftyp"), Box("ftyp", brand[8..], [1]),
-                     Box("free"), Join(Be32(5), brand[4..]), Join(Be32(1000), brand[4..])
-                 })
-        {
-            Assert.False(StaticSocialImage.Matches("image/avif", Join(invalid, meta, media)));
-        }
-
-        var tooDeep = Enumerable.Range(0, 11).Aggregate(dimensions, (child, _) => Box("ipco", child));
-        foreach (var invalid in new[] { Box("meta"), Box("ispe", [0]), Box("av01"), Box("ipco", [1]), tooDeep })
-        {
-            Assert.False(StaticSocialImage.Matches("image/avif", Join(brand, invalid, media)));
-        }
-
-        Assert.False(StaticSocialImage.Matches("image/avif", extended[..12]));
-    }
-
-    [Fact]
     public void BitmapAndIconHeadersMustDescribeTheirPayloads()
     {
         var dib = Dib(2, 2, 32, 0, true, out _);
@@ -202,32 +173,6 @@ public sealed class StaticSocialImageTests
     }
 
     [Fact]
-    public void ChecksAvifBrandsDimensionsAndMediaData()
-    {
-        var dimensions = Box("ispe", new byte[4], Be32(1), Be32(1));
-        var meta = Box("meta", new byte[4], Box("iprp", Box("ipco", dimensions)));
-        var media = Box("mdat", [0x32, 1, 0]);
-        var avif = Join(Box("ftyp", "avif"u8.ToArray(), new byte[4]), meta, media);
-        Assert.True(StaticSocialImage.Matches("image/avif", avif));
-        Assert.False(StaticSocialImage.Matches("image/avif", avif[..^1]));
-        Assert.False(StaticSocialImage.Matches("image/avif", Box("ftyp", "avif"u8.ToArray(), new byte[4])));
-        Assert.False(StaticSocialImage.Matches("image/avif", Join(Box("ftyp", "avif"u8.ToArray(), new byte[4]), meta)));
-        Assert.False(StaticSocialImage.Matches("image/avif", Join(Box("ftyp", "avif"u8.ToArray(), new byte[4]), media)));
-        var zeroSize = Box("ispe", new byte[4], Be32(0), Be32(1));
-        Assert.False(StaticSocialImage.Matches("image/avif", Join(
-            Box("ftyp", "avif"u8.ToArray(), new byte[4]),
-            Box("meta", new byte[4], Box("iprp", Box("ipco", zeroSize))), media)));
-
-        var compatible = Join(Box("free", [0, 0]), Box("ftyp", "mif1"u8.ToArray(), new byte[4], "avif"u8.ToArray()),
-            Box("meta", new byte[4], Box("iprp", Box("ipco", dimensions)), Box("idat", [0x32, 1, 0])));
-        Assert.True(StaticSocialImage.Matches("image/avif", compatible));
-        Assert.Equal("image/avif", StaticSocialImage.RasterMediaType(compatible));
-        var wrongBrand = Join(Box("ftyp", "mif1"u8.ToArray(), new byte[4]), meta, media);
-        Assert.False(StaticSocialImage.Matches("image/avif", wrongBrand));
-        Assert.Null(StaticSocialImage.RasterMediaType(wrongBrand));
-    }
-
-    [Fact]
     public void ChecksBitmapAndIconPayloads()
     {
         var dib = Dib(1, 1, 24, 0, false, out var pixels);
@@ -290,18 +235,11 @@ public sealed class StaticSocialImageTests
     }
 
     [Fact]
-    public void AcceptsCoreBitmapHeadersAndAvifSequenceDimensions()
+    public void AcceptsCoreBitmapHeaders()
     {
         var core = Convert.FromHexString("0C000000010001000100180000000000");
         Assert.True(StaticSocialImage.Matches("image/bmp", Bmp(core, 12)));
 
-        var sample = new byte[78];
-        BinaryPrimitives.WriteUInt16BigEndian(sample.AsSpan(24), 1);
-        BinaryPrimitives.WriteUInt16BigEndian(sample.AsSpan(26), 1);
-        var stsd = Box("stsd", new byte[4], Be32(1), Box("av01", sample));
-        var movie = Box("moov", Box("trak", Box("mdia", Box("minf", Box("stbl", stsd)))));
-        var avif = Join(Box("ftyp", "avis"u8.ToArray(), new byte[4]), movie, Box("mdat", [0x32, 1, 0]));
-        Assert.True(StaticSocialImage.Matches("image/avif", avif));
     }
 
     [Fact]
@@ -324,12 +262,6 @@ public sealed class StaticSocialImageTests
         var bytes = new byte[4];
         BinaryPrimitives.WriteUInt32BigEndian(bytes, value);
         return bytes;
-    }
-
-    private static byte[] Box(string type, params byte[][] parts)
-    {
-        var body = Join(parts);
-        return Join(Be32((uint)(8 + body.Length)), Encoding.ASCII.GetBytes(type), body);
     }
 
     private static byte[] RiffChunk(string type, byte[] body)

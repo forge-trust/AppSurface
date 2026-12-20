@@ -340,6 +340,127 @@ public sealed class ExportCardPngTests
         Assert.True(ExportCardPng.IsValidStatic(png));
     }
 
+    [Theory]
+    [InlineData("acTL")]
+    [InlineData("fcTL")]
+    [InlineData("fdAT")]
+    [InlineData("zTXt")]
+    public void IsValid_RejectsAnimationAndCompressedTextChunksAnywhere(string chunkType)
+    {
+        var chunk = new PngChunk(chunkType, []);
+        var header = new PngChunk("IHDR", CreateHeader(1, 1, 2));
+        var imageData = new PngChunk("IDAT", Compress([0, 0, 0, 0]));
+        var end = new PngChunk("IEND", []);
+
+        AssertRejectedByBoth(EncodePng(header, chunk, imageData, end));
+        AssertRejectedByBoth(EncodePng(header, imageData, chunk, end));
+    }
+
+    [Fact]
+    public void IsValid_RejectsAnAnimatedPngWithAValidDefaultRaster()
+    {
+        var animation = new byte[8];
+        BinaryPrimitives.WriteUInt32BigEndian(animation, 2);
+        var firstFrame = new byte[26];
+        BinaryPrimitives.WriteUInt32BigEndian(firstFrame.AsSpan(4), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(firstFrame.AsSpan(8), 1);
+        var secondFrame = firstFrame.ToArray();
+        BinaryPrimitives.WriteUInt32BigEndian(secondFrame, 1);
+        byte[] frameData = [0, 0, 0, 2, .. Compress([0, 1, 2, 3])];
+        var png = EncodePng(
+            new PngChunk("IHDR", CreateHeader(1, 1, 2)),
+            new PngChunk("acTL", animation), new PngChunk("fcTL", firstFrame),
+            new PngChunk("IDAT", Compress([0, 0, 0, 0])),
+            new PngChunk("fcTL", secondFrame), new PngChunk("fdAT", frameData), new PngChunk("IEND", []));
+
+        AssertRejectedByBoth(png);
+    }
+
+    [Fact]
+    public void IsValid_AcceptsBoundedColorProfilesAndUncompressedInternationalText()
+    {
+        // A small ICC header with an empty tag table is sufficient for the zlib integrity check.
+        var profile = new byte[132];
+        BinaryPrimitives.WriteUInt32BigEndian(profile, (uint)profile.Length);
+        "RGB "u8.CopyTo(profile.AsSpan(16));
+        "XYZ "u8.CopyTo(profile.AsSpan(20));
+        "acsp"u8.CopyTo(profile.AsSpan(36));
+        var png = CreatePng(beforeImageData:
+        [
+            new PngChunk("iCCP", ColorProfileData(Compress(profile))),
+            new PngChunk("iTXt", "Title\0\0\0en\0Title\0Hello"u8.ToArray()),
+            new PngChunk("pHYs", new byte[9]),
+            new PngChunk("tEXt", "note\0test"u8.ToArray())
+        ]);
+
+        Assert.True(ExportCardPng.IsValid(png, 1, 1));
+        Assert.True(ExportCardPng.IsValidStatic(png));
+    }
+
+    [Fact]
+    public void IsValid_RejectsCompressedAndMalformedInternationalText()
+    {
+        byte[][] invalid =
+        [
+            [], [0, 0, 0, 0, 0], [.. Enumerable.Repeat((byte)'a', 80), 0, 0, 0, 0, 0],
+            [.. "Title\0"u8, 1, 0, 0, 0, .. Compress([1, 2, 3])],
+            [.. "Title\0"u8, 0, 1, 0, 0],
+            [.. "Title\0"u8, 0],
+            [.. "Title\0"u8, 0, 0, 1, 1],
+            [.. "Title\0"u8, 0, 0, 0, 1]
+        ];
+
+        foreach (var data in invalid)
+        {
+            AssertRejectedByBoth(CreatePng(beforeImageData: [new PngChunk("iTXt", data)]));
+        }
+    }
+
+    [Fact]
+    public void IsValid_RejectsInvalidColorProfileHeadersAndStreams()
+    {
+        var compressed = Compress([1, 2, 3]);
+        var badChecksum = compressed.ToArray();
+        badChecksum[^1] ^= 1;
+        byte[][] invalid =
+        [
+            [], [0, 0, .. compressed], [.. Enumerable.Repeat((byte)'a', 80), 0, 0, .. compressed],
+            [.. "profile\0"u8], [.. "profile\0"u8, 1, .. compressed],
+            ColorProfileData([]), ColorProfileData([1, 2, 3, 4, 5, 6]),
+            ColorProfileData(compressed[..^2]), ColorProfileData(badChecksum),
+            ColorProfileData([.. compressed, 0, .. compressed[^4..]]),
+            ColorProfileData([.. compressed, .. new byte[10000], .. compressed[^4..]]),
+            ColorProfileData(Compress([]))
+        ];
+
+        foreach (var data in invalid)
+        {
+            AssertRejectedByBoth(CreatePng(beforeImageData: [new PngChunk("iCCP", data)]));
+        }
+    }
+
+    [Fact]
+    public void IsValid_EnforcesColorProfileSizeAndPlacement()
+    {
+        const int profileLimit = 4 * 1024 * 1024;
+        var profile = new PngChunk("iCCP", ColorProfileData(Compress(new byte[profileLimit])));
+        var oversizedDecoded = new PngChunk("iCCP", ColorProfileData(Compress(new byte[profileLimit + 1])));
+        var oversizedCompressed = new PngChunk("iCCP", ColorProfileData(new byte[profileLimit + 1]));
+        var header = new PngChunk("IHDR", CreateHeader(1, 1, 2));
+        var palette = new PngChunk("PLTE", [0, 0, 0]);
+        var imageData = new PngChunk("IDAT", Compress([0, 0, 0, 0]));
+        var end = new PngChunk("IEND", []);
+        var valid = EncodePng(header, profile, palette, imageData, end);
+
+        Assert.True(ExportCardPng.IsValid(valid, 1, 1));
+        Assert.True(ExportCardPng.IsValidStatic(valid));
+        AssertRejectedByBoth(EncodePng(header, oversizedDecoded, imageData, end));
+        AssertRejectedByBoth(EncodePng(header, oversizedCompressed, imageData, end));
+        AssertRejectedByBoth(EncodePng(header, profile, profile, imageData, end));
+        AssertRejectedByBoth(EncodePng(header, palette, profile, imageData, end));
+        AssertRejectedByBoth(EncodePng(header, imageData, profile, end));
+    }
+
     [Fact]
     public void IsValidStatic_ValidatesAdam7PassesAndResetsPreviousRows()
     {
@@ -492,6 +613,14 @@ public sealed class ExportCardPngTests
         var png = CreatePng(width, 1, 0, new byte[width + 1]);
 
         Assert.True(ExportCardPng.IsValid(png, width, 1));
+        Assert.False(ExportCardPng.IsValidStatic(png));
+    }
+
+    private static byte[] ColorProfileData(byte[] compressed) => [.. "Display P3\0"u8, 0, .. compressed];
+
+    private static void AssertRejectedByBoth(byte[] png)
+    {
+        Assert.False(ExportCardPng.IsValid(png, 1, 1));
         Assert.False(ExportCardPng.IsValidStatic(png));
     }
 
