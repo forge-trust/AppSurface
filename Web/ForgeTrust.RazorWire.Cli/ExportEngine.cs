@@ -157,7 +157,7 @@ public partial class ExportEngine
             await CrawlRouteAsync(client, route, context, cancellationToken);
         }
 
-        ResolveMountedImages(context, cancellationToken);
+        ResolveSocialImages(context, cancellationToken);
         await CrawlStaticImagesAsync(client, context, cancellationToken);
         await RenderCardsAsync(context, cancellationToken);
         ValidateExport(context);
@@ -332,17 +332,29 @@ public partial class ExportEngine
             }
 
             var contentType = response.Content.Headers.ContentType?.MediaType;
+            var isImage = contentType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) == true;
+            var socialExport = context.CardRenderer is not null || context.SkipSocialCards;
             if (context.MetaImageOwners.TryGetValue(route, out var owner) && !context.CardJobs.ContainsKey(route))
             {
                 // Do not crawl a login page or catch-all document as a social image.
                 await ValidateImageResponseAsync(response.Content, owner, route, cancellationToken);
             }
+            else if (socialExport && isImage)
+            {
+                // A seed or ordinary image can become a metadata image later in the crawl.
+                await BufferImageResponseAsync(response.Content, route, route, cancellationToken);
+            }
 
             var isHtml = string.Equals(contentType, "text/html", StringComparison.OrdinalIgnoreCase);
             var isCss = string.Equals(contentType, "text/css", StringComparison.OrdinalIgnoreCase);
 
-            var filePath = MapRouteToFilePath(route, context.OutputPath, isHtml);
-            var artifactUrl = MapFilePathToArtifactUrl(filePath, context.OutputPath, route);
+            var filePath = socialExport && isImage
+                ? MapSocialImagePath(route, context.OutputPath)
+                : MapRouteToFilePath(route, context.OutputPath, isHtml);
+            var artifactUrl = socialExport && isImage && !route.EndsWith('/')
+                ? route
+                : MapFilePathToArtifactUrl(filePath, context.OutputPath, route);
+            ReserveSocialExportPath(context, filePath, route, isImage);
             context.ArtifactUrls[route] = artifactUrl;
 
             if (isHtml)
@@ -351,7 +363,7 @@ public partial class ExportEngine
                 html = ApplyPublicOriginRewrites(html, route, response.RequestMessage!.RequestUri!, context);
                 html = ApplyHybridRuntimeRewrites(html, route, context);
                 var docContentFrame = ExtractDocContentFrame(html);
-                var stageHtml = context.Mode == ExportMode.Cdn || context.MountedImagePages.ContainsKey(route);
+                var stageHtml = context.Mode == ExportMode.Cdn || context.DeferredImagePages.ContainsKey(route);
                 context.RouteOutcomes[route] = stageHtml
                     ? ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl, html)
                     : ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl);
@@ -851,7 +863,7 @@ public partial class ExportEngine
         var document = _htmlParser.ParseDocument(html);
         var images = new List<ExportReference>();
         var changed = _referenceProcessor.ProcessSocialCards(document, route, pageUri, context, images);
-        var preserveHead = changed || images.Count != 0 || context.MountedImagePages.ContainsKey(route);
+        var preserveHead = changed || images.Count != 0 || context.DeferredImagePages.ContainsKey(route);
         AddReferencesAndQueue(images, context);
         if (context.PublicOrigin is null)
         {
@@ -964,7 +976,7 @@ public partial class ExportEngine
 
         AddUnownedAntiforgeryTokenDiagnostics(document, context, route);
 
-        return changed ? SerializeDocument(document, html, context.MountedImagePages.ContainsKey(route)) : html;
+        return changed ? SerializeDocument(document, html, context.DeferredImagePages.ContainsKey(route)) : html;
     }
 
     private bool TryRewriteHybridForm(IElement form, string route, ExportContext context, IDocument document)
@@ -2230,8 +2242,9 @@ public partial class ExportEngine
             html = ApplyHybridRuntimeRewrites(html, route, context);
             var filePath = MapRouteToFilePath(route, context.OutputPath, isHtml: true);
             var artifactUrl = MapFilePathToArtifactUrl(filePath, context.OutputPath, route);
+            ReserveSocialExportPath(context, filePath, route, isImage: false);
             context.ArtifactUrls[route] = artifactUrl;
-            var stageHtml = context.Mode == ExportMode.Cdn || context.MountedImagePages.ContainsKey(route);
+            var stageHtml = context.Mode == ExportMode.Cdn || context.DeferredImagePages.ContainsKey(route);
             context.RouteOutcomes[route] = stageHtml
                 ? ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl, html)
                 : ExportRouteOutcome.Success(route, contentType, filePath, artifactUrl);

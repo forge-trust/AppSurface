@@ -17,6 +17,328 @@ public sealed class SocialCardExportTests
     private const string PublicOrigin = "https://published.example";
 
     [Theory]
+    [InlineData(ExportMode.Cdn, false)]
+    [InlineData(ExportMode.Cdn, true)]
+    [InlineData(ExportMode.Hybrid, false)]
+    [InlineData(ExportMode.Hybrid, true)]
+    public async Task EscapedImageDestinationsRemainDistinctInEitherOrder(ExportMode mode, bool nestedEscapeFirst)
+    {
+        using var output = new TemporaryDirectory();
+        var once = CreatePng(1, 1);
+        var twice = CreatePng(2, 1);
+        const string first = "/two%2520words.png";
+        const string second = "/two%20words.png";
+        var urls = nestedEscapeFirst ? new[] { first, second } : new[] { second, first };
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse($"<meta property='og:image' content='{urls[0]}'><meta name='twitter:image' content='{urls[1]}'>"),
+            first => BinaryResponse(twice, "image/png"),
+            second => BinaryResponse(once, "image/png"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        // The first image is already on disk when its metadata is discovered.
+        var context = CreateContext(output.Path, [urls[0], "/"], mode, PublicOrigin, new RecordingCardRenderer());
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Equal(twice, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "two%20words.png")));
+        Assert.Equal(once, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "two words.png")));
+        Assert.Equal(TestPathUtils.PathUnder(output.Path, "two%20words.png"), context.RouteOutcomes[first].ArtifactPath);
+        Assert.Equal(TestPathUtils.PathUnder(output.Path, "two words.png"), context.RouteOutcomes[second].ArtifactPath);
+        var page = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal(PublicOrigin + urls[0], MetaContent(page, "property", "og:image"));
+        Assert.Equal(PublicOrigin + urls[1], MetaContent(page, "name", "twitter:image"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImageAndNonimageCannotOwnTheSamePhysicalDestination(bool imageFirst)
+    {
+        using var output = new TemporaryDirectory();
+        var image = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/two%2520words.png" => BinaryResponse(image, "image/png"),
+            "/two%20words.png" => BinaryResponse("download"u8.ToArray(), "application/octet-stream"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        string[] seeds = imageFirst
+            ? ["/two%2520words.png", "/two%20words.png"]
+            : ["/two%20words.png", "/two%2520words.png"];
+        var context = CreateContext(output.Path, seeds, ExportMode.Hybrid, PublicOrigin, new RecordingCardRenderer());
+
+        var error = await Assert.ThrowsAsync<ExportValidationException>(() => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("already owns", error.Message);
+        Assert.Equal(imageFirst ? image : "download"u8.ToArray(),
+            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "two%20words.png")));
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn, false, "photo.html")]
+    [InlineData(ExportMode.Cdn, true, "photo.html")]
+    [InlineData(ExportMode.Hybrid, false, "photo.jpg")]
+    [InlineData(ExportMode.Hybrid, true, "photo%2Ehtml")]
+    public async Task RejectsImageNamesThatWouldPublishWithTheWrongMediaType(ExportMode mode, bool seeded, string name)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse($"<meta property='og:image' content='/{name}'>"),
+            _ when Uri.UnescapeDataString(path) == "/" + Uri.UnescapeDataString(name) => BinaryResponse(CreatePng(1, 1), "image/png"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, seeded ? ["/" + name, "/"] : ["/"], mode, PublicOrigin,
+            new RecordingCardRenderer());
+
+        var error = await Assert.ThrowsAsync<ExportValidationException>(() => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("not compatible", error.Message);
+        Assert.Equal("RWEXPORT-CARD-003", Assert.Single(error.Diagnostics).Code);
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn, "photo")]
+    [InlineData(ExportMode.Hybrid, "photo.PNG")]
+    public async Task AcceptsCompatibleAndExtensionlessImageNames(ExportMode mode, string name)
+    {
+        using var output = new TemporaryDirectory();
+        var image = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse($"<meta name='twitter:image' content='/{name}?v=1'>"),
+            _ when path == "/" + name => BinaryResponse(image, "image/png"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], mode, PublicOrigin, new RecordingCardRenderer());
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Equal(image, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, name)));
+        var page = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        Assert.Equal(PublicOrigin + "/" + name + "?v=1", MetaContent(page, "name", "twitter:image"));
+    }
+
+    [Theory]
+    [InlineData("image/jpeg", "photo.jpg")]
+    [InlineData("image/jpeg", "photo.jpeg")]
+    [InlineData("image/jpg", "photo.jpg")]
+    [InlineData("image/svg+xml", "photo.svg")]
+    [InlineData("image/gif", "photo.gif")]
+    [InlineData("image/webp", "photo.webp")]
+    [InlineData("image/avif", "photo.avif")]
+    [InlineData("image/bmp", "photo.bmp")]
+    [InlineData("image/x-icon", "photo.ico")]
+    [InlineData("image/vnd.microsoft.icon", "photo.ico")]
+    public async Task CompatibleImageNamesStillRequireValidData(string mediaType, string name)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse($"<meta property='og:image' content='/{name}'>"),
+            _ when path == "/" + name => BinaryResponse([], mediaType),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, new RecordingCardRenderer());
+
+        var error = await Assert.ThrowsAsync<ExportValidationException>(() => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("Invalid or unsupported image data", error.Message);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, name)));
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn, false)]
+    [InlineData(ExportMode.Cdn, true)]
+    [InlineData(ExportMode.Hybrid, false)]
+    [InlineData(ExportMode.Hybrid, true)]
+    public async Task SkipRemovesMatchingMetadataAcrossPagesAndTheNotFoundPage(ExportMode mode, bool declarationFirst)
+    {
+        using var output = new TemporaryDirectory();
+        const string otherPage = """
+            <html><head>
+            <meta property="og:image" content="/shop/og.png?v=1">
+            <meta property="og:image:secure_url" content="https://other.example/secure.png">
+            <meta property="og:image:alt" content="Skipped">
+            <meta name="twitter:image" content="https://published.example/og.png#preview">
+            <meta property="og:image" content="/shop/manual.png">
+            <meta property="og:image:alt" content="Manual">
+            </head></html>
+            """;
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/shop/declare" => HtmlResponse(CreateMarkedCardPage()),
+            "/shop/" => HtmlResponse(otherPage),
+            "/shop/manual.png" => BinaryResponse(CreatePng(1, 1), "image/png"),
+            _ when path == "/shop" + BrowserStatusPageDefaults.ReservedNotFoundRoute => HtmlResponse(otherPage),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        string[] seeds = declarationFirst ? ["/declare", "/"] : ["/", "/declare"];
+        var context = CreateContext(output.Path, seeds, mode, PublicOrigin, renderer, skipSocialCards: true,
+            baseUrl: BaseUrl + "/shop");
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Empty(renderer.Jobs);
+        Assert.DoesNotContain("/shop/og.png", handler.RequestedPaths);
+        Assert.DoesNotContain("/shop/shop/og.png", handler.RequestedPaths);
+        Assert.Contains("/shop/manual.png", handler.RequestedPaths);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+        foreach (var name in new[] { "index.html", "404.html" })
+        {
+            var page = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, name)));
+            Assert.Empty(page.QuerySelectorAll("meta[name='twitter:image'], meta[property='og:image:secure_url']"));
+            Assert.Equal(PublicOrigin + "/manual.png", MetaContent(page, "property", "og:image"));
+            Assert.Equal("Manual", MetaContent(page, "property", "og:image:alt"));
+            Assert.DoesNotContain("Skipped", page.DocumentElement!.OuterHtml);
+        }
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn)]
+    [InlineData(ExportMode.Hybrid)]
+    public async Task NetworkPathImagesUseTheMatchingOriginAndMount(ExportMode mode)
+    {
+        using var output = new TemporaryDirectory();
+        const string metadata = """
+            <html><head>
+            <meta property="og:image" content="//localhost:5000/shop/crawl%20image.png?v=1#card">
+            <meta name="twitter:image" content="//published.example/public.png">
+            <meta property="og:image:secure_url" content="//outside.example/external.png">
+            <meta name="twitter:image" content="//localhost:5000/outside.png">
+            </head></html>
+            """;
+        var image = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/shop/" => HtmlResponse(metadata),
+            "/shop/crawl%20image.png" or "/shop/public.png" => BinaryResponse(image, "image/png"),
+            _ when path == "/shop" + BrowserStatusPageDefaults.ReservedNotFoundRoute => HtmlResponse(metadata),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/"], mode, PublicOrigin, new RecordingCardRenderer(),
+            baseUrl: BaseUrl + "/shop");
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Contains("/shop/crawl%20image.png", handler.RequestedPaths);
+        Assert.Contains("/shop/public.png", handler.RequestedPaths);
+        Assert.DoesNotContain("/outside.png", handler.RequestedPaths);
+        Assert.DoesNotContain("/shop/outside.png", handler.RequestedPaths);
+        Assert.Equal(image, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "crawl image.png")));
+        Assert.Equal(image, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "public.png")));
+        foreach (var name in new[] { "index.html", "404.html" })
+        {
+            var page = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, name)));
+            Assert.Equal(PublicOrigin + "/crawl%20image.png?v=1#card", MetaContent(page, "property", "og:image"));
+            Assert.Equal(PublicOrigin + "/public.png", MetaContent(page, "name", "twitter:image"));
+            Assert.Equal("//outside.example/external.png", MetaContent(page, "property", "og:image:secure_url"));
+            Assert.Equal("//localhost:5000/outside.png", page.QuerySelectorAll("meta[name='twitter:image']")[1].GetAttribute("content"));
+        }
+    }
+
+    [Theory]
+    [InlineData(ExportMode.Cdn, false)]
+    [InlineData(ExportMode.Cdn, true)]
+    [InlineData(ExportMode.Hybrid, false)]
+    [InlineData(ExportMode.Hybrid, true)]
+    public async Task LimitsImageResponsesEvenWhenSeededBeforeMetadata(ExportMode mode, bool seeded)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse("<meta property='og:image' content='/large.png'>"),
+            "/large.png" => OversizedResponse("image/png"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, seeded ? ["/large.png", "/"] : ["/"], mode, PublicOrigin,
+            new RecordingCardRenderer());
+
+        var error = await Assert.ThrowsAsync<ExportValidationException>(() => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("32 MiB", error.Message);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "large.png")));
+    }
+
+    [Fact]
+    public async Task LimitsImageResponsesWithoutADeclaredLength()
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path =>
+        {
+            if (path != "/large.png")
+            {
+                return NotFoundResponse();
+            }
+
+            var content = new OversizedStreamingImageContent();
+            content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        });
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/large.png"], ExportMode.Hybrid, PublicOrigin,
+            new RecordingCardRenderer());
+
+        var error = await Assert.ThrowsAsync<ExportValidationException>(() => CreateEngine(client).RunAsync(context));
+
+        Assert.Contains("32 MiB", error.Message);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(output.Path, "large.png")));
+    }
+
+    [Theory]
+    [InlineData(false, "application/octet-stream", "download.bin")]
+    [InlineData(true, "image/png", "download.png")]
+    public async Task ImageLimitDoesNotApplyToNonimageOrLegacyDownloads(bool legacy, string mediaType, string name)
+    {
+        using var output = new TemporaryDirectory();
+        using var handler = new SocialCardHandler(path => path == "/" + name ? OversizedResponse(mediaType) : NotFoundResponse());
+        using var client = CreateClient(handler);
+        var context = CreateContext(output.Path, ["/" + name], ExportMode.Cdn,
+            cardRenderer: legacy ? null : new RecordingCardRenderer());
+
+        await CreateEngine(client).RunAsync(context);
+
+        Assert.Equal(new byte[] { 1 }, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, name)));
+    }
+
+    private static HttpResponseMessage OversizedResponse(string mediaType)
+    {
+        var response = BinaryResponse([1], mediaType);
+        response.Content.Headers.ContentLength = (32 * 1024 * 1024) + 1;
+        return response;
+    }
+
+    private sealed class OversizedStreamingImageContent : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            var block = new byte[64 * 1024];
+            for (var i = 0; i < 512; i++)
+            {
+                await stream.WriteAsync(block);
+            }
+
+            await stream.WriteAsync(new byte[1]);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    [Theory]
     [InlineData(ExportMode.Cdn, true, PublicOrigin)]
     [InlineData(ExportMode.Cdn, false, PublicOrigin)]
     [InlineData(ExportMode.Hybrid, true, PublicOrigin)]

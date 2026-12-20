@@ -115,10 +115,16 @@ public class ExportContext
     internal Dictionary<string, string> MetaImageOwners { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Final response URIs for pages whose root-relative preview paths could include the crawl mount.
-    /// Resolve these after all app-relative card declarations are known, including in hybrid exports.
+    /// Final response URIs for pages whose preview paths need the complete declaration inventory.
+    /// Resolve these after the crawl, including in hybrid exports.
     /// </summary>
-    internal Dictionary<string, Uri> MountedImagePages { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, Uri> DeferredImagePages { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>App-relative paths of cards removed by the skip option, across all pages.</summary>
+    internal HashSet<string> SkippedCardImages { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>Physical output paths reserved by routes during an AppSurface social export.</summary>
+    internal Dictionary<string, (string Route, bool IsImage)> PublishPathOwners { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Gets the set of URLs that have already been visited during the crawl.

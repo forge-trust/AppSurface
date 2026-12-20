@@ -15,12 +15,12 @@ internal interface IExportCardRenderer
 public partial class ExportEngine
 {
     /// <summary>
-    /// Applies the complete card inventory to ambiguous mounted paths before validation.
+    /// Applies the complete card inventory to deferred paths before validation.
     /// The normal text materializer writes the staged HTML once in either export mode.
     /// </summary>
-    private void ResolveMountedImages(ExportContext context, CancellationToken cancellationToken)
+    private void ResolveSocialImages(ExportContext context, CancellationToken cancellationToken)
     {
-        foreach (var (route, pageUri) in context.MountedImagePages)
+        foreach (var (route, pageUri) in context.DeferredImagePages)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!context.RouteOutcomes.TryGetValue(route, out var outcome) || outcome.TextBody is not { } html)
@@ -91,7 +91,8 @@ public partial class ExportEngine
     /// <summary>
     /// Waits for every declaration before fetching metadata-only images. Seeds and ordinary
     /// references always crawl independently, so a real artifact wins ownership in either order.
-    /// Missing images still use the standard broken-reference diagnostics.
+    /// Missing images still use the standard broken-reference diagnostics. Image paths are
+    /// decoded when first written, so no later move can take another route's file.
     /// </summary>
     private async Task CrawlStaticImagesAsync(HttpClient client, ExportContext context, CancellationToken cancellationToken)
     {
@@ -114,6 +115,7 @@ public partial class ExportEngine
             }
 
             RequireImageResponse(owner, route, outcome.ContentType);
+            RequireImagePublishPath(owner, route, outcome.ContentType!);
             if (outcome.ArtifactPath is not { } source || outcome.ArtifactUrl != route
                 || !File.Exists(source))
             {
@@ -130,37 +132,44 @@ public partial class ExportEngine
                     throw CardFailure(owner, $"Invalid or oversized image artifact for '{route}'.");
                 }
             }
-
-            // A static host decodes the URL once before opening the file. Keep the escaped URL
-            // in the reference inventory, including when this image was also an explicit seed.
-            var decoded = Uri.UnescapeDataString(route);
-            if (decoded == route)
-            {
-                continue;
-            }
-
-            try
-            {
-                var path = PathUtils.PathUnder(context.OutputPath, decoded[1..]);
-                ExportOutputPathGuards.ValidateExistingArtifactPath(context.OutputPath, source, "social image", "move");
-                ExportOutputPathGuards.EnsureWritableArtifactParent(context.OutputPath, path, "social image", route);
-                File.Move(source, path, overwrite: false);
-                context.RouteOutcomes[route] = ExportRouteOutcome.Success(route, outcome.ContentType, path, route);
-            }
-            catch (Exception ex) when (IsNonFatal(ex) && ex is not ExportValidationException)
-            {
-                throw CardFailure(owner, $"Could not publish '{route}': {ex.Message}");
-            }
         }
     }
 
     private const int MaxStaticImageBytes = 32 * 1024 * 1024;
 
-    /// <summary>Rejects mislabeled content before the normal artifact writer opens a file.</summary>
-    private static async Task ValidateImageResponseAsync(HttpContent content, string owner, string route, CancellationToken token)
+    /// <summary>Maps an image URL to the file a static host opens after one URL decode.</summary>
+    private string MapSocialImagePath(string route, string outputPath)
     {
-        var type = content.Headers.ContentType?.MediaType;
-        RequireImageResponse(owner, route, type);
+        return route.EndsWith('/')
+            ? MapRouteToFilePath(route, outputPath, isHtml: false)
+            : PathUtils.PathUnder(outputPath, Uri.UnescapeDataString(route[1..]));
+    }
+
+    /// <summary>Reserves physical paths before any route can write an image over another artifact.</summary>
+    private static void ReserveSocialExportPath(ExportContext context, string path, string route, bool isImage)
+    {
+        if (context.CardRenderer is null && !context.SkipSocialCards)
+        {
+            return;
+        }
+
+        var key = NormalizeArtifactPath(path);
+        if (context.PublishPathOwners.TryGetValue(key, out var owner))
+        {
+            if (owner.Route != route && (isImage || owner.IsImage))
+            {
+                throw CardFailure(route, $"Another artifact for '{owner.Route}' already owns this image destination.");
+            }
+        }
+        else
+        {
+            context.PublishPathOwners.Add(key, (route, isImage));
+        }
+    }
+
+    /// <summary>Buffers image responses with the same bound even before metadata identifies a seed.</summary>
+    private static async Task BufferImageResponseAsync(HttpContent content, string owner, string route, CancellationToken token)
+    {
         try
         {
             await content.LoadIntoBufferAsync(MaxStaticImageBytes, token);
@@ -169,6 +178,15 @@ public partial class ExportEngine
         {
             throw CardFailure(owner, $"Could not read '{route}' within the 32 MiB image limit.");
         }
+    }
+
+    /// <summary>Rejects mislabeled content before the normal artifact writer opens a file.</summary>
+    private static async Task ValidateImageResponseAsync(HttpContent content, string owner, string route, CancellationToken token)
+    {
+        var type = content.Headers.ContentType?.MediaType;
+        RequireImageResponse(owner, route, type);
+        RequireImagePublishPath(owner, route, type!);
+        await BufferImageResponseAsync(content, owner, route, token);
 
         if (!StaticSocialImage.Matches(type!, await content.ReadAsByteArrayAsync(token)))
         {
@@ -182,6 +200,30 @@ public partial class ExportEngine
         if (contentType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) != true)
         {
             throw CardFailure(owner, $"Expected an image response for '{route}', received '{contentType ?? "unknown"}'.");
+        }
+    }
+
+    /// <summary>Allows extensionless images and requires other names to match their validated media type.</summary>
+    private static void RequireImagePublishPath(string owner, string route, string contentType)
+    {
+        var name = Path.GetFileName(Uri.UnescapeDataString(route));
+        var extension = Path.GetExtension(name).ToLowerInvariant();
+        var valid = !string.IsNullOrEmpty(name) && !name.EndsWith('.')
+            && (extension.Length == 0 || (contentType.ToLowerInvariant() switch
+            {
+                "image/png" => extension == ".png",
+                "image/jpeg" or "image/jpg" => extension is ".jpg" or ".jpeg",
+                "image/svg+xml" => extension == ".svg",
+                "image/gif" => extension == ".gif",
+                "image/webp" => extension == ".webp",
+                "image/avif" => extension == ".avif",
+                "image/bmp" => extension == ".bmp",
+                "image/x-icon" or "image/vnd.microsoft.icon" => extension == ".ico",
+                _ => false
+            }));
+        if (!valid)
+        {
+            throw CardFailure(owner, $"Image path '{route}' is not compatible with '{contentType}'.");
         }
     }
 

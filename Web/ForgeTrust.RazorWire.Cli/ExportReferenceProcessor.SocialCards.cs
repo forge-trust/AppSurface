@@ -93,6 +93,7 @@ internal sealed partial class ExportReferenceProcessor
             if (context.SkipSocialCards)
             {
                 skipped = image;
+                context.SkippedCardImages.Add(image);
                 _logger.LogWarning("Skipping social card {Image} on {Route} (--skip-social-cards).", image, route);
             }
             else
@@ -130,16 +131,16 @@ internal sealed partial class ExportReferenceProcessor
             }
         }
 
-        // A root-relative value can be a mounted static URL or the exact path of a card
-        // declared on another page. Only a complete set of declarations can disambiguate it.
-        if (!context.SkipSocialCards && new Uri(context.BaseUrl).AbsolutePath != "/"
-            && tags.Any(tag => IsSocialImage(tag) && tag.GetAttribute("content")?.TrimStart().StartsWith('/') == true))
+        // Skip decisions and mounted paths can depend on declarations found on later pages.
+        if (tags.Any(tag => IsSocialImage(tag) && (context.SkipSocialCards
+                || (new Uri(context.BaseUrl).AbsolutePath != "/"
+                    && tag.GetAttribute("content")?.TrimStart().StartsWith('/') == true))))
         {
-            context.MountedImagePages[route] = pageUri;
+            context.DeferredImagePages[route] = pageUri;
             return changed;
         }
 
-        return RewriteSocialImages(document, route, pageUri, context, images, skipped) || changed;
+        return RewriteSocialImages(document, route, pageUri, context, images) || changed;
     }
 
     /// <summary>
@@ -147,20 +148,45 @@ internal sealed partial class ExportReferenceProcessor
     /// pass has already registered card jobs and removed all exporter-only attributes.
     /// </summary>
     internal bool RewriteSocialImages(IDocument document, string route, Uri pageUri, ExportContext context,
-        List<ExportReference> images, string? skipped = null)
+        List<ExportReference> images)
     {
         var changed = false;
-        foreach (var meta in document.QuerySelectorAll("head meta").Where(IsSocialImage))
+        var removeProperties = false;
+        foreach (var meta in document.QuerySelectorAll("head meta"))
         {
-            var reference = MetaImageReference(meta.GetAttribute("content")?.Trim(), route, pageUri, context, skipped);
+            if (!IsSocialImage(meta))
+            {
+                if (removeProperties && meta.GetAttribute("property")?.StartsWith("og:image:", StringComparison.OrdinalIgnoreCase) == true)
+                {
+                    meta.Remove();
+                    changed = true;
+                }
+
+                continue;
+            }
+
+            if (removeProperties && IsProperty(meta, "og:image:secure_url"))
+            {
+                meta.Remove();
+                changed = true;
+                continue;
+            }
+
+            var reference = MetaImageReference(meta.GetAttribute("content")?.Trim(), route, pageUri, context);
+            if (IsProperty(meta, "og:image"))
+            {
+                removeProperties = reference is not null && context.SkippedCardImages.Contains(reference.Path);
+            }
+
             if (reference is null)
             {
                 continue;
             }
 
-            if (skipped == reference.Path)
+            if (context.SkippedCardImages.Contains(reference.Path))
             {
                 meta.Remove();
+                changed = true;
                 continue;
             }
 
@@ -185,21 +211,39 @@ internal sealed partial class ExportReferenceProcessor
     /// Resolves local metadata against the final response URL while keeping the requested route as its owner.
     /// Public and crawl origins share an app-relative asset key; third-party URLs remain untouched.
     /// </summary>
-    private ExportReference? MetaImageReference(string? value, string route, Uri pageUri, ExportContext context, string? skipped)
+    private ExportReference? MetaImageReference(string? value, string route, Uri pageUri, ExportContext context)
     {
-        if (string.IsNullOrEmpty(value) || value.StartsWith("//", StringComparison.Ordinal) || IsHashOnlyReference(value))
+        if (string.IsNullOrEmpty(value) || IsHashOnlyReference(value))
         {
             return null;
         }
 
         var local = value;
         var crawl = new Uri(context.BaseUrl);
-        if (value.StartsWith('/'))
+        if (value.StartsWith("//", StringComparison.Ordinal))
+        {
+            // Network-path URLs inherit the scheme of their respective configured origin.
+            if (Uri.TryCreate(crawl, value, out var network) && ExportEngine.IsWithinExportBoundary(network, crawl))
+            {
+                ExportEngine.TryGetAppRelativeRoute(network, crawl, out local);
+            }
+            else if (context.PublicOrigin != null
+                     && Uri.TryCreate(new Uri(context.PublicOrigin), value, out network)
+                     && ExportEngine.IsWithinExportBoundary(network, new Uri(context.PublicOrigin)))
+            {
+                local = network.PathAndQuery + network.Fragment;
+            }
+            else
+            {
+                return null;
+            }
+        }
+        else if (value.StartsWith('/'))
         {
             // The helper emits app-relative paths. Handwritten static URLs can already
             // include the crawl mount, for example when generated by MVC's Url.Content.
             if (crawl.AbsolutePath != "/" && Uri.TryCreate(crawl, value, out var mounted)
-                && mounted.AbsolutePath != skipped && !context.CardJobs.ContainsKey(mounted.AbsolutePath)
+                && !context.SkippedCardImages.Contains(mounted.AbsolutePath) && !context.CardJobs.ContainsKey(mounted.AbsolutePath)
                 && ExportEngine.IsWithinExportBoundary(mounted, crawl))
             {
                 ExportEngine.TryGetAppRelativeRoute(mounted, crawl, out local);
