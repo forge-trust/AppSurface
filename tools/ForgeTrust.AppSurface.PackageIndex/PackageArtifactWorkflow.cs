@@ -350,7 +350,7 @@ internal sealed class PackageArtifactWorkflow
             request.CoverageProofReportPath,
             CoverageCliConsumerProofReportRenderer.RenderMarkdown(coverageProofReport),
             cancellationToken);
-        var coverageProofEvidencePath = Path.Join(
+        var coverageProofEvidencePath = PathUtils.PathUnder(
             Path.GetDirectoryName(request.CoverageProofReportPath)!,
             "coverage-cli-consumer-proof.evidence.json");
         await WriteCoverageProofEvidenceAsync(

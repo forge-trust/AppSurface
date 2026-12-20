@@ -7517,11 +7517,20 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         return CreatePackageWorkflowRequest();
     }
 
-    [Fact]
-    public async Task PackageArtifactWorkflow_RunsRestoreBuildPackAndWritesReport()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PackageArtifactWorkflow_RunsRestoreBuildPackAndWritesReport(bool nestedCoverageReport)
     {
         var request = await PrepareWebArtifactWorkflowAsync();
         var artifactDirectory = request.ArtifactsOutputPath;
+        var coverageDirectory = nestedCoverageReport
+            ? TestPathUtils.PathUnder(artifactDirectory, "reports")
+            : artifactDirectory;
+        if (nestedCoverageReport)
+        {
+            request = request with { CoverageProofReportPath = TestPathUtils.PathUnder(coverageDirectory, "coverage-proof.md") };
+        }
         var reportPath = request.ReportPath;
         var artifactManifestPath = request.ArtifactManifestPath;
         var coverageProofWorkDirectory = request.CoverageProofWorkDirectory;
@@ -7575,7 +7584,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.True(File.Exists(reportPath), $"Expected report at {reportPath}.");
         Assert.Contains("Coverage CLI consumer proof", await File.ReadAllTextAsync(reportPath), StringComparison.Ordinal);
         Assert.Contains("Docs package consumer proof", await File.ReadAllTextAsync(reportPath), StringComparison.Ordinal);
-        var coverageEvidencePath = CombineSafeChildPath(artifactDirectory, "coverage-cli-consumer-proof.evidence.json");
+        Assert.True(File.Exists(request.CoverageProofReportPath));
+        var coverageEvidencePath = TestPathUtils.PathUnder(coverageDirectory, "coverage-cli-consumer-proof.evidence.json");
         Assert.True(File.Exists(coverageEvidencePath), $"Expected public-safe evidence at {coverageEvidencePath}.");
         using var evidenceDocument = JsonDocument.Parse(await File.ReadAllTextAsync(coverageEvidencePath));
         Assert.Equal(
