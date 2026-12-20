@@ -53,9 +53,20 @@ internal static partial class CoverageFanInIndependentVerifier
         catch (Exception exception) when (IsMalformedInput(exception)) { throw new InvalidDataException(CompositionError); }
     }
 
-    /// <summary>Re-derives composition and the primary-path projection from original reports.</summary>
+    /// <summary>Verifies composition for original reports without retained compiler evidence.</summary>
     internal static void VerifyComposition(
         IReadOnlyList<(XDocument Document, string SourceRoot)> inputs,
+        XDocument composed,
+        XDocument primaryPaths) =>
+        VerifyComposition(inputs?.Select(input => new CoverageFanInCompositionInput(input.Document, input.SourceRoot, []))
+            .ToArray() ?? [], composed, primaryPaths);
+
+    /// <summary>Re-derives composition and the primary-path projection from original reports.</summary>
+    /// <remarks>Supply the primary report first. The verifier derives permitted async promotions from each original
+    /// report and its own retained compiler evidence independently of the composer. Primary parity uses the original
+    /// unpromoted report.</remarks>
+    internal static void VerifyComposition(
+        IReadOnlyList<CoverageFanInCompositionInput> inputs,
         XDocument composed,
         XDocument primaryPaths)
     {
@@ -63,18 +74,14 @@ internal static partial class CoverageFanInIndependentVerifier
         {
             Require(inputs is { Count: > 0 } && inputs.All(x => x.Document is not null && !string.IsNullOrWhiteSpace(x.SourceRoot)), CompositionError);
             var expected = new SortedDictionary<ClassId, ClassFacts>(ClassIdComparer.Instance);
-            Snapshot? primary = null;
-            foreach (var input in inputs)
-            {
-                var current = ReadSnapshot(input.Document, input.SourceRoot);
-                primary ??= current;
-                Merge(expected, current);
-            }
+            var promotions = DeriveAsyncPromotions(inputs);
+            for (var index = 0; index < inputs.Count; index++)
+                Merge(expected, ReadSnapshot(inputs[index].Document, inputs[index].SourceRoot, promotions: promotions[index]));
 
             var actual = ReadSnapshot(composed, null);
             Require(SnapshotsEqual(expected, actual.Classes), CompositionError);
             CheckRootTotals(composed, actual, CompositionError);
-            Require(primary is not null, CompositionError);
+            var primary = ReadSnapshot(inputs[0].Document, inputs[0].SourceRoot);
             var primaryActual = ReadSnapshot(primaryPaths, null);
             Require(SnapshotsEqual(primary.Classes, primaryActual.Classes), CompositionError);
             // The original normalizer's summary can include compiler points absent from its
@@ -96,23 +103,42 @@ internal static partial class CoverageFanInIndependentVerifier
         {
             Require(expectedProjects is { Count: > 0 } && expectedProjects.All(x => !string.IsNullOrWhiteSpace(x)), InventoryError);
             Require(expectedProjects.Distinct(StringComparer.Ordinal).Count() == expectedProjects.Count, InventoryError);
-            Require(String(timings, "configuration") == configuration && String(timings, "coverageDriver") == driver, InventoryError);
-            Require(Int(Property(timings, "merge"), "exitCode") == 0, InventoryError);
-            Require(Int(Property(timings, "artifacts"), "coverageFiles") == expectedProjects.Count, InventoryError);
-            var entries = Property(timings, "projects");
-            Require(entries.ValueKind == JsonValueKind.Array && entries.GetArrayLength() == expectedProjects.Count, InventoryError);
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var entry in entries.EnumerateArray())
+            Require(!string.IsNullOrEmpty(configuration) && !string.IsNullOrEmpty(driver), InventoryError);
+            Require(InventoryString(timings, "configuration") == configuration
+                && InventoryString(timings, "coverageDriver") == driver, InventoryError);
+            Require(InventoryInt(InventoryField(timings, "merge", JsonValueKind.Object), "exitCode") == 0
+                && InventoryInt(InventoryField(timings, "artifacts", JsonValueKind.Object), "coverageFiles") == expectedProjects.Count,
+                InventoryError);
+            var projects = InventoryField(timings, "projects", JsonValueKind.Array);
+            Require(projects.GetArrayLength() == expectedProjects.Count, InventoryError);
+            var observed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in projects.EnumerateArray())
             {
-                var project = String(entry, "project");
-                Require(seen.Add(project), InventoryError);
-                Require(Int(entry, "exitCode") == 0 && String(entry, "executionStatus") == "completed"
-                    && String(entry, "coverageArtifactStatus") == "produced", InventoryError);
+                Require(observed.Add(InventoryString(entry, "project")), InventoryError);
+                Require(InventoryInt(entry, "exitCode") == 0
+                    && InventoryString(entry, "executionStatus") == CoverageTimingExecutionStatusNames.Completed
+                    && InventoryString(entry, "coverageArtifactStatus") == "produced", InventoryError);
             }
-            Require(seen.SetEquals(expectedProjects), InventoryError);
+            Require(observed.SetEquals(expectedProjects), InventoryError);
         }
         catch (InvalidDataException) { throw; }
         catch (Exception ex) when (IsMalformedInput(ex)) { throw new InvalidDataException(InventoryError); }
+    }
+
+    private static JsonElement InventoryField(JsonElement element, string name, JsonValueKind kind)
+    {
+        Require(CoverageTimingInventory.TryGetUniqueProperty(element, name, kind, out var value), InventoryError);
+        return value;
+    }
+
+    private static string InventoryString(JsonElement element, string name) =>
+        InventoryField(element, name, JsonValueKind.String).GetString()!;
+
+    private static int InventoryInt(JsonElement element, string name)
+    {
+        var value = InventoryField(element, name, JsonValueKind.Number);
+        Require(value.TryGetInt32(out var result), InventoryError);
+        return result;
     }
 
     /// <summary>Recomputes both gate reports, including patch metrics from the exact retained diff text.</summary>
@@ -440,7 +466,8 @@ internal static partial class CoverageFanInIndependentVerifier
         catch (DecoderFallbackException) { throw new InvalidDataException(GateError); }
     }
 
-    private static Snapshot ReadSnapshot(XDocument document, string? root, string error = CompositionError)
+    private static Snapshot ReadSnapshot(XDocument document, string? root, string error = CompositionError,
+        IReadOnlyDictionary<XElement, Point>? promotions = null)
     {
         var xmlRoot = Root(document, error);
         var classes = new SortedDictionary<ClassId, ClassFacts>(ClassIdComparer.Instance);
@@ -457,7 +484,7 @@ internal static partial class CoverageFanInIndependentVerifier
             occurrences[occurrenceBase] = occurrence + 1;
             var id = new ClassId(package, name, file, occurrence);
             var facts = new ClassFacts();
-            ReadPoints(element.Elements().FirstOrDefault(x => x.Name.LocalName == "lines"), facts.Lines);
+            ReadPoints(element.Elements().FirstOrDefault(x => x.Name.LocalName == "lines"), facts.Lines, promotions);
             var methodOccurrences = new Dictionary<(string Name, string Signature), int>();
             foreach (var method in element.Elements().Where(x => x.Name.LocalName == "methods").Elements().Where(x => x.Name.LocalName == "method"))
             {
@@ -468,25 +495,32 @@ internal static partial class CoverageFanInIndependentVerifier
                 methodOccurrences[methodBase] = methodOccurrence + 1;
                 var methodId = new MethodId(methodName, signature, methodOccurrence);
                 if (!facts.Methods.TryGetValue(methodId, out var methodPoints)) facts.Methods.Add(methodId, methodPoints = []);
-                ReadPoints(method.Elements().FirstOrDefault(x => x.Name.LocalName == "lines"), methodPoints);
+                ReadPoints(method.Elements().FirstOrDefault(x => x.Name.LocalName == "lines"), methodPoints, promotions);
             }
             Require(classes.TryAdd(id, facts), error);
         }
         return new(classes);
     }
 
-    private static void ReadPoints(XElement? container, SortedDictionary<LineId, Point> target)
+    private static void ReadPoints(XElement? container, SortedDictionary<LineId, Point> target,
+        IReadOnlyDictionary<XElement, Point>? promotions)
     {
         if (container is null) return;
         var occurrences = new Dictionary<int, int>();
         foreach (var line in container.Elements().Where(x => x.Name.LocalName == "line"))
         {
             var number = Integer(RequiredAttribute(line, "number"));
-            var hits = Integer(RequiredAttribute(line, "hits"));
-            Require(number > 0 && hits >= 0, CompositionError);
+            Require(number > 0, CompositionError);
             var occurrence = occurrences.GetValueOrDefault(number);
             occurrences[number] = occurrence + 1;
             var id = new LineId(number, occurrence);
+            if (promotions is not null && promotions.TryGetValue(line, out var promoted))
+            {
+                target[id] = promoted;
+                continue;
+            }
+            var hits = Integer(RequiredAttribute(line, "hits"));
+            Require(hits >= 0, CompositionError);
             var branches = ReadBranches(line);
             target[id] = new(hits, branches.Covered, branches.Valid);
         }

@@ -8,6 +8,30 @@ Use the [AppSurface Auth adoption ladder](../../start-here/auth-adoption-ladder.
 
 Do not use this package for production Keycloak administration, tenant authority, user provisioning, social identity providers, confidential-client secret lifecycle, app-user mapping, token storage, or provider SDK abstractions. Use `ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth` for fake local personas and `ForgeTrust.AppSurface.Auth.AspNetCore.Oidc` when a web host already chose its OIDC provider.
 
+## Identity Credential Bindings
+
+The #888 candidate declaration APIs separate [immutable identity configuration](../../docs/identity-configuration.md)
+from typed execution bindings. `AppSurfaceKeycloakOptions.CreateDesiredConfiguration()` freezes client mode, exact
+issuer/callback/origin declarations, mappers, Google-provider declarations and explicit removals. Snapshot creation
+validates these fields without resolving credentials. The default remains a public client with loopback callbacks.
+
+`AppSurfaceKeycloakCredentialBindings.ClientSecret` declares the confidential client's separate secret
+`IResourceBuilder<ParameterResource>`. `IdentityProviderSecrets` maps exactly the declared enabled provider aliases
+to secret parameters. Each parameter must belong to the same AppHost and must differ from administrator parameters;
+a provider binding must also differ from the client binding. Missing, extra, nonsecret and cross-host bindings fail
+with `ASKEYC027` before value resolution. Public client mode has no client-secret binding. Neither options nor the
+[web configuration projection](AppSurfaceKeycloakConfigurationProjection.cs) contains credential values.
+
+This branch exposes these declarations through the typed public registration overload when an explicit
+`SupervisedExecution` profile is supplied. It validates the bindings at registration and resolves values only after
+the run owns its resources. The ordinary overload remains the public-client baseline and does not enable configured
+reconciliation. This is still a candidate pending the separate acceptance, API commitment, publication, and downstream
+adoption gates recorded in the [approved #888 plan](../../docs/plans/issue-888-keycloak-identity-readiness.md).
+
+The pure [credential reference](../../docs/client-credential-reference.md) describes one captured run/client identity.
+Its reader has the documented macOS ARM64, expiry, filesystem and trusted-ancestor constraints. Do not replace it
+with a credential in ordinary configuration or infer another platform's support from portable assembly metadata.
+
 ## Five-Minute Real Login
 
 The focused repository proof uses a Keycloak AppHost and a paired web app:
@@ -47,6 +71,21 @@ keycloak.Configuration.ApplyTo(web)
 ```
 
 `AddAppSurfaceKeycloak(...)` generates a deterministic realm import, calls the official Aspire `AddKeycloak(...)` API, mounts the realm import directory with `WithRealmImport(...)`, and returns an `AppSurfaceKeycloakResource` wrapper whose `Resource` property exposes the underlying `IResourceBuilder<KeycloakResource>` for normal Aspire APIs.
+
+The [direct realm generator](AppSurfaceKeycloakRealmGenerator.cs) produces this legacy import format for public clients.
+Mapper and provider declarations, including removal lists, require [supervised reconciliation](../../docs/supervised-keycloak-execution.md).
+The direct generator raises `ASKEYC001` for these declarations before producing JSON or writing a file.
+
+## Supervised identity-readiness candidate
+
+The local #888 candidate adds public PKCE and typed confidential-client modes with `SupervisedExecution` to the normal
+`AddAppSurfaceKeycloak` entry point. Its [registration and recovery guide](../../docs/supervised-keycloak-execution.md)
+explains copied container seed/web payloads, the explicit `SupervisedRun.RunAsync` lifetime, stable persistent ownership
+and verification-only recovery. Recovery uses the shared ownership settings and the pinned observer runtime.
+Aspire exposes completion and diagnostic handles while the package supervises Docker execution. The
+[#888 feasibility results](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results)
+record the tested profiles and source commit, including heartbeat fencing and launch uncertainty controls.
+The legacy host-project seed API has its own lifecycle contract.
 
 ## Ordered Local Seed Projects
 
@@ -92,6 +131,81 @@ the same wrapper. The resulting graph is intentionally linear:
 Keycloak healthy -> RealmReady -> identity-bootstrap -> candidate-fixture -> web
 ```
 
+### Realm-ready worker package payload
+
+The [package build](ForgeTrust.AppSurface.Auth.Aspire.Keycloak.csproj) publishes the existing finite worker as a
+framework-dependent `net10.0` DLL, with no apphost, self-contained runtime or single-file bundling. Its project now references only the pure Keycloak library; the existing assembly name is retained for resolver compatibility. It packages the
+complete publish directory under `tools/net10.0/any/realm-ready/`, including dependency assemblies, satellite
+resources and runtime-specific subdirectories. The worker host must provide a compatible `Microsoft.NETCore.App` 10 runtime; see [.NET framework-dependent deployment](https://learn.microsoft.com/en-us/dotnet/core/deploying/).
+The `any` directory describes the portable payload layout, and does not establish support on every platform.
+The [shipped build properties](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.props) define the worker assembly
+name, the package-relative payload path, the consumer output directory, and the suffix for each required entry-point role.
+The package build and installed targets use the same [payload validation target](buildTransitive/RealmReadyWorkerPayload.targets).
+It enumerates the complete payload and checks the entry points after the caller resolves the source publish directory
+or the installed package directory. The runtime resolver and supervised launcher use filenames generated from the
+same layout declarations.
+
+The [build-transitive target](buildTransitive/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.targets) copies that tree
+to `$(OutDir)appsurface-keycloak-realm-ready/`, preserving relative paths. It runs after `CopyFilesToOutputDirectory`
+and fails with `ASKEYC022` before copying if the payload is empty or the worker DLL, dependency manifest or runtime
+configuration is missing. Packing also rejects those missing inputs. Preserve the entire directory when moving an
+AppHost output; copying only the worker DLL or the previous four-file payload can omit a dependency needed later.
+The build replaces the package-owned worker subdirectory after validating the new payload. This removes obsolete
+files when a consumer upgrades in place. `dotnet clean` removes the copied worker files recorded by the build.
+The resolver prefers the dedicated worker directory beside the adapter in consumer output. Direct package lookup
+uses the worker under the package root when the adapter is loaded from the shipped lib/net10.0 directory.
+The resolver's three-file existence check is not a complete dependency integrity check. Runtime-host failures such
+as malformed configuration or an unavailable framework occur before worker entry and have .NET host diagnostics.
+Framework-dependent `dotnet publish` output carries the same recursive worker directory beside the AppHost.
+Publish refreshes its package-owned worker directory even when two package versions have identical file timestamps.
+For a single-file AppHost, keep that external directory beside the executable, including when
+`IncludeAllContentForSelfExtract=true`. The self-extracting AppHost can resolve the external worker beside its
+native executable even when the adapter assembly is loaded from the extraction cache. Executable-relative lookup
+supports renamed AppHosts. To distinguish a `dotnet`-named AppHost from the shared muxer, the resolver compares the
+process executable with the managed entry path; an unrelated `host/fxr` directory beside an AppHost does not block
+worker resolution.
+
+The Keycloak evidence job uses one real adapter archive for the [two-version consumer check](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/verify-worker-consumer.py)
+and the [packed single-file smoke](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/verify-packed-worker-single-file.py).
+The upgrade check exercises build, publish, and clean with local fixture packages that carry the candidate's packed
+MSBuild assets and worker files with identical timestamps across versions. Run it from the repository root with
+`python3 tests/keycloak-identity-feasibility/verify-worker-consumer.py --dotnet <absolute-dotnet-host>`.
+The single-file smoke supplies a conflicting worker assembly name at pack time and requires the package-defined
+files in both offline consumer layouts,
+including lookup from another directory and `ASKEYC022` when the external runtime configuration is missing.
+It also checks a self-extracting AppHost named `dotnet` and rejection of a complete worker placed beside a private
+copy of the shared muxer.
+
+`RestoreRealmReadyWorker` restores the worker during the adapter's explicit Restore phase. `BuildRealmReadyWorker`
+publishes into a fresh subdirectory of the SDK's intermediate output path for that pack. A `pack --no-restore` therefore
+uses the worker assets from an earlier restore and does not initiate another restore. The parent pack build supplies
+the pure-library output first; the nested worker publish disables project-reference builds to reuse that matching
+output. The worker no longer has a reference back to its adapter. Use a normal build-enabled pack after source changes.
+A `--no-build` pack requires matching, previously built project-reference outputs.
+
+AppHosts that reference the adapter project get the same worker publish payload under
+`appsurface-keycloak-realm-ready/` through the SDK's project-reference output and publish copy steps.
+Supervised startup requires a dedicated worker directory so container staging copies only that payload.
+The flat worker-file lookup remains available for the legacy readiness command.
+
+The default `RealmReady()` gate verifies the read-only public-client baseline. Configured registration checks
+same-AppHost administrator, client, and enabled provider secret bindings before resolving any values.
+Ownership precedes private staging and worker execution. The
+[supervised execution guide](../../docs/supervised-keycloak-execution.md#defaults-and-constraints)
+describes the separate public and confidential custody paths, post-seed observation, and volume recovery.
+
+The worker's optional `APPSURFACE_KEYCLOAK_CA_CERTIFICATE_FILE` is a nonsecret path to the expected server
+certificate. The qualified self-signed profile pins SHA-256 and checks hostname and validity. With the option
+unset, the worker uses platform TLS validation.
+
+Configured mode uses `--appsurface-keycloak-reconcile <desired.json> <private-bindings.json> <result.json>`
+internally. The private bindings carry administrator and provider credentials and, for confidential clients,
+a credential reference. Arguments identify files, and public OIDC configuration carries only nonsecret
+values. The worker qualifies the receipt destination before loading configuration. A
+boundary failure returns exit `70` and reports `WorkerBoundaryFailure` on stderr, including the
+`receipt-publication` stage when publication fails. When the qualified destination accepts a failure receipt,
+it contains the code, stage, exception type, and timing. The command and receipt shape are internal.
+
 ### Local-only policy and opt-out
 
 Seed registration is fail-closed. It is legal only for Aspire `Run` in `Development`, `Test`, or `Testing` by default,
@@ -127,6 +241,13 @@ The original `AddAppSurfaceKeycloak(name, configure)` overload remains the small
 proof and intentionally has no administrator parameter resources. Choose the explicit-parameter overload only when a
 consumer-owned local seed genuinely needs the Keycloak Admin API. Its password parameter must be typed as
 `secret: true`; a non-secret password parameter is rejected with `ASKEYC001` before the Keycloak resource is added.
+
+Both registration overloads are local Run-only APIs and accept `Development`, `Test`, or `Testing` by default.
+Registration now fails with `ASKEYC023` before writing the realm import or adding graph resources when Aspire is
+publishing or the environment is outside that allowlist. This is a policy change for hosts that previously registered
+the default proof in other operations or environments. Keep the call behind the host's Aspire Run-operation check;
+publish hosts should configure their external identity dependency separately. A genuinely local custom environment can
+be enabled with `options.AdditionalLocalEnvironmentNames.Add("LocalProof")`; that opt-in does not enable Publish.
 
 ### Do not confuse this with DevAuth personas
 
@@ -301,7 +422,7 @@ Diagnostics use `ASKEYC001+` codes and follow Problem/Cause/Fix/Docs wording. Co
 | `ASKEYC019` | The Linux/amd64 runtime proof was unavailable or timed out. | Run the named CI job; `not-run` is not release success. |
 | `ASKEYC020` | Disposable-realm readback did not select the expected login theme. | Reset only disposable proof data and rerun the matching tuple. |
 | `ASKEYC021` | A required login resource was missing, cross-origin, redirected, oversized, or hash-mismatched. | Repair the declared same-origin resource and rebuild the image. |
-| `ASKEYC022` | The finite package-owned realm-ready worker could not be resolved. | Restore the AppHost package and use the supported .NET SDK. |
+| `ASKEYC022` | The finite realm-ready worker cannot be resolved, or its required package files are missing before copying. | Restore the complete AppHost package and rebuild. See [worker payload requirements](#realm-ready-worker-package-payload); pre-entry .NET runtime-host errors have separate diagnostics. |
 | `ASKEYC023` | Local seed registration was attempted outside permitted local execution. | Use Aspire `Run` in an explicitly allowed local environment; publish is always denied. |
 | `ASKEYC024` | A local seed name, predecessor, project factory, or typed secret binding is invalid. | Use one correctly named finite project, name the immediate predecessor, and bind each required secret parameter once. |
 

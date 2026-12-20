@@ -435,10 +435,16 @@ public sealed class EvidenceReceiptQuotaCapacityTests
             var ownedTasks = new List<Task<IReadOnlyList<EvidenceReceiptStore.EvidenceReceiptKeyLease>>>();
             try
             {
+                // The cumulative clock includes store-root checks. Allow those to run under coverage,
+                // then require actual contention and expiry well before the 30-second index default.
+                var budgetContended = false;
                 var budgetOperation = RunBlockingAsync(() => store.AcquireAsync(keys,
-                    TimeSpan.FromMilliseconds(80), CancellationToken.None));
+                    TimeSpan.FromSeconds(2), CancellationToken.None,
+                    onIndexContentionForTests: () => budgetContended = true));
                 ownedTasks.Add(budgetOperation);
-                var unavailable = await Assert.ThrowsAsync<EvidenceReceiptQuotaUnavailableException>(() => budgetOperation);
+                var unavailable = await Assert.ThrowsAsync<EvidenceReceiptQuotaUnavailableException>(
+                    () => budgetOperation.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.True(budgetContended);
                 Assert.Equal("receipt-index-busy", unavailable.Message);
 
                 var acquisitionContended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -4605,6 +4605,58 @@
       ]
     },
     {
+      "id": "scoped-tests-evidence-supervision-tests",
+      "scope": "Targeted",
+      "resources": [],
+      "producers": [
+        {
+          "id": "scoped-tests-evidence-supervision-tests",
+          "kind": "coverage",
+          "version": "1.0.0",
+          "requiredResources": [],
+          "assertionIds": [
+            "appsurface/coverage/patch-scoped@1"
+          ],
+          "artifactSlots": [
+            {
+              "logicalName": "scoped-coverage-receipt",
+              "relativeRoot": "coverage-scope",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 262144
+            }
+          ],
+          "timeoutSeconds": 3600,
+          "coverageScope": {
+            "projects": [
+              "Evidence/ForgeTrust.AppSurface.Evidence.Supervision.Tests/ForgeTrust.AppSurface.Evidence.Supervision.Tests.csproj"
+            ],
+            "sources": [
+              {
+                "pattern": "Evidence/ForgeTrust.AppSurface.Evidence.Supervision/**",
+                "assembly": "ForgeTrust.AppSurface.Evidence.Supervision"
+              }
+            ],
+            "minPatchLinePercent": 95,
+            "minPatchBranchPercent": 85,
+            "patchLineMode": "codecov",
+            "tolerancePercent": 0.5
+          }
+        }
+      ],
+      "obligations": [
+        {
+          "id": "scoped-tests-evidence-supervision-tests-0",
+          "riskClass": "repository-change",
+          "rationale": "Require the declared affected test projects to pass and changed lines in the declared sources to meet the 95/85 patch gates.",
+          "requiredProducerIds": [
+            "scoped-tests-evidence-supervision-tests"
+          ],
+          "requiredAssertionId": "appsurface/coverage/patch-scoped@1"
+        }
+      ]
+    },
+    {
       "id": "scoped-tests-flow-durabletask-tests",
       "scope": "Targeted",
       "resources": [],
@@ -7780,6 +7832,24 @@
     {
       "id": "scoped-tests-evidence-readiness-tests:lock",
       "pattern": "Evidence/ForgeTrust.AppSurface.Evidence.Readiness.Tests/**/packages*.lock.json",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-evidence-supervision-tests",
+      "pattern": "Evidence/ForgeTrust.AppSurface.Evidence.Supervision.Tests/**",
+      "profileId": "scoped-tests-evidence-supervision-tests",
+      "precedence": 40
+    },
+    {
+      "id": "scoped-tests-evidence-supervision-tests:project",
+      "pattern": "Evidence/ForgeTrust.AppSurface.Evidence.Supervision.Tests/**/*.csproj",
+      "profileId": "coverage",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-tests-evidence-supervision-tests:lock",
+      "pattern": "Evidence/ForgeTrust.AppSurface.Evidence.Supervision.Tests/**/packages*.lock.json",
       "profileId": "coverage",
       "precedence": 50
     },

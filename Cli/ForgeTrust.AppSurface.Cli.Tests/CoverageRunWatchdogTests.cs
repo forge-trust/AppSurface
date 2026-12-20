@@ -200,6 +200,7 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
+        using var incidentPublished = new SemaphoreSlim(0);
         var clock = new ManualTimestampProvider();
         var stallTimeout = TimeSpan.FromMilliseconds(50);
         const string warning = "Coverage watchdog warning";
@@ -210,20 +211,28 @@ public sealed class CoverageRunWatchdogTests
             CoverageTextWriters.Create(console.Output, console.Error),
             clock,
             CancellationToken.None);
+        supervisor.ArtifactPublished = _ => incidentPublished.Release();
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/Rearmed.Tests/Rearmed.Tests.csproj");
         var artifact = TestPathUtils.PathUnder(output.Path, "coverage-watchdog.json");
 
         clock.Advance(stallTimeout);
-        await WaitForIncidentOrdinalAsync(artifact, 1);
+        Assert.True(await incidentPublished.WaitAsync(TimeSpan.FromSeconds(5)));
+        using (var firstIncident = JsonDocument.Parse(await File.ReadAllTextAsync(artifact)))
+        {
+            Assert.Equal(1, firstIncident.RootElement.GetProperty("incidentOrdinal").GetInt32());
+            Assert.Equal("warning", firstIncident.RootElement.GetProperty("outcome").GetString());
+        }
+
         await WaitForErrorOccurrencesAsync(console, warning, 1);
         operation.ObserveBytes(1);
         clock.Advance(stallTimeout);
-        await WaitForIncidentOrdinalAsync(artifact, 2);
+        Assert.True(await incidentPublished.WaitAsync(TimeSpan.FromSeconds(10)));
         await WaitForErrorOccurrencesAsync(console, warning, 2);
 
         using var document = JsonDocument.Parse(await File.ReadAllTextAsync(artifact));
         Assert.Equal(2, document.RootElement.GetProperty("incidentOrdinal").GetInt32());
+        Assert.Equal("warning", document.RootElement.GetProperty("outcome").GetString());
         Assert.Equal(1L, document.RootElement.GetProperty("primary").GetProperty("outputBytes").GetInt64());
         Assert.Equal(2, CountOccurrences(console.ReadErrorString(), warning));
         Assert.False(supervisor.CancellationToken.IsCancellationRequested);
@@ -842,6 +851,8 @@ public sealed class CoverageRunWatchdogTests
         output.ReleaseFirstWrite();
 
         await Task.WhenAll(first, second);
+        await output.FirstWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
+        await output.SecondWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
 
         Assert.Equal(2, output.WriteCount);
         var text = output.ReadString();
@@ -865,6 +876,7 @@ public sealed class CoverageRunWatchdogTests
         await sink.WriteOutputAsync("heartbeat-3", coalesceIfWritePending: true);
         output.ReleaseFirstWrite();
         await first;
+        await output.FirstWriteCompleted.WaitAsync(TimeSpan.FromSeconds(2));
 
         Assert.Equal(1, output.WriteCount);
         var text = output.ReadString();
@@ -898,7 +910,6 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = new GatedCaptureWriteStream();
         using var error = new GatedCaptureWriteStream();
-        error.ReleaseFirstWrite();
         using var console = new FakeConsole(Stream.Null, output, error);
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
@@ -906,10 +917,10 @@ public sealed class CoverageRunWatchdogTests
         await output.FirstWriteStarted.WaitAsync(SignalLimit);
 
         await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(SignalLimit);
-        // The fallback's bounded wait can return while its write is still scheduled.
-        // Keep stdout blocked until the error stream confirms that the fallback wrote.
-        await error.FirstWriteCompleted.WaitAsync(SignalLimit);
 
+        // The bounded fallback can return before stderr writes. Keep stdout blocked until the write completes.
+        error.ReleaseFirstWrite();
+        await error.FirstWriteCompleted.WaitAsync(SignalLimit);
         Assert.Equal(1, error.WriteCount);
         Assert.Contains("critical-error", error.ReadString(), StringComparison.Ordinal);
 
@@ -976,6 +987,7 @@ public sealed class CoverageRunWatchdogTests
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
         await sink.WriteCriticalErrorAsync("critical");
+        await WaitForWriteCountAsync(error, 1);
 
         Assert.Equal(1, error.WriteCount);
     }

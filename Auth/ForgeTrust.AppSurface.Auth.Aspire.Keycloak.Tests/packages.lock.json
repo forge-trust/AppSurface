@@ -657,8 +657,7 @@
           "Aspire.Hosting.AppHost": "[13.6.5, )",
           "Aspire.Hosting.Orchestration.osx-arm64": "[13.6.5, )",
           "ForgeTrust.AppSurface.Aspire": "[0.1.0, )",
-          "ForgeTrust.AppSurface.Auth.Aspire.Keycloak": "[0.1.0, )",
-          "ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker": "[0.1.0, )"
+          "ForgeTrust.AppSurface.Auth.Aspire.Keycloak": "[0.1.0, )"
         }
       },
       "authaspirekeycloakcandidatefixture": {
@@ -717,7 +716,7 @@
       "forgetrust.appsurface.auth.aspire.keycloak.realmreadyworker": {
         "type": "Project",
         "dependencies": {
-          "ForgeTrust.AppSurface.Auth.Aspire.Keycloak": "[0.1.0, )"
+          "ForgeTrust.AppSurface.Auth.Keycloak": "[0.1.0, )"
         }
       },
       "forgetrust.appsurface.auth.aspnetcore": {

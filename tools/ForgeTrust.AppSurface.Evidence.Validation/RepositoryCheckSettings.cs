@@ -14,6 +14,9 @@ internal sealed record RepositoryCheckSettings(string RepositoryRoot, string Dot
     /// <summary>Native fan-in contract to require for both captures and acceptance. Defaults to v2 for explicit compatibility callers.</summary>
     internal int NativeCoverageContractVersion { get; init; } = 2;
 
+    /// <summary>Requires the additional Keycloak captures and same-run primary compiler symbols.</summary>
+    internal bool IncludeKeycloakNativeCoverage { get; init; }
+
     /// <summary>Optional stable, private local package-gate restore cache. Consumer proof caches are independent.</summary>
     internal string? PackageRestoreCache { get; init; }
 
@@ -28,6 +31,9 @@ internal sealed record RepositoryCheckSettings(string RepositoryRoot, string Dot
 
     /// <summary>Optional prior timings used only to order non-exclusive projects in the longest-first schedule.</summary>
     internal string? CoverageScheduleTimingsPath { get; init; }
+
+    /// <summary>Optional same-attempt Observation Cobertura supplement accepted only by CI collection.</summary>
+    internal string? ObservationCoverageDirectory { get; init; }
 
     /// <summary>
     /// Verifies the local source and policy digest captured by <see cref="LocalEvidenceWorkflow"/>.

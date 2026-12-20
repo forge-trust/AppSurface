@@ -1,0 +1,217 @@
+name: Observation worker qualification
+
+on:
+  workflow_call:
+    inputs:
+      requires_solution_coverage:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  C1_SOURCE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  worker-selector:
+    name: Current CSharp worker None
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      C1_SELECTOR: "None"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      MSBUILDDISABLENODEREUSE: "1"
+      DOTNET_CLI_USE_MSBUILD_SERVER: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.C1_SOURCE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select a fresh private build SDK installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 0700 "$RUNNER_TEMP/appsurface-dotnet"
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
+        with:
+          dotnet-version: 10.0.402
+      - name: Bind the complete current source and fixed selector
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence="$RUNNER_TEMP/checkpoint1-None-evidence"
+          inputs="$RUNNER_TEMP/checkpoint1-None-inputs"
+          mkdir -m 0700 "$evidence"
+          mkdir -m 0700 "$inputs"
+          printf 'C1_EVIDENCE=%s\n' "$evidence" >> "$GITHUB_ENV"
+          printf 'C1_INPUTS=%s\n' "$inputs" >> "$GITHUB_ENV"
+          printf 'C1_BUILD_SDK=%s\n' "$(dirname "$(readlink -f "$(command -v dotnet)")")" >> "$GITHUB_ENV"
+          printf 'C1_RUNTIME=%s\n' "$inputs/runtime" >> "$GITHUB_ENV"
+          printf 'NUGET_PACKAGES=%s/checkpoint1-packages\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          python3 -B tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/capture-source.py "$C1_SOURCE" "$evidence/source.json"
+          timeout --signal=KILL 60 python3 -B - <<'PY' > "$evidence/portable-tests.log" 2>&1
+          from pathlib import Path
+          import sys
+          import unittest
+          root = Path('tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native').resolve()
+          sys.path.insert(0, str(root))
+          loader = unittest.TestLoader()
+          suite = loader.discover(str(root), pattern='test_*.py')
+          if suite.countTestCases() == 0:
+              raise SystemExit('No portable tests discovered')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(0 if result.wasSuccessful() else 1)
+          PY
+      - name: Install the distribution-matched execution runtime prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          # The private 10.0.402 SDK remains the only compiler host. The
+          # distribution SDK supplies the complete OS-matched runtime image;
+          # none of its SDK/packs content is copied into the protected runtime.
+          # Retain the known Azure/EC2 runner mirror configuration, then select canonical HTTPS.
+          # Package signatures and distribution versions remain verified by APT.
+          # BEGIN runtime mirror preflight
+          cp /etc/apt/apt-mirrors.txt "$C1_EVIDENCE/runtime-mirrors-before.txt"
+          # Use the same complete entry grammar for recognition and replacement.
+          mirror_pattern='^http://(azure\.archive\.ubuntu\.com|us-east-[12]\.ec2\.archive\.ubuntu\.com|us-west-2\.ec2\.archive\.ubuntu\.com)/ubuntu(/?)([[:space:]]|$)'
+          if grep -Eq "$mirror_pattern" /etc/apt/apt-mirrors.txt; then
+            sudo --non-interactive sed --in-place --regexp-extended \
+              -e "s@$mirror_pattern@https://archive.ubuntu.com/ubuntu\\2\\3@" \
+              /etc/apt/apt-mirrors.txt
+          else
+            # Hosted images without a regional mirror already carry the two canonical entries.
+            awk '
+              NF == 0 || /^[[:space:]]*#/ { next }
+              $1 ~ /^https:\/\/archive\.ubuntu\.com\/ubuntu\/?$/ { archive = 1; next }
+              $1 ~ /^https:\/\/security\.ubuntu\.com\/ubuntu\/?$/ { security = 1; next }
+              { unexpected = 1 }
+              END { exit !(archive && security && !unexpected) }
+            ' /etc/apt/apt-mirrors.txt
+          fi
+          cp /etc/apt/apt-mirrors.txt "$C1_EVIDENCE/runtime-mirrors-after.txt"
+          grep -Fq 'https://archive.ubuntu.com/ubuntu' /etc/apt/apt-mirrors.txt
+          if grep -iFq 'http://' /etc/apt/apt-mirrors.txt; then
+            printf '%s\n' 'runtime-mirror-selection-rejected' >&2
+            exit 1
+          fi
+          # END runtime mirror preflight
+          # Bound stalled mirror connections inside the unchanged update/install deadlines.
+          # APT retries only dependency downloads; native procedures and tests are never retried here.
+          apt_acquire=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+                       -o Acquire::Retries=2 -o Acquire::http::Pipeline-Depth=0)
+          timeout --signal=KILL 180 sudo --non-interactive apt-get "${apt_acquire[@]}" update \
+            > "$C1_EVIDENCE/runtime-package-install.log" 2>&1
+          timeout --signal=KILL 10 apt-cache policy \
+            dotnet-sdk-10.0 dotnet-host-10.0 dotnet-hostfxr-10.0 \
+            dotnet-runtime-10.0 aspnetcore-runtime-10.0 liblttng-ust1t64 \
+            > "$C1_EVIDENCE/runtime-package-policy.log"
+          # Network acquisition is CI setup, separate from the unchanged package-install and native limits.
+          timeout --signal=KILL 600 sudo --non-interactive apt-get "${apt_acquire[@]}" install \
+            --download-only --yes --no-install-recommends dotnet-sdk-10.0 \
+            >> "$C1_EVIDENCE/runtime-package-install.log" 2>&1
+          timeout --signal=KILL 240 sudo --non-interactive apt-get "${apt_acquire[@]}" install \
+            --no-download --yes --no-install-recommends dotnet-sdk-10.0 \
+            >> "$C1_EVIDENCE/runtime-package-install.log" 2>&1
+          dpkg-query --show --showformat='${Package}\t${Version}\t${Architecture}\t${db:Status-Status}\n' \
+            dotnet-sdk-10.0 dotnet-host-10.0 dotnet-hostfxr-10.0 \
+            dotnet-runtime-10.0 aspnetcore-runtime-10.0 liblttng-ust1t64 \
+            > "$C1_EVIDENCE/runtime-packages.tsv"
+          test "$(readlink -f /usr/lib/dotnet)" = /usr/lib/dotnet
+          test "$(readlink -f /usr/lib/dotnet/dotnet)" = /usr/lib/dotnet/dotnet
+          test -d /usr/lib/dotnet/sdk
+          printf 'C1_EXECUTION_SDK=/usr/lib/dotnet\n' >> "$GITHUB_ENV"
+      - name: Copy the actual SDK-free framework-dependent runtime closure
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          timeout --signal=KILL 150 python3 -B tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/prepare-runtime.py \
+            --sdk-root "$C1_EXECUTION_SDK" --output "$C1_RUNTIME" --receipt "$C1_EVIDENCE/runtime-preparation.json" \
+            > "$C1_EVIDENCE/runtime-preparation.log" 2>&1
+      - name: Publish the private qualification executable in Release and retain genuine build facts
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          timeout --signal=KILL 630 python3 -B tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/publish.py \
+            --source-root "$GITHUB_WORKSPACE" --source-capture "$C1_EVIDENCE/source.json" \
+            --source "$C1_SOURCE" --selector "$C1_SELECTOR" --runtime "$C1_RUNTIME" --build-sdk "$C1_BUILD_SDK" \
+            --tool "$C1_INPUTS/tool" --output "$C1_EVIDENCE/build.json" \
+            > "$C1_EVIDENCE/publisher.log" 2>&1
+      - name: Prepare a source-bound plan without granting native authority
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=KILL 150 python3 -B tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/run-native.py prepare \
+            --source-capture "$C1_EVIDENCE/source.json" --source "$C1_SOURCE" \
+            --selector "$C1_SELECTOR" --tool "$C1_INPUTS/tool" \
+            --runtime "$C1_RUNTIME" --build-receipt "$C1_EVIDENCE/build.json" \
+            --output "$C1_EVIDENCE/plan" > "$C1_EVIDENCE/preparation.log" 2>&1
+      - name: Execute the fixed genuine Linux procedure with its original clocks
+        id: native
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          status=0
+          sudo --non-interactive /usr/bin/env -i \
+            PATH=/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_CLI_HOME=/tmp XDG_RUNTIME_DIR=/tmp \
+            /usr/bin/timeout --signal=KILL 900 /usr/bin/python3 -B tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/run-native.py run \
+            --plan "$C1_EVIDENCE/plan/plan.json" --output "$C1_EVIDENCE/native" \
+            --workflow-identity "github-actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            > "$C1_EVIDENCE/native-driver.log" 2>&1 || status=$?
+          # Retain ordinary driver failures, but never hand off the tree after a hard timeout.
+          if (( status == 0 || status == 1 )); then
+            echo "driver_returned=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+      - name: Recheck current source after builds and native work
+        if: always()
+        shell: bash
+        run: |
+          python3 -B tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/capture-source.py "$C1_SOURCE" "$C1_EVIDENCE/source.json" --verify
+      - name: Validate bounded private artifacts
+        id: retention
+        if: always() && !cancelled() && (steps.native.outcome == 'skipped' || steps.native.outputs.driver_returned == 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          # All procedure writers must already be joined. No sealed input tree is retained.
+          sudo --non-interactive chown -R --no-dereference "$(id -u):$(id -g)" "$C1_EVIDENCE"
+          timeout --signal=KILL 35 python3 -B tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/check-retention.py "$C1_EVIDENCE"
+      - name: Retain current selector receipts and private diagnostics
+        if: always() && steps.retention.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: issue779-checkpoint1-selector-None-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.C1_EVIDENCE }}
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+      - name: Measure supervisor and worker coverage in separate native replays
+        if: ${{ success() && inputs.requires_solution_coverage }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          timeout --signal=KILL 90 dotnet tool install coverlet.console --version 10.0.1 --tool-path "$C1_INPUTS/coverage-tool"
+          timeout --signal=KILL 2550 python3 -B tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/observation-coverage.py capture
+      - name: Preserve same-attempt Observation native coverage
+        if: ${{ success() && inputs.requires_solution_coverage }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: observation-coverage-None-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/observation-coverage
+          retention-days: 1
+          if-no-files-found: error
