@@ -3,6 +3,7 @@ using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -150,7 +151,7 @@ public sealed class EvidenceIdentityProcessCoverageTests
         var building = EvidenceProducerIdentityBuilder.BuildAsync(Request(fixture.Root), caller.Token);
         try
         {
-            var pidPath = TestPathUtils.PathUnder(fixture.Root, "git-probe.pid");
+            var pidPath = TestPathUtils.PathUnder(fixture.Root, GitPidFile);
             while (!File.Exists(pidPath))
             {
                 deadline.Token.ThrowIfCancellationRequested();
@@ -168,7 +169,7 @@ public sealed class EvidenceIdentityProcessCoverageTests
         finally
         {
             caller.Cancel();
-            await File.WriteAllTextAsync(TestPathUtils.PathUnder(fixture.Root, "stop-git-probe"), "stop");
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(fixture.Root, GitStopFile), "stop");
             try
             {
                 if (process is not null)
@@ -270,14 +271,14 @@ public sealed class EvidenceIdentityProcessCoverageTests
                 File.WriteAllText(TestPathUtils.PathUnder(root, "sentinel.txt"), "caller-owned sentinel");
                 string[] files = mode == "inventory-collision" ? ["input.txt", "caf\u00e9.txt", "cafe\u0301.txt"] : ["input.txt"];
                 foreach (var path in files) File.WriteAllText(TestPathUtils.PathUnder(root, path), "stable input");
-                File.WriteAllText(TestPathUtils.PathUnder(root, "git-probe-files.json"), JsonSerializer.Serialize(files));
+                File.WriteAllText(TestPathUtils.PathUnder(root, GitInventoryFile), JsonSerializer.Serialize(files));
             }
             var bin = TestPathUtils.PathUnder(root, "git-bin");
             _executablePath = CoverageLeaseProbeStager.Stage(bin, "git");
             var values = new Dictionary<string, string>
             {
-                ["APPSURFACE_IDENTITY_GIT_PROBE_ROOT"] = root,
-                ["APPSURFACE_IDENTITY_GIT_PROBE_MODE"] = mode,
+                [GitRootVariable] = root,
+                [GitModeVariable] = mode,
                 ["PATH"] = bin + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH")
             };
             _original = values.Keys.ToDictionary(name => name, Environment.GetEnvironmentVariable);

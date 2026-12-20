@@ -99,7 +99,9 @@ internal static class CoverageRunDriverPreflight
         Func<string, string?>? getEnvironmentVariable = null)
     {
         ValidateEngine(resolution.SolutionDirectory);
-        var requiredPackage = driver == CoverageRunDriver.Collector ? "coverlet.collector" : "coverlet.msbuild";
+        var requiredPackage = driver == CoverageRunDriver.Collector
+            ? QualifiedCoverageCollectorPolicy.PackageId
+            : "coverlet.msbuild";
         var failures = new List<string>();
         var plans = new Dictionary<string, CoverageReloadPlan>(StringComparer.Ordinal);
         testArguments ??= [];

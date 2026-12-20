@@ -101,9 +101,7 @@ internal static class CoverageArtifactSettings
         {
             using var document = JsonDocument.Parse(capabilityJson, new JsonDocumentOptions { MaxDepth = 32 });
             var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !TryGetUniqueProperty(root, "Properties", out var properties, out var hasProperties)
-                || !hasProperties
+            if (!CoverageJsonProperties.TryGetUniqueProperty(root, "Properties", out var properties, ignoreCase: true)
                 || properties.ValueKind != JsonValueKind.Object)
             {
                 cause = "capability-properties-unavailable";
@@ -496,27 +494,10 @@ internal static class CoverageArtifactSettings
     private static bool TryReadUniqueString(JsonElement parent, string name, bool required, out string? value)
     {
         value = null;
-        if (!TryGetUniqueProperty(parent, name, out var property, out var found)) return false;
-        if (!found) return !required;
+        if (!CoverageJsonProperties.TryGetUniqueProperty(parent, name, out var property, required, ignoreCase: true)) return false;
+        if (property.ValueKind == JsonValueKind.Undefined) return true;
         if (property.ValueKind != JsonValueKind.String) return false;
         value = property.GetString();
-        return true;
-    }
-
-    private static bool TryGetUniqueProperty(JsonElement parent, string name, out JsonElement value, out bool found)
-    {
-        value = default;
-        found = false;
-        if (parent.ValueKind != JsonValueKind.Object) return false;
-        foreach (var property in parent.EnumerateObject())
-        {
-            // MSBuild property names are case-insensitive. Differently cased duplicates
-            // in a capability response cannot establish a unique evaluated value.
-            if (!string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
-            if (found) return false;
-            found = true;
-            value = property.Value;
-        }
         return true;
     }
 

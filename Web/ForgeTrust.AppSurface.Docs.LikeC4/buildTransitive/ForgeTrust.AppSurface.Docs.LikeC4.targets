@@ -1,0 +1,110 @@
+<Project>
+  <PropertyGroup>
+    <AppSurfaceDocsLikeC4Enabled Condition="'$(AppSurfaceDocsLikeC4Enabled)' == ''">true</AppSurfaceDocsLikeC4Enabled>
+    <AppSurfaceDocsLikeC4PublishedManifestPath Condition="'$(AppSurfaceDocsLikeC4PublishedManifestPath)' == ''">appsurface-docs/likec4/manifest.json</AppSurfaceDocsLikeC4PublishedManifestPath>
+    <AppSurfaceDocsLikeC4NodePath Condition="'$(AppSurfaceDocsLikeC4NodePath)' == ''">node</AppSurfaceDocsLikeC4NodePath>
+    <AppSurfaceDocsLikeC4NpmPath Condition="'$(AppSurfaceDocsLikeC4NpmPath)' == ''">npm</AppSurfaceDocsLikeC4NpmPath>
+    <AppSurfaceDocsLikeC4ToolchainCacheRoot Condition="'$(AppSurfaceDocsLikeC4ToolchainCacheRoot)' == '' and '$(XDG_CACHE_HOME)' != ''">$(XDG_CACHE_HOME)/forgetrust/appsurface/likec4</AppSurfaceDocsLikeC4ToolchainCacheRoot>
+    <AppSurfaceDocsLikeC4ToolchainCacheRoot Condition="'$(AppSurfaceDocsLikeC4ToolchainCacheRoot)' == '' and '$(LOCALAPPDATA)' != ''">$(LOCALAPPDATA)/ForgeTrust/AppSurface/LikeC4</AppSurfaceDocsLikeC4ToolchainCacheRoot>
+    <AppSurfaceDocsLikeC4ToolchainCacheRoot Condition="'$(AppSurfaceDocsLikeC4ToolchainCacheRoot)' == '' and '$(HOME)' != ''">$(HOME)/.cache/forgetrust/appsurface/likec4</AppSurfaceDocsLikeC4ToolchainCacheRoot>
+    <AppSurfaceDocsLikeC4ToolchainCacheRoot Condition="'$(AppSurfaceDocsLikeC4ToolchainCacheRoot)' == '' and '$(USERPROFILE)' != ''">$(USERPROFILE)/.cache/forgetrust/appsurface/likec4</AppSurfaceDocsLikeC4ToolchainCacheRoot>
+
+    <_AppSurfaceDocsLikeC4AssetsPackage>$(MSBuildThisFileDirectory)assets</_AppSurfaceDocsLikeC4AssetsPackage>
+    <_AppSurfaceDocsLikeC4AssetsSource>$(MSBuildThisFileDirectory)../assets</_AppSurfaceDocsLikeC4AssetsSource>
+    <_AppSurfaceDocsLikeC4AssetsDirectory Condition="Exists('$(_AppSurfaceDocsLikeC4AssetsPackage)/package-lock.json')">$(_AppSurfaceDocsLikeC4AssetsPackage)</_AppSurfaceDocsLikeC4AssetsDirectory>
+    <_AppSurfaceDocsLikeC4AssetsDirectory Condition="'$(_AppSurfaceDocsLikeC4AssetsDirectory)' == '' and Exists('$(_AppSurfaceDocsLikeC4AssetsSource)/package-lock.json')">$(_AppSurfaceDocsLikeC4AssetsSource)</_AppSurfaceDocsLikeC4AssetsDirectory>
+
+    <_AppSurfaceDocsLikeC4TaskAssemblyPackage>$(MSBuildThisFileDirectory)tasks/ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll</_AppSurfaceDocsLikeC4TaskAssemblyPackage>
+    <_AppSurfaceDocsLikeC4ProjectSource>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', 'ForgeTrust.AppSurface.Docs.LikeC4.csproj'))</_AppSurfaceDocsLikeC4ProjectSource>
+    <_AppSurfaceDocsLikeC4TaskAssemblySource>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(MSBuildProjectExtensionsPath)', 'appsurface-docs-likec4', '$(MSBuildProjectName)', '$(Configuration)', '$(TargetFramework)', 'ForgeTrust.AppSurface.Docs.LikeC4.Tasks.dll'))</_AppSurfaceDocsLikeC4TaskAssemblySource>
+    <_AppSurfaceDocsLikeC4TaskAssembly Condition="Exists('$(_AppSurfaceDocsLikeC4AssetsPackage)/package-lock.json')">$(_AppSurfaceDocsLikeC4TaskAssemblyPackage)</_AppSurfaceDocsLikeC4TaskAssembly>
+    <_AppSurfaceDocsLikeC4TaskAssembly Condition="'$(_AppSurfaceDocsLikeC4TaskAssembly)' == ''">$(_AppSurfaceDocsLikeC4TaskAssemblySource)</_AppSurfaceDocsLikeC4TaskAssembly>
+    <_AppSurfaceDocsLikeC4PackageRoot Condition="Exists('$(_AppSurfaceDocsLikeC4AssetsPackage)/package-lock.json')">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</_AppSurfaceDocsLikeC4PackageRoot>
+    <_AppSurfaceDocsLikeC4IntegrationVersion Condition="'$(_AppSurfaceDocsLikeC4PackageRoot)' != ''">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)likec4.version').Trim())</_AppSurfaceDocsLikeC4IntegrationVersion>
+  </PropertyGroup>
+
+  <UsingTask TaskName="ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task"
+             AssemblyFile="$(_AppSurfaceDocsLikeC4TaskAssembly)" />
+
+  <Target Name="_ResolveAppSurfaceDocsLikeC4IntegrationVersion"
+          DependsOnTargets="ResolveProjectReferences"
+          Condition="'$(_AppSurfaceDocsLikeC4PackageRoot)' == ''">
+    <!-- Evaluate the integration with the same reference properties used to build it. -->
+    <ItemGroup>
+      <_AppSurfaceDocsLikeC4ProjectReference Include="@(_MSBuildProjectReferenceExistent)"
+          Condition="'%(_MSBuildProjectReferenceExistent.FullPath)' == '$(_AppSurfaceDocsLikeC4ProjectSource)'">
+        <IntegrationProperties>%(_MSBuildProjectReferenceExistent.SetConfiguration);%(_MSBuildProjectReferenceExistent.SetPlatform);%(_MSBuildProjectReferenceExistent.SetTargetFramework)</IntegrationProperties>
+        <IntegrationRemoveProperties>%(_MSBuildProjectReferenceExistent.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)</IntegrationRemoveProperties>
+      </_AppSurfaceDocsLikeC4ProjectReference>
+    </ItemGroup>
+    <Error Condition="'@(_AppSurfaceDocsLikeC4ProjectReference)' == ''"
+           Text="ASLC4B008: The LikeC4 integration project reference could not be resolved. Fix: Reference ForgeTrust.AppSurface.Docs.LikeC4.csproj when importing its source targets." />
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4ProjectReference)"
+             Targets="GetAppSurfaceDocsLikeC4PackageVersion"
+             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.IntegrationProperties)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.IntegrationRemoveProperties)">
+      <Output TaskParameter="TargetOutputs" PropertyName="_AppSurfaceDocsLikeC4IntegrationVersion" />
+    </MSBuild>
+    <Error Condition="'$(_AppSurfaceDocsLikeC4IntegrationVersion)' == ''"
+           Text="ASLC4B009: The LikeC4 integration package version could not be resolved. Fix: Set PackageVersion on the integration project." />
+  </Target>
+
+  <Target Name="_BuildAppSurfaceDocsLikeC4TaskAssembly"
+          Condition="'$(AppSurfaceDocsLikeC4Enabled)' == 'true'
+                     and '$(DesignTimeBuild)' != 'true'
+                     and '@(AppSurfaceDocsLikeC4Project)' != ''
+                     and '$(_AppSurfaceDocsLikeC4PackageRoot)' == ''">
+    <!-- The host may have been restored without its project references. The task project
+         restores its own assets before building. -->
+    <MSBuild Projects="@(_AppSurfaceDocsLikeC4ProjectReference)"
+             Targets="BuildAppSurfaceDocsLikeC4TaskFiles"
+             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.IntegrationProperties);SkipResolvePackageAssets=true"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.IntegrationRemoveProperties)">
+      <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4BuiltTaskFiles" />
+    </MSBuild>
+    <Copy SourceFiles="@(_AppSurfaceDocsLikeC4BuiltTaskFiles)"
+          DestinationFolder="$([System.IO.Path]::GetDirectoryName('$(_AppSurfaceDocsLikeC4TaskAssemblySource)'))"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="BuildAppSurfaceDocsLikeC4"
+          DependsOnTargets="ResolveProjectReferences;_ResolveAppSurfaceDocsLikeC4IntegrationVersion;_BuildAppSurfaceDocsLikeC4TaskAssembly"
+          AfterTargets="ResolveProjectReferences"
+          BeforeTargets="AssignTargetPaths;PrepareResources;Compile"
+          Condition="'$(AppSurfaceDocsLikeC4Enabled)' == 'true'
+                     and '$(DesignTimeBuild)' != 'true'
+                     and '@(AppSurfaceDocsLikeC4Project)' != ''">
+    <Error Condition="'$(_AppSurfaceDocsLikeC4AssetsDirectory)' == ''"
+           Text="ASLC4B005: The locked LikeC4 generator assets are missing. Fix: Restore ForgeTrust.AppSurface.Docs.LikeC4 or its source-tree npm assets." />
+    <Error Condition="'$(AppSurfaceDocsLikeC4ToolchainCacheRoot)' == ''"
+           Text="ASLC4B006: No LikeC4 toolchain cache root could be resolved. Fix: Set AppSurfaceDocsLikeC4ToolchainCacheRoot or define XDG_CACHE_HOME, LOCALAPPDATA, HOME, or USERPROFILE." />
+    <Error Condition="!Exists('$(_AppSurfaceDocsLikeC4TaskAssembly)')"
+           Text="ASLC4B007: The LikeC4 MSBuild task assembly could not be found at '$(_AppSurfaceDocsLikeC4TaskAssembly)'. Fix: Restore the package or build its source-tree task project." />
+
+    <PropertyGroup>
+      <AppSurfaceDocsLikeC4OutputRoot Condition="'$(AppSurfaceDocsLikeC4OutputRoot)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'appsurface-docs', 'likec4'))</AppSurfaceDocsLikeC4OutputRoot>
+    </PropertyGroup>
+
+    <ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task
+      ProjectDirectory="$(MSBuildProjectDirectory)"
+      OutputRoot="$(AppSurfaceDocsLikeC4OutputRoot)"
+      CacheRoot="$(AppSurfaceDocsLikeC4ToolchainCacheRoot)"
+      AssetsDirectory="$(_AppSurfaceDocsLikeC4AssetsDirectory)"
+      NodePath="$(AppSurfaceDocsLikeC4NodePath)"
+      NpmPath="$(AppSurfaceDocsLikeC4NpmPath)"
+      PackageVersion="$(_AppSurfaceDocsLikeC4IntegrationVersion)"
+      Configuration="$(Configuration)"
+      TargetFramework="$(TargetFramework)"
+      PublishedManifestPath="$(AppSurfaceDocsLikeC4PublishedManifestPath)"
+      Projects="@(AppSurfaceDocsLikeC4Project)">
+      <Output TaskParameter="GeneratedContent" ItemName="_AppSurfaceDocsLikeC4GeneratedContent" />
+    </ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task>
+
+    <ItemGroup Condition="'@(_AppSurfaceDocsLikeC4GeneratedContent)' != '' and '$(_AppSurfaceDocsLikeC4ContentRegistered)' != 'true'">
+      <Content Include="@(_AppSurfaceDocsLikeC4GeneratedContent)" />
+    </ItemGroup>
+    <PropertyGroup Condition="'@(_AppSurfaceDocsLikeC4GeneratedContent)' != ''">
+      <_AppSurfaceDocsLikeC4ContentRegistered>true</_AppSurfaceDocsLikeC4ContentRegistered>
+    </PropertyGroup>
+  </Target>
+</Project>

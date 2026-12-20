@@ -5,6 +5,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using AngleSharp;
+using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
 using ForgeTrust.AppSurface.ReleaseContracts;
 using ForgeTrust.AppSurface.Web.Theming;
@@ -43,6 +45,7 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
     private readonly long _maxRewrittenFileSizeBytes;
     private readonly ILogger<AppSurfaceDocsPublishedTreeHandler> _logger;
     private readonly AppSurfaceDocsConceptSwitching? _conceptSwitching;
+    private readonly string? _brandHomeHref;
     private int _oversizedRewriteWarningLogged;
 
     /// <summary>
@@ -56,6 +59,11 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
     /// <param name="logger">Logger used for frozen manifest diagnostics.</param>
     /// <param name="isAliasNamespaceActive">Whether the catalog reserves the alias namespace even without mounted targets.</param>
     /// <param name="conceptSwitching">The catalog-lifetime, verified concept presentation snapshot.</param>
+    /// <param name="brandHomeHref">
+    /// The host's configured <c>AppSurfaceDocs:Identity:HomeHref</c>, or <see langword="null" /> to keep each mounted
+    /// page's brand link on that version's docs root. See
+    /// <see cref="AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml" />.
+    /// </param>
     internal AppSurfaceDocsPublishedTreeHandler(
         IEnumerable<AppSurfaceDocsPublishedTreeMount> mounts,
         string previewRootPath,
@@ -64,7 +72,8 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         long maxRewrittenFileSizeBytes = AppSurfaceDocsVersioningOptions.DefaultMaxRewrittenFileSizeBytes,
         ILogger<AppSurfaceDocsPublishedTreeHandler>? logger = null,
         bool isAliasNamespaceActive = false,
-        AppSurfaceDocsConceptSwitching? conceptSwitching = null)
+        AppSurfaceDocsConceptSwitching? conceptSwitching = null,
+        string? brandHomeHref = null)
     {
         ArgumentNullException.ThrowIfNull(mounts);
         ArgumentException.ThrowIfNullOrWhiteSpace(previewRootPath);
@@ -87,6 +96,7 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         _maxRewrittenFileSizeBytes = maxRewrittenFileSizeBytes;
         _logger = logger ?? NullLogger<AppSurfaceDocsPublishedTreeHandler>.Instance;
         _conceptSwitching = conceptSwitching;
+        _brandHomeHref = brandHomeHref;
     }
 
     /// <summary>
@@ -398,9 +408,7 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
             return false;
         }
 
-        if (IsHandlerServeableFilePath(trimmed, allowSvg: true)
-            || (Path.GetExtension(trimmed).Equals(".css", StringComparison.OrdinalIgnoreCase)
-                && mount.VerifiedReleaseArchive?.TryGetFile(trimmed, out _) == true))
+        if (IsDirectFileServeable(trimmed, mount.VerifiedReleaseArchive))
         {
             if (relativeRequestPath.EndsWith("/", StringComparison.Ordinal)) return false;
             var exactFile = mount.FileProvider.GetFileInfo(trimmed);
@@ -523,6 +531,49 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
                && AppSurfaceDocsTrustedReleasePathGuard.IsSameOrDescendant(mount.ExactTreeRootPath!, actualPhysicalPath);
     }
 
+    /// <summary>
+    /// Creates the predicate legacy HTML rewriting uses to decide which root-relative references this mount serves.
+    /// </summary>
+    /// <param name="mount">The mount whose verified archive owns the references.</param>
+    /// <returns>
+    /// <see langword="null" /> unless the mount has a verified archive; otherwise a predicate that matches exactly the
+    /// direct-file rule in <c>TryResolveFile</c>: a verified member that is handler-serveable or a verified stylesheet.
+    /// </returns>
+    /// <remarks>
+    /// Matching the serve rule keeps a rewritten link from pointing at a mounted path that would then return 404.
+    /// Unverified trees get no predicate, so their root-relative links keep their previous, unrewritten behavior.
+    /// </remarks>
+    internal static Func<string, bool>? CreateServedArchiveMemberPredicate(AppSurfaceDocsPublishedTreeMount mount)
+    {
+        ArgumentNullException.ThrowIfNull(mount);
+        if (mount.ArchiveVerificationState != AppSurfaceDocsReleaseArchiveVerificationState.AvailableVerified
+            || mount.VerifiedReleaseArchive is not { } archive)
+        {
+            return null;
+        }
+
+        return member => archive.TryGetFile(member, out _) && IsDirectFileServeable(member, archive);
+    }
+
+    /// <summary>
+    /// Returns whether a tree-relative path is one the handler serves as a file directly: a handler-serveable file, or
+    /// a stylesheet the verified archive lists.
+    /// </summary>
+    /// <param name="relativeFilePath">The tree-relative path, without a leading slash.</param>
+    /// <param name="verifiedArchive">The mount's verified archive, or <see langword="null" /> when it has none.</param>
+    /// <returns><see langword="true" /> when a request for the path resolves to that file.</returns>
+    /// <remarks>
+    /// Request resolution and the legacy link rebase both use this rule, so a rebased link never points at a mounted
+    /// path that returns 404.
+    /// </remarks>
+    private static bool IsDirectFileServeable(string relativeFilePath, AppSurfaceDocsVerifiedReleaseArchive? verifiedArchive)
+    {
+        return !HasHiddenPathSegment(relativeFilePath)
+               && (IsHandlerServeableFilePath(relativeFilePath, allowSvg: true)
+                   || (Path.GetExtension(relativeFilePath).Equals(".css", StringComparison.OrdinalIgnoreCase)
+                       && verifiedArchive?.TryGetFile(relativeFilePath, out _) == true));
+    }
+
     internal static bool IsHandlerServeableFilePath(string path, bool allowSvg)
     {
         if (string.IsNullOrWhiteSpace(path) || HasHiddenPathSegment(path))
@@ -540,7 +591,8 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
             || string.Equals(path, "outline-client.js", StringComparison.OrdinalIgnoreCase)
             || string.Equals(path, "rich-authoring-client.js", StringComparison.OrdinalIgnoreCase)
             || string.Equals(path, "minisearch.min.js", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(path, "search-index.json", StringComparison.OrdinalIgnoreCase))
+            || string.Equals(path, "search-index.json", StringComparison.OrdinalIgnoreCase)
+            || DocFenceArchiveModule.IsModulePath(path))
         {
             return true;
         }
@@ -726,13 +778,30 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
                 mount.CanonicalRootPath,
                 publicOrigin,
                 mount.FrozenRouteManifest?.UsesVerifiedSnapshot == true
-                && mount.FrozenRouteManifest.GetManifest(_logger).HtmlUsesExportRootUrls);
+                && mount.FrozenRouteManifest.GetManifest(_logger).HtmlUsesExportRootUrls,
+                CreateServedArchiveMemberPredicate(mount),
+                _brandHomeHref);
             if (_conceptSwitching is not null)
             {
                 rewrittenHtml = _conceptSwitching.RewriteGuide(
                     httpContext, mount, relativeFilePath, rewrittenHtml, _logger);
             }
-            SetSuccessHeaders(httpContext, contentType, fileInfo, relativeFilePath, rewrittenHtml);
+            var document = new HtmlParser().ParseDocument(rewrittenHtml);
+            IReadOnlyCollection<string> viewerScripts = [];
+            if (mount.VerifiedReleaseArchive is { } archive && archive.FrozenRouteManifest.HtmlUsesExportRootUrls)
+            {
+                var mountPath = httpContext.Request.PathBase.Add(new PathString(mount.MountRootPath)).Value!;
+                viewerScripts = DocFenceArchiveModuleBinder.Bind(
+                    document,
+                    mountPath,
+                    member => archive.TryGetFile(member, out var file) ? file.Sha256 : null);
+                if (viewerScripts.Count > 0)
+                {
+                    rewrittenHtml = document.ToHtml();
+                }
+            }
+
+            SetSuccessHeaders(httpContext, contentType, fileInfo, relativeFilePath, document, viewerScripts);
             await WriteUtf8TextAsync(httpContext, rewrittenHtml, contentType);
             return;
         }
@@ -867,7 +936,8 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         string contentType,
         IFileInfo fileInfo,
         string relativeFilePath,
-        string? html = null)
+        IDocument? document = null,
+        IReadOnlyCollection<string>? viewerScripts = null)
     {
         httpContext.Response.StatusCode = StatusCodes.Status200OK;
         httpContext.Response.ContentType = contentType;
@@ -880,9 +950,9 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
 
         if (ShouldRewriteHtml(relativeFilePath))
         {
-            ArgumentNullException.ThrowIfNull(html);
+            ArgumentNullException.ThrowIfNull(document);
             httpContext.Response.Headers["Content-Security-Policy"] = BuildHtmlContentSecurityPolicy(
-                html, AppSurfaceDocsConceptSwitching.IsRuntimeAuthorized(httpContext));
+                document, AppSurfaceDocsConceptSwitching.IsRuntimeAuthorized(httpContext), viewerScripts ?? []);
         }
         else if (IsSvgPath(relativeFilePath))
         {
@@ -890,9 +960,11 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         }
     }
 
-    private static string BuildHtmlContentSecurityPolicy(string html, bool authorizeSwitchRuntime)
+    private static string BuildHtmlContentSecurityPolicy(
+        IDocument document,
+        bool authorizeSwitchRuntime,
+        IReadOnlyCollection<string> viewerScripts)
     {
-        var document = new HtmlParser().ParseDocument(html);
         var switchEnabled = authorizeSwitchRuntime && document.QuerySelectorAll("script[data-docs-switch-runtime]").Any(script =>
             string.Equals(script.GetAttribute("integrity"), DocConceptSwitchRuntime.RuntimeSubresourceIntegrity, StringComparison.Ordinal)
             && script.HasAttribute("defer")
@@ -903,43 +975,33 @@ internal sealed class AppSurfaceDocsPublishedTreeHandler
         var bootstrapEnabled = document
             .QuerySelectorAll("script[data-as-theme-preference-bootstrap]")
             .Any(script => string.Equals(
-                ToCspSha256(script.TextContent),
+                DocArchivedCspHashes.Hash(script.TextContent),
                 AppSurfaceThemePreferenceCsp.ScriptHash,
                 StringComparison.Ordinal));
-        if (!bootstrapEnabled && !switchEnabled)
+        if (!bootstrapEnabled && !switchEnabled && viewerScripts.Count == 0)
         {
             // Existing published trees may carry host-authored inline styles outside the Docs/theme markers. Preserve
             // their established CSP until a preference bootstrap opts the document into the strict, hash-complete path.
             return LegacyHtmlContentSecurityPolicy;
         }
 
-        var styleHashes = document
-            .QuerySelectorAll("style")
-            .Select(style => ToCspSha256(style.TextContent))
-            .Concat(
-                document.QuerySelectorAll("[style]")
-                    .Select(element => ToCspSha256(element.GetAttribute("style")!)))
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
+        var styleHashes = DocArchivedCspHashes.CollectInlineStyles(document);
 
-        var builder = new StringBuilder("sandbox allow-same-origin allow-scripts; default-src 'self'; script-src");
-        if (bootstrapEnabled) builder.Append(" '").Append(AppSurfaceThemePreferenceCsp.ScriptHash).Append('\'');
-        if (switchEnabled) builder.Append(" '").Append(DocConceptSwitchRuntime.RuntimeCspHashSource).Append('\'');
-        builder.Append("; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'self'");
-        if (styleHashes.Length > 0)
+        var builder = new StringBuilder("sandbox allow-same-origin allow-scripts; ")
+            .Append(DocArchivedCspHashes.DefaultAndScriptDirectives);
+        if (bootstrapEnabled) builder.Append(' ').Append(DocArchivedCspHashes.QuoteSource(AppSurfaceThemePreferenceCsp.ScriptHash));
+        if (switchEnabled) builder.Append(' ').Append(DocArchivedCspHashes.QuoteSource(DocConceptSwitchRuntime.RuntimeCspHashSource));
+        foreach (var viewerScript in viewerScripts)
         {
-            builder.Append(" 'unsafe-hashes'");
-            foreach (var styleHash in styleHashes)
-            {
-                builder.Append(" '").Append(styleHash).Append('\'');
-            }
+            builder.Append(' ').Append(DocArchivedCspHashes.QuoteSource(viewerScript));
         }
+        builder.Append(DocArchivedCspHashes.CommonRestrictions)
+            .Append(DocArchivedCspHashes.ImageAndFontDirectives)
+            .Append("; ")
+            .Append(DocArchivedCspHashes.FormatStyleDirective(styleHashes));
 
         return builder.ToString();
     }
-
-    private static string ToCspSha256(string source) =>
-        "sha256-" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(source)));
 
     private async Task<RewrittenFileReadResult> ReadRewrittenFileAsync(
         HttpContext httpContext,
@@ -1216,6 +1278,40 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
         @"window\.__appSurfaceDocsConfig\s*=\s*(\{.*?\})\s*;",
         RegexOptions.Singleline | RegexOptions.Compiled);
 
+    /// <summary>The CDN-export artifact a legacy tree links to for its docs home, equivalent to <c>/docs</c>.</summary>
+    private const string LegacyDocsEntryArtifactPath = "/docs.html";
+
+    private static readonly Regex LegacyRootReferenceRegex = new(
+        @"\b(?:href|src|srcset)\s*=\s*[""']?/(?!/)(?<path>[^""'\s>?#,]+)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    /// <summary>Matches quoted <c>srcset</c> values so the pre-scan can inspect every candidate, not only the first.</summary>
+    private static readonly Regex SrcSetAttributeRegex = new(
+        @"\bsrcset\s*=\s*(?<quote>[""'])(?<value>.*?)\k<quote>",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
+
+    /// <summary>The class token the docs layout puts on every brand (logo and wordmark) link.</summary>
+    private const string DocsBrandClassToken = "docs-brand";
+
+    /// <summary>The mount-specific values every URL attribute rewrite in one document needs.</summary>
+    /// <param name="MountRootPath">The request-path root where the tree is being served.</param>
+    /// <param name="PreviewRootPath">The live preview docs root that stays untouched.</param>
+    /// <param name="RouteRootPath">The route-family root that owns archive and exact-version routes.</param>
+    /// <param name="RequestPathBase">The current host path base.</param>
+    /// <param name="CanonicalRootPath">The app-relative route root canonical metadata prefers.</param>
+    /// <param name="PublicOrigin">The normalized public origin, or <see langword="null" />.</param>
+    /// <param name="HtmlUsesExportRootUrls">Whether verified metadata declares export-root URLs.</param>
+    /// <param name="LegacyRootMember">The served-member predicate for legacy trees, or <see langword="null" />.</param>
+    private readonly record struct DocumentUrlRewrite(
+        string MountRootPath,
+        string PreviewRootPath,
+        string RouteRootPath,
+        string? RequestPathBase,
+        string CanonicalRootPath,
+        string? PublicOrigin,
+        bool HtmlUsesExportRootUrls,
+        Func<string, bool>? LegacyRootMember);
+
     /// <summary>
     /// Rewrites stable-root HTML so docs-local links, assets, and client config point at the supplied mount root.
     /// </summary>
@@ -1242,7 +1338,29 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
     /// manifests instead project local HTML attributes and generated redirect refresh URLs from the complete export
     /// root beneath the mount, even at stable <c>/docs</c>. Absolute external URLs and explicitly ignored authoring
     /// anchors stay unchanged. This flag must come from the verified frozen snapshot, not request data or live metadata.
+    /// <para>
+    /// Legacy trees without <c>htmlUrlBase</c> were exported with the docs root at <c>/docs</c> beside shared root
+    /// files, so they also reference <c>/docs.html</c> (the CDN form of <c>/docs</c>) and root members such as
+    /// <c>/css/site.gen.css?v=...</c>. When <paramref name="isServedArchiveMember" /> is supplied, <c>/docs.html</c>
+    /// maps to the mount root and a root-relative path outside <c>/docs</c> maps beneath the mount only when the
+    /// predicate confirms the handler serves that verified member from this tree. Other root paths, such as host-owned
+    /// <c>/_content/...</c> scripts, stay unchanged. Without the rebase, a host that is not the standalone Docs app
+    /// returns <c>404</c> for the frozen stylesheet, and a static export of the host fails with <c>RWEXPORT003</c> and
+    /// <c>RWEXPORT004</c>. A default <c>/docs</c> mount stays byte-preserving unless such a reference is present.
+    /// </para>
     /// </remarks>
+    /// <param name="isServedArchiveMember">
+    /// Optional predicate over a tree-relative path (no leading slash, query, or fragment) that returns
+    /// <see langword="true" /> only for verified archive members the handler serves for this mount. Supply it only for
+    /// verified legacy trees; it is ignored when <paramref name="htmlUsesExportRootUrls" /> is <see langword="true" />.
+    /// </param>
+    /// <param name="brandHomeHref">
+    /// The host's configured <c>AppSurfaceDocs:Identity:HomeHref</c>, as an app-root path such as <c>/</c> or an
+    /// application-relative path such as <c>~/</c>, or <see langword="null" /> to leave brand links alone. When set,
+    /// every <c>a.docs-brand</c> link points at it, prefixed with <paramref name="requestPathBase" />. A published tree
+    /// froze the brand link of the site that exported it, normally that release's docs home; without this, a host with
+    /// its own home page would have no way back to it from released docs. Applies to every archive format.
+    /// </param>
     internal static string RewriteHtml(
         string html,
         string mountRootPath,
@@ -1251,7 +1369,9 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
         string? requestPathBase = null,
         string? canonicalRootPath = null,
         string? publicOrigin = null,
-        bool htmlUsesExportRootUrls = false)
+        bool htmlUsesExportRootUrls = false,
+        Func<string, bool>? isServedArchiveMember = null,
+        string? brandHomeHref = null)
     {
         ArgumentNullException.ThrowIfNull(html);
         ArgumentException.ThrowIfNullOrWhiteSpace(mountRootPath);
@@ -1266,11 +1386,25 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
             || !string.Equals(canonicalRootPath, mountRootPath, StringComparison.OrdinalIgnoreCase)
             || HasNonEmptyPathBase(requestPathBase)
             || normalizedPublicOrigin is not null;
+        var legacyRootMember = htmlUsesExportRootUrls ? null : isServedArchiveMember;
+        var brandHomeUrl = ResolveBrandHomeUrlOrNull(brandHomeHref, requestPathBase);
+        requiresMountRewrite = requiresMountRewrite
+            || ReferencesLegacyRootMember(html, legacyRootMember)
+            || (brandHomeUrl is not null && html.Contains(DocsBrandClassToken, StringComparison.Ordinal));
         if (!requiresMountRewrite)
         {
             return RemoveThemeStyleNonces(html);
         }
 
+        var urlRewrite = new DocumentUrlRewrite(
+            mountRootPath,
+            previewRootPath,
+            routeRootPath,
+            requestPathBase,
+            canonicalRootPath,
+            normalizedPublicOrigin,
+            htmlUsesExportRootUrls,
+            legacyRootMember);
         var document = HtmlParser.ParseDocument(html);
         foreach (var style in document.QuerySelectorAll("style[data-as-theme-critical][nonce], style[data-docs-theme-critical][nonce]"))
         {
@@ -1284,30 +1418,12 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
 
         foreach (var element in document.QuerySelectorAll("[href]"))
         {
-            RewriteAttributeValue(
-                element,
-                "href",
-                mountRootPath,
-                previewRootPath,
-                routeRootPath,
-                requestPathBase,
-                canonicalRootPath,
-                normalizedPublicOrigin,
-                htmlUsesExportRootUrls);
+            RewriteAttributeValue(element, "href", urlRewrite);
         }
 
         foreach (var element in document.QuerySelectorAll("[src]"))
         {
-            RewriteAttributeValue(
-                element,
-                "src",
-                mountRootPath,
-                previewRootPath,
-                routeRootPath,
-                requestPathBase,
-                canonicalRootPath,
-                normalizedPublicOrigin,
-                htmlUsesExportRootUrls);
+            RewriteAttributeValue(element, "src", urlRewrite);
         }
 
         foreach (var element in document.QuerySelectorAll("[srcset]"))
@@ -1318,10 +1434,18 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
                 continue;
             }
 
-            var rewrittenValue = RewriteSrcSetValue(value, mountRootPath, previewRootPath, routeRootPath, requestPathBase, htmlUsesExportRootUrls);
+            var rewrittenValue = RewriteSrcSetValue(value, urlRewrite);
             if (!string.Equals(value, rewrittenValue, StringComparison.Ordinal))
             {
                 element.SetAttribute("srcset", rewrittenValue);
+            }
+        }
+
+        if (brandHomeUrl is not null)
+        {
+            foreach (var brandLink in document.QuerySelectorAll($"a.{DocsBrandClassToken}[href]"))
+            {
+                brandLink.SetAttribute("href", brandHomeUrl);
             }
         }
 
@@ -1335,27 +1459,27 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
                 }
 
                 var content = refresh.GetAttribute("content");
-                var separator = content?.IndexOf(';', StringComparison.Ordinal) ?? -1;
+                if (string.IsNullOrEmpty(content))
+                {
+                    continue;
+                }
+
+                var separator = content.IndexOf(';', StringComparison.Ordinal);
                 if (separator < 0)
                 {
                     continue;
                 }
 
-                var target = content![(separator + 1)..].Trim();
+                var target = content[(separator + 1)..].Trim();
                 if (!target.StartsWith("url=", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
 
-                var url = target[4..].Trim();
-                var quote = url.Length >= 2 && url[0] is '\'' or '"' && url[^1] == url[0] ? url[0].ToString() : string.Empty;
-                if (quote.Length > 0)
-                {
-                    url = url[1..^1];
-                }
-
-                refresh.SetAttribute("content", content[..(separator + 1)] + "url="
-                    + quote + RewriteExportRootUrl(url, mountRootPath, requestPathBase) + quote);
+                var url = DocHtmlRefreshUrl.Rewrite(
+                    target[4..],
+                    value => RewriteExportRootUrl(value, mountRootPath, requestPathBase));
+                refresh.SetAttribute("content", content[..(separator + 1)] + "url=" + url);
             }
         }
 
@@ -1555,13 +1679,7 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
     private static void RewriteAttributeValue(
         AngleSharp.Dom.IElement element,
         string attributeName,
-        string mountRootPath,
-        string previewRootPath,
-        string routeRootPath,
-        string? requestPathBase,
-        string canonicalRootPath,
-        string? publicOrigin,
-        bool htmlUsesExportRootUrls)
+        DocumentUrlRewrite rewrite)
     {
         var value = element.GetAttribute(attributeName);
         if (string.IsNullOrWhiteSpace(value))
@@ -1569,16 +1687,21 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
             return;
         }
 
-        if (htmlUsesExportRootUrls && attributeName == "href" && element.HasAttribute("data-rw-export-ignore"))
+        if (rewrite.HtmlUsesExportRootUrls && attributeName == "href" && element.HasAttribute("data-rw-export-ignore"))
         {
             return;
         }
 
         var rewrittenValue = IsCanonicalLink(element)
-            ? RewriteCanonicalHref(value, canonicalRootPath, previewRootPath, routeRootPath, requestPathBase, publicOrigin, htmlUsesExportRootUrls)
-            : htmlUsesExportRootUrls
-                ? RewriteExportRootUrl(value, mountRootPath, requestPathBase)
-                : RewriteMountedDocsUrl(value, mountRootPath, previewRootPath, routeRootPath, requestPathBase);
+            ? RewriteCanonicalHref(
+                value,
+                rewrite.CanonicalRootPath,
+                rewrite.PreviewRootPath,
+                rewrite.RouteRootPath,
+                rewrite.RequestPathBase,
+                rewrite.PublicOrigin,
+                rewrite.HtmlUsesExportRootUrls)
+            : RewriteDocumentUrl(value, rewrite);
         if (!string.Equals(value, rewrittenValue, StringComparison.Ordinal))
         {
             element.SetAttribute(attributeName, rewrittenValue);
@@ -1757,13 +1880,7 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
         return suffixIndex >= 0 ? url[suffixIndex..] : string.Empty;
     }
 
-    private static string RewriteSrcSetValue(
-        string srcSetValue,
-        string mountRootPath,
-        string previewRootPath,
-        string routeRootPath,
-        string? requestPathBase,
-        bool htmlUsesExportRootUrls = false)
+    private static string RewriteSrcSetValue(string srcSetValue, DocumentUrlRewrite rewrite)
     {
         var rewrittenEntries = srcSetValue
             .Split(',', StringSplitOptions.TrimEntries)
@@ -1776,21 +1893,41 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
                     }
 
                     var separatorIndex = entry.IndexOf(' ');
-                    if (separatorIndex < 0)
-                    {
-                        return htmlUsesExportRootUrls
-                            ? RewriteExportRootUrl(entry, mountRootPath, requestPathBase)
-                            : RewriteMountedDocsUrl(entry, mountRootPath, previewRootPath, routeRootPath, requestPathBase);
-                    }
-
-                    var url = entry[..separatorIndex];
-                    var descriptor = entry[separatorIndex..];
-                    return (htmlUsesExportRootUrls
-                        ? RewriteExportRootUrl(url, mountRootPath, requestPathBase)
-                        : RewriteMountedDocsUrl(url, mountRootPath, previewRootPath, routeRootPath, requestPathBase)) + descriptor;
+                    return separatorIndex < 0
+                        ? RewriteDocumentUrl(entry, rewrite)
+                        : RewriteDocumentUrl(entry[..separatorIndex], rewrite) + entry[separatorIndex..];
                 });
 
         return string.Join(", ", rewrittenEntries);
+    }
+
+    /// <summary>Rewrites one non-canonical URL attribute value for the document's archive format.</summary>
+    private static string RewriteDocumentUrl(string value, DocumentUrlRewrite rewrite)
+    {
+        return rewrite.HtmlUsesExportRootUrls
+            ? RewriteExportRootUrl(value, rewrite.MountRootPath, rewrite.RequestPathBase)
+            : RewriteMountedDocsUrl(
+                value,
+                rewrite.MountRootPath,
+                rewrite.PreviewRootPath,
+                rewrite.RouteRootPath,
+                rewrite.RequestPathBase,
+                rewrite.LegacyRootMember);
+    }
+
+    /// <summary>
+    /// Resolves the configured brand home link to the URL brand links should carry, or <see langword="null" /> when no
+    /// home link is configured.
+    /// </summary>
+    private static string? ResolveBrandHomeUrlOrNull(string? brandHomeHref, string? requestPathBase)
+    {
+        if (string.IsNullOrWhiteSpace(brandHomeHref))
+        {
+            return null;
+        }
+
+        var homePath = brandHomeHref.Trim();
+        return PrefixPathBase(homePath.StartsWith("~/", StringComparison.Ordinal) ? homePath[1..] : homePath, requestPathBase);
     }
 
     private static string RewriteExportRootUrl(string value, string mountRootPath, string? requestPathBase)
@@ -1808,7 +1945,8 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
         string mountRootPath,
         string previewRootPath,
         string routeRootPath,
-        string? requestPathBase)
+        string? requestPathBase,
+        Func<string, bool>? legacyRootMember = null)
     {
         if (!value.StartsWith("/", StringComparison.Ordinal))
         {
@@ -1834,7 +1972,8 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
         var suffixIndex = value.IndexOfAny(['?', '#']);
         var path = suffixIndex >= 0 ? value[..suffixIndex] : value;
         var suffix = suffixIndex >= 0 ? value[suffixIndex..] : string.Empty;
-        var rewrittenRelativePath = RewriteMountedDocsPath(path, mountRootPath, previewRootPath, routeRootPath, requestPathBase);
+        var rewrittenRelativePath = RewriteMountedDocsPath(path, mountRootPath, previewRootPath, routeRootPath, requestPathBase)
+                                    ?? RewriteLegacyRootMemberPath(path, mountRootPath, requestPathBase, legacyRootMember);
         return rewrittenRelativePath is null ? value : rewrittenRelativePath + suffix;
     }
 
@@ -1880,6 +2019,87 @@ internal static class AppSurfaceDocsPublishedTreeContentRewriter
         return PrefixPathBase(
             DocsUrlBuilder.JoinPath(mountRootPath, path[DocsUrlBuilder.DocsEntryPath.Length..]),
             requestPathBase);
+    }
+
+    /// <summary>
+    /// Maps a legacy tree's root-relative reference outside <c>/docs</c> beneath the mount when the tree serves it. The
+    /// pre-scan in <see cref="ReferencesLegacyRootMember" /> calls this too, so both make the same decision.
+    /// </summary>
+    /// <param name="path">
+    /// A path that starts with <c>/</c>, without query or fragment. Protocol-relative <c>//host/...</c> values are
+    /// left alone; callers have already handled relative and absolute URLs.
+    /// </param>
+    /// <param name="mountRootPath">The request-path root where the tree is being served.</param>
+    /// <param name="requestPathBase">The current host path base.</param>
+    /// <param name="legacyRootMember">The served-member predicate, or <see langword="null" /> to leave the path alone.</param>
+    /// <returns>The mounted path, or <see langword="null" /> when the reference is not a served member of this tree.</returns>
+    private static string? RewriteLegacyRootMemberPath(
+        string path,
+        string mountRootPath,
+        string? requestPathBase,
+        Func<string, bool>? legacyRootMember)
+    {
+        if (legacyRootMember is null || path.StartsWith("//", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (string.Equals(path, LegacyDocsEntryArtifactPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return PrefixPathBase(mountRootPath, requestPathBase);
+        }
+
+        if (path.StartsWith(DocsUrlBuilder.DocsEntryPath + "/", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var member = path.TrimStart('/');
+        return member.Length > 0 && legacyRootMember(member)
+            ? PrefixPathBase(DocsUrlBuilder.JoinPath(mountRootPath, member), requestPathBase)
+            : null;
+    }
+
+    /// <summary>
+    /// Returns whether legacy HTML names <c>/docs.html</c> or a served root member that the mount rewrite must rebase.
+    /// </summary>
+    /// <remarks>
+    /// This is a conservative pre-scan so a default <c>/docs</c> mount stays byte-preserving when nothing needs to move.
+    /// A false positive only costs a parse; the attribute rewrite itself re-checks every reference.
+    /// </remarks>
+    private static bool ReferencesLegacyRootMember(string html, Func<string, bool>? legacyRootMember)
+    {
+        if (legacyRootMember is null)
+        {
+            return false;
+        }
+
+        var attributePaths = LegacyRootReferenceRegex.Matches(html)
+            .Select(static match => "/" + match.Groups["path"].Value);
+        var srcSetCandidatePaths = SrcSetAttributeRegex.Matches(html)
+            .SelectMany(static match => match.Groups["value"].Value.Split(',', StringSplitOptions.TrimEntries))
+            .Select(GetSrcSetCandidateRootPathOrNull)
+            .OfType<string>();
+
+        return attributePaths.Concat(srcSetCandidatePaths).Any(path =>
+            RewriteLegacyRootMemberPath(path, DocsUrlBuilder.DocsEntryPath, requestPathBase: null, legacyRootMember) is not null);
+    }
+
+    /// <summary>
+    /// Returns the root-relative path of one <c>srcset</c> candidate without its descriptor, query, or fragment, or
+    /// <see langword="null" /> when the candidate is empty, relative, protocol-relative, or absolute.
+    /// </summary>
+    private static string? GetSrcSetCandidateRootPathOrNull(string candidate)
+    {
+        var separatorIndex = candidate.IndexOfAny([' ', '\t', '\r', '\n']);
+        var url = separatorIndex < 0 ? candidate : candidate[..separatorIndex];
+        if (!url.StartsWith('/') || url.StartsWith("//", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var suffixIndex = url.IndexOfAny(['?', '#']);
+        return suffixIndex < 0 ? url : url[..suffixIndex];
     }
 
     private static string PrefixPathBase(string path, string? requestPathBase)

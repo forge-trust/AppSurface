@@ -241,8 +241,7 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
                 {
                     const string html = "<p>xx</p>";
                     const string filePath = "index.html";
-                    var provider = new TestFileProvider((filePath, new TestFileInfo(filePath,
-                        Encoding.UTF8.GetByteCount(html), () => new MemoryStream(Encoding.UTF8.GetBytes(html)))));
+                    var provider = new TestFileProvider((filePath, CreateTextFile(filePath, html)));
                     handler = CreateHandler(
                         [CreateVerifiedAliasTestMount("/docs/a/stable", "stable", filePath, html, provider)],
                         maxRewrittenFileSizeBytes: 8);
@@ -495,6 +494,104 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
         Assert.Contains("<p>canonical</p>", body, StringComparison.Ordinal);
     }
 
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TryHandleAsync_ShouldBindFenceModuleToTheVerifiedMount(bool includeModule)
+    {
+        const string module = "export const archive = '1.2.3';";
+        const string mount = "/docs/v/1.2.3";
+        const string source = "/docs/_fence-assets/likec4/viewer.js";
+        const string css = ".guide { color: red; }";
+        var tree = CreatePublishedTree("fence-archive-csp");
+        var file = TestPathUtils.PathUnder(tree, "guide.html");
+        await File.WriteAllTextAsync(file,
+            $"""
+            <!DOCTYPE html><html><head>
+            <SCRIPT DATA-APPSURFACEDOCS-FENCE-ASSET=viewer TYPE=module SRC="{source}" DATA-APPSURFACEDOCS-FENCE-PROVIDER=likec4></SCRIPT>
+            <script type="module" src="/docs/_fence-assets/likec4/unlisted.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="unlisted"></script>
+            <style>{css}</style>
+            </head><body><h1 class="guide" style="color: red">Guide</h1></body></html>
+            """);
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(tree, ".appsurface-docs-route-manifest.json"),
+            """
+            {"schema":"appsurface-docs-route-manifest-v1","htmlUrlBase":"export-root","entries":[
+              {"sourcePath":"Guide.md","canonicalRoutePath":"guide","canonicalArtifactPath":"guide.html","recoveryAliases":[],"declaredAliases":[]}
+            ]}
+            """);
+        var moduleFile = TestPathUtils.PathUnder(tree, "docs", "_fence-assets", "likec4", "viewer.js");
+        if (includeModule)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(moduleFile)!);
+            await File.WriteAllTextAsync(moduleFile, module);
+        }
+
+        var handler = CreateHandler([CreateVerifiedMount(tree, mount)]);
+        var request = CreateContext(HttpMethods.Get, mount + "/guide.html");
+        request.Request.PathBase = "/product";
+
+        Assert.True(await handler.TryHandleAsync(request));
+
+        var body = ReadBody(request);
+        var csp = request.Response.Headers.ContentSecurityPolicy.ToString();
+        Assert.Contains("/product" + mount + source, body, StringComparison.Ordinal);
+        Assert.Contains("connect-src 'none'", csp, StringComparison.Ordinal);
+        if (includeModule)
+        {
+            var integrity = ToCspSha256(module);
+            Assert.Contains($"integrity=\"{integrity}\"", body, StringComparison.Ordinal);
+            Assert.Contains($"script-src '{integrity}'", csp, StringComparison.Ordinal);
+            Assert.Contains(ToCspSha256(".guide { color: red; }"), csp, StringComparison.Ordinal);
+            Assert.Contains(ToCspSha256("color: red"), csp, StringComparison.Ordinal);
+            Assert.DoesNotContain("unsafe-inline", csp, StringComparison.Ordinal);
+            var assetRequest = CreateContext(HttpMethods.Get, mount + source);
+            assetRequest.Request.PathBase = "/product";
+            Assert.True(await handler.TryHandleAsync(assetRequest));
+            Assert.Equal(module, ReadBody(assetRequest));
+
+            await File.WriteAllTextAsync(moduleFile, module.Replace("1.2.3", "9.9.9", StringComparison.Ordinal));
+            var tamperedRequest = CreateContext(HttpMethods.Get, mount + source);
+            Assert.False(await handler.TryHandleAsync(tamperedRequest));
+
+            await File.WriteAllTextAsync(file, "<html>tampered</html>");
+            var tamperedHtmlRequest = CreateContext(HttpMethods.Get, mount + "/guide.html");
+            Assert.True(await handler.TryHandleAsync(tamperedHtmlRequest));
+            Assert.Equal(StatusCodes.Status404NotFound, tamperedHtmlRequest.Response.StatusCode);
+            Assert.Empty(ReadBody(tamperedHtmlRequest));
+        }
+        else
+        {
+            Assert.Contains("script-src 'none'", csp, StringComparison.Ordinal);
+            Assert.DoesNotContain("integrity=", body, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task TryHandleAsync_ShouldKeepLegacyPolicyForFenceMarkersInAnOlderArchive()
+    {
+        var tree = CreatePublishedTree("legacy-fence-markers");
+        var file = TestPathUtils.PathUnder(tree, "guide.html");
+        await File.WriteAllTextAsync(file,
+            """
+            <!DOCTYPE html><html><head>
+            <script type="module" src="/docs/_fence-assets/likec4/viewer.js" data-appsurfacedocs-fence-provider="likec4" data-appsurfacedocs-fence-asset="viewer"></script>
+            </head><body>Guide</body></html>
+            """);
+        var moduleFile = TestPathUtils.PathUnder(tree, "docs", "_fence-assets", "likec4", "viewer.js");
+        Directory.CreateDirectory(Path.GetDirectoryName(moduleFile)!);
+        await File.WriteAllTextAsync(moduleFile, "export const archive = '1.2.3';");
+        var handler = CreateHandler([CreateVerifiedMount(tree, "/docs/v/1.2.3")]);
+        var request = CreateContext(HttpMethods.Get, "/docs/v/1.2.3/guide.html");
+
+        Assert.True(await handler.TryHandleAsync(request));
+
+        Assert.DoesNotContain("integrity=", ReadBody(request), StringComparison.Ordinal);
+        var csp = request.Response.Headers.ContentSecurityPolicy.ToString();
+        Assert.Contains("script-src 'none'", csp, StringComparison.Ordinal);
+        Assert.DoesNotContain("allow-scripts", csp, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task TryHandleAsync_ShouldKeepLegacyScriptPolicyForAnUnverifiedPreferenceBootstrap()
     {
@@ -551,8 +648,11 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
 
         var csp = request.Response.Headers["Content-Security-Policy"].ToString();
         Assert.Contains("sandbox allow-same-origin allow-scripts", csp, StringComparison.Ordinal);
-        Assert.Contains($"script-src '{AppSurfaceThemePreferenceCsp.ScriptHash}'", csp, StringComparison.Ordinal);
-        Assert.DoesNotContain("unsafe-hashes", csp, StringComparison.Ordinal);
+        Assert.Equal(
+            "sandbox allow-same-origin allow-scripts; default-src 'self'; script-src '"
+            + AppSurfaceThemePreferenceCsp.ScriptHash
+            + "'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'self'",
+            csp);
     }
 
     [Fact]
@@ -1226,10 +1326,7 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
     public async Task TryHandleAsync_ShouldAllowRewrittenFilesAtConfiguredLimit()
     {
         var html = "<p>1</p>";
-        var fileInfo = new TestFileInfo(
-            "at-limit.html",
-            length: Encoding.UTF8.GetByteCount(html),
-            streamFactory: () => new MemoryStream(Encoding.UTF8.GetBytes(html)));
+        var fileInfo = CreateTextFile("at-limit.html", html);
         var provider = new TestFileProvider(("at-limit.html", fileInfo));
         var handler = CreateHandler(
             [CreateVerifiedTestMount("/docs/v/1.2.3", provider, CreateArchiveFileFromText("at-limit.html", html))],
@@ -1248,8 +1345,7 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
         // Regression: issue183 QA found root-export stylesheet URLs were denied after mounted rewriting.
         const string path = "css/site.gen.css";
         const string css = "body { color: navy; }";
-        var file = new TestFileInfo(path, Encoding.UTF8.GetByteCount(css),
-            () => new MemoryStream(Encoding.UTF8.GetBytes(css)));
+        var file = CreateTextFile(path, css);
         var provider = new TestFileProvider((path, file));
         var handler = CreateHandler([CreateVerifiedTestMount("/docs/v/1.2.3", provider, CreateArchiveFileFromText(path, css))]);
         var request = CreateContext(HttpMethods.Get, "/docs/v/1.2.3/" + path);
@@ -1265,12 +1361,107 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task TryHandleAsync_ShouldRebaseLegacyRootStylesheetToServedFrozenMember()
+    {
+        // Regression: legacy archives linked /css/site.gen.css and /docs.html, which a non-standalone host 404s.
+        const string html = "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"/css/site.gen.css?v=frozen\" />"
+                            + "<script src=\"/_content/ForgeTrust.RazorWire/razorwire/razorwire.js\"></script></head>"
+                            + "<body><a href=\"/docs.html\">Docs</a></body></html>";
+        const string css = "body { color: navy; }";
+        var provider = new TestFileProvider(
+            ("guide.html", CreateTextFile("guide.html", html)),
+            ("css/site.gen.css", CreateTextFile("css/site.gen.css", css)));
+        var handler = CreateHandler(
+        [
+            CreateVerifiedTestMount(
+                "/docs/v/1.2.3",
+                provider,
+                CreateArchiveFileFromText("guide.html", html),
+                CreateArchiveFileFromText("css/site.gen.css", css))
+        ]);
+
+        var page = CreateContext(HttpMethods.Get, "/docs/v/1.2.3/guide.html");
+        Assert.True(await handler.TryHandleAsync(page));
+        var body = ReadBody(page);
+        Assert.Contains("href=\"/docs/v/1.2.3/css/site.gen.css?v=frozen\"", body);
+        Assert.Contains("href=\"/docs/v/1.2.3\"", body);
+        Assert.Contains("src=\"/_content/ForgeTrust.RazorWire/razorwire/razorwire.js\"", body);
+
+        var stylesheet = CreateContext(HttpMethods.Get, "/docs/v/1.2.3/css/site.gen.css");
+        Assert.True(await handler.TryHandleAsync(stylesheet));
+        Assert.Equal(css, ReadBody(stylesheet));
+    }
+
+    [Theory]
+    [InlineData(null, "/docs/v/1.2.3")]
+    [InlineData("/", "/")]
+    [InlineData("  ~/  ", "/")]
+    public async Task TryHandleAsync_ShouldPointMountedBrandLinkAtConfiguredHostHome(string? brandHomeHref, string expectedHref)
+    {
+        // Regression: a host with its own home page had no way back to it from released docs pages.
+        const string html = "<!DOCTYPE html><html><body><a href=\"/docs.html\" class=\"docs-brand\">AppSurface</a>"
+                            + "<a href=\"/docs/guide.html\">Guide</a></body></html>";
+        var provider = new TestFileProvider(
+            ("guide.html", CreateTextFile("guide.html", html)));
+        var handler = CreateHandler(
+            [CreateVerifiedTestMount("/docs/v/1.2.3", provider, CreateArchiveFileFromText("guide.html", html))],
+            brandHomeHref: brandHomeHref);
+        var request = CreateContext(HttpMethods.Get, "/docs/v/1.2.3/guide.html");
+
+        Assert.True(await handler.TryHandleAsync(request));
+        var body = ReadBody(request);
+        Assert.Contains($"<a href=\"{expectedHref}\" class=\"docs-brand\">", body);
+        Assert.Contains("href=\"/docs/v/1.2.3/guide.html\"", body);
+    }
+
+    [Fact]
+    public void CreateServedArchiveMemberPredicate_ShouldMatchOnlyVerifiedServeableMembers()
+    {
+        var provider = new TestFileProvider();
+        var mount = CreateVerifiedTestMount(
+            "/docs/v/1.2.3",
+            provider,
+            CreateArchiveFileFromText("css/site.gen.css", "a{}"),
+            CreateArchiveFileFromText("branding/icon.svg", "<svg/>"),
+            CreateArchiveFileFromText("_content/lib/app.js", "x"),
+            CreateArchiveFileFromText(".well-known/hidden.png", "x"));
+
+        var isServed = AppSurfaceDocsPublishedTreeHandler.CreateServedArchiveMemberPredicate(mount);
+
+        Assert.NotNull(isServed);
+        Assert.True(isServed("css/site.gen.css"));
+        Assert.True(isServed("branding/icon.svg"));
+        Assert.False(isServed("_content/lib/app.js"));
+        Assert.False(isServed(".well-known/hidden.png"));
+        Assert.False(isServed("css/missing.css"));
+    }
+
+    [Fact]
+    public async Task TryHandleAsync_ShouldNotServeUnlistedStylesheet_WhenMountHasNoVerifiedArchive()
+    {
+        // A stylesheet outside the handler's own asset list is served only when a verified archive lists it.
+        const string css = "body { color: navy; }";
+        var provider = new TestFileProvider(
+            ("css/site.gen.css", CreateTextFile("css/site.gen.css", css)));
+        var handler = CreateHandler([new AppSurfaceDocsPublishedTreeMount("/docs/v/1.2.3", provider)]);
+
+        Assert.False(await handler.TryHandleAsync(CreateContext(HttpMethods.Get, "/docs/v/1.2.3/css/site.gen.css")));
+    }
+
+    [Fact]
+    public void CreateServedArchiveMemberPredicate_ShouldReturnNull_WhenArchiveIsNotVerified()
+    {
+        var provider = new TestFileProvider();
+        var unverified = new AppSurfaceDocsPublishedTreeMount("/docs/v/1.2.3", provider);
+
+        Assert.Null(AppSurfaceDocsPublishedTreeHandler.CreateServedArchiveMemberPredicate(unverified));
+        Assert.Throws<ArgumentNullException>(() => AppSurfaceDocsPublishedTreeHandler.CreateServedArchiveMemberPredicate(null!));
+    }
+
+    [Fact]
     public async Task TryHandleAsync_ShouldNotApplyRewriteLimitToStaticAssets()
     {
-        var fileInfo = new TestFileInfo(
-            "search.css",
-            length: Encoding.UTF8.GetByteCount("body { color: #fff; }"),
-            streamFactory: () => new MemoryStream(Encoding.UTF8.GetBytes("body { color: #fff; }")));
+        var fileInfo = CreateTextFile("search.css", "body { color: #fff; }");
         var provider = new TestFileProvider(("search.css", fileInfo));
         var handler = CreateHandler(
             [CreateVerifiedTestMount("/docs/v/1.2.3", provider, CreateArchiveFileFromText("search.css", "body { color: #fff; }"))],
@@ -2088,7 +2279,8 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
         string routeRootPath = DocsUrlBuilder.DocsEntryPath,
         string? publicOrigin = null,
         long maxRewrittenFileSizeBytes = AppSurfaceDocsVersioningOptions.DefaultMaxRewrittenFileSizeBytes,
-        ILogger<AppSurfaceDocsPublishedTreeHandler>? logger = null)
+        ILogger<AppSurfaceDocsPublishedTreeHandler>? logger = null,
+        string? brandHomeHref = null)
     {
         return new AppSurfaceDocsPublishedTreeHandler(
             mounts,
@@ -2096,7 +2288,8 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
             routeRootPath,
             publicOrigin,
             maxRewrittenFileSizeBytes,
-            logger);
+            logger,
+            brandHomeHref: brandHomeHref);
     }
 
     private string CreatePublishedTree(string name)
@@ -2245,6 +2438,12 @@ public sealed class AppSurfaceDocsPublishedTreeHandlerTests : IDisposable
     private static AppSurfaceDocsReleaseArchiveFile CreateArchiveFile(string path, long length)
     {
         return new AppSurfaceDocsReleaseArchiveFile(path, length, null, new string('0', 64));
+    }
+
+    private static TestFileInfo CreateTextFile(string path, string content)
+    {
+        var bytes = Encoding.UTF8.GetBytes(content);
+        return new TestFileInfo(path, bytes.Length, () => new MemoryStream(bytes, writable: false));
     }
 
     private static AppSurfaceDocsReleaseArchiveFile CreateArchiveFileFromText(string path, string content)

@@ -1,3 +1,5 @@
+extern alias DogfoodAssembly;
+
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.Versioning;
@@ -9,12 +11,30 @@ using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using CommandException = ForgeTrust.AppSurface.Evidence.Coverage.CoverageExecutionException;
+using NativeCoverageProducerInventory = DogfoodAssembly::ForgeTrust.AppSurface.Coverage.NativeInventory.NativeCoverageProducerInventory;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
 public sealed partial class CoverageRunTests
 {
+    [Fact]
+    public void ProjectExecutionStatusContractMatchesNativeFailureSummaryAllowlist()
+    {
+        var timingStatuses = Enum.GetValues<CoverageRunProjectExecutionStatus>()
+            .Select(status => Assert.IsType<string>(JsonSerializer.SerializeToElement(status).GetString())).ToArray();
+        Assert.Equal(["pending", "running", "completed", "terminated", "skipped-after-terminal"], timingStatuses);
+
+        foreach (var includeKeycloak in new[] { false, true })
+        {
+            using var inventory = JsonDocument.Parse(NativeCoverageProducerInventory.SerializeWorkflowInventory(includeKeycloak));
+            Assert.Equal(timingStatuses, inventory.RootElement.GetProperty("projectExecutionStatuses")
+                .EnumerateArray().Select(value => Assert.IsType<string>(value.GetString())));
+            Assert.Equal(JsonSerializer.SerializeToElement(CoverageRunProjectExecutionStatus.Terminated).GetString(),
+                inventory.RootElement.GetProperty("terminatedProjectExecutionStatus").GetString());
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

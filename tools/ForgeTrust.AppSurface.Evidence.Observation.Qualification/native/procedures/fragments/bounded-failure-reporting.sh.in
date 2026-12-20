@@ -1,0 +1,14 @@
+try_bounded() { local n; n=$(left) || return 124; timeout --signal=KILL "$n" "$@"; }
+report_bounded_failure() {
+ local code=$1 tool=other stage=other
+ ((diagnostic_failure_reported==0)) || return 0
+ diagnostic_failure_reported=1
+ case "$diagnostic_stage" in
+  arguments|platform|source-input|tool-input|runtime-input|os-input|root-layout|tool-copy|runtime-copy|subject-copy|request-preparation|sealed-inputs@PYTHON_TRUST_STAGE@|n02|n01) stage=$diagnostic_stage ;;
+ esac
+ case "${2##*/}" in
+  uname|stat|sha256sum|jq|head|find|readelf|readlink|install|cp|chown|chmod|date|getent|systemctl|sleep|ps|grep|mv|bash|strace|setpriv|setsid|timeout|awk|sort|cmp|od|tr|cut|cat|wc) tool=${2##*/} ;;
+ esac
+ [[ $code =~ ^[0-9]+$ ]] && ((code>=1 && code<=255)) || code=1
+ printf 'FIXTURE_BOUNDED_FAILURE:%s:%s:%d\n' "$stage" "$tool" "$code" >&2 || :
+}

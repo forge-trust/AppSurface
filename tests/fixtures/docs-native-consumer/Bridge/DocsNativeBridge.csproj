@@ -6,4 +6,6 @@
   <ItemGroup>
     <PackageReference Include="ForgeTrust.AppSurface.Docs" Version="[$(AppSurfacePackageVersion)]" />
   </ItemGroup>
+  <Import Project="../../DocsPathPolicyReferences.targets"
+          Condition="'$(AppSurfacePackageVersion)' == '' and '$(CustomAfterMicrosoftCommonTargets)' == ''" />
 </Project>

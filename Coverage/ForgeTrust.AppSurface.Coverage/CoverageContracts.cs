@@ -73,11 +73,12 @@ public sealed record CoverageOperationLimits(long XmlBytes = 536870912, long Jso
     int TotalRecords = 2000000, int OperationSeconds = 300, int IdentitySeconds = 30);
 /// <summary>Complete explicit consumer policy. Operations validate and freeze collections before side effects.</summary>
 /// <remarks>
-/// Contract version 2 is the default and retains the existing positive patch-line behavior. Version 3 requires the
-/// closed <c>coverlet-collector-cobertura-v1</c> report profile. The profile describes admitted report semantics; it
-/// does not claim that the collector reported every executable source point. For a v3 aggregate-and-patch policy,
-/// <see cref="CoverageGatePolicy.DiffBase"/> must be a full lowercase commit ID matching the source repository's
-/// object format. The public positional constructor and its optional defaults are unchanged.
+/// Contract version 2 is the default and retains the existing positive patch-line behavior. Version 3 requires a profile
+/// from <see cref="CoverageFanInReportProfiles"/>. Choose <see cref="CoverageFanInReportProfiles.CoverletCobertura"/>
+/// for the original Coverlet record identities or <see cref="CoverageFanInReportProfiles.CoverletCoberturaAsync"/>
+/// for compiler-qualified async pairing. Profiles describe admitted report semantics and make no source-completeness claim.
+/// For a v3 aggregate-and-patch policy, <see cref="CoverageGatePolicy.DiffBase"/> must be a full lowercase commit ID
+/// matching the source repository's object format.
 /// </remarks>
 [JsonConverter(typeof(CoverageFanInPolicyJsonConverter))]
 public sealed record CoverageFanInPolicy(CoverageSourceIdentity Source, CoverageRunIdentity Run,
@@ -96,7 +97,7 @@ public sealed record CoverageFanInPolicy(CoverageSourceIdentity Source, Coverage
     public int ContractVersion { get; init; } = 2;
 
     /// <summary>Closed report-admission profile required by contract version 3; null for version 2.</summary>
-    /// <remarks>The initial supported value is <c>coverlet-collector-cobertura-v1</c>.</remarks>
+    /// <remarks>See <see cref="CoverageFanInReportProfiles"/> for the supported identifiers.</remarks>
     public string? ReportProfileId { get; init; }
 }
 
@@ -167,15 +168,31 @@ public sealed record CoverageCaptureRequest(CoverageFanInPolicy Policy, string R
     string OutputDirectory, string ProducerId, string? CoveragePath = null, string? TimingsPath = null,
     string? RawCoveragePath = null, string? ImportDirectory = null, string? OriginalSourceRoot = null,
     CoverageOutputMode OutputMode = CoverageOutputMode.Fresh,
-    IReadOnlyDictionary<string, string>? RawCoveragePaths = null);
+    IReadOnlyDictionary<string, string>? RawCoveragePaths = null)
+{
+    /// <summary>Absolute assembly paths whose adjacent PDBs are retained for async compiler-symbol matching.</summary>
+    /// <remarks>Supported only by the v3 <c>coverlet-collector-cobertura-async-v1</c> profile, with at most eight
+    /// assemblies. A primary capture requires at least one pair. Imported captures must carry pairs in their
+    /// already-hashed payload instead of supplying filesystem paths.</remarks>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? CompilerSymbolAssemblies { get; init; }
+}
 /// <summary>Collect the complete explicit inventory or declared native filter through the existing supervised engine.</summary>
 /// <remarks>Observed collection rebuilds before testing. <c>NoBuild</c> must be false.
+/// The indexed native capture inventory, including compiler-symbol pairs, must fit the publication limit before collection begins.
 /// Declared test projects must be regular tracked files in the pinned Git source, including pinned submodules.
 /// Ignored files are rejected except conventional <c>bin/</c> and <c>obj/</c> directories beside tracked .NET projects with no ancestor project directory.
 /// <c>NoRestore</c> may be true when trusted restore has already completed; this does not skip the rebuild.</remarks>
 public sealed record CoverageCollectRequest(CoverageFanInPolicy Policy, string RepositoryRoot,
     string OutputDirectory, string CollectionDirectory, string ProducerId, int DeadlineSeconds,
-    string? SolutionPath = null, int Parallelism = 1, bool NoRestore = false, bool NoBuild = false);
+    string? SolutionPath = null, int Parallelism = 1, bool NoRestore = false, bool NoBuild = false)
+{
+    /// <summary>Absolute assembly paths whose adjacent PDBs are read after successful test execution.</summary>
+    /// <remarks>Supported only by the v3 <c>coverlet-collector-cobertura-async-v1</c> profile, with at most eight
+    /// assemblies. A primary collection requires at least one pair.</remarks>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? CompilerSymbolAssemblies { get; init; }
+}
 /// <summary>Conservatively compose exactly one primary plus the policy's exact supplementary set.</summary>
 public sealed record CoverageComposeRequest(CoverageFanInPolicy Policy, string RepositoryRoot,
     string PrimaryCaptureDirectory, IReadOnlyList<string> SupplementaryCaptureDirectories, string OutputDirectory,

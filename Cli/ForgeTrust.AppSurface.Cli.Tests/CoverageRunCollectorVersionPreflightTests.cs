@@ -1,9 +1,9 @@
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CollectorPreflightTestData;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -75,7 +75,7 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
-        var projectPath = Path.Join(directory.Path, "Sample.Tests.csproj");
+        var projectPath = TestPathUtils.PathUnder(directory.Path, "Sample.Tests.csproj");
         var project = new CoverageRunProject("Sample.Tests.csproj", projectPath, "sample-tests", false);
         var resolution = new CoverageProjectResolution(null, directory.Path, [project], []);
         var runner = new CapabilityProcessRunner(request =>
@@ -120,7 +120,7 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         await using var supervisor = CreateSupervisor(console);
         var project = new CoverageRunProject(
             "Sample.Tests.csproj",
-            Path.Join(directory.Path, "Sample.Tests.csproj"),
+            TestPathUtils.PathUnder(directory.Path, "Sample.Tests.csproj"),
             "sample-tests",
             false);
         var resolution = new CoverageProjectResolution(null, directory.Path, [project], []);
@@ -145,10 +145,10 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
-        var projectPath = Path.Join(directory.Path, "Sample.Tests.csproj");
+        var projectPath = TestPathUtils.PathUnder(directory.Path, "Sample.Tests.csproj");
         var project = new CoverageRunProject("Sample.Tests.csproj", projectPath, "sample-tests", false);
         var resolution = new CoverageProjectResolution(null, directory.Path, [project], []);
-        var assetsPath = Path.Join(directory.Path, "obj", "project.assets.json");
+        var assetsPath = TestPathUtils.PathUnder(directory.Path, "obj", "project.assets.json");
         Directory.CreateDirectory(Path.GetDirectoryName(assetsPath)!);
         await File.WriteAllTextAsync(assetsPath, RestoredAssetsJson(projectPath,
             ("net8.0", "10.0.1"),
@@ -195,7 +195,7 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         await using var supervisor = CreateSupervisor(console);
         var project = new CoverageRunProject(
             "Sample.Tests.csproj",
-            Path.Join(directory.Path, "Sample.Tests.csproj"),
+            TestPathUtils.PathUnder(directory.Path, "Sample.Tests.csproj"),
             "sample-tests",
             false);
         var resolution = new CoverageProjectResolution(null, directory.Path, [project], []);
@@ -224,7 +224,7 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         await using var supervisor = CreateSupervisor(console);
         var project = new CoverageRunProject(
             "Sample.Tests.csproj",
-            Path.Join(directory.Path, "Sample.Tests.csproj"),
+            TestPathUtils.PathUnder(directory.Path, "Sample.Tests.csproj"),
             "sample-tests",
             false);
         var resolution = new CoverageProjectResolution(null, directory.Path, [project], []);
@@ -429,86 +429,6 @@ public sealed class CoverageRunCollectorVersionPreflightTests
     public void CollectorVersionPreflight_ShouldRejectMalformedOrAmbiguousCapabilityProof(string json)
     {
         Assert.False(CoverageRunCollectorVersionPreflight.HasExactVersion(json, "net10.0", "10.0.1"));
-    }
-
-    private static string CapabilityJson(
-        string targetFramework,
-        string? version = null,
-        string? versionOverride = null,
-        string? centralVersion = null,
-        IReadOnlyList<string>? centralVersions = null,
-        IReadOnlyList<string>? targetFrameworks = null,
-        string? projectAssetsFile = null,
-        string? projectPath = null)
-    {
-        var properties = new Dictionary<string, object?>
-        {
-            ["Configuration"] = "Release",
-            ["TargetFramework"] = targetFramework,
-            ["TargetFrameworks"] = targetFrameworks is { Count: > 0 } ? string.Join(";", targetFrameworks) : string.Empty,
-        };
-        if (projectAssetsFile is not null)
-        {
-            properties["ProjectAssetsFile"] = projectAssetsFile;
-            properties["MSBuildProjectExtensionsPath"] = Path.GetDirectoryName(projectAssetsFile);
-            properties["MSBuildProjectFullPath"] = projectPath;
-        }
-
-        var packageReference = new Dictionary<string, object?> { ["Identity"] = "coverlet.collector" };
-        if (version is not null)
-        {
-            packageReference["Version"] = version;
-        }
-
-        if (versionOverride is not null)
-        {
-            packageReference["VersionOverride"] = versionOverride;
-        }
-
-        IReadOnlyList<string> packageVersions = centralVersions
-            ?? (centralVersion is null ? Array.Empty<string>() : new[] { centralVersion });
-        var itemVersions = packageVersions
-            .Select(value => (object)new Dictionary<string, object?>
-            {
-                ["Identity"] = "coverlet.collector",
-                ["Version"] = value,
-            })
-            .ToArray();
-        return JsonSerializer.Serialize(new
-        {
-            Properties = properties,
-            Items = new
-            {
-                PackageReference = new[] { packageReference },
-                PackageVersion = itemVersions,
-            },
-        });
-    }
-
-    private static string RestoredAssetsJson(string projectPath, params (string Framework, string Version)[] collectors)
-    {
-        var targets = new Dictionary<string, object?>();
-        var libraries = new Dictionary<string, object?>();
-        foreach (var (framework, version) in collectors)
-        {
-            var packageIdentity = $"coverlet.collector/{version}";
-            targets[framework] = new Dictionary<string, object?>
-            {
-                [packageIdentity] = new Dictionary<string, object?> { ["type"] = "package" },
-            };
-            libraries[packageIdentity] = new Dictionary<string, object?>
-            {
-                ["type"] = "package",
-                ["path"] = packageIdentity,
-            };
-        }
-
-        return JsonSerializer.Serialize(new
-        {
-            targets,
-            libraries,
-            project = new { restore = new { projectPath } },
-        });
     }
 
     private static CoverageRunWatchdogSupervisor CreateSupervisor(FakeInMemoryConsole console)

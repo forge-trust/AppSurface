@@ -168,6 +168,25 @@ This is a browser attachment primitive only. It has no API, batch, vendor, or au
 
 See the [five-minute setup path](./use-appsurface-docs.md#five-minute-protected-markdown-download) for a copyable policy, middleware order, fixture, and verification flow.
 
+### Older archives and root-level links
+
+Release archives exported before the frozen route manifest recorded `htmlUrlBase: export-root` assume the docs root is `/docs` and that the archive's other files sit at the site root. Their pages link `/docs.html` (the static form of `/docs`) and root files such as `/css/site.gen.css?v=...` and `/branding/...`. When the host mounts one of these archives, AppSurface Docs rebases those links into the mount:
+
+| Archive link | Served at `/docs/v/1.2.3` | Served at the `/docs` alias |
+| --- | --- | --- |
+| `/docs/guide.html` | `/docs/v/1.2.3/guide.html` | `/docs/guide.html` |
+| `/docs.html` | `/docs/v/1.2.3` | `/docs` |
+| `/css/site.gen.css?v=abc` | `/docs/v/1.2.3/css/site.gen.css?v=abc` | `/docs/css/site.gen.css?v=abc` |
+| `/_content/ForgeTrust.RazorWire/...` | unchanged | unchanged |
+
+A root link is rebased only when it names a file in that release's verified archive that the mount serves: an ordinary serveable asset or a verified stylesheet. Other root links, including host-owned `/_content/...` scripts and `/`, are left alone, because rebasing them would point at a mounted path that returns `404`. Unverified archives keep their links unchanged. The request `PathBase` is applied to rebased links, and the `/docs` alias stays byte-for-byte unchanged when a page has none of these links.
+
+Use this when an AppSurface Web app that is not the standalone Docs host mounts published releases, or when you statically export such a host with [`appsurface export`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-export). Each release then renders with the stylesheet frozen in its own archive, not the host's current stylesheet. The export resolves every mounted release page instead of failing with `RWEXPORT003` for the root stylesheet and `RWEXPORT004` for `/docs.html`.
+
+The brand (logo and wordmark) link in a mounted release is rewritten too. With [`AppSurfaceDocs:Identity:HomeHref`](#option-reference) set, it points at the host's home link. Without it, the brand link goes to the mounted version's docs root. Only links carrying the layout's `docs-brand` class change.
+
+Pitfall: archives that record `htmlUrlBase: export-root` already resolve every root link inside the mount and are unaffected. Do not hand-edit older archives to change their links. The release manifest pins their bytes, so edits make the archive fail verification.
+
 ## Preview and Export Commands
 
 Use the AppSurface CLI when working with this repository's AppSurface Docs surface:
@@ -511,6 +530,28 @@ best-effort UI: AppSurface Docs renders their source markers and body visibly, t
 versions and copy-paste mistakes recoverable without a migration. To keep malformed source bounded, deeply unclosed
 directive runs remain literal source after the 16-level parser nesting limit rather than creating ever-longer internal
 fences.
+
+### Optional Markdown fences
+
+Install the [LikeC4 package](../ForgeTrust.AppSurface.Docs.LikeC4/README.md) to embed architecture diagrams and animated sequence views. Markdown remains the source of the surrounding explanation and the diagram caption.
+
+A package can supply its own fence with `IAppSurfaceDocsMarkdownFenceProvider`. Register providers for the default Docs runtime with `AddAppSurfaceDocsMarkdownFenceProvider<TProvider>()`. A named Docs product uses `AddMarkdownFenceProvider<TProvider>()` on its instance handle before endpoint finalization and also needs the provider implementation registered in the host service collection. Service registration makes the implementation resolvable, while the instance call opts that provider into only the selected Docs product.
+
+```csharp
+services.AddSingleton<ArchitectureFenceProvider>();
+var architectureDocs = services.AddAppSurfaceDocs("architecture", configuration.GetSection("ArchitectureDocs"));
+architectureDocs.AddMarkdownFenceProvider<ArchitectureFenceProvider>();
+```
+
+This allows the same directive to resolve different data per instance. Each directive name has one owner within an instance. Directive names are case-insensitive. The built-in [rich-authoring](#rich-authoring) directives `callout`, `tabs`, and `tab` are reserved. Registering a provider that claims one of these names fails during Docs setup.
+
+A provider validates the opening line's operands and returns an optional [`AppSurfaceDocsMarkdownFenceViewer`](AppSurfaceDocsMarkdownFences.cs) and any source diagnostics. The viewer requires an opaque `Payload` of at most 1,048,576 characters and an `AssetId` of 1–128 ASCII letters, digits, hyphens, or underscores. Docs validates these values, parses and sanitizes the caption, renders the trusted mount, and serves the module through the selected instance's asset route. Keep provider render calls stateless and resolve assets using the supplied server-side instance context. A null viewer leaves the caption visible. Supply a source diagnostic when the fence or its generated assets require a correction.
+
+Return a JavaScript module from [`GetAssetAsync`](AppSurfaceDocsMarkdownFences.cs) with `text/javascript`, `application/javascript`, `text/ecmascript`, or `application/ecmascript`. Docs preserves the supplied media type in the live response and export receipt. An unsupported media type makes the asset unavailable in live Docs and blocks project-backed export. Live Docs accepts exact module references from the current and immediately preceding published snapshot of the same instance. This gives browsers one refresh to fetch a module after receiving its page. The route still enforces authorization and asks the provider to verify the file. Project-backed exports accept only the pinned snapshot's references.
+
+For modules that change across rebuilds, a viewer can set `OpenAssetAsync` to a server-side reader for the exact bytes referenced by that render. Docs retains the reader only with the published reference and calls it after authorizing the route. Return a fresh stream on every call. If the original file is missing or has changed, return null. Docs uses `GetAssetAsync` when the viewer omits the reader.
+
+Match mounts and module scripts using the provider and asset data attributes defined by `AppSurfaceDocsMarkdownFenceProtocol`. A module needs its declared dependencies from the same captured generation. Script URLs can move when an exact archive mounts under a prefix. Stable data attributes let the bundled viewer find the right mount after that rewrite. Registering a provider adds no viewer request to pages without a valid fence.
 
 ## Harvest Health
 
@@ -1546,6 +1587,7 @@ Pitfalls:
   - Defaults to the configured docs home route.
   - Must be an app-root path such as `/docs` or an application-relative path such as `~/docs`.
   - Remote URLs, relative paths, query strings, fragments, protocol-relative URLs, and unsafe schemes are rejected during startup validation.
+  - Also applies to [mounted published releases](#older-archives-and-root-level-links). When set, the brand link on every page served from `/docs/v/{version}` or a release alias points here, so a site with its own home page (for example `HomeHref: /`) stays reachable from released docs. When unset, each release's brand link keeps pointing at that release's docs root.
 - `AppSurfaceDocs:Identity:Logo:Path`
   - Optional logo image path rendered beside the display name in the built-in docs chrome and as the root landing page hero mark.
   - Must be an app-root path such as `/branding/docs-logo.svg` or an application-relative path such as `~/branding/docs-logo.svg`.
@@ -2816,7 +2858,7 @@ Expected validation and overflow messages use the existing safe logging or publi
 
 `AppSurfaceDocs:Versioning:MaxRewrittenFileSizeBytes` is a public resource guard for published release trees. The default is `4194304` bytes (4 MiB), chosen to cover the generated AppSurface 0.1.0 docs archive while staying well below the supported ceiling. Hosts with larger generated docs can raise the value up to `33554432` bytes (32 MiB), but raising it increases per-request memory exposure for public rewritten HTML and search-index requests.
 
-The `0.2.0-preview.11` exact docs tree has an 8,741,119-byte root `search-index.json`. Hosts that mount that archive through AppSurface Docs must set `AppSurfaceDocs__Versioning__MaxRewrittenFileSizeBytes=16777216` (16 MiB) before adding its catalog entry; the 4 MiB default marks the archive unavailable. Static Pages serves the exported file directly. The [archive verification command](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-docs-verify-archive) needs the matching `--max-rewritten-file-size-bytes 16777216` option when checking that tree. The official release workflow also uses the 16 MiB override when assembling a catalog that retains this archive, including during later publications.
+The `0.2.0-preview.11` exact docs tree has an 8,741,119-byte root `search-index.json`. Hosts that mount that archive through AppSurface Docs must set `AppSurfaceDocs__Versioning__MaxRewrittenFileSizeBytes=16777216` (16 MiB) before adding its catalog entry; the 4 MiB default marks the archive unavailable. Static Pages serves the exported file directly. The [archive verification command](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-docs-verify-archive) needs the matching `--max-rewritten-file-size-bytes 16777216` option when checking that tree. The [AppSurface release workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/release-publish.yml) uses a 20 MiB budget for its full repository search index and the retained exact archives it publishes alongside it.
 
 The limit applies per artifact. In addition to rewritten HTML and the root `search-index.json`, it now bounds each concept index, pinned concept bridge, complete hosted/static switch fragment including encoded data and incoming contexts, and hosted choice page. Counts use UTF-8 bytes, include generated output, and reject whole artifacts rather than accepting a truncated prefix. The default remains 4 MiB and the supported range remains 1 byte through 32 MiB. There is no separate concept-switch limit: raising `AppSurfaceDocs:Versioning:MaxRewrittenFileSizeBytes` also raises the existing HTML/search-input budget. It does not cap the aggregate catalog or process memory. The [version-switching guide](../../guides/version-switching.md#size-limits-and-overflow) covers each caller's correction path.
 

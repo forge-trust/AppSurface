@@ -10,5 +10,6 @@
 
   <ItemGroup>
     <ProjectReference Include="../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/ForgeTrust.AppSurface.Evidence.Coverage.csproj" />
+    <ProjectReference Include="../ForgeTrust.AppSurface.Testing/ForgeTrust.AppSurface.Testing.csproj" />
   </ItemGroup>
 </Project>

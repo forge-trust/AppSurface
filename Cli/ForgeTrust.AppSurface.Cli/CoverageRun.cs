@@ -8,6 +8,7 @@ using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Xml;
 using System.Xml.Linq;
 #if !EVIDENCE_COVERAGE_CORE
@@ -595,7 +596,7 @@ internal sealed record CoverageRunRequest(
 /// <summary>Checks the exact collector package version from source-bound MSBuild capability output.</summary>
 internal static class CoverageRunCollectorVersionPreflight
 {
-    private const string CollectorPackageId = "coverlet.collector";
+    private const string CollectorPackageId = QualifiedCoverageCollectorPolicy.PackageId;
 
     /// <summary>Returns true only when the evaluated direct collector version equals the required version.</summary>
     internal static bool HasExactVersion(string capabilityJson, string? framework, string requiredVersion)
@@ -610,14 +611,14 @@ internal static class CoverageRunCollectorVersionPreflight
             using var document = JsonDocument.Parse(capabilityJson, new JsonDocumentOptions { MaxDepth = 32 });
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object
-                || !TryGetUniqueProperty(root, "Properties", out var properties)
+                || !CoverageJsonProperties.TryGetUniqueProperty(root, "Properties", out var properties)
                 || properties.ValueKind != JsonValueKind.Object)
             {
                 return false;
             }
 
             if (framework is null
-                && TryGetUniqueProperty(properties, "TargetFrameworks", out var targetFrameworks)
+                && CoverageJsonProperties.TryGetUniqueProperty(properties, "TargetFrameworks", out var targetFrameworks)
                 && targetFrameworks.ValueKind == JsonValueKind.String
                 && !string.IsNullOrWhiteSpace(targetFrameworks.GetString()))
             {
@@ -626,16 +627,16 @@ internal static class CoverageRunCollectorVersionPreflight
             }
 
             if (framework is not null
-                && (!TryGetUniqueProperty(properties, "TargetFramework", out var evaluatedFramework)
+                && (!CoverageJsonProperties.TryGetUniqueProperty(properties, "TargetFramework", out var evaluatedFramework)
                     || evaluatedFramework.ValueKind != JsonValueKind.String
                     || !string.Equals(evaluatedFramework.GetString(), framework, StringComparison.Ordinal)))
             {
                 return false;
             }
 
-            if (!TryGetUniqueProperty(root, "Items", out var items)
+            if (!CoverageJsonProperties.TryGetUniqueProperty(root, "Items", out var items)
                 || items.ValueKind != JsonValueKind.Object
-                || !TryGetUniqueProperty(items, "PackageReference", out var packageReferences)
+                || !CoverageJsonProperties.TryGetUniqueProperty(items, "PackageReference", out var packageReferences)
                 || packageReferences.ValueKind != JsonValueKind.Array)
             {
                 return false;
@@ -659,7 +660,7 @@ internal static class CoverageRunCollectorVersionPreflight
                 return string.Equals(evaluatedVersion.Trim(), requiredVersion, StringComparison.Ordinal);
             }
 
-            if (!TryGetUniqueProperty(items, "PackageVersion", out var packageVersions)
+            if (!CoverageJsonProperties.TryGetUniqueProperty(items, "PackageVersion", out var packageVersions)
                 || packageVersions.ValueKind != JsonValueKind.Array)
             {
                 return false;
@@ -687,7 +688,7 @@ internal static class CoverageRunCollectorVersionPreflight
         try
         {
             using var capability = JsonDocument.Parse(capabilityJson, new JsonDocumentOptions { MaxDepth = 32 });
-            if (!TryGetUniqueProperty(capability.RootElement, "Properties", out var properties)) return false;
+            if (!CoverageJsonProperties.TryGetUniqueProperty(capability.RootElement, "Properties", out var properties)) return false;
             if (framework is null && TryReadOptionalString(properties, "TargetFrameworks", out var frameworks)
                 && !string.IsNullOrWhiteSpace(frameworks)) return true;
             if (framework is null && !TryReadOptionalString(properties, "TargetFramework", out framework)) return false;
@@ -711,12 +712,12 @@ internal static class CoverageRunCollectorVersionPreflight
             parent.VerifyArtifactBinding();
             using var restored = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
             var root = restored.RootElement;
-            if (!TryGetUniqueProperty(root, "project", out var projectNode)
-                || !TryGetUniqueProperty(projectNode, "restore", out var restore)
+            if (!CoverageJsonProperties.TryGetUniqueProperty(root, "project", out var projectNode)
+                || !CoverageJsonProperties.TryGetUniqueProperty(projectNode, "restore", out var restore)
                 || !TryReadOptionalString(restore, "projectPath", out var restoredProject) || string.IsNullOrWhiteSpace(restoredProject)
                 || !string.Equals(Path.GetFullPath(restoredProject), project, comparison)
-                || !TryGetUniqueProperty(root, "targets", out var targets) || targets.ValueKind != JsonValueKind.Object
-                || !TryGetUniqueProperty(root, "libraries", out var libraries) || libraries.ValueKind != JsonValueKind.Object) return false;
+                || !CoverageJsonProperties.TryGetUniqueProperty(root, "targets", out var targets) || targets.ValueKind != JsonValueKind.Object
+                || !CoverageJsonProperties.TryGetUniqueProperty(root, "libraries", out var libraries) || libraries.ValueKind != JsonValueKind.Object) return false;
             var identity = CollectorPackageId + "/" + requiredVersion;
             var matches = targets.EnumerateObject().Where(target => target.Name == framework
                 || target.Name.StartsWith(framework + "/", StringComparison.Ordinal)).ToArray();
@@ -740,14 +741,14 @@ internal static class CoverageRunCollectorVersionPreflight
 
     private static bool IsPackage(JsonElement item, string packageId)
         => item.ValueKind == JsonValueKind.Object
-            && TryGetUniqueProperty(item, "Identity", out var identity)
+            && CoverageJsonProperties.TryGetUniqueProperty(item, "Identity", out var identity)
             && identity.ValueKind == JsonValueKind.String
             && string.Equals(identity.GetString(), packageId, StringComparison.OrdinalIgnoreCase);
 
     private static bool TryReadOptionalString(JsonElement item, string name, out string? value)
     {
         value = null;
-        if (!TryGetUniqueProperty(item, name, out var property, required: false))
+        if (!CoverageJsonProperties.TryGetUniqueProperty(item, name, out var property, required: false))
         {
             return false;
         }
@@ -764,29 +765,6 @@ internal static class CoverageRunCollectorVersionPreflight
 
         value = property.GetString();
         return true;
-    }
-
-    private static bool TryGetUniqueProperty(JsonElement item, string name, out JsonElement value, bool required = true)
-    {
-        value = default;
-        if (item.ValueKind != JsonValueKind.Object)
-        {
-            return false;
-        }
-
-        var count = 0;
-        foreach (var property in item.EnumerateObject())
-        {
-            if (!string.Equals(property.Name, name, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            value = property.Value;
-            count++;
-        }
-
-        return count == 1 || !required && count == 0;
     }
 }
 
@@ -2399,7 +2377,7 @@ internal sealed class CoverageRunWorkflow
                     break;
                 }
 
-                state.Status = "running";
+                state.Status = CoverageRunProjectExecutionStatus.Running;
                 terminalFailure = await CompleteProjectAsync(
                     state,
                     RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, supervisor, console, cancellationToken),
@@ -2417,7 +2395,7 @@ internal sealed class CoverageRunWorkflow
                 break;
             }
 
-            state.Status = "running";
+            state.Status = CoverageRunProjectExecutionStatus.Running;
             active.Add((state, RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, supervisor, console, cancellationToken)));
         }
 
@@ -2461,17 +2439,17 @@ internal sealed class CoverageRunWorkflow
         try
         {
             state.Result = await task;
-            state.Status = "completed";
+            state.Status = CoverageRunProjectExecutionStatus.Completed;
         }
         catch (OperationCanceledException ex)
         {
             // Preserve cancellation as the terminal outcome after active projects have drained.
-            state.Status = "terminated";
+            state.Status = CoverageRunProjectExecutionStatus.Terminated;
             terminalFailure ??= ExceptionDispatchInfo.Capture(ex);
         }
         catch (Exception ex)
         {
-            state.Status = "terminated";
+            state.Status = CoverageRunProjectExecutionStatus.Terminated;
             terminalFailure ??= ExceptionDispatchInfo.Capture(ex);
         }
 
@@ -3015,9 +2993,9 @@ internal sealed class CoverageRunWorkflow
 
     private static void MarkPendingProjectsSkipped(IEnumerable<CoverageRunProjectExecutionState> executionStates)
     {
-        foreach (var state in executionStates.Where(state => string.Equals(state.Status, "pending", StringComparison.Ordinal)))
+        foreach (var state in executionStates.Where(state => state.Status == CoverageRunProjectExecutionStatus.Pending))
         {
-            state.Status = "skipped-after-terminal";
+            state.Status = CoverageRunProjectExecutionStatus.SkippedAfterTerminal;
         }
     }
 
@@ -3777,9 +3755,9 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
     public CoverageRunScheduleEntry Entry { get; } = entry;
 
     /// <summary>
-    /// Gets or sets the stable execution status: pending, running, completed, terminated, or skipped-after-terminal.
+    /// Gets or sets the execution status retained in the project timings.
     /// </summary>
-    public string Status { get; set; } = "pending";
+    public CoverageRunProjectExecutionStatus Status { get; set; } = CoverageRunProjectExecutionStatus.Pending;
 
     /// <summary>
     /// Gets or sets the completed project result, when execution reached normalization.
@@ -3797,6 +3775,27 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
 
     /// <summary>Gets or sets the bounded Sequence.xml inspection result.</summary>
     public CoverageRunHangDiagnosticsReader.InspectionResult? HangDiagnostics { get; set; }
+}
+
+/// <summary>Project execution statuses and their stable names in <c>timings.json</c>.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<CoverageRunProjectExecutionStatus>))]
+internal enum CoverageRunProjectExecutionStatus
+{
+    /// <summary>The project is scheduled and has yet to start.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.Pending)]
+    Pending,
+    /// <summary>The project command has started.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.Running)]
+    Running,
+    /// <summary>The project command returned a result, including nonzero exits.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.Completed)]
+    Completed,
+    /// <summary>The project ended without a completed result.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.Terminated)]
+    Terminated,
+    /// <summary>The project was still pending when the run stopped after a terminal failure.</summary>
+    [JsonStringEnumMemberName(CoverageTimingExecutionStatusNames.SkippedAfterTerminal)]
+    SkippedAfterTerminal
 }
 
 /// <summary>

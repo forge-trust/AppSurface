@@ -12,8 +12,11 @@ internal sealed record CoverageFanInPublished(string Generation, IReadOnlyList<C
 /// never adopted by retries. Replacing a generation first snapshots its verified inventory under existing policy.</remarks>
 internal static class CoverageFanInPublication
 {
+    /// <summary>Maximum staged files per publication, including the completion marker.</summary>
+    internal const int MaximumStagedFiles = CoverageArtifactLimits.MaximumFiles;
+
     /// <summary>Reserves one storage inventory entry for the completion marker.</summary>
-    internal const int MaximumPayloadFiles = CoverageArtifactLimits.MaximumFiles - 1;
+    internal const int MaximumPayloadFiles = MaximumStagedFiles - 1;
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     private static readonly HashSet<string> Stages = new(["capture", "composition", "acceptance", "rejected-gates"], StringComparer.Ordinal);
 

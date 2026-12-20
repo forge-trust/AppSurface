@@ -25,7 +25,11 @@ public sealed class AuthAspireKeycloakAppHostTests
         Environment.SetEnvironmentVariable(enableSeeds, "true");
         try
         {
-            var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
+            var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
+            {
+                Args = TestHostDefaults.GenericArguments(["--environment", "Development"]),
+                DisableDashboard = true,
+            });
             var context = new AspireStartupContext(builder);
             var keycloak = new AuthAspireKeycloakComponent();
             var identityBootstrap = new AuthAspireKeycloakIdentityBootstrapComponent(keycloak);

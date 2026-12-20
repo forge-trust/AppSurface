@@ -22,6 +22,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
     {
         ["collect"] = "--repository {root} --event-file {file} --event-name push --output {new}",
         ["collect-coverage"] = "--repository {root} --output {new} --dotnet {file}",
+        ["native-coverage-inventory"] = "",
         ["capture-native"] = "--repository {root} --report {file} --raw-report {file} --output {new} --dotnet {file}",
         ["plan"] = "--policy {file} --changed-paths {file} --output {new}",
         ["run"] = "--policy {file} --changed-paths {file} --plan {file} --output {new}",
@@ -48,8 +49,11 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["collect-coverage --output"] = "{root}",
         ["collect-coverage --dotnet"] = "{missing}",
         ["collect-coverage --coverage-cli"] = "{missing}",
+        ["collect-coverage --observation-coverage-directory"] = "{missing}",
         ["collect-coverage --evidence-attempt"] = "0",
         ["collect-coverage --coverage-schedule-timings"] = AnyNonblank,
+        ["collect-coverage --include-keycloak-native"] = "false",
+        ["native-coverage-inventory --include-keycloak-native"] = "false",
         ["capture-native --repository"] = AnyNonblank,
         ["capture-native --report"] = AnyNonblank,
         ["capture-native --raw-report"] = AnyNonblank,
@@ -207,7 +211,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
     private async Task AssertUsageErrorAsync(string command, string option, params string[] value)
     {
         Assert.True(Baselines.TryGetValue(command, out var baseline), $"Add a baseline command line for {command}.");
-        var args = baseline.Split(' ').ToList();
+        var args = baseline.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
         var index = args.IndexOf(option);
         if (index >= 0) args.RemoveRange(index, 2);
         // The option under test goes last so that an absent value cannot consume the next option.

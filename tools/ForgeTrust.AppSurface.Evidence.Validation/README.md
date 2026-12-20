@@ -17,6 +17,7 @@ The validator is built on [`ForgeTrust.AppSurface.Console`](../../Console/ForgeT
 | [`scoped-routes`](#scoped-patch-coverage-routes) | Check or regenerate the scoped coverage routes in the evidence policy. |
 | [`schema-generate`, `schema-verify`](#maintain-the-contract-schemas) | Regenerate the Evidence Contracts 1.2 schema or verify its checked-in bytes. |
 | `collect-coverage`, `capture-native` | Produce coverage inputs for a later `run`. Neither closes an obligation. |
+| `native-coverage-inventory` | Print the native coverage producer matrix and evidence settings as JSON. Pass `--include-keycloak-native true` to add both Keycloak ARM64 lanes. |
 | `pack-candidate-feed` | Pack a source-bound candidate feed. |
 | [`package-recipe`](#run-the-direct-package-journeys) | Run the fixed package journeys without EvidenceHost. |
 | [`reuse-package-proof`](#packed-producer-reuse-package-proof) | Prove packed CLI and prepared-host reuse. |
@@ -54,19 +55,89 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 
 The `path-policy` operation compares committed `HEAD` with the unique merge base of the selected `--base` ref and `HEAD`. It does not include staged, unstaged, or untracked changes. Fetch the base ref when local history is incomplete. PR CI checks out the immutable event head with full history and passes `--event-file` and `--event-name pull_request` instead of `--base`. The job invokes the same built validator DLL after a locked restore and Release build.
 
+When a Config compatibility fixture needs a compiler context, path policy invokes the committed compatibility preparation script. It prepares separate Debug and Release feeds for each snapshot as needed. Each feed uses that configuration for the packages built from the fixture's pinned historical commit and the packages built from the snapshot under analysis. The runner and verifier read the Config package inventory at `tests/config-key-compatibility/package-family.tsv` from the committed PR head, even when compiling the base snapshot. Config compiler captures require the verified inputs from that preparation and fail if the restore resolver supplies none. The verifier checks the manifest's snapshot and build configuration, then verifies the versions and hashes for every declared package in both families. It supplies the SDK with an isolated feed, cache, and fixture lock path in a single restore decision. Other compiler contexts use the standard restore rules for their authored projects. CI checks out the historical commit explicitly because it can be outside the PR's history. If the commit is missing locally, fetch the exact SHA printed by `bash scripts/verify-config-compatibility.sh --print-baseline-commit` before retrying.
+
+When committed HEAD contains the Docs MSBuild overlay, owner discovery and compiler capture reference the Docs project in the snapshot being analyzed. The overlay also applies when compiling a base that predates it. Without the overlay, compiler capture uses the Docs package and its first-party dependencies built from the snapshot in a private feed. The verifier uses separate project settings for each build configuration and passes the same committed overlay path to each. The optional overlay path supplies the same MSBuild argument to both stages and selects the source reference in place of the private feed. The [compiler workspace](./PathPolicyCompilation.cs) reuses the same fixture inputs for ordering restores and compiler capture. Both the shared inventory and individual response-file queries apply the overlay during discovery. With the overlay, Docs fixtures use the ordinary lockfile rules. The separate packed consumer proofs supply `AppSurfacePackageVersion` and exercise the packaged dependency graph. The standalone file-based Console sample compiles with its pinned package directives and without repository-level build imports or central package management.
+
 The check uses Roslyn to resolve `System.IO.Path.Combine` and `Path.Join` overloads and checks the calls directly. This includes literal-only children, aliases, static imports, generated names, and expected fixture paths. It reports two-argument `Path.GetFullPath(child, root)` when the child is statically relative or has a proven relative-path contract. It also reports a root and child joined with a directory separator through interpolation or the string concatenation operators `+` and `+=` when the value reaches a path-taking parameter on the actual `System.IO.File` or `System.IO.Directory` type.
 
 The hand-built string rule follows local assignments, copies, and deconstruction of explicit tuple values within one method. It tracks updates across exception filters and `finally` blocks in C# execution order. A bound `Path.GetFullPath` preserves the input path's origin and returns an absolute path. A writable `ref` call invalidates relative and nonempty proofs while retaining possible origins. An overwrite or completed `out` call ends the earlier value’s flow. A scalar projection such as reading a string's length does not carry the receiver's origin. Strings used only as URLs, display text, or file contents pass, as do normalization of an arbitrary absolute destination, temporary-directory lookup, and filename extraction.
 
 When a hand-built path starts with a local that precedes a separator or a drive prefix, the relative helper requires proof that the local is relative and nonempty. An empty leading value can expose the separator or drive prefix. In that case the diagnostic asks for an explicit root and omits replacement segments.
 
-The verifier materializes a separate copy of each committed tree for Debug and Release so generated output from one build cannot alter binding in the other. It captures configuration-specific compiler inputs, generated files, and preprocessor symbols to bind production and test code, including linked files, file-based programs, and nested templates. A required source may belong to either configuration, and the verifier compares legacy occurrences within their owning configurations. A changed project can also affect unchanged code in referencing projects. When a member of a partial type can change how `Path`, `File`, or `Directory` binds, the check rescans the other declarations of that type. For a required source omitted from project evaluation, the verifier checks the nearest project directory for inputs added during compilation. Directory build props and targets can also trigger analysis of linked and included files outside their directory or projects that import them explicitly. A `global.json` change rescans every source below it, unless only `version`, `rollForward` or `allowPrerelease` changed and the running .NET host selects the same SDK for the base and head files. The same SDK compiles unchanged sources identically, and the command prints when it applies this rule. It keeps the full scan when it cannot prove the SDKs match, including for custom SDK `paths`. Missing history, ambiguous merge bases or occurrences, invalid source entries, unresolved required contexts, and stale or invalid exceptions fail as check errors. A docs-only PR still validates the exception entries.
+The verifier runs Debug and Release concurrently in separate copies of each committed tree so generated output from one build cannot alter binding in the other. It captures configuration-specific compiler inputs, generated files, and preprocessor symbols to bind production and test code, including linked files, file-based programs, and nested templates. A required source may belong to either configuration, and the verifier compares legacy occurrences within their owning configurations. A changed project can also affect unchanged code in referencing projects. When a member of a partial type can change how `Path`, `File`, or `Directory` binds, the check rescans the other declarations of that type. For a required source omitted from project evaluation, the verifier checks the nearest project directory for inputs added during compilation. Directory build props and targets can also trigger analysis of linked and included files outside their directory or projects that import them explicitly. Missing history, ambiguous merge bases or occurrences, invalid source entries, unresolved required contexts, and stale or invalid exceptions fail as check errors. A docs-only PR still validates the exception entries.
+
+If an SDK or analysis error prevents one configuration from finishing, the [verifier](./PathPolicyVerifier.cs) cancels the other scan and waits for both to stop before removing the snapshots. Ordinary policy violations still allow both configurations to finish so the report includes findings from each.
+
+If a cancelled build still holds a file on Windows, [scratch cleanup](./PathPolicyScratch.cs) retries deletion after 50, 100 and 200 ms for sharing or lock violations. The SDK work runs once. An error removing the directory after a completed scan fails the check. If the scan already failed or was cancelled, the command preserves that outcome and reports the cleanup error separately. A file error from a scan interrupted by its peer also appears separately so the original compiler diagnostic stays visible.
+
+A `global.json` change rescans every source below it, unless only `version`, `rollForward` or `allowPrerelease` changed and the running .NET host selects the same SDK for the base and head files. The same SDK compiles unchanged sources identically, and the command prints when it applies this rule. It keeps the full scan when it cannot prove the SDKs match, including for custom SDK `paths`.
+
+Each configuration uses one [MSBuild inventory task](./PathPolicyInventoryTask.cs) for ordinary C# projects, including projects outside the solution. It discovers the target frameworks and then evaluates each framework explicitly, even for single-target projects. It reads the evaluated `Compile` and `ProjectReference` items without running build targets. Inventory and compilation share the [compiler build properties](./PathPolicyBuildSettings.cs), so early imports such as `Directory.Build.props` see the selected `TargetFramework` and compiler settings.
+
+The [inventory and batch tasks](./PathPolicyInventoryTask.cs) inherit the global properties that MSBuild parsed from the SDK's `MSBuild.rsp`. Explicit [compiler settings](./PathPolicyBuildSettings.cs) such as `Configuration` take precedence. The batch task removes the traversal's framework and capture hook for discovery, then evaluates the selected framework explicitly. An SDK response file can affect every project, including which external sources a project links.
+
+Projects with a `Directory.Build.rsp` in their directory or an ancestor, or an `MSBuild.rsp` beside the project, use [individual SDK queries](./PathPolicyCompilation.cs) for discovery and compilation. MSBuild searches upward from the entry project, even above the temporary snapshot. Keep the temporary directory free of inherited response files for reproducible checks. Making a traversal project the entry point can lose symbols, linked sources, or entire target frameworks. The verifier keeps those projects and their consumers out of compiler batches. Unrelated projects can still build together.
+
+The [verifier](./PathPolicyVerifier.cs) checks the directory containing a changed `MSBuild.rsp` or the whole subtree under a changed `Directory.Build.rsp`. It also checks the old locations of renamed or deleted files. Expanding the affected projects brings in linked sources outside those directories.
+
+An automatic response file can include `@settings.args`, a file without an extension, or a chain of other files. For any nonempty diff, the verifier conservatively rechecks the scope of each committed automatic response file containing `@`. Even an unrelated change can trigger that check. This lets the SDK resolve nested includes and quoted paths from the snapshot root. Missing includes fail evaluation. With no automatic response files, this check reads no extra Git blobs.
+
+MSBuild can drop the explicit framework when it builds a dependency. For a single-target project, both inventory paths [merge references](./PathPolicyInventoryTask.cs) from discovery and the explicit framework evaluation, comparing absolute paths case-insensitively on Windows and ordinally elsewhere. Each multi-target build retains its own references. If either evaluation imports a project's own `CustomAfterMicrosoftCommonTargets`, that project and its direct and transitive consumers build individually. Installing the batch capture hook in its place could otherwise hide code behind a conditional compilation symbol.
+
+Both [inventory paths](./PathPolicyInventoryTask.cs) retain the per-framework `PathPolicyStagedSource` declarations used by the [Keycloak replay fixtures](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/README.md). The [compiler](./PathPolicyCompilation.cs) schedules the declaring project before nested builds and binds each staged directory separately. A staged program shares the owner's references and source context. Specify one `AssemblyName` per directory when a program needs a different assembly identity. Keep staged files outside the project's ordinary `Compile` items.
+
+The [project graph](./PathPolicyProjectGraph.cs) indexes dependencies and consumers once per evaluated inventory. Dependency searches follow at least one reference, so an owner reached through a cycle cannot start a batch. Consumer searches retain their starting projects and add every direct and transitive caller. Both searches include references through unchanged projects.
+
+The [capture plan](./PathPolicyCapturePlan.cs) orders all pending owners, including fallbacks, before grouping eligible selections. [Compiler capture](./PathPolicyCompilerBatch.cs) recomputes the plan when restore or the batch filter changes the graph. The validator groups compatible SDK projects by target framework, lockfile and consumer import settings. Within a group, it batches owners that do not depend on one another. Independent consumers can share a dependency build. Each batch restores its dependency graph and builds with up to four MSBuild nodes.
+
+Within one snapshot and configuration, the [compiler workspace](./PathPolicyCompilation.cs) caches completed captures by absolute project path and target framework. A project selected both directly and as a fallback uses one capture per framework. Fallback alone neither admits a project to a batch nor expands the set of requested sources. An empty compiler response leaves the cache entry open for individual capture. Metadata references are shared only within one completed batch because a later build can overwrite a dependency at the same path.
+
+The SDK's default source glob can pick up generated assembly attributes from a nested project's `obj` directory. Before starting batches, the [validator](./PathPolicyCompilerBatch.cs) captures enclosing projects individually, working from the outermost directory inward. It follows references on both sides of the overlap, so an unselected parent still builds through its actual caller. The plan includes [explicit fixture owners and nearest projects](./PathPolicyCompilation.cs) for sources missing from evaluation. Compiler inputs still determine which late sources belong to each project. When one build requires both projects, MSBuild controls the reference order. Such projects should exclude nested build outputs from their source globs.
+
+Restore can enable an import that was invisible during discovery, such as a target conditioned on the existence of `obj/project.assets.json`. A later restore can reveal a dependency on a parent after an earlier build has already written nested compiler outputs. When the inventory contains nested projects and pending owners span separate builds, the [validator](./PathPolicyCompilerBatch.cs) restores every pending owner before compiling any of them. Compatible owners share a restore. Individual owners retain their response files and fixture feed. Restore lets each dependency select its own frameworks so that an owner’s target framework cannot invalidate a dependency’s lock file. The validator then refreshes the graph and orders the builds using the original source selection. A single shared batch, a single owner or a flat project layout skips this extra pass.
+
+Before building any batch owner, the [batch filter](./PathPolicyInventoryTask.cs) evaluates the owners and their dependencies again with fresh imports. A new reference to another owner or an unexamined project requires individual capture for the caller and its consumers. If any reachable project was outside the traversal, the filter stops the entire traversal before compilation. The validator refreshes the full reference graph and reorders pending owners, keeping the original source selection and completed contexts. Each interrupted traversal removes at least one owner from batch eligibility. Independent owners can still build together.
+
+The [batch decision](./PathPolicyInventoryTask.cs) records only the affected callers in `OwnersToIsolate` when a traversal stops. For a completed traversal, `BatchOwners` lists the projects admitted to the shared build. An empty list is normal when fewer than two owners remain compatible. The validator captures them individually without replanning.
+
+The [MSBuild driver](./PathPolicyCompilerBatch.cs) uses [escaped paths](./PathPolicyBuildSettings.cs) for generated task inputs and command-line properties. MSBuild treats commas and semicolons as property separators and can decode percent sequences in a directory name. Escape a literal path once where it enters MSBuild syntax. Use the original path for file access and for checking an evaluated import.
+
+For [response-file inventory](./PathPolicyBuildSettings.cs), quote the filename inside `-getResultOutputFile:"…"`. MSBuild treats percent escapes literally in this switch. An unquoted comma or semicolon can redirect the JSON to a shorter filename outside the scratch directory even when MSBuild reports success.
+
+Before admitting an owner the filter verifies that its effective `CustomAfterMicrosoftCommonTargets` points to the injected file and that the file defines the active `PathPolicyCapture` target. The [SDK drivers and filter](./PathPolicyBuildSettings.cs) share these names. A project using `TreatAsLocalProperty` can replace the hook with an optional import that never loads. The validator captures such owners individually. A compiler error in an admitted batch fails the check immediately.
+
+The [project graph](./PathPolicyProjectGraph.cs) checks for projects that write to the same evaluated `ProjectAssetsFile`, `MSBuildProjectExtensionsPath` or `IntermediateOutputPath`. This can happen when two projects share a directory or redirect their intermediate outputs. The validator keeps those projects and their transitive callers out of shared restore and compilation. The [filter](./PathPolicyInventoryTask.cs) repeats the check before compilation because restored imports can change these paths.
+
+MSBuild chooses the framework for each project reference. When a dependency also needs its own scan, the validator captures it separately. Forcing its explicit framework onto a reference could change early imports, alter the types visible to a consumer and hide or invent a violation.
+
+Two consumers can compile different versions of a dependency to the same path. Reading that path after both builds finish could give Roslyn the wrong version for one consumer. The [inventory task](./PathPolicyInventoryTask.cs) therefore checks evaluated `ProjectReference` metadata during discovery and explicit framework evaluation. If a reference overrides build properties, the referencing project and its direct and transitive consumers build individually. This applies even when the project declaring the override is unchanged.
+
+Overrides include nonempty `Properties`, `AdditionalProperties`, `UndefineProperties`, `SetConfiguration`, `SetPlatform` and `SetTargetFramework` values, plus an enabled `SkipGetTargetFrameworkProperties`. The check also isolates references that name properties in `GlobalPropertiesToRemove`. It ignores the Web SDK’s default removal of `WebPublishProfileFile` because compiler capture never passes a publish profile. Any other name in the same list still triggers individual capture.
+
+A target can change `ProjectReference` after evaluation, for example by setting `AdditionalProperties` before `AssignProjectConfiguration`. The inventory inspects target definitions visible in either evaluation, including imported targets. A custom target that writes references or their configured copies through an item group or task output selects individual capture for the project and its consumers. Even a conditional write counts because the condition can change during the build. Inventory does not execute targets. The check excludes targets supplied under `MSBuildToolsPath` so the SDK’s ordinary transitive references and framework negotiation still allow shared builds.
+
+An evaluated graph cannot name a reference added only when a target executes. If a pending build can write nested outputs, the [scheduler](./PathPolicyCompilerBatch.cs) runs potential reference writers and their callers first. It treats projects evaluated through automatic response files conservatively because those queries cannot inspect target definitions. If restore first reveals a reference-writing target in a traversal with nested outputs, the [filter](./PathPolicyInventoryTask.cs) stops the traversal so the scheduler can apply that ordering before compilation.
+
+The [compiler capture fields](./PathPolicyCompilation.cs) define the individual SDK query and the [batch task bindings](./PathPolicyCompilerBatch.cs) together. Both read each owner's target framework, test-project marker, generated source directory and package root. Compiler arguments are ordered MSBuild items, so both paths read them separately from scalar properties. When adding an input, update the shared field definitions and exercise both paths in the [compiler context tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPolicyCompilerContextTests.cs). The [Roslyn model builder](./PathPolicyModelBuilder.cs) binds each capture against its snapshot and scratch directories. It shares metadata only within one completed batch for identical reference paths and properties. A later build can replace an assembly at the same path.
+
+The compiler tests count SDK process exits through [`PathPolicyCompilationOptions.RecordStage`](./PathPolicyCompilation.cs). Each load counts inventory queries, ordering restores, batch traversals, individual builds and forced captures separately. Each `ResponseFileInventory` exit contributes once to the inventory total and once to its response-file subtotal. Use the subtotal to check repeated discovery and framework queries across an ordering restore. Failed commands count once they exit. A command that fails to start has no exit to count. Repeated queries can reuse a diagnostic filename, so counting log files can miss work.
+
+[Individual capture](./PathPolicyCompilation.cs) handles single projects, multi-target builds, custom imports, file-based programs and isolated package fixtures. An incremental build can omit compiler arguments. The verifier retries that owner individually and forces compilation if needed. A failed restore, build or evaluation fails the check.
+
+The [direct scan](./PathPolicyRules.cs) binds calls once per syntax tree, reports direct path constructions and returns the set of bodies that need [control-flow analysis](./PathPolicyFlowScanner.cs). Calls inside a lambda or local function select the enclosing body so the scanner can reach their nested graphs. Top-level statements share one graph. When the set is empty, the verifier keeps the direct findings and skips flow analysis.
+
+To measure a change to the validator, build both versions in Release and run the two DLLs against the same committed checkout and base. Time the complete `path-policy` command with the same SDK and cache settings. The [pull request job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) also includes checkout, SDK setup and the validator build. Compare the whole job separately from its **Check pull request path policy** step.
 
 The macOS and Windows coverage jobs run the validator's focused path-policy tests as part of the native coverage selection; full-solution collection runs them on Linux. Their branch measurements contribute to the existing aggregate coverage evidence. The dedicated path-policy job checks the PR independently.
 
+Progress lines in stdout show elapsed time and identify the active phase. Head and base scans identify their build configuration and report project and file-based evaluation, fixture feed builds, compiler-context capture and retries, and semantic scanning. If a run times out, use the last progress line to identify which phase was active. The diagnostics and exit code still determine the result.
+
+Debug and Release progress lines can interleave. Within each snapshot and configuration, [`ReportProgress`](./PathPolicyCompilation.cs) counts a project and framework once when its compiler context becomes available. A batch can report several contexts. Reusing a captured context leaves the count unchanged. Use [`RecordStage`](./PathPolicyCompilation.cs) to count SDK processes.
+
 When a [Config compatibility fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/config-key-compatibility/README.md) needs a compiler context, path policy builds the four matching packages into a run-owned feed. The candidate fixture uses the tree and configuration being analyzed. The previous consumer and provider plugin use the pinned historical commit and the fixture's build overlay. Each family has a private package cache, and fixture locks are generated beside the private feed. An unavailable historical commit or failed package build fails the check. The hosted path-policy job fetches the pinned commit explicitly. For a local checkout that lacks the baseline, fetch the exact commit from the [Config baseline file](https://github.com/forge-trust/AppSurface/blob/main/tests/config-key-compatibility/baseline-commit.txt) before running the check. The scanner compiles the fixtures for analysis, while the [compatibility verifier](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify-config-compatibility.sh) owns their runtime proof.
 
-The [packed Docs concept consumer](https://github.com/forge-trust/AppSurface/blob/main/tests/fixtures/docs-concept-consumer/README.md) and the [native-package consumers](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/docs-native-evidence.yml) use the Docs package and its first-party dependencies built from the compiler snapshot. The direct and transitive consumers share that private feed for the configuration being analyzed. The RazorWire compiler package uses the snapshot’s committed browser assets without running the pack-time freshness check. The [RazorWire runtime contract](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/runtime-contract-pipeline.md#pack-guard) governs verification for regular packages.
+Without the committed Docs overlay, the [packed Docs concept consumer](https://github.com/forge-trust/AppSurface/blob/main/tests/fixtures/docs-concept-consumer/README.md) and the [native-package consumers](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/docs-native-evidence.yml) use the Docs package and its first-party dependencies built from the compiler snapshot. The direct and transitive consumers share that private feed for the configuration being analyzed. The RazorWire compiler package uses the snapshot’s committed browser assets without running the pack-time freshness check. The [RazorWire runtime contract](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/runtime-contract-pipeline.md#pack-guard) governs verification for regular packages.
 
 The [file-based Console sample](../../examples/file-based-console/README.md) restores its published packages using the version pins in its SDK directives, as it does outside the repository.
 
@@ -228,7 +299,7 @@ to a different checkout, index, or object store.
 
 Planning happens before the CLI candidate build, full solution coverage and package validation.
 Reviewed documentation-only changes avoid all four producers. Test-only changes collect full solution
-coverage and use its direct Codecov-mode patch gate without native fan-in. Ordinary source changes collect
+coverage. Keycloak test changes select the required ARM64 supplements on CI pull requests. Other test-only changes use the direct Codecov-mode patch gate. Ordinary source changes collect
 coverage and package checks; on CI pull requests this producer union also selects the native coverage
 supplement. Package metadata changes collect package checks.
 The Durable template's packaged test directory selects both coverage and package checks: repository
@@ -299,9 +370,9 @@ scratch selection.
 The [planner](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) considers both names in a
 rename. This policy opts into `combineProfiles`: mixed changes select the union of their required
 producers and obligations. Identical declarations are deduplicated; conflicting IDs fail planning.
-Documentation plus a test edit therefore requires coverage without unrelated package checks; test-only
-coverage does not select native fan-in. The source-code profile combines coverage and package checks and
-does select native fan-in on CI pull requests.
+Documentation plus a test edit therefore requires coverage without unrelated package checks. Keycloak
+test-only coverage also selects native fan-in on CI pull requests; other test-only coverage selections do
+not. The source-code profile combines coverage and package checks and does select native fan-in on CI pull requests.
 Unmatched files still select the conservative profile, and policy edits cannot exempt themselves.
 New exceptions deserve the same review as test exemptions. Packaged README changes require package
 documentation verification; the root README and explicitly listed authored guides are exempt.
@@ -438,11 +509,13 @@ patch gates retain 95/85 and Codecov mode. The [CLI patch gate](../../Cli/ForgeT
 documents that a direct patch metric with no measurable changed lines or branches reports 100%. Local patch snapshots include current tracked and
 untracked content, so uncommitted code participates. Subject to the [tool manifest exception](#tool-manifest-coverage-selection), CI PRs whose root policy
 selects coverage and another producer require native Linux/Windows/macOS supplementation and independent aggregate acceptance.
-Native PR captures and the receiving producer select the [screenshot diff policy](../../guides/coverage-fan-in.md#screenshot-baseline-updates). The producer checks its ID in the verified diff metadata before it closes the coverage obligation.
+The native producer inventory publishes `v3DiffPolicyId` for hosted capture steps. The receiving
+producer uses that same [screenshot diff policy](../../guides/coverage-fan-in.md#screenshot-baseline-updates)
+and checks its ID and the accepted patch hash in the verified diff metadata. Only v3 capture and fan-in
+pass the policy ID to Dogfood.
 The checked-in `build.yml` PR-native path explicitly selects v3 with
 `--native-coverage-contract-version 3`, paired with the full pinned event PR base in AppSurface's 40-digit
-lowercase SHA-1 format and exactly three Linux,
-Windows and macOS captures from the selected [evidence attempt](#rerunning-failed-coverage-jobs). The installed CLI must accept the fan-in and
+lowercase SHA-1 format and the selected [evidence attempt](#rerunning-failed-coverage-jobs) capture set. One closed shared producer inventory defines the three Linux, Windows and macOS CLI baseline captures plus the two optional Keycloak ARM64 captures. It supplies the expected producer IDs and count, as well as Dogfood project and filter policy. The solution-collection job publishes the baseline Linux capture, and the workflow matrix runs the other selected producers. The installed CLI must accept the fan-in and
 then verify it independently in read-only mode. The validator checks and retains the typed primary and
 composed patch applicability with its bound diff and acceptance proof under the producer evidence. The
 acceptance receipt must use the same schema version as the verified CLI result. For v3, the retained diff
@@ -450,21 +523,26 @@ metadata must name `appsurface-visual-baseline-png-v1` and carry the hash of the
 `notApplicable` is valid only when the accepted collector reported no patch points for that dimension; it
 does not certify that changed code is non-executable or allow a narrower producer inventory. The existing
 95/85 thresholds, 0.5-point tolerance, Codecov mode, instrumentation, producer selection and required jobs
-are unchanged. Test-only PRs and qualifying tool updates use the direct patch gate, aggregate-only main runs remain aggregate-only,
+are unchanged. Non-Keycloak test-only PRs and qualifying tool updates use the direct patch gate; Keycloak test-only PRs select native fan-in. Aggregate-only main runs remain aggregate-only,
 and local paths keep their existing behavior. The reusable installed [schema-v2-default, v3-opt-in fan-in
 commands](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-fan-in) and the repository
 [Dogfood adapter](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md) retain their v2 defaults and
 historical behavior. See the [v3 rollout section](../../guides/coverage-fan-in.md#rollout-qualification) for deployment qualification requirements and status.
 Main baseline runs enforce aggregate coverage without inventing a PR patch. Reports and diagnostics live
-under `coverage/`, with optional `coverage-fanin/` request/result files and `primary/`, `native-*`, `composed/` and `accepted/` children. Test-only PRs and qualifying tool updates
-run the direct patch gate and do not produce those fan-in directories; source-code-plus-package PRs require
-the three native captures and fan-in verification.
+under `coverage/`, with optional `coverage-fanin/` request/result files and `primary/`, `native-*`, `composed/` and `accepted/` children. Non-Keycloak test-only PRs and qualifying tool updates
+run the direct patch gate and do not produce those fan-in directories; Keycloak test-only PRs and source-code-plus-package PRs require
+the selected native captures and fan-in verification.
 The native producer requires the adapter's delivered `accept-result.json` and separate
 `verify-result.json` to report current-run patch acceptance and independent verification with completed
 cleanup. Its `nativeFanInProofSha256` result field hashes the retained acceptance receipt, which binds
 the two gate reports and composition receipt to the checked source and [evidence attempt](#rerunning-failed-coverage-jobs). This adapter
 checks delivery and bindings; the installed verifier owns semantic composition, custody and measurable
 denominator validation. Missing results or altered bound reports cannot close the coverage assertion.
+
+Pass the download root as `--native-coverage-directory`. The [coverage adapter](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md)
+searches that directory tree and requires exactly one manifest per selected producer. The captures can
+share an enclosing download folder.
+
 CI coverage pins source identity and requires a clean, unchanged checkout before collection, after
 collection and after gate verification, including direct runs without native fan-in. Supply a pinned
 Git base for native fan-in; a local patch override cannot be combined with native CI captures. Dirty
@@ -479,8 +557,19 @@ The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github
 starts full-solution collection after changed-path planning, alongside the native security matrix and
 packed Durable consumers. Docs export starts independently. The existing `build` job waits for collection,
 packed consumers and every selected native lane before producing and verifying the final coverage manifest.
-The stable `Coverage evidence gate` rejects failed, cancelled or skipped required collection/build/consumer
-jobs; an unselected native matrix may remain skipped. Pages deployment waits for docs export, `build` and
+The [coverage routing script](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/coverage-plan-routing.ps1) publishes six boolean decisions
+from `selection.json`. The `requires_coverage` output selects coverage. The `requires_solution_coverage` and
+`requires_scoped_coverage` outputs distinguish full-solution collection from scoped collection in the receiving
+job. The `requires_native_coverage` output selects the native matrix. The `use_v3_fanin` output governs capture
+version, artifact download, final qualification, and report upload. The `include_keycloak_native_coverage`
+output selects both Keycloak ARM64 producers and compiler-symbol collection. The receiving job replans from
+its own checkout and uses the same script to compare all six decisions before importing coverage.
+The workflow's `COVERAGE_COLLECTION_DIRECTORY_NAME` sets the collection directory beneath each runner's
+temporary directory. The receiving job resolves its native capture input path on the runner before download.
+The stable `Coverage evidence gate` names the first dependency whose result blocks the gate.
+It requires successful planning, collection, packed consumers, and build. It checks the CLI candidate before
+collection and expects success when coverage is selected and a skip otherwise. A selected native matrix must
+succeed, and an unselected native matrix may succeed or be skipped. Pages deployment waits for docs export, `build` and
 that coverage gate. Existing job IDs and required check names remain available. Collection also owns the bounded slow-test
 summary and Codecov JUnit upload, so failed tests still publish diagnostics when final acceptance is skipped.
 The full report remains in `coverage-collection-diagnostics`; coverage-report upload stays behind final acceptance.
@@ -490,7 +579,8 @@ The internal `collect-coverage --repository <checkout> --dotnet <absolute-host>
 parallelism `2`, explicit exclusive list and automatic exclusivity rules as normal producer execution.
 Supply `--coverage-cli <absolute-installed-appsurface>` to collect through the verified installed CLI;
 without it, direct invocations use the source CLI through the selected SDK host. The CI collection job
-requires its same-source candidate CLI, just as the final acceptance job does.
+requires its same-source candidate CLI, just as the final acceptance job does. The candidate uploader and
+downloaders use the workflow's `COVERAGE_CLI_CANDIDATE_ARTIFACT_NAME`, which includes the run attempt.
 It checks unchanged source before and after collection and writes `coverage/collection-receipt.json` only
 after every test project and coverage artifact passes validation. It does **not** evaluate gates, write an
 acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and
@@ -505,10 +595,70 @@ least 10 minutes above `SolutionCoverageProducer.CollectionCommandTimeout`; a wo
 this. Coverage commands inside a `run`, including local collection, keep their 90-minute limit and the
 producer deadline in the [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
 
+Selected Keycloak pull-request lanes pass `--include-keycloak-native true` during collection. After the
+complete Release suite succeeds and the checkout is rechecked, collection copies the three fixed Keycloak
+assemblies and matching PDBs from the `Auth.Aspire.Keycloak.Tests` output into
+`coverage/compiler-symbols`. Before publication, the receipt writer verifies the exact staged files
+against the six source digests recorded during copying. The schema-v2 receipt binds those digests to
+the successful same-run collection. Import requires the exact files and hashes in an unlinked directory
+when the Keycloak profile is selected. The final fan-in receives that imported directory through
+`--primary-compiler-symbols` and validates the `coverlet-collector-cobertura-async-v1` proof profile.
+
+The CI collector can also accept `--observation-coverage-directory <absolute-directory>`. This option is
+limited to `collect-coverage` and requires `--coverage-cli` so the already installed same-source candidate
+CLI performs the merge. This baseline input contains exactly one unlinked
+`observation-coverage-None-{runId}-{runAttempt}` directory. Its unlinked `receipt.json`, `result.json`, and
+`coverage.cobertura.xml` bind one completed N01–N03 replay. The [schema-v2 receipt reader](ObservationReplayReceipt.cs)
+binds the selector, commit, tree, SDK, repository, run, attempt, source capture hash, completed result hash,
+and Cobertura report hash. On a [rerun](#rerunning-failed-coverage-jobs), the collector captures the current workflow identity once.
+The replay must match that attempt even when `--evidence-attempt` selects an earlier attempt for the collection
+receipt. The receipt, replay result and each case reject duplicate, missing or unexpected fields.
+The result must list N01, N02, and N03 exactly once, in order, with successful case records. The SDK is
+`10.0.402`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
+Replay input, collection output and temporary merge staging must be disjoint. A trailing directory
+separator does not change that check. Directories with a shared name prefix may be siblings.
+The bounded XML reader rejects DTDs, processing instructions, external references, source paths outside the
+checkout, and any module other than the exact Supervision and Qualification modules. Supervision classes
+must resolve under the Supervision source tree, and Qualification classes must resolve to the existing
+worker-execution source file. Both checks reject symbolic links or reparse points anywhere in the resolved
+source path, including the file itself. Each module
+must have positive source-line hits, and the Qualification hit must include the authenticated worker execution
+state machine.
+
+The collector verifies that the solution test-project inventory stays stable during collection. It validates
+every project against one timings snapshot and resolves the canonical raw report paths from those same entries.
+Only then does it copy those raw project shards plus the
+single measured N01–N03 Observation report into a fresh temporary source tree and merges that set through the
+[installed coverage CLI](../../guides/coverage-fan-in.md#installed-commands-and-request-schema). The
+already-aggregated ReportGenerator report is never an input. Before promotion, the validator checks the
+union of the original and replay source lines, including zero-hit lines. The branch denominator at each
+source line must match the largest count reported by one input. Report totals may grow by those verified
+line and branch points, and baseline covered counts must be preserved. The composed covered branch count
+at each line is bounded by the hits reported by the inputs. The patch gate also reads method rows.
+For a local function, Coverlet can report a branch under one method while ReportGenerator repeats
+the same observation under multiple methods. The validator projects the replay's per-row hits onto
+the baseline class and each distinct method only when each method matches its class observation,
+the per-row branch denominators agree and the merged method names, classes and signatures match
+the baseline. A repeated class or method disqualifies the projection. All rows still contribute to raw totals.
+The class summary is still checked independently. The original aggregate remains
+at `coverage/coverage-original.cobertura.xml`, and the retained N01–N03 result, report and receipt remain under
+`coverage/observation-coverage-supplement/None/`. A source point or summary mismatch leaves the original report
+in place. The `coverage-collection-diagnostics` artifact includes
+`coverage/observation-composition-diagnostic.json` with the first failed check, expected and actual counts,
+and, where applicable, the source line number and the upper bound on branch hits. For a branch hit range,
+`expected` is the lower bound. The validator removes temporary staging on success or failure and
+rejects a replacement link without following it. If both composition and cleanup fail, the cleanup
+diagnostic takes priority and the inner aggregate retains both failures, including cancellation.
+The composed report replaces `coverage/coverage.cobertura.xml`, so aggregate and patch
+gates consume the same primary report. The unchanged timings file remains intact, and the ordinary
+collection receipt is written afterward with the composed report hash. This intake adds observations only
+to the existing full-solution collection and does not independently close a coverage obligation.
+
 `run --scope coverage --coverage-collection <downloaded-directory>` imports that collection into fresh
 producer output. The schema-v1 receipt binds source commit/tree, SDK, Release configuration, repository,
-run and evidence attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import rejects linked
-paths, overlapping or occupied output, missing inputs, directories in place of files, malformed receipts,
+run and evidence attempt, plus SHA-256 hashes of `coverage.cobertura.xml` and `timings.json`. Import reads either
+receipt schema within a 16 KiB limit and retains the exact validated bytes after verifying the copied inputs.
+Import rejects linked paths, overlapping or occupied output, missing inputs, directories in place of files, malformed receipts,
 changed identities and altered report/timing bytes. Overlap checks reject case aliases conservatively on
 every host, including case-sensitive filesystems. Missing-file and JSON decoding errors raise
 `InvalidDataException` with the original I/O or JSON exception for diagnostics. The producer revalidates
@@ -547,37 +697,41 @@ Without history, unknown projects keep input order.
 
 ### Rerunning failed coverage jobs
 
-GitHub's [**Re-run failed jobs**](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/re-running-workflows-and-jobs)
-increases `github.run_attempt` for the whole run, but keeps successful jobs, their outputs and their
-artifacts. A job that looks for its input under the current attempt number then misses what the earlier
-job uploaded. The coverage jobs in `build.yml` therefore share an *evidence attempt*: the attempt that ran
-`coverage-evidence-plan`, published as that job's `evidence_attempt` output.
+For a transient failure in [Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml), choose a
+[GitHub rerun](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/re-running-workflows-and-jobs)
+based on which jobs must run again. If the combined report shows a coverage shortfall, check for missing
+measurements and uncovered code before retrying.
 
-| Rerun choice | Evidence attempt | What is reused |
+| What happened | Rerun choice | Why |
 | --- | --- | --- |
-| Re-run failed jobs | Unchanged, unless planning itself failed | Successful planning, candidate, native and collection jobs |
-| Re-run all jobs | The new attempt | Nothing; every job produces fresh evidence |
+| Evidence needed from a successful job is missing, expired or suspect | **Re-run all jobs** | Every producer generates fresh evidence. |
+| Observation worker qualification failed | **Re-run failed jobs** | The worker runs again. If solution coverage is selected, it produces a replay for the new attempt. |
+| The worker passed, but solution coverage collection failed or could not start | **Re-run all jobs** | Collection needs a replay from its own attempt. Retaining the successful worker job would leave only the earlier replay. |
+| Collection passed and a downstream job failed transiently | **Re-run failed jobs** | The final gate can reuse the verified collection from the same run. |
 
-The evidence attempt names the `coverage-cli-candidate-*`, `coverage-native-*` and
-`solution-coverage-collection-*` artifacts. It is also part of the candidate CLI version, the native capture
-manifests, the collection receipt and the final fan-in checks. Reuse stays within one run, so the source
-commit cannot change, and consumers still check the commit, tree, SDK and hashes.
+**Re-run failed jobs** increments `github.run_attempt` and keeps successful jobs and their outputs.
+When the plan requires solution coverage, the [Observation worker](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) publishes
+`observation-coverage-None-{runId}-{runAttempt}` for one day. The collector always checks the current
+`github.run_attempt` for this replay, even when the planning job succeeded on an earlier attempt.
+The [Linux native capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection)
+runs inside `coverage-collection`, so retrying that capture also repeats solution collection.
+
+The *evidence attempt* is the attempt that ran `coverage-evidence-plan`. That job publishes
+`evidence_attempt` for the shared `coverage-cli-candidate-*`, `coverage-native-*` and
+`solution-coverage-collection-*` artifacts, which are retained for seven days. The evidence attempt is
+also part of the candidate CLI version, the native capture manifests, the collection receipt and the final
+fan-in checks. Reuse stays within one run, so the source commit cannot change, and consumers still check
+the commit, tree, SDK and hashes.
 
 Pass it as `--evidence-attempt <n>` to `collect-coverage`, and to `run` with `--coverage-collection`.
 Without the option, the validator uses `GITHUB_RUN_ATTEMPT`. The value must be a positive integer no greater
 than `GITHUB_RUN_ATTEMPT`, and both commands must receive the same value or import rejects the collection.
+Collection receipts store the selected value as `Run.GITHUB_RUN_ATTEMPT`, including when the gate is running
+in a later attempt.
 
-Keep these limits in mind:
-
-- Use **Re-run all jobs** when the evidence itself is suspect. A failed-jobs rerun trusts jobs that passed.
-- The shared artifacts expire after 7 days. After that, only a full rerun can succeed.
-- A rerun job replaces its own earlier artifacts, including diagnostics. Download diagnostics you need before
-  rerunning. Failed native captures and packed reuse diagnostics keep the real attempt number in their names,
-  so they are not replaced.
-- The [Linux native capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection) is part of
-  `coverage-collection`. If only that capture fails, **Re-run failed jobs** repeats the whole collection.
-- In a new coverage job, use `evidence_attempt` for anything another job reads. Use `github.run_attempt` only
-  for output that no other job consumes.
+Download diagnostics you need before rerunning. A job can replace its own earlier artifacts.
+Failed native captures and packed reuse diagnostics keep the actual attempt number in their names,
+so each attempt has a distinct artifact.
 
 This does not apply to release publication. The [release artifact transport](../../docs/tailwind-artifact-provenance.md#artifact-attempt-mismatch)
 deliberately rejects receipts from an earlier attempt and requires a full rerun.
@@ -740,13 +894,16 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 ```
 
 `plan` writes `evidence-plan.json`, `selection.json` (`profileId`, `requiresPackage`, `hasProducers`,
-`requiresCoverage`, `requiresNativeCoverage`, `requiresPackageChecks`, `producerIds`) and
+`requiresCoverage`, `requiresNativeCoverage`, `requiresKeycloakNativeCoverage`, `useV3FanIn`,
+`includeKeycloakNativeCoverage`, `requiresPackageChecks`, `producerIds`) and
 `evidence-summary.md` into a fresh directory. `requiresNativeCoverage` reflects the root policy selection:
 it is true when `solution-coverage` and at least one other producer are selected, except for the
 [tool-manifest-only inventory](#tool-manifest-coverage-selection). CI uses it to select the
-native matrix and PR fan-in. `--full-coverage` does not change it, so a push to `main` keeps the matrix for the
-same changes that select it on a pull request. Test-only coverage and qualifying tool updates use the direct patch gate. `run` requires
-that exact plan and independently resolves
+native matrix. `--full-coverage` keeps the matrix selection for the same changes on main and on a pull request.
+Non-Keycloak test-only changes and qualifying tool updates use the direct patch gate. Keycloak test-only
+changes select the ARM64 native path. `useV3FanIn` is true when native coverage is required on a pull request.
+`includeKeycloakNativeCoverage` is true when that v3 route requires the Keycloak lanes.
+`run` requires that exact plan and independently resolves
 the policy and paths again before executing only its selected registrations through EvidenceHost. It
 writes the same plan/selection/summary plus `evidence-manifest.json` and declared artifacts. For an explicit
 empty profile, omit the package, version, source commit, dotnet and scratch options: no package is built,
@@ -1003,7 +1160,7 @@ A verified `TargetedComplete` result or an explicitly selected `NoEvidenceRequir
 
 `--fan-in-request /absolute/trusted-request.json` adds a required producer using [native fan-in verification](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/README.md#verified-coverage-fan-in). Supply the trusted expected source commit/tree, SDK, Release/Debug configuration, workflow run and attempt, full solution project inventory, primary capture, exactly three native captures, composed reports and gate JSON. The request is trusted configuration, not an automatically authenticated attestation.
 
-The verifier checks every input hash and recomputes composition. The independently required full-solution 95/85 aggregate gate and historical v1 patch gate retain the repository's 0.5-point tolerance, Codecov patch mode and nonempty, nondecreasing measurable patch denominators. Native-only points cannot be discarded. Restored or historical reports cannot be relabeled as current evidence. This `--fan-in-request` option retains the historical schema-v1 compatibility contract. For the checked-in [build.yml PR-native path](../../guides/coverage-fan-in.md#rollout-qualification), the repository validator selects v3 with `--native-coverage-contract-version 3` and pairs it with the full pinned event PR base and three current-attempt native captures. The installed CLI acceptance and separate read-only verification must agree on the complete typed applicability and retained diff proof. The validator option defaults to v2 for compatibility callers; the installed CLI and Dogfood defaults and historical v1/v2 behavior also remain unchanged. V1, v2 and v3 captures cannot mix or be relabeled.
+The verifier checks every input hash and recomputes composition. The independently required full-solution 95/85 aggregate gate and historical v1 patch gate retain the repository's 0.5-point tolerance, Codecov patch mode and nonempty, nondecreasing measurable patch denominators. Native-only points cannot be discarded. Restored or historical reports cannot be relabeled as current evidence. This `--fan-in-request` option retains the historical schema-v1 compatibility contract. For the checked-in [build.yml PR-native path](../../guides/coverage-fan-in.md#rollout-qualification), the repository validator selects v3 with `--native-coverage-contract-version 3` and pairs it with the full pinned event PR base and the selected current-attempt native captures. Keycloak coverage requires the three CLI captures and two ARM64 captures. The installed CLI acceptance and separate read-only verification must agree on the complete typed applicability and retained diff proof. The validator option defaults to v2 for compatibility callers; the installed CLI and Dogfood defaults and historical v1/v2 behavior also remain unchanged. V1, v2 and v3 captures cannot mix or be relabeled.
 
 The packed-storage fixture writes its explicit retention policy with owner-only access: mode `0600` on Unix and a protected current-user ACL on Windows. This satisfies the existing [private storage contract](../../guides/coverage-storage.md); it does not relax policy-file access validation. Failure artifacts redact the owned workspace path and retain at most 16 KiB of UTF-8 bytes per captured output stream, keeping the most recent complete UTF-8 text. External consumer output remains withheld. A size cap is not general secret redaction: do not pass secrets to fixture commands, because other failure details can appear in CI logs. Installed CLI assembly identity is checked only beneath the installed tool path private `.store`; at least one candidate must exist and every matching assembly must match the package archive hash, so workspace decoys cannot mask a mismatch.
 

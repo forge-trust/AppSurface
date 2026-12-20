@@ -18,7 +18,8 @@ concurrency:
 
 jobs:
   package-gate:
-    runs-on: ubuntu-latest
+    # The packed consumer browser proof requires an image supported by pinned Playwright.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -81,7 +82,7 @@ jobs:
 
       - name: Prepare pinned Aspire CLI bundle
         if: ${{ steps.plan.outputs.requires_package_checks == 'true' }}
-        run: dnx --yes aspire.cli@13.6.5 -- setup --install-path "$HOME/.aspire" --non-interactive
+        run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
 
       - name: Run and verify scoped package evidence
         id: package-evidence
@@ -116,6 +117,7 @@ jobs:
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/coverage-cli-consumer-proof/consumer/TestResults/**
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/coverage-cli-consumer-proof/logs/**
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof.md
+            ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof.likec4.*
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/NuGet.config
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/Docs.ConsumerProof.csproj
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/packages.lock.json

@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 using Xunit;
+using static ForgeTrust.AppSurface.Testing.ReceiptSettlementProtocol;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -11,136 +13,97 @@ public sealed class EvidenceReceiptSettlementProcessTests
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(100);
     private const int WindowsSharingViolation = unchecked((int)0x80070020);
 
-    [Fact]
-    public async Task NormalCompletion_JoinsCooperativeDescendantThenClearsOnlyMatchingFlight()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NormalCompletion_JoinsCooperativeDescendantThenClearsOnlyMatchingFlight(bool useAppHost)
     {
-        var tree = SettlementTree.Create();
-        using var holder = StartHolder(tree);
-        Process? client = null;
-        Process? heartbeat = null;
-        string? executionId = null;
-        string? nonce = null;
-        try
+        await using var fixture = await ReceiptSettlementFixture.StartAsync(useAppHost);
+        var tree = fixture.Tree;
+        var (executionId, nonce, _) = fixture.Channel;
+
+        // Keep the controller's write handle open through a complete polling iteration.
+        // The child must keep working until it sees the full execution ID and nonce.
+        await using (var incompleteStop = new FileStream(tree.StopPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
         {
-            await WaitForHolderAdmissionAsync(holder);
-            var channel = await WaitForJsonAsync<ChannelRecord>(tree.ChannelPath);
-            executionId = channel.ExecutionId;
-            nonce = channel.Nonce;
-            var launch = await WaitForJsonAsync<ClientLaunch>(tree.ClientPath);
-            Assert.Equal(executionId, launch.ExecutionId);
-            Assert.Equal(nonce, launch.Nonce);
-            client = OpenRecordedProcess(launch.ProcessId);
-            var firstHeartbeat = await WaitForHeartbeatAsync(tree, executionId, nonce);
-            heartbeat = OpenRecordedProcess(firstHeartbeat.ProcessId);
-
-            // Keep the controller's write handle open through a complete polling iteration.
-            // The child must keep working until it sees the full execution ID and nonce.
-            await using (var incompleteStop = new FileStream(tree.StopPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
-            {
-                await incompleteStop.WriteAsync(System.Text.Encoding.UTF8.GetBytes(executionId + "|"));
-                await incompleteStop.FlushAsync();
-                var latestSequence = ReadHeartbeats(tree, executionId, nonce).Max(static item => item.Sequence);
-                var continued = await WaitForHeartbeatAfterAsync(tree, executionId, nonce, latestSequence + 1,
-                    "heartbeat progress while the partial stop marker is open");
-                Assert.Equal(firstHeartbeat.ProcessId, continued.ProcessId);
-            }
-
-            await RequestOwnedChildStopAsync(tree, executionId, nonce);
-            await WaitForExitAsync(heartbeat, "cooperative heartbeat child");
-            await WaitForExitAsync(client, "cooperative child client");
-            await WaitForExitAsync(holder, "settlement holder");
-
-            var completion = await WaitForJsonAsync<ClientCompletion>(tree.ClientCompletedPath);
-            Assert.Equal(0, completion.HeartbeatExitCode);
-            Assert.Null(completion.ChannelFailure);
-            var settled = await WaitForJsonAsync<HolderSettlement>(tree.HolderSettledPath);
-            Assert.Equal(0, settled.ChildExitCode);
-            Assert.True(settled.SessionSettled);
-            Assert.False(settled.Unknown);
-            Assert.Null(settled.InFlightExecutionId);
-            Assert.Null(settled.PayloadDirectoryName);
-
-            var final = ReadAuthority(tree);
-            Assert.Null(final?.InFlightExecutionId);
-            Assert.Null(final?.PayloadDirectoryName);
-            Assert.Null(final?.OriginManifestDigest);
+            await incompleteStop.WriteAsync(System.Text.Encoding.UTF8.GetBytes(FormatStopMarker(executionId, "")));
+            await incompleteStop.FlushAsync();
+            var latestSequence = ReadHeartbeats(tree, executionId, nonce).Max(static item => item.Sequence);
+            var continued = await WaitForHeartbeatAfterAsync(tree, executionId, nonce, latestSequence + 1,
+                "heartbeat progress while the partial stop marker is open");
+            Assert.Equal(fixture.FirstHeartbeat.ProcessId, continued.ProcessId);
         }
-        finally
-        {
-            await CleanupOwnedProcessesAsync(tree, holder, client, heartbeat, executionId, nonce);
-            tree.Dispose();
-        }
+
+        await fixture.RequestOwnedChildStopAsync();
+        await WaitForExitAsync(fixture.HeartbeatProcess, "cooperative heartbeat child");
+        await WaitForExitAsync(fixture.Client, "cooperative child client");
+        await WaitForExitAsync(fixture.Holder, "settlement holder");
+
+        var completion = await WaitForJsonAsync<ClientCompletion>(tree.ClientCompletedPath);
+        Assert.Equal(0, completion.HeartbeatExitCode);
+        Assert.Null(completion.ChannelFailure);
+        var settled = await WaitForJsonAsync<HolderSettlement>(tree.HolderSettledPath);
+        Assert.Equal(0, settled.ChildExitCode);
+        Assert.True(settled.SessionSettled);
+        Assert.False(settled.Unknown);
+        Assert.Null(settled.InFlightExecutionId);
+        Assert.Null(settled.PayloadDirectoryName);
+
+        var final = ReadAuthority(tree);
+        Assert.Null(final?.InFlightExecutionId);
+        Assert.Null(final?.PayloadDirectoryName);
+        Assert.Null(final?.OriginManifestDigest);
     }
 
     [Fact]
     public async Task KilledHolder_LeavesLiveChildAndDurableInFlightThatRefusesContender_UntilSeparateDomainRecovery()
     {
-        var tree = SettlementTree.Create();
-        using var holder = StartHolder(tree);
-        Process? client = null;
-        Process? heartbeat = null;
-        string? executionId = null;
-        string? nonce = null;
-        try
-        {
-            await WaitForHolderAdmissionAsync(holder);
-            var channel = await WaitForJsonAsync<ChannelRecord>(tree.ChannelPath);
-            executionId = channel.ExecutionId;
-            nonce = channel.Nonce;
-            var launch = await WaitForJsonAsync<ClientLaunch>(tree.ClientPath);
-            Assert.Equal(executionId, launch.ExecutionId);
-            Assert.Equal(nonce, launch.Nonce);
-            client = OpenRecordedProcess(launch.ProcessId);
-            var firstHeartbeat = await WaitForHeartbeatAsync(tree, executionId, nonce);
-            heartbeat = OpenRecordedProcess(firstHeartbeat.ProcessId);
-            holder.Kill(entireProcessTree: false);
-            await WaitForExitAsync(holder, "holder root after non-tree kill");
-            var afterExitSequence = ReadHeartbeats(tree, executionId, nonce).Max(static item => item.Sequence);
-            var afterKill = await WaitForHeartbeatAfterAsync(tree, executionId, nonce, afterExitSequence,
-                "heartbeat progress after holder termination");
-            Assert.Equal(firstHeartbeat.ProcessId, afterKill.ProcessId);
-            Assert.False(heartbeat.HasExited);
-            Assert.False(client.HasExited);
+        await using var fixture = await ReceiptSettlementFixture.StartAsync();
+        var tree = fixture.Tree;
+        var (executionId, nonce, _) = fixture.Channel;
 
-            using var contender = StartProbe(true, "settlement-contender", tree.StoreRoot, tree.RepositoryNamespace,
-                tree.Key, tree.FactorySentinel);
-            var contenderOutput = await ReadProcessOutputAsync(contender, "receipt contender");
-            Assert.Equal(0, contender.ExitCode);
-            Assert.Equal($"contender-refused flight={executionId} reason=unresolved-execution factoryStarts=0", contenderOutput.Trim());
-            Assert.False(File.Exists(tree.FactorySentinel));
-            Assert.Equal(executionId, ReadAuthority(tree)?.InFlightExecutionId);
+        fixture.Holder.Kill(entireProcessTree: false);
+        await WaitForExitAsync(fixture.Holder, "holder root after non-tree kill");
+        var afterExitSequence = ReadHeartbeats(tree, executionId, nonce).Max(static item => item.Sequence);
+        var afterKill = await WaitForHeartbeatAfterAsync(tree, executionId, nonce, afterExitSequence,
+            "heartbeat progress after holder termination");
+        Assert.Equal(fixture.FirstHeartbeat.ProcessId, afterKill.ProcessId);
+        Assert.False(fixture.HeartbeatProcess.HasExited);
+        Assert.False(fixture.Client.HasExited);
 
-            await RequestOwnedChildStopAsync(tree, executionId, nonce);
-            await WaitForExitAsync(heartbeat, "nonce-stopped heartbeat child");
-            await WaitForExitAsync(client, "child client after holder loss");
-            var completion = await WaitForJsonAsync<ClientCompletion>(tree.ClientCompletedPath);
-            Assert.Equal(0, completion.HeartbeatExitCode);
-            Assert.NotNull(completion.ChannelFailure);
-            Assert.Equal(executionId, completion.ExecutionId);
-            Assert.Equal(nonce, completion.Nonce);
+        using var contender = StartProbe(true, "settlement-contender", tree.StoreRoot, tree.RepositoryNamespace,
+            tree.Key, tree.FactorySentinel);
+        var contenderOutput = await ReadProcessOutputAsync(contender, "receipt contender");
+        Assert.Equal(0, contender.ExitCode);
+        Assert.Equal($"contender-refused flight={executionId} reason=unresolved-execution factoryStarts=0", contenderOutput.Trim());
+        Assert.False(File.Exists(tree.FactorySentinel));
+        Assert.Equal(executionId, ReadAuthority(tree)?.InFlightExecutionId);
 
-            // Actual exit of both owned processes proves no further heartbeat can be produced.
-            Assert.True(heartbeat.HasExited);
-            Assert.True(client.HasExited);
-            Assert.NotEmpty(ReadHeartbeats(tree, executionId, nonce));
+        await fixture.RequestOwnedChildStopAsync();
+        await WaitForExitAsync(fixture.HeartbeatProcess, "nonce-stopped heartbeat child");
+        await WaitForExitAsync(fixture.Client, "child client after holder loss");
+        var completion = await WaitForJsonAsync<ClientCompletion>(tree.ClientCompletedPath);
+        Assert.Equal(0, completion.HeartbeatExitCode);
+        Assert.NotNull(completion.ChannelFailure);
+        Assert.Equal(executionId, completion.ExecutionId);
+        Assert.Equal(nonce, completion.Nonce);
 
-            // Settlement of descendants does not confer ownership of the abandoned execution marker.
-            Assert.Equal(executionId, ReadAuthority(tree)?.InFlightExecutionId);
+        // Actual exit of both owned processes proves no further heartbeat can be produced.
+        Assert.True(fixture.HeartbeatProcess.HasExited);
+        Assert.True(fixture.Client.HasExited);
+        Assert.NotEmpty(ReadHeartbeats(tree, executionId, nonce));
 
-            using var freshDomain = StartProbe(true, "settlement-fresh-domain", tree.FreshStoreRoot,
-                tree.RepositoryNamespace, tree.Key, tree.FreshFactorySentinel);
-            var freshOutput = await ReadProcessOutputAsync(freshDomain, "separate-store recovery control");
-            Assert.Equal(0, freshDomain.ExitCode);
-            Assert.Equal("fresh-domain-allowed factoryStarts=1 settled=true", freshOutput.Trim());
-            Assert.Equal("factory-started", await File.ReadAllTextAsync(tree.FreshFactorySentinel));
-            Assert.Null(EvidenceReceiptQuota.ReadAuthority(tree.FreshStoreRoot, tree.RepositoryNamespace, tree.Key)?.InFlightExecutionId);
-            Assert.Equal(executionId, ReadAuthority(tree)?.InFlightExecutionId);
-        }
-        finally
-        {
-            await CleanupOwnedProcessesAsync(tree, holder, client, heartbeat, executionId, nonce);
-            tree.Dispose();
-        }
+        // Settlement of descendants does not confer ownership of the abandoned execution marker.
+        Assert.Equal(executionId, ReadAuthority(tree)?.InFlightExecutionId);
+
+        using var freshDomain = StartProbe(true, "settlement-fresh-domain", tree.FreshStoreRoot,
+            tree.RepositoryNamespace, tree.Key, tree.FreshFactorySentinel);
+        var freshOutput = await ReadProcessOutputAsync(freshDomain, "separate-store recovery control");
+        Assert.Equal(0, freshDomain.ExitCode);
+        Assert.Equal("fresh-domain-allowed factoryStarts=1 settled=true", freshOutput.Trim());
+        Assert.Equal("factory-started", await File.ReadAllTextAsync(tree.FreshFactorySentinel));
+        Assert.Null(EvidenceReceiptQuota.ReadAuthority(tree.FreshStoreRoot, tree.RepositoryNamespace, tree.Key)?.InFlightExecutionId);
+        Assert.Equal(executionId, ReadAuthority(tree)?.InFlightExecutionId);
     }
 
     [Fact]
@@ -193,7 +156,7 @@ public sealed class EvidenceReceiptSettlementProcessTests
     public async Task WaitForJsonAsync_WaitsForExclusiveWindowsHandleToRelease()
     {
         using var tree = SettlementTree.Create();
-        var expected = new ChannelRecord(tree.ExecutionId, "nonce");
+        var expected = new ChannelRecord(tree.ExecutionId, "nonce", Environment.ProcessId);
         Task<ChannelRecord> observed;
         using (var locked = new FileStream(tree.ChannelPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
@@ -206,8 +169,246 @@ public sealed class EvidenceReceiptSettlementProcessTests
         Assert.Equal(expected, await observed);
     }
 
-    private static Process StartHolder(SettlementTree tree)
-        => StartProbe(true, "settlement-holder", tree.StoreRoot, tree.RepositoryNamespace, tree.Key, tree.ExecutionId, tree.RecordRoot);
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StartAsync_CleansUpAfterPartialStartupFailure(bool launchFails)
+    {
+        SettlementTree? tree = null;
+        var stopped = false;
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReceiptSettlementFixture.StartAsync(
+            createdTree =>
+            {
+                tree = createdTree;
+                if (launchFails) throw new InvalidOperationException("launch failed");
+                return new Process();
+            },
+            _ => throw new InvalidOperationException("admission failed"),
+            _ =>
+            {
+                stopped = true;
+                return Task.CompletedTask;
+            }));
+
+        Assert.Equal(launchFails ? "launch failed" : "admission failed", failure.Message);
+        Assert.Equal(!launchFails, stopped);
+        Assert.NotNull(tree);
+        Assert.False(Directory.Exists(tree.Root));
+    }
+
+    [Fact]
+    public async Task ClientDoesNotStartAHeartbeatIfHolderExitsBeforeReleasingIt()
+    {
+        using var tree = SettlementTree.Create();
+        var info = new ProcessStartInfo(TestDotnetHost.ResolveExisting()) { RedirectStandardInput = true };
+        info.Environment[EvidenceChildLifetimeSession.ExecutionEnvironmentName] = tree.ExecutionId;
+        info.Environment[EvidenceChildLifetimeSession.NonceEnvironmentName] = "nonce";
+        using var client = StartProbe(info, false, [ProbeAssemblyPath(), "settlement-child-client", tree.RecordRoot]);
+        client.StandardInput.Close();
+        await WaitForExitAsync(client, "client after loss of its holder");
+
+        Assert.Equal(5, client.ExitCode);
+        Assert.False(File.Exists(tree.ClientPath));
+        Assert.False(File.Exists(tree.HeartbeatPath));
+    }
+
+    [Fact]
+    public async Task StartAsync_CleansUpWhenClientExitsBeforePublishingItsLaunch()
+    {
+        using var client = StartProbe("environment-clear");
+        await WaitForExitAsync(client, "client that exited before enrollment");
+        SettlementTree? tree = null;
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReceiptSettlementFixture.StartAsync(
+            createdTree =>
+            {
+                tree = createdTree;
+                var channel = new ChannelRecord(tree.ExecutionId, "nonce", client.Id);
+                File.WriteAllBytes(tree.ChannelPath, JsonSerializer.SerializeToUtf8Bytes(channel));
+                return new Process();
+            },
+            _ => throw new InvalidOperationException("admission failed"),
+            _ => Task.CompletedTask));
+
+        Assert.Equal("admission failed", failure.Message);
+        Assert.NotNull(tree);
+        Assert.False(Directory.Exists(tree.Root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartAsync_RetainsTreeWhenHolderExitCannotBeConfirmed(bool fatalCleanup)
+    {
+        SettlementTree? tree = null;
+        Exception cleanupFailure = fatalCleanup
+            ? new BadImageFormatException("invalid holder image")
+            : new TimeoutException("holder exit unconfirmed");
+        var failure = await Record.ExceptionAsync(() => ReceiptSettlementFixture.StartAsync(
+            createdTree =>
+            {
+                tree = createdTree;
+                return new Process();
+            },
+            _ => throw new InvalidOperationException("admission failed"),
+            _ => throw cleanupFailure));
+
+        // The injected holder never started, so this test can safely remove the retained tree.
+        using var retainedTree = tree;
+        Assert.NotNull(retainedTree);
+        Assert.True(Directory.Exists(retainedTree.Root));
+        if (fatalCleanup)
+        {
+            Assert.Same(cleanupFailure, failure);
+        }
+        else
+        {
+            Assert.Collection(Assert.IsType<AggregateException>(failure).InnerExceptions,
+                startup => Assert.Equal("admission failed", Assert.IsType<InvalidOperationException>(startup).Message),
+                cleanup => Assert.Same(cleanupFailure, cleanup));
+        }
+    }
+
+    private sealed class ReceiptSettlementFixture : IAsyncDisposable
+    {
+        private readonly Func<Process, Task> _stopHolder;
+        private Process? _holder;
+        private Process? _client;
+        private Process? _heartbeat;
+        private ChannelRecord? _channel;
+        private Heartbeat? _firstHeartbeat;
+
+        private ReceiptSettlementFixture(Func<Process, Task> stopHolder)
+        {
+            _stopHolder = stopHolder;
+            Tree = SettlementTree.Create();
+        }
+
+        internal SettlementTree Tree { get; }
+        internal Process Holder => _holder ?? throw new InvalidOperationException("Holder not started.");
+        internal Process Client => _client ?? throw new InvalidOperationException("Client not observed.");
+        internal Process HeartbeatProcess => _heartbeat ?? throw new InvalidOperationException("Heartbeat not observed.");
+        internal ChannelRecord Channel => _channel ?? throw new InvalidOperationException("Channel not observed.");
+        internal Heartbeat FirstHeartbeat => _firstHeartbeat ?? throw new InvalidOperationException("Heartbeat not observed.");
+
+        /// <summary>Returns an admitted holder and its live descendants. Dispose with await using.</summary>
+        internal static Task<ReceiptSettlementFixture> StartAsync(bool useAppHost = false)
+            => StartAsync(tree => StartHolder(tree, useAppHost), WaitForHolderAdmissionAsync, StopHolderAsync);
+
+        /// <summary>
+        /// Starts and observes the owned processes, cleaning up on any startup failure. The delegates
+        /// allow tests to simulate launch, admission and exit failures without starting processes.
+        /// The caller owns the returned fixture and must dispose it asynchronously.
+        /// </summary>
+        internal static async Task<ReceiptSettlementFixture> StartAsync(
+            Func<SettlementTree, Process> startHolder, Func<Process, Task> waitForAdmission, Func<Process, Task> stopHolder)
+        {
+            var fixture = new ReceiptSettlementFixture(stopHolder);
+            try
+            {
+                fixture._holder = startHolder(fixture.Tree);
+                await waitForAdmission(fixture._holder);
+                var channel = await fixture.ReadChannelAsync();
+                fixture._client = Process.GetProcessById(channel.ClientProcessId);
+                await fixture.VerifyClientLaunchAsync();
+                fixture._firstHeartbeat = await WaitForHeartbeatAsync(fixture.Tree, channel.ExecutionId, channel.Nonce);
+                fixture._heartbeat = Process.GetProcessById(fixture._firstHeartbeat.ProcessId);
+                return fixture;
+            }
+            catch (Exception startupFailure)
+            {
+                try
+                {
+                    await fixture.DisposeAsync();
+                }
+                catch (Exception cleanupFailure) when (ExceptionFilters.IsNonFatal(cleanupFailure))
+                {
+                    throw new AggregateException("Receipt settlement startup and cleanup both failed.", startupFailure, cleanupFailure);
+                }
+
+                throw;
+            }
+        }
+
+        private async Task<ChannelRecord> ReadChannelAsync()
+        {
+            var channel = await WaitForJsonAsync<ChannelRecord>(Tree.ChannelPath);
+            Assert.Equal(Tree.ExecutionId, channel.ExecutionId);
+            _channel ??= channel;
+            Assert.Equal(_channel, channel);
+            return channel;
+        }
+
+        private async Task VerifyClientLaunchAsync()
+        {
+            var launch = await WaitForJsonAsync<ClientLaunch>(Tree.ClientPath);
+            Assert.Equal(Channel.ExecutionId, launch.ExecutionId);
+            Assert.Equal(Channel.Nonce, launch.Nonce);
+            Assert.Equal(Channel.ClientProcessId, launch.ProcessId);
+        }
+
+        /// <summary>Requests a cooperative stop only after verifying the channel and the child's heartbeat.</summary>
+        internal async Task RequestOwnedChildStopAsync()
+        {
+            var (executionId, nonce, _) = await ReadChannelAsync();
+            var heartbeat = await WaitForHeartbeatAsync(Tree, executionId, nonce);
+            Assert.Equal(nonce, heartbeat.Nonce);
+            await File.WriteAllTextAsync(Tree.StopPath, FormatStopMarker(executionId, nonce));
+        }
+
+        private async Task JoinDescendantsAsync()
+        {
+            // The holder publishes the PID before releasing the client. A failed client may
+            // never write its own launch record, so cleanup must use the holder's record.
+            if (File.Exists(Tree.ChannelPath))
+            {
+                var (executionId, nonce, clientId) = await ReadChannelAsync();
+                await File.WriteAllTextAsync(Tree.StopPath, FormatStopMarker(executionId, nonce));
+                _client ??= TryOpenRecordedProcess(clientId);
+                if (_client is { HasExited: false }) await WaitForExitAsync(_client, "owned child client during cleanup");
+
+                var ownedHeartbeat = ReadHeartbeats(Tree, executionId, nonce).FirstOrDefault();
+                if (ownedHeartbeat is not null) _heartbeat ??= TryOpenRecordedProcess(ownedHeartbeat.ProcessId);
+            }
+
+            if (_heartbeat is { HasExited: false }) await WaitForExitAsync(_heartbeat, "owned heartbeat during cleanup");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            using var holder = _holder;
+            try
+            {
+                if (holder is not null)
+                {
+                    await _stopHolder(holder);
+                    await JoinDescendantsAsync();
+                }
+
+                // Keep the records if process exit could not be confirmed.
+                Tree.Dispose();
+            }
+            finally
+            {
+                // JoinDescendantsAsync can open either handle during failed startup.
+                _heartbeat?.Dispose();
+                _client?.Dispose();
+            }
+        }
+    }
+
+    private static Process StartHolder(SettlementTree tree, bool useAppHost)
+    {
+        string[] arguments = ["settlement-holder", tree.StoreRoot, tree.RepositoryNamespace, tree.Key, tree.ExecutionId, tree.RecordRoot];
+        if (!useAppHost) return StartProbe(true, arguments);
+
+        // Exercise the Windows apphost name on every OS. On Windows it already exists beside the DLL.
+        var assembly = ProbeAssemblyPath();
+        var name = Path.GetFileNameWithoutExtension(assembly) + ".exe";
+        var executable = OperatingSystem.IsWindows()
+            ? TestPathUtils.PathUnder(Path.GetDirectoryName(assembly)!, name)
+            : CoverageLeaseProbeStager.Stage(TestPathUtils.PathUnder(tree.Root, "apphost"), name);
+        return StartProbe(new ProcessStartInfo(executable), true, arguments);
+    }
 
     private static async Task WaitForHolderAdmissionAsync(Process holder)
     {
@@ -237,16 +438,6 @@ public sealed class EvidenceReceiptSettlementProcessTests
             .Where(item => item is not null && item.ExecutionId == executionId && item.Nonce == nonce)
             .Select(static item => item!)
             .ToArray();
-    }
-
-    private static async Task RequestOwnedChildStopAsync(SettlementTree tree, string executionId, string nonce)
-    {
-        var channel = await WaitForJsonAsync<ChannelRecord>(tree.ChannelPath);
-        Assert.Equal(executionId, channel.ExecutionId);
-        Assert.Equal(nonce, channel.Nonce);
-        var heartbeat = await WaitForHeartbeatAsync(tree, executionId, nonce);
-        Assert.Equal(nonce, heartbeat.Nonce);
-        await File.WriteAllTextAsync(tree.StopPath, executionId + "|" + nonce);
     }
 
     private static Task<T> WaitForJsonAsync<T>(string path)
@@ -293,9 +484,6 @@ public sealed class EvidenceReceiptSettlementProcessTests
         }
     }
 
-    private static Process OpenRecordedProcess(int processId)
-        => Process.GetProcessById(processId);
-
     private static async Task WaitForExitAsync(Process process, string description)
     {
         using var timeout = new CancellationTokenSource(ProcessDeadline);
@@ -320,43 +508,31 @@ public sealed class EvidenceReceiptSettlementProcessTests
 
     private static Process StartProbe(bool redirectOutput, params string[] arguments)
     {
-        var info = new ProcessStartInfo("dotnet")
-        {
-            UseShellExecute = false,
-            RedirectStandardOutput = redirectOutput,
-            RedirectStandardError = redirectOutput,
-        };
+        var info = new ProcessStartInfo(TestDotnetHost.ResolveExisting());
         info.ArgumentList.Add(ProbeAssemblyPath());
+        return StartProbe(info, redirectOutput, arguments);
+    }
+
+    private static Process StartProbe(ProcessStartInfo info, bool redirectOutput, string[] arguments)
+    {
+        info.UseShellExecute = false;
+        info.RedirectStandardOutput = redirectOutput;
+        info.RedirectStandardError = redirectOutput;
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         return Process.Start(info) ?? throw new InvalidOperationException("The receipt settlement probe did not start.");
     }
 
     private static string ProbeAssemblyPath()
     {
-        var configuration = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
-            .Parent?.Name ?? "Debug";
-        var probe = Path.Join(FindRepositoryRoot(), "tests", "ForgeTrust.AppSurface.CoverageLeaseProbe", "bin",
-            configuration, "net10.0", "ForgeTrust.AppSurface.CoverageLeaseProbe.dll");
+        var probe = CoverageLeaseProbeStager.ResolveAssemblyPath();
         Assert.True(File.Exists(probe), $"The receipt settlement probe was not built: {probe}");
         return probe;
-    }
-
-    private static string FindRepositoryRoot()
-    {
-        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-        {
-            if (File.Exists(Path.Join(directory.FullName, "Cli", "ForgeTrust.AppSurface.Cli.Tests", "ForgeTrust.AppSurface.Cli.Tests.csproj")))
-                return directory.FullName;
-        }
-
-        throw new DirectoryNotFoundException("Could not locate the repository root for the receipt settlement probe.");
     }
 
     private static EvidenceReceiptState? ReadAuthority(SettlementTree tree)
         => EvidenceReceiptQuota.ReadAuthority(tree.StoreRoot, tree.RepositoryNamespace, tree.Key);
 
-    private static async Task CleanupOwnedProcessesAsync(SettlementTree tree, Process holder, Process? client,
-        Process? heartbeat, string? executionId, string? nonce)
+    private static async Task StopHolderAsync(Process holder)
     {
         if (!holder.HasExited)
         {
@@ -364,39 +540,7 @@ public sealed class EvidenceReceiptSettlementProcessTests
             using var holderTimeout = new CancellationTokenSource(ProcessDeadline);
             await holder.WaitForExitAsync(holderTimeout.Token);
         }
-
-        try
-        {
-            // The holder writes the channel before it starts the client. Recover that record
-            // even when admission stdout or the first client observation did not arrive.
-            if (File.Exists(tree.ChannelPath))
-            {
-                var channel = await WaitForJsonAsync<ChannelRecord>(tree.ChannelPath);
-                Assert.Equal(tree.ExecutionId, channel.ExecutionId);
-                Assert.Equal(executionId ?? channel.ExecutionId, channel.ExecutionId);
-                Assert.Equal(nonce ?? channel.Nonce, channel.Nonce);
-                executionId = channel.ExecutionId;
-                nonce = channel.Nonce;
-
-                // Write the stop request before waiting for the client so a late heartbeat can exit.
-                await File.WriteAllTextAsync(tree.StopPath, executionId + "|" + nonce);
-                var launch = await WaitForJsonAsync<ClientLaunch>(tree.ClientPath);
-                Assert.Equal(executionId, launch.ExecutionId);
-                Assert.Equal(nonce, launch.Nonce);
-                client ??= TryOpenRecordedProcess(launch.ProcessId);
-                if (client is { HasExited: false }) await WaitForExitAsync(client, "owned child client during cleanup");
-
-                var ownedHeartbeat = ReadHeartbeats(tree, executionId, nonce).FirstOrDefault();
-                if (ownedHeartbeat is not null) heartbeat ??= TryOpenRecordedProcess(ownedHeartbeat.ProcessId);
-            }
-            if (heartbeat is { HasExited: false }) await WaitForExitAsync(heartbeat, "owned heartbeat during cleanup");
-            if (!holder.HasExited) throw new InvalidOperationException("Owned receipt holder remained alive after cleanup.");
-        }
-        finally
-        {
-            client?.Dispose();
-            heartbeat?.Dispose();
-        }
+        if (!holder.HasExited) throw new InvalidOperationException("Owned receipt holder remained alive after cleanup.");
     }
 
     private static Process? TryOpenRecordedProcess(int processId)
@@ -411,9 +555,9 @@ public sealed class EvidenceReceiptSettlementProcessTests
         {
             Root = root;
             ExecutionId = executionId;
-            StoreRoot = Path.Join(root, "store");
-            FreshStoreRoot = Path.Join(root, "fresh-store");
-            RecordRoot = Path.Join(root, "records");
+            StoreRoot = TestPathUtils.PathUnder(root, "store");
+            FreshStoreRoot = TestPathUtils.PathUnder(root, "fresh-store");
+            RecordRoot = TestPathUtils.PathUnder(root, "records");
             Directory.CreateDirectory(RecordRoot);
         }
 
@@ -424,17 +568,17 @@ public sealed class EvidenceReceiptSettlementProcessTests
         internal string RecordRoot { get; }
         internal string RepositoryNamespace { get; } = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("settlement-repo"u8));
         internal string Key { get; } = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("settlement-key"u8));
-        internal string ChannelPath => Path.Join(RecordRoot, "holder-channel.json");
-        internal string ClientPath => Path.Join(RecordRoot, "child-client.json");
-        internal string ClientCompletedPath => Path.Join(RecordRoot, "child-client-completed.json");
-        internal string HeartbeatPath => Path.Join(RecordRoot, "heartbeat.jsonl");
-        internal string StopPath => Path.Join(RecordRoot, "stop-child.txt");
-        internal string HolderSettledPath => Path.Join(RecordRoot, "holder-settled.json");
-        internal string FactorySentinel => Path.Join(RecordRoot, "factory-started.txt");
-        internal string FreshFactorySentinel => Path.Join(RecordRoot, "fresh-factory-started.txt");
+        internal string ChannelPath => TestPathUtils.PathUnder(RecordRoot, ChannelFile);
+        internal string ClientPath => TestPathUtils.PathUnder(RecordRoot, ClientFile);
+        internal string ClientCompletedPath => TestPathUtils.PathUnder(RecordRoot, ClientCompletedFile);
+        internal string HeartbeatPath => TestPathUtils.PathUnder(RecordRoot, HeartbeatFile);
+        internal string StopPath => TestPathUtils.PathUnder(RecordRoot, StopFile);
+        internal string HolderSettledPath => TestPathUtils.PathUnder(RecordRoot, HolderSettledFile);
+        internal string FactorySentinel => TestPathUtils.PathUnder(RecordRoot, FactoryFile);
+        internal string FreshFactorySentinel => TestPathUtils.PathUnder(RecordRoot, FreshFactoryFile);
 
         internal static SettlementTree Create()
-            => new(Path.Join(Path.GetTempPath(), "evidence-receipt-settlement-" + Guid.NewGuid().ToString("N")),
+            => new(TestPathUtils.PathUnder(Path.GetTempPath(), "evidence-receipt-settlement-" + Guid.NewGuid().ToString("N")),
                 "exec_" + Guid.NewGuid().ToString("N"));
 
         public void Dispose()
@@ -443,10 +587,4 @@ public sealed class EvidenceReceiptSettlementProcessTests
         }
     }
 
-    private sealed record ChannelRecord(string ExecutionId, string Nonce);
-    private sealed record ClientLaunch(int ProcessId, string ExecutionId, string Nonce);
-    private sealed record ClientCompletion(int ProcessId, string ExecutionId, string Nonce, int HeartbeatExitCode, string? ChannelFailure);
-    private sealed record Heartbeat(int ProcessId, string ExecutionId, string Nonce, int Sequence, DateTimeOffset ObservedAt);
-    private sealed record HolderSettlement(int ChildExitCode, bool SessionSettled, bool Unknown,
-        string? InFlightExecutionId, string? PayloadDirectoryName);
 }

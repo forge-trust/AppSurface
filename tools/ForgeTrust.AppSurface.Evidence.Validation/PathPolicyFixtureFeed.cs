@@ -1,13 +1,7 @@
 using System.Collections.Immutable;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
-
-/// <summary>Identifies the Git tree that supplies the historical Config packages.</summary>
-/// <param name="Repository">Repository containing the pinned commit object.</param>
-/// <param name="Commit">Exact commit object ID used to materialize the historical source.</param>
-internal readonly record struct PathPolicyConfigFixtureBaseline(string Repository, string Commit);
 
 /// <summary>Identifies the source and dependency set needed by a fixture compiler context.</summary>
 internal enum PathPolicyFixturePackages
@@ -20,26 +14,21 @@ internal enum PathPolicyFixturePackages
 
     /// <summary>The Docs package and its first-party dependencies built from the snapshot under analysis.</summary>
     DocsCandidate,
+
+    /// <summary>The LikeC4 consumer requires both source-built packages even when the Docs overlay is available.</summary>
+    DocsLikeC4Candidate,
 }
 
-/// <summary>Prepares the matching package family for a path-policy compiler snapshot.</summary>
-/// <remarks>The compatibility verifier still owns execution of the historical and candidate fixtures.</remarks>
+/// <summary>Classifies fixture projects and prepares the source-built feed for Docs compiler captures.</summary>
+/// <remarks>Config fixtures receive their feeds from <see cref="PathPolicyCompatibilityInputs"/>.</remarks>
 internal sealed class PathPolicyFixtureFeed
 {
-    private const string HistoricalCommitResource = "ForgeTrust.AppSurface.Evidence.Validation.ConfigBaselineCommit.txt";
-    private const string HistoricalVersion = "0.1.0-previous.540b59f7";
     private const string CandidateVersion = "0.2.0-pathpolicy";
     private const string ConfigFixtureRoot = "tests/config-key-compatibility/";
     private const string RazorWireProject = "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj";
-    // Keep these package lists in sync with the first-party fixture dependency graphs.
-    // Source mapping causes restore to fail if the snapshot feed lacks a required first-party package.
-    private static readonly ImmutableArray<string> ConfigProjects =
-    [
-        "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
-        "Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj",
-        "Config/ForgeTrust.AppSurface.Config.LocalSecrets/ForgeTrust.AppSurface.Config.LocalSecrets.csproj",
-        "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/ForgeTrust.AppSurface.Config.GoogleSecretManager.csproj",
-    ];
+    private const string LikeC4Consumer = "examples/appsurface-likec4-package-consumer/Consumer.csproj";
+    private const string LikeC4Project = "Web/ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj";
+    // Source mapping causes restore to fail if this list omits a required first-party Docs package.
     private static readonly ImmutableArray<string> DocsProjects =
     [
         "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
@@ -54,41 +43,19 @@ internal sealed class PathPolicyFixtureFeed
         RazorWireProject,
         "Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj",
     ];
-    private static readonly string[] CandidateVersionProperties =
-    [
-        "AppSurfaceCorePackageVersion", "AppSurfaceConfigPackageVersion",
-        "AppSurfaceLocalSecretsPackageVersion", "AppSurfaceGooglePackageVersion",
-    ];
 
     private readonly string _root;
-    private readonly PathPolicyFixturePackages _family;
 
-    private PathPolicyFixtureFeed(string root, PathPolicyFixturePackages family)
+    private PathPolicyFixtureFeed(string root)
     {
         _root = root;
-        _family = family;
     }
 
-    /// <summary>Reads the full historical Config commit shared by the compatibility script and hosted job.</summary>
-    /// <returns>The lowercase SHA-1 object ID embedded in the validator.</returns>
-    /// <exception cref="InvalidOperationException">The commit resource is missing or invalid.</exception>
-    internal static string ReadHistoricalCommit()
-    {
-        using var resource = typeof(PathPolicyFixtureFeed).Assembly.GetManifestResourceStream(HistoricalCommitResource)
-            ?? throw new InvalidOperationException("The validator is missing the historical Config fixture baseline commit.");
-        using var reader = new StreamReader(resource);
-        var commit = reader.ReadToEnd().TrimEnd('\r', '\n');
-        if (commit.Length != 40 || !commit.All(char.IsAsciiHexDigitLower))
-            throw new InvalidOperationException("The historical Config fixture baseline must be a full lowercase SHA-1 commit.");
-
-        return commit;
-    }
-
-    /// <summary>Returns the immutable list of first-party projects packed for a fixture family.</summary>
-    /// <param name="family">The selected fixture package family.</param>
-    /// <returns>Repository-relative project paths in pack order.</returns>
-    internal static ImmutableArray<string> GetProjectsToPack(PathPolicyFixturePackages family) =>
-        family == PathPolicyFixturePackages.DocsCandidate ? DocsProjects : ConfigProjects;
+    /// <summary>Returns the package IDs and projects packed for the Docs fixtures.</summary>
+    /// <param name="includeLikeC4">Include the optional module for snapshots containing its package consumer.</param>
+    /// <returns>Package IDs and repository-relative project paths in pack order.</returns>
+    internal static IEnumerable<(string Id, string ProjectPath)> GetDocsPackagesToPack(bool includeLikeC4) =>
+        (includeLikeC4 ? DocsProjects.Add(LikeC4Project) : DocsProjects).Select(project => (Path.GetFileNameWithoutExtension(project), project));
 
     /// <summary>Returns the fixture's package family, or null for ordinary project builds.</summary>
     /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
@@ -101,57 +68,30 @@ internal sealed class PathPolicyFixtureFeed
         "tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj" or
         "tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj" or
         "tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj" => PathPolicyFixturePackages.DocsCandidate,
+        LikeC4Consumer => PathPolicyFixturePackages.DocsLikeC4Candidate,
         _ => null,
     };
 
-    /// <summary>Packs the fixture's current or historical source tree into a fresh local feed.</summary>
+    /// <summary>Packs the Docs fixture packages from the snapshot into a fresh local feed.</summary>
     /// <param name="snapshotRoot">Configuration-specific source snapshot. Candidate packs build in this snapshot.</param>
-    /// <param name="scratch">Run-owned directory for the feed, historical snapshot, restore inputs and logs.</param>
+    /// <param name="scratch">Run-owned directory for the feed, restore inputs and logs.</param>
     /// <param name="dotnet">Pinned .NET SDK executable.</param>
     /// <param name="configuration">Build configuration shared by package production and compiler capture.</param>
-    /// <param name="family">Package family selected for the fixture.</param>
-    /// <param name="baseline">Historical source identity. Required for the historical Config family.</param>
-    /// <param name="cancellationToken">Cancels Git materialization and SDK pack commands.</param>
+    /// <param name="cancellationToken">Cancels SDK pack commands.</param>
     /// <returns>The prepared feed used to configure subsequent compiler captures.</returns>
-    internal static async Task<PathPolicyFixtureFeed> PrepareAsync(string snapshotRoot,
-        string scratch, string dotnet, string configuration, PathPolicyFixturePackages family,
-        PathPolicyConfigFixtureBaseline? baseline, CancellationToken cancellationToken)
+    internal static async Task<PathPolicyFixtureFeed> PrepareDocsAsync(string snapshotRoot,
+        string scratch, string dotnet, string configuration, CancellationToken cancellationToken)
     {
-        var historical = family == PathPolicyFixturePackages.ConfigHistorical;
-        var root = Directory.CreateDirectory(PathUtils.PathUnder(scratch, family.ToString())).FullName;
+        var root = Directory.CreateDirectory(PathUtils.PathUnder(scratch, nameof(PathPolicyFixturePackages.DocsCandidate))).FullName;
         var feed = Directory.CreateDirectory(PathUtils.PathUnder(root, "feed")).FullName;
-        var source = snapshotRoot;
-        var version = historical ? HistoricalVersion : CandidateVersion;
-        if (historical)
+        // The workspace shares one feed across captures, including on snapshots predating LikeC4.
+        var includeLikeC4 = File.Exists(PathUtils.PathUnder(snapshotRoot, LikeC4Consumer.Split('/')));
+        foreach (var (id, relativeProject) in GetDocsPackagesToPack(includeLikeC4))
         {
-            var historicalSource = baseline ?? throw new InvalidOperationException(
-                "Path policy requires repository history for the Config compatibility fixtures.");
-            source = PathUtils.PathUnder(root, "source");
-            RepositoryTreeSnapshot tree;
-            try
-            {
-                tree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(
-                    historicalSource.Repository, historicalSource.Commit, cancellationToken).ConfigureAwait(false);
-            }
-            catch (InvalidOperationException exception)
-            {
-                throw new InvalidOperationException(
-                    $"Could not read the historical Config fixture baseline '{historicalSource.Commit}'. " +
-                    "Fetch the exact commit before running path policy. " + exception.Message, exception);
-            }
-            await RepositoryGitChanges.MaterializePathPolicyTreeAsync(historicalSource.Repository, tree, source, root, cancellationToken)
-                .ConfigureAwait(false);
-            File.Copy(PathUtils.PathUnder(snapshotRoot, "tests", "config-key-compatibility", "old-build", "Directory.Build.targets"),
-                PathUtils.PathUnder(source, "Directory.Build.targets"), overwrite: true);
-        }
-
-        foreach (var relativeProject in GetProjectsToPack(family))
-        {
-            var id = Path.GetFileNameWithoutExtension(relativeProject);
-            var project = PathUtils.PathUnder(source, relativeProject.Split('/'));
+            var project = PathUtils.PathUnder(snapshotRoot, relativeProject.Split('/'));
             var start = PackedProofProcess.CreateStartInfo(dotnet,
                 ["pack", project, "--configuration", configuration, "--output", feed, "-m:1",
-                    "-p:Version=" + version, "-p:PackageVersion=" + version, "-p:RestoreLockedMode=" + (historical ? "false" : "true")],
+                    "-p:Version=" + CandidateVersion, "-p:PackageVersion=" + CandidateVersion, "-p:RestoreLockedMode=true"],
                 snapshotRoot);
             // The isolated compiler feed uses the Git snapshot's assets. Release packs verify freshness separately.
             if (relativeProject == RazorWireProject)
@@ -165,52 +105,33 @@ internal sealed class PathPolicyFixtureFeed
                     ? File.ReadLines(log).FirstOrDefault(line => line.Contains("error ", StringComparison.OrdinalIgnoreCase))
                     : null;
                 throw new InvalidOperationException(
-                    $"Path policy failed to pack '{id}' for {family} compiler context (exit {result.ExitCode}). {diagnostic}");
+                    $"Path policy failed to pack '{id}' for {nameof(PathPolicyFixturePackages.DocsCandidate)} compiler context (exit {result.ExitCode}). {diagnostic}");
             }
-            if (!File.Exists(PathUtils.PathUnder(feed, id + "." + version + ".nupkg")))
-                throw new InvalidOperationException($"Path policy pack did not produce '{id}' version '{version}'.");
+            if (!File.Exists(PathUtils.PathUnder(feed, id + "." + CandidateVersion + ".nupkg")))
+                throw new InvalidOperationException($"Path policy pack did not produce '{id}' version '{CandidateVersion}'.");
         }
 
         // All first-party references must resolve from this exact source-built family.
-        new XElement("configuration",
-            new XElement("packageSources",
-                new XElement("clear"),
-                new XElement("add", new XAttribute("key", "fixture"), new XAttribute("value", feed)),
-                new XElement("add", new XAttribute("key", "nuget.org"), new XAttribute("value", "https://api.nuget.org/v3/index.json"))),
-            new XElement("packageSourceMapping",
-                new XElement("clear"),
-                new XElement("packageSource", new XAttribute("key", "fixture"),
-                    new XElement("package", new XAttribute("pattern", "ForgeTrust.*"))),
-                new XElement("packageSource", new XAttribute("key", "nuget.org"),
-                    new XElement("package", new XAttribute("pattern", "*")))))
-            .Save(PathUtils.PathUnder(root, "NuGet.Config"));
-        return new(root, family);
+        PathPolicyRestoreConfig.WriteSourceBuilt(PathUtils.PathUnder(root, "NuGet.Config"), feed);
+        return new(root);
     }
 
-    /// <summary>Adds the fixture's exact versions, isolated package cache, and fresh per-project lock path.</summary>
+    /// <summary>Prepares restore arguments for this fixture feed and creates the project's private lock directory.</summary>
     /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
-    /// <param name="arguments">The SDK build arguments to extend with the fixture restore inputs.</param>
-    internal void AddCompilerArguments(string project, List<string> arguments)
+    /// <returns>SDK arguments that select the isolated source map, package cache, lock path, and package versions.</returns>
+    internal IReadOnlyList<string> GetRestoreArguments(string project)
     {
         var lockRoot = Directory.CreateDirectory(PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project))).FullName;
-        arguments.AddRange([
-            "-p:RestoreConfigFile=" + PathUtils.PathUnder(_root, "NuGet.Config"),
-            "-p:RestorePackagesPath=" + PathUtils.PathUnder(_root, "packages"),
-            "-p:NuGetLockFilePath=" + PathUtils.PathUnder(lockRoot, "packages.lock.json"),
-            "-p:RestoreLockedMode=false",
-        ]);
-        switch (_family)
-        {
-            case PathPolicyFixturePackages.ConfigHistorical:
-                arguments.Add("-p:AppSurfacePackageVersion=[" + HistoricalVersion + "]");
-                break;
-            case PathPolicyFixturePackages.ConfigCandidate:
-                arguments.AddRange(CandidateVersionProperties.Select(property => "-p:" + property + "=[" + CandidateVersion + "]"));
-                break;
-            case PathPolicyFixturePackages.DocsCandidate:
-                // The authored projects restore from outside the monorepo in the Docs artifact proofs.
-                arguments.AddRange(["-p:AppSurfacePackageVersion=" + CandidateVersion, "-p:ManagePackageVersionsCentrally=false"]);
-                break;
-        }
+        // The authored projects restore from outside the monorepo in the Docs artifact proofs.
+        List<string> arguments = [
+            .. PathPolicyRestoreConfig.CreateFixtureArguments(PathUtils.PathUnder(_root, "NuGet.Config"),
+                PathUtils.PathUnder(_root, "packages"), PathUtils.PathUnder(lockRoot, "packages.lock.json")),
+            "-p:AppSurfacePackageVersion=" + CandidateVersion,
+            "-p:ManagePackageVersionsCentrally=false",
+        ];
+        // Only the packed-consumer proof stages the model and runs its generator.
+        if (project == LikeC4Consumer)
+            arguments.Add("-p:AppSurfaceDocsLikeC4Enabled=false");
+        return arguments;
     }
 }

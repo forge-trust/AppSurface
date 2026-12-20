@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -194,6 +195,9 @@ internal sealed class EvidenceChildLifetimeSession : IAsyncDisposable
             catch (OperationCanceledException) when (_acceptStop.IsCancellationRequested)
             { pipe.Dispose(); return; }
             catch (ObjectDisposedException) when (_acceptStop.IsCancellationRequested)
+            { pipe.Dispose(); return; }
+            catch (SocketException error) when (_acceptStop.IsCancellationRequested
+                && error.SocketErrorCode == SocketError.OperationAborted)
             { pipe.Dispose(); return; }
             catch (IOException)
             {

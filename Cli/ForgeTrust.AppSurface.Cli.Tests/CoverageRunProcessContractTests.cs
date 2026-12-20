@@ -1,8 +1,11 @@
+extern alias DogfoodAssembly;
+
 using System.Text;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using CoverageDogfoodCommand = DogfoodAssembly::CoverageDogfoodCommand;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -455,6 +458,29 @@ public sealed class CoverageRunProcessContractTests
     }
 
     [Theory]
+    [InlineData("streams", 0)]
+    [InlineData("stdout", 8192)]
+    [InlineData("stderr", 8192)]
+    public async Task DogfoodCommandDrainsBothStreamsAndRejectsEitherOverflow(string mode, int excess)
+    {
+        using var directory = TestDirectory.Create();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var limit = CoverageDogfoodCommand.MaximumOutputCharacters;
+        var request = CreateProbeRequest(directory.Path, mode, (limit + excess).ToString());
+
+        var result = await CoverageDogfoodCommand.RunAsync(directory.Path, TestDotnetHost.ResolveExisting(),
+            request.Arguments, deadline.Token);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(mode == "stderr" ? 0 : limit, result.StandardOutput.Length);
+        if (excess == 0)
+            Assert.Equal(result.StandardOutput, result.RequireSuccessfulOutput());
+        else
+            Assert.Contains("exceeded its output limit", Assert.Throws<InvalidDataException>(
+                () => result.RequireSuccessfulOutput()).Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, true)]
     public async Task BinaryCaptureRejectsConflictingTextOrLogModes(bool strictUtf8, bool useLog)
@@ -690,7 +716,7 @@ public sealed class CoverageRunProcessContractTests
         var arguments = new List<string> { FindProbeAssembly(), "process", mode };
         arguments.AddRange(modeArguments);
         return new CoverageRunProcessRequest(
-            "dotnet",
+            TestDotnetHost.ResolveExisting(),
             arguments,
             workingDirectory,
             null,
@@ -700,28 +726,10 @@ public sealed class CoverageRunProcessContractTests
 
     private static string FindProbeAssembly()
     {
-        var baseDirectory = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
-        var output = new DirectoryInfo(baseDirectory);
-        var configuration = output.Parent?.Name ?? "Debug";
-        var targetFramework = output.Name;
-        for (var directory = output; directory is not null; directory = directory.Parent)
-        {
-            if (File.Exists(Path.Join(directory.FullName, "Cli", "ForgeTrust.AppSurface.Cli.Tests", "ForgeTrust.AppSurface.Cli.Tests.csproj")))
-            {
-                var probeAssembly = Path.Join(
-                    directory.FullName,
-                    "tests",
-                    "ForgeTrust.AppSurface.CoverageLeaseProbe",
-                    "bin",
-                    configuration,
-                    targetFramework,
-                    "ForgeTrust.AppSurface.CoverageLeaseProbe.dll");
-                Assert.True(File.Exists(probeAssembly), $"The process probe was not built: {probeAssembly}");
-                return probeAssembly;
-            }
-        }
-
-        throw new InvalidOperationException("The AppSurface repository root could not be found from the test output directory.");
+        var targetFramework = new DirectoryInfo(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory)).Name;
+        var probeAssembly = CoverageLeaseProbeStager.ResolveAssemblyPath(targetFramework);
+        Assert.True(File.Exists(probeAssembly), $"The process probe was not built: {probeAssembly}");
+        return probeAssembly;
     }
 
     private static CoverageRunWatchdogSupervisor CreateSupervisor(FakeInMemoryConsole console)
