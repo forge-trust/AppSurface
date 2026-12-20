@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Cli;
@@ -156,7 +157,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         var started = context.TimeProvider.GetTimestamp();
         var scratch = _options.ScratchRoot ?? Path.Join(Path.GetTempPath(), "appsurface-test-evidence-" + Guid.NewGuid().ToString("N"));
         var outcomes = new TestProjectOutcome?[declared.Count];
-        var discovered = new int[declared.Count];
+        var discovered = new (int Count, string? SelectionSha256)[declared.Count];
         LastProjects = [];
         LastTracePath = null;
         try
@@ -173,10 +174,15 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             {
                 for (var index = 0; index < declared.Count; index++)
                 {
-                    // A project whose listing finished before the deadline keeps its discovered count in the receipt.
+                    // A project whose listing finished before the deadline keeps its discovered count and selection
+                    // digest in the receipt.
                     var reason = index == inFlight ? TestRunReason.DeadlineExceeded : TestRunReason.NotRun;
-                    var counts = new TestRunCounts(discovered[index], 0, 0, 0, 0);
-                    outcomes[index] ??= Outcome(declared[index], reason, "deadline") with { Counts = counts };
+                    var counts = new TestRunCounts(discovered[index].Count, 0, 0, 0, 0);
+                    outcomes[index] ??= Outcome(declared[index], reason, "deadline") with
+                    {
+                        Counts = counts,
+                        SelectionSha256 = discovered[index].SelectionSha256,
+                    };
                 }
             }
 
@@ -212,7 +218,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
     private async Task RunProjectsAsync(
         IReadOnlyList<EvidenceTestProject> declared,
         TestProjectOutcome?[] outcomes,
-        int[] discovered,
+        (int Count, string? SelectionSha256)[] discovered,
         string scratch,
         Action<int> setInFlight,
         CancellationToken cancellationToken)
@@ -221,7 +227,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         var projects = new TestRunProject?[declared.Count];
         for (var index = 0; index < declared.Count; index++)
         {
-            var fullPath = Path.GetFullPath(Path.Join(root, declared[index].Path.Replace('/', Path.DirectorySeparatorChar)));
+            var fullPath = PathUtils.PathUnder(root, declared[index].Path.Replace('/', Path.DirectorySeparatorChar));
             if (File.Exists(fullPath) && IsInside(root, ResolveRealPath(fullPath)))
             {
                 projects[index] = new TestRunProject(declared[index].Path, fullPath, EvidenceTestProducerContract.GetEffectiveFilter(declared[index]));
@@ -266,7 +272,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         TestRunProject project,
         int index,
         int count,
-        int[] discovered,
+        (int Count, string? SelectionSha256)[] discovered,
         string scratch,
         CancellationToken cancellationToken)
     {
@@ -291,14 +297,12 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             return Outcome(declared, discoveryFailure, inventory.Step);
         }
 
-        discovered[index] = inventory.Identities.Count;
-
-        // Every outcome after discovery carries the digest; an outcome without one means discovery did not finish.
+        // Every outcome after discovery carries the digest, a deadline outcome included; an outcome without one means
+        // discovery did not finish.
+        var selection = declared.Group is null ? null : ComputeSelectionSha256(inventory.Identities);
+        discovered[index] = (inventory.Identities.Count, selection);
         var outcome = await RunDiscoveredAsync(declared, project, inventory, index, count, scratch, cancellationToken).ConfigureAwait(false);
-        return outcome with
-        {
-            SelectionSha256 = declared.Group is null ? null : ComputeSelectionSha256(inventory.Identities),
-        };
+        return outcome with { SelectionSha256 = selection };
     }
 
     private async Task<TestProjectOutcome> RunDiscoveredAsync(
@@ -316,7 +320,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         }
 
         Report(index, count, $"running {inventory.Identities.Count} tests");
-        var results = await _source.RunAsync(project, Path.Join(scratch, $"results-{index}"), cancellationToken).ConfigureAwait(false);
+        var results = await _source.RunAsync(project, PathUtils.PathUnder(scratch, $"results-{index}"), cancellationToken).ConfigureAwait(false);
         if (results.Step.Failure is { } runFailure)
         {
             return Outcome(declared, runFailure, results.Step) with

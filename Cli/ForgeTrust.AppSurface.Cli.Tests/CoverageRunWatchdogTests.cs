@@ -15,6 +15,10 @@ public sealed class CoverageRunWatchdogTests
     // generous; it never slows a passing test.
     private static readonly TimeSpan SignalLimit = TimeSpan.FromSeconds(30);
 
+    // Ceiling for a call that must return while its writer is still blocked. The tests inject a 20 ms bound; this
+    // stays below the product's 2 s default, so a regression that ignores the injected bound still fails.
+    private static readonly TimeSpan BoundedReturnLimit = TimeSpan.FromMilliseconds(1500);
+
     [Theory]
     [InlineData("1ms", 1)]
     [InlineData("30s", 30_000)]
@@ -200,6 +204,7 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
+        using var incidentPublished = new SemaphoreSlim(0);
         var clock = new ManualTimestampProvider();
         var stallTimeout = TimeSpan.FromMilliseconds(50);
         const string warning = "Coverage watchdog warning";
@@ -210,20 +215,28 @@ public sealed class CoverageRunWatchdogTests
             CoverageTextWriters.Create(console.Output, console.Error),
             clock,
             CancellationToken.None);
+        supervisor.ArtifactPublished = _ => incidentPublished.Release();
         supervisor.BindOutputDirectory(output.Path);
         using var operation = supervisor.Start("project", "tests/Rearmed.Tests/Rearmed.Tests.csproj");
         var artifact = TestPathUtils.PathUnder(output.Path, "coverage-watchdog.json");
 
         clock.Advance(stallTimeout);
-        await WaitForIncidentOrdinalAsync(artifact, 1);
+        Assert.True(await incidentPublished.WaitAsync(SignalLimit));
+        using (var firstIncident = JsonDocument.Parse(await File.ReadAllTextAsync(artifact)))
+        {
+            Assert.Equal(1, firstIncident.RootElement.GetProperty("incidentOrdinal").GetInt32());
+            Assert.Equal("warning", firstIncident.RootElement.GetProperty("outcome").GetString());
+        }
+
         await WaitForErrorOccurrencesAsync(console, warning, 1);
         operation.ObserveBytes(1);
         clock.Advance(stallTimeout);
-        await WaitForIncidentOrdinalAsync(artifact, 2);
+        Assert.True(await incidentPublished.WaitAsync(SignalLimit));
         await WaitForErrorOccurrencesAsync(console, warning, 2);
 
         using var document = JsonDocument.Parse(await File.ReadAllTextAsync(artifact));
         Assert.Equal(2, document.RootElement.GetProperty("incidentOrdinal").GetInt32());
+        Assert.Equal("warning", document.RootElement.GetProperty("outcome").GetString());
         Assert.Equal(1L, document.RootElement.GetProperty("primary").GetProperty("outputBytes").GetInt64());
         Assert.Equal(2, CountOccurrences(console.ReadErrorString(), warning));
         Assert.False(supervisor.CancellationToken.IsCancellationRequested);
@@ -312,7 +325,7 @@ public sealed class CoverageRunWatchdogTests
             operation.Dispose();
             disposal = supervisor.DisposeAsync().AsTask();
 
-            await disposal.WaitAsync(SignalLimit);
+            await disposal.WaitAsync(BoundedReturnLimit);
             Assert.False(resourcesDisposed.Task.IsCompleted);
         }
         finally
@@ -381,7 +394,7 @@ public sealed class CoverageRunWatchdogTests
             }
 
             // Keep the caller's continuation queue held: disposal has to return while the artifact write is blocked.
-            await disposal.WaitAsync(SignalLimit);
+            await disposal.WaitAsync(BoundedReturnLimit);
             Assert.False(resourcesDisposed.Task.IsCompleted);
             Assert.Single(Directory.EnumerateFiles(output.Path, ".coverage-watchdog.json.*.tmp"));
         }
@@ -842,6 +855,8 @@ public sealed class CoverageRunWatchdogTests
         output.ReleaseFirstWrite();
 
         await Task.WhenAll(first, second);
+        await output.FirstWriteCompleted.WaitAsync(SignalLimit);
+        await output.SecondWriteCompleted.WaitAsync(SignalLimit);
 
         Assert.Equal(2, output.WriteCount);
         var text = output.ReadString();
@@ -865,6 +880,7 @@ public sealed class CoverageRunWatchdogTests
         await sink.WriteOutputAsync("heartbeat-3", coalesceIfWritePending: true);
         output.ReleaseFirstWrite();
         await first;
+        await output.FirstWriteCompleted.WaitAsync(SignalLimit);
 
         Assert.Equal(1, output.WriteCount);
         var text = output.ReadString();
@@ -883,7 +899,7 @@ public sealed class CoverageRunWatchdogTests
         var write = sink.WriteOutputAsync("bounded-output");
         await output.FirstWriteStarted.WaitAsync(SignalLimit);
 
-        await write.WaitAsync(SignalLimit);
+        await write.WaitAsync(BoundedReturnLimit);
 
         output.ReleaseFirstWrite();
         await sink.WriteOutputAsync("queue-drained").WaitAsync(SignalLimit);
@@ -898,24 +914,24 @@ public sealed class CoverageRunWatchdogTests
     {
         using var output = new GatedCaptureWriteStream();
         using var error = new GatedCaptureWriteStream();
-        error.ReleaseFirstWrite();
         using var console = new FakeConsole(Stream.Null, output, error);
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
         var blocked = sink.WriteOutputAsync("blocked-output");
         await output.FirstWriteStarted.WaitAsync(SignalLimit);
 
-        await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(SignalLimit);
+        await sink.WriteCriticalErrorAsync("critical-error").WaitAsync(BoundedReturnLimit);
 
-        // The fallback write runs on the thread pool and the sink stops waiting for it after its 20 ms write
-        // timeout, so on a busy machine the call can return before the write lands.
-        await WaitUntilAsync(() => error.WriteCount >= 1, "the fallback critical-error write");
+        // The bounded fallback can return before stderr writes. Keep stdout blocked until the write completes.
+        error.ReleaseFirstWrite();
+        await error.FirstWriteCompleted.WaitAsync(SignalLimit);
         Assert.Equal(1, error.WriteCount);
         Assert.Contains("critical-error", error.ReadString(), StringComparison.Ordinal);
 
         output.ReleaseFirstWrite();
         await blocked;
         await sink.WriteOutputAsync("queue-drained").WaitAsync(SignalLimit);
+        await output.SecondWriteCompleted.WaitAsync(SignalLimit);
 
         Assert.Equal(1, error.WriteCount);
         Assert.Equal(1, CountOccurrences(error.ReadString(), "critical-error"));
@@ -975,6 +991,7 @@ public sealed class CoverageRunWatchdogTests
         using var sink = new CoverageRunConsoleSink(CoverageTextWriters.Create(console.Output, console.Error), TimeSpan.FromMilliseconds(20));
 
         await sink.WriteCriticalErrorAsync("critical");
+        await WaitUntilAsync(() => error.WriteCount >= 1, "the first write to the throwing critical writer");
 
         Assert.Equal(1, error.WriteCount);
     }
@@ -985,11 +1002,20 @@ public sealed class CoverageRunWatchdogTests
         var lease = CoverageRunProcessLease.Detached();
         lease.Complete();
         using var process = Process.Start(CreateLongRunningProcess())!;
+        try
+        {
+            lease.Attach(process);
+            await process.WaitForExitAsync().WaitAsync(SignalLimit);
 
-        lease.Attach(process);
-        await process.WaitForExitAsync().WaitAsync(SignalLimit);
-
-        Assert.True(process.HasExited);
+            Assert.True(process.HasExited);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill();
+            }
+        }
     }
 
     [Fact]
@@ -1312,11 +1338,13 @@ public sealed class CoverageRunWatchdogTests
             },
             $"trace text '{value}'");
 
+    // The child outlives SignalLimit several times over, so a test that waits for it to exit can only pass by the
+    // code under test ending it, never by the child finishing on its own.
     private static ProcessStartInfo CreateLongRunningProcess()
         => OperatingSystem.IsWindows()
-            ? new ProcessStartInfo("ping.exe", "127.0.0.1 -n 30") { UseShellExecute = false, CreateNoWindow = true }
+            ? new ProcessStartInfo("ping.exe", "127.0.0.1 -n 300") { UseShellExecute = false, CreateNoWindow = true }
             // Launch the process under test directly so its termination is not coupled to shell process-tree behavior.
-            : new ProcessStartInfo("/bin/sleep", "30") { UseShellExecute = false };
+            : new ProcessStartInfo("/bin/sleep", "300") { UseShellExecute = false };
 
     private static ProcessStartInfo CreateCompletedProcess()
         => OperatingSystem.IsWindows()
@@ -1455,11 +1483,14 @@ public sealed class CoverageRunWatchdogTests
         private readonly MemoryStream _capture = new();
         private readonly TaskCompletionSource _firstWriteStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _releaseFirstWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _firstWriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _secondWriteCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _sync = new();
         private int _writeCount;
 
         public Task FirstWriteStarted => _firstWriteStarted.Task;
+
+        public Task FirstWriteCompleted => _firstWriteCompleted.Task;
 
         public Task SecondWriteCompleted => _secondWriteCompleted.Task;
 
@@ -1516,7 +1547,11 @@ public sealed class CoverageRunWatchdogTests
                 _capture.Write(buffer.Span);
             }
 
-            if (ordinal == 2)
+            if (ordinal == 1)
+            {
+                _firstWriteCompleted.TrySetResult();
+            }
+            else if (ordinal == 2)
             {
                 _secondWriteCompleted.TrySetResult();
             }

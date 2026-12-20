@@ -7,8 +7,20 @@ using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class EvidenceChildProtocolTransportCollection
+{
+    public const string Name = "Evidence child protocol transport";
+}
+
+// Keep real pipe handshakes and their short protocol deadlines independent of other CLI test collections.
+[Collection(EvidenceChildProtocolTransportCollection.Name)]
 public sealed class EvidenceChildProtocolCoverageTests
 {
+    // Ceiling for an event a test expects. The collection serializes only within this test process; test hosts run
+    // other processes beside it, so a loaded machine can delay a callback by seconds. It never slows a passing test.
+    private static readonly TimeSpan SignalLimit = TimeSpan.FromSeconds(30);
+
     [Fact]
     public void ChildWireMessagesKeepTheirLiteralRepresentationsAndParsingRules()
     {
@@ -633,6 +645,28 @@ public sealed class EvidenceChildProtocolCoverageTests
             secondWaitStarted.TrySetResult();
             return secondWait.Task;
         }
+    }
+
+    [Fact]
+    public async Task SocketOperationAbortedAfterListenerCancellationSettlesCleanly()
+    {
+        var waitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var session = EvidenceChildLifetimeSession.Start("listener-cancel-" + Guid.NewGuid().ToString("N"),
+            waitForConnectionForTests: async (_, token) =>
+            {
+                var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var registration = token.Register(() => cancelled.TrySetResult());
+                waitStarted.TrySetResult();
+                await cancelled.Task;
+                throw new SocketException((int)SocketError.OperationAborted);
+            });
+
+        await waitStarted.Task.WaitAsync(SignalLimit);
+        Assert.True(await session.WaitForSettlementAsync(SignalLimit, CancellationToken.None));
+        await session.DisposeAsync().AsTask().WaitAsync(SignalLimit);
+
+        Assert.True(session.IsSettled);
+        Assert.False(session.IsUnknown);
     }
 
     [Fact]

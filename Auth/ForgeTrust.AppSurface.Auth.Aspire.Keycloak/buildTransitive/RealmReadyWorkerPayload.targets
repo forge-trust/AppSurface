@@ -1,0 +1,28 @@
+<Project TreatAsLocalProperty="_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory;_AppSurfaceKeycloakWorkerOutputDirectory;_AppSurfaceKeycloakWorkerAssemblyName;_AppSurfaceKeycloakWorkerPayloadErrorCode;_AppSurfaceKeycloakWorkerEmptyPayloadError;_AppSurfaceKeycloakWorkerMissingSuffixesError;_AppSurfaceKeycloakWorkerMissingFilePrefix">
+
+  <!-- The caller prepares the normalized directory, assembly name, required suffixes, and diagnostics.
+       Pack and both copy paths consume the resulting files only after entry-point validation. -->
+  <Target Name="CollectAppSurfaceKeycloakRealmReadyWorkerPayload">
+    <ItemGroup>
+      <_AppSurfaceKeycloakWorkerPayloadFile Remove="@(_AppSurfaceKeycloakWorkerPayloadFile)" />
+      <_AppSurfaceKeycloakWorkerPayloadFile Include="$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)**/*" />
+      <_AppSurfaceKeycloakRealmReadyWorker Include="@(_AppSurfaceKeycloakWorkerPayloadFile)">
+        <_AppSurfaceKeycloakWorkerDestinationRelativePath>$(_AppSurfaceKeycloakWorkerOutputDirectory)/%(_AppSurfaceKeycloakWorkerPayloadFile.RecursiveDir)%(_AppSurfaceKeycloakWorkerPayloadFile.Filename)%(_AppSurfaceKeycloakWorkerPayloadFile.Extension)</_AppSurfaceKeycloakWorkerDestinationRelativePath>
+      </_AppSurfaceKeycloakRealmReadyWorker>
+    </ItemGroup>
+
+    <Error
+      Condition="'@(_AppSurfaceKeycloakWorkerPayloadFile)' == ''"
+      Code="$(_AppSurfaceKeycloakWorkerPayloadErrorCode)"
+      Text="$(_AppSurfaceKeycloakWorkerEmptyPayloadError)" />
+    <Error
+      Condition="'@(_AppSurfaceKeycloakWorkerRequiredSuffix)' == ''"
+      Code="$(_AppSurfaceKeycloakWorkerPayloadErrorCode)"
+      Text="$(_AppSurfaceKeycloakWorkerMissingSuffixesError)" />
+    <Error
+      Condition="!Exists('$(_AppSurfaceKeycloakRealmReadyWorkerPayloadDirectory)$(_AppSurfaceKeycloakWorkerAssemblyName)%(_AppSurfaceKeycloakWorkerRequiredSuffix.Identity)')"
+      Code="$(_AppSurfaceKeycloakWorkerPayloadErrorCode)"
+      Text="$(_AppSurfaceKeycloakWorkerMissingFilePrefix) $(_AppSurfaceKeycloakWorkerAssemblyName)%(_AppSurfaceKeycloakWorkerRequiredSuffix.Identity)." />
+  </Target>
+
+</Project>

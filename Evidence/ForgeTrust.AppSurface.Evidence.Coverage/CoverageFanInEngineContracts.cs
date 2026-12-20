@@ -38,6 +38,8 @@ internal sealed record CoverageFanInEngineRequest(CoverageFanInExpected Expected
     internal ICoverageRunProcessRunner? IdentityRunner { get; init; }
     /// <summary>Exact native project-to-original-report mapping, with complete successful timings.</summary>
     internal IReadOnlyDictionary<string, string>? RawCoveragePaths { get; init; }
+    /// <summary>Frozen absolute assembly paths for bounded adjacent PE/PDB retention.</summary>
+    internal IReadOnlyList<string>? CompilerSymbolAssemblies { get; init; }
     /// <summary>Optional lowercase SHA-256 that the exact patch used by acceptance must match.</summary>
     internal string? ExpectedPatchSha256 { get; init; }
     /// <summary>V3-only invocation budget, created before the first source probe and shared through all IO/process work.</summary>
@@ -45,6 +47,54 @@ internal sealed record CoverageFanInEngineRequest(CoverageFanInExpected Expected
     /// <summary>Isolated v3 Git substrate. Never retained by a facade or shared between invocations.</summary>
     internal CoverageFanInDiffContext? DiffContext { get; init; }
 }
+/// <summary>The capture form determined from the operation and its admitted selectors.</summary>
+internal enum CoverageFanInCaptureForm
+{
+    /// <summary>A retained capture whose payload is checked during import.</summary>
+    Import,
+    /// <summary>A normalized solution report and its successful timings.</summary>
+    Primary,
+    /// <summary>Project-indexed original collector reports and their successful timings.</summary>
+    IndexedNative,
+    /// <summary>A single original native collector report with optional compatibility input.</summary>
+    LegacyNative
+}
+
+/// <summary>Selects the import, primary, indexed native, or single-report native input form.</summary>
+/// <param name="CoveragePath">The normalized report selector.</param>
+/// <param name="TimingsPath">The successful timings selector.</param>
+/// <param name="RawCoveragePath">The single original collector report selector.</param>
+/// <param name="ImportDirectory">The retained capture selector.</param>
+/// <param name="OriginalSourceRoot">The source mapping required for an import.</param>
+/// <param name="HasRawCoveragePaths">Whether the indexed report selector was supplied, including an empty map.</param>
+internal readonly record struct CoverageFanInCaptureSelectors(string? CoveragePath, string? TimingsPath,
+    string? RawCoveragePath, string? ImportDirectory, string? OriginalSourceRoot, bool HasRawCoveragePaths)
+{
+    /// <summary>Resolves the capture form for the given producer, or returns null for invalid selectors.</summary>
+    /// <remarks>Producer identity, report inventory contents, and file custody are checked separately.</remarks>
+    internal CoverageFanInCaptureForm? ResolveFor(string producerId)
+    {
+        if (ImportDirectory is not null)
+            return !string.IsNullOrWhiteSpace(OriginalSourceRoot) && CoveragePath is null && TimingsPath is null
+                && RawCoveragePath is null && !HasRawCoveragePaths
+                ? CoverageFanInCaptureForm.Import : null;
+
+        if (OriginalSourceRoot is not null) return null;
+        if (producerId == "primary")
+            return !string.IsNullOrWhiteSpace(CoveragePath) && !string.IsNullOrWhiteSpace(TimingsPath)
+                && RawCoveragePath is null && !HasRawCoveragePaths
+                ? CoverageFanInCaptureForm.Primary : null;
+
+        if (HasRawCoveragePaths)
+            return CoveragePath is null && RawCoveragePath is null && !string.IsNullOrWhiteSpace(TimingsPath)
+                ? CoverageFanInCaptureForm.IndexedNative : null;
+
+        return !string.IsNullOrWhiteSpace(RawCoveragePath) && TimingsPath is null
+            && (CoveragePath is null || !string.IsNullOrWhiteSpace(CoveragePath))
+            ? CoverageFanInCaptureForm.LegacyNative : null;
+    }
+}
+
 /// <summary>Private safe terminal diagnostic, without dependency exception data.</summary>
 internal sealed record CoverageFanInEngineDiagnostic(string Code, string Stage, string Field, string Recovery)
 {
@@ -65,6 +115,28 @@ internal sealed record CoverageFanInEngineResult(string Operation, string Outcom
     /// <summary>V3 logical invocation accounting for installed proof; null for legacy operations.</summary>
     internal CoverageFanInBudgetSnapshot? Accounting { get; init; }
 }
-/// <summary>Validated retained capture bytes. No semantic oracle is shared by composer and verifier.</summary>
-internal sealed record CoverageFanInBundle(string Directory, JsonElement Manifest, string ManifestHash,
-    XDocument Document, byte[] CoverageBytes, IReadOnlyDictionary<string, byte[]> AuxiliaryFiles);
+/// <summary>An original coverage report and the compiler methods derived from its retained symbols.</summary>
+/// <param name="Document">The original collector XML, before paths or observations are projected.</param>
+/// <param name="SourceRoot">The source root from the same capture's manifest.</param>
+/// <param name="CompilerMethods">The methods from the same capture, empty when no symbol evidence is available.</param>
+internal readonly record struct CoverageFanInCompositionInput(XDocument Document, string SourceRoot,
+    IReadOnlyList<CoverageAsyncMethod> CompilerMethods);
+
+/// <summary>Validated capture identity and the exact manifest bytes held by the capture reader.</summary>
+/// <param name="ProducerId">The producer ID matched against the requested inventory.</param>
+/// <param name="SourceRoot">The admitted absolute source root for report path mapping.</param>
+/// <param name="Observation">The admitted execution observation from the manifest.</param>
+/// <param name="Bytes">The retained bytes used for manifest hashing and import publication.</param>
+internal sealed record CoverageFanInCaptureManifest(string ProducerId, string SourceRoot, string Observation, byte[] Bytes);
+
+/// <summary>Validated retained capture data consumed by composition and independent verification.</summary>
+internal sealed record CoverageFanInBundle(string Directory, CoverageFanInCaptureManifest Manifest, string ManifestHash,
+    XDocument Document, byte[] CoverageBytes, IReadOnlyDictionary<string, byte[]> AuxiliaryFiles)
+{
+    /// <summary>Methods derived from manifest-verified retained compiler symbol pairs.</summary>
+    internal IReadOnlyList<CoverageAsyncMethod> CompilerMethods { get; init; } = Array.Empty<CoverageAsyncMethod>();
+
+    /// <summary>Keeps the original report, its source root, and its compiler evidence together for composition.</summary>
+    internal CoverageFanInCompositionInput CompositionInput =>
+        new(Document, Manifest.SourceRoot, CompilerMethods);
+}

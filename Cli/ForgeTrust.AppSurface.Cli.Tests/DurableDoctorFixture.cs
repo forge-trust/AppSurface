@@ -644,6 +644,12 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
             Timeout = 5,
             CommandTimeout = 10,
         };
+        if (connectionBuilder.Host is not { } host || !host.Contains(',', StringComparison.Ordinal))
+        {
+            // Load balancing means nothing with one host, but the template lease refuses the flag; a host list is
+            // still refused there.
+            connectionBuilder.LoadBalanceHosts = false;
+        }
         var maintenanceBuilder = new NpgsqlConnectionStringBuilder(connectionBuilder.ConnectionString)
         {
             Database = "postgres",
@@ -664,7 +670,8 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
             ValidateGeneratedIdentifier(database.Name);
             return database;
         }
-        catch (Exception error) when (error is NpgsqlException or PostgreSqlDatabaseCleanupException && server.Container is not null)
+        catch (Exception error) when (error is NpgsqlException or PostgreSqlDatabaseCleanupException or PostgreSqlDatabaseOwnershipException
+            && server.Container is not null)
         {
             await InvalidateSharedServerAsync(server);
             throw;
@@ -880,13 +887,46 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
         // The roles own objects in the clone, so the clone goes first.
         if (database is not null)
         {
-            await database.DropAsync();
+            try
+            {
+                await database.DropAsync();
+            }
+            catch (PostgreSqlDatabaseCleanupException)
+            {
+                // The lease can fail after the clone is gone, for example while releasing its catalog lock. The roles
+                // then own nothing and can still be dropped; the original failure is reported either way.
+                await TryDropRolesOfAbsentDatabaseAsync(server, database.Name, roleNames);
+                throw;
+            }
         }
 
+        await DropRolesAsync(server, roleNames);
+    }
+
+    private static async Task TryDropRolesOfAbsentDatabaseAsync(PostgreSqlTestServer server, string databaseName, string[] roleNames)
+    {
+        try
+        {
+            await using var maintenance = new NpgsqlConnection(server.MaintenanceConnectionString);
+            await maintenance.OpenAsync();
+            await using var exists = new NpgsqlCommand("SELECT count(*) FROM pg_catalog.pg_database WHERE datname = @name", maintenance);
+            exists.Parameters.AddWithValue("name", databaseName);
+            if ((long)(await exists.ExecuteScalarAsync())! == 0)
+            {
+                await DropRolesAsync(server, roleNames);
+            }
+        }
+        catch (NpgsqlException)
+        {
+            // The server cannot say whether the clone is gone; leave the roles rather than guess.
+        }
+    }
+
+    private static async Task DropRolesAsync(PostgreSqlTestServer server, string[] roleNames)
+    {
         await using var maintenance = new NpgsqlConnection(server.MaintenanceConnectionString);
         await maintenance.OpenAsync();
-        var roles = string.Join(", ", roleNames
-            .Select(QuoteIdentifier));
+        var roles = string.Join(", ", roleNames.Select(QuoteIdentifier));
         await using var dropRoles = new NpgsqlCommand($"DROP ROLE IF EXISTS {roles}", maintenance);
         await dropRoles.ExecuteNonQueryAsync();
     }

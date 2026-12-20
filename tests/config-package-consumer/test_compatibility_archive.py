@@ -6,9 +6,11 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 VERIFIER = Path(__file__).resolve().parents[2] / "scripts" / "verify-config-compatibility.sh"
+PACKAGE_INVENTORY = VERIFIER.parents[1] / "tests" / "config-key-compatibility" / "package-family.tsv"
 RESTORE_REACHED = 23
 
 
@@ -42,11 +44,14 @@ class CompatibilityArchiveTests(unittest.TestCase):
             # Stop at the first restore so the test exercises real Git without building packages.
             dotnet.write_text(f"#!/bin/bash\n[[ $1 == restore ]] && exit {RESTORE_REACHED}\nexit 1\n", encoding="utf-8")
             dotnet.chmod(0o700)
-            environment = {
-                **os.environ,
-                "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-                "NUGET_HTTP_CACHE_PATH": str(root / "http-cache"),
-            }
+            # A caller can already have selected an SDK. This test must always stop at the restore stub.
+            with patch.dict(os.environ, {"DOTNET_HOST_PATH": str(root / "ambient-sdk" / "dotnet")}):
+                environment = {
+                    **os.environ,
+                    "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                    "DOTNET_HOST_PATH": str(dotnet),
+                    "NUGET_HTTP_CACHE_PATH": str(root / "http-cache"),
+                }
 
             for local_pin in (True, False):
                 with self.subTest(local_pin=local_pin):
@@ -65,6 +70,7 @@ class CompatibilityArchiveTests(unittest.TestCase):
                     overlay = fixture / "old-build"
                     overlay.mkdir(parents=True)
                     (fixture / "baseline-commit.txt").write_text(f"{pin}\n", encoding="utf-8")
+                    shutil.copyfile(PACKAGE_INVENTORY, fixture / PACKAGE_INVENTORY.name)
                     (overlay / "Directory.Build.targets").write_text("<Project />\n", encoding="utf-8")
 
                     archive = source / "archive"

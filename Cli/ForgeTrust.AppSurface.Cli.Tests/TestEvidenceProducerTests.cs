@@ -192,7 +192,7 @@ public sealed class TestEvidenceProducerTests
             new EvidenceTestProject("tests/B/B.csproj") { Group = "aborted" },
             new EvidenceTestProject("tests/C/C.csproj") { Group = "unlisted" },
             new EvidenceTestProject("tests/D/D.csproj") { Group = "missing" });
-        File.Delete(Path.Join(fixture.Repository, "tests", "D", "D.csproj"));
+        File.Delete(TestPathUtils.PathUnder(fixture.Repository, "tests", "D", "D.csproj"));
         fixture.Source.Inventory["tests/A/A.csproj"] = [];
         fixture.Source.Inventory["tests/B/B.csproj"] = ["B.One"];
         fixture.Source.Failures["run:tests/B/B.csproj"] = (TestRunReason.RunAborted, null);
@@ -268,6 +268,26 @@ public sealed class TestEvidenceProducerTests
         using var receipt = fixture.ReadReceipt();
         Assert.Equal(4, receipt.RootElement.GetProperty("projects")[0].GetProperty("discovered").GetInt32());
         Assert.Equal("DeadlineExceeded", receipt.RootElement.GetProperty("projects")[0].GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task InternalDeadlineDuringAGroupRun_ShouldKeepTheSelectionDigest()
+    {
+        using var fixture = Fixture.Create(
+            new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli" },
+            new EvidenceTestProject("tests/B/B.csproj") { Group = "later" });
+        fixture.Source.Inventory["tests/A/A.csproj"] = ["A.One", "A.Two"];
+        fixture.Source.HangAt = "run:tests/A/A.csproj";
+        fixture.Source.OnHang = fixture.Clock.FireTimers;
+
+        var result = await fixture.ProduceAsync();
+
+        Assert.Equal(EvidenceProducerOutcome.TimedOut, result.Outcome);
+        Assert.Equal(TestRunReason.DeadlineExceeded, fixture.Producer.LastProjects[0].Reason);
+        Assert.Equal(TestEvidenceProducer.ComputeSelectionSha256(["A.One", "A.Two"]), fixture.Producer.LastProjects[0].SelectionSha256);
+
+        // A project that was never discovered has no digest.
+        Assert.Null(fixture.Producer.LastProjects[1].SelectionSha256);
     }
 
     [Fact]

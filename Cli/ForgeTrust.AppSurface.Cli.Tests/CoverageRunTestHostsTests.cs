@@ -10,15 +10,20 @@ public sealed class CoverageRunTestHostsTests
     public void ParseNames_KeepsDeclaredOrderAndIgnoresWhiteSpaceAndEmptyEntries()
     {
         Assert.Equal(["alpha", "b.c_d-9"], CoverageRunTestHosts.ParseNames(" alpha ;\n  b.c_d-9;; "));
-        Assert.Equal(["CONfig", "com10", "Auxiliary", ".db", "LPT9-test"],
-            CoverageRunTestHosts.ParseNames("CONfig;com10;Auxiliary;.db;LPT9-test"));
+        Assert.Equal(["CONfig", "com10", "Auxiliary", "db.io", "LPT9-test"],
+            CoverageRunTestHosts.ParseNames("CONfig;com10;Auxiliary;db.io;LPT9-test"));
         Assert.Empty(CoverageRunTestHosts.ParseNames(null));
         Assert.Empty(CoverageRunTestHosts.ParseNames(" ; "));
     }
 
+    [Fact]
+    public void ParseNames_WithSplittingDisabledKeepsValidTargetsForResourceValidation()
+    {
+        Assert.Equal(["a", "b"], CoverageRunTestHosts.ParseNames(
+            "a;default;A;_all;bad.;CON; b", ignoreInvalid: true));
+    }
+
     [Theory]
-    [InlineData(".", "cannot be")]
-    [InlineData("a;..", "cannot be")]
     [InlineData("db;db.", "cannot be")]
     [InlineData("CON", "cannot be")]
     [InlineData("nUl.output", "cannot be")]
@@ -26,10 +31,13 @@ public sealed class CoverageRunTestHostsTests
     [InlineData("COM9.log", "cannot be")]
     [InlineData("aux", "cannot be")]
     [InlineData("PRN", "cannot be")]
-    [InlineData("a;b/c", "TestHosts name 'b/c' must be")]
+    [InlineData("a;b/c", "TestHosts name 'b/c' must start with a letter or digit")]
     [InlineData("a;Default", "TestHosts must not list 'default'")]
     [InlineData("a;b;A", "TestHosts lists 'A' more than once")]
-    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "must be 1 to 64")]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1 to 64")]
+    [InlineData("a;.", "TestHosts name '.' must start with a letter or digit")]
+    [InlineData("..", "TestHosts name '..' must start with a letter or digit")]
+    [InlineData("-a", "TestHosts name '-a' must start with a letter or digit")]
     public void ParseNames_RejectsNamesAFilterCannotCarry(string value, string expected)
     {
         var exception = Assert.Throws<FormatException>(() => CoverageRunTestHosts.ParseNames(value));
@@ -50,14 +58,17 @@ public sealed class CoverageRunTestHostsTests
     [InlineData("default")]
     [InlineData("a/b")]
     [InlineData(".")]
-    [InlineData("..")]
+    [InlineData(".db")]
     [InlineData("db.")]
     [InlineData("con")]
     [InlineData("PRN.txt")]
     [InlineData("COM1")]
     [InlineData("LPT9.tmp")]
-    [InlineData("CONfig;com10;Auxiliary;.db;LPT9-test")]
+    [InlineData("CONfig;com10;Auxiliary;db.io;LPT9-test")]
     [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    [InlineData("a;.")]
+    [InlineData("..")]
+    [InlineData("_a")]
     [InlineData("")]
     public void ParseNames_AcceptsExactlyTheListsTheHostContractAccepts(string value)
     {
@@ -128,6 +139,13 @@ public sealed class CoverageRunTestHostsTests
     [InlineData("-p:VSTestTestCaseFilter=Category=Fast", true)]
     [InlineData("RunConfiguration.TestCaseFilter=Category=Fast", true)]
     [InlineData("-p:OutDir=/elsewhere/", true)]
+    [InlineData("--output", true)]
+    [InlineData("-o", true)]
+    [InlineData("--output=/elsewhere", true)]
+    [InlineData("--OUTPUT:/elsewhere", true)]
+    [InlineData("--logger:junit;LogFilePath=/results/junit.xml", true)]
+    [InlineData("--logger:trx;LogFileName=results.trx", false)]
+    [InlineData("--outputs", false)]
     [InlineData("--blame-crash", false)]
     public void CallerOwnsSelectionOrOutput_FindsArgumentsThatSelectListOrRelocateTests(string argument, bool expected)
     {
@@ -269,6 +287,33 @@ public sealed class CoverageRunTestHostsTests
         Assert.Equal("testsuites", root.Name.LocalName);
         Assert.Equal(["a", "b", "c"], root.Elements("testsuite").Select(suite => (string?)suite.Attribute("name")));
         Assert.Equal("One", (string?)root.Descendants("testcase").Single().Attribute("name"));
+    }
+
+    [Fact]
+    public void MergeJunit_RejectsAFileThatIsNotJunit()
+    {
+        using var temp = TestDirectory.Create();
+        var suite = temp.WriteFile("a.xml", "<testsuite name=\"a\" />");
+        var other = temp.WriteFile("b.xml", "<TestRun />");
+
+        var exception = Assert.Throws<System.Xml.XmlException>(
+            () => CoverageRunTestHosts.MergeJunit([suite, other], TestPathUtils.PathUnder(temp.Path, "junit.xml")));
+
+        Assert.Contains("'b.xml' has the root 'TestRun'", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MergeTestResults_MergesJunitAndRefusesAFormatWithoutAMerge()
+    {
+        using var temp = TestDirectory.Create();
+        var suite = temp.WriteFile("a.xml", "<testsuite name=\"a\" />");
+        var destination = TestPathUtils.PathUnder(temp.Path, "junit.xml");
+
+        CoverageRunTestHosts.MergeTestResults(CoverageRunTestResultFormat.Junit, [suite], destination);
+
+        Assert.Equal("a", (string?)XDocument.Load(destination).Root!.Element("testsuite")!.Attribute("name"));
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => CoverageRunTestHosts.MergeTestResults(CoverageRunTestResultFormat.None, [suite], destination));
     }
 
     private static string Capabilities(string hosts, string targetDirectory, string targetFrameworks = "") =>

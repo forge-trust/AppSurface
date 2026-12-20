@@ -298,6 +298,14 @@ answer that shows how the remaining time can be removed.
 
 If Track 2 misses its criteria, Track 1 ships without it.
 
+**Decision (2026-12-20): the speed criterion is waived, and Track 2 ships with Track 1.** The maintainer waived
+the 50% criterion after the best measurement came in at 36%: one matched full-solution pair, 3,197 s to 2,041 s,
+with 28,948 tests in each arm and no failures (see the matched pair in
+[More hosts, lone projects and the `--parallelism` default](#more-hosts-lone-projects-and-the---parallelism-default-2026-12-16)). The three-pair quiet-machine trial was not run. The merge-equality and partition criteria
+still apply and are unchanged. The waiver covers only the speed figure: further speedups, such as shortening the
+exclusive projects that run one after another (1,571 s of the hosted run), are separate work, not a condition for
+shipping Track 2.
+
 ## Distribution Plan
 
 - Track 1 and Track 2 ship through the coordinated AppSurface NuGet preview, following the
@@ -713,7 +721,7 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Surfaced by: D1; Architecture — `RepositoryEvidenceWorkflow.cs:368`; correction on `NativeCoverageTestInventory.cs:39`
   - Files: `.github/evidence.policy.json`, `tools/ForgeTrust.AppSurface.Evidence.Validation/`, the lifecycle and shared-cli test classes
   - Verify: `appsurface evidence run` ends `Complete` for the entry; zero name differences against the adapter's filter
-- [x] **T4 (P2, human: ~3h / CC: ~20min)** — tests — Rename `TestHost`/`TestHosts` to `TestHost`/`TestHosts`, add `TestGroup` traits, update the contract helper, guide and README
+- [x] **T4 (P2, human: ~3h / CC: ~20min)** — tests — Rename `TestShard`/`TestShards` to `TestHost`/`TestHosts`, add `TestGroup` traits, update the contract helper, guide and README
   - Surfaced by: plan next step 2
   - Files: `eng/msbuild/TestSharding.targets`, `tests/ForgeTrust.AppSurface.Testing/`, `Cli.Tests`, `Aspire.Tests`, `guides/test-sharding.md`
   - Verify: contract tests pass in both projects; executed counts 7,071 and 1,634 match a `-p:TestSharding=false` run
@@ -804,7 +812,7 @@ Checked against `v0.2.0-preview.15`, the latest tag and the first release with t
 - **First group.** `[Trait("TestGroup", "lifecycle-cli")]` is on the three classes the selector inventory lists under `lifecycle-cli`. One of them, `CoverageFanInSolutionCoverageProducerTests`, also carries `TestHost` `coverage-state`, and the host contract test still passes.
 - **Listing parity, zero differences.** `TestGroup=lifecycle-cli` lists the same 164 names as the three selector rows. `TestGroup=lifecycle-cli` ORed with the ten `shared-cli` rows lists the same 1,805 names as the filter the Coverage.Dogfood adapter prints for `--print-test-filter lifecycle-cli`.
 - **The evidence test producer closes on the group.** `appsurface evidence run` (this tree's CLI, Debug) with a standalone pilot policy whose entry is `filter: TestGroup=lifecycle-cli`, `minimumTests: 164` ended `TargetedComplete`: 164 discovered, 164 executed, 164 passed, reason `Complete`. `evidence verify` accepted the manifest.
-- **Not done: the entry is not in `.github/evidence.policy.json`.** The repository runner registers four producers by ID and throws on any other (`tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryEvidenceWorkflow.cs:168-175`), and its lanes project producers by ID. Adding a `test` producer to the shared policy means changing that runner, its lane projection and the policy every pull request is gated by. That is a separate change that needs its own decision; the pilot policy used here is at `/private/tmp/claude-501/s/701644212334/scratchpad/t3/policy.json` and is not kept in the repository.
+- **Not done: the entry is not in `.github/evidence.policy.json`.** The repository runner registers four producers by ID and throws on any other (`tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryEvidenceWorkflow.cs:168-175`), and its lanes project producers by ID. Adding a `test` producer to the shared policy means changing that runner, its lane projection and the policy every pull request is gated by. That is a separate change that needs its own decision; the pilot policy used here was a local scratch file and is not kept in the repository.
 
 ### After merging main at f87265b8 (2026-12-12)
 
@@ -986,11 +994,11 @@ Built before T2's `coverage run` arm, because that arm cannot be measured withou
 
 **What was built** (reference: [CLI README, test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts))
 
-- `coverage run` reads `TestHosts` and `TargetDir` in the per-project evaluation it already runs, lists the project's tests unfiltered and per host, and stops the project with `ASCOV141` unless the host listings add up to the project's listing test by test.
+- `coverage run` reads `TestHosts` and `TargetDir` in the per-project evaluation it already runs, lists the project's tests unfiltered and per host, and stops the project with `ASCOV144` unless the host listings add up to the project's listing test by test.
 - Each host runs `dotnet test --no-build --filter <host filter> -p:OutDir=<copy>/` with `Format=json,cobertura`, at most `--test-host-parallelism` at once (default: half the logical processors).
 - `CoverageHostReportMerge` sums line hits and branch-arm hits from the hosts' Coverlet JSON and rewrites the first host's Cobertura with the sums and recomputed rates. The merged file is written into the project's own `collector-results/<id>/` and then goes through the unchanged normalization, so the per-project files, the four-part `invocationDirectory` and the one-raw-report rule that the fan-in checks all stay as they were.
 - `timings.json` keeps one row per project and gains `hosts` (`host`, `seconds`, `exitCode`, `log`, `listedTests`). JUnit files are combined into the project's one file.
-- New options `--no-test-hosts` and `--test-host-parallelism`; new diagnostics `ASCOV140` (invalid `TestHosts`), `ASCOV141` (hosts do not partition the project), `ASCOV142` (host reports cannot be combined).
+- New options `--no-test-hosts` and `--test-host-parallelism`; new diagnostics `ASCOV143` (invalid `TestHosts`), `ASCOV144` (hosts do not partition the project), `ASCOV145` (host reports cannot be combined), `ASCOV146` (a host cannot copy the build output or remove an earlier run's test results). `ASCOV140` was not used because the ReportGenerator runtime locator already owns it.
 
 **Departures from the layout above**
 

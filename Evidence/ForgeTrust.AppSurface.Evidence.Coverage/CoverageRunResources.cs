@@ -36,7 +36,8 @@ internal sealed partial class CoverageRunWorkflow
         string logFile,
         CoverageRunOperation operation,
         CoverageResourceGrant? grant,
-        string? copy = null)
+        string? copy = null,
+        IReadOnlyDictionary<string, string?>? environmentOverrides = null)
     {
         VerifyLaunch(context.Request, context.Resources, copy, context.CancellationToken);
         return _dependencies.ProcessRunner.RunAsync(
@@ -44,6 +45,7 @@ internal sealed partial class CoverageRunWorkflow
                 operation.ObserveBytes, operation.ReserveProcess())
             {
                 ResourceGrant = grant,
+                EnvironmentOverrides = environmentOverrides,
             },
             context.CancellationToken);
     }
@@ -102,7 +104,7 @@ internal sealed partial class CoverageRunWorkflow
     }
 
     private static CoverageExecutionException InvalidResource(string reason) =>
-        CoverageRunDiagnostics.Create("ASCOV144", "Invalid coverage resource configuration.", reason,
+        CoverageRunDiagnostics.Create("ASCOV148", "Invalid coverage resource configuration.", reason,
             "Check TestResource traits, TestHostResource items and --resource-capacity options.", ResourceHelp);
 
     // Detect redirected outputs before a build can overwrite another project's binaries.
@@ -152,6 +154,7 @@ internal sealed partial class CoverageRunWorkflow
     private async Task ResolveResourcesAsync(
         CoverageRunRequest request,
         CoverageProjectResolution resolution,
+        CoverageRunTestHostState testHosts,
         IReadOnlyList<CoverageRunProjectExecutionState> states,
         CoverageRunWatchdogSupervisor supervisor,
         CoverageRunConsoleSink console,
@@ -168,10 +171,10 @@ internal sealed partial class CoverageRunWorkflow
             var project = state.Entry.Project;
             var previous = state.Resources;
             var evaluations = state.ResourceEvaluations;
-            var plan = request.TestHostPlans.GetValueOrDefault(project.FullPath);
-            var reason = plan is null ? null : CoverageRunTestHosts.StepAsideReason(request, project, !request.InlineBuild);
+            var plan = testHosts.Plans.GetValueOrDefault(project.FullPath);
+            var reason = plan is null ? null : CoverageRunTestHosts.StepAsideReason(request, testHosts, project, !request.InlineBuild);
             if (reason is not null) plan = null;
-            var discovery = new ProjectResourceDiscovery(requireItems: request.ResourceInputs is not null);
+            var discovery = new ProjectResourceDiscovery(requireItems: request.ResourceInputs is not null, ignoreInvalidHosts: !request.TestHosts);
             string? failure = null;
             try
             {
@@ -215,7 +218,7 @@ internal sealed partial class CoverageRunWorkflow
 
             if (evaluations.Count > 1) reason ??= "multiple target frameworks";
             if (!inline || afterInlineBuild) state.TargetEvaluations.Clear();
-            state.Resources = discovery.CreatePlan(request, state.Entry, plan, reason, failure);
+            state.Resources = discovery.CreatePlan(request, testHosts, state.Entry, plan, reason, failure);
             if (afterInlineBuild && previous is not null)
             {
                 // Preserve the job that actually ran. The late discovery only supplies its reported IDs.
@@ -281,7 +284,9 @@ internal sealed partial class CoverageRunWorkflow
     /// contribute to the reported plan if an assembly is unavailable or a later target fails.
     /// </summary>
     /// <param name="requireItems">Enforced discovery requires an explicit item collection even if it is empty.</param>
-    private sealed class ProjectResourceDiscovery(bool requireItems)
+    /// <param name="ignoreInvalidHosts">When host splitting is explicitly disabled, skip invalid list entries while
+    /// validating resource items against the remaining hosts and collecting the full project union.</param>
+    private sealed class ProjectResourceDiscovery(bool requireItems, bool ignoreInvalidHosts)
     {
         private readonly List<CoverageResourceRequirements> _targets = [];
         private readonly List<(string Id, string? Host)> _known = [];
@@ -301,7 +306,7 @@ internal sealed partial class CoverageRunWorkflow
             {
                 throw new InvalidDataException("Missing MSBuild properties.");
             }
-            var hosts = CoverageRunTestHosts.ParseNames(ReadProperty(properties, "TestHosts"));
+            var hosts = CoverageRunTestHosts.ParseNames(ReadProperty(properties, "TestHosts"), ignoreInvalidHosts);
             var items = ReadResourceItems(document.RootElement, required: requireItems);
             CoverageResourceResolver.ValidateItems(hosts, items);
             _known.AddRange(items);
@@ -320,6 +325,7 @@ internal sealed partial class CoverageRunWorkflow
         /// <summary>Creates one unsplit job or a set of listings and executions in declared host order.</summary>
         internal CoverageProjectResources CreatePlan(
             CoverageRunRequest request,
+            CoverageRunTestHostState testHosts,
             CoverageRunScheduleEntry entry,
             CoverageRunTestHostPlan? plan,
             string? reason,
@@ -327,8 +333,8 @@ internal sealed partial class CoverageRunWorkflow
         {
             var all = ResourceSet(_known.Select(x => x.Id).Concat(_targets.SelectMany(t => t.All)));
             var discovery = ResourceSet(_targets.SelectMany(t => t.Discovery));
-            var shared = CoverageRunTestHosts.SharesTestProcessSlots(request, entry.Project);
-            var hostLimit = CoverageRunTestHosts.HostLimit(request, entry.Project, plan?.AllHosts.Count ?? 1);
+            var shared = CoverageRunTestHosts.SharesTestProcessSlots(testHosts, entry.Project);
+            var hostLimit = CoverageRunTestHosts.HostLimit(request, testHosts, entry.Project, plan?.AllHosts.Count ?? 1);
             CoverageResourceJob Job(int rank, IReadOnlyList<string> ids) =>
                 new(entry.ExecutionIndex, rank, hostLimit, shared, ids);
             CoverageResourceJob HostJob(string host, int rank)
@@ -457,7 +463,7 @@ internal sealed partial class CoverageRunWorkflow
         }
         foreach (var (id, count) in missing)
         {
-            await console.WriteErrorAsync($"ASCOV143 Resource '{id}' is uncapped for {count.ToString(CultureInfo.InvariantCulture)} workload(s). " +
+            await console.WriteErrorAsync($"ASCOV147 Resource '{id}' is uncapped for {count.ToString(CultureInfo.InvariantCulture)} workload(s). " +
                 $"Contention is not considered. Set --resource-capacity {id}=<limit> to enforce a limit.", token);
         }
     }

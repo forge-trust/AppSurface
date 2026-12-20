@@ -44,6 +44,18 @@ public sealed class TestHostContractTests : IDisposable
     }
 
     [Fact]
+    public void FindProblems_ShouldReportATraitThatDiffersFromItsListedNameOnlyInCase()
+    {
+        var problems = TestHostContract.FindProblems(
+            ["docs"],
+            [Test("Suite.Upper", "Docs")]);
+
+        Assert.Equal(
+            ["Suite.Upper uses host 'Docs', but TestHosts lists it as 'docs'; use the same case in both."],
+            problems);
+    }
+
+    [Fact]
     public void FindProblems_ShouldReportListedNamesTheRunnerWouldRefuse()
     {
         var problems = TestHostContract.FindProblems(
@@ -54,8 +66,8 @@ public sealed class TestHostContractTests : IDisposable
             [
                 "TestHosts lists 'Alpha' more than once.",
                 "TestHosts lists the reserved host 'default'.",
-                "TestHosts name 'a/b' must be 1 to 64 letters, digits, '.', '_' or '-'.",
-                $"TestHosts name '{new string('x', 65)}' must be 1 to 64 letters, digits, '.', '_' or '-'.",
+                "TestHosts name 'a/b' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.",
+                $"TestHosts name '{new string('x', 65)}' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.",
             ],
             problems);
     }
@@ -75,7 +87,7 @@ public sealed class TestHostContractTests : IDisposable
 
         Assert.Equal(
             [
-                .. TestHostContract.FindProblems(assembly, declared),
+                .. TestHostContract.FindProblems(["sample-base"], TestHostContract.ReadTestHosts(assembly)),
                 .. TestHostContract.FindCollectionProblems(assembly, []),
             ],
             TestHostContract.FindAllProblems(assembly, declared, []));
@@ -91,7 +103,6 @@ public sealed class TestHostContractTests : IDisposable
     {
         Assert.Throws<ArgumentNullException>(() => TestHostContract.FindProblems(null!, []));
         Assert.Throws<ArgumentNullException>(() => TestHostContract.FindProblems([], null!));
-        Assert.Throws<ArgumentNullException>(() => TestHostContract.FindProblems(null!, "project.csproj"));
         Assert.Throws<ArgumentNullException>(() => TestHostContract.ReadTestHosts(null!));
         Assert.Throws<ArgumentNullException>(() => TestHostContract.FindCollectionProblems(null!, []));
         Assert.Throws<ArgumentNullException>(() => TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, null!));
@@ -177,11 +188,9 @@ public sealed class TestHostContractTests : IDisposable
     }
 
     [Fact]
-    public void FindProblems_ShouldCompareAnAssemblyWithItsProjectFile()
+    public void FindProblems_ShouldCompareAnAssemblyWithItsDeclaredHosts()
     {
-        var project = WriteProject("<TestHosts>sample-base</TestHosts>");
-
-        var problems = TestHostContract.FindProblems(typeof(TestHostSampleTests).Assembly, project);
+        var problems = TestHostContract.FindProblems(["sample-base"], TestHostContract.ReadTestHosts(typeof(TestHostSampleTests).Assembly));
 
         var prefix = typeof(TestHostSampleTests).FullName;
         Assert.Equal(

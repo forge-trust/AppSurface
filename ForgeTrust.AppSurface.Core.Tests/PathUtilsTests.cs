@@ -13,60 +13,11 @@ public class PathUtilsTests : IDisposable
     }
 
     [Fact]
-    public void PathUnder_ShouldResolveNestedRelativeSegments()
+    public void ResolvePhysicalDirectory_PreservesAFileSystemRoot()
     {
-        var result = PathUtils.PathUnder(_testRoot, "receipts", "receipt.json");
+        var root = new DirectoryInfo(Path.GetPathRoot(_testRoot)!);
 
-        var expected = Path.GetFullPath($"receipts{Path.DirectorySeparatorChar}receipt.json", _testRoot);
-        Assert.Equal(expected, result);
-    }
-
-    [Fact]
-    public void PathUnder_ShouldAllowTheBasePath()
-    {
-        var result = PathUtils.PathUnder(_testRoot, ".");
-
-        Assert.Equal(Path.GetFullPath(_testRoot), result);
-    }
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("")]
-    [InlineData("   ")]
-    public void PathUnder_ShouldRejectBlankBasePath(string? basePath)
-    {
-        Assert.ThrowsAny<ArgumentException>(() => PathUtils.PathUnder(basePath!, "receipt.json"));
-    }
-
-    [Fact]
-    public void PathUnder_ShouldRejectNullSegments()
-    {
-        Assert.Throws<ArgumentNullException>(() => PathUtils.PathUnder(_testRoot, null!));
-    }
-
-    [Fact]
-    public void PathUnder_ShouldRejectNoSegments()
-    {
-        Assert.Throws<ArgumentException>(() => PathUtils.PathUnder(_testRoot));
-    }
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("")]
-    [InlineData("   ")]
-    [InlineData("/")]
-    [InlineData("\\")]
-    [InlineData("C:\\outside.txt")]
-    [InlineData("C:/outside.txt")]
-    [InlineData("../outside.txt")]
-    [InlineData(".. ")]
-    [InlineData(" ..")]
-    [InlineData(" \t..\t ")]
-    [InlineData("nested/../outside.txt")]
-    [InlineData("nested/.. /outside.txt")]
-    public void PathUnder_ShouldRejectUnsafeRelativeSegments(string? segment)
-    {
-        Assert.Throws<ArgumentException>(() => PathUtils.PathUnder(_testRoot, segment!));
+        Assert.Equal(root.FullName, PathUtils.ResolvePhysicalDirectory(root));
     }
 
     [Fact]

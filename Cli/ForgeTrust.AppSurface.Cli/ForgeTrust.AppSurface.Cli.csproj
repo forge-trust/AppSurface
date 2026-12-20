@@ -38,6 +38,7 @@
   <ItemGroup>
     <Compile Remove="CoverageRunDrivers.cs" />
     <Compile Remove="CoverageRunTestHosts.cs" />
+    <Compile Remove="DotnetTestListing.cs" />
     <Compile Remove="CoverageHostReportMerge.cs" />
     <Compile Remove="CoverageRunWatchdog.cs" />
     <Compile Remove="CoverageRunArtifactReader.cs" />

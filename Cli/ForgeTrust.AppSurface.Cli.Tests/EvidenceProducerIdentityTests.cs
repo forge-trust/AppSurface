@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
@@ -6,10 +7,12 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class EvidenceProducerIdentityTests
 {
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
+
     [Fact]
     public async Task BuildAsync_ShouldBeStableAndIgnoreCommitHistory()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/keep.cs", "one");
         await repo.CommitAsync("first");
         var first = await BuildAsync(repo);
@@ -25,7 +28,7 @@ public sealed class EvidenceProducerIdentityTests
     public async Task BuildAsync_ShouldPreserveWhitespaceInRepositoryPath()
     {
         // Win32 aliases a trailing-space component; internal whitespace remains significant on every platform.
-        using var repo = await TestRepository.CreateAsync(OperatingSystem.IsWindows() ? " producer root path" : " producer root ");
+        await using var repo = await TestRepository.CreateAsync(OperatingSystem.IsWindows() ? " producer root path" : " producer root ");
         await repo.WriteAsync("src/file", "data");
         await repo.CommitAsync("base");
 
@@ -38,7 +41,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldShareNamespaceAcrossLinkedWorktreesButNotClones()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/keep.cs", "one");
         await repo.CommitAsync("base");
         var source = await BuildAsync(repo);
@@ -54,23 +57,60 @@ public sealed class EvidenceProducerIdentityTests
             await repo.GitAsync("worktree", "remove", "--force", worktreePath);
         }
 
-        var clonePath = repo.Root + "-clone";
-        await repo.GitAsync("clone", "--quiet", "--local", repo.Root, clonePath);
-        try
+        await using var clone = new TestRepository(repo.Root + "-clone");
+        await repo.GitAsync("clone", "--quiet", "--local", repo.Root, clone.Root);
+        var cloneIdentity = await BuildAsync(clone);
+        Assert.NotEqual(source.Identity!.RepositoryNamespace, cloneIdentity.Identity!.RepositoryNamespace);
+    }
+
+    [CoverageWindowsFact]
+    public async Task GitFixtureCleanup_RetriesAWindowsSharingViolation()
+    {
+        using var temporary = TestDirectory.Create();
+        var root = temporary.CreateDirectory("repository");
+        var lockPath = temporary.WriteFile("repository/.git/index.lock", "fixture lock");
+        using var lockFile = File.Open(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var retries = 0;
+
+        var repository = new TestRepository(root, () =>
         {
-            var clone = await BuildAsync(new TestRepository(clonePath));
-            Assert.NotEqual(source.Identity!.RepositoryNamespace, clone.Identity!.RepositoryNamespace);
-        }
-        finally
-        {
-            new TestDirectory(clonePath).Dispose();
-        }
+            retries++;
+            lockFile.Dispose();
+            return Task.CompletedTask;
+        });
+        await repository.DisposeAsync();
+
+        Assert.Equal(1, retries);
+        Assert.False(Directory.Exists(root));
+    }
+
+    [Fact]
+    public async Task GitFixtureCreation_CleansUpOnlyItsChildAndPreservesTheFailure()
+    {
+        using var temporary = TestDirectory.Create();
+        var siblingFile = temporary.WriteFile("sibling/keep.txt", "keep");
+        var gitFailure = new InvalidOperationException("Git fixture configuration failed.");
+        string? fixtureRoot = null;
+
+        var observed = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            TestRepository.CreateAsync(temporary.Path, async repository =>
+            {
+                fixtureRoot = repository.Root;
+                await repository.GitAsync("init", "--quiet");
+                throw gitFailure;
+            }));
+
+        Assert.Same(gitFailure, observed);
+        Assert.NotNull(fixtureRoot);
+        Assert.Equal(temporary.Path, Path.GetDirectoryName(fixtureRoot));
+        Assert.False(Directory.Exists(fixtureRoot));
+        Assert.Equal("keep", await File.ReadAllTextAsync(siblingFile));
     }
 
     [Fact]
     public async Task BuildAsync_ShouldHashDirtyTrackedAndNonignoredUntrackedBytes()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/keep.cs", "one");
         await repo.CommitAsync("base");
         var baseline = await BuildAsync(repo);
@@ -86,7 +126,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldRepresentTrackedDeletionAsAnInventoryChange()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/keep.cs", "kept");
         await repo.WriteAsync("src/remove.cs", "removed");
         await repo.CommitAsync("base");
@@ -103,7 +143,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldPreserveWhitespaceAndApplySegmentPatterns()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/ spaced .cs", "selected");
         await repo.WriteAsync("src/ignored.cs", "excluded");
         await repo.CommitAsync("base");
@@ -116,7 +156,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldMatchTrailingDoubleStarAtZeroSegmentsAndRequireExactPathConsumption()
     {
-        using (var directoryRepo = await TestRepository.CreateAsync())
+        await using (var directoryRepo = await TestRepository.CreateAsync())
         {
             await directoryRepo.WriteAsync("src/child.cs", "selected");
             await directoryRepo.CommitAsync("directory input");
@@ -127,7 +167,7 @@ public sealed class EvidenceProducerIdentityTests
             Assert.Equal("reuse.identity.empty", prefixOnly.Reason);
         }
 
-        using (var fileRepo = await TestRepository.CreateAsync())
+        await using (var fileRepo = await TestRepository.CreateAsync())
         {
             await fileRepo.WriteAsync("src", "selected");
             await fileRepo.CommitAsync("file input");
@@ -142,7 +182,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldInvalidateForModeToolResourceAndMaterialChanges()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file", "same");
         await repo.CommitAsync("base");
         var first = await BuildAsync(repo);
@@ -159,7 +199,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldInvalidateForNonExecutablePermissionOrReadOnlyModeChange()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file", "same");
         await repo.CommitAsync("base");
         var path = Path.Combine(repo.Root, "src/file");
@@ -195,7 +235,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldRequireMatchingExactPatchDigestForPatchGate()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file", "data");
         await repo.CommitAsync("base");
         var missing = await BuildAsync(repo, patchGate: true);
@@ -211,7 +251,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldRejectUnsafePatternsLinksAndEmptyInventory()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file", "data");
         await repo.CommitAsync("base");
         foreach (var pattern in new[] { "../src/**", "/src/**", "src//**", "src/**/bad**" })
@@ -231,7 +271,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldRejectAnIncludedUntrackedNestedRepositoryButIgnoreUnselectedOne()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file.cs", "outer");
         await repo.CommitAsync("base");
         var nested = new TestRepository(Path.Combine(repo.Root, "nested"));
@@ -253,7 +293,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldRejectAnExactIncludedGitlinkWhenItsCheckoutIsMissing()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file.cs", "outer");
         await repo.CommitAsync("base");
         var linkedCommit = await repo.GitOutputAsync("rev-parse", "HEAD");
@@ -279,7 +319,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldEnforceMaterialBoundsWithoutExposingValues()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file", "data");
         await repo.CommitAsync("base");
         var tooMany = Enumerable.Range(0, EvidenceKeyMaterialSnapshot.MaximumKeys + 1)
@@ -298,7 +338,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldAcceptMaterialAtTheConfiguredByteLimits()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file", "data");
         await repo.CommitAsync("base");
         var exactTotal = Enumerable.Range(0, EvidenceKeyMaterialSnapshot.MaximumKeys)
@@ -348,7 +388,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldRejectMalformedUtf16AcrossIdentityInputsAndPreserveValidReplacementCharacters()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file", "data");
         await repo.CommitAsync("base");
         var malformed = new string((char)0xD800, 1);
@@ -372,7 +412,7 @@ public sealed class EvidenceProducerIdentityTests
     [Fact]
     public async Task BuildAsync_ShouldRejectMalformedUtf16InHashedProducerDeclarationFields()
     {
-        using var repo = await TestRepository.CreateAsync();
+        await using var repo = await TestRepository.CreateAsync();
         await repo.WriteAsync("src/file", "data");
         await repo.CommitAsync("base");
         var malformed = new string((char)0xD800, 1);
@@ -493,27 +533,52 @@ public sealed class EvidenceProducerIdentityTests
             CancellationToken.None);
     }
 
-    private sealed class TestRepository : IDisposable
+    /// <summary>Owns a temporary Git repository with bounded retry on Windows sharing violations.</summary>
+    private sealed class TestRepository(string root, Func<Task>? waitForRetry = null) : IAsyncDisposable
     {
-        internal TestRepository(string root)
+        internal string Root { get; } = root;
+
+        internal static Task<TestRepository> CreateAsync(string? nameSuffix = null) =>
+            CreateAsync(Path.GetTempPath(), static repository => repository.InitializeAsync(), nameSuffix);
+
+        /// <summary>Creates a new child repository under the supplied parent and cleans up that child if initialization fails.</summary>
+        /// <param name="parentDirectory">The directory that will contain the new fixture.</param>
+        /// <param name="initialize">The setup to perform before handing ownership of the child to the caller.</param>
+        /// <param name="nameSuffix">Optional text appended to the generated directory name for path spelling tests.</param>
+        internal static async Task<TestRepository> CreateAsync(string parentDirectory, Func<TestRepository, Task> initialize, string? nameSuffix = null)
         {
-            Root = root;
-        }
-        internal string Root { get; }
-        internal static async Task<TestRepository> CreateAsync(string? directoryName = null)
-        {
-            var root = Path.Combine(Path.GetTempPath(), directoryName is null
-                ? "evidence-producer-identity-" + Guid.NewGuid().ToString("N")
-                : "evidence-producer-identity-" + Guid.NewGuid().ToString("N") + directoryName);
+            var root = TestPathUtils.PathUnder(parentDirectory, "evidence-producer-identity-" + Guid.NewGuid().ToString("N") + nameSuffix);
             Directory.CreateDirectory(root);
             var repository = new TestRepository(root);
-            await repository.GitAsync("init", "--quiet");
-            await repository.GitAsync("config", "user.email", "test@example.invalid");
-            await repository.GitAsync("config", "user.name", "Identity Test");
-            await repository.GitAsync("config", "commit.gpgsign", "false");
-            await repository.GitAsync("config", "core.hooksPath", TestPathUtils.PathUnder(repository.Root, "no-hooks"));
-            return repository;
+            try
+            {
+                await initialize(repository);
+                return repository;
+            }
+            catch (Exception setupFailure)
+            {
+                try
+                {
+                    await repository.DisposeAsync();
+                }
+                catch (Exception cleanupFailure) when (cleanupFailure is IOException or UnauthorizedAccessException)
+                {
+                    setupFailure.Data["Git fixture cleanup failure"] = cleanupFailure;
+                }
+
+                throw;
+            }
         }
+
+        private async Task InitializeAsync()
+        {
+            await GitAsync("init", "--quiet");
+            await GitAsync("config", "user.email", "test@example.invalid");
+            await GitAsync("config", "user.name", "Identity Test");
+            await GitAsync("config", "commit.gpgsign", "false");
+            await GitAsync("config", "core.hooksPath", TestPathUtils.PathUnder(Root, "no-hooks"));
+        }
+
         internal async Task WriteAsync(string relative, string contents)
         {
             var path = TestPathUtils.PathUnder(Root, relative);
@@ -531,6 +596,25 @@ public sealed class EvidenceProducerIdentityTests
         internal async Task<string> GitOutputAsync(params string[] arguments)
             => (await EvidenceGitTestRunner.RunAsync(Root, arguments)).TrimEnd('\r', '\n');
 
-        public void Dispose() => new TestDirectory(Root).Dispose();
+        public async ValueTask DisposeAsync()
+        {
+            var directory = new TestDirectory(Root);
+            var started = Stopwatch.GetTimestamp();
+            while (true)
+            {
+                try
+                {
+                    directory.Dispose();
+                    return;
+                }
+                catch (IOException exception) when (OperatingSystem.IsWindows()
+                    && exception.HResult == WindowsSharingViolation
+                    && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5))
+                {
+                    // A Windows sharing violation can outlast the fixture's Git commands.
+                    await (waitForRetry?.Invoke() ?? Task.Delay(TimeSpan.FromMilliseconds(100)));
+                }
+            }
+        }
     }
 }

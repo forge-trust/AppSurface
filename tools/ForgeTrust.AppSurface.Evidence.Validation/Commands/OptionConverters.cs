@@ -35,6 +35,14 @@ internal sealed class EvidenceAttemptConverter : ScalarInputConverter<int?>
             : throw new CommandException("--evidence-attempt must be a positive workflow attempt number.");
 }
 
+/// <summary>Admits Keycloak native coverage only when its explicit true value is supplied.</summary>
+internal sealed class IncludeKeycloakNativeConverter : ScalarInputConverter<bool>
+{
+    /// <inheritdoc />
+    public override bool Convert(string? rawValue) => rawValue == "true" ? true
+        : throw new CommandException("--include-keycloak-native accepts only an explicit true value.");
+}
+
 /// <summary>Converts a switch; a bare switch means true.</summary>
 /// <param name="option">The option name, including its leading dashes.</param>
 internal abstract class SwitchConverter(string option) : ScalarInputConverter<bool>
@@ -50,6 +58,14 @@ internal sealed class NoRestoreConverter() : SwitchConverter("--no-restore");
 
 /// <summary>Converts the repository-wide coverage switch.</summary>
 internal sealed class FullCoverageConverter() : SwitchConverter("--full-coverage");
+
+/// <summary>Converts the local reuse override, which requires an explicit value.</summary>
+internal sealed class FreshConverter : ScalarInputConverter<bool>
+{
+    /// <inheritdoc />
+    public override bool Convert(string? rawValue) => bool.TryParse(rawValue, out var value) ? value
+        : throw new CommandException("--fresh must be true or false.");
+}
 
 /// <summary>Rejects an option that was supplied without a value or with a blank one.</summary>
 /// <remarks>

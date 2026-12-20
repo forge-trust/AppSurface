@@ -4,7 +4,7 @@
 
 Use **one dispatcher per [coverage run][cli]** to limit overlapping workloads that share a database or browser pool. A test declares what it uses. The dispatcher admits its whole host when every required slot is free. This lets two database hosts run alongside unrelated work even when the next ten projects in the queue need the same database.
 
-[Issue #993](https://github.com/forge-trust/AppSurface/issues/993) builds on [TestHost PR #1001](https://github.com/forge-trust/AppSurface/pull/1001), reviewed at [b42c3cf2][base]. The budget belongs to one invocation, including calls through [EvidenceHost][evidence]. Separate commands have separate budgets.
+[Issue #993](https://github.com/forge-trust/AppSurface/issues/993) builds on [TestHost PR #1001](https://github.com/forge-trust/AppSurface/pull/1001), originally reviewed at [b42c3cf2][base] and integrated with [3850637c](https://github.com/forge-trust/AppSurface/commit/3850637c477b68182d68c3247232de0b96da9f16). The budget belongs to one invocation, including calls through [EvidenceHost][evidence]. Separate commands have separate budgets.
 
 ## D1. Runtime ownership
 
@@ -64,7 +64,9 @@ Placing the database item on the shared host would make it a requirement of the 
 
 ## What operators see
 
-Show effective requirements, limits and fallback reasons. Warn once per uncapped ID with `ASCOV143`, affected workload count and the option to set, even with zero options. Leave that ID unrestricted. Removing limits restores ordinary scheduling.
+TestHost uses `ASCOV143` through `ASCOV146` for host errors. Resource diagnostics use `ASCOV147` for missing limits and `ASCOV148` for invalid configuration or unverifiable metadata during enforcement.
+
+Show effective requirements, limits and fallback reasons. Warn once per uncapped ID with `ASCOV147`, affected workload count and the option to set, even with zero options. Leave that ID unrestricted. Removing limits restores ordinary scheduling.
 
 Extend `timings.json` with limits and peak reservations by ID. Record required and uncapped IDs per workload. Separate discovery from execution. Update the [CLI contract][timings] and readers to interpret `executionIndex` as planned rank, previously described as launch order. Add actual launch ordinal and monotonic start and finish offsets in milliseconds from run start, null for absent events. Use the first test launch for project order. Keep existing project `seconds`, including host waits, and allow old files without the new fields.
 
@@ -144,7 +146,7 @@ The matrix describes what each case asserts, which regression would fail it and 
 | I12 | Cancel during attached listing and execution, including late attachment. Drain before disposal and retain the original cancellation. | a replacement starts before confirmed exit | OS recovery from an unkillable child |
 | I13 | Let the watchdog win at each launch boundary in both phases. Preserve the incident and terminal timing snapshot. | a timeout reopens admission or changes the primary cause | OS recovery from an unkillable child |
 | I14 | Force a kill failure and an unconfirmed drain in each phase. Leave capacity unavailable and report the original failure. | unknown process state is treated as free | OS recovery from an unkillable child |
-| I15 | Leave one ID uncapped across multiple hosts. Check ASCOV143 once, affected host count and remedy. Repeat cold, missing or late invalid metadata. | listings inflate the count, warnings repeat or late inspection changes the verdict | Cross-run coordination or service utilization |
+| I15 | Leave one ID uncapped across multiple hosts. Check ASCOV147 once, affected host count and remedy. Repeat cold, missing or late invalid metadata. | listings inflate the count, warnings repeat or late inspection changes the verdict | Cross-run coordination or service utilization |
 | I16 | Run the CLI directly and through [EvidenceCommandProducer](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/EvidenceCommandProducer.cs) with `postgres=1` and four uncapped resources. Compare grants, warnings and results. Verify that `postgres=0` fails without satisfying the producer assertion. | the producer loses an argument, suppresses a limit or claims success on failure | Full EvidenceHost orchestration, cross-run coordination or service utilization |
 | I17 | Try cold and warm dry runs. Show unresolved or known requirements, limits and fallback. Leave outputs untouched without build or test launch. | dry run launches work or asserts an unknown set is empty | Cross-run coordination or service utilization |
 | I18 | Block on two resources at 0–5 and 3–8 ms, with a host wait through 10. Record both IDs and 8 ms. Check pure slot waits, cancellations and never-ready rows. | overlap counts twice or a slot-only interval adds time | Cross-run coordination or service utilization |

@@ -27,6 +27,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../tests/Shared/PathUnderContractTests.cs" Link="PathUnderContractTests.cs" />
     <ProjectReference Include="../ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj"/>
   </ItemGroup>
 

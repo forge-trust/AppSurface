@@ -7,6 +7,11 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../shared/NativeCoverageProducerInventory.cs" Link="Shared/NativeCoverageProducerInventory.cs" />
+    <Compile Include="../shared/KeycloakCoverageCompilerInputs.cs" Link="Shared/KeycloakCoverageCompilerInputs.cs" />
+    <Compile Include="../ForgeTrust.AppSurface.Coverage.Dogfood/NativeCoverageTestInventory.cs" Link="Shared/NativeCoverageTestInventory.cs" />
+    <EmbeddedResource Include="../../.github/workflows/native-coverage-test-projects.txt" LogicalName="ForgeTrust.AppSurface.Coverage.Dogfood.native-coverage-test-projects.txt" />
+    <EmbeddedResource Include="../../.github/workflows/native-coverage-test-selectors.txt" LogicalName="ForgeTrust.AppSurface.Coverage.Dogfood.native-coverage-test-selectors.txt" />
     <PackageReference Include="CliFx" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
     <ProjectReference Include="../../Console/ForgeTrust.AppSurface.Console/ForgeTrust.AppSurface.Console.csproj" />
@@ -16,8 +21,6 @@
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Aspire.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Cli.Tests" />
     <EmbeddedResource Include="../../global.json" LogicalName="ForgeTrust.AppSurface.Evidence.Validation.PinnedSdk.global.json" />
-    <EmbeddedResource Include="../../tests/config-key-compatibility/baseline-commit.txt"
-                      LogicalName="ForgeTrust.AppSurface.Evidence.Validation.ConfigBaselineCommit.txt" />
     <Compile Remove="fixtures/**/*.cs" />
     <Compile Include="fixtures/packed-host/PackedHostProof.cs" />
     <None Include="fixtures/**/*" Exclude="fixtures/**/bin/**;fixtures/**/obj/**" CopyToOutputDirectory="PreserveNewest" />

@@ -453,6 +453,9 @@ static async Task<int> RunProcessProbeAsync(string[] processArgs)
         case "stdout" when processArgs.Length == 2 && TryReadOutputCount(processArgs[1], maximumOutputBytes, out var standardOutputBytes):
             await WritePatternAsync(Console.OpenStandardOutput(), (byte)'x', standardOutputBytes);
             return 0;
+        case "stderr" when processArgs.Length == 2 && TryReadOutputCount(processArgs[1], maximumOutputBytes, out var standardErrorBytes):
+            await WritePatternAsync(Console.OpenStandardError(), (byte)'e', standardErrorBytes);
+            return 0;
         case "flood" when processArgs.Length == 1:
             await WritePatternAsync(Console.OpenStandardOutput(), (byte)'f', maximumOutputBytes);
             await Task.Delay(Timeout.InfiniteTimeSpan);

@@ -41,7 +41,8 @@ public static partial class TestHostContract
     private const string CollectionAttributeName = "Xunit.CollectionAttribute";
 
     // The same grammar `appsurface coverage run` accepts; CoverageRunTestHostsTests checks that the two agree.
-    [GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
+    // Kept equal to the runner's: the first character rules out "." and "..".
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
     private static partial Regex HostName();
 
     // A Windows device name remains reserved even with a file extension.
@@ -60,7 +61,8 @@ public static partial class TestHostContract
     /// </param>
     /// <returns>
     /// One message per problem: a project that declares no host, then the results of
-    /// <see cref="FindProblems(Assembly, string)" /> and <see cref="FindCollectionProblems(Assembly, IEnumerable{string})" />.
+    /// <see cref="FindProblems(IEnumerable{string}, IEnumerable{KeyValuePair{string, IReadOnlyCollection{string}}})" />
+    /// for the declared hosts and <see cref="ReadTestHosts(Assembly)" />, and <see cref="FindCollectionProblems(Assembly, IEnumerable{string})" />.
     /// </returns>
     /// <remarks>
     /// Use this from the one contract test in each sharded project, so a check added later reaches every project
@@ -83,20 +85,6 @@ public static partial class TestHostContract
             .. FindProblems(declared, ReadTestHosts(testAssembly)),
             .. FindCollectionProblems(testAssembly, processLocalCollections),
         ];
-    }
-
-    /// <summary>
-    /// Compares the hosts declared in a project file with the host traits on the tests in an assembly.
-    /// </summary>
-    /// <param name="testAssembly">The compiled test assembly of the project.</param>
-    /// <param name="projectFilePath">The project file that declares <c>TestHosts</c>.</param>
-    /// <returns>One message per problem, in a stable order; empty when the project and its traits agree.</returns>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="projectFilePath" /> is blank.</exception>
-    public static IReadOnlyList<string> FindProblems(Assembly testAssembly, string projectFilePath)
-    {
-        ArgumentNullException.ThrowIfNull(testAssembly);
-
-        return FindProblems(ReadDeclaredHosts(projectFilePath), ReadTestHosts(testAssembly));
     }
 
     /// <summary>
@@ -159,12 +147,14 @@ public static partial class TestHostContract
     /// <param name="testHosts">Each test's display name and the distinct host names from its class and method traits.</param>
     /// <returns>One message per problem, in a stable order; empty when the inputs agree.</returns>
     /// <remarks>
-    /// Reports names outside the 1 to 64 letter, digit, dot, underscore or hyphen grammar,
-    /// names ending in a period, Windows device names, the
-    /// reserved name <c>default</c> in the list, a duplicate listed name, a listed name no test uses, a trait value
-    /// that is not listed, and a test with more than one host name. The reserved name and duplicates are compared
-    /// without regard to case, because the test runner matches trait values that way and
-    /// <c>appsurface coverage run</c> refuses the same lists.
+    /// Reports listed names outside the 1 to 64 letter, digit, dot, underscore or hyphen grammar, names that
+    /// do not start with a letter or digit, trailing periods, Windows device names, the reserved name <c>default</c>,
+    /// a duplicate listed name, a listed name no test uses, a trait value that is not listed,
+    /// a trait value that differs from its listed name only in case,
+    /// and a test with more than one host name. The reserved name and duplicates are compared without regard to case,
+    /// because the test runner matches trait values that way and <c>appsurface coverage run</c> refuses the same lists.
+    /// For the same reason a trait value that matches a listed name except for case still runs in that host; it is
+    /// reported as a case mismatch, not as an unlisted host, so the message names the real fix.
     /// </remarks>
     public static IReadOnlyList<string> FindProblems(
         IEnumerable<string> declaredHosts,
@@ -175,7 +165,7 @@ public static partial class TestHostContract
 
         var problems = new List<string>();
         var declared = new HashSet<string>(StringComparer.Ordinal);
-        var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var listed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var host in declaredHosts)
         {
             if (host.EndsWith('.') || WindowsDeviceName().IsMatch(host))
@@ -184,13 +174,13 @@ public static partial class TestHostContract
             }
             else if (!HostName().IsMatch(host))
             {
-                problems.Add($"TestHosts name '{host}' must be 1 to 64 letters, digits, '.', '_' or '-'.");
+                problems.Add($"TestHosts name '{host}' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.");
             }
             else if (string.Equals(host, DefaultHost, StringComparison.OrdinalIgnoreCase))
             {
                 problems.Add($"TestHosts lists the reserved host '{DefaultHost}'.");
             }
-            else if (!listed.Add(host))
+            else if (!listed.TryAdd(host, host))
             {
                 problems.Add($"TestHosts lists '{host}' more than once.");
             }
@@ -211,8 +201,16 @@ public static partial class TestHostContract
 
             foreach (var name in names)
             {
-                used.Add(name);
-                if (!declared.Contains(name))
+                if (declared.Contains(name))
+                {
+                    used.Add(name);
+                }
+                else if (listed.TryGetValue(name, out var listedName))
+                {
+                    used.Add(listedName);
+                    problems.Add($"{test} uses host '{name}', but TestHosts lists it as '{listedName}'; use the same case in both.");
+                }
+                else
                 {
                     problems.Add($"{test} uses host '{name}', which TestHosts does not list.");
                 }

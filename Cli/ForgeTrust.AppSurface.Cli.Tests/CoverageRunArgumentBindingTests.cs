@@ -18,6 +18,38 @@ public sealed class CoverageRunArgumentBindingTests
     }
 
     [Fact]
+    public void ResourceCapacity_IdsDoNotUseHostFileNameRules()
+    {
+        var longestId = new string('a', 64);
+        var command = CreateResourceCommand();
+        command.ResourceCapacities = [".=1", "_=2", "-=3", "CON=4", "tail.=5", $"{longestId}=6"];
+
+        var limits = command.CreateRequest().ResourceCapacities;
+
+        Assert.Equal(1, limits["."]);
+        Assert.Equal(2, limits["_"]);
+        Assert.Equal(3, limits["-"]);
+        Assert.Equal(4, limits["con"]);
+        Assert.Equal(5, limits["tail."]);
+        Assert.Equal(6, limits[longestId]);
+    }
+
+    [Theory]
+    [InlineData("bad id=1")]
+    [InlineData("db=0")]
+    [InlineData("db=-1")]
+    [InlineData("db=2147483648")]
+    public void ResourceCapacity_RejectsInvalidSingleLimit(string capacity)
+    {
+        var command = CreateResourceCommand();
+        command.ResourceCapacities = [capacity];
+
+        var error = Assert.Throws<CliFx.CommandException>(() => command.CreateRequest());
+
+        Assert.Contains("ASCOV148", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ResourceCapacity_UsesAnEmptyDefaultAndSnapshotsCaseInsensitiveLimits()
     {
         var command = CreateResourceCommand();
@@ -55,7 +87,7 @@ public sealed class CoverageRunArgumentBindingTests
         var command = CreateResourceCommand();
         command.ResourceCapacities = ["postgres=2", pair];
         var error = Assert.Throws<CliFx.CommandException>(() => command.CreateRequest());
-        Assert.Contains("ASCOV144", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ASCOV148", error.Message, StringComparison.Ordinal);
         Assert.Contains("--resource-capacity", error.Message, StringComparison.Ordinal);
     }
 
@@ -87,7 +119,7 @@ public sealed class CoverageRunArgumentBindingTests
         }
         else
         {
-            Assert.Contains("ASCOV144", console.ReadErrorString(), StringComparison.Ordinal);
+            Assert.Contains("ASCOV148", console.ReadErrorString(), StringComparison.Ordinal);
             Assert.Empty(runner.Commands);
         }
     }

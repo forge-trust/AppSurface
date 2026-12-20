@@ -1,7 +1,9 @@
+using System.Text;
 using System.Text.Json;
 using CliFx.Binding;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
@@ -74,6 +76,10 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
     [CommandOption("coverage-cli", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute installed appsurface executable. Defaults to the source CLI.")]
     public string? CoverageCli { get; set; }
 
+    /// <summary>Gets or sets the protected Observation replay directory for this collection attempt.</summary>
+    [CommandOption("observation-coverage-directory", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute directory of same-attempt Observation coverage. Requires --coverage-cli.")]
+    public string? ObservationCoverageDirectory { get; set; }
+
     /// <summary>Gets or sets the workflow attempt that planned this evidence.</summary>
     [CommandOption("evidence-attempt", Converter = typeof(EvidenceAttemptConverter), Description = "Workflow attempt that planned this evidence. Defaults to GITHUB_RUN_ATTEMPT; use the same value for collect-coverage and run.")]
     public int? EvidenceAttempt { get; set; }
@@ -82,20 +88,56 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
     [CommandOption("coverage-schedule-timings", Validators = [typeof(NonblankOptionValidator)], Description = "Prior timings used only to order coverage projects.")]
     public string? CoverageScheduleTimings { get; set; }
 
+    /// <summary>Gets or sets whether to include both Keycloak ARM64 lanes in the coverage policy.</summary>
+    [CommandOption("include-keycloak-native", Converter = typeof(IncludeKeycloakNativeConverter),
+        Description = "Include the Keycloak ARM64 lanes. Requires an explicit true value.")]
+    public bool IncludeKeycloakNative { get; set; }
+
     /// <inheritdoc />
     protected override async Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
     {
+        var cli = ValidationInputs.InstalledCoverageCli(CoverageCli);
+        if (ObservationCoverageDirectory is { } directory)
+        {
+            if (!Path.IsPathFullyQualified(directory) || !Directory.Exists(directory))
+                throw new ValidationUsageException("--observation-coverage-directory must be an existing absolute directory.");
+            if (cli is null)
+                throw new ValidationUsageException("--observation-coverage-directory requires --coverage-cli with the installed candidate executable.");
+        }
         var settings = new RepositoryCheckSettings(Path.GetFullPath(Repository),
             DotnetHost.Resolve(Dotnet),
             ValidationInputs.FreshOutput(Output))
         {
-            CoverageCliPath = ValidationInputs.InstalledCoverageCli(CoverageCli),
+            CoverageCliPath = cli,
+            IncludeKeycloakNativeCoverage = IncludeKeycloakNative,
+            ObservationCoverageDirectory = ValidationInputs.OptionalPath(ObservationCoverageDirectory, "--observation-coverage-directory"),
             EvidenceAttempt = EvidenceAttempt,
             CoverageScheduleTimingsPath = ValidationInputs.OptionalPath(CoverageScheduleTimings, "--coverage-schedule-timings"),
         };
         await collector(settings, cancellationToken);
         console.Output.WriteLine("Solution coverage collected; final gate verification is still required.");
         return 0;
+    }
+}
+
+/// <summary>Writes the exact native producer matrix and evidence settings for CI.</summary>
+/// <param name="invocation">Current invocation state.</param>
+[Command("native-coverage-inventory", Description = "Write the native coverage producer matrix and evidence settings.")]
+internal sealed partial class NativeCoverageInventoryCommand(EvidenceValidationInvocation invocation)
+    : EvidenceValidationCommand(invocation)
+{
+    /// <summary>Gets or sets whether to include both Keycloak ARM64 lanes in the coverage policy.</summary>
+    [CommandOption("include-keycloak-native", Converter = typeof(IncludeKeycloakNativeConverter),
+        Description = "Include the Keycloak ARM64 lanes. Requires an explicit true value.")]
+    public bool IncludeKeycloakNative { get; set; }
+
+    /// <inheritdoc />
+    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        console.Output.WriteLine(Encoding.UTF8.GetString(
+            NativeCoverageProducerInventory.SerializeWorkflowInventory(IncludeKeycloakNative)));
+        return Task.FromResult(0);
     }
 }
 

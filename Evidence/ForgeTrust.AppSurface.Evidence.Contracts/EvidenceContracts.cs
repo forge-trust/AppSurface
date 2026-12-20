@@ -402,6 +402,11 @@ public sealed record EvidenceTestDeclaration(IReadOnlyList<EvidenceTestProject> 
 /// the policy or plan. That is deliberate: a reader that ignored the group would run every test in the project and
 /// report it as the declared selection. An entry without a group keeps its existing canonical bytes.
 /// </para>
+/// <para>
+/// <see cref="EvidenceTestProjectJsonConverter"/> owns the JSON shape and leaves out properties that are
+/// <see langword="null"/>. Property attributes have no effect on this type, so a new property must be read and
+/// written by the converter, or it is silently left out of policies, plans and their digests.
+/// </para>
 /// </remarks>
 /// <param name="Path">
 /// Repository-relative, forward-slash project file path ending in <c>.csproj</c>, <c>.fsproj</c>, or <c>.vbproj</c>.
@@ -411,7 +416,6 @@ public sealed record EvidenceTestProject(string Path)
 {
     /// <summary>Gets the optional VSTest filter expression, passed to the test platform as one argument and never through a shell.</summary>
     /// <remarks>At most <see cref="EvidenceTestProducerContract.MaximumFilterLength"/> characters, with no control character or line break. Omit it to select every test.</remarks>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Filter { get; init; }
 
     /// <summary>Gets the optional test group ID: the tests of this project that carry the trait <c>TestGroup=&lt;id&gt;</c>.</summary>
@@ -422,11 +426,9 @@ public sealed record EvidenceTestProject(string Path)
     /// test code at run time, so a class joins a group only by carrying the trait. A policy that uses a group
     /// plans as Evidence contract 1.2.
     /// </remarks>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Group { get; init; }
 
     /// <summary>Gets the optional minimum number of discovered tests; <see langword="null"/> means 1, the non-empty rule.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? MinimumTests { get; init; }
 }
 

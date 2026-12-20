@@ -657,7 +657,9 @@ internal static class CoverageRunDriverPreflight
         CoverageResourceBuildInputs? resourceInputs = null)
     {
         ValidateEngine(resolution.SolutionDirectory);
-        var requiredPackage = driver == CoverageRunDriver.Collector ? "coverlet.collector" : "coverlet.msbuild";
+        var requiredPackage = driver == CoverageRunDriver.Collector
+            ? QualifiedCoverageCollectorPolicy.PackageId
+            : "coverlet.msbuild";
         var failures = new List<string>();
 
         foreach (var project in resolution.Projects)

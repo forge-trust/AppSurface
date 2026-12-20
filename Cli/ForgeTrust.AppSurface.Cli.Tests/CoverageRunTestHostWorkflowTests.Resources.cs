@@ -155,9 +155,11 @@ public sealed partial class CoverageRunTestHostWorkflowTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ResourceQueue_PreservesFirstFailureAndStopsRunningSiblings(bool callerCancels)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task ResourceQueue_PreservesFirstFailureAndStopsRunningSiblings(bool callerCancels, bool listing)
     {
         using var fixture = Fixture.Create();
         using var console = new FakeInMemoryConsole();
@@ -165,8 +167,9 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         var runner = fixture.ResourceRunner();
         var starts = 0;
         var stopped = 0;
-        runner.OnStarted = async (_, token) =>
+        runner.OnStarted = async (request, token) =>
         {
+            if (request.Arguments.Contains("--list-tests") != listing) return;
             if (Interlocked.Increment(ref starts) == 2)
             {
                 if (callerCancels) await caller.CancelAsync();
@@ -185,7 +188,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         var run = fixture.Workflow(runner).RunAsync(fixture.Request() with
         {
             TestHostParallelism = 2,
-            ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 },
+            ResourceCapacities = new Dictionary<string, int> { ["postgres"] = listing ? 1 : 2 },
         }, console, caller.Token);
 
         if (callerCancels) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
@@ -211,7 +214,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         Assert.True(result.Success);
         var output = TestPathUtils.PathUnder(fixture.Root, "redirected");
         Assert.Contains(runner.Commands, a => a.Contains($"-property:OutputPath={output}"));
-        Assert.Contains("ASCOV143 Resource 'database'", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Contains("ASCOV147 Resource 'database'", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, a => a[0] == "build");
     }
 
@@ -229,7 +232,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
                 TestArguments = ["--no-build"],
                 ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 },
             }, console, CancellationToken.None));
-        Assert.Contains("ASCOV144", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ASCOV148", error.Message, StringComparison.Ordinal);
         Assert.Empty(runner.Commands);
     }
 
@@ -267,7 +270,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             NoBuild = false,
             ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 },
         }, console, CancellationToken.None));
-        Assert.Contains("ASCOV144", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Contains("ASCOV148", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, a => a[0] == "test");
     }
 
@@ -392,7 +395,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             await closed.Task.WaitAsync(TimeSpan.FromSeconds(15));
         };
         using var caller = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var run = new CoverageRunWorkflow(runner, new FakeReportGenerator(), clock).RunAsync(fixture.Request() with
+        var run = new CoverageRunWorkflow(runner, new FakeReportGenerator(), clock, processorCount: () => 6).RunAsync(fixture.Request() with
         {
             NoProgressTimeout = TimeSpan.FromMilliseconds(100),
             WatchdogMode = CoverageRunWatchdogMode.Fail,
@@ -421,6 +424,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             NoBuild = true,
             ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 },
         }, console, CancellationToken.None));
+        Assert.Contains("ASCOV148", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.Contains("Missing MSBuild TestHostResource collection.", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, a => a[0] == "test");
     }
@@ -443,6 +447,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             NoBuild = false,
             ResourceCapacities = new Dictionary<string, int> { ["db"] = 1 },
         }, console, CancellationToken.None));
+        Assert.Contains("ASCOV148", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.Contains(expected, console.ReadErrorString(), StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, a => a[0] == "test");
     }
@@ -466,7 +471,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         {
             ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 },
         }, console, CancellationToken.None));
-        Assert.Contains("ASCOV144", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Contains("ASCOV148", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, a => a.Contains("--collect:XPlat Code Coverage"));
         using var timings = fixture.ReadTimings();
         Assert.Equal("missing", timings.RootElement.GetProperty("projects")[0].GetProperty("coverageArtifactStatus").GetString());
@@ -483,7 +488,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         runner.ResourceItems = [new { Identity = id, Host = host }];
         var error = await Assert.ThrowsAsync<CoverageExecutionException>(() =>
             fixture.Workflow(runner).RunAsync(fixture.Request(), console, CancellationToken.None));
-        Assert.Contains("ASCOV144", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ASCOV148", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, command => command[0] == "test");
     }
 
@@ -507,7 +512,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         Assert.Contains("postgres=2", console.ReadOutputString(), StringComparison.Ordinal);
         Assert.Contains("browser", console.ReadOutputString(), StringComparison.Ordinal);
         Assert.Equal(cold, console.ReadOutputString().Contains("unresolved", StringComparison.Ordinal));
-        Assert.Contains("ASCOV143", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Contains("ASCOV147", console.ReadErrorString(), StringComparison.Ordinal);
     }
 
     [Theory]
@@ -520,7 +525,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         var runner = fixture.Runner();
         var error = await Assert.ThrowsAsync<CoverageExecutionException>(() => fixture.Workflow(runner).RunAsync(
             fixture.Request() with { ResourceCapacities = new Dictionary<string, int> { [id] = limit } }, console, CancellationToken.None));
-        Assert.Contains("ASCOV144", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ASCOV148", error.Message, StringComparison.Ordinal);
         Assert.Empty(runner.Commands);
     }
 
@@ -605,7 +610,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
 
         Assert.True(result.Success);
         Assert.Equal(1, runner.MostTestProcessesAtOnce);
-        var warning = Assert.Single(console.ReadErrorString().Split('\n'), line => line.Contains("ASCOV143", StringComparison.Ordinal));
+        var warning = Assert.Single(console.ReadErrorString().Split('\n'), line => line.Contains("ASCOV147", StringComparison.Ordinal));
         Assert.Contains("3 workload", warning, StringComparison.Ordinal);
         Assert.Contains("--resource-capacity Browser=", warning, StringComparison.OrdinalIgnoreCase);
         using var timings = fixture.ReadTimings();
@@ -613,6 +618,8 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         Assert.Equal(exclusive, row.GetProperty("exclusive").GetBoolean());
         Assert.Equal(5, row.GetProperty("launchOrdinal").GetInt32());
         Assert.Equal(4, row.GetProperty("listings").GetArrayLength());
+        Assert.Equal(4, runner.ListingLanguages.Count);
+        Assert.All(runner.ListingLanguages, language => Assert.Equal("en", language));
         Assert.All(row.GetProperty("listings").EnumerateArray(), listing =>
             Assert.Empty(listing.GetProperty("requiredResources").EnumerateArray()));
         var hosts = row.GetProperty("hosts").EnumerateArray().ToArray();
@@ -627,19 +634,21 @@ public sealed partial class CoverageRunTestHostWorkflowTests
     [Theory]
     [InlineData("filter")]
     [InlineData("disabled")]
+    [InlineData("disabled-invalid-list")]
+    [InlineData("automatic-limit")]
     [InlineData("limit")]
     [InlineData("driver")]
     [InlineData("inline")]
     public async Task ResourceQueue_SingleHostUsesUnionAndKeepsCallerSelection(string mode)
     {
-        using var fixture = Fixture.Create();
+        using var fixture = Fixture.Create(mode == "disabled-invalid-list" ? "a;_all;default" : "a;b");
         using var console = new FakeInMemoryConsole();
         var runner = fixture.ResourceRunner();
-        var result = await fixture.Workflow(runner).RunAsync(fixture.Request() with
+        var result = await fixture.Workflow(runner, processorCount: 3).RunAsync(fixture.Request() with
         {
             NoBuild = mode != "inline",
-            TestHosts = mode != "disabled",
-            TestHostParallelism = mode == "limit" ? 1 : 3,
+            TestHosts = mode is not ("disabled" or "disabled-invalid-list"),
+            TestHostParallelism = mode switch { "limit" => 1, "automatic-limit" => 0, _ => 3 },
             TestArguments = mode == "filter" ? ["--filter", "Group=quick"] : [],
             CoverageDriver = mode == "driver" ? CoverageRunDriver.Msbuild : CoverageRunDriver.Collector,
             ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1, ["browser"] = 1 },
@@ -715,7 +724,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         }, console, CancellationToken.None);
         Assert.False(result.Success);
         Assert.Equal(other, Assert.Single(runner.Commands, c => c[0] == "test")[1]);
-        Assert.Contains("ASCOV144", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Contains("ASCOV148", console.ReadErrorString(), StringComparison.Ordinal);
         using var timings = fixture.ReadTimings();
         var rows = timings.RootElement.GetProperty("projects");
         Assert.Equal("missing", rows[0].GetProperty("coverageArtifactStatus").GetString());
@@ -772,7 +781,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         var command = Assert.Single(runner.Commands, c => c[0] == "test");
         Assert.DoesNotContain("--no-build", command);
         Assert.DoesNotContain(runner.Commands, c => c[0] == "build");
-        Assert.Equal(2, console.ReadErrorString().Split('\n').Count(l => l.Contains("ASCOV143", StringComparison.Ordinal)));
+        Assert.Equal(2, console.ReadErrorString().Split('\n').Count(l => l.Contains("ASCOV147", StringComparison.Ordinal)));
         using var timings = fixture.ReadTimings();
         var project = timings.RootElement.GetProperty("projects")[0];
         Assert.Equal(2, project.GetProperty("uncappedResources").GetArrayLength());

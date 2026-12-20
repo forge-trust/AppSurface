@@ -61,10 +61,11 @@ public sealed class AppSurfaceKeycloakThemeBuildContract
     public string Digest { get; }
 
     /// <summary>
-    /// Creates a deterministic build contract from a configured login theme.
+    /// Creates a deterministic build contract for exact-image qualification of a <c>linux/amd64</c> login theme.
     /// </summary>
     /// <param name="theme">The application-owned login theme configuration.</param>
     /// <returns>A build contract that owns only the materialized local snapshot.</returns>
+    /// <exception cref="AppSurfaceKeycloakException">The theme fails exact-image validation, including the platform requirement.</exception>
     public static AppSurfaceKeycloakThemeBuildContract Create(AppSurfaceKeycloakThemeOptions theme)
     {
         ArgumentNullException.ThrowIfNull(theme);
@@ -179,7 +180,7 @@ public sealed class AppSurfaceKeycloakThemeBuildContract
     public string CreateContainerfile() =>
         $"""
         FROM {Registration.BaseImage}
-        COPY --chown=keycloak:keycloak themes/{Registration.Name}/ /opt/keycloak/themes/{Registration.Name}/
+        COPY --chown=keycloak:keycloak themes/{Registration.Name}/ {AppSurfaceKeycloakThemeRegistrationState.GetContainerDirectory(Registration.Name)}/
         LABEL org.appsurface.keycloak.theme.name="{Registration.Name}"
         LABEL org.appsurface.keycloak.theme.source-manifest-digest="{Manifest.Digest}"
         LABEL org.appsurface.keycloak.theme.manifest-digest="{PackagedManifest.Digest}"

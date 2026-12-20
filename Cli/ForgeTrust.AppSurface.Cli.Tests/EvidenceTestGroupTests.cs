@@ -96,6 +96,33 @@ public sealed class EvidenceTestGroupTests
     }
 
     [Fact]
+    public void Serialize_ShouldApplyTheCallersNamingPolicyLikeTheRecordItReplaced()
+    {
+        // The producer identity hash serializes declarations with camelCase names; an entry without a group must
+        // keep the bytes the plain record wrote, or every stored test receipt stops matching its producer.
+        var camelCase = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        var plain = new EvidenceTestProject(ProjectPath) { Filter = "Name=A", MinimumTests = 2 };
+        var grouped = new EvidenceTestProject(ProjectPath) { Filter = "Name=A", Group = Group };
+
+        Assert.Equal(
+            JsonSerializer.Serialize(new { plain.Path, plain.Filter, plain.MinimumTests }, camelCase),
+            JsonSerializer.Serialize(plain, camelCase));
+        Assert.Equal(
+            "{\"path\":\"" + ProjectPath + "\",\"filter\":{\"expression\":\"Name=A\",\"group\":\"lifecycle-cli\"}}",
+            JsonSerializer.Serialize(grouped, camelCase));
+    }
+
+    [Fact]
+    public void ConverterOwnedShape_ShouldListEveryPublicProperty()
+    {
+        // EvidenceTestProjectJsonConverter writes the entry by hand, so a property it does not know is dropped from
+        // policies, plans and their digests without an error. Extend the converter before updating this list.
+        Assert.Equal(
+            ["Filter", "Group", "MinimumTests", "Path"],
+            typeof(EvidenceTestProject).GetProperties().Select(property => property.Name).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public void FilterBesideGroup_ShouldBeRejectedAndNeverSerializeToAReadableEntry()
     {
         var both = new EvidenceTestProject(ProjectPath) { Filter = "Name=A", Group = Group };

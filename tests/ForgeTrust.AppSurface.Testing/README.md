@@ -2,6 +2,13 @@
 
 `ForgeTrust.AppSurface.Testing` provides test-only fixture paths with clear containment intent and subprocess tool selection. It is not a public package and it is not a production filesystem sandbox.
 
+## Run Git in repository fixtures
+
+[The shared Git runner](TestGitCommandRunner.cs) removes inherited `GIT_*` variables, runs Git with
+explicit command and cleanup deadlines, and returns the exit code and untrimmed streams. Enable
+system and global configuration isolation for fixtures that must ignore machine or user Git settings.
+The fixture owns its repository-local configuration and decides whether to trim command output.
+
 ## Resolve dotnet for test subprocesses
 
 Use `Resolve()` when configured SDK hints must remain authoritative. It prefers a fully qualified
@@ -101,13 +108,14 @@ Repository scans ignore generated build output, Git metadata, gstack artifacts, 
 ## Keep test hosts and traits in step
 
 Projects that opt in to [test sharding](../../guides/test-sharding.md) list host names in a `TestHosts`
-property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContract.FindProblems(assembly, projectFile)`
+property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContract.FindProblems(declaredHosts, TestHostContract.ReadTestHosts(assembly))`
 compares the two and returns one message per problem: a listed name no test uses, a trait value that is not
-listed, a duplicate or reserved (`default`) listed name, and a test that carries two host names and would run in
-two hosts. It also reports a listed name `appsurface coverage run` would refuse: one that is not 1 to 64 letters,
-digits, dots, underscores or hyphens, that ends in a period, uses a reserved Windows device name
-(even with an extension), or repeats another name
-or `default` in a different case.
+listed, a trait value that matches a listed name except for case (the test still runs in that host, but both
+should use the same case), a duplicate or reserved (`default`) listed name, and a test that carries two host names
+and would run in two hosts. It also reports a listed name `appsurface coverage run` would refuse. Names must start
+with an ASCII letter or digit, contain 1 to 64 ASCII letters, digits, dots, underscores or hyphens, and cannot end
+in a period or name a Windows device such as `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or `LPT1`–`LPT9`, even with
+an extension. Duplicates and `default` are compared without regard to case.
 
 `TestHostContract.FindCollectionProblems(assembly, processLocalCollections)` is a second check for xUnit test
 collections. A collection stops its tests from running at the same time, but hosts are separate processes that run

@@ -8,6 +8,7 @@ using System.Xml;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.RepositoryTooling;
 using static ForgeTrust.AppSurface.Evidence.Validation.PackedCandidatePackages;
 using AdmittedFeed = ForgeTrust.AppSurface.Evidence.Validation.EvidenceReusePackageAdmission.AdmittedFeed;
 using PackageProof = ForgeTrust.AppSurface.Evidence.Validation.EvidenceReusePackageAdmission.PackageProof;
@@ -41,7 +42,7 @@ internal static class EvidenceReusePackageProof
     /// <summary>Gets the exact package identities restored by the independent prepared host.</summary>
     private static IReadOnlyList<string> PreparedHostPackageIds { get; } = Array.AsReadOnly(new[]
     {
-        AspireId, ContractsId, PlannerId, ReadinessId, SupportId, CoverageId
+        AspireId, CoreId, ContractsId, PlannerId, ReadinessId, SupportId, CoverageId
     });
 
     /// <summary>Runs the bounded packed CLI/host journey, returning zero only after every recorded assertion passes.</summary>
@@ -462,7 +463,7 @@ internal static class EvidenceReusePackageProof
         var folders = document.RootElement.GetProperty("packageFolders").EnumerateObject().Select(item => Path.TrimEndingDirectorySeparator(Path.GetFullPath(item.Name))).ToArray();
         Require(folders.Length == 1 && folders[0] == Path.TrimEndingDirectorySeparator(cache), "isolated-package-cache-no-fallback");
         var verifiedPackages = VerifyPackageClosure(document.RootElement.GetProperty("libraries"), packages,
-            "host-six-package-closure", "exact-package-assets-no-project-fallback");
+            "host-package-closure", "exact-package-assets-no-project-fallback");
         foreach (var package in verifiedPackages)
         {
             var archive = Path.Join(cache, package.Id.ToLowerInvariant(), package.Version.ToLowerInvariant(),
@@ -800,12 +801,11 @@ internal static class EvidenceReusePackageProof
             environment["DOTNET_ROOT"] = Path.GetDirectoryName(Dotnet)!;
             environment["PATH"] = Path.GetDirectoryName(Dotnet) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
             foreach (var key in new[] { "APPSURFACE_EVIDENCE_CHILD_PIPE", "APPSURFACE_EVIDENCE_CHILD_EXECUTION_ID", "APPSURFACE_EVIDENCE_CHILD_NONCE" }) environment.Remove(key);
-            var gitOverrides = new HashSet<string>([
-                "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-                "GIT_OBJECT_DIRECTORY_RELATIVE", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
-                "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_PREFIX", "GIT_CONFIG",
-                "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"
-            ], StringComparer.OrdinalIgnoreCase);
+            var gitOverrides = new HashSet<string>(RepositoryGitEnvironment.RepositoryOverrides, StringComparer.OrdinalIgnoreCase)
+            {
+                "GIT_OBJECT_DIRECTORY_RELATIVE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+                "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"
+            };
             foreach (var key in environment.Keys.Where(key => gitOverrides.Contains(key)
                 || key.StartsWith("GIT_CONFIG_KEY_", StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith("GIT_CONFIG_VALUE_", StringComparison.OrdinalIgnoreCase)).ToArray()) environment.Remove(key);

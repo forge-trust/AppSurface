@@ -252,6 +252,7 @@ public sealed class NativeEvidenceProgramTests
             var sentinelFiles = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["ForgeTrust.AppSurface.Cli.1.0.0.nupkg"] = "caller-owned CLI archive",
+                ["ForgeTrust.AppSurface.Core.1.0.0.nupkg"] = "caller-owned core archive",
                 ["ForgeTrust.AppSurface.Evidence.Contracts.1.0.0.nupkg"] = "caller-owned contracts archive",
                 ["ForgeTrust.AppSurface.Evidence.Coverage.1.0.0.nupkg"] = "caller-owned evidence coverage archive",
                 ["ForgeTrust.AppSurface.Coverage.1.0.0.nupkg"] = "caller-owned coverage archive",
@@ -369,6 +370,9 @@ public sealed class NativeEvidenceProgramTests
             Directory.CreateDirectory(TestPathUtils.PathUnder(root, "input"));
             await File.WriteAllBytesAsync(suppliedArchive, suppliedBytes);
             await WritePackProjectAsync(repository,
+                "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
+                "ForgeTrust.AppSurface.Core");
+            await WritePackProjectAsync(repository,
                 "Evidence/ForgeTrust.AppSurface.Evidence.Contracts/ForgeTrust.AppSurface.Evidence.Contracts.csproj",
                 "ForgeTrust.AppSurface.Evidence.Contracts");
             await WritePackProjectAsync(repository,
@@ -384,6 +388,7 @@ public sealed class NativeEvidenceProgramTests
             Assert.Contains("Candidate feed prepared:", result.StandardOutput, StringComparison.Ordinal);
             Assert.Equal(suppliedBytes,
                 await File.ReadAllBytesAsync(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli.1.0.0.nupkg")));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Core.1.0.0.nupkg")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Evidence.Contracts.1.0.0.nupkg")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Evidence.Coverage.1.0.0.nupkg")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Coverage.1.0.0.nupkg")));
@@ -526,16 +531,29 @@ public sealed class NativeEvidenceProgramTests
         Assert.False(Directory.Exists(output));
     }
 
-    [Fact]
-    public async Task CollectCoverage_ForwardsTheInstalledCliWithoutClosingAcceptance()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task CollectCoverage_ForwardsTheInstalledCliNativeSelectionAndOptionalObservationDirectoryWithoutClosingAcceptance(
+        bool includeKeycloak, bool includeObservation)
     {
         using var fixture = new NativeCaptureFixture();
-        var output = Path.Join(fixture.Root, "collection");
+        var output = TestPathUtils.PathUnder(fixture.Root, "collection");
         var host = TestDotnetHost.Resolve();
+        var observation = includeObservation ? TestPathUtils.PathUnder(fixture.Root, "observation") : null;
+        var args = new List<string> { "collect-coverage", "--repository", fixture.Repository,
+            "--dotnet", host, "--coverage-cli", host, "--output", output, "--evidence-attempt", "2" };
+        if (includeKeycloak) args.AddRange(["--include-keycloak-native", "true"]);
+        if (observation is not null)
+        {
+            Directory.CreateDirectory(observation);
+            args.AddRange(["--observation-coverage-directory", observation]);
+        }
         RepositoryCheckSettings? observed = null;
 
-        var result = await Program.RunAsync(["collect-coverage", "--repository", fixture.Repository,
-            "--dotnet", host, "--coverage-cli", host, "--output", output, "--evidence-attempt", "2"], collectCoverage: (settings, _) =>
+        var result = await Program.RunAsync(args.ToArray(), collectCoverage: (settings, _) =>
         {
             observed = settings;
             return Task.CompletedTask;
@@ -544,7 +562,43 @@ public sealed class NativeEvidenceProgramTests
         Assert.Equal(0, result);
         Assert.NotNull(observed);
         Assert.Equal(host, observed.CoverageCliPath);
+        Assert.Equal(includeKeycloak, observed.IncludeKeycloakNativeCoverage);
         Assert.Equal(2, observed.EvidenceAttempt);
+        Assert.Equal(observation, observed.ObservationCoverageDirectory);
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Theory]
+    [InlineData("relative observation directory")]
+    [InlineData("missing observation directory")]
+    [InlineData("missing installed CLI")]
+    [InlineData("wrong operation")]
+    public async Task CollectCoverage_RejectsInvalidObservationInputsBeforeDispatch(string defect)
+    {
+        using var fixture = new NativeCaptureFixture();
+        var output = TestPathUtils.PathUnder(fixture.Root, "collection");
+        var observation = defect == "relative observation directory" ? "." : TestPathUtils.PathUnder(fixture.Root, "observation");
+        var host = TestDotnetHost.Resolve();
+        var args = new List<string> { defect == "wrong operation" ? "local-plan" : "collect-coverage",
+            "--repository", fixture.Repository, "--dotnet", host, "--observation-coverage-directory", observation };
+        if (defect is "missing installed CLI" or "wrong operation")
+            Directory.CreateDirectory(observation);
+        if (defect != "wrong operation")
+        {
+            args.AddRange(["--output", output]);
+            if (defect != "missing installed CLI") args.AddRange(["--coverage-cli", host]);
+        }
+        var dispatched = false;
+
+        var result = await InvokeAsync(args.ToArray(), collectCoverage: (_, _) =>
+        {
+            dispatched = true;
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(2, result.ExitCode);
+        Assert.Contains("--observation-coverage-directory", result.StandardError, StringComparison.Ordinal);
+        Assert.False(dispatched);
         Assert.False(Directory.Exists(output));
     }
 
@@ -556,6 +610,7 @@ public sealed class NativeEvidenceProgramTests
     [InlineData("missing-repository")]
     [InlineData("missing-host")]
     [InlineData("missing-output")]
+    [InlineData("invalid-keycloak-selection")]
     public async Task CollectCoverage_RejectsInvalidOptionsBeforeDispatch(string failure)
     {
         using var fixture = new NativeCaptureFixture();
@@ -565,6 +620,7 @@ public sealed class NativeEvidenceProgramTests
         if (failure != "missing-host") args.AddRange(["--dotnet", TestDotnetHost.Resolve()]);
         if (failure != "missing-output") args.AddRange(["--output", output]);
         if (failure == "unsupported-option") args.AddRange(["--diff-file", "local.patch"]);
+        if (failure == "invalid-keycloak-selection") args.AddRange(["--include-keycloak-native", "false"]);
         if (failure == "zero-attempt") args.AddRange(["--evidence-attempt", "0"]);
         if (failure == "signed-attempt") args.AddRange(["--evidence-attempt", "+1"]);
         if (failure == "text-attempt") args.AddRange(["--evidence-attempt", "latest"]);

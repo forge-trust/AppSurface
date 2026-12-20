@@ -17,6 +17,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj" />
     <ProjectReference Include="../ForgeTrust.AppSurface.Evidence.Contracts/ForgeTrust.AppSurface.Evidence.Contracts.csproj" />
   </ItemGroup>
 
@@ -26,6 +27,7 @@
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Cli" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Cli" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Aspire" />
+    <InternalsVisibleTo Include="ForgeTrust.AppSurface.Evidence.Validation" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Aspire.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Cli.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.CoverageLeaseProbe" />
@@ -44,13 +46,12 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Use Core's lexical containment rules without adding a hosting/logging dependency to this package. -->
-    <Compile Include="../../ForgeTrust.AppSurface.Core/PathUtils.cs" Link="Paths/PathUtils.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs" Link="CoverageRun.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageMerge.cs" Link="CoverageMerge.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageGate.cs" Link="CoverageGate.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunDrivers.cs" Link="CoverageRunDrivers.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunTestHosts.cs" Link="CoverageRunTestHosts.cs" />
+    <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/DotnetTestListing.cs" Link="DotnetTestListing.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageHostReportMerge.cs" Link="CoverageHostReportMerge.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunWatchdog.cs" Link="CoverageRunWatchdog.cs" />
     <Compile Include="../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunArtifactReader.cs" Link="CoverageRunArtifactReader.cs" />

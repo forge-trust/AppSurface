@@ -290,7 +290,7 @@ public sealed class EvidenceRunTestProducerTests
             "  tests/A/A.csproj | group: lifecycle-cli (filter: TestGroup=lifecycle-cli) | minimumTests: 7",
             fixture.Console.ReadOutputString(),
             StringComparison.Ordinal);
-        using var summary = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Output, "evidence-summary.json")));
+        using var summary = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Output, "evidence-summary.json")));
         var project = summary.RootElement.GetProperty("testProducers")[0].GetProperty("projects")[0];
         Assert.Equal("lifecycle-cli", project.GetProperty("group").GetString());
         Assert.Equal("TestGroup=lifecycle-cli", project.GetProperty("filter").GetString());
@@ -303,7 +303,7 @@ public sealed class EvidenceRunTestProducerTests
         using var fixture = Fixture.Create(filter: "FullyQualifiedName~A");
         await fixture.ExplainAsync();
 
-        using var summary = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Output, "evidence-summary.json")));
+        using var summary = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Output, "evidence-summary.json")));
         var project = summary.RootElement.GetProperty("testProducers")[0].GetProperty("projects")[0];
         Assert.Equal(JsonValueKind.Null, project.GetProperty("group").ValueKind);
         Assert.Equal("FullyQualifiedName~A", project.GetProperty("filter").GetString());
@@ -321,7 +321,7 @@ public sealed class EvidenceRunTestProducerTests
         var manifest = await fixture.VerifyAsync();
         Assert.Equal("1.2", manifest.ContractVersion);
         Assert.Equal(EvidenceClaimKind.TargetedComplete, manifest.ClaimKind);
-        using var receipt = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Output, "artifacts", ProducerId, "test", "test-receipt.json")));
+        using var receipt = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Output, "artifacts", ProducerId, "test", "test-receipt.json")));
         Assert.Equal("lifecycle-cli", receipt.RootElement.GetProperty("projects")[0].GetProperty("group").GetString());
     }
 
@@ -333,7 +333,7 @@ public sealed class EvidenceRunTestProducerTests
         fixture.Source.Results = [new TestCaseResult("A.One", TestCaseOutcome.Passed)];
         await fixture.RunAsync();
         var expectedPlan = Fixture.Plan(Fixture.Policy(group: "other-group"));
-        await File.WriteAllBytesAsync(Path.Join(fixture.Output, "evidence-plan.json"), EvidenceCanonicalJson.Serialize(expectedPlan));
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(fixture.Output, "evidence-plan.json"), EvidenceCanonicalJson.Serialize(expectedPlan));
 
         await Assert.ThrowsAsync<EvidenceCliException>(fixture.VerifyAsync);
     }
