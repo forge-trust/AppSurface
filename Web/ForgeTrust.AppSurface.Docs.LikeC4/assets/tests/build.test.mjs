@@ -645,6 +645,41 @@ test('rejects incomplete cached project metadata for otherwise current inputs', 
   }
 })
 
+const localToolchain = { toolchainHash: 'toolchain', documentPaths: async () => [] }
+
+test('fingerprints the resolved shared sources and ignores document discovery order', async t => {
+  const root = await temporaryDirectory(t)
+  const workspace = path.join(root, 'Architecture')
+  const shared = path.join(root, 'shared')
+  await mkdir(workspace)
+  await mkdir(shared)
+  const project = { name: 'shop', path: workspace, project: 'shop' }
+  const request = { packageVersion: '1.0.0', configuration: 'Release', targetFramework: 'net10.0', projects: [project] }
+  const local = path.join(workspace, 'model.c4')
+  const external = path.join(shared, 'views.likec4')
+  await writeFile(local, 'specification { element service }')
+  await writeFile(external, 'views { view first { include * } }')
+  const documents = [local]
+  const toolchain = {
+    ...localToolchain,
+    async documentPaths(selected) {
+      assert.equal(selected, project)
+      return documents
+    },
+  }
+  const fingerprint = () => computeInputHash(request, toolchain)
+  const original = await fingerprint()
+  documents.push(external)
+  const included = await fingerprint()
+  assert.notEqual(included, original)
+  documents.reverse()
+  assert.equal(await fingerprint(), included)
+  await writeFile(external, 'views { view second { include * } }')
+  assert.notEqual(await fingerprint(), included)
+  documents.shift()
+  assert.equal(await fingerprint(), original)
+})
+
 test('hashes files reached through symlinked directories and files, including additions and removals', async t => {
   if (process.platform === 'win32') return t.skip('The test runner may not have permission to create Windows symlinks.')
 
@@ -669,23 +704,23 @@ test('hashes files reached through symlinked directories and files, including ad
   const initialFiles = await listWorkspaceFiles(workspace)
   assert.ok(initialFiles.some(file => file.relativePath === 'parts/part.likec4' && file.type === 'file'))
   assert.ok(initialFiles.some(file => file.relativePath === 'parts' && file.type === 'directory-symlink'))
-  const initialHash = await computeInputHash(request, 'toolchain-hash')
+  const initialHash = await computeInputHash(request, localToolchain)
 
   await writeFile(linkedPart, 'specification { element service, database }')
-  const changedContentHash = await computeInputHash(request, 'toolchain-hash')
+  const changedContentHash = await computeInputHash(request, localToolchain)
   assert.notEqual(changedContentHash, initialHash)
 
   const addedPart = path.join(linkedDirectory, 'added.c4')
   await writeFile(addedPart, 'views { view added { database } }')
-  const addedFileHash = await computeInputHash(request, 'toolchain-hash')
+  const addedFileHash = await computeInputHash(request, localToolchain)
   assert.notEqual(addedFileHash, changedContentHash)
 
   await rm(addedPart)
-  const removedFileHash = await computeInputHash(request, 'toolchain-hash')
+  const removedFileHash = await computeInputHash(request, localToolchain)
   assert.notEqual(removedFileHash, addedFileHash)
 
   await writeFile(linkedFile, 'views { view initial { database } }')
-  const changedLinkedFileHash = await computeInputHash(request, 'toolchain-hash')
+  const changedLinkedFileHash = await computeInputHash(request, localToolchain)
   assert.notEqual(changedLinkedFileHash, removedFileHash)
 })
 
@@ -794,7 +829,7 @@ test('rejects traversed links into generated directories before mutation and dur
 
   const checkOverlap = async () => {
     await assert.rejects(assertGeneratedRootsOutsideModelInputs(request), /AppSurfaceDocsLikeC4OutputRoot.*visible/)
-    await assert.rejects(computeInputHash(request, 'toolchain'), /AppSurfaceDocsLikeC4OutputRoot.*visible/)
+    await assert.rejects(computeInputHash(request, localToolchain), /AppSurfaceDocsLikeC4OutputRoot.*visible/)
   }
   await checkOverlap()
   const result = spawnSync(process.execPath, [scriptPath, '--request', requestPath], { encoding: 'utf8' })
@@ -833,12 +868,12 @@ test('rejects nested file links and directory aliases to a generated cache paren
   await assert.rejects(assertGeneratedRootsOutsideModelInputs(request), /ToolchainCacheRoot.*parts\/nested\.c4/)
   await mkdir(cacheRoot)
   await writeFile(path.join(cacheRoot, 'model.c4'), 'generated')
-  await assert.rejects(computeInputHash(request, 'toolchain'), /ToolchainCacheRoot.*parts\/nested\.c4/)
+  await assert.rejects(computeInputHash(request, localToolchain), /ToolchainCacheRoot.*parts\/nested\.c4/)
 
   await rm(nestedLink)
   await symlink(external, path.join(workspace, 'parent'), 'dir')
   await assert.rejects(assertGeneratedRootsOutsideModelInputs(request), /ToolchainCacheRoot.*parent/)
-  await assert.rejects(computeInputHash(request, 'toolchain'), /ToolchainCacheRoot.*parent/)
+  await assert.rejects(computeInputHash(request, localToolchain), /ToolchainCacheRoot.*parent/)
 })
 
 test('keeps excluded-name symlinks excluded and preserves unrelated links', async t => {
@@ -866,14 +901,14 @@ test('keeps excluded-name symlinks excluded and preserves unrelated links', asyn
   }
 
   await assertGeneratedRootsOutsideModelInputs(request)
-  const initialHash = await computeInputHash(request, 'toolchain')
+  const initialHash = await computeInputHash(request, localToolchain)
   await mkdir(outputRoot)
   await writeFile(path.join(outputRoot, 'generated.c4'), 'generated')
   await assertGeneratedRootsOutsideModelInputs(request)
-  assert.equal(await computeInputHash(request, 'toolchain'), initialHash)
+  assert.equal(await computeInputHash(request, localToolchain), initialHash)
 
   await rm(path.join(workspace, 'visible'))
   await symlink(path.join(workspace, 'obj', 'generated'), path.join(workspace, 'visible'), 'dir')
   await assert.rejects(assertGeneratedRootsOutsideModelInputs(request), /OutputRoot.*visible/)
-  await assert.rejects(computeInputHash(request, 'toolchain'), /OutputRoot.*visible/)
+  await assert.rejects(computeInputHash(request, localToolchain), /OutputRoot.*visible/)
 })

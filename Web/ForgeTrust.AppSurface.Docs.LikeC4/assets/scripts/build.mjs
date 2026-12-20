@@ -285,7 +285,7 @@ async function generate(request, toolchain) {
 
   return withFileLock(path.join(request.outputRoot, '.build-lock.sqlite'), async () => {
     await removeAbandonedStaging(path.join(request.outputRoot, '.staging'), `generation-${outputKey}-`)
-    const inputHash = await computeInputHash(request, toolchain.toolchainHash)
+    const inputHash = await computeInputHash(request, toolchain)
     const current = await readValidatedManifest(manifestPath, request, inputHash, toolchain.toolchainHash)
     if (current && await hasMatchingManifestSnapshot(request.outputRoot, current)) {
       console.log('LikeC4 inputs and generated assets are unchanged.')
@@ -315,7 +315,7 @@ async function generate(request, toolchain) {
         assetFilePath,
       })
 
-      const currentInputHash = await computeInputHash(request, toolchain.toolchainHash)
+      const currentInputHash = await computeInputHash(request, toolchain)
       if (currentInputHash !== inputHash) {
         fail('A LikeC4 model or generator input changed during compilation. Retry the build after edits stop.')
       }

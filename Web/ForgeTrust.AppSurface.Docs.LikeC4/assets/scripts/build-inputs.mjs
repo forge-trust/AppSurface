@@ -193,12 +193,13 @@ async function hashWorkspaceFiles(hash, prefix, files) {
   }
 }
 
-export async function computeInputHash(request, toolchainHash) {
+/** Fingerprint local assets and all model documents resolved by the pinned compiler, including shared sources. */
+export async function computeInputHash(request, toolchain) {
   const hash = createHash('sha256')
   hashRecord(hash, 'package-version', request.packageVersion)
   hashRecord(hash, 'configuration', request.configuration)
   hashRecord(hash, 'target-framework', request.targetFramework)
-  hashRecord(hash, 'toolchain-hash', toolchainHash)
+  hashRecord(hash, 'toolchain-hash', toolchain.toolchainHash)
 
   for (const inputPath of [packageManifestPath, packageLockPath, viewerEntryPath]) {
     hashRecord(hash, path.basename(inputPath), await readFile(inputPath))
@@ -210,7 +211,17 @@ export async function computeInputHash(request, toolchainHash) {
   for (const project of request.projects) {
     hashRecord(hash, `project:${project.name}`, project.path)
     hashRecord(hash, `project-upstream:${project.name}`, project.project ?? '')
-    await hashWorkspaceFiles(hash, project.name, await walkWorkspace(project.path, generatedRoots, true))
+    const files = await walkWorkspace(project.path, generatedRoots, true)
+    await hashWorkspaceFiles(hash, project.name, files)
+
+    // Record membership as well as bytes. An include can change which files participate in the model.
+    const localPaths = new Set(files.map(file => file.absolutePath))
+    for (const document of (await toolchain.documentPaths(project)).toSorted()) {
+      hashRecord(hash, `document:${project.name}`, document)
+      if (localPaths.has(document)) continue
+      assertPathOutsideGeneratedRoots(await realpath(document), project.path, document, generatedRoots)
+      hashRecord(hash, `included:${project.name}:${document}`, await readFile(document))
+    }
   }
 
   return hash.digest('hex')

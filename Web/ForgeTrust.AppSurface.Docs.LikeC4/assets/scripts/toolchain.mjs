@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { withFileLock } from './sqlite-file-lock.mjs'
 import { removeAbandonedStaging } from './staging.mjs'
 
@@ -193,6 +195,20 @@ export async function acquireToolchain(request, assetsDirectory) {
   const toolchain = {
     toolchainDirectory,
     toolchainHash,
+    // Use the same pinned parser as the CLI so JSON5 and executable configs resolve includes identically.
+    async documentPaths(project) {
+      const resolve = createRequire(path.join(toolchainDirectory, 'package.json')).resolve
+      const { LikeC4 } = await import(pathToFileURL(resolve('likec4')).href)
+      const workspace = await LikeC4.fromWorkspace(project.path, {
+        logger: false,
+        includeProjects: project.project ?? undefined,
+      })
+      try {
+        return workspace.documentPaths()
+      } finally {
+        await workspace.dispose()
+      }
+    },
     runLikeC4(argumentsList) {
       return runProcess(process.execPath, [getLikeC4CliPath(toolchainDirectory), ...argumentsList], { cwd: toolchainDirectory })
     },
