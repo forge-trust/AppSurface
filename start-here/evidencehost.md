@@ -35,6 +35,17 @@ Required resources: none
 
 That is the desired “quiet when right, obvious when wrong” interaction: a docs-only PR does not chase coverage; a behavior-bearing change states its required evidence up front.
 
+## From a change to a claim
+
+For the sample `SubmitOrder.cs` change, the [planner](../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md)
+selects the coverage producer and the `changed-behavior-covered` obligation. Stop at `explain` to inspect
+that choice. Run the plan to collect results. A [verifier](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence)
+can then check the manifest and its files without rerunning coverage.
+
+:::likec4 appsurface verification
+The verifier compares the expected plan with the recorded results. For a protected gate, supply the independently expected plan and use --for-gate to require an eligible claim.
+:::
+
 ## What a claim means
 
 EvidenceHost has five honest outcomes:

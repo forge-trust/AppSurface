@@ -12,6 +12,7 @@
       <_Parameter2>true</_Parameter2>
     </AssemblyAttribute>
     <ProjectReference Include="../ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj" />
+    <AppSurfaceDocsLikeC4Project Include="../../concepts/architecture" Name="appsurface" />
     <AppSurfaceDocsLikeC4Project Include="../ForgeTrust.RazorWire/Docs" Name="razorwire" />
     <Content Include="../../appsettings.json"
              Link="appsettings.json"

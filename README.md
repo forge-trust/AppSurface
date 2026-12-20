@@ -29,6 +29,9 @@ a test. In review, you can open the same code and judge whether the test exercis
 
 ## Choose a starting point
 
+The [architecture diagrams](./concepts/architecture.md) trace the examples from a module declaration to a
+running route, from a wake request to a saved result, and from a code change to a verified claim.
+
 The [package chooser](./packages/README.md) lists what to install for each job, what comes with it, and which
 packages are in preview. Use AppSurface for evaluation while it is under development. Before upgrading,
 check the [release notes](./releases/README.md) and the [pre-1.0 upgrade policy](./releases/upgrade-policy.md).
