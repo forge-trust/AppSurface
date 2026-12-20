@@ -1,0 +1,128 @@
+using System.Net.Sockets;
+using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Supervision;
+
+namespace ForgeTrust.AppSurface.Evidence.Contracts;
+
+internal sealed partial class EvidenceLinuxWorkerSupervisor
+{
+    private readonly string _socketPath;
+    private readonly int _brokerPid;
+    private readonly long _allowanceSampledAt;
+    private readonly TimeSpan _allowance;
+    private int _closed;
+    private EvidenceLinuxWorkerSupervisor(string socketPath, int brokerPid, EvidenceLinuxWorkerDescriptor descriptor,
+        long allowanceSampledAt, TimeSpan jobAllowance)
+    {
+        _socketPath = socketPath;
+        _brokerPid = brokerPid;
+        Descriptor = descriptor;
+        _allowanceSampledAt = allowanceSampledAt;
+        _allowance = jobAllowance;
+    }
+
+    /// <summary>Gets the exact protected descriptor captured at handshake, with no environment-derived authority.</summary>
+    internal EvidenceLinuxWorkerDescriptor Descriptor { get; }
+    /// <inheritdoc />
+    public string RunId => Descriptor.RunId;
+    /// <summary>Gets the effective allowance, charging time since its final worker sample (or the original handshake for legacy peers).</summary>
+    internal TimeSpan JobRemaining
+    {
+        get
+        {
+            var remaining = _allowance - TimeProvider.System.GetElapsedTime(_allowanceSampledAt);
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }
+    }
+    /// <summary>Gets the effective allowance and its sample time for downstream budget accounting.</summary>
+    internal (long SampledAt, TimeSpan Allowance) JobAllowance => (_allowanceSampledAt, _allowance);
+
+    /// <summary>Gets whether the authenticated worker can still admit new work.</summary>
+    /// <remarks>Closing admission is irreversible. The original identity and deadline still govern final collection.</remarks>
+    public bool IsArmed => Volatile.Read(ref _closed) == 0 && HasCurrentCollectionLease;
+
+    /// <inheritdoc />
+    public bool HasCurrentCollectionLease => JobRemaining > TimeSpan.Zero
+        && Environment.ProcessId == Descriptor.WorkerPid && GetUid() == Descriptor.WorkerUid;
+
+    /// <inheritdoc />
+    public void CloseAdmission() => Interlocked.Exchange(ref _closed, 1);
+
+    /// <inheritdoc />
+    public async ValueTask RequestStopAsync(CancellationToken stoppingToken)
+    {
+        CloseAdmission();
+        await RequestAsync(new { op = "stop" }, stoppingToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask WaitForOwnedExitAsync(CancellationToken stoppingToken)
+    {
+        var response = await RequestAsync(new { op = "wait" }, stoppingToken).ConfigureAwait(false);
+        if (!response.GetProperty("owned_exit").GetBoolean())
+            throw new EvidenceAdmissionException("ASEVD410", "Restricted child or output pump exit was not confirmed.");
+    }
+
+
+    /// <summary>Reports terminal worker completion only after local work, artifact finalization and cleanup stop.</summary>
+    internal async ValueTask CompleteWorkerAsync(CancellationToken stoppingToken) =>
+        _ = await RequestAsync(new { op = "exit" }, stoppingToken).ConfigureAwait(false);
+
+    private async Task<JsonElement> RequestAsync<T>(T request, CancellationToken cancellationToken)
+    {
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        await socket.ConnectAsync(new UnixDomainSocketEndPoint(_socketPath), cancellationToken).ConfigureAwait(false);
+        var peerPid = RequireRootPeer(socket);
+        using var stream = new NetworkStream(socket, ownsSocket: false);
+        await WriteControlRequestAsync(stream, _brokerPid, peerPid, request, cancellationToken).ConfigureAwait(false);
+        return await ReadControlResponseAsync(stream, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Writes one bounded control line only when the authenticated peer matches the original broker.</summary>
+    /// <remarks>The caller must authenticate the root peer on the same socket before supplying its PID.
+    /// This framing operation cannot authenticate a socket or establish a worker lease.</remarks>
+    /// <param name="stream">The caller-owned stream for the current connection.</param>
+    /// <param name="brokerPid">The positive PID pinned during the original handshake.</param>
+    /// <param name="peerPid">The PID returned by the live root-peer check.</param>
+    /// <param name="request">The control operation to serialize.</param>
+    /// <param name="cancellationToken">The original request cancellation.</param>
+    /// <exception cref="EvidenceAdmissionException">ASEVD402 before any I/O on a PID mismatch or oversized request.</exception>
+    internal static async Task WriteControlRequestAsync<T>(Stream stream, int brokerPid, int peerPid, T request,
+        CancellationToken cancellationToken)
+    {
+        if (brokerPid <= 0 || peerPid != brokerPid)
+            throw new EvidenceAdmissionException("ASEVD402", "The protected broker identity changed.");
+        var bytes = EvidenceCanonicalJson.Serialize(request);
+        if (bytes.Length >= SupervisionControlLineFraming.MaximumRequestLineBytes)
+            throw new EvidenceAdmissionException("ASEVD402", "Control request exceeds its byte limit.");
+        await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+        await stream.WriteAsync(new byte[] { (byte)'\n' }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Reads a single line-delimited acknowledgement with the fixed control response byte limit.</summary>
+    /// <param name="stream">The original request stream, already authenticated by the caller.</param>
+    /// <param name="cancellationToken">The original request cancellation.</param>
+    /// <returns>Detached response data after a terminated, bounded frame with a successful acknowledgement.</returns>
+    /// <remarks>Authentication and response-specific checks remain with the caller. The read can include bytes after the
+    /// terminator because this exchange consumes one response and then closes its connection.</remarks>
+    internal static async Task<JsonElement> ReadControlResponseAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using var output = new MemoryStream();
+        var buffer = new byte[8192];
+        while (true)
+        {
+            var count = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (count == 0) throw new EvidenceAdmissionException("ASEVD402", "Protected control acknowledgement is missing.");
+            var newline = Array.IndexOf(buffer, (byte)'\n', 0, count);
+            var length = newline < 0 ? count : newline;
+            if (length > MaximumResponseBytes - output.Length)
+                throw new EvidenceAdmissionException("ASEVD420", "Control response exceeds its byte limit.");
+            output.Write(buffer, 0, length);
+            if (newline < 0) continue;
+            var response = EvidenceCanonicalJson.Deserialize<JsonElement>(output.ToArray(), MaximumResponseBytes);
+            if (!response.GetProperty("ok").GetBoolean())
+                throw new EvidenceAdmissionException("ASEVD420", "The protected broker rejected execution or its output budget.");
+            return response;
+        }
+    }
+}
