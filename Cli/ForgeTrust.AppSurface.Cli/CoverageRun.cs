@@ -562,6 +562,9 @@ internal sealed record CoverageRunRequest(
     bool RequireNonSandbox,
     CoverageProducerDeadline? ProducerDeadline = null)
 {
+    /// <summary>Optional reusable coverage lookup. Validate before scheduling and after the explicit solution build.</summary>
+    internal CoverageReloadAdmission? ReloadAdmission { get; init; }
+
     /// <summary>Gets current-invocation duplicate retention; no-clean preservation takes precedence.</summary>
     internal string ArtifactRetention { get; init; } = "managed";
 
@@ -1137,10 +1140,14 @@ internal sealed class CoverageRunWorkflow
                         CoverageArtifactSettings.Observe(project, framework, json, request.Configuration, request.TestArguments));
                 }, requiredCollectorVersion: request.RequiredCollectorVersion, noRestore: request.NoRestore,
                 implicitBuild: !request.NoBuild && !ShouldBuild(request, resolution), getEnvironmentVariable: _dependencies.GetEnvironmentVariable);
-            executionStates = schedulePlan.Entries
-                .OrderBy(entry => entry.OriginalIndex)
-                .Select(entry => new CoverageRunProjectExecutionState(entry, reloadPlans[entry.Project.FullPath]))
-                .ToArray();
+            CoverageRunProjectExecutionState[] CreateExecutionStates(IReadOnlyDictionary<string, CoverageReloadPlan> plans)
+            {
+                if (request.ReloadAdmission is { } admission) plans = admission.Bind(plans);
+                return schedulePlan.Entries.OrderBy(entry => entry.OriginalIndex)
+                    .Select(entry => new CoverageRunProjectExecutionState(entry, plans[entry.Project.FullPath]))
+                    .ToArray();
+            }
+            executionStates = CreateExecutionStates(reloadPlans);
             if (request.RequiredCollectorVersion is not null)
                 request = request with { NoRestore = true };
             await PrintDiscoveryAsync(runConsole, request, resolution, outputDirectory, schedulePlan);
@@ -1175,6 +1182,16 @@ internal sealed class CoverageRunWorkflow
             terminalRunStarted = runStarted;
             var build = await BuildIfNeededAsync(request, resolution, supervisor, runConsole, supervisedCancellationToken);
             terminalBuildSeconds = build.Seconds;
+            if (request.ReloadAdmission is not null)
+            {
+                // Restore or build can change an evaluated property or replace a settings file. Re-evaluate
+                // before tests, without running restore again. An incompatible launch remains a hard refusal.
+                var current = await CoverageRunDriverPreflight.ValidateAsync(request.CoverageDriver, request.Configuration,
+                    resolution, _dependencies.ProcessRunner, supervisor, supervisedCancellationToken, request.TestArguments,
+                    requiredCollectorVersion: request.RequiredCollectorVersion, noRestore: true, implicitBuild: false,
+                    getEnvironmentVariable: _dependencies.GetEnvironmentVariable);
+                executionStates = CreateExecutionStates(current);
+            }
             var projectResults = await RunScheduledProjectsAsync(request, resolution, schedulePlan, executionStates, outputDirectory, build.TestsShouldSkipBuild, supervisor, runConsole, supervisedCancellationToken);
             await ReplayLogsAsync(projectResults, runConsole, supervisedCancellationToken);
 
@@ -1938,7 +1955,8 @@ internal sealed class CoverageRunWorkflow
             .ToArray();
     }
 
-    private static bool IsDiscoveredTestProject(string projectPath)
+    /// <summary>Classifies solution entries identically during discovery and receipt evaluation.</summary>
+    internal static bool IsDiscoveredTestProject(string projectPath)
     {
         var fileName = Path.GetFileNameWithoutExtension(projectPath);
         return fileName.EndsWith("Tests", StringComparison.Ordinal)

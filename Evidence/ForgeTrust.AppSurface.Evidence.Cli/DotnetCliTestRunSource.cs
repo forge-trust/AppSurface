@@ -79,6 +79,12 @@ internal interface ITestRunSource
 /// Known limit: identity is the display name. Two different cases that swap one name between the listing and the run
 /// are not detected, and names that print identically are reported as ambiguous by the reconciler.
 /// </para>
+/// <para>
+/// The preview accepts one framework and no settings file. It captures the inherited reload choices when the
+/// source is created, then checks them before discovery and execution. With neither prefix set, both commands
+/// append the same test-host default after the VSTest separator. Explicit .NET and web choices are inherited
+/// unchanged. A changed or conflicting inherited choice stops the launch.
+/// </para>
 /// </remarks>
 internal sealed class DotnetCliTestRunSource : ITestRunSource
 {
@@ -100,6 +106,8 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     private readonly string _dotnetPath;
     private readonly string _configuration;
     private readonly bool _lockedMode;
+    private readonly (string? DotNet, string? AspNetCore)? _inherited;
+    private readonly TestConfigurationReload? _reload;
 
     /// <summary>Creates the source.</summary>
     /// <param name="runner">Child process runner.</param>
@@ -114,6 +122,10 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         _dotnetPath = dotnetPath;
         _configuration = configuration;
         _lockedMode = lockedMode;
+        _inherited = ReadInherited();
+        _reload = _inherited is { } inherited
+            ? TestConfigurationReload.Resolve(null, inherited.DotNet, inherited.AspNetCore)
+            : null;
     }
 
     /// <inheritdoc />
@@ -169,9 +181,14 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.UnsupportedRunner, Detail = $"global.json selects '{globalJson.Detail}'" };
         }
 
-        return properties.UsesTestingPlatform
-            ? step with { Failure = TestRunReason.UnsupportedRunner, Detail = "TestingPlatformDotnetTestSupport=true" }
-            : step;
+        if (properties.UsesTestingPlatform)
+        {
+            return step with { Failure = TestRunReason.UnsupportedRunner, Detail = "TestingPlatformDotnetTestSupport=true" };
+        }
+
+        return ReloadIsCurrent()
+            ? step
+            : step with { Failure = TestRunReason.BuildFailed, Detail = "the inherited reload environment is conflicting or changed" };
     }
 
     /// <inheritdoc />
@@ -198,8 +215,17 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     /// <inheritdoc />
     public async Task<TestRunInventory> DiscoverAsync(TestRunProject project, CancellationToken cancellationToken)
     {
-        string[] arguments = [.. TestArguments(project), "--list-tests"];
+        var arguments = TestArguments(project, list: true);
         var step = new TestRunStep("discover", Command(arguments));
+        if (!ReloadIsCurrent())
+        {
+            return new TestRunInventory(step with
+            {
+                Failure = TestRunReason.DiscoveryFailed,
+                Detail = "the inherited reload environment is conflicting or changed",
+            }, []);
+        }
+
         var result = await _runner.RunAsync(new ChildProcessRequest(_dotnetPath, arguments, project.Directory), cancellationToken).ConfigureAwait(false);
         if (!result.Started || result.ExitCode != 0)
         {
@@ -223,7 +249,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     /// <inheritdoc />
     public async Task<TestRunResults> RunAsync(TestRunProject project, string resultsDirectory, CancellationToken cancellationToken)
     {
-        string[] arguments = [.. TestArguments(project), "--logger", $"trx;LogFileName={ResultsFileName}", "--results-directory", resultsDirectory];
+        var arguments = TestArguments(project, resultsDirectory: resultsDirectory);
 
         // The rerun hint leaves out the logger and the scratch results directory: scratch is deleted after the run,
         // and the remaining arguments select exactly the same tests.
@@ -231,6 +257,11 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         if (Directory.Exists(resultsDirectory) || File.Exists(resultsDirectory))
         {
             return new TestRunResults(step with { Failure = TestRunReason.ResultsMissingOrStale }, []);
+        }
+
+        if (!ReloadIsCurrent())
+        {
+            return new TestRunResults(step with { Failure = TestRunReason.RunAborted, Detail = "the inherited reload environment is conflicting or changed" }, []);
         }
 
         Directory.CreateDirectory(resultsDirectory);
@@ -407,11 +438,35 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         return new TestRunStep(phase, Command(arguments), result.Started && result.ExitCode == 0 ? null : failure);
     }
 
-    private string[] TestArguments(TestRunProject project)
+    // Driver options must precede the separator. The hint uses the same policy and filter while omitting
+    // the temporary result location and logger. Arguments are passed through as individual tokens.
+    private string[] TestArguments(TestRunProject project, bool list = false, string? resultsDirectory = null)
     {
-        string[] arguments = ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build", .. BuildServerFlags];
-        return project.Filter is null ? arguments : [.. arguments, "--filter", project.Filter];
+        List<string> arguments = ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build", .. BuildServerFlags];
+        if (project.Filter is not null) arguments.AddRange(["--filter", project.Filter]);
+        if (list) arguments.Add("--list-tests");
+        if (resultsDirectory is not null)
+            arguments.AddRange(["--logger", $"trx;LogFileName={ResultsFileName}", "--results-directory", resultsDirectory]);
+        if (_reload?.Origin == TestConfigurationReload.Source.Default)
+            arguments.AddRange(["--", CoverageReloadPlan.InlineDefault]);
+        return arguments.ToArray();
     }
+
+    private static (string? DotNet, string? AspNetCore)? ReadInherited()
+    {
+        try
+        {
+            return CoverageReloadPlan.ReadInherited("test", Environment.GetEnvironmentVariable,
+                Environment.GetEnvironmentVariables().Keys.Cast<string>());
+        }
+        catch (CoverageExecutionException)
+        {
+            // Conflicting spellings cannot be resolved reliably on case-sensitive systems.
+            return null;
+        }
+    }
+
+    private bool ReloadIsCurrent() => _inherited is { } inherited && ReadInherited() is { } current && inherited == current;
 
     private static (string Code, string Detail) DescribeIncompleteOutput(ChildProcessResult result) =>
         result switch

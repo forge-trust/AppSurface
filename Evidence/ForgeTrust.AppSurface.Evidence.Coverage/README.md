@@ -32,6 +32,27 @@ when the previous digest was also null. Recapture and check for drift before acc
 
 [CoverageReloadPlan](CoverageReloadPlan.cs) keeps the snapshot beside the caller's build inputs. For a mixed invocation, a supervised evaluation-only probe checks whether the private test environment changes the selected frameworks, settings or driver capabilities. It runs no restore, build or test target. Unknown or incompatible selections stop before artifact creation with `ASCOV117`. The [project workflow](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs) uses the original slot and deadline for any necessary build and test, with separate process leases. It computes blame time after building. A failed or cancelled build cannot start a test. Never add the fallback to the shared SDK process runner or to implicit build arguments.
 
+### Checking reload inputs for reuse
+
+[CoverageReloadIdentity.CaptureAsync](CoverageReloadIdentity.cs) takes a trusted selection, a declared-file
+predicate and a supervised evaluator. Use `QueryArguments` with the same SDK, working directory and configuration
+as the tests. A null framework reads the outer properties. A plural target declaration requires an inner query
+for each selected target. Capture accepts up to 1,024 projects and 64 frameworks per project with at most four
+concurrent project evaluations. The caller owns the deadline and the process output limit. Caller cancellation
+propagates. Missing properties, ambiguous choices and unreadable inputs yield no reusable identity.
+
+[CoverageReloadSettings.Resolve](CoverageReloadSettings.cs) checks declared paths before opening settings for
+reuse. It hashes the same bounded bytes it parses, comparing the open file's native state with the current name.
+Fresh preflight can inspect external settings. Its inspection digest alone cannot authorize reuse.
+`CoverageReloadAdmission.Bind` compares fresh preflight with the immutable lookup before and after the build.
+A mismatch keeps the current launch decisions and permanently disqualifies that invocation from publication.
+
+Only the [CLI coverage adapter](../ForgeTrust.AppSurface.Evidence.Cli/CoverageReloadProbe.cs) opts into
+`RecheckCoverageInputs`. The [coordinator](EvidenceProducerReuseSession.cs) can query that adapter through
+publication. It checks read-only candidates again before reporting a hit. If a restored result becomes stale
+before normal execution, the coordinator verifies and retires the restored files and runs fresh. A changed
+audit or repository identity requires new preparation. Consumer callbacks keep their existing lifetime.
+
 ## Local receipt coordination
 
 The CLI workflow and [prepared EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md) share the internal receipt coordinator. Consumers use those entry points; they must not call this private assembly through reflection or build a second receipt protocol. The [reuse guide](../../guides/evidence-reuse.md) defines opt-in input, capacity, audit, output and cooperative-child rules.

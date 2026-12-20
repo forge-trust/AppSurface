@@ -35,8 +35,10 @@ internal static class LocalEvidenceInputFingerprint
     /// <param name="Scope">The requested validation lane.</param>
     /// <param name="Dotnet">The selected .NET host, or null when the plan has no producers.</param>
     /// <param name="IncludesPackageChecks">Whether the plan selects repository package discovery and validation.</param>
+    /// <param name="Profile">The resolved profile for this invocation. Managed execution always supplies it.</param>
     internal sealed record Inputs(string Repository, string ComparisonRevision, string ComparisonCommit,
-        string PlanDigest, string PolicyDigest, string Scope, string? Dotnet, bool IncludesPackageChecks);
+        string PlanDigest, string PolicyDigest, string Scope, string? Dotnet, bool IncludesPackageChecks,
+        EvidenceProfile? Profile = null);
 
     /// <summary>Describes why current inputs could not be given a reusable identity.</summary>
     internal enum UnavailableReason
@@ -49,6 +51,8 @@ internal static class LocalEvidenceInputFingerprint
         ComparisonChanged,
         SdkUnavailable,
         NuGetConfigurationUnavailable,
+        CoverageIdentityUnavailable,
+        FreshProducerRequired,
     }
 
     /// <summary>Captures the reusable identity and the independently comparable package project inventory.</summary>
@@ -99,6 +103,11 @@ internal static class LocalEvidenceInputFingerprint
 
         try
         {
+            // An outer archive must never make a fresh-only producer reusable, even if another
+            // producer in the same profile has a reusable coverage identity.
+            if (inputs.Profile is { } profile && !LocalCoverageReloadIdentity.AllowsArchiveReuse(profile))
+                return new(null, packageProjects, UnavailableReason.FreshProducerRequired);
+
             var ignoredBuildDirectories = inputs.IncludesPackageChecks || inputs.Dotnet is not null
                 ? await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(inputs.Repository, cancellationToken)
                 : null;
@@ -138,6 +147,17 @@ internal static class LocalEvidenceInputFingerprint
                     return new(null, packageProjects, UnavailableReason.NuGetConfigurationUnavailable);
             }
 
+            string? coverageIdentity = null;
+            if (inputs.Profile is { } selected && RepositoryEvidenceWorkflow.RequiresCoverage(selected))
+            {
+                if (inputs.Dotnet is null)
+                    return new(null, packageProjects, UnavailableReason.CoverageIdentityUnavailable);
+                coverageIdentity = await LocalCoverageReloadIdentity.CaptureAsync(inputs.Repository, inputs.Dotnet,
+                    selected, settlement, probeCommand, cancellationToken, sdk?.BasePath);
+                if (coverageIdentity is null)
+                    return new(null, packageProjects, UnavailableReason.CoverageIdentityUnavailable);
+            }
+
             // Capture inherited settings without persisting their values. The Codex tool call ID
             // identifies a shell invocation for telemetry and changes even when its inputs are identical.
             var environment = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -150,7 +170,7 @@ internal static class LocalEvidenceInputFingerprint
 
             var digest = EvidenceDigest.CanonicalSha256(new
             {
-                schema = 12,
+                schema = 13,
                 inputs.Repository,
                 inputs.ComparisonCommit,
                 inputs.PlanDigest,
@@ -159,6 +179,7 @@ internal static class LocalEvidenceInputFingerprint
                 inputs.Dotnet,
                 inputs.IncludesPackageChecks,
                 packageProjectDigest = packageProjects.Digest,
+                coverageIdentity,
                 sdk,
                 files,
                 environment,

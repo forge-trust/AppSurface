@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Xml;
 using System.Xml.Linq;
 
@@ -25,6 +26,8 @@ internal static class CoverageReloadSettings
     /// <param name="testArguments">The original ordered test arguments, including any inline settings.</param>
     /// <param name="dotNet">The inherited .NET reload value, or null when absent.</param>
     /// <param name="aspNetCore">The inherited web reload value, or null when absent.</param>
+    /// <param name="declaredPath">For reuse only, map an absolute file to a verified declared path before opening it.
+    /// A null result refuses inspection. Omit for ordinary fresh preflight, where external files are allowed.</param>
     /// <returns>
     /// A target with a null effective decision when inspection is unsafe or ambiguous. An explicit
     /// malformed Boolean retains its origin and has a null enabled value so the host can diagnose it.
@@ -42,7 +45,8 @@ internal static class CoverageReloadSettings
         string configuration,
         IReadOnlyList<string> testArguments,
         string? dotNet,
-        string? aspNetCore)
+        string? aspNetCore,
+        Func<string, string?>? declaredPath = null)
     {
         ArgumentNullException.ThrowIfNull(project);
         ArgumentNullException.ThrowIfNull(framework);
@@ -66,13 +70,21 @@ internal static class CoverageReloadSettings
         if (dotNet is not null) values.Add(TestConfigurationReload.DotNetKey, dotNet);
         if (aspNetCore is not null) values.Add(TestConfigurationReload.AspNetCoreKey, aspNetCore);
 
+        string? relative = null;
+        string? inspected = null;
+        if (settingsPath is not null && declaredPath is not null && (relative = declaredPath(settingsPath)) is null)
+            return unknown;
+
         if (!TryApplyCliEnvironment(testArguments, values, nameComparer)
-            || settingsPath is not null && !TryApplySettingsFile(settingsPath, values, nameComparer)
+            || settingsPath is not null && !TryApplySettingsFile(settingsPath, values, nameComparer, out inspected)
             || !TryApplyInlineSettings(testArguments, values, nameComparer)
             || !TryGetEffectiveValues(values, out var effectiveDotNet, out var effectiveWeb))
             return unknown;
 
-        return new(framework, TestConfigurationReload.Resolve(null, effectiveDotNet, effectiveWeb), settingsPath);
+        var decision = TestConfigurationReload.Resolve(null, effectiveDotNet, effectiveWeb);
+        return relative is null
+            ? new(framework, decision, settingsPath) { InspectedSha256 = inspected }
+            : new(framework, decision, relative, inspected);
     }
 
     private static bool TryApplyCliEnvironment(
@@ -121,14 +133,16 @@ internal static class CoverageReloadSettings
     }
 
     private static bool TryApplySettingsFile(
-        string path, Dictionary<string, string> values, StringComparer comparer)
+        string path, Dictionary<string, string> values, StringComparer comparer, out string? digest)
     {
+        digest = null;
         try
         {
             if (!CoverageArtifactInspector.TryOpenRegularFile(path, out var stream, out var length)) return false;
             using (stream)
             {
                 if (stream is null || length > MaximumSettingsBytes) return false;
+                var before = CoverageRunOutputLease.GetArtifactObjectState(stream.SafeFileHandle);
                 var bytes = new byte[MaximumSettingsBytes + 1];
                 var count = 0;
                 while (count < bytes.Length)
@@ -138,7 +152,15 @@ internal static class CoverageReloadSettings
                     count += read;
                 }
 
-                if (count > MaximumSettingsBytes) return false;
+                if (count != length || count > MaximumSettingsBytes
+                    || !CoverageArtifactInspector.TryOpenRegularFile(path, out var current, out _)) return false;
+                using (current)
+                {
+                    if (current is null || before != CoverageRunOutputLease.GetArtifactObjectState(current.SafeFileHandle))
+                        return false;
+                }
+
+                digest = Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan(0, count)));
                 using var data = new MemoryStream(bytes, 0, count, writable: false);
                 using var reader = XmlReader.Create(data, new XmlReaderSettings
                 {

@@ -42,6 +42,9 @@ internal sealed class TestReloadSnapshot
         string? SettingsPath = null,
         string? DeclaredSha256 = null)
     {
+        /// <summary>Digest observed by fresh preflight, used only for comparison. It does not establish input ownership.</summary>
+        internal string? InspectedSha256 { get; init; }
+
         /// <summary>Identifies the target without exposing the settings path or file digest.</summary>
         public override string ToString() => Framework;
     }

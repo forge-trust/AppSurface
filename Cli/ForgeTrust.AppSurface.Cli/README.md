@@ -764,6 +764,11 @@ When every target is unset, the workflow appends one inline environment leaf aft
 
 If a web-only target shares a launch with an unset target, or settings cannot be verified, [ASCOV117](#coverage-run-diagnostics) stops the run before tests start. Align the choices or select a declared framework with `--test-argument=--framework --test-argument=net10.0`. The [single-report requirement](#coverage-driver-selection) still applies. Multi-target collectors can emit several attachments and MSBuild can emit framework-suffixed filenames. These remain subject to `ASCOV115`.
 
+[Evidence test discovery and execution](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
+share this default. [Coverage receipt reuse](../../guides/evidence-reuse.md#coverage-reload-and-reuse) checks
+the inherited setting and selected settings bytes again. Include the solution, selected test projects and
+effective settings files in the producer's declared inputs.
+
 #### Project manifests and packaged semantic proof
 
 Each executed project writes `coverage-project.json` beside its per-project `coverage.cobertura.xml`. Schema version 1 is intentionally small and dependency-free:

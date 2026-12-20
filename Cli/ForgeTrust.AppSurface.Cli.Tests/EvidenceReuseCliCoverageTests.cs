@@ -521,7 +521,7 @@ public sealed class EvidenceReuseCliCoverageTests
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
         await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
         await repository.WriteAsync("src/input.txt", "declared stable source");
-        await repository.WriteAsync("src/repository.slnx", "in-repository solution fixture");
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository, "src/repository.slnx");
         await repository.CommitAsync();
         using var outside = TestDirectory.Create();
         var outsideSolution = TestPathUtils.PathUnder(outside.Path, "outside.slnx");
@@ -611,8 +611,7 @@ public sealed class EvidenceReuseCliCoverageTests
         const string solutionName = "sample.slnx";
         const string project = "tests/Sample.Tests/Sample.Tests.csproj";
         await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
-        await repository.WriteAsync(solutionName, "synthetic solution fixture");
-        await repository.WriteAsync(project, "<Project />");
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
 
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
@@ -656,14 +655,146 @@ public sealed class EvidenceReuseCliCoverageTests
     }
 
     [Fact]
+    public async Task IdentityProbeRequiresDeclaredSolutionProjectsAndACompleteListing()
+    {
+        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        TestSdkSelection.CopyTo(repository.Root);
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
+        await repository.CommitAsync();
+
+        const string project = "tests/Sample.Tests/Sample.Tests.csproj";
+        var solution = TestPathUtils.PathUnder(repository.Root, "sample.slnx");
+        var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
+            [CoverageEvidenceInventory.CreateSlot()], 60, new EvidenceCoverageGateRequirements(95, 85))
+        {
+            Inputs = new(["global.json", "sample.slnx", "tests/**"], []),
+            CoverageExecution = new() { CooperativeChildLifetime = true },
+        };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        Task<CoverageReloadIdentity?> Probe(EvidenceProducerDeclaration declaration) =>
+            CoverageReloadProbe.CaptureAsync(declaration, repository.Root, solution, deadline.Token);
+
+        Assert.Null(await Probe(producer with { Inputs = null }));
+        Assert.Null(await Probe(producer with { CoverageScope = new([project], [new("src/**", "Sample")], 95) }));
+        Assert.Null(await Probe(producer with { Inputs = new(["tests/**"], []) }));
+        Assert.Null(await Probe(producer with { Inputs = new(["sample.slnx", "tests/**"], [project]) }));
+        Assert.Throws<InvalidOperationException>(() =>
+            EvidenceProducerIdentityBuilder.ResolveContainedPath(repository.Root, "../sample.slnx"));
+
+        var trusted = await Probe(producer);
+        Assert.Equal(project, Assert.Single(trusted!.Projects).Project);
+        await repository.WriteAsync("sample.slnx", "<Solution><Project Path=\"../Other.Tests.csproj\" /></Solution>");
+        Assert.Null(await Probe(producer));
+        await repository.WriteAsync("sample.slnx", "broken listing");
+        Assert.Null(await Probe(producer));
+        Assert.False(Directory.Exists(TestPathUtils.PathUnder(repository.Root, "tests", "Sample.Tests", "obj")));
+    }
+
+    [Theory]
+    [InlineData("VSTestSetting")]
+    [InlineData("RunSettingsFilePath")]
+    public async Task ResolverRechecksActualSettingsBeforeLaunchAndSuppressesTransientDrift(string property)
+    {
+        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
+        const string project = "tests/Sample.Tests/Sample.Tests.csproj";
+        const string settings = "tests/selected.runsettings";
+        const string original = "<RunSettings />";
+        const string changed = """
+            <RunSettings><RunConfiguration><EnvironmentVariables>
+            <DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE>true</DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE>
+            </EnvironmentVariables></RunConfiguration></RunSettings>
+            """;
+        await repository.WriteAsync(settings, original);
+        await repository.WriteAsync(project, $"""
+            <Project>
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <{property}>{settings}</{property}>
+              </PropertyGroup>
+              <ItemGroup><PackageReference Include="coverlet.collector" /></ItemGroup>
+              <Target Name="NeverRun" BeforeTargets="Build;Restore"><Error Text="Unexpected target" /></Target>
+            </Project>
+            """);
+        await repository.CommitAsync();
+        var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
+            [CoverageEvidenceInventory.CreateSlot()], 60, new EvidenceCoverageGateRequirements(95, 85))
+        {
+            Inputs = new(["global.json", "sample.slnx", "tests/**"], []),
+            CoverageExecution = new(TestResults: EvidenceCoverageTestResultFormat.Junit) { CooperativeChildLifetime = true },
+        };
+        var profile = new EvidenceProfile("targeted", EvidenceProfileScope.Targeted, [], [producer],
+            [new EvidenceObligation("coverage-check", "coverage", "coverage gate", [producer.Id], "coverage/assertion@1")]);
+        var plan = CreatePlan(profile);
+        var store = TestPathUtils.PathUnder(repository.Root, "store");
+        var file = TestPathUtils.PathUnder(repository.Root, settings);
+        var runner = new SettingsRunner(project, () => File.WriteAllText(file, changed), () => File.WriteAllText(file, original));
+        var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
+            runner, new EvidenceCoverageInventoryEdgeTests.FixtureReportGenerator(), TimeProvider.System)));
+        var resolver = new EvidenceReuseExecutionResolver(adapter);
+        var context = SyntheticLocalContext.Capture();
+        try
+        {
+            context.Enter(repository.Root);
+            async Task<EvidenceReuseSummaryDecision> ExplainAsync(EvidencePlan selected) =>
+                Assert.Single(await resolver.ExplainAsync(selected, null, "sample.slnx", store, TimeSpan.FromSeconds(5), CancellationToken.None));
+
+            var before = await ExplainAsync(plan);
+            Assert.Equal("Miss", before.Status);
+            Assert.NotNull(before.ProducerKey);
+            var undeclared = producer with { Inputs = new(["global.json", "sample.slnx", project], []) };
+            var refused = await ExplainAsync(CreatePlan(profile with { Producers = [undeclared] }));
+            Assert.Equal("reuse.reload_unavailable", refused.Reason);
+            Assert.Null(refused.ProducerKey);
+            await File.WriteAllTextAsync(file, original + " ");
+            Assert.NotEqual(before.ProducerKey, (await ExplainAsync(plan)).ProducerKey);
+            await File.WriteAllTextAsync(file, original);
+            Assert.False(Directory.Exists(store));
+            Assert.Null(runner.TestArguments);
+            var result = await resolver.RunAsync(plan, null, "sample.slnx", TestPathUtils.PathUnder(repository.Root, "run"),
+                false, false, store, TimeSpan.FromSeconds(5), TextWriter.Null, TextWriter.Null, CancellationToken.None);
+            Assert.Equal(EvidenceExecutionVerdict.Passed, result.Manifest.ExecutionVerdict);
+            Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, Assert.IsAssignableFrom<IReadOnlyList<string>>(runner.TestArguments));
+            Assert.Equal(original, await File.ReadAllTextAsync(file));
+            var decision = Assert.Single(result.Decisions);
+            Assert.Equal(before.ProducerKey, decision.ProducerKey);
+            Assert.Equal("reuse.reload_changed", decision.Reason);
+            Assert.Equal("suppressed", decision.Publication);
+            Assert.Equal("Miss", (await ExplainAsync(plan)).Status);
+        }
+        finally
+        {
+            context.Restore();
+        }
+    }
+
+    // Evaluate the real properties while simulating a build that replaces the file and a test that puts it back.
+    private sealed class SettingsRunner(string project, Action onBuild, Action onTest) : ICoverageRunProcessRunner
+    {
+        private readonly EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner _runner = new(project, onTest);
+        internal IReadOnlyList<string>? TestArguments { get; private set; }
+
+        public Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
+        {
+            switch (request.Arguments[0])
+            {
+                case "msbuild": return new CliWrapCoverageRunProcessRunner().RunAsync(request, cancellationToken);
+                case "build": onBuild(); break;
+                case "test": TestArguments = request.Arguments; break;
+            }
+            return _runner.RunAsync(request, cancellationToken);
+        }
+    }
+
+    [Fact]
     public async Task ResolverRunsFreshThenRestoresInformationalReceiptAndSuccessfullyAuditsIt()
     {
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
         var sdkJson = FindPinnedSdkConfiguration();
         await repository.WriteAsync("global.json", sdkJson);
         await repository.WriteAsync("src/input.txt", "declared stable source");
-        await repository.WriteAsync("sample.slnx", "synthetic solution fixture");
-        await repository.WriteAsync("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
 
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
@@ -893,8 +1024,7 @@ public sealed class EvidenceReuseCliCoverageTests
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
         await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
         await repository.WriteAsync("src/input.txt", "declared stable source");
-        await repository.WriteAsync("sample.slnx", "synthetic solution fixture");
-        await repository.WriteAsync("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
 
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
@@ -945,8 +1075,7 @@ public sealed class EvidenceReuseCliCoverageTests
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
         await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
         await repository.WriteAsync("src/input.txt", "declared stable source");
-        await repository.WriteAsync("sample.slnx", "synthetic solution fixture");
-        await repository.WriteAsync("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
 
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],

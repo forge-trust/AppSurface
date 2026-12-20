@@ -34,6 +34,29 @@ The content key hashes the selected producer declaration, exact sorted input pat
 
 Contract 1.2 adds `RequestedProfileId` to the plan and binds named selection through `PlanDigest`. The field does not enter producer key material, so selecting the same producer declaration through a named plan preserves the existing producer key when all declared inputs, implementation and tool identities, resource identities, and patch requirements remain equal. The package-only prepared-host fixture proves the boundary with a real fresh HTTP execution from a canonical round-tripped named 1.2 plan, then a warm prepared run from a legacy path-selected 1.1 plan that reuses the first receipt. The [packed proof reference](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-producer-reuse-package-proof) documents the candidate command and fixture path.
 
+### Coverage reload and reuse
+
+For reusable [CLI coverage](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md), include the solution,
+each selected test project and every effective settings file in `Inputs`. Keep imported build files and other
+execution inputs in the declaration too. The [reload policy](../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload)
+defaults to off. Set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` when a test requires automatic reload.
+An explicit false and an absent setting produce distinct receipt keys. A web-only choice keeps its own origin.
+
+Both `evidence explain --reuse` and `evidence run --reuse` list solution projects and evaluate MSBuild
+properties for the selected configuration and frameworks. Use these commands only with trusted projects.
+Evaluation can run project-supplied property functions. The probe requests no targets, restore, build or collector.
+Explain writes its plan and summary and leaves receipts, leases and access times in the store untouched.
+The [worktree check](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development)
+validates its archive independently.
+
+A reusable key includes the policy version, inherited choice, project and framework mapping, effective
+choices and SHA-256 of each selected file. A byte edit at the same path invalidates the old key.
+Missing, external, ignored, linked, ambiguous or undeclared inputs prevent a hit. For `reuse.reload_unavailable`,
+check the solution, project and settings declarations and the SDK evaluation. Fresh preflight still decides
+whether tests can run. A change during the build or test run can suppress publication even after a passing gate.
+The [preview test producer](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
+always requires a fresh run.
+
 ### Practical choices and sharp edges
 
 Keep declared inputs stable for the entire producer execution, including owned child work and cleanup.

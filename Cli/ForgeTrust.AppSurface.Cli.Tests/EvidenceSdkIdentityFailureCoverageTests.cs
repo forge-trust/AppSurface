@@ -425,12 +425,11 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         EvidenceIdentityCoverageTests.TestRepository repository, int producerCount = 1)
     {
         await repository.WriteAsync("src/input.txt", "declared input");
-        await repository.WriteAsync("sample.slnx", "solution fixture");
-        await repository.WriteAsync("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
             [CoverageEvidenceInventory.CreateSlot()], 30, new EvidenceCoverageGateRequirements(95, 85))
         {
-            Inputs = new(["src/**"], []),
+            Inputs = new(["src/**", "sample.slnx", "tests/**"], []),
             CoverageExecution = new(TestResults: EvidenceCoverageTestResultFormat.Junit) { CooperativeChildLifetime = true },
         };
         var producers = Enumerable.Range(0, producerCount).Select(index => index == 0 ? producer : producer with

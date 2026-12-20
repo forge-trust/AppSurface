@@ -16,7 +16,7 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer coverageProducer,
     string? sdkExecutableForTests = null)
 {
-    private const string CoverageImplementationIdentity = "appsurface-coverage-evidence-adapter-v1";
+    private const string CoverageImplementationIdentity = "appsurface-coverage-evidence-adapter-v2";
     private const string ConsumerHostRequired = "reuse.consumer_host_required";
     private readonly string _sdkExecutable = sdkExecutableForTests is null ? "dotnet"
         : Path.IsPathFullyQualified(sdkExecutableForTests) ? sdkExecutableForTests
@@ -181,7 +181,10 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
                 : "appsurface-cli-consumer-host-required-v1";
             adapters.Add(producer.Id, adapter);
             registrations.Add(producer.Id, new(adapter, implementationIdentity,
-                CreateToolIdentity(producer, repositoryRoot, fullSolutionPath, sdkVersion ?? "not-applicable")));
+                CreateToolIdentity(producer, repositoryRoot, fullSolutionPath, sdkVersion ?? "not-applicable"))
+            {
+                RecheckCoverageInputs = RequiresCoverageIdentity(producer),
+            });
             if (GetPreparationDiagnostic(isCoverageProducer, hasSolutionIdentity, sdkVersion) is { } diagnostic)
             {
                 preparationDiagnostics.Add(producer.Id, diagnostic);
@@ -201,6 +204,12 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
         var session = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
             new Dictionary<string, string>(StringComparer.Ordinal), options,
             declaration => adapters[declaration.Id].RunOutput.ArtifactRoot, cancellationToken).ConfigureAwait(false);
+        foreach (var (id, adapter) in adapters)
+        {
+            if (adapter.ReloadUnavailable)
+                preparationDiagnostics.TryAdd(id, ("reuse.reload_unavailable",
+                    "The selected projects, frameworks or settings could not be verified. Declare the solution, projects and effective settings files as inputs or run fresh."));
+        }
         return new(session, adapters, preparationDiagnostics);
     }
 
@@ -408,6 +417,10 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
         string repositoryRoot) : IEvidenceProducer, IEvidenceProducerKeyMaterial, IEvidenceProducerReceiptEligibility
     {
         private string? _receiptIneligibilityReason;
+        private CoverageReloadIdentity? _reload;
+
+        /// <summary>Whether a settled reload query could not establish a complete identity during preparation.</summary>
+        internal bool ReloadUnavailable { get; private set; }
         public string Id { get; } = id;
         public string? ReceiptIneligibilityReason => Volatile.Read(ref _receiptIneligibilityReason);
 
@@ -434,6 +447,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
             if (solutionPath is null)
                 return new EvidenceProducerResult(Id, EvidenceProducerOutcome.Unavailable, [], "reuse.solution_required: The coverage producer requires --solution so it can reuse AppSurface coverage discovery. Register custom solution resolution through the consumer host.");
             var elapsed = Stopwatch.StartNew();
+            var admission = childLifetime is not null && _reload is { } lookup ? new CoverageReloadAdmission(lookup) : null;
             var execution = await producer.RunWithInventoryAsync(new(
                 Producer: context.Producer,
                 SolutionPath: solutionPath,
@@ -442,8 +456,10 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
                 Writers: output.Writers,
                 ArtifactWriter: context.Artifacts,
                 ChildLifetime: childLifetime,
-                FinalReportRoot: output.ArtifactRoot), cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref _receiptIneligibilityReason, execution.InventoryIneligibilityReason);
+                FinalReportRoot: output.ArtifactRoot)
+            { ReloadAdmission = admission }, cancellationToken).ConfigureAwait(false);
+            Volatile.Write(ref _receiptIneligibilityReason, childLifetime is not null && admission?.Matched != true
+                ? "reuse.reload_changed" : execution.InventoryIneligibilityReason);
             return execution.Result with { ElapsedMilliseconds = elapsed.ElapsedMilliseconds };
         }
 
@@ -461,6 +477,10 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
             if (string.Equals(initialSdkVersion, "unavailable", StringComparison.Ordinal)
                 || string.Equals(currentSdkVersion, "unavailable", StringComparison.Ordinal))
                 throw new InvalidOperationException("reuse.sdk_unavailable");
+            _reload = await CoverageReloadProbe.CaptureAsync(context.Producer, repositoryRoot, solutionPath, cancellationToken)
+                .ConfigureAwait(false);
+            ReloadUnavailable = _reload is null;
+            if (_reload is null) throw new InvalidOperationException("reuse.reload_unavailable");
             // Local source builds can share a semantic version. Bind their actual shipped implementation bytes
             // inside the owned bounded key callback rather than treating the version alone as immutable.
             static string AssemblyDigest(Assembly assembly)
@@ -473,6 +493,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
             return new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["sdk"] = currentSdkVersion,
+                ["testReloadV1"] = _reload.Digest,
                 ["adapterBinary"] = AssemblyDigest(typeof(CoverageEvidenceProducer).Assembly),
                 ["supportBinary"] = AssemblyDigest(typeof(StrictReportGeneratorRuntimeLocator).Assembly),
                 ["contractsBinary"] = AssemblyDigest(typeof(EvidenceOwnedChild).Assembly),

@@ -418,17 +418,61 @@ public sealed class EvidenceProducerReuseSessionTests
     }
 
     [Fact]
-    public async Task KeyMaterialChangeDuringExecutionSuppressesReceiptWithoutPersistingRawMaterial()
+    public async Task CoverageDriftAfterRestoreRetiresVerifiedReportsBeforeFreshLaunch()
     {
         await using var fixture = await Fixture.CreateAsync();
-        await using (var session = await fixture.PrepareAsync())
+        await fixture.PublishFreshAsync();
+        await using var session = await fixture.PrepareAsync(recheckCoverageInputs: true);
+        Assert.Single(session.ReusedResults);
+        var report = TestPathUtils.PathUnder(fixture.LastArtifactRoot, "reports", "report.txt");
+        Assert.True(File.Exists(report));
+
+        fixture.Producer.Material = new Dictionary<string, string> { ["testReloadV1"] = "changed" };
+        Assert.True(await session.BeginExecutionAsync(CancellationToken.None));
+        Assert.Empty(session.ReusedResults);
+        Assert.False(File.Exists(report));
+        Assert.Equal("reuse.inputs_changed", Assert.Single(session.Decisions).Reason);
+        var fresh = await fixture.Producer.ProduceAsync(
+            new EvidenceProducerContext(fixture.Plan, fixture.ProducerDeclaration, TimeProvider.System, session.GetWriter(fixture.ProducerDeclaration)),
+            CancellationToken.None);
+        Assert.True(await session.BeforeCleanupAsync(true, CancellationToken.None));
+        var manifest = EvidenceManifestBuilder.Build(fixture.Plan, [fresh], metrics: new EvidenceExecutionMetrics { CleanupCompleted = true });
+        Assert.Equal(EvidenceExecutionVerdict.Passed, (await session.CompleteAsync(manifest, CancellationToken.None)).ExecutionVerdict);
+        Assert.NotEqual(EvidenceReceiptPublication.Published, Assert.Single(session.Decisions).Publication);
+    }
+
+    [Fact]
+    public async Task CoverageExplainRechecksBeforeReportingAHitAndDoesNotWriteTheStore()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.PublishFreshAsync();
+        var store = fixture.ReadStoreText();
+        var calls = 0;
+        fixture.Producer.KeyMaterial = (_, _) => ValueTask.FromResult<IReadOnlyDictionary<string, string>>(
+            ++calls == 1 ? Material : new Dictionary<string, string> { ["testReloadV1"] = "changed" });
+        await using var session = await fixture.PrepareAsync(configureOptions: options => options with { ReadOnly = true },
+            recheckCoverageInputs: true);
+        Assert.Equal(2, calls);
+        Assert.Equal(EvidenceProducerReuseStatus.Miss, Assert.Single(session.Decisions).Status);
+        Assert.Equal(store, fixture.ReadStoreText());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KeyMaterialChangeDuringExecutionSuppressesReceiptWithoutPersistingRawMaterial(bool afterCleanup)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await using (var session = await fixture.PrepareAsync(recheckCoverageInputs: afterCleanup))
         {
             Assert.True(await session.BeginExecutionAsync(CancellationToken.None));
             var passed = await fixture.Producer.ProduceAsync(
                 new EvidenceProducerContext(fixture.Plan, fixture.ProducerDeclaration, TimeProvider.System, session.GetWriter(fixture.ProducerDeclaration)),
                 CancellationToken.None);
-            fixture.Producer.Material = new Dictionary<string, string> { ["mode"] = "changed-private-material" };
+            var changed = new Dictionary<string, string> { ["mode"] = "changed-private-material" };
+            if (!afterCleanup) fixture.Producer.Material = changed;
             Assert.True(await session.BeforeCleanupAsync(actualProducerTasksSettled: true, CancellationToken.None));
+            if (afterCleanup) fixture.Producer.Material = changed;
             var manifest = EvidenceManifestBuilder.Build(fixture.Plan, [passed], metrics: new EvidenceExecutionMetrics { CleanupCompleted = true });
             await session.CompleteAsync(manifest, CancellationToken.None);
             Assert.Contains("reuse.inputs_changed", Assert.Single(session.Decisions).Reason, StringComparison.Ordinal);
@@ -1034,7 +1078,8 @@ public sealed class EvidenceProducerReuseSessionTests
         internal async Task<EvidenceProducerReuseSession> PrepareAsync(EvidenceProducerDeclaration? producer = null,
             string? storeRoot = null, bool verifyReuse = false, TimeSpan? waitTimeout = null,
             string? artifactRoot = null, CancellationToken cancellationToken = default,
-            Func<EvidenceProducerReuseOptions, EvidenceProducerReuseOptions>? configureOptions = null)
+            Func<EvidenceProducerReuseOptions, EvidenceProducerReuseOptions>? configureOptions = null,
+            bool recheckCoverageInputs = false)
         {
             var declarations = producer is null ? ProducerDeclarations : [producer];
             var plan = producer is null ? Plan : RebuildPlan(producer);
@@ -1044,7 +1089,8 @@ public sealed class EvidenceProducerReuseSessionTests
                     ?? new FakeProducer(item.Id, item.AssertionIds.Single());
                 if (registered.Material is null) registered.Material = new Dictionary<string, string>(Material, StringComparer.Ordinal);
                 return new EvidenceReuseProducerRegistration(registered, "implementation-v1",
-                    new Dictionary<string, string> { ["tool"] = "tool-v1" });
+                    new Dictionary<string, string> { ["tool"] = "tool-v1" })
+                { RecheckCoverageInputs = recheckCoverageInputs };
             }, StringComparer.Ordinal);
             var resourceIdentities = plan.Profile.Resources.ToDictionary(static resource => resource.Id,
                 static _ => "sha256:" + new string('d', 64), StringComparer.Ordinal);

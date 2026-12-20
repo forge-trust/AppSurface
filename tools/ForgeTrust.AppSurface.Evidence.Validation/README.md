@@ -139,6 +139,24 @@ The original manifest, timing, and archive stay intact. If reuse is skipped, the
 before running the selected checks. If the retained receipt or archive is a named pipe or another
 non-regular input, validation runs fresh.
 
+For coverage, the worktree receipt also binds the [shared reload identity](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageReloadIdentity.cs).
+The solution gate selects the solution's test projects in Release. A scoped gate selects its declared
+projects and uses its coverage configuration, which defaults to Debug. The validator evaluates each selected
+framework with the same SDK, working directory and configuration as the coverage command. The identity includes
+the inherited reload choice, effective framework choices and the digest of each declared settings file.
+The archive check repeats this evaluation before admitting a hit and before publishing a reusable pass.
+A fresh run also checks the identity immediately before starting its producers. If that check changes or fails,
+the run can proceed without recording a reusable receipt.
+
+Only plain, repository-relative, Git-visible solution and project inputs are eligible. Settings files must
+also be declared in the worktree. Missing, linked, external, malformed or unstable inputs require fresh
+execution. Evaluation uses bounded `dotnet msbuild -getProperty` commands without restore, build or targets,
+and participates in the worktree's child-cleanup tracking. Each command has a 15-second deadline and a 32 KiB
+output limit, and a capture has a two-minute deadline. The SDK's own inherited paths for `MSBuild.dll`
+and `Sdks` must match the selected SDK directory. Extended MSBuild property functions, additional
+resolver folders or mismatched SDK paths disable reuse. Test producers remain fresh-only even when selected alongside coverage.
+Profiles without coverage do not launch coverage evaluations.
+
 The identity covers HEAD, the index, working-tree changes, the resolved comparison revision, the policy
 snapshot, the selected plan and scope, the validator build, OS and runtime, and the inherited environment.
 Volatile shell bookkeeping and the per-invocation Codex tool call ID are excluded from the environment identity.
@@ -868,6 +886,12 @@ The best-effort `packed-progress.jsonl` journal flushes each boundary as the pro
 When a stage is interrupted, its `InterruptedWhile` field in `proof.json` records whether the process was still running or which output stream had yet to finish. A child exit code of zero can appear in a failed proof when output collection was interrupted. If writing a diagnostic log fails as well, the command's original exception or nonzero exit code takes precedence. A successful command still requires its redacted log.
 
 Candidate dependency keys in the installed tool and prepared host must use a nonempty `package-id/version` with a single separator and exact casing. The tool may bundle a coherent build version that differs from the archive version, because the proof also verifies the bundled assembly bytes. The proof checks two mutated feeds through the same admission code before it installs the candidate CLI. Each entry in `proof.json` under `negatives` records the exact contract that rejected the feed.
+
+For the [packed CLI reuse journey](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePackedReuseJourneyTests.cs),
+`proof.json` records the producer key for each run. The fresh, warm and audit stages share one key with
+both reload variables absent. The two remaining stages use the same store and inputs with explicit
+`DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE` values of true and then false. Each must execute and publish
+fresh evidence with a distinct key. Only the fixture processes receive these environment changes.
 
 The [neutral and packed reuse proofs](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md#installed-library-proof)
 both require a single private dependency pin with exact ID casing and a closed version range in each framework

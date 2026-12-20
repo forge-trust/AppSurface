@@ -84,6 +84,13 @@ For an `ObservationOnly` claim, the `next` field in `evidence-summary.json` iden
 
 The built-in coverage producer is an in-process adapter over the private [`ForgeTrust.AppSurface.Evidence.Coverage`](../ForgeTrust.AppSurface.Evidence.Coverage/README.md) engine shared with `appsurface coverage run` and `appsurface coverage gate`. Its policy declaration carries the exact overall and optional patch thresholds, tolerance, and patch-line mode; the resolved plan binds those values before collection begins. When a patch gate is selected, `evidence run` captures the bounded `--diff-file` bytes during planning and reuses that immutable snapshot for gate evaluation, so replacing the file mid-run cannot change the measured input. It does not silently convert a partial test selection into a full-profile claim.
 
+[Coverage receipt lookup](../../guides/evidence-reuse.md#coverage-reload-and-reuse) includes the selected
+frameworks, inherited reload setting, per-target choices and declared settings bytes. Both explain and run
+use the same [evaluation probe](CoverageReloadProbe.cs). Use trusted projects because MSBuild can execute
+property functions during evaluation. The existing key deadline covers SDK identification, solution listing
+and all property queries. A timeout or unverifiable selection prevents reuse. Explain leaves the store
+unchanged. Fresh coverage repeats preflight after its explicit solution build when preparing a receipt.
+
 The CLI reuse resolver has an internal per-instance `sdkExecutableForTests` seam for deterministic SDK-version-query tests. A supplied path must be fully qualified; it affects only SDK version queries. Production omits it and resolves `dotnet` normally. It does not replace the coverage engine process runner or add a user-facing executable override. The existing 30-second query deadline also covers stdout/stderr draining, including after root exit. Deadline expiry returns `unavailable`; caller cancellation propagates. Actual root termination is joined on cancellation. Releasing the readers does not prove that an unregistered descendant has stopped; the query never admits a receipt from incomplete SDK identity.
 
 Coverage declarations may also set `coverageExecution` with a simple `configuration` identifier, `parallelism` from 1 through 32, and `testResults` of `none` or `junit`. The defaults preserve the legacy Debug, serial, no-managed-results run. These options select the build and test envelope only; the built-in producer keeps its collector, AppSurface test exclusions, coverage gates, and source scope unchanged. See the [`EvidenceCoverageExecutionOptions` contract](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceCoverageExecutionOptions.cs) for the public shape and validation limits.
@@ -237,6 +244,13 @@ For every declared project, in declaration order:
 3. **Restore**, then **build** with `--no-restore`.
 4. **Discover** with `dotnet test --no-build --list-tests`. A listing with no test skips the run.
 5. **Run** with a TRX logger into a private scratch directory, then **reconcile** the listing with the results by test name.
+
+The [test source](DotnetCliTestRunSource.cs) captures the inherited reload choice once for filtered discovery,
+execution and the rerun hint. With both prefixes absent it appends the [inline default](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload)
+after the VSTest separator. The filter, listing option, logger and results directory precede that separator.
+Set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` before starting Evidence to test automatic reload.
+A web-only setting remains intact. Conflicting environment aliases or a change between phases stop the launch.
+Both `VSTestSetting` and `RunSettingsFilePath` remain unsupported and cause refusal before restore.
 
 Steps 1 and 2 finish for every project before the first restore, so a mistake in the last declared project is reported before any build. Every project is attempted even after an earlier one is incomplete. The producer owns a deadline earlier than `timeoutSeconds` (a reserve of one tenth, between 1 and 30 seconds) so it can still write its receipt. Child processes run with standard input closed and English output. Evaluation, restore, build, discovery, and execution use the same `--disable-build-servers`, `-nodeReuse:false`, `-tl:off`, and `--nologo` flags. Disabling build servers and node reuse reduces the chance that a child holds a redirected pipe open after the command exits.
 

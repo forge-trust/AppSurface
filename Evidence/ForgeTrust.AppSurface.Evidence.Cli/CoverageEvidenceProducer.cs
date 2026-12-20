@@ -33,7 +33,11 @@ internal sealed record CoverageEvidenceProducerRequest(
     string? FinalReportRoot = null,
     Action? BeforeCustodyForTests = null,
     string? RepositoryRoot = null,
-    Action? AfterScopedReportReadForTests = null);
+    Action? AfterScopedReportReadForTests = null)
+{
+    /// <summary>Optional solution receipt snapshot to verify against preflight and the post-build test selection.</summary>
+    internal CoverageReloadAdmission? ReloadAdmission { get; init; }
+}
 
 /// <summary>
 /// Runs the private AppSurface coverage engine for the first-party Evidence workflow.
@@ -204,6 +208,7 @@ internal sealed class CoverageEvidenceProducer
             using var executionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadlineToken);
             var runRequest = CreateRunRequest(solutionPath, outputDirectory, new(producer.CoverageExecution)) with
             {
+                ReloadAdmission = request.ReloadAdmission,
                 ProducerDeadline = producerDeadline,
                 ArtifactRetention = producer.CoverageArtifactRetention,
             };

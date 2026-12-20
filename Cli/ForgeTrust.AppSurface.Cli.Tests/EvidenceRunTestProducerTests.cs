@@ -200,6 +200,34 @@ public sealed class EvidenceRunTestProducerTests
         fixture.AssertNoHiddenName(summary + error + fixture.Console.ReadOutputString());
     }
 
+    [Theory]
+    [InlineData("RunSettingsFilePath")]
+    [InlineData("VSTestSetting")]
+    public async Task SettingsFile_ShouldRefuseBeforeRestoreWithoutDisclosingItsPath(string property)
+    {
+        using var fixture = Fixture.Create();
+        var evaluation = JsonSerializer.Serialize(new
+        {
+            Properties = new Dictionary<string, string>
+            {
+                ["TargetFramework"] = "net10.0",
+                [property] = HiddenTestName,
+            },
+        });
+        var runner = new EvaluationRunner(new ChildProcessResult(true, 0, evaluation, ""));
+        var source = new DotnetCliTestRunSource(runner, "dotnet", "Release");
+
+        var exception = await Assert.ThrowsAsync<CommandException>(() => fixture.RunAsync(source: source));
+
+        Assert.StartsWith("ASEVD211", exception.Message, StringComparison.Ordinal);
+        Assert.Equal("msbuild", Assert.Single(runner.Requests).Arguments[0]);
+        var receipt = TestPathUtils.PathUnder(fixture.Output, "artifacts", ProducerId, TestEvidenceProducer.ReceiptRelativePath);
+        Assert.True(TestEvidenceRunSupport.TryReadReceipt(receipt, out var rows));
+        Assert.Equal("RunSettingsUnsupported", Assert.Single(rows).Reason);
+        Assert.Equal(EvidenceClaimKind.None, (await fixture.VerifyAsync()).ClaimKind);
+        fixture.AssertNoHiddenName(exception.Message + fixture.Console.ReadErrorString() + fixture.Console.ReadOutputString());
+    }
+
     [Fact]
     public async Task UnknownKind_ShouldStayUnavailableWithTheExistingMessage()
     {
@@ -689,8 +717,11 @@ public sealed class EvidenceRunTestProducerTests
 
     private sealed class EvaluationRunner(ChildProcessResult result) : IChildProcessRunner
     {
+        public List<ChildProcessRequest> Requests { get; } = [];
+
         public Task<ChildProcessResult> RunAsync(ChildProcessRequest request, CancellationToken cancellationToken)
         {
+            Requests.Add(request);
             Assert.Equal("msbuild", request.Arguments[0]);
             return Task.FromResult(result);
         }

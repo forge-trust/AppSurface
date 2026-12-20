@@ -135,10 +135,11 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         using var localContext = new EnvironmentVariableScope("GITHUB_ACTIONS", null);
         using var directory = TestDirectory.Create();
         using var history = new EnvironmentVariableScope("APPSURFACE_ARTIFACT_HOME", TestPathUtils.PathUnder(directory.Path, "history"));
-        var repositoryRoot = FindRepositoryRoot();
-        var solution = Path.Join(repositoryRoot, "ForgeTrust.AppSurface.slnx");
-        Assert.True(File.Exists(solution));
-        const string solutionProjectPath = "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj";
+        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
+        await repository.CommitAsync();
+        var solution = TestPathUtils.PathUnder(repository.Root, "sample.slnx");
+        const string solutionProjectPath = "tests/Sample.Tests/Sample.Tests.csproj";
 
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
         var starter = await workflow.InitializeAsync(Path.Join(directory.Path, "starter"), false, CancellationToken.None);
@@ -157,7 +158,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         var declaration = original with
         {
             Inputs = hasInputs
-                ? new EvidenceProducerInputs(["Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseCommandTests.cs"], [])
+                ? new EvidenceProducerInputs(["sample.slnx", "tests/**"], [])
                 : null,
             ArtifactSlots = [slot],
             CoverageGate = (original.CoverageGate ?? throw new InvalidOperationException("The starter coverage gate is missing.")) with
@@ -192,9 +193,19 @@ public sealed class CoverageEvidenceReceiptInventoryTests
                 ? CoverageEvidenceInventory.MaximumBytes + 1 : 0, failedGate), TimeProvider.System),
             maximumHistoryFiles: historyFileLimit ?? CoverageArtifactLimits.MaximumFiles));
         using var errors = new StringWriter();
-        var result = await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null, solution, runRoot,
-            verifyReuse: false, observationOnly: false, storeRoot: storeRoot, waitTimeout: TimeSpan.FromSeconds(1),
-            output: TextWriter.Null, error: errors, cancellationToken: CancellationToken.None);
+        var originalDirectory = Directory.GetCurrentDirectory();
+        EvidenceReuseRunResult result;
+        try
+        {
+            Directory.SetCurrentDirectory(repository.Root);
+            result = await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null, solution, runRoot,
+                verifyReuse: false, observationOnly: false, storeRoot: storeRoot, waitTimeout: TimeSpan.FromSeconds(1),
+                output: TextWriter.Null, error: errors, cancellationToken: CancellationToken.None);
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(originalDirectory);
+        }
 
         var producerResult = Assert.Single(result.Manifest.ProducerResults);
         Assert.Equal(failedGate || promotionConflict ? EvidenceProducerOutcome.Failed : EvidenceProducerOutcome.Passed,

@@ -240,7 +240,8 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         var installedCore = Assert.Single(proof.GetProperty("installedTool").GetProperty("assemblies").EnumerateArray(),
             assembly => assembly.GetProperty("Name").GetString() == PackedCandidatePackages.CoreId);
         Assert.Equal(core.GetProperty("AssemblySha256").GetString(), installedCore.GetProperty("Sha256").GetString());
-        Assert.Equal(["host-run", "host-published-run", "cli-fresh", "cli-warm", "restored-coverage-reader", "cli-audit"],
+        Assert.Equal(["host-run", "host-published-run", "cli-fresh", "cli-warm", "restored-coverage-reader", "cli-audit",
+                "cli-reload-enabled", "cli-reload-disabled"],
             proof.GetProperty("stages").EnumerateArray()
                 .Where(stage => stage.GetProperty("SyntheticLocal").GetBoolean())
                 .Select(stage => stage.GetProperty("Stage").GetString()));
@@ -270,8 +271,11 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         }
 
         var runs = proof.GetProperty("cli").GetProperty("runs").EnumerateArray().ToArray();
-        Assert.Equal(["fresh", "warm", "audit"], runs.Select(run => run.GetProperty("mode").GetString()));
-        Assert.Equal(["Passed", "Reused", "Passed"], runs.Select(run => run.GetProperty("outcome").GetString()));
+        Assert.Equal(["fresh", "warm", "audit", "reload-enabled", "reload-disabled"], runs.Select(run => run.GetProperty("mode").GetString()));
+        Assert.Equal(["Passed", "Reused", "Passed", "Passed", "Passed"], runs.Select(run => run.GetProperty("outcome").GetString()));
+        var keys = runs.Select(run => run.GetProperty("producerKey").GetString()).ToArray();
+        Assert.Single(keys.Take(3).Distinct(StringComparer.Ordinal));
+        Assert.Equal(3, keys.Distinct(StringComparer.Ordinal).Count());
         Assert.Equal(runs[0].GetProperty("coverageSha256").GetString(), runs[1].GetProperty("coverageSha256").GetString());
         Assert.All(runs, run =>
         {

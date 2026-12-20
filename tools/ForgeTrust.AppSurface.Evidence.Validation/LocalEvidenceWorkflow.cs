@@ -156,7 +156,8 @@ internal sealed class LocalEvidenceWorkflow
         await execution.VerifySourceAsync(cancellationToken);
         var dotnet = plan.Profile.Producers.Count > 0 ? DotnetHost.Resolve(request.Dotnet) : null;
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository, request.Base, changes.ComparisonCommit,
-            plan.PlanDigest, policyDigest, request.Scope, dotnet, plan.Profile.Producers.Any(producer => producer.Id == "package-checks"));
+            plan.PlanDigest, policyDigest, request.Scope, dotnet,
+            plan.Profile.Producers.Any(producer => producer.Id == "package-checks"), plan.Profile);
         string? initialInputDigest = null;
         var packageProjects = PackageProjectSnapshot.NotSelected;
         if (managedRun.Reuse is { } reuse)
@@ -219,6 +220,19 @@ internal sealed class LocalEvidenceWorkflow
                 };
             }
         }
+        if (initialInputDigest is not null && RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
+        {
+            // Packing or patch capture can take time. Re-evaluate selection and settings immediately
+            // before starting producers. A changed decision executes fresh without recording a receipt.
+            await execution.VerifySourceAsync(cancellationToken);
+            var launchInputs = await CaptureInputsAsync(cancellationToken);
+            if (launchInputs.Digest != initialInputDigest)
+            {
+                initialInputDigest = null;
+                RepositoryEvidenceOutputMessages.AnnounceReuseMiss(LocalEvidenceReuse.Decision.InputsChanged, launchInputs);
+            }
+        }
+
         var manifest = await _workflow(run, cancellationToken, execution);
         var reusableInputDigest = await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution,
             cancellationToken, verifyInputsAsync: initialInputDigest is not null || packageProjects.IsRequired ? VerifyFinalInputsAsync : null);

@@ -1,0 +1,350 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Xml.Linq;
+using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using Launch = ForgeTrust.AppSurface.Evidence.Coverage.TestReloadSnapshot.LaunchKind;
+
+namespace ForgeTrust.AppSurface.Cli.Tests;
+
+/// <summary>Checks boundary cases in coverage argument projection and reload preflight.</summary>
+public sealed class CoverageReloadArgumentEdgeTests
+{
+    private const string DotNet = TestConfigurationReload.DotNetKey;
+    private const string Web = TestConfigurationReload.AspNetCoreKey;
+
+    [Fact]
+    public void Projection_KeepsBuildInputsAndOriginalTestTokens()
+    {
+        string[] arguments =
+        [
+            "-p:TargetFramework=net10.0;Flavor=Blue", "--framework=NET10.0", "--runtime=linux-x64",
+            "--verbosity", "detailed", "--no-incremental", "--no-restore", "--filter", "Name~Case",
+            "--environment=OTHER=a=b", "--", "RunConfiguration.EnvironmentVariables.OTHER=value",
+            "--framework", "ignored"
+        ];
+        var original = arguments.ToArray();
+        var inputs = new CoverageReloadArguments("project", arguments);
+
+        Assert.Equal("NET10.0", inputs.Framework);
+        Assert.Equal(["-property:Flavor=Blue", "-property:RuntimeIdentifier=linux-x64"], inputs.Properties.ToArray());
+        Assert.Equal([arguments[0], arguments[2], "--verbosity", "detailed", "--no-incremental"], inputs.BuildArguments.ToArray());
+        Assert.True(inputs.CanSplitBuild);
+        Assert.True(inputs.NoRestore);
+        Assert.False(inputs.NoBuild);
+        Assert.Equal("a=b", inputs.EnvironmentOverrides!["OTHER"]);
+        Assert.Equal(original, arguments);
+    }
+
+    [Fact]
+    public void Projection_RejectsAmbiguousOrUnrepresentableInputsWithoutChangingThem()
+    {
+        IReadOnlyList<string>[] cases =
+        [
+            ["--framework"], ["--framework="], ["-f", "--"], ["-f", "net9.0", "-p:TargetFramework=net10.0"],
+            ["-p:TargetFramework=net9.0;net10.0"], ["-p:TargetFrameworks=net9.0"],
+            ["--property", "VSTestCLIRunSettings=private-sentinel"], ["-p:Broken"], ["-p:=value"],
+            ["-p"], ["--environment", "=private-sentinel"], ["-e", "--"],
+            ["--runtime", "linux-x64", "--arch", "arm64"], ["--filter"], ["--", "--"],
+            ["@private-sentinel"], ["bad\0token"], [new string('x', 16 * 1024 + 1)],
+            Enumerable.Repeat("x", 1025).ToArray(), Enumerable.Repeat(new string('x', 16 * 1024), 5).ToArray()
+        ];
+
+        foreach (var arguments in cases)
+        {
+            var original = arguments.ToArray();
+            var error = Assert.Throws<CoverageExecutionException>(() => new CoverageReloadArguments("project", arguments));
+            Assert.Contains("ASCOV117", error.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("private-sentinel", error.Message, StringComparison.Ordinal);
+            Assert.Equal(original, arguments);
+        }
+    }
+
+    [Fact]
+    public void MixedPlan_RefusesOnlyAnUnsplittableImplicitBuildAndCopiesFallback()
+    {
+        using var temp = TestDirectory.Create();
+        WriteSettings(temp.Path, "on.runsettings", DotNet, "true");
+        var arguments = new[] { "--future-option", "--filter", "Name~Case" };
+        var original = arguments.ToArray();
+        var plan = Plan(temp.Path, "on.runsettings", null, arguments);
+
+        Assert.Equal(Launch.TestProcessDefault, plan.Snapshot.Launch);
+        Assert.True(plan.IsMixed);
+        Assert.Equal("Probe.csproj", plan.ToString());
+        Assert.False(plan.Inputs.CanSplitBuild);
+        var error = Assert.Throws<CoverageExecutionException>(() => plan.Validate(implicitBuild: true));
+        Assert.Contains("ASCOV117", error.Message, StringComparison.Ordinal);
+        plan.Validate(implicitBuild: false);
+        var noBuild = plan with { Inputs = new CoverageReloadArguments("project", ["--no-build", .. arguments]) };
+        noBuild.Validate(implicitBuild: true);
+
+        var caller = new Dictionary<string, string?> { [DotNet] = "true", ["OTHER"] = "kept" };
+        var fallback = CoverageReloadPlan.WithFallback(caller);
+        Assert.Equal("false", fallback[DotNet]);
+        Assert.Equal("kept", fallback["OTHER"]);
+        Assert.Equal("true", caller[DotNet]);
+        Assert.Equal("false", CoverageReloadPlan.WithFallback()[DotNet]);
+        var testArguments = arguments.ToList();
+        plan.Complete(testArguments);
+        Assert.Equal(original, testArguments);
+        Assert.Equal(original, arguments);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DefaultPlan_AddsOneLeafAfterTheExistingDriverOptions(bool separatorPresent)
+    {
+        using var temp = TestDirectory.Create();
+        var plan = Plan(temp.Path, null, null, []);
+        Assert.Equal(Launch.InlineDefault, plan.Snapshot.Launch);
+        plan.Validate(implicitBuild: true);
+        List<string> arguments = ["--filter", "Name~Case", "--logger", "trx"];
+        if (separatorPresent) arguments.AddRange(["--", "RunConfiguration.EnvironmentVariables.OTHER=kept"]);
+        var original = arguments.ToArray();
+
+        plan.Complete(arguments);
+
+        Assert.Equal(original, arguments.Take(original.Length));
+        Assert.Equal(1, arguments.Count(argument => argument == "--"));
+        Assert.Equal(CoverageReloadPlan.InlineDefault, arguments[^1]);
+    }
+
+    [Fact]
+    public void WebConflictAndUnreadableSettings_StopBeforeLaunch()
+    {
+        using var temp = TestDirectory.Create();
+        WriteSettings(temp.Path, "web.runsettings", Web, "false");
+        var conflict = Plan(temp.Path, "web.runsettings", null, []);
+        var unknown = Plan(temp.Path, "missing.runsettings", null, []);
+
+        Assert.Equal(Launch.ConflictingWebDefault, conflict.Snapshot.Launch);
+        Assert.Equal(Launch.Unknown, unknown.Snapshot.Launch);
+        foreach (var plan in new[] { conflict, unknown })
+        {
+            var error = Assert.Throws<CoverageExecutionException>(() => plan.Validate(implicitBuild: false));
+            Assert.Contains("ASCOV117", error.Message, StringComparison.Ordinal);
+            Assert.Contains("--framework", error.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("web.runsettings", error.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("missing.runsettings", error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SettingsPaths_ResolveAgainstInvocationDirectoryAndCompareNormalizedOverrides(bool explicitDirectory)
+    {
+        using var temp = TestDirectory.Create();
+        var project = new CoverageRunProject("tests/Probe.csproj", TestPathUtils.PathUnder(temp.Path, "tests", "Probe.csproj"), "probe", false)
+        {
+            InvocationDirectory = explicitDirectory ? temp.Path : null,
+        };
+        var json = Capability("net10.0", "inherited.runsettings", "fallback.runsettings");
+        string[] arguments = ["/p:VSTestSetting=", "/p:VSTestSetting=", "/p:RunSettingsFilePath=./profile.runsettings", "-p:RunSettingsFilePath=profile.runsettings"];
+        var original = arguments.ToArray();
+
+        Assert.True(CoverageArtifactSettings.TryResolveSettings(project, "net10.0", json, "Debug", arguments, out var path, out var cause));
+        Assert.Equal("settings-resolved", cause);
+        Assert.Equal(TestPathUtils.PathUnder(temp.Path, "profile.runsettings"), path);
+        Assert.Equal(original, arguments);
+
+        foreach (var conflicting in new[]
+                 {
+                     new[] { "/p:VSTestSetting=", "/p:VSTestSetting=profile.runsettings" },
+                     new[] { "/p:VSTestSetting=profile.runsettings", "/p:VSTestSetting=" },
+                 })
+        {
+            Assert.False(CoverageArtifactSettings.TryResolveSettings(project, "net10.0", json, "Debug", conflicting, out path, out cause));
+            Assert.Null(path);
+            Assert.Equal("settings-overrides-conflict", cause);
+        }
+    }
+
+    [Fact]
+    public void SettingsPaths_AllowEquivalentAbsoluteOverridesAndRejectUnresolvableProjectRoots()
+    {
+        using var temp = TestDirectory.Create();
+        var fullProject = TestPathUtils.PathUnder(temp.Path, "tests", "Probe.csproj");
+        var fullSettings = TestPathUtils.PathUnder(temp.Path, "profile.runsettings");
+        var project = new CoverageRunProject("tests/Probe.csproj", fullProject, "probe", false);
+        var json = Capability("net10.0");
+        string[] arguments = ["--settings", fullSettings, "-s", "profile.runsettings"];
+
+        Assert.True(CoverageArtifactSettings.TryResolveSettings(project, "net10.0", json, "Debug", arguments, out var path, out _));
+        Assert.Equal(fullSettings, path);
+
+        foreach (var relative in new[] { "", "../Probe.csproj", "/Probe.csproj", "other/Probe.csproj" })
+        {
+            var invalidProject = project with { RelativePath = relative };
+            Assert.False(CoverageArtifactSettings.TryResolveSettings(invalidProject, "net10.0", json, "Debug",
+                ["--settings", "profile.runsettings"], out path, out var cause));
+            Assert.Null(path);
+            Assert.Equal("settings-path-unusable", cause);
+        }
+    }
+
+    [Theory]
+    [InlineData(DotNet, "DOTNET_HOSTBUILDER:RELOADCONFIGONCHANGE", "DotNet")]
+    [InlineData(Web, "ASPNETCORE_HOSTBUILDER:RELOADCONFIGONCHANGE", "AspNetCore")]
+    public void ReloadAliases_RequireConsistentValues(string canonical, string alias, string origin)
+    {
+        using var temp = TestDirectory.Create();
+        var project = Project(temp.Path);
+        var json = Capability("net10.0");
+        var arguments = new[] { "--environment", alias + "=true" };
+        var original = arguments.ToArray();
+        var dotNet = canonical == DotNet ? "true" : null;
+        var web = canonical == Web ? "true" : null;
+        var accepted = CoverageReloadSettings.Resolve(project, "net10.0", json, "Debug", arguments, dotNet, web);
+        Assert.Equal(origin, accepted.Effective!.Origin.ToString());
+        Assert.True(accepted.Effective.Enabled);
+
+        var rejected = CoverageReloadSettings.Resolve(project, "net10.0", json, "Debug", arguments,
+            canonical == DotNet ? "false" : null, canonical == Web ? "false" : null);
+        Assert.Null(rejected.Effective);
+        Assert.Equal(original, arguments);
+    }
+
+    [Fact]
+    public void InheritedAliases_KeepMatchingValuesAndRejectConflictingWebValues()
+    {
+        const string dotNetAlias = "DOTNET_HOSTBUILDER:RELOADCONFIGONCHANGE";
+        const string webAlias = "ASPNETCORE_HOSTBUILDER:RELOADCONFIGONCHANGE";
+        var values = new Dictionary<string, string?>
+        {
+            [DotNet] = "true",
+            [Web] = "false",
+            [dotNetAlias] = "TRUE",
+            [webAlias] = null,
+            ["OTHER"] = "kept",
+        };
+
+        Assert.Equal(("TRUE", "false"), CoverageReloadPlan.ReadInherited("project", values.GetValueOrDefault, values.Keys));
+        values[webAlias] = "private-sentinel";
+        var error = Assert.Throws<CoverageExecutionException>(() =>
+            CoverageReloadPlan.ReadInherited("project", values.GetValueOrDefault, values.Keys));
+        Assert.DoesNotContain("private-sentinel", error.Message, StringComparison.Ordinal);
+        Assert.Equal("false", values[Web]);
+    }
+
+    [Fact]
+    public void DeclaredSettings_BindTheInspectedBytesAndRefuseUndeclaredFiles()
+    {
+        using var temp = TestDirectory.Create();
+        var project = Project(temp.Path);
+        WriteSettings(temp.Path, "settings.runsettings", DotNet, "true");
+        var path = TestPathUtils.PathUnder(temp.Path, "settings.runsettings");
+        var json = Capability("net10.0", file: "settings.runsettings");
+        var expected = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
+
+        var fresh = CoverageReloadSettings.Resolve(project, "net10.0", json, "Debug", [], null, null);
+        var declared = CoverageReloadSettings.Resolve(project, "net10.0", json, "Debug", [], null, null,
+            candidate => candidate == path ? "settings.runsettings" : null);
+        var denied = CoverageReloadSettings.Resolve(project, "net10.0", json, "Debug", [], null, null, _ => null);
+
+        Assert.Equal(path, fresh.SettingsPath);
+        Assert.Equal(expected, fresh.InspectedSha256);
+        Assert.Null(fresh.DeclaredSha256);
+        Assert.Equal("settings.runsettings", declared.SettingsPath);
+        Assert.Equal(expected, declared.DeclaredSha256);
+        Assert.Null(declared.InspectedSha256);
+        Assert.Equal(fresh.Effective, declared.Effective);
+        Assert.True(declared.Effective!.Enabled);
+        Assert.Null(denied.Effective);
+        Assert.Null(denied.SettingsPath);
+    }
+
+    [Fact]
+    public void ReloadSettings_FileChoiceOverridesValuesFromFrameworkEnvironmentProviders()
+    {
+        var dotNetProvider = new EnvironmentVariablesConfigurationProvider("DOTNET_");
+        var webProvider = new EnvironmentVariablesConfigurationProvider("ASPNETCORE_");
+        dotNetProvider.Load();
+        webProvider.Load();
+        dotNetProvider.TryGet(TestConfigurationReload.HostKey, out var dotNet);
+        webProvider.TryGet(TestConfigurationReload.HostKey, out var web);
+
+        using var temp = TestDirectory.Create();
+        WriteSettings(temp.Path, "off.runsettings", DotNet, "false");
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0",
+            Capability("net10.0", file: "off.runsettings"), "Debug", [], dotNet, web);
+
+        Assert.Equal(TestConfigurationReload.Source.DotNet, target.Effective!.Origin);
+        Assert.False(target.Effective.Enabled);
+        dotNetProvider.TryGet(TestConfigurationReload.HostKey, out var afterDotNet);
+        webProvider.TryGet(TestConfigurationReload.HostKey, out var afterWeb);
+        Assert.Equal(dotNet, afterDotNet);
+        Assert.Equal(web, afterWeb);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" net10.0")]
+    [InlineData("net9.0;net10.0")]
+    [InlineData("net10.\n0")]
+    public void ReloadSettings_RejectsInvalidFrameworks(string framework)
+    {
+        using var temp = TestDirectory.Create();
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), framework, Capability("net10.0"), "Debug", [], null, null);
+
+        Assert.Null(target.Effective);
+        Assert.Equal(framework, target.Framework);
+    }
+
+    [Theory]
+    [InlineData("RunConfiguration.EnvironmentVariables.1bad=true")]
+    [InlineData("RunConfiguration.EnvironmentVariables.bad.name=true")]
+    [InlineData("RunConfiguration.EnvironmentVariables.$=true")]
+    public void InlineSettings_RejectsInvalidXmlNames(string setting)
+    {
+        using var temp = TestDirectory.Create();
+        string[] arguments = ["--", setting];
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug", arguments, null, null);
+
+        Assert.Null(target.Effective);
+        Assert.Equal(["--", setting], arguments);
+    }
+
+    [Theory]
+    [InlineData("<RunSettings>text</RunSettings>")]
+    [InlineData("<RunSettings><runconfiguration /></RunSettings>")]
+    [InlineData("<RunSettings><RunConfiguration x='1' /></RunSettings>")]
+    [InlineData("<RunSettings><RunConfiguration>text</RunConfiguration></RunSettings>")]
+    [InlineData("<RunSettings><RunConfiguration><environmentvariables /></RunConfiguration></RunSettings>")]
+    [InlineData("<RunSettings><RunConfiguration><EnvironmentVariables x='1' /></RunConfiguration></RunSettings>")]
+    [InlineData("<RunSettings><RunConfiguration><EnvironmentVariables><OTHER x='1' /></EnvironmentVariables></RunConfiguration></RunSettings>")]
+    public void ReloadSettings_RefusesAmbiguousSections(string xml)
+    {
+        using var temp = TestDirectory.Create();
+        File.WriteAllText(TestPathUtils.PathUnder(temp.Path, "settings.runsettings"), xml);
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0", file: "settings.runsettings"), "Debug", [], null, null);
+
+        Assert.Null(target.Effective);
+        Assert.Null(target.SettingsPath);
+    }
+
+    private static CoverageRunProject Project(string root) =>
+        new("Probe.csproj", TestPathUtils.PathUnder(root, "Probe.csproj"), "probe", false) { InvocationDirectory = root };
+
+    private static string Capability(string framework, string? vstest = null, string? file = null) =>
+        JsonSerializer.Serialize(new { Properties = new { Configuration = "Debug", TargetFramework = framework, VSTestSetting = vstest ?? "", RunSettingsFilePath = file ?? "" } });
+
+    private static void WriteSettings(string root, string name, string key, string value)
+    {
+        var xml = new XElement("RunSettings", new XElement("RunConfiguration",
+            new XElement("EnvironmentVariables", new XElement(key, value))));
+        File.WriteAllText(TestPathUtils.PathUnder(root, name), xml.ToString(SaveOptions.DisableFormatting));
+    }
+
+    private static CoverageReloadPlan Plan(string root, string? first, string? second, IReadOnlyList<string> arguments)
+    {
+        var project = Project(root);
+        var targets = new[] { ("net9.0", first), ("net10.0", second) }.Select(item =>
+            CoverageReloadSettings.Resolve(project, item.Item1, Capability(item.Item1, file: item.Item2), "Debug", [], null, null));
+        var snapshot = new TestReloadSnapshot("Probe.csproj", TestConfigurationReload.Resolve(null, null), targets);
+        return new(snapshot, new CoverageReloadArguments("Probe.csproj", arguments));
+    }
+}

@@ -10,7 +10,11 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
 /// <summary>Identifies a side-effect-free explicit producer registration before resources exist.</summary>
 internal sealed record EvidenceReuseProducerRegistration(IEvidenceProducer Producer, string ImplementationIdentity,
-    IReadOnlyDictionary<string, string> EffectiveToolIdentity);
+    IReadOnlyDictionary<string, string> EffectiveToolIdentity)
+{
+    /// <summary>Only CLI-owned coverage can evaluate inputs after cleanup and run fresh on admission drift.</summary>
+    internal bool RecheckCoverageInputs { get; init; }
+}
 
 /// <summary>Allows a first-party adapter to preserve a valid fresh pass while refusing incomplete receipt custody.</summary>
 /// <remarks>Ineligibility never waives a declared required artifact or a coverage gate. It only suppresses optimization publication.</remarks>
@@ -281,6 +285,14 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
         if (_options.ReadOnly)
         {
             InspectReceiptsReadOnly(namespaces[0]);
+            foreach (var producer in _plan.Profile.Producers.Where(p =>
+                _registrations[p.Id].RecheckCoverageInputs && _decisions[p.Id].Status == EvidenceProducerReuseStatus.Hit))
+            {
+                var (probe, pending) = await ProbeIdentityAsync(producer, cancellationToken).ConfigureAwait(false);
+                if (!_identities[producer.Id].HasSameReceiptKey(probe.Identity))
+                    RecordPreparationDecision(producer.Id, probe, pending);
+                if (IsUnavailable) return;
+            }
             return;
         }
 
@@ -419,6 +431,7 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
             }
             if (!changed) break;
             ReleaseLeases();
+            if (_identities.Count == 0) return true;
             if (attempt == 1)
             {
                 Unavailable("reuse.inputs_unstable", "Inputs changed repeatedly while waiting. Stop edits, prepare a new run and retry.");
@@ -546,9 +559,22 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
             foreach (var producer in _plan.Profile.Producers.Where(producer => _identities.ContainsKey(producer.Id)))
             {
                 var prepared = _identities[producer.Id];
-                var (probe, _) = await ProbeIdentityAsync(producer, cancellationToken).ConfigureAwait(false);
+                var (probe, pending) = await ProbeIdentityAsync(producer, cancellationToken).ConfigureAwait(false);
                 if (!prepared.HasSameReceiptKey(probe.Identity) || IsUnavailable)
                 {
+                    if (_registrations[producer.Id].RecheckCoverageInputs && !pending && !IsUnavailable
+                        && !IsCancelled && !_options.VerifyReuse
+                        && (probe.Identity is null || probe.Identity.RepositoryNamespace == prepared.RepositoryNamespace))
+                    {
+                        // No authority has been written. Retire only verified, invocation-owned restored bytes.
+                        // Fresh preflight recomputes the launch without claiming the replacement key.
+                        if (_reused.Remove(producer.Id))
+                            await ResetFailedRestoreAsync(producer, GetWriter(producer), cancellationToken).ConfigureAwait(false);
+                        _identities.Remove(producer.Id);
+                        _decisions[producer.Id] = new(producer.Id, EvidenceProducerReuseStatus.Ineligible,
+                            "reuse.inputs_changed", "Coverage inputs changed before execution. Run fresh without publishing a receipt.");
+                        continue;
+                    }
                     var diagnostic = probe.Identity is null
                         ? $"Prepared repository identity could not be rechecked before execution ({probe.Reason})."
                         : "Prepared repository namespace or inputs changed before execution.";
@@ -745,9 +771,10 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
             }
             try
             {
-                // Resource disposal can also rewrite declared files. Recheck disk bytes after all cleanup;
-                // key material was captured after producer completion while its registration was still alive.
-                var identity = await BuildIdentityAsync(producer, cancellationToken).ConfigureAwait(false);
+                // The CLI owns its adapter through publication. Consumer callbacks can already be disposed.
+                var identity = _registrations[producer.Id].RecheckCoverageInputs
+                    ? (await ProbeIdentityAsync(producer, cancellationToken).ConfigureAwait(false)).Result
+                    : await BuildIdentityAsync(producer, cancellationToken).ConfigureAwait(false);
                 if (!preparedIdentity.HasSameReceiptKey(identity.Identity))
                 {
                     _publicationSuppressed.Add(producer.Id);

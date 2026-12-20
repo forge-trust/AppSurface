@@ -42,7 +42,7 @@ internal sealed class EvidenceCoverageProcessRunner : ICoverageRunProcessRunner
         : this(inner, (session ?? throw new ArgumentNullException(nameof(session))).Environment, session) { }
 
     /// <summary>Snapshots channel variables for request-level verification without creating or owning a session.</summary>
-    /// <remarks>The production adapter uses the session constructor; this seam permits deterministic runner tests.</remarks>
+    /// <remarks>Supply an empty map for evaluation-only identity checks. Execution uses the session constructor.</remarks>
     internal EvidenceCoverageProcessRunner(ICoverageRunProcessRunner inner, IReadOnlyDictionary<string, string> environment)
         : this(inner, environment, null) { }
 

@@ -358,8 +358,10 @@ internal static class EvidenceProducerIdentityBuilder
         }
     }
 
-    private static string ResolveContainedPath(string root, string relative)
+    /// <summary>Resolves an existing repository-relative input, refusing links in any segment beneath the root.</summary>
+    internal static string ResolveContainedPath(string root, string relative)
     {
+        if (!IsValidInputRelativePath(relative)) throw new InvalidOperationException("Invalid input path.");
         var current = root;
         var segments = relative.Split('/');
         for (var i = 0; i < segments.Length; i++)
@@ -467,7 +469,8 @@ internal static class EvidenceProducerIdentityBuilder
         return 0x8000 | (int)File.GetUnixFileMode(path);
     }
 
-    private static async Task<string[]> ReadExistingInventoryAsync(string root, CancellationToken token)
+    /// <summary>Lists existing tracked and non-ignored untracked inputs. Apply declaration patterns before evaluation.</summary>
+    internal static async Task<string[]> ReadExistingInventoryAsync(string root, CancellationToken token)
     {
         var listed = await GitAsync(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], token, raw: true).ConfigureAwait(false);
         return listed.Split('\0', StringSplitOptions.RemoveEmptyEntries)
