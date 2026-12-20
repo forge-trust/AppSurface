@@ -54,8 +54,15 @@ public sealed class CoverageRunTestHostWorkflowTests
         {
             Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", host, "dotnet-test.log")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", host, "list-tests.log")));
-            Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", host, "coverage.cobertura.xml")));
+            Assert.False(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", host, "coverage.cobertura.xml")));
+            Assert.Single(Directory.GetFiles(TestPathUtils.PathUnder(projectDirectory, "hosts", host), "coverage.json", SearchOption.AllDirectories));
         }
+
+        // A clean run leaves one Cobertura report per project, as a project without hosts does; the evidence
+        // validator refuses a project directory that holds more.
+        Assert.Equal(
+            [TestPathUtils.PathUnder(projectDirectory, "coverage.cobertura.xml")],
+            Directory.GetFiles(projectDirectory, "coverage.cobertura.xml", SearchOption.AllDirectories));
 
         Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", "_all", "list-tests.log")));
 
@@ -390,6 +397,82 @@ public sealed class CoverageRunTestHostWorkflowTests
         Assert.True(result.Success);
         Assert.DoesNotContain(runner.Commands, command => command.Contains("--list-tests"));
         Assert.Single(runner.Commands, command => command[0] == "test");
+    }
+
+    [Theory]
+    [InlineData(false, "managed")]
+    [InlineData(true, "full")]
+    public async Task RunAsync_KeepsTheHostReportsUnlessTheRunIsCleanAndManaged(bool clean, string retention)
+    {
+        using var fixture = Fixture.Create();
+        using var console = new FakeInMemoryConsole();
+
+        var result = await fixture.Workflow(fixture.Runner()).RunAsync(
+            fixture.Request() with { Clean = clean, ArtifactRetention = retention },
+            console,
+            CancellationToken.None);
+
+        Assert.True(result.Success);
+        var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "coverage.cobertura.xml")));
+        foreach (var host in new[] { "default", "a", "b" })
+        {
+            Assert.True(File.Exists(TestPathUtils.PathUnder(projectDirectory, "hosts", host, "coverage.cobertura.xml")));
+        }
+    }
+
+    [Fact]
+    public void RemoveHostReports_ReportsEachReportItCannotRemoveAndRemovesTheRest()
+    {
+        var reports = new[]
+        {
+            new CoverageHostReport("a", "/out/projects/p/hosts/a/coverage.json", "/out/projects/p/hosts/a/coverage.cobertura.xml"),
+            new CoverageHostReport("b", "/out/projects/p/hosts/b/coverage.json", "/out/projects/p/hosts/b/coverage.cobertura.xml"),
+            new CoverageHostReport("c", "/out/projects/p/hosts/c/coverage.json", "/out/projects/p/hosts/c/coverage.cobertura.xml"),
+        };
+        var deleted = new List<string>();
+
+        var warnings = CoverageRunTestHosts.RemoveHostReports(
+            reports,
+            "tests/P.Tests/P.Tests.csproj",
+            path => path["/out/".Length..],
+            path =>
+            {
+                if (path.Contains("/a/", StringComparison.Ordinal))
+                {
+                    throw new IOException("locked");
+                }
+
+                if (path.Contains("/b/", StringComparison.Ordinal))
+                {
+                    throw new UnauthorizedAccessException("read-only");
+                }
+
+                deleted.Add(path);
+            });
+
+        Assert.Equal(["/out/projects/p/hosts/c/coverage.cobertura.xml"], deleted);
+        Assert.Equal(
+            [
+                "ASCOV147 Test host 'a' of tests/P.Tests/P.Tests.csproj kept its coverage report: IOException: locked. The project report was published; remove projects/p/hosts/a/coverage.cobertura.xml before a consumer that requires one report per project reads this output.",
+                "ASCOV147 Test host 'b' of tests/P.Tests/P.Tests.csproj kept its coverage report: UnauthorizedAccessException: read-only. The project report was published; remove projects/p/hosts/b/coverage.cobertura.xml before a consumer that requires one report per project reads this output.",
+            ],
+            warnings);
+    }
+
+    [Fact]
+    public void RemoveHostReports_ReturnsNoWarningWhenEveryReportIsRemoved()
+    {
+        var deleted = new List<string>();
+
+        var warnings = CoverageRunTestHosts.RemoveHostReports(
+            [new CoverageHostReport("a", "/j", "/r")],
+            "p",
+            path => path,
+            deleted.Add);
+
+        Assert.Empty(warnings);
+        Assert.Equal(["/r"], deleted);
     }
 
     [Fact]

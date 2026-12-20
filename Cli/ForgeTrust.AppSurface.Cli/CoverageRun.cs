@@ -595,6 +595,13 @@ internal sealed record CoverageRunRequest(
     /// <summary>Gets current-invocation duplicate retention; no-clean preservation takes precedence.</summary>
     internal string ArtifactRetention { get; init; } = "managed";
 
+    /// <summary>
+    /// Gets whether verified intermediate Cobertura files may be removed once the report they feed is published: a clean
+    /// run with managed retention. It covers a collector's raw duplicate, the test hosts' reports and the merged staging
+    /// copy; <c>--no-clean</c> or <c>--artifact-retention full</c> keeps them all.
+    /// </summary>
+    internal bool RemovesRedundantArtifacts => Clean && ArtifactRetention == "managed";
+
     /// <summary>Gets the optional file of exclusive solution test project basenames.</summary>
     internal string? ExclusiveTestProjectFilePath { get; init; }
 
@@ -1412,7 +1419,7 @@ internal sealed partial class CoverageRunWorkflow
                 File.Delete(stagedSummaryPath);
             }
 
-            if (request.Clean && request.ArtifactRetention == "managed")
+            if (request.RemovesRedundantArtifacts)
             {
                 await RemoveRedundantMergedCoverageAsync(merge.CoberturaPath, outputDirectory, console.Error, supervisedCancellationToken);
             }
@@ -2720,7 +2727,7 @@ internal sealed partial class CoverageRunWorkflow
             cancellationToken,
             supervisor.Commit,
             deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
-            removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
+            removeRedundantRaw: request.RemovesRedundantArtifacts);
 
     /// <summary>Gets a project's artifact directory, <c>projects/&lt;slug&gt;</c> under the run's output.</summary>
     private static string ProjectOutputDirectory(string outputDirectory, CoverageRunProject project) =>
