@@ -298,6 +298,14 @@ answer that shows how the remaining time can be removed.
 
 If Track 2 misses its criteria, Track 1 ships without it.
 
+**Decision (2026-12-20): the speed criterion is waived, and Track 2 ships with Track 1.** The maintainer waived
+the 50% criterion after the best measurement came in at 36%: one matched full-solution pair, 3,197 s to 2,041 s,
+with 28,948 tests in each arm and no failures (see the matched pair in
+[More hosts, lone projects and the `--parallelism` default](#more-hosts-lone-projects-and-the---parallelism-default-2026-12-16)). The three-pair quiet-machine trial was not run. The merge-equality and partition criteria
+still apply and are unchanged. The waiver covers only the speed figure: further speedups, such as shortening the
+exclusive projects that run one after another (1,571 s of the hosted run), are separate work, not a condition for
+shipping Track 2.
+
 ## Distribution Plan
 
 - Track 1 and Track 2 ship through the coordinated AppSurface NuGet preview, following the
