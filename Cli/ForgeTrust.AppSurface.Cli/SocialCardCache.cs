@@ -13,6 +13,10 @@ namespace ForgeTrust.AppSurface.Cli;
 /// </summary>
 internal sealed class SocialCardCache(string root, CardResources resources, ILogger logger)
 {
+    // A 16-megapixel 8-bit RGBA capture needs about 64 MiB before base64 encoding.
+    // Leave room for encoding overhead and the input manifest.
+    internal const int MaxSnapshotBytes = 96 * 1024 * 1024;
+
     private sealed record Snapshot(string Key, Dictionary<string, string> Inputs, byte[] Png, string Digest);
 
     // Bind the dependency list to the PNG so a damaged but parseable manifest cannot silently
@@ -59,7 +63,8 @@ internal sealed class SocialCardCache(string root, CardResources resources, ILog
         {
             try
             {
-                var snapshot = JsonSerializer.Deserialize<Snapshot>(await File.ReadAllBytesAsync(path, token));
+                var bytes = await ReadSnapshotAsync(path, token);
+                var snapshot = bytes is null ? null : JsonSerializer.Deserialize<Snapshot>(bytes);
                 if (snapshot is { Inputs: not null, Png: not null } && snapshot.Key == key
                     && snapshot.Inputs.ContainsKey(resources.Route(resources.Resolve(job.Source)))
                     && Digest(key, snapshot.Inputs, snapshot.Png) == snapshot.Digest
@@ -94,6 +99,24 @@ internal sealed class SocialCardCache(string root, CardResources resources, ILog
         return png;
     }
 
+    /// <summary>Reads at most the snapshot limit, including when a file grows during the read.</summary>
+    private static async Task<byte[]?> ReadSnapshotAsync(string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+            4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var length = file.Length;
+        if (length > MaxSnapshotBytes)
+        {
+            return null;
+        }
+
+        var bytes = new byte[(int)length];
+        await file.ReadExactlyAsync(bytes, token);
+        // A concurrent writer must not be able to bypass the length check.
+        return await file.ReadAsync(new byte[1], token) == 0 ? bytes : null;
+    }
+
     /// <summary>Publishes a complete cache entry atomically. A write conflict leaves the captured PNG usable.</summary>
     private async Task SaveAsync(string path, string image, Snapshot snapshot, CancellationToken token)
     {
@@ -104,6 +127,11 @@ internal sealed class SocialCardCache(string root, CardResources resources, ILog
             await using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 await JsonSerializer.SerializeAsync(file, snapshot, cancellationToken: token);
+                if (file.Length > MaxSnapshotBytes)
+                {
+                    logger.LogWarning("Social card cache for {Image} exceeds the snapshot limit.", image);
+                    return;
+                }
             }
 
             File.Move(temp, path, overwrite: true);
@@ -119,7 +147,13 @@ internal sealed class SocialCardCache(string root, CardResources resources, ILog
     {
         foreach (var (route, expected) in inputs)
         {
-            if (!route.StartsWith('/') || (await resources.ReadAsync(resources.Resolve(route), token)).Fingerprint != expected)
+            if (!route.StartsWith('/'))
+            {
+                return false;
+            }
+
+            var resource = await resources.ReadAsync(resources.Resolve(route), token);
+            if (resource.NoStore || resource.Fingerprint != expected)
             {
                 return false;
             }

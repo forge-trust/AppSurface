@@ -1418,16 +1418,26 @@ appsurface export --url http://localhost:5100 --public-origin https://example.or
 
 The exporter discovers `og:image`, `og:image:secure_url` and `twitter:image` in page heads, including
 `404.html`. It crawls and validates local images even when they appear only in metadata. Absolute URLs
-under the source app or public origin also resolve locally. External images stay external. Without
+under the source app or public origin also resolve locally, including URLs starting with `//` that
+name either host. External images stay external. Without
 `--public-origin`, local image URLs stay relative and `RWEXPORT-CARD-002` warns that previews may omit them.
 Relative image URLs resolve against the final page URL after redirects. Use public image URLs without
 credentials. Missing-image diagnostics omit the query string and fragment.
 
-Serve each local preview with its correct image type and keep it within 32 MiB. The exporter checks
+Serve each local preview with its correct image type. If the path has an extension, it must match
+the format. For example, use `.png` for a PNG so a static host cannot mistake it for an HTML document.
+The exporter decodes the URL path once when choosing the filename. It reserves each image destination
+to avoid overwriting another asset. Keep image responses within 32 MiB, even for ordinary links
+and seeds that the crawler may visit before discovering a preview. The exporter checks
 PNG raster data and verifies the container structure and presence of image data in JPEG, GIF, WebP,
 AVIF, BMP and ICO files. These checks cannot detect every decoding error. Other binary formats fail validation.
 The raster size limits are 33,554,432 pixels and 65,535 pixels per side. Static PNGs also have a
-65 MiB limit on decoded scanlines.
+65 MiB limit on decoded scanlines. Use a still PNG without animation or compressed text chunks.
+Embedded PNG color profiles must fit within 4 MiB both before and after decompression.
+GIF and WebP frame sizes count toward the cumulative pixel limit. Use a single opaque AV1
+still for AVIF. The exporter verifies the primary item's dimensions, configuration and data
+extent. Sequences, grids, auxiliary images such as alpha planes, and unsupported container
+features fail validation. Convert those images to a still PNG before export.
 
 Use a simple, self-contained SVG for a vector preview. The exporter publishes the original file,
 so it only accepts static shapes, paths, text, groups, gradients and clipping with supported attributes
@@ -1457,7 +1467,7 @@ or set `APPSURFACE_BROWSER`. Point to the browser itself. A launcher that detach
 exits prevents the CLI from managing its lifetime. Without an override, the CLI searches platform install locations and then
 `PATH`. Missing browsers fail with `RWEXPORT-CARD-001`. For a sandboxed browser such as Snap Chromium,
 point `TMPDIR` at a writable directory shared between the CLI and the browser. For an export without generated cards,
-`--skip-social-cards` removes their metadata, leaves hand-written Twitter card settings intact and
+`--skip-social-cards` removes matching image metadata across pages, leaves hand-written Twitter card settings intact and
 continues validating unrelated static images. It never opens a browser or the card cache. The legacy
 [`razorwire export`](../../Web/ForgeTrust.RazorWire.Cli/README.md) rejects card declarations.
 
@@ -1469,11 +1479,17 @@ Design for static capture. The CLI blocks page scripts and CSS animation, waits 
 layout, then captures at device scale 1. It selects light colors, reduced motion, normal contrast and
 no forced colors. Use still images and fixed data. Serve assets and redirects within the crawl origin
 and match the app path's letter case. Ship your own web fonts so the design works on Linux runners.
-Serve linked and imported stylesheets as `text/css`. A fallback HTML response fails capture even
+The renderer enforces the source page's Content Security Policy alongside its own restrictions.
+Avoid client-side navigation and declarative shadow trees. The capture must stay on the audited
+document and the exporter must be able to inspect every embedded image.
+Serve linked and imported stylesheets from the app as `text/css`. Data URL stylesheets are blocked.
+A fallback HTML response fails capture even
 if it returns HTTP 200. Chrome decodes CSS background images. The exporter checks embedded image data, including
 SVG text. Serve nested images separately. Nested data URLs, escaped URLs in SVG styles, internal DTDs
 and XML processing instructions can prevent the audit and fail the export. The renderer checks up to
 65,536 elements, 256 distinct embedded URLs and 48 MiB of serialized embedded URLs per card.
+Each text resource, including SVG, must fit within the 8 MiB text audit limit. Embedded base64
+images may omit padding. Captured raster assets use the same format checks as local previews.
 The CLI limits each capture to 16,777,216 pixels and 16,384 pixels per side to bound memory use.
 `RWEXPORT-CARD-003` identifies invalid declarations, output collisions and capture failures, including a
 missing resource, a response over 32 MiB, a capture exceeding 60 seconds or an invalid PNG.
@@ -1482,7 +1498,9 @@ Check the source route and the resource named by the diagnostic.
 The CLI keeps verified snapshots in `artifacts/social-cards` under the working directory. Reuse depends
 on the crawl origin (including port), app path, source, viewport, browser and renderer version,
 HTML and all fetched dependencies, including imported stylesheets, background images and web fonts.
-The CLI rechecks these against the current app.
+The CLI rechecks these against the current app. A changed source policy invalidates the snapshot.
+A response with `Cache-Control: no-store`, including a redirect or dependency, prevents reuse and
+storage of the capture. Snapshots over 96 MiB are ignored.
 Use a stable `--url` for repeat builds. A new port on a project or DLL launch requires a fresh capture.
 System font fallback, a document too deep to inspect fully, embedded data URLs,
 SVG images containing text or nested images, and other unverifiable inputs

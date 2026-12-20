@@ -15,8 +15,16 @@ namespace ForgeTrust.AppSurface.Cli;
 /// </summary>
 internal sealed record CardResource(int Status, string ContentType, string? Location, byte[] Body)
 {
+    /// <summary>Do not persist a capture if any response in the chain prohibits storage.</summary>
+    internal bool NoStore { get; init; }
+
+    /// <summary>All enforced policies, combined as a CSP policy list. The renderer adds its own restrictions.</summary>
+    internal string? ContentSecurityPolicy { get; init; }
+
     /// <summary>Includes all response attributes passed through to the renderer.</summary>
-    internal string Fingerprint => $"{Status}\n{ContentType}\n{Location}\n{Convert.ToHexString(SHA256.HashData(Body))}";
+    internal string Fingerprint => $"{Status}\n{ContentType}\n{Location}\n{NoStore}\n"
+        + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(ContentSecurityPolicy ?? "")))
+        + "\n" + Convert.ToHexString(SHA256.HashData(Body));
 
     /// <summary>
     /// Chrome's font inventory for the parent document cannot see text or nested images
@@ -54,12 +62,12 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
     private bool IsSvg => ContentType.Split(';')[0].Trim().Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Audits SVG even when the server omitted or mislabelled its media type.</summary>
-    internal void AuditImage(string route)
+    internal void AuditImage(string route, CancellationToken token = default)
     {
         var rasterType = StaticSocialImage.RasterMediaType(Body);
-        if (!IsSvg && rasterType == "image/png" && !StaticSocialImage.Matches(rasterType, Body))
+        if (!IsSvg && rasterType is not null && !StaticSocialImage.Matches(rasterType, Body))
         {
-            // Chrome can display a partial PNG. Require a complete, valid raster first.
+            // Bound decoded dimensions before sending a compressed raster to the browser.
             throw new InvalidOperationException($"Card image failed to decode: {route}.");
         }
 
@@ -67,7 +75,7 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
         {
             MediaTypeHeaderValue.TryParse(ContentType, out var type);
             var encoding = ExportAuthArtifactAuditor.ResolveDeclaredEncoding(type?.CharSet);
-            ExportAuthArtifactAuditor.ValidateTextArtifactBytes(Body, "social card image", route,
+            ExportAuthArtifactAuditor.ValidateBoundedTextArtifactBytes(Body, "social card image", route, token,
                 declaredEncoding: encoding);
 
             // Nested data URLs can carry another unaudited SVG. CSS escapes can conceal the
@@ -89,6 +97,7 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
                 var root = false;
                 while (reader.Read())
                 {
+                    token.ThrowIfCancellationRequested();
                     if (reader.NodeType == XmlNodeType.ProcessingInstruction)
                     {
                         throw new XmlException("SVG processing instructions cannot be audited.");
@@ -192,7 +201,7 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
 
         try
         {
-            var bytes = base64 ? Convert.FromBase64String(Encoding.ASCII.GetString(encoded, 0, length)) : encoded[..length];
+            var bytes = base64 ? DecodeBase64(encoded.AsSpan(0, length)) : encoded[..length];
             if (bytes.Length > maxBytes)
             {
                 throw new InvalidOperationException("Embedded card image exceeds 32 MiB.");
@@ -212,6 +221,28 @@ internal sealed record CardResource(int Status, string ContentType, string? Loca
             >= (byte)'A' and <= (byte)'F' => value - 'A' + 10,
             _ => -1
         };
+    }
+
+    // Browser data URLs allow ASCII whitespace and omitted padding. Preserve malformed
+    // partial padding so that the standard decoder rejects it.
+    private static byte[] DecodeBase64(Span<byte> data)
+    {
+        var count = 0;
+        foreach (var value in data)
+        {
+            if (value is not (9 or 10 or 12 or 13 or 32))
+            {
+                data[count++] = value;
+            }
+        }
+
+        var text = Encoding.ASCII.GetString(data[..count]);
+        if (count % 4 is 2 or 3 && !text.EndsWith('='))
+        {
+            text += count % 4 == 2 ? "==" : "=";
+        }
+
+        return Convert.FromBase64String(text);
     }
 }
 
@@ -255,11 +286,12 @@ internal sealed class CardResources(Uri app, HttpClient client)
         request.Headers.Add(RazorWireStaticExportRequest.HeaderName, RazorWireStaticExportRequest.HeaderValue);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         var status = (int)response.StatusCode;
+        var noStore = response.Headers.CacheControl?.NoStore == true;
         if (status is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
         {
             var target = new Uri(url, location);
             Route(target);
-            return new(status, "", target.AbsoluteUri, []);
+            return new(status, "", target.AbsoluteUri, []) { NoStore = noStore };
         }
 
         if (!response.IsSuccessStatusCode)
@@ -276,10 +308,16 @@ internal sealed class CardResources(Uri app, HttpClient client)
 
         if (ExportAuthArtifactAuditor.IsTextArtifact(type?.MediaType, url.AbsolutePath))
         {
-            ExportAuthArtifactAuditor.ValidateTextArtifactBytes(body.Bytes, "social card", url.AbsolutePath,
+            ExportAuthArtifactAuditor.ValidateBoundedTextArtifactBytes(body.Bytes, "social card", url.AbsolutePath, token,
                 declaredEncoding: ExportAuthArtifactAuditor.ResolveDeclaredEncoding(type?.CharSet));
         }
 
-        return new(status, type?.ToString() ?? "application/octet-stream", null, body.Bytes);
+        return new(status, type?.ToString() ?? "application/octet-stream", null, body.Bytes)
+        {
+            NoStore = noStore,
+            ContentSecurityPolicy = response.Headers.TryGetValues("Content-Security-Policy", out var policies)
+                ? string.Join(", ", policies)
+                : null
+        };
     }
 }

@@ -112,6 +112,10 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     // Install the override as soon as the root exists, before style resolution. The observer runs at
     // the parser's microtask checkpoint. CSP disables author scripts, including inline event handlers.
     private const string Freeze = """
+        document.addEventListener('securitypolicyviolation', event => {
+          if (event.effectiveDirective.startsWith('style-src') && event.blockedURI === 'data')
+            window.__appSurfaceCardCheckpoint('blocked-style');
+        });
         const observer = new MutationObserver(() => {
           if (!document.documentElement) return;
           observer.disconnect();
@@ -257,7 +261,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     private readonly SemaphoreSlim _decoderGate = new(1);
     private readonly HashSet<string> _decodedImages = new(StringComparer.Ordinal);
     private bool _cacheable = true;
-    private readonly TaskCompletionSource _loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<(string Frame, string Loader)> _loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Disposes the context independently of the caller's deadline even if navigation fails.</summary>
@@ -276,6 +280,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                 new { targetId = target.GetProperty("targetId"), flatten = true }, null, token);
             _session = attached.GetProperty("sessionId").GetString();
             await SendAsync("Page.enable", new { }, token);
+            await SendAsync("Page.setLifecycleEventsEnabled", new { enabled = true }, token);
             await SendAsync("Runtime.enable", new { }, token);
             await SendAsync("Runtime.addBinding", new { name = "__appSurfaceCardCheckpoint" }, token);
             await SendAsync("Network.enable", new { }, token);
@@ -338,7 +343,13 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             throw new InvalidOperationException($"Card navigation failed: {error}");
         }
 
-        await _loaded.Task.WaitAsync(token);
+        // Events can arrive before the command response. Check both identities once both
+        // sides have completed, without blocking the event loop that fulfills HTTP requests.
+        if (await _loaded.Task.WaitAsync(token) != DocumentId(navigation))
+        {
+            throw new InvalidOperationException("Card navigation loaded a different document.");
+        }
+
         var ready = await SendAsync("Runtime.evaluate", new { expression = Ready, awaitPromise = true, returnByValue = true }, token);
         if (ready.TryGetProperty("exceptionDetails", out _) || !ready.GetProperty("result").GetProperty("value").GetBoolean())
         {
@@ -365,6 +376,22 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     /// <summary>Audits data images that bypass Fetch, including URLs resolved from CSS.</summary>
     private async Task AuditEmbeddedImagesAsync(CancellationToken token)
     {
+        // The flattened snapshot also includes closed declarative roots, which are invisible
+        // to page JavaScript. Only browser-owned shadow trees may bypass the DOM walk.
+        var snapshot = await SendAsync("DOMSnapshot.captureSnapshot", new { computedStyles = Array.Empty<string>() }, token);
+        var nodes = snapshot.GetProperty("documents")[0].GetProperty("nodes");
+        if (nodes.TryGetProperty("shadowRootType", out var roots))
+        {
+            var strings = snapshot.GetProperty("strings");
+            foreach (var value in roots.GetProperty("value").EnumerateArray())
+            {
+                if (strings[value.GetInt32()].GetString() is "open" or "closed")
+                {
+                    throw new InvalidOperationException("Social cards cannot audit images in author shadow trees.");
+                }
+            }
+        }
+
         var result = await SendAsync("Runtime.evaluate", new { expression = EmbeddedImages, returnByValue = true }, token);
         if (result.TryGetProperty("exceptionDetails", out _) ||
             !result.GetProperty("result").TryGetProperty("value", out var urls) || urls.ValueKind != JsonValueKind.Array)
@@ -376,7 +403,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         {
             _cacheable = false;
             var resource = CardResource.FromDataImage(url.GetString()!);
-            resource.AuditImage("embedded image");
+            resource.AuditImage("embedded image", token);
             await DecodeImageAsync(resource, "embedded image", token);
         }
     }
@@ -475,10 +502,14 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
         }
     }
 
+    private static (string Frame, string Loader) DocumentId(JsonElement data)
+        => (data.GetProperty("frameId").GetString()!, data.GetProperty("loaderId").GetString()!);
+
     /// <summary>Handles paused requests concurrently with navigation. Any failure aborts the entire capture.</summary>
     private async Task HandleEventsAsync(Dictionary<string, string> inputs, CancellationToken stop, CancellationToken deadline)
     {
         var pending = new HashSet<string>(StringComparer.Ordinal);
+        (string Frame, string Loader)? document = null;
         var ready = false;
         await foreach (var message in browser.Events.ReadAllAsync(stop))
         {
@@ -496,10 +527,19 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                     stop.ThrowIfCancellationRequested();
                     await FulfillAsync(data, inputs, deadline);
                     break;
-                case "Page.loadEventFired":
-                    _loaded.TrySetResult();
+                case "Page.lifecycleEvent" when data.GetProperty("name").GetString() == "load":
+                    // Ignore the initial about:blank document. Redirects keep the same loader.
+                    if (document is { } current && DocumentId(data) == current)
+                    {
+                        _loaded.TrySetResult(current);
+                    }
                     break;
                 case "Runtime.bindingCalled" when data.GetProperty("name").GetString() == "__appSurfaceCardCheckpoint":
+                    if (data.GetProperty("payload").GetString() == "blocked-style")
+                    {
+                        throw new InvalidOperationException("Embedded data stylesheets cannot be audited. Serve CSS from the app.");
+                    }
+
                     if (data.GetProperty("payload").GetString() == "captured")
                     {
                         return;
@@ -508,7 +548,18 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                     ready = true;
                     break;
                 case "Network.requestWillBeSent":
-                    if (data.TryGetProperty("type", out var type) && type.GetString() is "Font" or "Image" or "Stylesheet")
+                    var kind = data.TryGetProperty("type", out var type) ? type.GetString() : null;
+                    if (kind == "Document")
+                    {
+                        var requested = DocumentId(data);
+                        if (document is not null && document != requested)
+                        {
+                            throw new InvalidOperationException("Card navigation changed during capture.");
+                        }
+
+                        document = requested;
+                    }
+                    else if (kind is "Font" or "Image" or "Stylesheet")
                     {
                         if (_settled.Task.IsCompleted)
                         {
@@ -561,11 +612,11 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             || url.AbsolutePath.EndsWith(".svg", StringComparison.OrdinalIgnoreCase);
         if (resource.Location is null && image)
         {
-            resource.AuditImage(url.AbsolutePath);
+            resource.AuditImage(url.AbsolutePath, token);
             await DecodeImageAsync(resource, url.AbsolutePath, token);
         }
 
-        if (resource.Location is null && !resource.HasPortableImageContent(image))
+        if (resource.NoStore || (resource.Location is null && !resource.HasPortableImageContent(image)))
         {
             _cacheable = false;
         }
@@ -587,7 +638,12 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
                 throw new InvalidOperationException("The social card source must return HTML.");
             }
 
-            headers["Content-Security-Policy"] = "script-src 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; worker-src 'none'; form-action 'none'";
+            // A comma-separated list enforces each policy independently. In particular an
+            // application policy cannot enable scripts or unaudited data: stylesheets.
+            const string restrictions = "script-src 'none'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; connect-src 'none'; worker-src 'none'; form-action 'none'";
+            headers["Content-Security-Policy"] = resource.ContentSecurityPolicy is { Length: > 0 } policy
+                ? policy + ", " + restrictions
+                : restrictions;
         }
 
         await SendAsync("Fetch.fulfillRequest", new

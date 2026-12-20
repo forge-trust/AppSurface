@@ -633,6 +633,9 @@ public sealed class SocialCardRendererTests : IDisposable
     [InlineData("data:,a%20b%2Fc%ZZ#fragment", "text/plain", "a b/c%ZZ")]
     [InlineData("DATA:;charset=utf-8,hello", "text/plain;charset=utf-8", "hello")]
     [InlineData("data:text/plain;base64,SGVsbG8%3D", "text/plain", "Hello")]
+    [InlineData("data:text/plain;base64,SGVsbG8", "text/plain", "Hello")]
+    [InlineData("data:text/plain;base64,d%0C%20A", "text/plain", "t")]
+    [InlineData("data:text/plain;base64,dA==", "text/plain", "t")]
     public void DecodesDataUrlsWithoutFetching(string url, string type, string expected)
     {
         var image = CardResource.FromDataImage(url);
@@ -644,6 +647,8 @@ public sealed class SocialCardRendererTests : IDisposable
     [InlineData("https://example.test/image.png")]
     [InlineData("data:image/png")]
     [InlineData("data:image/png;base64,%%%")]
+    [InlineData("data:image/png;base64,dA=")]
+    [InlineData("data:image/png;base64,d")]
     public void RejectsMalformedDataUrls(string url)
     {
         Assert.Throws<InvalidOperationException>(() => CardResource.FromDataImage(url));
@@ -710,11 +715,90 @@ public sealed class SocialCardRendererTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => internalDtd.AuditImage("image"));
     }
 
+    [ChromeFact]
+    public async Task RejectsShadowContentAndUnauditedStylesheets()
+    {
+        var site = new Site();
+        await using var renderer = Create(site);
+        foreach (var mode in new[] { "open", "closed" })
+        {
+            site.Html($"<div><template shadowrootmode='{mode}'><img src='data:image/png;base64,{Pixel}'></template></div>");
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+            Assert.Contains("shadow", error.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        const string css = "data:text/css,body%7Bbackground%3Ared%7D";
+        foreach (var markup in new[] { $"<link rel=stylesheet href='{css}'>", $"<style>@import '{css}';</style>" })
+        {
+            site.Html(markup);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        }
+
+        Assert.False(Directory.Exists(Cache));
+    }
+
+    [ChromeFact]
+    public async Task SourcePolicyStillAppliesWhenOnlyResponseHeadersChange()
+    {
+        var site = new Site();
+        site.Html("<style>body{background:green}</style>");
+        await using var renderer = Create(site);
+        var green = await renderer.RenderAsync(Card, default);
+        Assert.Single(Directory.GetFiles(Cache));
+        site.Configure = (_, response) => response.Headers.TryAddWithoutValidation(
+            "Content-Security-Policy", new[] { "img-src 'self'", "style-src 'none'" });
+        var restricted = await renderer.RenderAsync(Card, default);
+        Assert.NotEqual(green, restricted);
+        site.Configure = null;
+        Assert.Equal(green, await renderer.RenderAsync(Card, default));
+    }
+
+    [ChromeFact]
+    public async Task NoStoreAppliesToRedirectsAssetsAndCacheRevalidation()
+    {
+        var site = new Site();
+        site.Redirect("/mount/source");
+        site.Text("source", "text/html", "<link rel=stylesheet href='base.css'>");
+        site.Text("base.css", "text/css", "body{background:green}");
+        await using var renderer = Create(site);
+        foreach (var path in new[] { "card", "source", "base.css" })
+        {
+            site.Configure = (key, response) =>
+            {
+                if (key == path)
+                {
+                    response.Headers.CacheControl = new() { NoStore = true };
+                }
+            };
+            Assert.True(ExportCardPng.IsValid(await renderer.RenderAsync(Card, default), 1200, 630));
+            Assert.False(Directory.Exists(Cache));
+        }
+
+        site.Configure = null;
+        await renderer.RenderAsync(Card, default);
+        Assert.Single(Directory.GetFiles(Cache));
+        site.Requests.Clear();
+        site.Configure = (_, response) => response.Headers.CacheControl = new() { NoStore = true };
+        await renderer.RenderAsync(Card, default);
+        Assert.Equal(2, site.Requests.Count(r => r == "card"));
+    }
+
+    [Fact]
+    public void BoundsRasterDimensionsBeforeBrowserDecode()
+    {
+        var gif = Convert.FromBase64String("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+        var image = new CardResource(200, "image/gif", null, gif);
+        image.AuditImage("/small.gif");
+        gif[6] = gif[7] = gif[8] = gif[9] = 255;
+        Assert.Throws<InvalidOperationException>(() => image.AuditImage("/large.gif"));
+    }
+
     private sealed class Site(string app = App) : HttpMessageHandler
     {
         private readonly Dictionary<string, Func<HttpResponseMessage>> _routes = [];
         internal List<string> Requests { get; } = [];
         internal Func<Task>? OnRequest { get; set; }
+        internal Action<string, HttpResponseMessage>? Configure { get; set; }
         internal void Remove(string path) => _routes.Remove(path);
         internal void Html(string body) => Text("card", "text/html", "<!doctype html>" + body);
         internal void Bytes(string path, byte[] body, string? contentType = null)
@@ -748,7 +832,9 @@ public sealed class SocialCardRendererTests : IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            return _routes.TryGetValue(key, out var create) ? create() : new HttpResponseMessage(HttpStatusCode.NotFound);
+            var response = _routes.TryGetValue(key, out var create) ? create() : new HttpResponseMessage(HttpStatusCode.NotFound);
+            Configure?.Invoke(key, response);
+            return response;
         }
     }
 

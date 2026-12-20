@@ -156,7 +156,9 @@ public sealed class CardBrowserTests
     [InlineData(false, "Card navigation failed")]
     [InlineData(true, "Card asset failed to load")]
     [InlineData(null, "Context already closed")]
-    public async Task Failed_context_cleanup_preserves_the_original_capture_error(bool? assetFailure, string expected)
+    [InlineData(null, "different document", "wrong-loader")]
+    [InlineData(null, "navigation changed", "second-navigation")]
+    public async Task Failed_context_cleanup_preserves_the_original_capture_error(bool? assetFailure, string expected, string? navigation = null)
     {
         var socket = new FakeWebSocket();
         await using var browser = new CardBrowser(socket);
@@ -187,6 +189,8 @@ public sealed class CardBrowserTests
                 "Target.createTarget" => new { targetId = "target" },
                 "Target.attachToTarget" => new { sessionId = "session" },
                 "Page.navigate" when assetFailure == false => new { errorText = "navigation refused" },
+                "Page.navigate" => new { frameId = "main", loaderId = navigation == "wrong-loader" ? "other" : "requested" },
+                "DOMSnapshot.captureSnapshot" => new { documents = new[] { new { nodes = new { } } } },
                 "Runtime.evaluate" when command.GetProperty("params").TryGetProperty("awaitPromise", out _) => new { result = new { value = true } },
                 "Runtime.evaluate" when expression.Contains("Array.from(urls)", StringComparison.Ordinal)
                     => new { result = new { value = Array.Empty<string>() } },
@@ -207,7 +211,29 @@ public sealed class CardBrowserTests
             }
             else if (method == "Page.navigate" && assetFailure is null)
             {
-                await socket.EmitAsync(new { sessionId = "session", method = "Page.loadEventFired" });
+                async Task Request(string loaderId) => await socket.EmitAsync(new
+                {
+                    sessionId = "session",
+                    method = "Network.requestWillBeSent",
+                    @params = new { type = "Document", frameId = "main", loaderId }
+                });
+                async Task Load(string loaderId) => await socket.EmitAsync(new
+                {
+                    sessionId = "session",
+                    method = "Page.lifecycleEvent",
+                    @params = new { name = "load", frameId = "main", loaderId }
+                });
+                await Load("about-blank");
+                await Request("requested");
+                await Load("about-blank");
+                if (navigation == "second-navigation")
+                {
+                    await Request("replacement");
+                }
+                else
+                {
+                    await Load("requested");
+                }
             }
             else if (expression.Contains("__appSurfaceCardCheckpoint", StringComparison.Ordinal) && assetFailure is null)
             {
@@ -227,7 +253,184 @@ public sealed class CardBrowserTests
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => render);
         Assert.Contains(expected, error.Message);
-        Assert.Equal(assetFailure is null, screenshotTaken);
+        Assert.Equal(assetFailure is null && navigation is null, screenshotTaken);
+    }
+
+    [Theory]
+    [InlineData("blocked-style", "Embedded data stylesheets")]
+    [InlineData("ready-false", "Card readiness failed")]
+    [InlineData("ready-exception", "Card readiness failed")]
+    [InlineData("shadow-open", "author shadow trees")]
+    [InlineData("shadow-closed", "author shadow trees")]
+    [InlineData("audit-exception", "Could not audit embedded card images")]
+    [InlineData("audit-missing", "Could not audit embedded card images")]
+    [InlineData("audit-not-array", "Could not audit embedded card images")]
+    [InlineData("decode-false", "Card image failed to decode: embedded image")]
+    [InlineData("decode-exception", "Card image failed to decode: embedded image")]
+    [InlineData("decode-missing", "Card image failed to decode: embedded image")]
+    [InlineData("late-Font", "asset started loading after layout settled")]
+    [InlineData("late-Image", "asset started loading after layout settled")]
+    [InlineData("late-Stylesheet", "asset started loading after layout settled")]
+    public async Task Capture_rejects_unverifiable_readiness_images_and_late_assets(string scenario, string expected)
+    {
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => RunCaptureScriptAsync(scenario));
+        Assert.Contains(expected, error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("plain", true, 0, 0)]
+    [InlineData("shadow-user-agent", true, 0, 0)]
+    [InlineData("embedded-valid", false, 1, 0)]
+    [InlineData("same-input", true, 0, 2)]
+    [InlineData("changed-input", false, 0, 2)]
+    public async Task Capture_accepts_audited_inputs_and_tracks_cacheability(
+        string scenario, bool cacheable, int decoderCalls, int resourceRequests)
+    {
+        var result = await RunCaptureScriptAsync(scenario);
+
+        Assert.Equal(new byte[] { 1, 2, 3 }, result.Png);
+        Assert.Equal(cacheable, result.Cacheable);
+        Assert.Equal(decoderCalls, result.DecoderCalls);
+        Assert.Equal(resourceRequests, result.ResourceRequests);
+    }
+
+    private const string Pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    // Replies and events share the same socket so their order matches the CDP stream.
+    private static async Task<(byte[] Png, bool Cacheable, int DecoderCalls, int ResourceRequests)> RunCaptureScriptAsync(string scenario)
+    {
+        var socket = new FakeWebSocket();
+        await using var browser = new CardBrowser(socket);
+        var handler = new ScriptedCardHandler(scenario == "changed-input");
+        using var client = new HttpClient(handler);
+        var resources = new CardResources(new Uri("https://app.test"), client);
+        var capture = new CardCapture(browser, resources, new ExportCardJob("/card", "/og.png", 1200, 630), NullLogger.Instance);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var render = capture.RunAsync([], timeout.Token);
+        var decoderCalls = 0;
+
+        Task Event(string method, object data) => socket.EmitAsync(new { sessionId = "session", method, @params = data });
+        Task Checkpoint(string payload) => Event("Runtime.bindingCalled", new { name = "__appSurfaceCardCheckpoint", payload });
+
+        while (true)
+        {
+            var command = await socket.ReadSentAsync();
+            var id = command.GetProperty("id").GetInt64();
+            var method = command.GetProperty("method").GetString();
+            var parameters = command.GetProperty("params");
+            var session = command.TryGetProperty("sessionId", out var sessionId) ? sessionId.GetString() : null;
+            var expression = method == "Runtime.evaluate" ? parameters.GetProperty("expression").GetString()! : "";
+            var isReady = method == "Runtime.evaluate" && session == "session" && parameters.TryGetProperty("awaitPromise", out _);
+            var isDecoder = method == "Runtime.evaluate" && session == "decoder";
+            if (isDecoder)
+            {
+                decoderCalls++;
+            }
+
+            object result = method switch
+            {
+                "Target.createBrowserContext" => new { browserContextId = "ctx" },
+                "Target.createTarget" => new { targetId = parameters.TryGetProperty("background", out _) ? "decoder-target" : "page-target" },
+                "Target.attachToTarget" => new { sessionId = parameters.GetProperty("targetId").GetString() == "decoder-target" ? "decoder" : "session" },
+                "Page.navigate" => new { frameId = "main", loaderId = "requested" },
+                "DOMSnapshot.captureSnapshot" when scenario.StartsWith("shadow-", StringComparison.Ordinal)
+                    => new { documents = new[] { new { nodes = new { shadowRootType = new { value = new[] { 0 } } } } }, strings = new[] { scenario[7..] } },
+                "DOMSnapshot.captureSnapshot" => new { documents = new[] { new { nodes = new { } } } },
+                "DOM.getDocument" => new { root = new { nodeId = 1, childNodeCount = 0 } },
+                "Runtime.evaluate" when isReady && scenario == "ready-exception" => new { exceptionDetails = new { text = "decode failed" } },
+                "Runtime.evaluate" when isReady => new { result = new { value = scenario != "ready-false" } },
+                "Runtime.evaluate" when isDecoder && scenario == "decode-exception" => new { exceptionDetails = new { text = "decode failed" } },
+                "Runtime.evaluate" when isDecoder && scenario == "decode-missing" => new { result = new { type = "undefined" } },
+                "Runtime.evaluate" when isDecoder => new { result = new { value = scenario != "decode-false" } },
+                "Runtime.evaluate" when expression.Contains("Array.from(urls)", StringComparison.Ordinal) => scenario switch
+                {
+                    "audit-exception" => new { exceptionDetails = new { text = "audit failed" } },
+                    "audit-missing" => new { result = new { type = "undefined" } },
+                    "audit-not-array" => new { result = new { value = "invalid" } },
+                    "embedded-valid" => new { result = new { value = new[] { $"data:image/png;base64,{Pixel}", $"data:image/png;base64,{Pixel}#fragment" } } },
+                    "decode-false" or "decode-exception" or "decode-missing" => new { result = new { value = new[] { $"data:image/png;base64,{Pixel}" } } },
+                    _ => new { result = new { value = Array.Empty<string>() } }
+                },
+                "Runtime.evaluate" when expression.Contains("const portable = rules", StringComparison.Ordinal)
+                    => new { result = new { value = true } },
+                "Page.captureScreenshot" => new { data = Convert.ToBase64String(new byte[] { 1, 2, 3 }) },
+                _ => new { }
+            };
+            await socket.RespondAsync(id, result);
+
+            if (method == "Target.disposeBrowserContext")
+            {
+                break;
+            }
+
+            if (method == "Page.navigate")
+            {
+                if (scenario == "blocked-style")
+                {
+                    await Checkpoint("blocked-style");
+                    continue;
+                }
+
+                // Events from other sessions and unrelated requests must be ignored.
+                await socket.EmitAsync(new { method = "Page.loadEventFired" });
+                await socket.EmitAsync(new { sessionId = "other", method = "Runtime.bindingCalled" });
+                await Event("Network.requestWillBeSent", new { requestId = "untyped" });
+                await Event("Network.requestWillBeSent", new { type = "Script", requestId = "script" });
+                await Event("Network.requestWillBeSent", new { type = "Document", frameId = "main", loaderId = "requested" });
+                foreach (var type in new[] { "Font", "Image", "Stylesheet" })
+                {
+                    await Event("Network.requestWillBeSent", new { type, requestId = type });
+                    if (type != "Image")
+                    {
+                        await Event("Network.loadingFinished", new { requestId = type });
+                    }
+                }
+
+                if (scenario is "same-input" or "changed-input")
+                {
+                    foreach (var requestId in new[] { "first", "second" })
+                    {
+                        await Event("Fetch.requestPaused", new { requestId, resourceType = "Stylesheet", request = new { url = "https://app.test/asset.css" } });
+                    }
+                }
+
+                await Event("Page.lifecycleEvent", new { name = "load", frameId = "main", loaderId = "requested" });
+            }
+            else if (isReady && scenario is not ("ready-false" or "ready-exception"))
+            {
+                await Checkpoint("ready");
+                // Layout settles only after the outstanding image finishes.
+                await Event("Network.loadingFinished", new { requestId = "Image" });
+                if (scenario.StartsWith("late-", StringComparison.Ordinal))
+                {
+                    await Event("Network.requestWillBeSent", new { type = scenario[5..], requestId = "late" });
+                }
+            }
+            else if (method == "Runtime.evaluate" && expression == "window.__appSurfaceCardCheckpoint('captured')")
+            {
+                await Checkpoint("captured");
+            }
+        }
+
+        var resultCapture = await render;
+        return (resultCapture.Png, resultCapture.Cacheable, decoderCalls, handler.Requests);
+    }
+
+    private sealed class ScriptedCardHandler(bool changeContent) : HttpMessageHandler
+    {
+        internal int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("/asset.css", request.RequestUri!.AbsolutePath);
+            Requests++;
+            var css = changeContent && Requests > 1 ? "body { color: blue }" : "body { color: red }";
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(css, Encoding.UTF8, "text/css")
+            });
+        }
     }
 
     [Fact]
