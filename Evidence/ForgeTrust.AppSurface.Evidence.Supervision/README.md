@@ -5,7 +5,8 @@ EvidenceHost. It owns Linux process supervision, authenticated worker control, a
 It is not a separately supported or packable API and it does not load Coverage or Aspire.
 
 The checkpoint-one baseline runs the empty Observation worker for N01–N03. The protected worker accepts only the
-empty Observation plan and produces an informational receipt. Full #779 qualification also requires N04–N16. Consult the in-tree
+empty Observation plan and produces an informational receipt. The [worker acceptance matrix](#worker-acceptance-matrix)
+maps N01–N16 to the current regressions and outstanding checks. Consult the in-tree
 [native procedure reference](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) and
 [qualification executable guide](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/README.md)
 for current workflow requirements. The previous implementation diary and its recorded results remain in
@@ -161,5 +162,61 @@ replays the same workload to measure the supervisor and worker. Both projects ar
 
 Portable Supervision tests exercise data parsing, exact receipt shapes, planner checks, lifecycle ordering and
 cleanup guards. They do not establish Linux peer authentication, process containment, root custody, or native
-checkpoint acceptance. Use the linked migration plan and acceptance map for those requirements and recorded
-results.
+checkpoint acceptance.
+
+## Worker acceptance matrix
+
+Use this matrix to identify the regression to run and the protected evidence to
+inspect for the empty Observation worker in [#779](https://github.com/forge-trust/AppSurface/issues/779).
+The [Linux qualification job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/observation-worker.yml)
+runs **N01–N03 only**. For a particular revision, check the [source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
+from that run. **N04–N16 still require protected Linux qualification.**
+
+### What the worker can claim
+
+The root supervisor owns the request, the original deadlines, the worker identity
+and the output directory. A changed path, a replacement process or a receipt
+supplied by the subject cannot take over any of these roles. The [plan checks](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceEmptyObservationPlanTests.cs)
+reject extra producers and solution dispatch. The [file checks](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceEmptyObservationFilesTests.cs)
+reject a changed claim even when its manifest has been rehashed.
+
+A successful run produces informational evidence. It cannot authorize a release
+or attest to a sandbox. Trusted execution requires a separate review of the
+registered base-owned verifier and its envelope under the [EvidenceHost contract](../../docs/designs/appsurface-evidencehost-contract-first.md).
+
+### Protected baseline
+
+| Case | Regression to run | What to check in the protected run |
+| --- | --- | --- |
+| N01 · Empty plan | [Verify the plan, manifest and summary](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceEmptyObservationFilesTests.cs) | The authenticated nonroot worker exits successfully. The supervisor joins output, verifies the files under root custody and reports informational evidence. |
+| N02 · Nonroot supervisor | [Reject an unprivileged entry](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceProcessEntryPointTests.cs) | The supervisor returns exit 1 and `ASEVD402` before protected I/O, with empty stdout and no request path in the diagnostic. |
+| N03 · Wrong initial broker | [Reject an unprivileged socket peer](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerNativeHandshakeTests.cs) | The worker rejects the peer before READY. The independently observed connection carries zero request and response bytes. Both process groups drain. |
+
+### Protected cases still outstanding
+
+Each regression below exercises part of the required behavior. Some use copied
+process data or controlled tasks. The [artifact tests](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs)
+use real files on Linux x64. None of those tests establishes what a privileged
+supervisor observed on a particular run.
+
+| Case | Regression to run | What the protected procedure still needs to show |
+| --- | --- | --- |
+| N04 · Broker replacement | [Recheck buffered frames and each control write](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerHandshakeFramingTests.cs) | After READY, a different live broker receives no request bytes. The worker rejects it with `ASEVD402`. |
+| N05 · Occupied slot | [Reject an existing directory](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | Allocation fails without adopting the occupied slot or modifying its contents. |
+| N06 · Symlink at the slot | [Preserve the link and target](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The worker rejects the collision without following the link or writing through it. |
+| N07 · Parent substitution | [Replace the selected parent](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | A different directory at the same name cannot receive an allocation. Recheck both parent identities and contents after shutdown. |
+| N08 · Cancellation before allocation | [Cancel before the allocator runs](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The original cancellation stops work before slot creation. Verify the empty parent and account cleanup. |
+| N09 · Cancellation before activation | [Cancel after allocation](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The worker joins the callback and closes the original handles. Verify the same empty slot before and after the join, with no published result. |
+| N10 · Pending start | [Join a late reply](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/SupervisionPendingStartTests.cs) and [check recovery](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitRecoveryTests.cs) | A delayed systemd reply cannot publish a running worker after cancellation. Both stop attempts must join on the selected unit. |
+| N11 · Stalled callback | [Block before or after the first await](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerExecutionPortableTests.cs) | The original grace expires, the stalled process terminates and the supervisor accounts for output and cleanup. |
+| N12 · Surviving descendant | [Check the process group](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitTests.cs) and [join output](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerResourceCloseTests.cs) | Leader exit alone cannot settle the run. The original pipes close and a fresh sample confirms the stopped unit and empty group. |
+| N13 · Owner killed | [Reject a dead owner](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxProcessIdentityTests.cs) and [detect PID reuse](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitRecoveryTests.cs) | Killing the owner stops its dependent worker. Observe the original identities and final group state. |
+| N14 · Owner suspended | [Check the runtime and stop reserve](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxOwnerActivationDeadlineTests.cs) | Suspending the owner cannot renew its deadline. Observe systemd enforcing the original timeout and terminating dependent work. |
+| N15 · Owner lost during start | [Reject a changed marker](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxOwnerActivationTests.cs) and [reject a second start](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerResourceCloseTests.cs) | After owner death with startup pending, the consumed guard remains in place and a second activation fails. |
+| N16 · Work accepted before STOP | [Drain work and controls](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/SupervisionControlSequenceTests.cs) and [handle a failed close](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxEmptyObservationControlServerFailureTests.cs) | An authenticated request overlaps STOP and WAIT. WAIT can succeed only after STOP joins pending starts, accepted work and output. All handlers must drain before final custody. |
+
+Run the [Supervision tests](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/ForgeTrust.AppSurface.Evidence.Supervision.Tests.csproj)
+from the repository root with `dotnet test Evidence/ForgeTrust.AppSurface.Evidence.Supervision.Tests --configuration Release`.
+Check skips when comparing hosts. N16 exercises the control sequence directly.
+The [ordinary protocol](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceControlProtocolTests.cs)
+continues to reject the private accepted-work operation.

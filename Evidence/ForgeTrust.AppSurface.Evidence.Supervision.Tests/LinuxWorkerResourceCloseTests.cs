@@ -1,3 +1,5 @@
+using ForgeTrust.AppSurface.Evidence.Contracts;
+
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
 /// <summary>Checks worker resource closure through the original lifetime join and retained resources.</summary>
@@ -141,15 +143,12 @@ public sealed class LinuxWorkerResourceCloseTests
     {
         var pending = new SupervisionPendingStart(LinuxUnitName.Create(LinuxUnitRole.Worker, Guid.NewGuid()));
         var originalStart = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var start = pending.StartAsync(_ => originalStart.Task, default);
+        var starts = 0;
+        var stops = 0;
+        var start = pending.StartAsync(Start, default);
         var (deadline, teardownStarted) = LinuxWorkerProcess.OpenContainmentDeadline(() => throw new IOException("owner failed"));
         using var cleanup = deadline;
-        var stops = 0;
-        var stop = pending.StopAsync(_ =>
-        {
-            stops++;
-            return Task.CompletedTask;
-        }, cleanup.Token);
+        var stop = pending.StopAsync(Stop, cleanup.Token);
 
         try
         {
@@ -158,6 +157,7 @@ public sealed class LinuxWorkerResourceCloseTests
             Assert.True(pending.Snapshot.Closed);
             Assert.False(stop.IsCompleted);
             Assert.Equal(0, stops);
+            AssertReplayRejected();
         }
         finally
         {
@@ -167,10 +167,36 @@ public sealed class LinuxWorkerResourceCloseTests
             Assert.Equal(cleanup.Token, cancelled.CancellationToken);
         }
 
+        var joined = pending.Snapshot;
+        Assert.True(joined.ReservedStartAndStopJoined);
+        Assert.False(joined.IsSettled);
+        Assert.Equal(SupervisionPendingStartFailure.StopCancelled, joined.FirstFailure);
+        AssertReplayRejected();
+        Assert.Same(stop, pending.StopAsync(Stop, default));
+        Assert.Equal(1, starts);
         Assert.Equal(0, stops);
-        Assert.True(pending.Snapshot.ReservedStartAndStopJoined);
-        Assert.False(pending.Snapshot.IsSettled);
-        Assert.Equal(SupervisionPendingStartFailure.StopCancelled, pending.Snapshot.FirstFailure);
+
+        Task<string> Start(CancellationToken _)
+        {
+            starts++;
+            return originalStart.Task;
+        }
+
+        Task Stop(CancellationToken _)
+        {
+            stops++;
+            return Task.CompletedTask;
+        }
+
+        // N15: a late start reply cannot reopen the reservation after owner loss.
+        void AssertReplayRejected()
+        {
+            var error = Assert.Throws<EvidenceAdmissionException>(() =>
+            {
+                _ = pending.StartAsync(Start, default);
+            });
+            Assert.Equal("ASEVD410", error.Code);
+        }
     }
 
     [Theory]
@@ -222,12 +248,30 @@ public sealed class LinuxWorkerResourceCloseTests
         }
     }
 
-    [Fact]
-    public async Task FailedUnitGroupJoinStillJoinsTheMonitorOutputAndFinalBackend()
+    /// <summary>The join that fails during settlement, or None for a successful cleanup.</summary>
+    public enum FailedJoin
+    {
+        None,
+        InitialUnitAndGroup,
+        FinalUnit,
+        FinalGroup,
+        IncompleteFinalGroup
+    }
+
+    [Theory]
+    [InlineData(FailedJoin.InitialUnitAndGroup, false)]
+    [InlineData(FailedJoin.FinalUnit, false)]
+    [InlineData(FailedJoin.FinalGroup, false)]
+    [InlineData(FailedJoin.IncompleteFinalGroup, false)]
+    [InlineData(FailedJoin.None, true)]
+    public async Task WorkerSettlementRequiresBothTheInitialJoinAndAFreshSampleAfterOutputCloses(
+        FailedJoin failure, bool expectedSettlement)
     {
         var calls = new List<string>();
         var monitor = Signal();
         var waitStarted = Signal();
+        var monitorCompletedAtOutput = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var outputClosed = Signal();
         using var backend = new DeadlineClose(() => calls.Add("backend-close"));
 
         var finalization = LinuxWorkerProcess.FinalizeWorkerResourcesAsync(
@@ -236,21 +280,28 @@ public sealed class LinuxWorkerResourceCloseTests
             {
                 calls.Add("unit-group");
                 waitStarted.SetResult();
-                return Task.FromException(new IOException("private fixture detail"));
+                return failure == FailedJoin.InitialUnitAndGroup
+                    ? Task.FromException(new IOException("private fixture detail"))
+                    : Task.CompletedTask;
             },
             monitor: monitor.Task,
-            finalizeOutput: () =>
+            finalizeOutput: async () =>
             {
-                Assert.True(monitor.Task.IsCompleted);
+                var monitorCompleted = monitor.Task.IsCompleted;
                 calls.Add("output");
-                return Task.FromResult((Closed: true, Failed: false));
+                monitorCompletedAtOutput.SetResult(monitorCompleted);
+                await outputClosed.Task;
+                return (Closed: true, Failed: false);
             },
             latchExecutionFailure: () => calls.Add("execution-failed"),
             disposeObservations: () => calls.Add("observations"),
             sampleFinalState: () =>
             {
                 calls.Add("sample");
-                return Task.FromResult((UnitJoined: true, GroupJoined: true));
+                var group = new LinuxCgroupSample(true, failure == FailedJoin.FinalGroup, false, 0, 28,
+                    failure == FailedJoin.IncompleteFinalGroup ? null : 100UL);
+                return Task.FromResult((UnitJoined: failure != FailedJoin.FinalUnit,
+                    GroupJoined: LinuxAccountUtility.GroupEmpty(group)));
             },
             backend: backend,
             checkAfterBackendClose: () =>
@@ -266,16 +317,25 @@ public sealed class LinuxWorkerResourceCloseTests
             Assert.False(finalization.IsCompleted);
             Assert.Equal(["unit-group"], calls);
 
+            // N12: a descendant can keep a pipe open after the leader exits.
             monitor.SetResult();
-            Assert.False(await finalization.WaitAsync(Guard));
+            Assert.True(await monitorCompletedAtOutput.Task.WaitAsync(Guard));
+            Assert.False(finalization.IsCompleted);
+            Assert.Equal(["unit-group", "output"], calls);
+            outputClosed.SetResult();
+            Assert.Equal(expectedSettlement, await finalization.WaitAsync(Guard));
         }
         finally
         {
             monitor.TrySetResult();
+            outputClosed.TrySetResult();
             await finalization.WaitAsync(Guard);
         }
 
-        Assert.Equal(["unit-group", "output", "observations", "sample", "backend-close", "check"], calls);
+        if (failure == FailedJoin.IncompleteFinalGroup)
+            Assert.Equal(["unit-group", "output", "observations", "sample", "backend-close"], calls);
+        else
+            Assert.Equal(["unit-group", "output", "observations", "sample", "backend-close", "check"], calls);
     }
 
     [Fact]
