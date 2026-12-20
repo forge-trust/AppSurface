@@ -12,32 +12,39 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
 {
+    private static readonly TimeSpan ForegroundStartupTimeout = TimeSpan.FromSeconds(20);
+
     [Fact]
     public async Task ForegroundDescendantPid_IsPublishedOnlyAfterItsWriterCloses()
     {
         var parent = Directory.CreateTempSubdirectory("evidence-command-pid-publication-").FullName;
-        var pidPath = Path.Join(parent, "child.pid");
+        var pidPath = TestPathUtils.PathUnder(parent, "child.pid");
+        var pending = TestPathUtils.PathUnder(parent, "child.pending");
+        var written = TestPathUtils.PathUnder(parent, "child.written");
         using var cancellation = new CancellationTokenSource();
         var request = CreateForegroundDescendantRequest(pidPath, gatePublication: true);
-        var running = new EvidenceCommandRunner().RunAsync(request, cancellation.Token);
+        var running = new EvidenceCommandRunner(static stream => stream, new FakeTimeProvider())
+            .RunAsync(request, cancellation.Token);
         try
         {
-            var readiness = Stopwatch.StartNew();
-            while (!File.Exists(pidPath + ".written") && !running.IsCompleted && readiness.Elapsed < request.Timeout)
-                await Task.Delay(10);
-            Assert.True(File.Exists(pidPath + ".written"), "The fixture must reach the publication gate.");
-            Assert.True(File.Exists(pidPath + ".pending"));
+            using var startup = new CancellationTokenSource(ForegroundStartupTimeout);
+            await WaitForForegroundMarkerAsync(written, running, startup.Token);
+            Assert.True(File.Exists(pending));
             Assert.False(File.Exists(pidPath));
-            await File.WriteAllTextAsync(pidPath + ".release", "publish");
-            while (!File.Exists(pidPath) && !running.IsCompleted && readiness.Elapsed < request.Timeout)
-                await Task.Delay(10);
-            Assert.True(File.Exists(pidPath));
-            Assert.True(int.TryParse(await File.ReadAllTextAsync(pidPath), out var pid));
+            string pendingPid;
+            using (var reader = new StreamReader(File.Open(pending, FileMode.Open, FileAccess.Read, FileShare.None)))
+                pendingPid = await reader.ReadToEndAsync(startup.Token);
+
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(parent, "child.release"), "publish", startup.Token);
+            await WaitForForegroundMarkerAsync(pidPath, running, startup.Token);
+            var publishedPid = await File.ReadAllTextAsync(pidPath, startup.Token);
+            Assert.Equal(pendingPid, publishedPid);
+            Assert.True(int.TryParse(publishedPid, out var pid));
             Assert.True(pid > 0);
-            Assert.False(File.Exists(pidPath + ".pending"));
+            Assert.False(File.Exists(pending));
             using var child = Process.GetProcessById(pid);
             cancellation.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(10)));
             await AssertDescendantTerminatedAsync(child);
         }
         finally
@@ -586,10 +593,8 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
         var running = new EvidenceCommandRunner(static stream => stream, clock).RunAsync(request, cancellation.Token);
         try
         {
-            using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            while (!File.Exists(pidPath) && !running.IsCompleted)
-                await Task.Delay(10, startup.Token);
-            Assert.True(File.Exists(pidPath), "The fixture must publish its foreground child's PID.");
+            using var startup = new CancellationTokenSource(ForegroundStartupTimeout);
+            await WaitForForegroundMarkerAsync(pidPath, running, startup.Token);
             using var child = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(pidPath, startup.Token), CultureInfo.InvariantCulture));
             Assert.False(child.HasExited);
 
@@ -612,12 +617,25 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
         }
     }
 
+    // Probe startup and marker I/O use real time. Only the timeout scenario advances the command clock.
+    private static async Task WaitForForegroundMarkerAsync(string path, Task running, CancellationToken startup)
+    {
+        while (!File.Exists(path) && !running.IsCompleted && !startup.IsCancellationRequested)
+            await Task.Delay(10);
+        Assert.True(File.Exists(path), $"The foreground fixture did not publish '{Path.GetFileName(path)}'.");
+    }
+
     private async Task StopForegroundFixtureAsync(string markerDirectory, CancellationTokenSource cancellation,
         Task<EvidenceCommandResult> running)
     {
         // Readiness assertions can fail before shutdown begins. Settle the runner before removing its markers.
         cancellation.Cancel();
-        try { await running; }
+        try
+        {
+            var result = await running;
+            output.WriteLine("Foreground fixture exited {0}. stdout: {1} stderr: {2}.",
+                result.ExitCode, result.StandardOutput, result.StandardError);
+        }
         catch (OperationCanceledException)
         {
             output.WriteLine("Foreground fixture cancellation observed during teardown.");
@@ -633,23 +651,14 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
 
     private static EvidenceCommandRequest CreateForegroundDescendantRequest(string pidPath, bool gatePublication = false)
     {
-        // A final marker is a readiness signal only after the writer has closed.
+        // Use the same prebuilt process tree on every OS, without nested shell startup.
+        var probe = CoverageLeaseProbeStager.ResolveAssemblyPath();
+
         // Keep the marker directory out of the process tree's working directory:
         // on Windows a terminating descendant can still hold its current directory open.
-        var unixGate = gatePublication
-            ? "touch \"$pidfile.written\"; while [ ! -f \"$pidfile.release\" ]; do sleep 0.01; done; "
-            : string.Empty;
-        var windowsGate = gatePublication
-            ? "[IO.File]::WriteAllText($env:EVIDENCE_CHILD_PID_PATH + '.written', 'written'); while (-not [IO.File]::Exists($env:EVIDENCE_CHILD_PID_PATH + '.release')) { Start-Sleep -Milliseconds 10 }; "
-            : string.Empty;
-        return CreateShellRequest(
-            "pidfile=$EVIDENCE_CHILD_PID_PATH; sleep 30 & child=$!; printf '%s' \"$child\" > \"$pidfile.pending\"; " + unixGate + "mv \"$pidfile.pending\" \"$pidfile\"; wait \"$child\"",
-            // The native loopback command outlives the runner timeout without loading a second PowerShell host.
-            "$ErrorActionPreference = 'Stop'; $child = Start-Process ping.exe -ArgumentList '-n','31','127.0.0.1' -NoNewWindow -PassThru; [IO.File]::WriteAllText($env:EVIDENCE_CHILD_PID_PATH + '.pending', [string]$child.Id); " + windowsGate + "[IO.File]::Move($env:EVIDENCE_CHILD_PID_PATH + '.pending', $env:EVIDENCE_CHILD_PID_PATH); $child.WaitForExit()") with
-        {
-            Timeout = OperatingSystem.IsWindows() ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(2),
-            Environment = new Dictionary<string, string> { ["EVIDENCE_CHILD_PID_PATH"] = pidPath },
-        };
+        return new EvidenceCommandRequest(TestDotnetHost.ResolveExisting(),
+            [probe, "process", "foreground", pidPath, gatePublication ? "gated" : "immediate"],
+            Environment.CurrentDirectory, TimeSpan.FromSeconds(2));
     }
 
     private sealed class EofObservingStream(Stream inner, Action completed) : Stream

@@ -10,6 +10,7 @@ using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
@@ -434,7 +435,7 @@ public sealed class EvidenceReusePackageProofTests
             var activeRun = EvidenceReusePackageProof.RunAsync(feed.Root, Version, output, activeProbe.ExecutablePath,
                 Commit, cancellation.Token);
             run = activeRun;
-            var pidPath = TestPathUtils.PathUnder(activeProbe.ProbeRoot, "sdk-probe.pid");
+            var pidPath = TestPathUtils.PathUnder(activeProbe.ProbeRoot, SdkPidFile);
             int pid;
             while (true)
             {
@@ -489,7 +490,7 @@ public sealed class EvidenceReusePackageProofTests
                 if (process is null) process = TryGetProbeProcess(probe.ProbeRoot, probe.ExecutablePath);
                 if (process is null)
                 {
-                    processJoined = !File.Exists(TestPathUtils.PathUnder(probe.ProbeRoot, "sdk-probe.pid"));
+                    processJoined = !File.Exists(TestPathUtils.PathUnder(probe.ProbeRoot, SdkPidFile));
                 }
                 else if (process.HasExited)
                 {
@@ -989,8 +990,7 @@ public sealed class EvidenceReusePackageProofTests
         var journal = TestPathUtils.PathUnder(fixture.Root, "packed-progress.jsonl");
         using var progress = recordProgress ? PackedProofProgress.TryCreate(journal) : null;
         if (recordProgress) Assert.NotNull(progress);
-        const string childPidFile = "sdk-probe.child-pid";
-        var childPidPath = TestPathUtils.PathUnder(probe.ProbeRoot, childPidFile);
+        var childPidPath = TestPathUtils.PathUnder(probe.ProbeRoot, SdkChildPidFile);
         var start = PackedProofProcess.CreateStartInfo(probe.ExecutablePath, [], fixture.Root);
         var run = PackedProofProcess.RunAsync("cli-audit", start, TestPathUtils.PathUnder(fixture.Root, "cli-audit.log"),
             CancellationToken.None, progress: progress);
@@ -1005,7 +1005,7 @@ public sealed class EvidenceReusePackageProofTests
 
             if (recordProgress)
             {
-                child = TryGetProbeProcess(probe.ProbeRoot, probe.ExecutablePath, childPidFile);
+                child = TryGetProbeProcess(probe.ProbeRoot, probe.ExecutablePath, SdkChildPidFile);
                 Assert.NotNull(child);
                 ProgressRecord[] entries;
                 while (!(entries = await ReadProgressAsync(journal, deadline.Token)).Any(entry => entry.Boundary == "process-exited"))
@@ -1020,7 +1020,7 @@ public sealed class EvidenceReusePackageProofTests
             }
             else
             {
-                var rootPidPath = TestPathUtils.PathUnder(probe.ProbeRoot, "sdk-probe.root-pid");
+                var rootPidPath = TestPathUtils.PathUnder(probe.ProbeRoot, SdkRootPidFile);
                 while (!File.Exists(rootPidPath))
                 {
                     // gstack-timing-ok: wait for the root's published PID before observing its exit.
@@ -1042,7 +1042,7 @@ public sealed class EvidenceReusePackageProofTests
                     }
                 }
 
-                using var pipeHolder = TryGetProbeProcess(probe.ProbeRoot, probe.ExecutablePath, childPidFile);
+                using var pipeHolder = TryGetProbeProcess(probe.ProbeRoot, probe.ExecutablePath, SdkChildPidFile);
                 Assert.NotNull(pipeHolder);
                 Assert.False(pipeHolder.HasExited);
             }
@@ -1052,7 +1052,7 @@ public sealed class EvidenceReusePackageProofTests
         finally
         {
             // The no-journal case reaches cleanup without an open handle, like a failed readiness assertion.
-            child ??= TryGetProbeProcess(probe.ProbeRoot, probe.ExecutablePath, childPidFile);
+            child ??= TryGetProbeProcess(probe.ProbeRoot, probe.ExecutablePath, SdkChildPidFile);
             using (child)
             {
                 await File.WriteAllTextAsync(probe.StopPath, "stop");
@@ -1100,7 +1100,7 @@ public sealed class EvidenceReusePackageProofTests
         Process? ownedProcess = null;
         try
         {
-            var pidPath = TestPathUtils.PathUnder(probe.ProbeRoot, "sdk-probe.pid");
+            var pidPath = TestPathUtils.PathUnder(probe.ProbeRoot, SdkPidFile);
             while (!File.Exists(pidPath))
             {
                 // gstack-timing-ok: wait for the probe to publish its PID, not an elapsed-time assertion.
@@ -1201,7 +1201,7 @@ public sealed class EvidenceReusePackageProofTests
         try
         {
             var journal = TestPathUtils.PathUnder(fixture.Root, "packed-progress.jsonl");
-            var stop = TestPathUtils.PathUnder(fixture.Root, "stop-sdk-probe");
+            var stop = TestPathUtils.PathUnder(fixture.Root, SdkStopFile);
             await File.WriteAllTextAsync(journal, "progress");
             await File.WriteAllTextAsync(stop, "stop");
             await Assert.ThrowsAsync<TimeoutException>(() =>
@@ -1671,11 +1671,11 @@ public sealed class EvidenceReusePackageProofTests
 
             ProbeRoot = TestPathUtils.PathUnder(root, "sdk-probe");
             Directory.CreateDirectory(ProbeRoot);
-            StopPath = TestPathUtils.PathUnder(ProbeRoot, "stop-sdk-probe");
+            StopPath = TestPathUtils.PathUnder(ProbeRoot, SdkStopFile);
             var values = new Dictionary<string, string?>
             {
-                ["APPSURFACE_IDENTITY_SDK_PROBE_ROOT"] = ProbeRoot,
-                ["APPSURFACE_IDENTITY_SDK_PROBE_MODE"] = mode
+                [SdkRootVariable] = ProbeRoot,
+                [SdkModeVariable] = mode
             };
             if (secretEnvironmentValue is not null) values["APPSURFACE_917_SECRET"] = secretEnvironmentValue;
             _originalEnvironment = values.Keys.ToDictionary(name => name, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
@@ -1699,7 +1699,7 @@ public sealed class EvidenceReusePackageProofTests
     }
 
     private static Process? TryGetProbeProcess(
-        string probeRoot, string executablePath, string pidFileName = "sdk-probe.pid")
+        string probeRoot, string executablePath, string pidFileName = SdkPidFile)
     {
         var pidPath = TestPathUtils.PathUnder(probeRoot, pidFileName);
         if (!File.Exists(pidPath)

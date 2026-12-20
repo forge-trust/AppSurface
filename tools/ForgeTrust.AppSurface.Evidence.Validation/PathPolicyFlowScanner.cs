@@ -20,31 +20,19 @@ internal static partial class PathPolicyRules
         private const string InterpolationRule = "HandBuiltPath.Interpolation";
         private const string ConcatenationRule = "HandBuiltPath.Concatenation";
 
-        internal void Scan(SyntaxNode root)
+        /// <summary>Scans each selected graph once, including nested functions and exception routes.</summary>
+        /// <param name="roots">Distinct candidate declarations from the direct scan of this semantic model, in any order.</param>
+        internal void Scan(IReadOnlySet<SyntaxNode> roots)
         {
-            foreach (var graph in CreateRootGraphs(root))
-                ScanGraphAndNestedFunctions(graph);
-        }
-
-        private IEnumerable<ControlFlowGraph> CreateRootGraphs(SyntaxNode root)
-        {
-            if (root.DescendantNodes().OfType<GlobalStatementSyntax>().Any())
-            {
-                var topLevelGraph = ControlFlowGraph.Create(root, model, cancellationToken);
-                if (topLevelGraph is not null)
-                    yield return topLevelGraph;
-            }
-
-            foreach (var declaration in root.DescendantNodes().Where(node =>
-                         node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or EqualsValueClauseSyntax
-                             or ArrowExpressionClauseSyntax))
+            foreach (var declaration in roots.OrderBy(node => node.SpanStart))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (model.GetOperation(declaration, cancellationToken) is not { Parent: null })
+                if (declaration is not CompilationUnitSyntax
+                    && model.GetOperation(declaration, cancellationToken) is not { Parent: null })
                     continue;
                 var graph = ControlFlowGraph.Create(declaration, model, cancellationToken);
                 if (graph is not null)
-                    yield return graph;
+                    ScanGraphAndNestedFunctions(graph);
             }
         }
 
@@ -446,16 +434,17 @@ internal static partial class PathPolicyRules
                 values[argument] = Evaluate(argument.Value, state, report);
 
             var method = invocation.TargetMethod;
+            var flowUse = framework.ClassifyFlowUse(method);
             var fullPath = framework.IsPathMethod(method, "GetFullPath")
                 && method.ReturnType.SpecialType == SpecialType.System_String
                 ? values[FindArgument(invocation, 0)] : PathValue.Unknown;
-            if (report && IsTwoArgumentFullPath(method, framework) && fullPath.IsRelative)
+            if (report && flowUse == FrameworkSymbols.FlowUseKind.TwoArgumentGetFullPath && fullPath.IsRelative)
             {
                 var child = FindArgument(invocation, 0);
                 AddFinding(findings, CreateFullPathFinding(invocation, child));
             }
 
-            if (report && framework.IsFileSystemMethod(method))
+            if (report && flowUse == FrameworkSymbols.FlowUseKind.FileSystem)
             {
                 foreach (var argument in invocation.Arguments)
                 {
