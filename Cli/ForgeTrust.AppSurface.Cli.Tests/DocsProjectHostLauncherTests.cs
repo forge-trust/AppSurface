@@ -287,6 +287,34 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     }
 
     [Fact]
+    public async Task StartAndReadHandoffAsync_PropagatesFatalDisposalFailure()
+    {
+        var fatal = new InvalidProgramException("fatal disposal failure");
+        var process = new FakeDocsProjectHostProcess(TestPathUtils.PathUnder(_root.FullName, "handoff.json"))
+        {
+            HasExited = true,
+            DisposeException = fatal
+        };
+        var launcher = new FakeHandoffLauncher(process);
+
+        var failure = await Assert.ThrowsAsync<InvalidProgramException>(() =>
+            launcher.StartAndReadHandoffAsync(
+                CreateRequest(CreateHostArgs([], null), "Production", "preview"),
+                CancellationToken.None));
+
+        Assert.Same(fatal, failure);
+    }
+
+    [Fact]
+    public void TryLogCleanupWarning_PropagatesFatalLoggingFailure()
+    {
+        var fatal = new InvalidProgramException("fatal logging failure");
+
+        Assert.Same(fatal, Assert.Throws<InvalidProgramException>(() =>
+            AppSurfaceDocsProjectHostLauncherExtensions.TryLogCleanupWarning(() => throw fatal)));
+    }
+
+    [Fact]
     public async Task StartAndReadHandoffAsync_PreservesCallerCancellationWhenCleanupFails()
     {
         var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");

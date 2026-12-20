@@ -114,7 +114,7 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
     /// handoff is the readiness signal, and it measures <see cref="AppSurfaceDocsHostArgs.StartupTimeout"/> from before
     /// launch through receipt validation. On success, the returned session owns the process and must be disposed by the
     /// caller. On an invalid receipt, timeout, or cancellation, this operation attempts to dispose the child before
-    /// rethrowing the original failure. Cleanup failures are logged when possible. The launcher and receipt reader use
+    /// rethrowing the original failure. Nonfatal cleanup failures are logged when possible. The launcher and receipt reader use
     /// the same typed strict-harvest option from the request's host arguments.
     /// </remarks>
     /// <param name="launcher">The existing project-launch seam used to publish and start the selected project.</param>
@@ -172,7 +172,7 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
                 {
                     await process.DisposeAsync();
                 }
-                catch (Exception cleanupException)
+                catch (Exception cleanupException) when (ExceptionFilters.IsNonFatal(cleanupException))
                 {
                     TryLogCleanupWarning(() =>
                         launcher.Logger?.LogWarning(
@@ -190,7 +190,7 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
         }
     }
 
-    /// <summary>Logs a secondary cleanup failure without replacing the original failure.</summary>
+    /// <summary>Ignores nonfatal logging errors to preserve the original failure.</summary>
     /// <param name="logWarning">The warning operation to attempt.</param>
     internal static void TryLogCleanupWarning(Action logWarning)
     {
@@ -198,7 +198,7 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
         {
             logWarning();
         }
-        catch (Exception)
+        catch (Exception exception) when (ExceptionFilters.IsNonFatal(exception))
         {
             // Cleanup logging must preserve the original failure.
         }

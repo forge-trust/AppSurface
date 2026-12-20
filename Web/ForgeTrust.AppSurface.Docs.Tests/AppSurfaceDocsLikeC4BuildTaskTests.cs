@@ -79,6 +79,32 @@ public sealed class AppSurfaceDocsLikeC4BuildTaskTests : IDisposable
     }
 
     [Theory]
+    [InlineData("writeFileSync(resultPath, '{')")]
+    [InlineData("writeManifest({ generationDirectory: 'generation' })")]
+    public void ReportsMalformedJsonOrMissingManifestPropertiesAsBuildErrors(string script)
+    {
+        var task = CreateTask(script);
+
+        Assert.False(task.Execute());
+        Assert.Empty(task.GeneratedContent);
+        A.CallTo(() => _engine.LogErrorEvent(A<BuildErrorEventArgs>._)).MustHaveHappenedOnceExactly();
+        AssertNoPendingRequests(task);
+    }
+
+    [Fact]
+    public void PropagatesUnexpectedTaskFailures()
+    {
+        var task = CreateTask(string.Empty);
+        var project = A.Fake<ITaskItem>();
+        var failure = new InvalidProgramException("unexpected task failure");
+        A.CallTo(() => project.ItemSpec).Throws(failure);
+        task.Projects = [project];
+
+        Assert.Same(failure, Assert.Throws<InvalidProgramException>(() => task.Execute()));
+        A.CallTo(() => _engine.LogErrorEvent(A<BuildErrorEventArgs>._)).MustNotHaveHappened();
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(4_200)]
     public void ReportsTheGeneratorFailure(int leadingCharacters)

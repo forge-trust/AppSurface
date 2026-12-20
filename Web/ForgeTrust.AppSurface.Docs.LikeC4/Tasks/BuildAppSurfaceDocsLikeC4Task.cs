@@ -141,7 +141,14 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
             Log.LogError("ASLC4B001: The LikeC4 build process could not be started. Fix: Set AppSurfaceDocsLikeC4NodePath to a supported Node.js executable. {0}", exception.Message);
             return false;
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is IOException
+            or UnauthorizedAccessException
+            or InvalidDataException
+            or JsonException
+            or KeyNotFoundException
+            or InvalidOperationException
+            or ArgumentException
+            or NotSupportedException)
         {
             Log.LogErrorFromException(exception, showStackTrace: false, showDetail: false, file: null);
             return false;
