@@ -310,6 +310,27 @@ public sealed class LinuxOwnerActivationTests
     }
 
     [Fact]
+    public void RestoringTheConsumedMarkerCannotReopenTheOwnerAfterARejectedCleanupCheck()
+    {
+        var guard = new LinuxOwnerActivationFailureGuard();
+        var expected = Encoding.ASCII.GetBytes(Run.ToString("N") + "\n");
+        using var file = OpenMarkerSample();
+        RandomAccess.Write(file.SafeFileHandle, expected, 0);
+        guard.RunRecheck(default, duringCleanup: true, CheckMarker);
+
+        // N15: an equally long marker for another generation must poison this activation.
+        RandomAccess.Write(file.SafeFileHandle, "ffffffffffffffffffffffffffffffff\n"u8, 0);
+        AssertClosed(() => guard.RunRecheck(default, duringCleanup: true, CheckMarker));
+
+        RandomAccess.Write(file.SafeFileHandle, expected, 0);
+        CheckMarker();
+        AssertClosed(guard.RequireOpenForWork);
+        AssertClosed(guard.RequireOpenForCleanup);
+
+        void CheckMarker() => LinuxOwnerGuard.RequireMarkerBytes(file.SafeFileHandle, expected, default);
+    }
+
+    [Fact]
     public void RenameMayChangeCtimeButCannotReplaceBytesIdentityOrAccess()
     {
         var before = Marker();

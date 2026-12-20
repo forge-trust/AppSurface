@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- Compiler context for the repo path-policy check. Replay builds still stage their own source and references. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsPublishable>false</IsPublishable>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="SeedReceipt.cs" />
+    <Compile Include="SupervisedFixtureTransport.cs" />
+    <ProjectReference Include="../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.csproj" />
+    <ProjectReference Include="../../Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Each source directory is analyzed as a separate staged compilation. -->
+    <PathPolicyStagedSource Include="lifecycle-probe/Program.cs" />
+    <PathPolicyStagedSource Include="memory-library-probe/Program.cs" />
+    <PathPolicyStagedSource Include="normal-supervised-apphost/Program.cs" />
+    <PathPolicyStagedSource Include="packed-worker-single-file/Program.cs" />
+    <PathPolicyStagedSource Include="public-capture/PublicCaptureProbe.cs" AssemblyName="Issue888.PublicCaptureConsumer" />
+    <PathPolicyStagedSource Include="supervised-seed/Program.cs" />
+    <PathPolicyStagedSource Include="supervised-web/Program.cs" />
+  </ItemGroup>
+</Project>

@@ -4,9 +4,8 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Coverage;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 
@@ -18,23 +17,23 @@ return args.Length > 0 && args[0] == "--package-proof"
 
 internal static class CoverageDogfood
 {
-    private const string ReportProfileId = "coverlet-collector-cobertura-v1";
-    private const string CollectorPackageVersion = "10.0.1";
-    private const string ShadowProofFileName = "shadow-proof.json";
-    private static readonly JsonSerializerOptions Json = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true,
-        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, false) }
-    };
+    private static readonly JsonSerializerOptions Json = CoverageDogfoodPolicyWriter.Json;
 
-    internal static async Task<int> RunAsync(string[] args)
+    internal static Task<int> RunAsync(string[] args)
+        => RunAsync(args, CoverageDogfoodCommand.RunAsync, processRunner: null);
+
+    /// <summary>Runs the adapter with controlled child boundaries while retaining request and result validation.</summary>
+    internal static async Task<int> RunAsync(string[] args,
+        Func<string, string, IReadOnlyList<string>, CancellationToken, Task<CoverageDogfoodCommand.Result>> commandRunner,
+        ICoverageRunProcessRunner? processRunner)
     {
         if (args.Length == 1 && args[0] == "--help")
         {
             Console.WriteLine("Print the ordered test filter with --print-test-filter native|shared-cli|lifecycle-cli.");
             Console.WriteLine("Native inputs: --collection-root <coverage-run-output> (Windows|Darwin), --solution-collection-root <full-solution-coverage-run-output> (Linux), or --raw-index <project-to-original-json> --timings <json>.");
-            Console.WriteLine("AppSurface policy adapter: --operation native|fanin --repository <clean-root> --cli <installed-appsurface> --output <fresh-parent> --configuration Debug|Release [--contract-version 2|3 (default 2)] [--diff-policy-id appsurface-visual-baseline-png-v1 (v3 only)] [--native-platform Linux|Windows|Darwin] [--primary <report> --timings <json> --native-inputs <directory> --diff-base <ref>] --run-scope <repository> --run-id <id> --attempt <positive-integer>");
+            Console.WriteLine($"AppSurface policy adapter: --operation native|fanin --repository <clean-root> --cli <installed-appsurface> --output <fresh-parent> --configuration Debug|Release [--contract-version 2|3 (default 2)] [--diff-policy-id {NativeCoverageProducerInventory.V3DiffPolicyId} (v3 only)] [--include-keycloak-native true (v3 only)] [--native-platform Linux|Windows|Darwin] [--primary <report> --timings <json> --native-inputs <directory> --diff-base <ref>] --run-scope <repository> --run-id <id> --attempt <positive-integer>");
+            Console.WriteLine("Keycloak ARM64 captures require --native-producer <id> --collection <fresh-directory> and --include-keycloak-native true.");
+            Console.WriteLine("Keycloak fan-in also requires --primary-compiler-symbols <same-run-directory>.");
             return 0;
         }
         var stage = "options";
@@ -47,7 +46,7 @@ internal static class CoverageDogfood
             }
             if (args.Length % 2 != 0) throw new ArgumentException();
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
-            var allowed = new[] { "operation", "repository", "cli", "output", "configuration", "contract-version", "diff-policy-id", "native-platform", "collection-root", "solution-collection-root", "raw-index", "primary", "timings", "native-inputs", "diff-base", "run-scope", "run-id", "attempt" }.ToHashSet(StringComparer.Ordinal);
+            var allowed = new[] { "operation", "repository", "cli", "output", "configuration", "contract-version", "diff-policy-id", "native-platform", "native-producer", "collection", "include-keycloak-native", "collection-root", "solution-collection-root", "raw-index", "primary", "primary-compiler-symbols", "timings", "native-inputs", "diff-base", "run-scope", "run-id", "attempt" }.ToHashSet(StringComparer.Ordinal);
             for (var i = 0; i < args.Length; i += 2)
                 if (!args[i].StartsWith("--", StringComparison.Ordinal) || !allowed.Contains(args[i][2..]) || !options.TryAdd(args[i][2..], args[i + 1])) throw new ArgumentException();
             var root = Path.GetFullPath(RequireOption(options, "repository"));
@@ -58,84 +57,80 @@ internal static class CoverageDogfood
                 && int.TryParse(versionText, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedVersion)
                 ? parsedVersion : versionText is null ? 2 : throw new ArgumentException();
             if (contractVersion is not (2 or 3)) throw new ArgumentException();
+            var includeKeycloak = options.TryGetValue("include-keycloak-native", out var includeValue);
+            if (includeKeycloak && (includeValue != "true" || contractVersion != 3))
+                throw new ArgumentException("The Keycloak native inventory requires contract version 3.");
             options.TryGetValue("diff-policy-id", out var diffPolicyId);
             if (diffPolicyId is not null)
             {
                 if (contractVersion != 3)
                     return ReportFailure("options", "diff-policy-version",
                         "Pass --contract-version 3 when using --diff-policy-id.");
-                if (diffPolicyId != CoverageFanInPolicy.VisualBaselinePngDiffPolicyId)
+                if (diffPolicyId != NativeCoverageProducerInventory.V3DiffPolicyId)
                     return ReportFailure("options", "unsupported-diff-policy-id",
-                        $"Use {CoverageFanInPolicy.VisualBaselinePngDiffPolicyId} for --diff-policy-id.");
+                        $"Use {NativeCoverageProducerInventory.V3DiffPolicyId} for --diff-policy-id.");
             }
-            var operationArguments = ParseOperationArguments(options);
+            var producerInventory = NativeCoverageProducerInventory.Create(includeKeycloak);
+            var operationArguments = ParseOperationArguments(options, includeKeycloak, producerInventory);
             if (configuration is not ("Debug" or "Release") || Directory.Exists(output) || File.Exists(output)) throw new ArgumentException();
             stage = "source-inventory";
-            var solution = XDocument.Load(Path.Join(root, "ForgeTrust.AppSurface.slnx"));
             // Repository-specific inventory is intentionally supplied by this adapter, never inferred by the reusable API.
-            var projects = solution.Descendants("Project").Select(x => x.Attribute("Path")?.Value)
-                .Where(x => x is not null && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-                .Select(x => x!.Replace('\\', '/')).Order(StringComparer.Ordinal).ToArray();
-            var nativeProjects = NativeCoverageTestInventory.ReadNativeProjects();
-            var nativeFilter = NativeCoverageTestInventory.ReadFilter();
-            var limits = new CoverageOperationLimits(TotalRecords: 4_000_000);
+            var solution = EvidenceArtifactValidation.GetContainedPath(root, "ForgeTrust.AppSurface.slnx");
+            var projects = CoverageSolutionTestProjects.Read(solution).Order(StringComparer.Ordinal).ToArray();
+            var supplements = producerInventory.Select(producer => producer.ToSupplement()).ToArray();
+            var nativeSelection = SelectNativeProducer(operationArguments, producerInventory);
+            var limits = new CoverageOperationLimits(TotalRecords: NativeCoverageProducerInventory.V3MaximumAdmittedRecords);
+            if (includeKeycloak)
+                limits = KeycloakCoverageCompilerInputs.ApplyFileByteLimit(limits);
             stage = "native-inputs";
-            var collectionInputs = operationArguments is CollectionArguments collection
-                ? NativeCoverageCaptureInputs.FromCollection(collection.Root, nativeProjects, checked((int)limits.JsonBytes))
-                : null;
-            byte[]? selectedTimings = null;
-            if (operationArguments is SolutionCollectionArguments solutionCollection)
-                (collectionInputs, selectedTimings) = NativeCoverageCaptureInputs.FromSolutionCollection(solutionCollection.Root,
-                    projects, nativeProjects, configuration, checked((int)limits.JsonBytes), output);
+            var preparedNative = nativeSelection is null ? null
+                : PrepareNativeInputs(nativeSelection, projects, configuration, limits, output);
             var measurements = new InvocationMeasurements();
             string gitVersion = "not-checked-v2";
-            string commit;
-            string tree;
             stage = "source-identity";
             if (contractVersion == 3)
             {
-                gitVersion = (await RunGitAsync(root, "HEAD", ["--version"], measurements, "git-version")).Trim();
+                gitVersion = (await RunGitAsync(root, "HEAD", ["--version"], measurements, "git-version", processRunner)).Trim();
                 CoverageFanInDiffContext.RequireSupportedVersion(gitVersion);
-                commit = (await RunGitAsync(root, "HEAD", ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], measurements, "source-commit")).Trim();
-                tree = (await RunGitAsync(root, commit, ["rev-parse", "--verify", "--end-of-options", "HEAD^{tree}"], measurements, "source-tree")).Trim();
             }
-            else
-            {
-                commit = await Command(root, "git", ["rev-parse", "HEAD"], measurements, "source-commit");
-                tree = await Command(root, "git", ["rev-parse", "HEAD^{tree}"], measurements, "source-tree");
-            }
-            var sdk = await Command(root, "dotnet", ["--version"], measurements, "sdk-version");
+            var (commit, tree) = await ResolveSourceIdentityAsync(contractVersion, (attributeSource, arguments, commandStage) =>
+                contractVersion == 3
+                    ? RunGitAsync(root, attributeSource, arguments, measurements, commandStage, processRunner)
+                    : Command(root, "git", arguments, commandRunner, measurements, commandStage));
+            var sdk = await Command(root, "dotnet", ["--version"], commandRunner, measurements, "sdk-version");
             string? diffBase = null;
             stage = "diff-base";
             if (options.TryGetValue("diff-base", out var requestedDiffBase) && !string.IsNullOrWhiteSpace(requestedDiffBase))
             {
                 diffBase = contractVersion == 3
-                    ? await ResolveDiffBaseAsync(root, commit, requestedDiffBase, measurements)
+                    ? await ResolveDiffBaseAsync(root, commit, requestedDiffBase, measurements, processRunner)
                     : requestedDiffBase;
             }
             stage = "collector-policy";
             var policy = new CoverageFanInPolicy(new(commit, tree, sdk.Trim(), configuration),
                 new("github-actions", RequireOption(options, "run-scope"), RequireOption(options, "run-id"),
                     int.Parse(RequireOption(options, "attempt"), CultureInfo.InvariantCulture)),
-                projects, new[] { "Linux", "Windows", "Darwin" }.Select(x => new CoverageSupplement(x.ToLowerInvariant(), x,
-                    // Linux reuses the unfiltered solution collection instead of repeating the selected tests.
-                    x == "Linux" ? NativeCoverageCaptureInputs.UnfilteredScope : nativeFilter, nativeProjects)).ToArray(),
+                projects, supplements,
                 diffBase is not null
                     ? new(CoverageGateMode.AggregateAndPatch, DiffBase: diffBase) : new(CoverageGateMode.AggregateOnly),
                 Limits: limits)
             {
                 ContractVersion = contractVersion,
-                ReportProfileId = contractVersion == 3 ? ReportProfileId : null,
+                ReportProfileId = contractVersion == 3
+                    ? NativeCoverageProducerInventory.SelectV3ReportProfile(includeKeycloak) : null,
                 DiffPolicyId = diffPolicyId
             };
             if (contractVersion == 3)
-                await ValidateCollectorVersionsAsync(root,
-                    (operationArguments is NativeArguments ? nativeProjects : projects).Distinct(StringComparer.Ordinal)
-                    .Order(StringComparer.Ordinal).ToArray(), configuration, measurements);
-            var policyElement = ToVersionedPolicyElement(policy, contractVersion);
+            {
+                var collectorProjects = nativeSelection?.Producer.TestProjects ?? projects;
+                await ValidateCollectorVersionsAsync(root, collectorProjects.Distinct(StringComparer.Ordinal)
+                    .Order(StringComparer.Ordinal).ToArray(), configuration, measurements, processRunner);
+            }
+            policy = CoverageDogfoodPolicyWriter.FreezeVersionedPolicy(policy, contractVersion);
             stage = "pinned-patch";
-            var expectedPatchSha256 = contractVersion == 3 && policy.Gate.Mode == CoverageGateMode.AggregateAndPatch
-                ? await DeriveExpectedPatchSha256Async(root, policyElement, policy.Limits!, measurements)
+            var expectedPatchSha256 = policy.ContractVersion == 3 && policy.Gate.Mode == CoverageGateMode.AggregateAndPatch
+                ? await DeriveExpectedPatchSha256Async(root, JsonSerializer.SerializeToElement(policy, Json),
+                    policy.Limits!, measurements, processRunner)
                 : null;
             stage = "native-inputs";
             var fanIn = operationArguments as FanInArguments;
@@ -143,68 +138,21 @@ internal static class CoverageDogfood
                 ? null : CoverageFanInNativeInputs.Discover(fanIn.NativeInputs, policy.Supplements.Select(x => x.Id));
             stage = "prepare-output";
             Directory.CreateDirectory(output);
-            if (selectedTimings is not null)
+            if (preparedNative is { Inputs: { } inputs, SolutionTimings: { } selectedTimings })
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(collectionInputs!.TimingsPath)!);
-                await File.WriteAllBytesAsync(collectionInputs.TimingsPath, selectedTimings);
+                var timingsPath = inputs.TimingsPath;
+                Directory.CreateDirectory(Path.GetDirectoryName(timingsPath)!);
+                await File.WriteAllBytesAsync(timingsPath, selectedTimings);
             }
-            var accounting = new List<OperationAccounting>();
-            async Task Invoke(string operation, object request, string suffix)
+            var execution = new OperationExecution(root, cli, output, policy,
+                gitVersion, measurements, expectedPatchSha256, commandRunner, value => stage = value);
+            if (preparedNative is not null)
             {
-                stage = "command-" + suffix;
-                var requestFile = Path.Join(output, suffix + "-request.json");
-                var resultFile = Path.Join(output, suffix + "-result.json");
-                var requestProjection = RequestProjection(request, policyElement, contractVersion,
-                    operation == "accept" ? expectedPatchSha256 : null);
-                await File.WriteAllBytesAsync(requestFile,
-                    JsonSerializer.SerializeToUtf8Bytes(new { schemaVersion = contractVersion, operation, request = requestProjection }, Json));
-                _ = await Command(root, cli,
-                    ["coverage", "fan-in", operation, "--request", requestFile, "--result", resultFile, "--json"],
-                    measurements, "fanin-" + suffix);
-                if (contractVersion == 3)
-                    accounting.Add(ReadOperationAccounting(resultFile, operation, policy.Limits!.TotalBytes));
-            }
-            if (operationArguments is NativeArguments native)
-            {
-                stage = "native-arguments";
-                var inputs = native is ReplayArguments replay
-                    ? NativeCoverageCaptureInputs.FromReplay(replay.RawIndex, replay.Timings)
-                    : collectionInputs!;
-                await Invoke("capture", new CoverageCaptureRequest(policy, root, EvidenceArtifactValidation.GetContainedPath(output, "capture"), native.Platform.ToLowerInvariant(),
-                    TimingsPath: inputs.TimingsPath, RawCoveragePaths: inputs.RawCoveragePaths), "native");
-                stage = "native-proof";
-                if (contractVersion == 3)
-                    await WriteShadowProofAsync(output, "native", policy, gitVersion, measurements, accounting,
-                        expectedPatchSha256, policy.Limits!.TotalBytes);
+                await execution.RunNativeAsync(preparedNative);
             }
             else if (fanIn is not null)
             {
-                var primary = Path.Join(output, "primary");
-                await Invoke("capture", new CoverageCaptureRequest(policy, root, primary, "primary", fanIn.Primary, fanIn.Timings), "primary");
-                var imported = new List<string>();
-                foreach (var supplement in policy.Supplements)
-                {
-                    var input = nativeInputs![supplement.Id];
-                    var destination = Path.Join(output, "native-" + supplement.Id);
-                    await Invoke("capture", new CoverageCaptureRequest(policy, root, destination, supplement.Id,
-                        ImportDirectory: input.Directory, OriginalSourceRoot: input.SourceRoot), supplement.Id);
-                    imported.Add(destination);
-                }
-                var composed = Path.Join(output, "composed"); var accepted = Path.Join(output, "accepted");
-                await Invoke("compose", new CoverageComposeRequest(policy, root, primary, imported, composed), "compose");
-                await Invoke("accept", new CoverageAcceptRequest(policy, root, primary, imported, composed, accepted), "accept");
-                if (contractVersion == 3)
-                    CoverageDogfoodResultValidation.RequireV3AcceptedResult(
-                        Path.Join(output, "accept-result.json"), "accept", policy.Gate.Mode);
-                await Invoke("verify", new CoverageVerifyRequest(policy, root, primary, imported, composed, accepted), "verify");
-                if (contractVersion == 3)
-                {
-                    CoverageDogfoodResultValidation.RequireV3AcceptedResult(
-                        Path.Join(output, "verify-result.json"), "verify", policy.Gate.Mode);
-                    stage = "fan-in-proof";
-                    await WriteShadowProofAsync(output, "fanin", policy, gitVersion, measurements, accounting,
-                        expectedPatchSha256, policy.Limits!.TotalBytes);
-                }
+                await execution.RunFanInAsync(fanIn, nativeInputs!, producerInventory.Select(producer => producer.Id));
             }
             return 0;
         }
@@ -219,44 +167,192 @@ internal static class CoverageDogfood
         }
     }
 
+    /// <summary>Runs native and fan-in operations through the same request and result pipeline.</summary>
+    private sealed class OperationExecution(
+        string root, string cli, string output,
+        CoverageFanInPolicy policy, string gitVersion,
+        InvocationMeasurements measurements, string? expectedPatchSha256,
+        Func<string, string, IReadOnlyList<string>, CancellationToken, Task<CoverageDogfoodCommand.Result>> commandRunner,
+        Action<string> setStage)
+    {
+        private readonly List<OperationAccounting> accounting = [];
+
+        private async Task InvokeAsync(object request, string suffix)
+        {
+            setStage("command-" + suffix);
+            var requestFile = EvidenceArtifactValidation.GetContainedPath(output, suffix + "-request.json");
+            var resultFile = EvidenceArtifactValidation.GetContainedPath(output, suffix + "-result.json");
+            var (operation, bytes) = SerializeRequest(policy.ContractVersion, request);
+            await File.WriteAllBytesAsync(requestFile, bytes);
+            var cliArgs = new List<string> { "coverage", "fan-in", operation == "collect" ? "capture" : operation,
+                "--request", requestFile, "--result", resultFile, "--json" };
+            if (operation == "collect") cliArgs.Add("--collect");
+            _ = await Command(root, cli, cliArgs.ToArray(), commandRunner, measurements, "fanin-" + suffix);
+            if (policy.ContractVersion == 3)
+                accounting.Add(CoverageDogfoodResultValidation.ReadV3OperationResult(
+                    resultFile, operation, policy.Gate.Mode, policy.Limits!.TotalBytes));
+        }
+
+        /// <summary>Captures the selected producer and publishes its verified v3 proof.</summary>
+        internal async Task RunNativeAsync(PreparedNativeInputs native)
+        {
+            setStage("native-arguments");
+            var capture = EvidenceArtifactValidation.GetContainedPath(output, "capture");
+            var producer = native.Selection.Producer;
+            if (native.Selection.Arguments is KeycloakArguments keycloak)
+            {
+                var request = new CoverageCollectRequest(policy, root, capture,
+                    Path.GetFullPath(keycloak.Collection), producer.Id, policy.Limits!.OperationSeconds, NoRestore: true)
+                {
+                    CompilerSymbolAssemblies = KeycloakCoverageCompilerInputs.AssemblyPaths(
+                        KeycloakCoverageCompilerInputs.TestOutput(root, policy.Source.Configuration))
+                };
+                await InvokeAsync(request, "native");
+            }
+            else
+            {
+                var inputs = native.Selection.Arguments is ReplayArguments replay
+                    ? NativeCoverageCaptureInputs.FromReplay(replay.RawIndex, replay.Timings)
+                    : native.Inputs ?? throw new InvalidOperationException("Native collection inputs were not prepared.");
+                var request = new CoverageCaptureRequest(policy, root, capture, producer.Id,
+                    TimingsPath: inputs.TimingsPath, RawCoveragePaths: inputs.RawCoveragePaths);
+                await InvokeAsync(request, "native");
+            }
+            setStage("native-proof");
+            if (policy.ContractVersion == 3)
+            {
+                var manifestPath = EvidenceArtifactValidation.GetContainedPath(capture, "manifest.json");
+                var captureBinding = CoverageDogfoodShadowProofWriter.ReadCaptureBinding(
+                    manifestPath, producer.Id, policy.Limits!.TotalBytes);
+                await CoverageDogfoodShadowProofWriter.WriteNativeShadowProofAsync(output, policy, gitVersion, measurements, accounting,
+                    expectedPatchSha256, captureBinding);
+            }
+        }
+
+        /// <summary>Captures, composes, accepts, and verifies the selected reports before proof publication.</summary>
+        /// <param name="fanIn">Validated fan-in input paths.</param>
+        /// <param name="nativeInputs">Located native captures keyed by the frozen policy's producer IDs.</param>
+        /// <param name="producerIds">Import order from the declared producer inventory, independent of the policy's canonical sort.</param>
+        internal async Task RunFanInAsync(FanInArguments fanIn, IReadOnlyDictionary<string, CoverageFanInNativeInput> nativeInputs,
+            IEnumerable<string> producerIds)
+        {
+            var primary = EvidenceArtifactValidation.GetContainedPath(output, "primary");
+            await InvokeAsync(new CoverageCaptureRequest(policy, root, primary, "primary", fanIn.Primary, fanIn.Timings)
+            {
+                CompilerSymbolAssemblies = fanIn.SymbolsDirectory is null ? null
+                    : KeycloakCoverageCompilerInputs.AssemblyPaths(Path.GetFullPath(fanIn.SymbolsDirectory))
+            }, "primary");
+            var imported = new List<string>();
+            foreach (var producerId in producerIds)
+            {
+                var input = nativeInputs[producerId];
+                var destination = EvidenceArtifactValidation.GetContainedPath(output, "native-" + producerId);
+                await InvokeAsync(new CoverageCaptureRequest(policy, root, destination, producerId,
+                    ImportDirectory: input.Directory, OriginalSourceRoot: input.SourceRoot), producerId);
+                imported.Add(destination);
+            }
+            var composed = EvidenceArtifactValidation.GetContainedPath(output, "composed");
+            var accepted = EvidenceArtifactValidation.GetContainedPath(output, "accepted");
+            await InvokeAsync(new CoverageComposeRequest(policy, root, primary, imported, composed), "compose");
+            await InvokeAsync(new CoverageAcceptRequest(policy, root, primary, imported, composed, accepted)
+            {
+                ExpectedPatchSha256 = expectedPatchSha256
+            }, "accept");
+            await InvokeAsync(new CoverageVerifyRequest(policy, root, primary, imported, composed, accepted), "verify");
+            if (policy.ContractVersion == 3)
+            {
+                setStage("fan-in-proof");
+                await CoverageDogfoodShadowProofWriter.WriteFanInShadowProofAsync(output, policy, gitVersion, measurements, accounting,
+                    expectedPatchSha256);
+            }
+        }
+    }
+
     /// <summary>Resolves the selected operation and its required arguments before any file reads or output creation.</summary>
-    private static OperationArguments ParseOperationArguments(IReadOnlyDictionary<string, string> options)
+    private static OperationArguments ParseOperationArguments(IReadOnlyDictionary<string, string> options,
+        bool includeKeycloak, IReadOnlyList<NativeCoverageProducer> producerInventory)
     {
         var operation = RequireOption(options, "operation");
         var hasCollectionRoot = options.ContainsKey("collection-root");
+        var hasSolutionCollectionRoot = options.ContainsKey("solution-collection-root");
+        var hasPrimarySymbols = options.ContainsKey("primary-compiler-symbols");
+        if (hasPrimarySymbols != (includeKeycloak && operation == "fanin"))
+            throw new ArgumentException("Primary compiler symbols are required only for Keycloak fan-in.");
+        var hasKeycloakCollection = options.ContainsKey("collection") || options.ContainsKey("native-producer");
+        if (hasKeycloakCollection && (operation != "native" || hasCollectionRoot || options.ContainsKey("raw-index")
+                || hasSolutionCollectionRoot || options.ContainsKey("timings") || options.ContainsKey("primary")
+                || options.ContainsKey("native-inputs")))
+            throw new ArgumentException("Keycloak ARM64 captures require fresh observed collection with no external reports.");
         if (hasCollectionRoot && (operation != "native" || options.ContainsKey("raw-index") || options.ContainsKey("timings")))
             throw new ArgumentException("--collection-root is valid only for native capture and cannot be combined with explicit replay inputs.");
 
-        var hasSolutionCollectionRoot = options.ContainsKey("solution-collection-root");
         if (hasSolutionCollectionRoot && (operation != "native" || hasCollectionRoot || options.ContainsKey("raw-index") || options.ContainsKey("timings")))
             throw new ArgumentException("--solution-collection-root is valid only for native capture and cannot be combined with other inputs.");
 
         if (operation == "fanin")
             return new FanInArguments(RequireOption(options, "primary"), RequireOption(options, "timings"),
-                RequireOption(options, "native-inputs"));
+                RequireOption(options, "native-inputs"),
+                hasPrimarySymbols ? RequireOption(options, "primary-compiler-symbols") : null);
 
         if (operation != "native") throw new ArgumentException();
         var platform = RequireOption(options, "native-platform");
         if (platform is not ("Linux" or "Windows" or "Darwin")) throw new ArgumentException();
-        // The policy declares unfiltered Linux execution and filtered Windows/Darwin execution.
-        if (platform == "Linux" ? hasCollectionRoot : hasSolutionCollectionRoot)
+        if (hasKeycloakCollection)
+            return new KeycloakArguments(platform, RequireOption(options, "native-producer"), RequireOption(options, "collection"));
+        var producer = producerInventory.Single(candidate => !candidate.Keycloak && candidate.NativePlatform == platform);
+        if (producer.ReusesSolutionCollection ? hasCollectionRoot : hasSolutionCollectionRoot)
             throw new ArgumentException("Linux uses --solution-collection-root; Windows and Darwin use --collection-root.");
         if (hasSolutionCollectionRoot)
-            return new SolutionCollectionArguments(platform, RequireOption(options, "solution-collection-root"));
+            return new SolutionCollectionArguments(producer, RequireOption(options, "solution-collection-root"));
         return hasCollectionRoot
-            ? new CollectionArguments(platform, RequireOption(options, "collection-root"))
-            : new ReplayArguments(platform, RequireOption(options, "raw-index"), RequireOption(options, "timings"));
+            ? new CollectionArguments(producer, RequireOption(options, "collection-root"))
+            : new ReplayArguments(producer, RequireOption(options, "raw-index"), RequireOption(options, "timings"));
     }
 
     private static string RequireOption(IReadOnlyDictionary<string, string> options, string key)
         => options.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value) ? value : throw new ArgumentException();
 
     private abstract record OperationArguments;
-    private abstract record NativeArguments(string Platform) : OperationArguments;
-    private sealed record CollectionArguments(string Platform, string Root) : NativeArguments(Platform);
-    private sealed record SolutionCollectionArguments(string Platform, string Root) : NativeArguments(Platform);
-    private sealed record ReplayArguments(string Platform, string RawIndex, string Timings) : NativeArguments(Platform);
-    private sealed record FanInArguments(string Primary, string Timings, string NativeInputs) : OperationArguments;
+    private abstract record NativeArguments : OperationArguments;
+    private abstract record BaselineNativeArguments(NativeCoverageProducer Producer) : NativeArguments;
+    private sealed record KeycloakArguments(string Platform, string ProducerId, string Collection) : NativeArguments;
+    private sealed record CollectionArguments(NativeCoverageProducer Producer, string Root) : BaselineNativeArguments(Producer);
+    private sealed record SolutionCollectionArguments(NativeCoverageProducer Producer, string Root) : BaselineNativeArguments(Producer);
+    private sealed record ReplayArguments(NativeCoverageProducer Producer, string RawIndex, string Timings) : BaselineNativeArguments(Producer);
+    private sealed record FanInArguments(string Primary, string Timings, string NativeInputs, string? SymbolsDirectory) : OperationArguments;
+
+    /// <summary>Pairs a native operation with the producer used for collector preflight and proof.</summary>
+    private sealed record NativeSelection(NativeArguments Arguments, NativeCoverageProducer Producer);
+
+    /// <summary>Holds collection inputs and any narrowed solution timings until the output is created.</summary>
+    private sealed record PreparedNativeInputs(NativeSelection Selection, NativeCoverageCaptureInputs? Inputs, byte[]? SolutionTimings);
+
+    /// <summary>Selects the producer before collection input preparation and collector preflight.</summary>
+    private static NativeSelection? SelectNativeProducer(OperationArguments arguments, IReadOnlyList<NativeCoverageProducer> producers)
+        => arguments switch
+        {
+            KeycloakArguments keycloak => new(keycloak, SelectKeycloakProducer(producers, keycloak)),
+            BaselineNativeArguments baseline => new(baseline, baseline.Producer),
+            _ => null
+        };
+
+    /// <summary>Prepares observed collection inputs without reading replay inputs before output creation.</summary>
+    private static PreparedNativeInputs PrepareNativeInputs(NativeSelection selection, IReadOnlyList<string> projects,
+        string configuration, CoverageOperationLimits limits, string output)
+    {
+        if (selection.Arguments is CollectionArguments collection)
+            return new(selection, NativeCoverageCaptureInputs.FromCollection(collection.Root, selection.Producer.TestProjects,
+                checked((int)limits.JsonBytes)), null);
+
+        if (selection.Arguments is SolutionCollectionArguments solutionCollection)
+        {
+            var (inputs, timings) = NativeCoverageCaptureInputs.FromSolutionCollection(solutionCollection.Root,
+                projects, selection.Producer.TestProjects, configuration, checked((int)limits.JsonBytes), output);
+            return new(selection, inputs, timings);
+        }
+
+        return new(selection, null, null);
+    }
 
     private static int ReportFailure(string stage, string reason, string recovery)
     {
@@ -266,7 +362,7 @@ internal static class CoverageDogfood
 
     /// <summary>Qualifies the source-bound collector package for every project/framework before labeling fresh reports.</summary>
     private static async Task ValidateCollectorVersionsAsync(string root, IReadOnlyList<string> projects,
-        string configuration, InvocationMeasurements measurements)
+        string configuration, InvocationMeasurements measurements, ICoverageRunProcessRunner? processRunner)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(300));
         await using var supervisor = new CoverageRunWatchdogSupervisor(CoverageRunWatchdogMode.Off,
@@ -276,96 +372,79 @@ internal static class CoverageDogfood
             new CoverageRunProject(path, Path.GetFullPath(path, root), "profile-" + index, false)).ToArray(), []);
         var started = Stopwatch.GetTimestamp();
         await CoverageRunDriverPreflight.ValidateAsync(CoverageRunDriver.Collector, configuration, resolution,
-            new CliWrapCoverageRunProcessRunner(), supervisor, deadline.Token, requiredCollectorVersion: CollectorPackageVersion);
+            processRunner ?? new CliWrapCoverageRunProcessRunner(), supervisor, deadline.Token,
+            requiredCollectorVersion: NativeCoverageProducerInventory.V3CollectorPackageVersion);
         measurements.Record("collector-profile", Stopwatch.GetElapsedTime(started).TotalMilliseconds, null, 0);
-        measurements.VerifiedCollectorVersion = CollectorPackageVersion;
+        measurements.VerifiedCollectorVersion = NativeCoverageProducerInventory.V3CollectorPackageVersion;
     }
 
-    private static async Task<string> Command(string root, string executable, string[] arguments,
-        InvocationMeasurements? measurements = null, string stage = "command")
-    {
-        var started = Stopwatch.GetTimestamp();
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        using var process = new Process
-        {
-            StartInfo = new(executable)
-            {
-                WorkingDirectory = root,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            }
-        };
-        foreach (var arg in arguments) process.StartInfo.ArgumentList.Add(arg);
-        process.Start();
-        var stdout = process.StandardOutput.ReadToEndAsync(deadline.Token); var stderr = process.StandardError.ReadToEndAsync(deadline.Token);
-        long? peakWorkingSet = null;
-        try
-        {
-            var exit = process.WaitForExitAsync(deadline.Token);
-            while (!exit.IsCompleted)
-            {
-                // Some runtimes cannot query a reaped child. Resource telemetry is optional and
-                // must not turn a successful v2/v3 command into a failed operation.
-                if (CoverageProcessTelemetry.TryGetPeakWorkingSet(process) is { } observed)
-                    peakWorkingSet = Math.Max(peakWorkingSet ?? 0, observed);
-                await Task.WhenAny(exit, Task.Delay(25, deadline.Token));
-            }
-            await exit;
-        }
-        catch { try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } throw; }
-        var result = await stdout; var errors = await stderr;
-        measurements?.Record(stage, Stopwatch.GetElapsedTime(started).TotalMilliseconds, peakWorkingSet, process.ExitCode);
-        if (process.ExitCode != 0 || result.Length > 1048576 || errors.Length > 1048576) throw new InvalidDataException();
-        return result.Trim();
-    }
-
-    private static async Task<string> RunGitAsync(string root, string attributeSource, string[] arguments,
+    private static async Task<string> Command(string root, string executable, IReadOnlyList<string> arguments,
+        Func<string, string, IReadOnlyList<string>, CancellationToken, Task<CoverageDogfoodCommand.Result>> commandRunner,
         InvocationMeasurements measurements, string stage)
     {
         var started = Stopwatch.GetTimestamp();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        var result = await commandRunner(root, executable, arguments, deadline.Token);
+        measurements.Record(stage, Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+            result.PeakWorkingSetBytes, result.ExitCode);
+        return result.RequireSuccessfulOutput();
+    }
+
+    /// <summary>Resolves the tree from the captured commit even if HEAD moves between Git commands.</summary>
+    /// <param name="contractVersion">The validated Dogfood contract version.</param>
+    /// <param name="runGit">Runs Git with the given attribute source, arguments, and telemetry stage.</param>
+    internal static async Task<(string Commit, string Tree)> ResolveSourceIdentityAsync(int contractVersion,
+        Func<string, string[], string, Task<string>> runGit)
+    {
+        var commit = (await runGit("HEAD", contractVersion == 3
+            ? ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]
+            : ["rev-parse", "HEAD"], "source-commit")).Trim();
+        var tree = (await runGit(commit, contractVersion == 3
+            ? ["rev-parse", "--verify", "--end-of-options", commit + "^{tree}"]
+            : ["rev-parse", commit + "^{tree}"], "source-tree")).Trim();
+        return (commit, tree);
+    }
+
+    private static async Task<string> RunGitAsync(string root, string attributeSource, string[] arguments,
+        InvocationMeasurements measurements, string stage, ICoverageRunProcessRunner? processRunner)
+    {
+        var started = Stopwatch.GetTimestamp();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var request = new CoverageRunProcessRequest("git", GitPrefix().Concat(arguments).ToArray(), root,
+        var request = new CoverageRunProcessRequest("git", CoverageFanInDiffContext.GitArgumentPrefix().Concat(arguments).ToArray(), root,
             null, null, CoverageRunProcessLease.Detached())
         {
             EnvironmentOverrides = CoverageFanInDiffContext.ChildEnvironment(attributeSource),
             StandardOutputLimitBytes = CoverageFanInDiffContext.StreamLimit,
             StrictUtf8 = true
         };
-        var result = await new CliWrapCoverageRunProcessRunner().RunAsync(request, deadline.Token).ConfigureAwait(false);
+        var result = await (processRunner ?? new CliWrapCoverageRunProcessRunner()).RunAsync(request, deadline.Token).ConfigureAwait(false);
         measurements.Record(stage, Stopwatch.GetElapsedTime(started).TotalMilliseconds, null, result.ExitCode);
         if (result.OutputTruncated || result.ExitCode != 0 || !string.IsNullOrEmpty(result.StandardError))
             throw new InvalidDataException("The pinned Git identity could not be resolved under the v3 process policy.");
         return result.StandardOutput ?? result.Output;
     }
 
-    private static string[] GitPrefix()
-    {
-        var nullDevice = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
-        return ["--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.quotePath=true",
-            "-c", "core.attributesFile=" + nullDevice, "-c", "diff.renames=true", "-c", "diff.renameLimit=1000",
-            "-c", "diff.orderFile=" + nullDevice, "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false",
-            "-c", "diff.suppressBlankEmpty=false"];
-    }
-
     private static async Task<string> ResolveDiffBaseAsync(string root, string commit, string requested,
-        InvocationMeasurements measurements)
+        InvocationMeasurements measurements, ICoverageRunProcessRunner? processRunner)
     {
-        var format = (await RunGitAsync(root, commit, ["rev-parse", "--show-object-format"], measurements, "object-format")).Trim();
+        var format = (await RunGitAsync(root, commit, ["rev-parse", "--show-object-format"], measurements, "object-format", processRunner)).Trim();
         var length = format switch { "sha1" => 40, "sha256" => 64, _ => throw new InvalidDataException("Unsupported Git object format.") };
         var resolved = (await RunGitAsync(root, commit,
-            ["rev-parse", "--verify", "--end-of-options", requested + "^{commit}"], measurements, "resolve-diff-base")).Trim();
+            ["rev-parse", "--verify", "--end-of-options", requested + "^{commit}"], measurements, "resolve-diff-base", processRunner)).Trim();
         if (resolved.Length != length || resolved.Any(value => value is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')))
             throw new InvalidDataException("The requested patch base did not resolve to a full lowercase commit ID.");
         return resolved;
     }
 
     private static async Task<string> DeriveExpectedPatchSha256Async(string root, JsonElement policy,
-        CoverageOperationLimits limits, InvocationMeasurements measurements)
+        CoverageOperationLimits limits, InvocationMeasurements measurements, ICoverageRunProcessRunner? processRunner)
     {
         var budget = new CoverageFanInBudget(limits.TotalBytes);
         var expected = new CoverageFanInExpected(policy, string.Empty);
-        var context = new CoverageFanInDiffContext(new CoverageFanInEngineRequest(expected, root), budget);
+        var context = new CoverageFanInDiffContext(new CoverageFanInEngineRequest(expected, root)
+        {
+            IdentityRunner = processRunner
+        }, budget);
         var started = Stopwatch.GetTimestamp();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(limits.OperationSeconds));
         await context.InitializeAsync(deadline.Token).ConfigureAwait(false);
@@ -376,182 +455,37 @@ internal static class CoverageDogfood
         return Convert.ToHexStringLower(SHA256.HashData(diff.Patch));
     }
 
-    /// <summary>Explicit v2/v3 policy wire whitelist. Never serialize CoverageFanInPolicy itself.</summary>
-    private static JsonElement ToVersionedPolicyElement(CoverageFanInPolicy policy, int contractVersion)
+    private static NativeCoverageProducer SelectKeycloakProducer(IReadOnlyList<NativeCoverageProducer> producers,
+        KeycloakArguments arguments)
     {
-        if (policy.ContractVersion != contractVersion || contractVersion is not (2 or 3)
-            || contractVersion == 2 && (policy.ReportProfileId is not null || policy.DiffPolicyId is not null)
-            || contractVersion == 3 && policy.ReportProfileId != ReportProfileId)
-            throw new InvalidDataException("The explicit fan-in policy version/profile selection is inconsistent.");
-        var supplements = policy.Supplements.OrderBy(x => x.Id, StringComparer.Ordinal)
-            .Select(x => x with { TestProjects = x.TestProjects?.Order(StringComparer.Ordinal).ToArray() }).ToArray();
-        var sortedPolicy = policy with
-        {
-            Gate = policy.Gate with { },
-            Instrumentation = policy.Instrumentation is null ? new() : policy.Instrumentation with { },
-            Limits = policy.Limits is null ? new() : policy.Limits with { },
-            Run = policy.Run with { },
-            Source = policy.Source with { },
-            Supplements = supplements,
-            TestProjects = policy.TestProjects.Order(StringComparer.Ordinal).ToArray()
-        };
-        object projection = contractVersion switch
-        {
-            2 => new PolicyV2Document(sortedPolicy.Gate, sortedPolicy.Instrumentation!, sortedPolicy.Limits!,
-                sortedPolicy.Run, sortedPolicy.Source, sortedPolicy.Supplements, sortedPolicy.TestProjects),
-            3 => new PolicyV3Document(3, ReportProfileId, sortedPolicy.Gate, sortedPolicy.Instrumentation!,
-                sortedPolicy.Limits!, sortedPolicy.Run, sortedPolicy.Source, sortedPolicy.Supplements, sortedPolicy.TestProjects, sortedPolicy.DiffPolicyId),
-            _ => throw new InvalidDataException("Unsupported fan-in contract version.")
-        };
-        // Keep this explicit v2/v3 whitelist because CoveragePolicyEncoding is internal to
-        // the Coverage assembly. The CLI remains the owner of canonical decoding/digest checks.
-        return JsonSerializer.SerializeToElement(projection, projection.GetType(), Json);
+        var producer = producers.SingleOrDefault(candidate => candidate.Keycloak
+                && candidate.Id == arguments.ProducerId && candidate.NativePlatform == arguments.Platform)
+            ?? throw new ArgumentException("Native producer and platform are not in the selected Keycloak coverage inventory.");
+        if (DogfoodPlatform.Current != producer.NativePlatform
+            || RuntimeInformation.OSArchitecture.ToString() != producer.OsArchitecture
+            || RuntimeInformation.ProcessArchitecture.ToString() != producer.ProcessArchitecture)
+            throw new ArgumentException("The Keycloak native producer requires an ARM64 host and ARM64 .NET process.");
+        return producer;
     }
 
-    private static object RequestProjection(object request, JsonElement policy, int contractVersion,
-        string? expectedPatchSha256)
-        => request switch
+    /// <summary>Serializes the given typed fan-in request with a previously validated policy snapshot.</summary>
+    /// <param name="contractVersion">The CLI request envelope version.</param>
+    /// <param name="request">One of the five public fan-in request types.</param>
+    /// <returns>The operation selected by the request type and its UTF-8 JSON envelope.</returns>
+    /// <exception cref="InvalidDataException">The request type is unsupported.</exception>
+    internal static (string Operation, byte[] Bytes) SerializeRequest(int contractVersion, object request)
+    {
+        var operation = request switch
         {
-            CoverageCaptureRequest capture => new CaptureRequestProjection(policy, capture.RepositoryRoot,
-                capture.OutputDirectory, capture.ProducerId, capture.CoveragePath, capture.TimingsPath,
-                capture.RawCoveragePath, capture.ImportDirectory, capture.OriginalSourceRoot, capture.OutputMode,
-                capture.RawCoveragePaths),
-            CoverageComposeRequest compose => new ComposeRequestProjection(policy, compose.RepositoryRoot,
-                compose.PrimaryCaptureDirectory, compose.SupplementaryCaptureDirectories, compose.OutputDirectory,
-                compose.OutputMode, compose.EvaluationIntent),
-            CoverageAcceptRequest accept => new AcceptRequestProjection(policy, accept.RepositoryRoot,
-                accept.PrimaryCaptureDirectory, accept.SupplementaryCaptureDirectories, accept.ComposedOutputDirectory,
-                accept.OutputDirectory, accept.OutputMode, accept.EvaluationIntent,
-                contractVersion == 3 ? expectedPatchSha256 : accept.ExpectedPatchSha256),
-            CoverageVerifyRequest verify => new VerifyRequestProjection(policy, verify.RepositoryRoot,
-                verify.PrimaryCaptureDirectory, verify.SupplementaryCaptureDirectories, verify.ComposedOutputDirectory,
-                verify.AcceptedOutputDirectory, verify.EvaluationIntent),
-            _ => throw new InvalidDataException("Unsupported fan-in request projection.")
+            CoverageCaptureRequest => "capture",
+            CoverageCollectRequest => "collect",
+            CoverageComposeRequest => "compose",
+            CoverageAcceptRequest => "accept",
+            CoverageVerifyRequest => "verify",
+            _ => throw new InvalidDataException("Unsupported fan-in request type.")
         };
-
-    private static OperationAccounting ReadOperationAccounting(string path, string operation, long expectedLimit)
-    {
-        using var document = JsonDocument.Parse(File.ReadAllBytes(path), new JsonDocumentOptions { MaxDepth = 64 });
-        var root = document.RootElement;
-        var result = root.GetProperty("result");
-        if (root.GetProperty("schemaVersion").GetInt32() != 3 || root.GetProperty("operation").GetString() != operation
-            || root.GetProperty("status").GetString() != "succeeded")
-            throw new InvalidDataException("The v3 operation result is missing or has a different contract identity.");
-        if (result.GetProperty("outcome").GetString() != "succeeded")
-            throw new InvalidDataException("The v3 operation result did not succeed.");
-        var accounting = result.GetProperty("accounting");
-        var used = accounting.GetProperty("usedBytes").GetInt64();
-        var limit = accounting.GetProperty("limitBytes").GetInt64();
-        if (used < 0 || limit != expectedLimit || used > limit)
-            throw new InvalidDataException("The v3 operation accounting is missing, inconsistent, or exceeds its fixed byte limit.");
-        long Counter(string name)
-        {
-            var value = accounting.GetProperty(name).GetInt64();
-            if (value < 0) throw new InvalidDataException("Negative v3 proof accounting.");
-            return value;
-        }
-        var record = new OperationAccounting(operation, used, limit, Counter("xmlBytes"), Counter("jsonBytes"),
-            Counter("lineRecords"), Counter("branchRecords"), Counter("stagedBytes"), Counter("stagedFiles"));
-        if (record.XmlBytes > used || record.JsonBytes > used || record.StagedBytes > used
-            || record.LineRecords + record.BranchRecords > 4_000_000 || record.StagedFiles > 10_000)
-            throw new InvalidDataException("V3 proof counters exceed unchanged admission limits.");
-        return record;
+        return (operation, JsonSerializer.SerializeToUtf8Bytes(new { schemaVersion = contractVersion, operation, request }, Json));
     }
 
-    private static async Task WriteShadowProofAsync(string output, string operation, CoverageFanInPolicy policy,
-        string gitVersion, InvocationMeasurements measurements, IReadOnlyList<OperationAccounting> accounting,
-        string? expectedPatchSha256, long totalBytesLimit)
-    {
-        if (accounting.Count == 0 || accounting.Any(x => x.UsedBytes > x.LimitBytes))
-            throw new InvalidDataException("The v3 shadow is missing operation-local decoded/staged budget accounting.");
-        var outputFiles = Directory.EnumerateFiles(output, "*", SearchOption.AllDirectories)
-            .Where(path => !string.Equals(Path.GetFileName(path), ShadowProofFileName, StringComparison.Ordinal))
-            .Select(path => new FileInfo(path)).ToArray();
-        var outputBytes = outputFiles.Aggregate(0L, (sum, file) => checked(sum + file.Length));
-        using var ownProcess = Process.GetCurrentProcess();
-        var ownPeak = CoverageProcessTelemetry.TryGetPeakWorkingSet(ownProcess);
-        var observedPeaks = measurements.Processes.Where(x => x.PeakWorkingSetBytes is > 0)
-            .Select(x => x.PeakWorkingSetBytes!.Value).Concat(ownPeak is { } ownValue ? [ownValue] : Array.Empty<long>()).ToArray();
-        var commandsWithinDeadline = measurements.Processes.All(x => x.ElapsedMilliseconds <= policy.Limits!.OperationSeconds * 1000d);
-        var proof = new
-        {
-            schemaVersion = 1,
-            contractVersion = policy.ContractVersion,
-            reportProfileId = policy.ReportProfileId,
-            operation,
-            run = new { scope = policy.Run.RunScope, id = policy.Run.RunId, attempt = policy.Run.Attempt },
-            source = new { commit = policy.Source.Commit, tree = policy.Source.Tree, sdk = policy.Source.Sdk, configuration = policy.Source.Configuration },
-            collector = new { packageId = "coverlet.collector", verifiedVersion = measurements.VerifiedCollectorVersion },
-            runtime = new
-            {
-                operatingSystem = RuntimeInformation.OSDescription,
-                architecture = RuntimeInformation.OSArchitecture.ToString(),
-                framework = RuntimeInformation.FrameworkDescription,
-                gitVersion
-            },
-            diff = new { baseCommit = policy.Gate.DiffBase, expectedPatchSha256 },
-            limits = new { totalBytes = totalBytesLimit, operationSeconds = policy.Limits!.OperationSeconds, identitySeconds = policy.Limits.IdentitySeconds },
-            accounting = new
-            {
-                scope = "UsedBytes is the existing logical operation budget for streams, distinct Git blob work, retained inputs, and staged publication; it does not measure XML DOM heap or peak staged storage.",
-                operations = accounting,
-                maximumOperationUsedBytes = accounting.Max(x => x.UsedBytes),
-                logicalOperationBudgetWithinTotalBytes = accounting.All(x => x.UsedBytes <= x.LimitBytes && x.LimitBytes == totalBytesLimit),
-                expectedPatchDiffBytes = measurements.ExpectedPatchBudgetBytes,
-                maximumAdmittedXmlBytes = accounting.Max(x => x.XmlBytes),
-                maximumAdmittedJsonBytes = accounting.Max(x => x.JsonBytes),
-                maximumAdmittedRecords = accounting.Max(x => x.LineRecords + x.BranchRecords),
-                maximumStagedBytes = accounting.Max(x => x.StagedBytes),
-                maximumStagedFiles = accounting.Max(x => x.StagedFiles)
-            },
-            retainedOutput = new { bytes = outputBytes, files = outputFiles.Length },
-            process = new
-            {
-                peakWorkingSetMeasurement = "Maximum observed Process.PeakWorkingSet64 for this adapter and its direct child processes; child Git processes supervised inside the CLI are not sampled individually.",
-                peakWorkingSetBytes = observedPeaks.Length == 0 ? (long?)null : observedPeaks.Max(),
-                measuredProcessCount = observedPeaks.Length,
-                elapsedMilliseconds = Stopwatch.GetElapsedTime(measurements.StartedAt).TotalMilliseconds,
-                commandsWithinOperationDeadline = commandsWithinDeadline,
-                commands = measurements.Processes
-            },
-            completed = true
-        };
-        if (!commandsWithinDeadline || !proof.accounting.logicalOperationBudgetWithinTotalBytes)
-            throw new InvalidDataException("The v3 shadow exceeded a recorded existing operation limit.");
-        await File.WriteAllBytesAsync(Path.Join(output, ShadowProofFileName), JsonSerializer.SerializeToUtf8Bytes(proof, Json));
-    }
 
-    private sealed record PolicyV2Document(CoverageGatePolicy Gate, CoverageInstrumentation Instrumentation,
-        CoverageOperationLimits Limits, CoverageRunIdentity Run, CoverageSourceIdentity Source,
-        IReadOnlyList<CoverageSupplement> Supplements, IReadOnlyList<string> TestProjects);
-    private sealed record PolicyV3Document(int ContractVersion, string ReportProfileId, CoverageGatePolicy Gate,
-        CoverageInstrumentation Instrumentation, CoverageOperationLimits Limits, CoverageRunIdentity Run,
-        CoverageSourceIdentity Source, IReadOnlyList<CoverageSupplement> Supplements, IReadOnlyList<string> TestProjects,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DiffPolicyId);
-    private sealed record CaptureRequestProjection(JsonElement Policy, string RepositoryRoot, string OutputDirectory,
-        string ProducerId, string? CoveragePath, string? TimingsPath, string? RawCoveragePath, string? ImportDirectory,
-        string? OriginalSourceRoot, CoverageOutputMode OutputMode, IReadOnlyDictionary<string, string>? RawCoveragePaths);
-    private sealed record ComposeRequestProjection(JsonElement Policy, string RepositoryRoot, string PrimaryCaptureDirectory,
-        IReadOnlyList<string> SupplementaryCaptureDirectories, string OutputDirectory, CoverageOutputMode OutputMode,
-        CoverageEvaluationIntent EvaluationIntent);
-    private sealed record AcceptRequestProjection(JsonElement Policy, string RepositoryRoot, string PrimaryCaptureDirectory,
-        IReadOnlyList<string> SupplementaryCaptureDirectories, string ComposedOutputDirectory, string OutputDirectory,
-        CoverageOutputMode OutputMode, CoverageEvaluationIntent EvaluationIntent,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExpectedPatchSha256);
-    private sealed record VerifyRequestProjection(JsonElement Policy, string RepositoryRoot, string PrimaryCaptureDirectory,
-        IReadOnlyList<string> SupplementaryCaptureDirectories, string ComposedOutputDirectory, string AcceptedOutputDirectory,
-        CoverageEvaluationIntent EvaluationIntent);
-    private sealed record OperationAccounting(string Operation, long UsedBytes, long LimitBytes,
-        long XmlBytes, long JsonBytes, long LineRecords, long BranchRecords, long StagedBytes, long StagedFiles);
-    private sealed record ProcessMeasurement(string Stage, double ElapsedMilliseconds, long? PeakWorkingSetBytes, int ExitCode);
-
-    private sealed class InvocationMeasurements
-    {
-        internal long StartedAt { get; } = Stopwatch.GetTimestamp();
-        internal List<ProcessMeasurement> Processes { get; } = [];
-        internal long ExpectedPatchBudgetBytes { get; set; }
-        internal string? VerifiedCollectorVersion { get; set; }
-        internal void Record(string stage, double elapsedMilliseconds, long? peakWorkingSetBytes, int exitCode) =>
-            Processes.Add(new(stage, elapsedMilliseconds, peakWorkingSetBytes, exitCode));
-    }
 }

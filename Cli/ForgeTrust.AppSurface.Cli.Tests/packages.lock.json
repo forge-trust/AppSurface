@@ -899,6 +899,12 @@
           "ForgeTrust.AppSurface.Evidence.Coverage": "[0.1.0, )"
         }
       },
+      "forgetrust.appsurface.coverage.dogfood": {
+        "type": "Project",
+        "dependencies": {
+          "ForgeTrust.AppSurface.Coverage": "[0.1.0, )"
+        }
+      },
       "forgetrust.appsurface.deployment": {
         "type": "Project"
       },

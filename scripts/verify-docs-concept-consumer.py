@@ -346,7 +346,7 @@ def restore_build_and_run_consumer(
     require_dependency_pin(docs_package_path, CONTRACTS_PACKAGE, package_version)
 
     consumer = work_dir / "consumer"
-    shutil.copytree(CONSUMER_FIXTURE, consumer)
+    shutil.copytree(CONSUMER_FIXTURE, consumer, ignore=shutil.ignore_patterns("bin", "obj"))
     config_path = consumer / "NuGet.config"
     create_nuget_config(config_path, artifacts_dir)
     project = consumer / "DocsConceptConsumer.csproj"

@@ -1,3 +1,5 @@
+using ForgeTrust.AppSurface.Auth.Keycloak;
+
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
 /// <summary>
@@ -62,12 +64,12 @@ public static class AppSurfaceKeycloakDefaults
     /// <summary>
     /// Default surname assigned to locally seeded Keycloak proof users.
     /// </summary>
-    public const string SeededUserLastName = "Local User";
+    public const string SeededUserLastName = RealmBaselineSeededUserProfile.LastName;
 
     /// <summary>
     /// Default email domain assigned to locally seeded Keycloak proof users.
     /// </summary>
-    public const string SeededUserEmailDomain = "appsurface.local";
+    public const string SeededUserEmailDomain = RealmBaselineSeededUserProfile.EmailDomain;
 
     /// <summary>
     /// Default bounded wait used by readiness probes.
@@ -88,5 +90,5 @@ public static class AppSurfaceKeycloakDefaults
     /// </summary>
     /// <param name="username">The seeded user's configured username.</param>
     /// <returns>The local-only email address for the user.</returns>
-    public static string SeededUserEmail(string username) => $"{username}@{SeededUserEmailDomain}";
+    public static string SeededUserEmail(string username) => RealmBaselineSeededUserProfile.Email(username);
 }

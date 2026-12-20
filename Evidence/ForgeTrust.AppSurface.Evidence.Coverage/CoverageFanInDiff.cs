@@ -112,7 +112,7 @@ internal sealed class CoverageFanInDiffContext(CoverageFanInEngineRequest reques
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(request.Expected.Limits.GetProperty("identitySeconds").GetInt32()));
         var runner = request.IdentityRunner ?? new CliWrapCoverageRunProcessRunner();
-        var command = new CoverageRunProcessRequest("git", Prefix().Concat(arguments).ToArray(), workingDirectory ?? _root,
+        var command = new CoverageRunProcessRequest("git", GitArgumentPrefix().Concat(arguments).ToArray(), workingDirectory ?? _root,
             null, null, CoverageRunProcessLease.Detached())
         {
             // A submodule is a separate object database: its identity probes must use its own
@@ -134,7 +134,9 @@ internal sealed class CoverageFanInDiffContext(CoverageFanInEngineRequest reques
         return result.StandardOutput ?? result.Output;
     }
 
-    private static string[] Prefix()
+    /// <summary>Returns the fixed Git arguments used for pinned evidence commands.</summary>
+    /// <remarks>Dogfood uses the same prefix for source identity commands. Callers supply their own child environment and deadline.</remarks>
+    internal static string[] GitArgumentPrefix()
     {
         var nullDevice = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
         return ["--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.quotePath=true",
@@ -286,7 +288,7 @@ internal sealed class CoverageFanInDiffContext(CoverageFanInEngineRequest reques
     private async Task<byte[]> ReadBlobAsync(string objectId, long expectedSize, CancellationToken token)
     {
         var runner = request.IdentityRunner ?? new CliWrapCoverageRunProcessRunner();
-        var command = new CoverageRunProcessRequest("git", Prefix().Concat(["cat-file", "blob", objectId]).ToArray(), _root,
+        var command = new CoverageRunProcessRequest("git", GitArgumentPrefix().Concat(["cat-file", "blob", objectId]).ToArray(), _root,
             null, null, CoverageRunProcessLease.Detached())
         {
             EnvironmentOverrides = _environment,

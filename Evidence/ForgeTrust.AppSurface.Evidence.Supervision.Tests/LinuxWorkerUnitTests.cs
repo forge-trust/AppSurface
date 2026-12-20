@@ -7,6 +7,10 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 /// <summary>Recipe data controls only; these do not dispatch D-Bus calls or establish protected ownership.</summary>
 public sealed partial class LinuxWorkerUnitTests
 {
+    private static readonly TimeSpan TestGuard = TimeSpan.FromSeconds(5);
+    private static readonly LinuxCgroupSample AbsentGroup = new(false, null, null, null, null, null);
+    private static readonly LinuxCgroupSample EmptyGroup = new(true, false, false, 0, 28, 100);
+
     [Fact]
     public void FixedArgumentsAndPolicyCannotAddCallerWorkOrWritablePaths()
     {
@@ -531,7 +535,7 @@ public sealed partial class LinuxWorkerUnitTests
             Assert.Equal(startup.Token, token);
             calls.Add("read");
             return Task.FromResult(samples.Dequeue());
-        }, () => calls.Add("output"), startup.Token).WaitAsync(TimeSpan.FromSeconds(5));
+        }, () => calls.Add("output"), startup.Token).WaitAsync(TestGuard);
 
         Assert.Same(running, result);
         Assert.Equal(["read", "output", "read"], calls);
@@ -599,7 +603,7 @@ public sealed partial class LinuxWorkerUnitTests
         {
             Assert.Equal(monitor.Token, token);
             return Task.FromResult(samples.Dequeue());
-        }, monitor.Token).WaitAsync(TimeSpan.FromSeconds(5));
+        }, monitor.Token).WaitAsync(TestGuard);
 
         Assert.Same(terminal, result);
         Assert.Equal(17, result.ExecMainStatus);
@@ -624,7 +628,7 @@ public sealed partial class LinuxWorkerUnitTests
             Assert.Equal(monitor.Token, token);
             reads++;
             return Task.FromResult(samples.Dequeue());
-        }, monitor.Token).WaitAsync(TimeSpan.FromSeconds(5));
+        }, monitor.Token).WaitAsync(TestGuard);
 
         Assert.Same(terminal, result);
         Assert.Equal(2, reads);
@@ -696,8 +700,8 @@ public sealed partial class LinuxWorkerUnitTests
         var stopped = Stopped(running);
         var samples = new Queue<LinuxUnitProperties>(
             [running, stopped with { ExecMainPid = stopped.ExecMainPid + 1 }, stopped, stopped, stopped]);
-        var empty = new LinuxCgroupSample(true, false, false, 0, 28, 100);
-        var groups = new Queue<LinuxCgroupSample>([empty with { Populated = true }, empty with { Frozen = true }, empty]);
+        var groups = new Queue<LinuxCgroupSample>(
+            [EmptyGroup with { Populated = true }, EmptyGroup with { Frozen = true }, EmptyGroup]);
         var calls = new List<string>();
 
         await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, running.MainPid, token =>
@@ -710,23 +714,37 @@ public sealed partial class LinuxWorkerUnitTests
             Assert.Equal(cleanup.Token, token);
             calls.Add("group");
             return groups.Dequeue();
-        }, cleanup.Token).WaitAsync(TimeSpan.FromSeconds(5));
+        }, cleanup.Token).WaitAsync(TestGuard);
 
         Assert.Equal(["unit", "unit", "unit", "group", "unit", "group", "unit", "group"], calls);
         Assert.Empty(samples);
         Assert.Empty(groups);
     }
 
+    /// <summary>Each mismatch changes one part of a previously accepted systemd recovery response.</summary>
+    public enum RecoveryMismatch
+    {
+        WrongUnit,
+        WrongOwner,
+        ExtraOwner,
+        DuplicateOwner,
+        EmptyOwners,
+        ScalarOwner,
+        NumericOwners,
+        MissingBindsTo,
+        WrongExecutable,
+        IgnoreFailure,
+        ChangedArgument,
+        ExtraArgument,
+        MalformedExecStart
+    }
+
+    /// <summary>Run each mismatch as an independent, named test case.</summary>
+    public static TheoryData<RecoveryMismatch> RecoveryMismatches => new(Enum.GetValues<RecoveryMismatch>());
+
     [Theory]
-    [InlineData("name")]
-    [InlineData("owner")]
-    [InlineData("missing")]
-    [InlineData("command")]
-    [InlineData("ignore-failure")]
-    [InlineData("arguments")]
-    [InlineData("extra")]
-    [InlineData("malformed")]
-    public void RecoveryRequiresTheOriginalUnitOwnerAndCompleteCommand(string mutation)
+    [MemberData(nameof(RecoveryMismatches))]
+    public void RecoveryRequiresTheOriginalUnitOwnerAndCompleteCommand(RecoveryMismatch mutation)
     {
         using var output = BorrowedOutput();
         using var error = BorrowedError();
@@ -736,28 +754,45 @@ public sealed partial class LinuxWorkerUnitTests
             ["Id"] = recipe.Unit.Value,
             ["BindsTo"] = recipe.Properties["BindsTo"]
         };
-        var argv = recipe.Arguments.ToArray();
         var service = new Dictionary<string, VariantValue> { ["ExecStart"] = Commands() };
         LinuxSystemdBackend.RequireRecoveryIdentity(recipe, unit, service);
         switch (mutation)
         {
-            case "name": unit["Id"] = "canary"; break;
-            case "owner": unit["BindsTo"] = VariantValue.Array(new[] { "canary" }); break;
-            case "missing": unit.Remove("BindsTo"); break;
-            case "command": service["ExecStart"] = Commands("canary"); break;
-            case "ignore-failure": service["ExecStart"] = Commands(ignoreFailure: true); break;
-            case "arguments": argv[^1] = "canary"; service["ExecStart"] = Commands(); break;
-            case "extra": argv = [.. argv, "canary"]; service["ExecStart"] = Commands(); break;
-            case "malformed": service["ExecStart"] = "canary"; break;
+            case RecoveryMismatch.WrongUnit: unit["Id"] = "canary"; break;
+            case RecoveryMismatch.WrongOwner: unit["BindsTo"] = VariantValue.Array(new[] { "canary" }); break;
+            case RecoveryMismatch.ExtraOwner:
+                unit["BindsTo"] = VariantValue.Array(new[] { recipe.Owner.Value, "canary" });
+                break;
+            case RecoveryMismatch.DuplicateOwner:
+                unit["BindsTo"] = VariantValue.Array(new[] { recipe.Owner.Value, recipe.Owner.Value });
+                break;
+            case RecoveryMismatch.EmptyOwners:
+                unit["BindsTo"] = VariantValue.Array(System.Array.Empty<string>());
+                break;
+            case RecoveryMismatch.ScalarOwner: unit["BindsTo"] = recipe.Owner.Value; break;
+            case RecoveryMismatch.NumericOwners: unit["BindsTo"] = VariantValue.Array(new uint[] { 1 }); break;
+            case RecoveryMismatch.MissingBindsTo: unit.Remove("BindsTo"); break;
+            case RecoveryMismatch.WrongExecutable: service["ExecStart"] = Commands("canary"); break;
+            case RecoveryMismatch.IgnoreFailure: service["ExecStart"] = Commands(ignoreFailure: true); break;
+            case RecoveryMismatch.ChangedArgument:
+                var changed = recipe.Arguments.ToArray();
+                changed[^1] = "canary";
+                service["ExecStart"] = Commands(arguments: changed);
+                break;
+            case RecoveryMismatch.ExtraArgument:
+                service["ExecStart"] = Commands(arguments: [.. recipe.Arguments, "canary"]);
+                break;
+            case RecoveryMismatch.MalformedExecStart: service["ExecStart"] = "canary"; break;
             default: throw new ArgumentOutOfRangeException(nameof(mutation));
         }
         AssertClosed(() => LinuxSystemdBackend.RequireRecoveryIdentity(recipe, unit, service));
 
-        VariantValue Commands(string? executable = null, bool ignoreFailure = false) =>
+        VariantValue Commands(string? executable = null, bool ignoreFailure = false,
+            IReadOnlyList<string>? arguments = null) =>
             new Array<Struct<string, Array<string>, bool, ulong, ulong, ulong, ulong, uint, int, int>>
             {
-                Struct.Create(executable ?? recipe.Arguments[0], new Array<string>(argv), ignoreFailure,
-                    0ul, 0ul, 0ul, 0ul, 123u, 0, 0)
+                Struct.Create(executable ?? recipe.Arguments[0], new Array<string>(arguments ?? recipe.Arguments),
+                    ignoreFailure, 0ul, 0ul, 0ul, 0ul, 123u, 0, 0)
             }.AsVariantValue();
     }
 
@@ -814,12 +849,12 @@ public sealed partial class LinuxWorkerUnitTests
         var probes = 0;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, null, _ => Task.FromResult(failed),
-                _ => { probes++; return new(false, null, null, null, null, null); }, cancelled.Token));
+                _ => { probes++; return AbsentGroup; }, cancelled.Token));
         Assert.Equal(0, probes);
 
         await LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, null, _ => Task.FromResult(failed),
-            _ => { probes++; return new(false, null, null, null, null, null); }, default,
-            allowPreSpawnFailure: true).WaitAsync(TimeSpan.FromSeconds(5));
+            _ => { probes++; return AbsentGroup; }, default,
+            allowPreSpawnFailure: true).WaitAsync(TestGuard);
         Assert.Equal(1, probes);
     }
 
@@ -836,7 +871,7 @@ public sealed partial class LinuxWorkerUnitTests
         {
             Assert.Equal(1, ++reads);
             return Task.FromResult(stopped);
-        }, _ => new LinuxCgroupSample(false, null, null, null, null, null), default).WaitAsync(TimeSpan.FromSeconds(5));
+        }, _ => AbsentGroup, default).WaitAsync(TestGuard);
 
         Assert.Equal(1, reads);
     }
@@ -851,13 +886,56 @@ public sealed partial class LinuxWorkerUnitTests
 
         var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
             LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, stopped.ExecMainPid, _ => Task.FromResult(stopped),
-                _ => new LinuxCgroupSample(true, false, false, 0, 28, null), default).WaitAsync(TimeSpan.FromSeconds(5)));
+                _ => EmptyGroup with { KernelInode = null }, default).WaitAsync(TestGuard));
 
         Assert.Equal("ASEVD410", failure.Code);
     }
 
-    [Fact]
-    public async Task SettlementWaitHonorsTheOriginalCancellationBeforeAnotherSample()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StoppedMainPermitsTheFirstGroupProbeOnlyWhileCleanupIsLive(bool cancelDuringRead)
+    {
+        using var output = BorrowedOutput();
+        using var error = BorrowedError();
+        using var cleanup = new CancellationTokenSource();
+        var recipe = Create(output, error);
+        var workerPid = Running(recipe).MainPid;
+        var stopped = StoppedWithNoPendingJob(recipe);
+        var reads = 0;
+        var probes = 0;
+
+        // The live case must reach the group check with the same sample, without a polling retry.
+        var settlement = LinuxWorkerProcess.WaitForStoppedUnitAndGroupAsync(recipe, workerPid, token =>
+        {
+            Assert.Equal(1, ++reads);
+            Assert.Equal(cleanup.Token, token);
+            if (cancelDuringRead) cleanup.Cancel();
+            return Task.FromResult(stopped);
+        }, token =>
+        {
+            probes++;
+            Assert.Equal(cleanup.Token, token);
+            return EmptyGroup;
+        }, cleanup.Token);
+
+        if (cancelDuringRead)
+        {
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => settlement.WaitAsync(TestGuard));
+            Assert.Equal(cleanup.Token, cancelled.CancellationToken);
+        }
+        else
+        {
+            await settlement.WaitAsync(TestGuard);
+        }
+        Assert.Equal(1, reads);
+        Assert.Equal(cancelDuringRead ? 0 : 1, probes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationDuringTheGroupProbePreventsSettlementAndFurtherReads(bool populated)
     {
         using var output = BorrowedOutput();
         using var error = BorrowedError();
@@ -875,8 +953,9 @@ public sealed partial class LinuxWorkerUnitTests
             {
                 Assert.Equal(cleanup.Token, token);
                 cleanup.Cancel();
-                return new LinuxCgroupSample(true, true, false, 0, 28, 100);
-            }, cleanup.Token).WaitAsync(TimeSpan.FromSeconds(5)));
+                // Even an empty group cannot authorize settlement after cancellation.
+                return EmptyGroup with { Populated = populated };
+            }, cleanup.Token).WaitAsync(TestGuard));
 
         Assert.Equal(cleanup.Token, cancelled.CancellationToken);
     }
@@ -961,6 +1040,10 @@ public sealed partial class LinuxWorkerUnitTests
 
     private static LinuxUnitProperties Stopped(LinuxUnitProperties running) =>
         Exited(running, status: 0) with { ActiveState = "inactive", SubState = "dead" };
+
+    // A zero ID and root path confirm that no job remains. Missing fields give no such assurance.
+    private static LinuxUnitProperties StoppedWithNoPendingJob(LinuxWorkerUnit recipe) =>
+        Stopped(Running(recipe)) with { JobId = 0, JobPath = "/" };
 
     private static LinuxWorkerUnit Create(SafeFileHandle output, SafeFileHandle error, string socket = "/run/broker/control.sock",
         uint uid = 65010, uint gid = 65011, string entry = "/run/tool/appsurface.dll", string outputParent = "/run/output",
