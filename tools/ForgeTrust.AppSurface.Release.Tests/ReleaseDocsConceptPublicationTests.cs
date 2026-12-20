@@ -699,15 +699,27 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
         Directory.CreateDirectory(TestPathUtils.PathUnder(verificationRoot, "bridges"));
         var releases = new Dictionary<string, ReleaseEntry>(StringComparer.Ordinal);
         releases.Add("1.0.0", await CreateReleaseAsync(verificationRoot, "1.0.0", "guides/start", "export/start.html",
-            "Start guide", includeSidecar: true, invalidSidecar: invalidInput is "sidecar" or "sidecar-schema", privateContent: false,
-            invalidSidecarSchema: invalidInput == "sidecar-schema", includePolicyMarkup: includePolicyMarkup,
-            includeRefreshMarkup: includeRefreshMarkup, includeFenceMarkup: includeFenceMarkup));
+            "Start guide", new ReleaseFixtureOptions
+            {
+                IncludeSidecar = true,
+                InvalidSidecar = invalidInput is "sidecar" or "sidecar-schema",
+                InvalidSidecarSchema = invalidInput == "sidecar-schema",
+                IncludePolicyMarkup = includePolicyMarkup,
+                IncludeRefreshMarkup = includeRefreshMarkup,
+                IncludeFenceMarkup = includeFenceMarkup
+            }));
         releases.Add("2.0.0", await CreateReleaseAsync(verificationRoot, "2.0.0", "guides/quick-start", "export/quick-start.html",
-            "Quick start", includeSidecar: includeRecoveryPages || noSelectedLocale, invalidSidecar: false, privateContent: false,
-            legacyRouteManifest: legacyRouteManifest, includeSearchIndex: true,
-            includeRecoveryPages: includeRecoveryPages, noSelectedLocale: noSelectedLocale, includeRefreshMarkup: includeRefreshMarkup));
+            "Quick start", new ReleaseFixtureOptions
+            {
+                IncludeSidecar = includeRecoveryPages || noSelectedLocale,
+                LegacyRouteManifest = legacyRouteManifest,
+                IncludeSearchIndex = true,
+                IncludeRecoveryPages = includeRecoveryPages,
+                NoSelectedLocale = noSelectedLocale,
+                IncludeRefreshMarkup = includeRefreshMarkup
+            }));
         releases.Add("9.0.0", await CreateReleaseAsync(verificationRoot, "9.0.0", "secret", "export/secret.html",
-            "Private release", includeSidecar: false, invalidSidecar: false, privateContent: true));
+            "Private release", new ReleaseFixtureOptions { PrivateContent = true }));
 
         var mapBytes = invalidInput == "bridge"
             ? Encoding.UTF8.GetBytes("{\"schema\":\"unsupported-bridge-v99\",\"concepts\":[]}")
@@ -754,22 +766,19 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
     }
 
     private static async Task<ReleaseEntry> CreateReleaseAsync(string root, string version, string route, string artifact,
-        string title, bool includeSidecar, bool invalidSidecar, bool privateContent, bool invalidSidecarSchema = false,
-        bool legacyRouteManifest = false, bool includeSearchIndex = false, bool includePolicyMarkup = false,
-        bool includeRecoveryPages = false, bool noSelectedLocale = false, bool includeRefreshMarkup = false,
-        bool includeFenceMarkup = false)
+        string title, ReleaseFixtureOptions options)
     {
-        if (legacyRouteManifest) artifact = "guides/quick-start.html";
+        if (options.LegacyRouteManifest) artifact = "guides/quick-start.html";
         var exactTreePath = TestPathUtils.PathUnder(root, "releases", version);
         var artifactPath = TestPathUtils.PathUnder(exactTreePath, artifact);
         Directory.CreateDirectory(Path.GetDirectoryName(artifactPath)!);
-        var htmlContent = privateContent
+        var htmlContent = options.PrivateContent
             ? "private-release-content"
             : "Readable exact-version guide with a UTF-8 detail: café.";
-        var legacyAssets = legacyRouteManifest
+        var legacyAssets = options.LegacyRouteManifest
             ? "<link rel=\"stylesheet\" href=\"/docs/theme.css\"><meta http-equiv=\"refresh\" content=\"0; url=/docs/guides/quick-start.html\">"
             : string.Empty;
-        var refreshMarkup = includeRefreshMarkup
+        var refreshMarkup = options.IncludeRefreshMarkup
             ? """
               <meta data-refresh="double" http-equiv="refresh" content="0; URL=&quot;/docs/guides/start.html?view=full&amp;lang=en#part&quot;">
               <meta data-refresh="single" http-equiv="refresh" content="1; url='/docs/guides/start.html'">
@@ -779,20 +788,20 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
               <meta data-refresh="relative" http-equiv="refresh" content="5; url=relative.html">
               """
             : string.Empty;
-        var legacyAssetBody = legacyRouteManifest
+        var legacyAssetBody = options.LegacyRouteManifest
             ? "<img src=\"/docs/images/logo.svg\"><form action=\"/docs/guides/quick-start.html\"><button>Continue</button></form>"
             : string.Empty;
-        var policyMarkup = includePolicyMarkup
+        var policyMarkup = options.IncludePolicyMarkup
             ? "<script data-as-theme-preference-bootstrap nonce=\"bootstrap-nonce\">" + ReadThemeBootstrapScript()
                 + "</script><style nonce=\"style-nonce\">html { color: navy; }</style>"
             : string.Empty;
-        var fenceMarkup = includeFenceMarkup ? FenceModuleMarkup : string.Empty;
+        var fenceMarkup = options.IncludeFenceMarkup ? FenceModuleMarkup : string.Empty;
         var html = "<!doctype html><html lang=\"en\"><head><title>" + title + "</title>"
             + "<link rel=\"canonical\" href=\"https://docs.example/" + route + "\">" + legacyAssets + refreshMarkup + policyMarkup + fenceMarkup + "</head>"
-            + "<body><main><h1" + (includePolicyMarkup ? " style=\"color: red\" nonce=\"heading-nonce\"" : string.Empty) + ">" + title
+            + "<body><main><h1" + (options.IncludePolicyMarkup ? " style=\"color: red\" nonce=\"heading-nonce\"" : string.Empty) + ">" + title
             + "</h1><p>" + htmlContent + "</p>" + legacyAssetBody + "</main></body></html>";
         await File.WriteAllTextAsync(artifactPath, html, new UTF8Encoding(false));
-        if (includeFenceMarkup)
+        if (options.IncludeFenceMarkup)
         {
             var viewer = TestPathUtils.PathUnder(exactTreePath, "docs", "_fence-assets", "likec4", "viewer.js");
             Directory.CreateDirectory(Path.GetDirectoryName(viewer)!);
@@ -805,21 +814,21 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
                 + "</head><body><h1>Landing</h1></body></html>", new UTF8Encoding(false));
         }
 
-        if (legacyRouteManifest)
+        if (options.LegacyRouteManifest)
         {
             await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "theme.css"), "main { color: black; }");
             var imagePath = TestPathUtils.PathUnder(exactTreePath, "images", "logo.svg");
             Directory.CreateDirectory(Path.GetDirectoryName(imagePath)!);
             await File.WriteAllTextAsync(imagePath, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>");
         }
-        if (includeSearchIndex)
+        if (options.IncludeSearchIndex)
         {
             var searchIndex = """{"documents":[{"path":"/docs/guides/quick-start.html","canonical":"/docs/guides/quick-start.html"},{"path":"/other/path","nested":[{"path":"/docs/assets/related.html"},{"path":"relative/path"}]},{"path":7}]}""";
             await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "search-index.json"), searchIndex, new UTF8Encoding(false));
             var searchPage = "<!doctype html><html><head><title>Search</title></head><body><h1>Search</h1></body></html>";
             await File.WriteAllTextAsync(TestPathUtils.PathUnder(exactTreePath, "search.html"), searchPage, new UTF8Encoding(false));
         }
-        if (includeRecoveryPages)
+        if (options.IncludeRecoveryPages)
         {
             foreach (var (extraArtifact, content) in new[]
             {
@@ -833,7 +842,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             }
         }
 
-        var routeManifest = legacyRouteManifest
+        var routeManifest = options.LegacyRouteManifest
             ? JsonSerializer.SerializeToUtf8Bytes(new
             {
                 schema = "appsurface-docs-route-manifest-v1",
@@ -852,7 +861,7 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             {
                 schema = "appsurface-docs-route-manifest-v1",
                 htmlUrlBase = "export-root",
-                entries = includeRecoveryPages
+                entries = options.IncludeRecoveryPages
                     ? new object[]
                     {
                         RouteEntry(string.Empty, "export/index.html"),
@@ -866,24 +875,24 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
             }, WebJson);
         await File.WriteAllBytesAsync(TestPathUtils.PathUnder(exactTreePath, RouteManifestName), routeManifest);
 
-        if (includeSidecar)
+        if (options.IncludeSidecar)
         {
-            var sidecar = invalidSidecar
-                ? invalidSidecarSchema
+            var sidecar = options.InvalidSidecar
+                ? options.InvalidSidecarSchema
                     ? Encoding.UTF8.GetBytes("{\"schema\":\"unsupported-docs-concepts-v99\",\"identityCoverage\":\"complete\",\"pages\":[]}")
                     : Encoding.UTF8.GetBytes("{\"schema\":\"appsurface-docs-concepts-v1\",\"identityCoverage\":\"complete\",\"pages\":[{\"canonicalRoutePath\":\"guides/start\",\"locale\":\"en\",\"conceptId\":\"Invalid Concept\",\"title\":\"Start guide\",\"anchorIds\":[]}]}")
                 : JsonSerializer.SerializeToUtf8Bytes(new
                 {
                     schema = "appsurface-docs-concepts-v1",
-                    identityCoverage = noSelectedLocale || includeRecoveryPages ? "partial" : "complete",
-                    pages = includeRecoveryPages
+                    identityCoverage = options.NoSelectedLocale || options.IncludeRecoveryPages ? "partial" : "complete",
+                    pages = options.IncludeRecoveryPages
                         ? new object[]
                         {
                             new { canonicalRoutePath = "", locale = "en", conceptId = (string?)null, title = "Home", anchorIds = Array.Empty<string>(), sectionLanding = false },
                             new { canonicalRoutePath = "guides/section", locale = "en", conceptId = (string?)null, title = "Section", anchorIds = Array.Empty<string>(), sectionLanding = true },
                             new { canonicalRoutePath = route, locale = "en", conceptId = (string?)null, title, anchorIds = new[] { "overview" }, sectionLanding = false }
                         }
-                        : noSelectedLocale
+                        : options.NoSelectedLocale
                             ? new object[] { new { canonicalRoutePath = route, locale = "fr", conceptId = (string?)null, title, anchorIds = new[] { "overview" }, sectionLanding = false } }
                             : new object[] { new { canonicalRoutePath = route, locale = "en", conceptId = (string?)"setup", title, anchorIds = new[] { "overview" }, sectionLanding = false } }
                 }, WebJson);
@@ -1061,6 +1070,21 @@ public sealed class ReleaseDocsConceptPublicationTests : IDisposable
     }
 
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
+
+    private sealed record ReleaseFixtureOptions
+    {
+        public bool IncludeSidecar { get; init; }
+        public bool InvalidSidecar { get; init; }
+        public bool PrivateContent { get; init; }
+        public bool InvalidSidecarSchema { get; init; }
+        public bool LegacyRouteManifest { get; init; }
+        public bool IncludeSearchIndex { get; init; }
+        public bool IncludePolicyMarkup { get; init; }
+        public bool IncludeRecoveryPages { get; init; }
+        public bool NoSelectedLocale { get; init; }
+        public bool IncludeRefreshMarkup { get; init; }
+        public bool IncludeFenceMarkup { get; init; }
+    }
 
     private sealed record Fixture(string VerificationRoot, IReadOnlyDictionary<string, ReleaseEntry> Releases);
     private sealed record ReleaseEntry(string Version, string ExactTreePath, string Pin);

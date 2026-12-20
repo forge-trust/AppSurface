@@ -32,6 +32,7 @@
     <None Include="assets/package-lock.json" Pack="true" PackagePath="buildTransitive/assets/" />
     <None Include="assets/scripts/**/*.mjs" Pack="true" PackagePath="buildTransitive/assets/scripts/%(RecursiveDir)" />
     <None Include="assets/src/**/*.mjs" Pack="true" PackagePath="buildTransitive/assets/src/%(RecursiveDir)" />
+    <None Include="assets/src/viewer.css" Pack="true" PackagePath="buildTransitive/assets/src/" />
     <None Include="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
@@ -86,7 +87,18 @@
     </MSBuild>
   </Target>
 
-  <Target Name="AddAppSurfaceDocsLikeC4BuildFilesToPackage" DependsOnTargets="GetAppSurfaceDocsLikeC4TaskFiles">
+  <!-- The NuGet cache path loses version metadata and prerelease casing. Keep the exact
+       value used by the provider's assembly metadata beside the consumer targets. -->
+  <Target Name="_StampAppSurfaceDocsLikeC4Version">
+    <WriteLinesToFile File="$(IntermediateOutputPath)likec4.version" Lines="$(PackageVersion)"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(IntermediateOutputPath)likec4.version" PackagePath="buildTransitive/" />
+      <FileWrites Include="$(IntermediateOutputPath)likec4.version" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="AddAppSurfaceDocsLikeC4BuildFilesToPackage" DependsOnTargets="GetAppSurfaceDocsLikeC4TaskFiles;_StampAppSurfaceDocsLikeC4Version">
     <Error Condition="!Exists('%(_AppSurfaceDocsLikeC4TaskFiles.Identity)')"
            Text="ASLC4B004: The LikeC4 task output '%(_AppSurfaceDocsLikeC4TaskFiles.Identity)' is missing. Build the project before packing." />
     <ItemGroup>

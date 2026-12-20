@@ -166,13 +166,10 @@ public static class AppSurfaceDocsServiceCollectionExtensions
         services.TryAddSingleton<IAppSurfaceDocsHtmlSanitizer, AppSurfaceDocsHtmlSanitizer>();
         services.TryAddSingleton<AppSurfaceDocsHarvestPathPolicy>();
         services.TryAddSingleton<AppSurfaceDocsMarkdownFenceProviderSet>(sp =>
-        {
-            var urls = sp.GetRequiredService<DocsUrlBuilder>();
-            return new AppSurfaceDocsMarkdownFenceProviderSet(
+            new AppSurfaceDocsMarkdownFenceProviderSet(
                 sp.GetServices<IAppSurfaceDocsMarkdownFenceProvider>(),
-                new AppSurfaceDocsMarkdownFenceInstanceContext("default", urls.CurrentDocsRootPath, urls.RouteRootPath),
-                urls);
-        });
+                "default",
+                sp.GetRequiredService<DocsUrlBuilder>()));
         TryAddMarkdownHarvester(services);
         TryAddCSharpDocHarvester(services);
         TryAddJavaScriptDocHarvester(services);

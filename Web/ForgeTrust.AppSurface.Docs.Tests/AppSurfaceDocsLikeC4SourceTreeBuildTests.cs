@@ -5,21 +5,40 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 
 public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
 {
+    /// <summary>Describes how the integration project's package version is selected during a source build.</summary>
+    public enum VersionScenario
+    {
+        /// <summary>The integration project supplies its own version.</summary>
+        IntegrationProject,
+
+        /// <summary>The CLI supplies a global package version.</summary>
+        GlobalProperty,
+
+        /// <summary>The project reference overrides the CLI version.</summary>
+        ProjectReference,
+
+        /// <summary>The reference removes the CLI version so the integration project's version applies.</summary>
+        GlobalPropertyRemoved
+    }
+
     [Theory]
-    [InlineData(false, false, false, "artifacts")]
-    [InlineData(true, false, false, "bin")]
-    [InlineData(true, true, false, "bin")]
-    [InlineData(true, false, true, "shared-artifacts")]
+    [InlineData(VersionScenario.IntegrationProject, "artifacts")]
+    [InlineData(VersionScenario.GlobalProperty, "bin")]
+    [InlineData(VersionScenario.ProjectReference, "bin")]
+    [InlineData(VersionScenario.GlobalPropertyRemoved, "shared-artifacts")]
     public async Task SourceTreeRequestUsesTheIntegrationProjectPackageVersion(
-        bool useGlobalHostVersion,
-        bool useReferenceVersion,
-        bool removeGlobalVersion,
+        VersionScenario scenario,
         string layout)
     {
         const string hostVersion = "98.76.54-host";
         const string cliVersion = "7.8.9-cli";
         const string referenceVersion = "3.4.5-reference";
-        var referenceProperties = useReferenceVersion ? $"PackageVersion={referenceVersion}" : string.Empty;
+        var referenceProperties = scenario == VersionScenario.ProjectReference
+            ? $"PackageVersion={referenceVersion}"
+            : string.Empty;
+        var globalPropertiesToRemove = scenario == VersionScenario.GlobalPropertyRemoved
+            ? "PackageVersion"
+            : string.Empty;
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         var integrationDirectory = TestPathUtils.PathUnder(repository, "Web", "ForgeTrust.AppSurface.Docs.LikeC4");
         var integrationProject = TestPathUtils.PathUnder(
@@ -57,7 +76,7 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
                   <ItemGroup>
                     <ProjectReference Include="{SecurityElement.Escape(integrationProject)}"
                                       AdditionalProperties="{referenceProperties}"
-                                      GlobalPropertiesToRemove="{(removeGlobalVersion ? "PackageVersion" : string.Empty)}" />
+                                      GlobalPropertiesToRemove="{globalPropertiesToRemove}" />
                     <AppSurfaceDocsLikeC4Project Include="model" Name="sample" Project="main" />
                   </ItemGroup>
                 </Project>
@@ -102,12 +121,12 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
                  "-nologo", "-verbosity:quiet", "-nodeReuse:false", "-maxCpuCount:1", .. layoutArguments]);
 
             var evaluationArguments = new List<string> { "-getProperty:PackageVersion" };
-            if (useGlobalHostVersion && !removeGlobalVersion)
+            if (scenario is VersionScenario.GlobalProperty or VersionScenario.ProjectReference)
             {
                 evaluationArguments.Add($"-property:PackageVersion={cliVersion}");
             }
 
-            if (useReferenceVersion)
+            if (scenario == VersionScenario.ProjectReference)
             {
                 evaluationArguments.Add($"-property:PackageVersion={referenceVersion}");
             }
@@ -115,23 +134,26 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
             var integrationVersion = (await RunMsBuildAsync(
                 integrationProject, evaluationArguments.ToArray())).Trim();
             Assert.False(string.IsNullOrWhiteSpace(integrationVersion));
-            if (useReferenceVersion)
+            switch (scenario)
             {
-                Assert.Equal(referenceVersion, integrationVersion);
-            }
-            else if (useGlobalHostVersion && !removeGlobalVersion)
-            {
-                Assert.Equal(cliVersion, integrationVersion);
-            }
-            else
-            {
-                Assert.NotEqual(hostVersion, integrationVersion);
-                Assert.NotEqual(cliVersion, integrationVersion);
+                case VersionScenario.IntegrationProject:
+                case VersionScenario.GlobalPropertyRemoved:
+                    Assert.NotEqual(hostVersion, integrationVersion);
+                    Assert.NotEqual(cliVersion, integrationVersion);
+                    break;
+                case VersionScenario.GlobalProperty:
+                    Assert.Equal(cliVersion, integrationVersion);
+                    break;
+                case VersionScenario.ProjectReference:
+                    Assert.Equal(referenceVersion, integrationVersion);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null);
             }
 
             var arguments = new List<string> { "-target:BuildAppSurfaceDocsLikeC4" };
             arguments.AddRange(layoutArguments);
-            if (useGlobalHostVersion)
+            if (scenario != VersionScenario.IntegrationProject)
             {
                 arguments.Add($"-property:PackageVersion={cliVersion}");
             }

@@ -115,15 +115,16 @@ public sealed class ExportSourceResolver
     /// explicit URL argument is present. DLL sources are launched directly. The returned
     /// <see cref="ResolvedExportSource"/> must be disposed by the caller so any process launched for the export is
     /// stopped after crawling. If the resolver cannot observe a listening URL or the app does not become reachable
-    /// before the configured timeouts, any launched process is disposed before the exception is rethrown.
+    /// before the configured timeouts, cleanup is attempted before the exception is rethrown.
+    /// A cleanup failure is logged as a warning and preserves the original startup error or cancellation.
     /// </remarks>
     /// <exception cref="CommandException">
     /// Thrown when a direct URL source is not reachable, times out, or a project launch cannot be prepared.
     /// </exception>
     /// <exception cref="TimeoutException">
-    /// Thrown when an ordinary launched project or DLL does not publish a listening URL within
+    /// Thrown when a launched project or DLL does not publish a listening URL within
     /// <see cref="ListeningUrlTimeout"/> or does not become ready within
-    /// <see cref="AppReadyTimeout"/>. Private handoff launches use the caller's cancellation token.
+    /// <see cref="AppReadyTimeout"/>.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// Thrown when a launched process exits before becoming crawlable or reports an unusable startup state.
@@ -136,11 +137,6 @@ public sealed class ExportSourceResolver
         CancellationToken cancellationToken = default)
     {
         var startupStopwatch = Stopwatch.StartNew();
-
-        if (request.UsePrivateHandoffReadiness)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-        }
 
         if (request.SourceKind == ExportSourceKind.Url)
         {
@@ -170,49 +166,19 @@ public sealed class ExportSourceResolver
 
         try
         {
-            if (request.UsePrivateHandoffReadiness)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-            }
-
             process.Start();
-            string baseUrl;
-            if (request.UsePrivateHandoffReadiness)
-            {
-                _logger.LogInformation(
-                    "Started target application process for private handoff. Waiting for its listener under caller cancellation.");
-                baseUrl = await boundBaseUrlSource.Task.WaitAsync(cancellationToken);
-                cancellationToken.ThrowIfCancellationRequested();
-                if (process.HasExited || Volatile.Read(ref processExited) == 1)
-                {
-                    throw new InvalidOperationException(
-                        $"Target application exited before it became ready.{Environment.NewLine}{GetRecentLogs(logs)}");
-                }
+            _logger.LogInformation(
+                "Started target application process for export. Listening timeout: {ListeningTimeout}s, ready timeout: {ReadyTimeout}s",
+                ListeningUrlTimeout.TotalSeconds,
+                AppReadyTimeout.TotalSeconds);
 
-                if (!IsLoopbackListeningBaseUrl(baseUrl))
-                {
-                    throw new InvalidOperationException(
-                        $"Target application published non-loopback listening URL '{baseUrl}' for a private project handoff. "
-                        + "Configure the consuming host to bind only to loopback.");
-                }
-
-                _logger.LogInformation(
-                    "Skipping the generic HTTP readiness probe for the private project handoff workflow.");
-            }
-            else
-            {
-                _logger.LogInformation(
-                    "Started target application process for export. Listening timeout: {ListeningTimeout}s, ready timeout: {ReadyTimeout}s",
-                    ListeningUrlTimeout.TotalSeconds,
-                    AppReadyTimeout.TotalSeconds);
-                baseUrl = await WaitForBoundBaseUrlAsync(boundBaseUrlSource, logs, cancellationToken);
-                await WaitForAppReadyAsync(
-                    baseUrl,
-                    process,
-                    () => Volatile.Read(ref processExited) == 1,
-                    logs,
-                    cancellationToken);
-            }
+            var baseUrl = await WaitForBoundBaseUrlAsync(boundBaseUrlSource, logs, cancellationToken);
+            await WaitForAppReadyAsync(
+                baseUrl,
+                process,
+                () => Volatile.Read(ref processExited) == 1,
+                logs,
+                cancellationToken);
 
             startupStopwatch.Stop();
             _logger.LogInformation(
@@ -224,9 +190,70 @@ public sealed class ExportSourceResolver
         }
         catch
         {
-            await process.DisposeAsync();
-
+            await DisposeAfterStartupFailureAsync(process);
             throw;
+        }
+    }
+
+    /// <summary>Publishes and starts a target whose caller reads its private readiness receipt.</summary>
+    /// <remarks>
+    /// The caller owns the returned process and must check its exit state, validate the receipt's bound
+    /// origin and dispose the process on every exit path. Before ownership transfers, cleanup failures
+    /// cannot replace the startup error or cancellation. Logs are diagnostic only. No HTTP probe runs.
+    /// </remarks>
+    /// <param name="request">Project or DLL to launch.</param>
+    /// <param name="cancellationToken">Startup budget shared with the caller's receipt wait.</param>
+    internal async Task<ITargetAppProcess> StartForPrivateHandoffAsync(
+        ExportSourceRequest request,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (request.SourceKind is not (ExportSourceKind.Project or ExportSourceKind.Dll))
+        {
+            throw new ArgumentException("A private handoff requires a project or DLL.", nameof(request));
+        }
+
+        var launch = await ResolveLaunchRequestAsync(request, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        var process = _processFactory.Create(BuildProcessLaunchSpec(launch));
+        try
+        {
+            process.OutputLineReceived += LogOutput;
+            process.ErrorLineReceived += LogOutput;
+            process.Start();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (process.HasExited)
+            {
+                throw new InvalidOperationException("Target application exited before it became ready.");
+            }
+
+            return process;
+        }
+        catch
+        {
+            await DisposeAfterStartupFailureAsync(process);
+            throw;
+        }
+
+        void LogOutput(string line) => _logger.LogInformation("{TargetAppLog}", line);
+    }
+
+    private async ValueTask DisposeAfterStartupFailureAsync(ITargetAppProcess process)
+    {
+        try
+        {
+            await process.DisposeAsync();
+        }
+        catch (Exception cleanupFailure)
+        {
+            try
+            {
+                _logger.LogWarning(cleanupFailure, "Could not dispose the target application after startup failed.");
+            }
+            catch (Exception)
+            {
+                // A failing log provider must also leave the original startup exception intact.
+            }
         }
     }
 
@@ -259,41 +286,7 @@ public sealed class ExportSourceResolver
 
         if (!request.NoBuild)
         {
-            if (privateRunDirectory is null && Directory.Exists(publishOutputDirectory))
-            {
-                Directory.Delete(publishOutputDirectory, true);
-            }
-            else if (privateRunDirectory is not null)
-            {
-                Directory.CreateDirectory(privateRunDirectory);
-                var runLockPath = PathUtils.PathUnder(privateRunDirectory, "razorwire-project-publish.lock");
-                try
-                {
-                    await using var runLock = new FileStream(
-                        runLockPath,
-                        FileMode.CreateNew,
-                        FileAccess.Write,
-                        FileShare.None,
-                        bufferSize: 1,
-                        useAsync: true);
-                }
-                catch (IOException exception)
-                {
-                    throw new CommandException(
-                        $"The private project run directory is already in use or contains stale publish output: {privateRunDirectory}. "
-                        + "Use a fresh directory for each project launch.",
-                        innerException: exception);
-                }
-
-                if (Directory.Exists(publishOutputDirectory))
-                {
-                    throw new CommandException(
-                        $"The isolated project publish directory already exists: {publishOutputDirectory}. "
-                        + "Use a fresh private run directory for each project launch.");
-                }
-            }
-
-            Directory.CreateDirectory(publishOutputDirectory);
+            await PreparePublishDirectoryAsync(publishOutputDirectory, privateRunDirectory);
             _logger.LogInformation(
                 "Publishing project for export: {ProjectPath} -> {OutputPath}",
                 projectPath,
@@ -345,6 +338,48 @@ public sealed class ExportSourceResolver
             SourceKind = ExportSourceKind.Dll,
             SourceValue = dllPath
         };
+    }
+
+    private static async Task PreparePublishDirectoryAsync(string publishOutputDirectory, string? privateRunDirectory)
+    {
+        if (privateRunDirectory is null)
+        {
+            if (Directory.Exists(publishOutputDirectory))
+            {
+                Directory.Delete(publishOutputDirectory, true);
+            }
+        }
+        else
+        {
+            Directory.CreateDirectory(privateRunDirectory);
+            var runLockPath = PathUtils.PathUnder(privateRunDirectory, "razorwire-project-publish.lock");
+            try
+            {
+                await using var runLock = new FileStream(
+                    runLockPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 1,
+                    useAsync: true);
+            }
+            catch (IOException exception)
+            {
+                throw new CommandException(
+                    $"The private project run directory is already in use or contains stale publish output: {privateRunDirectory}. "
+                    + "Use a fresh directory for each project launch.",
+                    innerException: exception);
+            }
+
+            if (Directory.Exists(publishOutputDirectory))
+            {
+                throw new CommandException(
+                    $"The isolated project publish directory already exists: {publishOutputDirectory}. "
+                    + "Use a fresh private run directory for each project launch.");
+            }
+        }
+
+        Directory.CreateDirectory(publishOutputDirectory);
     }
 
     internal ProcessLaunchSpec BuildProcessLaunchSpec(ExportSourceRequest request)
@@ -978,13 +1013,6 @@ public sealed class ExportSourceResolver
         baseUrl = uri.GetLeftPart(UriPartial.Authority);
 
         return true;
-    }
-
-    internal static bool IsLoopbackListeningBaseUrl(string baseUrl)
-    {
-        return Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
-               && (uri.Scheme is "http" or "https")
-               && uri.IsLoopback;
     }
 
     private void CaptureLog(

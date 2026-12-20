@@ -1,0 +1,235 @@
+/* Adopted in each LikeC4 shadow root. Leave model-defined shapes, colors and fonts intact. */
+.likec4-shadow-root {
+  --viewer-border: color-mix(in srgb, var(--docs-color-border-default) 55%, transparent);
+  --colors-surface-canvas: var(--docs-color-surface-code);
+  --colors-surface-default: var(--docs-color-surface-raised);
+  --colors-surface-sunken: var(--docs-color-surface-code-plain);
+  --colors-surface-field: var(--docs-color-surface-code);
+  --colors-surface-hover: var(--docs-color-surface-panel-hover-strong);
+  --colors-surface-code: var(--docs-color-surface-code);
+  --colors-diagram-background: var(--docs-color-surface-code);
+  --colors-diagram-background-pattern: color-mix(in srgb, var(--docs-color-text-subtle) 25%, transparent);
+  --colors-text: var(--docs-color-text-default);
+  --colors-text-default: var(--docs-color-text-default);
+  --colors-text-bright: var(--docs-color-text-strong);
+  --colors-text-dimmed: var(--docs-color-text-subtle);
+  --colors-text-link: var(--docs-color-link);
+  --colors-border-default: var(--viewer-border);
+  --colors-border-subtle: var(--docs-color-border-muted);
+  --colors-primary-body: var(--docs-color-accent-strong);
+  --colors-likec4-panel-bg: var(--docs-color-surface-raised);
+  --colors-likec4-panel-border: var(--viewer-border);
+  --colors-likec4-panel-action: var(--docs-color-text-muted);
+  --colors-likec4-panel-action-hover: var(--docs-color-link);
+  --colors-likec4-panel-action-bg-hover: var(--docs-color-state-active-fill);
+  --colors-likec4-dropdown-bg: var(--docs-color-surface-raised);
+  --colors-likec4-dropdown-border: var(--viewer-border);
+  --colors-likec4-overlay-body: var(--docs-color-surface-raised);
+  --mantine-color-text: var(--docs-color-text-default);
+  --mantine-color-dimmed: var(--docs-color-text-subtle);
+  --mantine-color-body: var(--docs-color-surface-raised);
+  --mantine-font-family: var(--font-inter, system-ui, sans-serif);
+}
+
+/* Size the flow against the remaining space, including when the toolbar wraps. */
+.likec4-root {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--viewer-border);
+  border-radius: .75rem;
+  background: var(--docs-color-surface-code);
+}
+
+.likec4-root > .react-flow {
+  flex: 1;
+  min-height: 0;
+  --xy-attribution-background-color: transparent;
+}
+
+.likec4-navigation-panel__root {
+  position: relative;
+  order: -1;
+  flex: none;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+}
+
+.likec4-navigation-panel__body {
+  width: 100%;
+  gap: .5rem;
+  padding: .5rem .75rem;
+  border: 0;
+  border-bottom: 1px solid var(--viewer-border);
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.likec4-navigation-panel__breadcrumb {
+  font: 600 .875rem/1.4 var(--mantine-font-family);
+  color: var(--docs-color-text-strong);
+}
+
+.likec4-navigation-panel__logo {
+  width: 1.5rem;
+}
+
+.likec4-navigation-panel__logo > [data-logo-icon] {
+  display: block;
+}
+
+.likec4-navigation-panel__logo > [data-logo-full] {
+  display: none;
+}
+
+.likec4-navlink__root[data-active] {
+  background: var(--docs-color-state-active-fill);
+  color: var(--docs-color-link);
+}
+
+.mantine-SegmentedControl-root {
+  border-radius: .5rem;
+  background: var(--docs-color-surface-code);
+  box-shadow: inset 0 0 0 1px var(--viewer-border);
+}
+
+.mantine-SegmentedControl-indicator {
+  border-radius: .3rem;
+  background: var(--docs-color-state-active-fill);
+  box-shadow: none;
+}
+
+.mantine-SegmentedControl-label {
+  border-radius: .3rem;
+  padding: .35rem .6rem;
+  font-size: .75rem;
+  font-weight: 600;
+  color: var(--docs-color-text-muted);
+}
+
+.mantine-SegmentedControl-label[data-active] {
+  color: var(--docs-color-link);
+}
+
+.likec4-navigation-panel__body .mantine-Button-label {
+  display: inline-flex;
+}
+
+.likec4-navigation-panel__body .mantine-Button-section {
+  margin-inline-start: .4rem;
+}
+
+.mantine-Button-root {
+  min-height: 2rem;
+  padding-inline: .65rem;
+  border-radius: .4rem;
+  font-size: .75rem;
+  color: var(--docs-color-link);
+  background: var(--docs-color-state-active-fill);
+}
+
+.mantine-Button-root:disabled {
+  color: var(--docs-color-text-subtle);
+  background: var(--docs-color-surface-code-plain);
+}
+
+.mantine-Button-root[aria-label="Start"] {
+  color: var(--docs-color-surface-canvas);
+  background: var(--docs-color-link);
+  font-weight: 700;
+}
+
+.react-flow__controls {
+  flex-direction: row;
+  overflow: hidden;
+  border: 1px solid var(--viewer-border);
+  border-radius: .5rem;
+  box-shadow: var(--docs-shadow-copy-feedback);
+}
+
+.react-flow__controls-button {
+  width: 2.125rem;
+  height: 2.125rem;
+  border: 0;
+}
+
+.react-flow__controls-button + .react-flow__controls-button {
+  border-left: 1px solid var(--viewer-border);
+}
+
+/* Both walkthroughs replace the toolbar with a resizable outline that can cover 85% of the canvas. */
+.likec4-root:not(:has(> .likec4-navigation-panel__root)) .react-flow__controls {
+  left: auto;
+  right: 0;
+  bottom: 1rem;
+  flex-direction: column;
+}
+
+.likec4-root:not(:has(> .likec4-navigation-panel__root)) .react-flow__controls-button + .react-flow__controls-button {
+  border-left: 0;
+  border-top: 1px solid var(--viewer-border);
+}
+
+.react-flow__attribution a {
+  color: var(--docs-color-text-subtle);
+}
+
+:is(.react-flow__controls-button, .mantine-Button-root, .mantine-SegmentedControl-label):hover:not(:disabled) {
+  background: var(--docs-color-state-active-fill-strong);
+  color: var(--docs-color-text-strong);
+}
+
+button:focus-visible,
+.mantine-SegmentedControl-input:focus-visible + label {
+  outline: 2px solid var(--docs-color-link);
+  outline-offset: -2px;
+}
+
+@container likec4-root (width < 36rem) {
+  .likec4-navigation-panel__body {
+    flex-wrap: wrap;
+    gap: .25rem;
+    padding: .375rem .5rem;
+  }
+
+  .likec4-navigation-panel__body > :has(> .likec4-navigation-panel__breadcrumb) {
+    flex-basis: 0;
+  }
+
+  .likec4-navigation-panel__breadcrumb {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  .likec4-navigation-panel__body > :has(.mantine-SegmentedControl-root) {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+
+  .mantine-SegmentedControl-label {
+    padding-inline: .45rem;
+  }
+
+  /* LikeC4 sizes its picker to the page on phones. Keep its search field and
+     scrollable list inside the diagram, below the wrapped toolbar. */
+  [data-likec4-breadcrumbs-dropdown] .mantine-ScrollArea-root {
+    max-width: calc(100cqw - 2rem);
+  }
+
+  [data-likec4-breadcrumbs-dropdown] .likec4-navlink__root {
+    width: calc(100cqw - 2rem);
+  }
+
+  [data-likec4-breadcrumbs-dropdown] .mantine-ScrollArea-root .mantine-ScrollArea-root {
+    max-height: calc(100cqh - 11rem);
+  }
+}
+
+@container likec4-root (width < 24rem) {
+  .likec4-root:not(:has(> .likec4-navigation-panel__root)) .react-flow__controls {
+    margin: .25rem;
+  }
+}

@@ -13,6 +13,7 @@ public sealed class DocsProjectRunnerTests : IDisposable
 {
     private const string RunId = "export-run";
     private const string Instance = "architecture";
+    private const string Origin = "http://127.0.0.1:5017";
     private const string DocsRoot = "/product/docs";
     private const string ViewerRoute = DocsRoot + "/_fence-assets/likec4/viewer.js";
     private const string Viewer = "export {};";
@@ -39,7 +40,7 @@ public sealed class DocsProjectRunnerTests : IDisposable
         Assert.True(launcher.Process.Disposed);
 
         var context = Assert.IsType<ExportContext>(exporter.Context);
-        Assert.Equal(launcher.Process.BaseUrl, context.BaseUrl);
+        Assert.Equal(Origin, context.BaseUrl);
         Assert.Equal(args.SeedRoutesPath, context.SeedRoutesPath);
         Assert.Equal(explicitSeeds ? new[] { "/requested" } : new[] { DocsRoot }, context.InitialSeedRoutes);
         Assert.Equal(DocsRoot + "/guide", Assert.Single(context.AdditionalSeedRoutes));
@@ -120,17 +121,25 @@ public sealed class DocsProjectRunnerTests : IDisposable
     }
 
     [Fact]
-    public async Task StartupDeadlineIncludesTheConsumingProjectLaunch()
+    public async Task StartupDeadlineDuringReceiptWaitSkipsTheCrawlerAndDisposesTheChild()
     {
-        await WriteHandoffAsync(EligibleHandoff());
-        var launcher = new ProjectLauncher(HandoffPath, () => Thread.Sleep(TimeSpan.FromMilliseconds(25)));
+        var timeProvider = new DocsProjectHostTestTimeProvider();
+        var launcher = new ProjectLauncher(HandoffPath) { StartupTimeProvider = timeProvider };
+        var receiptWaitObserved = false;
+        launcher.Process.OnHasExitedRead = () =>
+        {
+            receiptWaitObserved = true;
+            timeProvider.FireTimer();
+        };
         var exporter = new Exporter(writeArchive: true);
 
-        await Assert.ThrowsAsync<TimeoutException>(() =>
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() =>
             CreateRunner(exporter, launcher).ExportAsync(
-                Args([], startupTimeout: TimeSpan.FromMilliseconds(1)),
+                Args([], startupTimeout: TimeSpan.FromSeconds(5)),
                 CancellationToken.None));
 
+        Assert.Contains("private Docs handoff", failure.Message, StringComparison.Ordinal);
+        Assert.True(receiptWaitObserved);
         Assert.Null(exporter.Context);
         Assert.True(launcher.Process.Disposed);
     }
@@ -176,7 +185,7 @@ public sealed class DocsProjectRunnerTests : IDisposable
             runner.RunProjectAsync(Args([]).HostArgs, CancellationToken.None));
 
         Assert.Contains("preview is no longer available", error.Message, StringComparison.Ordinal);
-        Assert.Equal(new Uri(launcher.Process.BaseUrl + DocsRoot), browser.LastAttempt);
+        Assert.Equal(new Uri(Origin + DocsRoot), browser.LastAttempt);
         Assert.Equal("Development", launcher.EnvironmentName);
         Assert.Equal("preview", launcher.Mode);
         Assert.True(launcher.Process.Disposed);
@@ -281,7 +290,7 @@ public sealed class DocsProjectRunnerTests : IDisposable
     private string OutputPath => TestPathUtils.PathUnder(_root.FullName, "output");
 
     private Task WriteHandoffAsync(AppSurfaceDocsProjectHandoffDocument receipt) =>
-        File.WriteAllTextAsync(HandoffPath, JsonSerializer.Serialize(receipt, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        File.WriteAllBytesAsync(HandoffPath, receipt.SerializeForOrigin(Origin));
 
     public void Dispose() => _root.Delete(recursive: true);
 
@@ -311,7 +320,8 @@ public sealed class DocsProjectRunnerTests : IDisposable
 
     private sealed class ProjectLauncher(string handoffPath, Action? onStart = null) : IAppSurfaceDocsProjectHostLauncher
     {
-        internal ProjectProcess Process { get; } = new(handoffPath);
+        public TimeProvider StartupTimeProvider { get; init; } = TimeProvider.System;
+        internal FakeDocsProjectHostProcess Process { get; } = new(handoffPath, RunId);
         internal string? EnvironmentName { get; private set; }
         internal string? Mode { get; private set; }
         internal string? InstanceName { get; private set; }
@@ -327,23 +337,6 @@ public sealed class DocsProjectRunnerTests : IDisposable
             StrictHarvest = request.HostArgs.StrictHarvest;
             onStart?.Invoke();
             return Task.FromResult<IAppSurfaceDocsProjectHostProcess>(Process);
-        }
-    }
-
-    private sealed class ProjectProcess(string handoffPath) : IAppSurfaceDocsProjectHostProcess
-    {
-        public string HandoffPath { get; } = handoffPath;
-        public string BaseUrl => "http://127.0.0.1:5017";
-        public string RunId => DocsProjectRunnerTests.RunId;
-        public bool HasExited => Disposed;
-        internal bool Disposed { get; private set; }
-
-        public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-
-        public ValueTask DisposeAsync()
-        {
-            Disposed = true;
-            return ValueTask.CompletedTask;
         }
     }
 

@@ -9,6 +9,44 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 public sealed class AppSurfaceDocsLikeC4ConfigurationTests
 {
     [Fact]
+    public async Task PackagedTargetsPreserveTheDeclaredVersionInANormalizedNuGetDirectory()
+    {
+        const string package = "ForgeTrust.AppSurface.Docs.LikeC4";
+        const string version = "1.2.3-Preview+local";
+        var workspace = Directory.CreateTempSubdirectory("appsurface-likec4-version-");
+        try
+        {
+            var root = workspace.FullName;
+            TestSdkSelection.CopyTo(root);
+            var source = TestPathUtils.PathUnder(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), "Web", package);
+            var targets = TestPathUtils.PathUnder(root, "1.2.3-preview", "buildTransitive");
+            Directory.CreateDirectory(TestPathUtils.PathUnder(targets, "assets"));
+            File.WriteAllText(TestPathUtils.PathUnder(targets, "assets", "package-lock.json"), "{}");
+            File.Copy(TestPathUtils.PathUnder(source, "buildTransitive", $"{package}.targets"),
+                TestPathUtils.PathUnder(targets, $"{package}.targets"));
+
+            // Use the actual pack target, then evaluate its output as a consumer with an unrelated version.
+            var project = TestPathUtils.PathUnder(root, $"{package}.csproj");
+            File.Copy(TestPathUtils.PathUnder(source, $"{package}.csproj"), project);
+            await RunDotNetAsync(root, "msbuild", project, "-target:_StampAppSurfaceDocsLikeC4Version",
+                $"-property:PackageVersion={version}", $"-property:IntermediateOutputPath={targets}/");
+            var consumer = TestPathUtils.PathUnder(root, "Consumer.proj");
+            File.WriteAllText(consumer, $"""
+                <Project>
+                  <Import Project="1.2.3-preview/buildTransitive/{package}.targets" />
+                </Project>
+                """);
+            var actual = await RunDotNetAsync(root, "msbuild", consumer, "-property:PackageVersion=9.0.0",
+                "-getProperty:_AppSurfaceDocsLikeC4IntegrationVersion");
+            Assert.Equal(version, actual.Trim());
+        }
+        finally
+        {
+            workspace.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task SourceBuildUsesTheSolutionMappedIntegrationAndTaskConfigurations()
     {
         // On macOS the usual temporary directory is reached through the /var symlink.

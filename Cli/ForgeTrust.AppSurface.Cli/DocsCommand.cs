@@ -701,7 +701,8 @@ internal abstract class AppSurfaceDocsPreviewCommand : AppSurfaceDocsStrictRepos
     /// </summary>
     /// <remarks>
     /// Use this for a full Kestrel binding such as <c>http://127.0.0.1:5189</c>. Prefer <see cref="Port"/> when only the
-    /// port needs to change.
+    /// port needs to change. Project-backed preview accepts one explicit loopback origin. Repository-backed preview
+    /// forwards the configured bindings as supplied.
     /// </remarks>
     [CommandOption("urls", 'u', Description = "URL binding forwarded to the AppSurface Docs host, for example http://127.0.0.1:5189.")]
     public string? Urls { get; set; }
@@ -878,6 +879,17 @@ internal abstract class AppSurfaceDocsRepositoryCommand
         }
 
         var projectLaunch = ResolveProjectLaunch();
+        if (projectLaunch?.InstanceName is not null
+            && (RepositoryRoot is not null
+                || RouteRootPath is not null
+                || DocsRootPath is not null
+                || PublicOrigin is not null))
+        {
+            throw new CommandException(
+                "The --repo, --route-root, --docs-root, and --public-origin options cannot be combined with --instance. "
+                + "Configure these values in the selected Docs instance's configuration section.");
+        }
+
         var repositoryRoot = RepositoryRoot is not null
             ? Path.GetFullPath(RepositoryRoot)
             : projectLaunch is null
@@ -896,40 +908,7 @@ internal abstract class AppSurfaceDocsRepositoryCommand
             args.Add(repositoryRoot);
         }
 
-        if (projectLaunch is null)
-        {
-            AddOptional(args, "--urls", urls);
-        }
-        else
-        {
-            if (allHosts)
-            {
-                throw new CommandException("Project-backed Docs preview must bind to loopback. Omit --all-hosts.");
-            }
-
-            var projectUrls = ResolveProjectPreviewUrls(urls, port);
-            AddOptional(args, "--urls", projectUrls);
-        }
-
-        if (allHosts && port is null)
-        {
-            throw new CommandException("The --all-hosts option requires --port.");
-        }
-
-        if (projectLaunch is null && port is not null)
-        {
-            if (port is < 1 or > 65535)
-            {
-                throw new CommandException("The --port value must be between 1 and 65535.");
-            }
-
-            args.Add("--port");
-            args.Add(port.Value.ToString(CultureInfo.InvariantCulture));
-            if (allHosts)
-            {
-                args.Add("--all-hosts");
-            }
-        }
+        AddHostBindingArgs(args, urls, port, allHosts, projectLaunchSelected: projectLaunch is not null);
 
         var strictHarvest = StrictHarvest;
         if (projectLaunch is null && strictHarvest)
@@ -958,31 +937,91 @@ internal abstract class AppSurfaceDocsRepositoryCommand
     /// Selects a consuming project when the command supports project-backed Docs execution.
     /// </summary>
     /// <returns>The consuming project launch, or <see langword="null"/> for repository-backed execution.</returns>
+    /// <remarks>
+    /// Explicitly blank project, framework, and instance values are rejected before repository-backed fallback is
+    /// considered. Framework and instance selection require a project.
+    /// </remarks>
     protected virtual AppSurfaceDocsProjectLaunch? ResolveProjectLaunch() => null;
 
-    private static string? ResolveProjectPreviewUrls(string? urls, int? port)
+    /// <summary>Adds the binding arguments for the selected Docs host.</summary>
+    /// <param name="args">The host arguments to append to.</param>
+    /// <param name="urls">The optional preview URL binding.</param>
+    /// <param name="port">The optional preview port shortcut.</param>
+    /// <param name="allHosts">Whether to bind the repository host on all hosts.</param>
+    /// <param name="projectLaunchSelected">Whether the consuming project supplies the host.</param>
+    private static void AddHostBindingArgs(
+        List<string> args,
+        string? urls,
+        int? port,
+        bool allHosts,
+        bool projectLaunchSelected)
     {
-        if (port is not null && (port is < 1 or > 65535))
+        if (projectLaunchSelected && allHosts)
+        {
+            throw new CommandException("Project-backed Docs preview must bind to loopback. Omit --all-hosts.");
+        }
+
+        if (allHosts && port is null)
+        {
+            throw new CommandException("The --all-hosts option requires --port.");
+        }
+
+        if (port is < 1 or > 65535)
         {
             throw new CommandException("The --port value must be between 1 and 65535.");
         }
 
+        if (projectLaunchSelected)
+        {
+            AddOptional(args, "--urls", ResolveProjectPreviewUrls(urls, port));
+            return;
+        }
+
+        AddOptional(args, "--urls", urls);
+        if (port is not null)
+        {
+            args.Add("--port");
+            args.Add(port.Value.ToString(CultureInfo.InvariantCulture));
+            if (allHosts)
+            {
+                args.Add("--all-hosts");
+            }
+        }
+    }
+
+    /// <summary>Resolves a single loopback origin for project-backed preview.</summary>
+    /// <param name="urls">The optional explicit origin.</param>
+    /// <param name="port">The optional, previously validated port shortcut.</param>
+    /// <returns>The selected origin, or <see langword="null"/> to use the host default.</returns>
+    private static string? ResolveProjectPreviewUrls(string? urls, int? port)
+    {
         if (!string.IsNullOrWhiteSpace(urls))
         {
-            var addresses = urls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            if (addresses.Length == 0 || addresses.Any(address =>
-                    !Uri.TryCreate(address, UriKind.Absolute, out var uri)
-                    || (uri.Scheme is not ("http" or "https"))
-                    || !uri.IsLoopback
-                    || uri.UserInfo.Length > 0
-                    || uri.Query.Length > 0
-                    || uri.Fragment.Length > 0
-                    || uri.AbsolutePath != "/"))
+            if (port is not null)
             {
-                throw new CommandException("Project-backed Docs preview URLs must be absolute loopback HTTP or HTTPS origins.");
+                throw new CommandException("Project-backed Docs preview accepts either --urls or --port. Specify only one.");
             }
 
-            return urls;
+            var addresses = urls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (addresses.Length != 1
+                || !Uri.TryCreate(addresses[0], UriKind.Absolute, out var uri)
+                || (uri.Scheme is not ("http" or "https"))
+                || !uri.IsLoopback
+                || uri.UserInfo.Length > 0
+                || uri.Query.Length > 0
+                || uri.Fragment.Length > 0
+                || uri.AbsolutePath != "/")
+            {
+                throw new CommandException("Project-backed Docs preview URLs must be exactly one absolute loopback HTTP or HTTPS origin.");
+            }
+
+            if (uri.Port == 0 && string.Equals(uri.DnsSafeHost, "localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new CommandException(
+                    "Project-backed Docs preview cannot bind localhost to port 0. Use http://127.0.0.1:0 for an ephemeral IPv4 port.");
+            }
+
+            return addresses[0];
         }
 
         return port is null
@@ -1098,6 +1137,8 @@ internal abstract class AppSurfaceDocsStrictRepositoryCommand : AppSurfaceDocsRe
     /// </summary>
     /// <remarks>
     /// Omit this for a host's default Docs runtime. Named multi-instance hosts should pass the exact instance name.
+    /// When selecting a named instance, configure repository and routing values in that instance's configuration
+    /// section because the CLI cannot infer which section the host associated with the instance name.
     /// </remarks>
     [CommandOption("instance", Description = "Docs instance to preview or export from the consuming project.")]
     public string? InstanceName { get; set; }
@@ -1119,9 +1160,24 @@ internal abstract class AppSurfaceDocsStrictRepositoryCommand : AppSurfaceDocsRe
     /// <inheritdoc />
     protected override AppSurfaceDocsProjectLaunch? ResolveProjectLaunch()
     {
-        if (string.IsNullOrWhiteSpace(ProjectPath))
+        if (ProjectPath is not null && string.IsNullOrWhiteSpace(ProjectPath))
         {
-            if (!string.IsNullOrWhiteSpace(TargetFramework) || !string.IsNullOrWhiteSpace(InstanceName))
+            throw new CommandException("The --project value cannot be blank.");
+        }
+
+        if (TargetFramework is not null && string.IsNullOrWhiteSpace(TargetFramework))
+        {
+            throw new CommandException("The --framework value cannot be blank.");
+        }
+
+        if (InstanceName is not null && string.IsNullOrWhiteSpace(InstanceName))
+        {
+            throw new CommandException("The --instance value cannot be blank.");
+        }
+
+        if (ProjectPath is null)
+        {
+            if (TargetFramework is not null || InstanceName is not null)
             {
                 throw new CommandException("--framework and --instance require --project.");
             }
@@ -1140,20 +1196,10 @@ internal abstract class AppSurfaceDocsStrictRepositoryCommand : AppSurfaceDocsRe
             throw new CommandException($"The consuming project does not exist: {projectPath}");
         }
 
-        if (TargetFramework is not null && string.IsNullOrWhiteSpace(TargetFramework))
-        {
-            throw new CommandException("The --framework value cannot be blank.");
-        }
-
-        if (InstanceName is not null && string.IsNullOrWhiteSpace(InstanceName))
-        {
-            throw new CommandException("The --instance value cannot be blank when specified.");
-        }
-
         return new AppSurfaceDocsProjectLaunch(
             projectPath,
-            string.IsNullOrWhiteSpace(TargetFramework) ? null : TargetFramework.Trim(),
-            string.IsNullOrWhiteSpace(InstanceName) ? null : InstanceName.Trim());
+            TargetFramework?.Trim(),
+            InstanceName?.Trim());
     }
 }
 
@@ -1210,7 +1256,28 @@ internal readonly record struct AppSurfaceDocsExportArgs(
     ExportMode Mode,
     ExportRedirectStrategy RedirectStrategy,
     string RequestedBaseUrl,
-    ExportHybridOptions? HybridOptions = null);
+    ExportHybridOptions? HybridOptions = null)
+{
+    /// <summary>Creates the RazorWire export context for the started Docs host.</summary>
+    /// <param name="baseUrl">The host's bound base URL.</param>
+    /// <param name="projectDocsRoot">The consuming project's bound Docs root, used only when no seed file is configured.
+    /// Omit it for repository exports to use the configured initial routes.</param>
+    /// <returns>The context containing the configured export options.</returns>
+    internal ExportContext CreateExportContext(string baseUrl, string? projectDocsRoot = null)
+    {
+        var seeds = SeedRoutesPath is null && projectDocsRoot is not null
+            ? new[] { projectDocsRoot }
+            : InitialSeedRoutes;
+        return new ExportContext(
+            OutputPath,
+            SeedRoutesPath,
+            seeds,
+            baseUrl,
+            Mode,
+            RedirectStrategy,
+            HybridOptions);
+    }
+}
 
 /// <summary>
 /// Describes a one-shot AppSurface Docs harvest-health verification request.
@@ -1555,7 +1622,7 @@ internal sealed class AppSurfaceDocsStandaloneHostRunner : IAppSurfaceDocsHostRu
                 AppSurfaceDocsProjectHandoffService.PreviewMode),
             cancellationToken);
         var docsUrl = AppSurfaceDocsPreviewUrlResolver.ResolveDocsUrl(
-            project.Process.BaseUrl,
+            project.Handoff.BaseUrl,
             project.Handoff.DocsRootPath);
 
         _logger.LogInformation("AppSurface Docs project preview is ready at {DocsUrl}.", docsUrl);
@@ -2086,10 +2153,14 @@ internal static class AppSurfaceDocsPreviewUrlResolver
         return ResolveDocsUrl(baseUrl, docsUrlBuilder.CurrentDocsRootPath);
     }
 
-    /// <summary>Combines the bound host base URL with an app-relative Docs root from a validated project receipt.</summary>
+    /// <summary>Combines the bound host base URL with a rooted app-relative Docs path from a validated project receipt.</summary>
     /// <param name="baseUrl">Bound host base URL.</param>
     /// <param name="docsRootPath">Validated app-relative Docs root.</param>
     /// <returns>The absolute Docs page URL to open.</returns>
+    /// <remarks>
+    /// The leading slash is retained so a root such as <c>/docs:next</c> remains a path on the listener instead of
+    /// being interpreted as a URI with a scheme.
+    /// </remarks>
     internal static Uri ResolveDocsUrl(string baseUrl, string docsRootPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
@@ -2103,7 +2174,7 @@ internal static class AppSurfaceDocsPreviewUrlResolver
             throw new ArgumentException("The Docs root must be an app-relative path.", nameof(docsRootPath));
         }
 
-        return new Uri(new Uri(EnsureTrailingSlash(baseUrl)), docsRootPath.TrimStart('/'));
+        return new Uri(new Uri(EnsureTrailingSlash(baseUrl)), docsRootPath);
     }
 
     private static string? ResolveOptionValue(IReadOnlyList<string> args, string optionName)
@@ -2279,14 +2350,7 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
             var baseUrl = ResolveBoundBaseUrl(host);
             _logger.LogInformation("AppSurface Docs export host started at {BaseUrl}.", baseUrl);
 
-            var context = new ExportContext(
-                args.OutputPath,
-                args.SeedRoutesPath,
-                args.InitialSeedRoutes,
-                baseUrl,
-                args.Mode,
-                args.RedirectStrategy,
-                args.HybridOptions);
+            var context = args.CreateExportContext(baseUrl);
 
             await _contextConfigurator.ConfigureAsync(host, context, cancellationToken);
 
@@ -2317,17 +2381,7 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         var exportData = project.Handoff.Export
                          ?? throw new InvalidOperationException("The validated project handoff is missing export data.");
 
-        var initialSeedRoutes = args.SeedRoutesPath is null
-            ? new[] { project.Handoff.DocsRootPath }
-            : args.InitialSeedRoutes;
-        var context = new ExportContext(
-            args.OutputPath,
-            args.SeedRoutesPath,
-            initialSeedRoutes,
-            project.Process.BaseUrl,
-            args.Mode,
-            args.RedirectStrategy,
-            args.HybridOptions);
+        var context = args.CreateExportContext(project.Handoff.BaseUrl, project.Handoff.DocsRootPath);
 
         await AppSurfaceDocsExportContextConfigurator.StageAsync(
             context,
@@ -2338,7 +2392,7 @@ internal sealed class AppSurfaceDocsInProcessExportRunner : IAppSurfaceDocsExpor
         context.RegisterReleaseArchiveArtifactFinalizer(
             (export, token) => AppSurfaceDocsProjectExportAssetVerifier.VerifyAsync(export, exportData.Assets, token));
 
-        _logger.LogInformation("AppSurface Docs project export host started at {BaseUrl}.", project.Process.BaseUrl);
+        _logger.LogInformation("AppSurface Docs project export host started at {BaseUrl}.", project.Handoff.BaseUrl);
         await _exporter.ExportAsync(context, cancellationToken);
         if (context.ReleaseArchiveManifest is null)
         {

@@ -71,6 +71,60 @@ public sealed class AppSurfaceDocsMarkdownFenceAssetEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task FirstModuleReadAfterRefreshUsesThePreviousLivePublicationUntilTheNextRefresh()
+    {
+        var provider = A.Fake<IAppSurfaceDocsMarkdownFenceProvider>();
+        using var services = await CreateServicesAsync(provider);
+        using var scope = services.CreateScope();
+        var runtime = scope.ServiceProvider.GetRequiredService<IAppSurfaceDocsRequestRuntimeAccessor>().GetRequiredRuntime();
+        var original = Assert.Single((await runtime.Aggregator.GetDocsAsync()).SelectMany(doc => doc.MarkdownFenceAssets ?? []));
+        Assert.Equal(AssetId, original.AssetId);
+
+        A.CallTo(() => provider.Render(A<AppSurfaceDocsMarkdownFenceContext>._))
+            .Returns(new AppSurfaceDocsMarkdownFenceRenderResult(
+                new AppSurfaceDocsMarkdownFenceViewer { Payload = "{}", AssetId = "module-2" }, []));
+        runtime.Aggregator.InvalidateCache();
+        using var stream = new MemoryStream("export {};"u8.ToArray());
+        A.CallTo(() => provider.GetAssetAsync(A<AppSurfaceDocsMarkdownFenceInstanceContext>._, AssetId, A<CancellationToken>._))
+            .Returns(new ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>(
+                new AppSurfaceDocsMarkdownFenceAssetContent(stream, "text/javascript")));
+
+        var firstRead = CreateRequest(services, ProviderId, AssetId);
+        await AppSurfaceDocsMarkdownFenceAssetEndpoint.HandleDefaultAsync(firstRead);
+        Assert.Equal(StatusCodes.Status200OK, firstRead.Response.StatusCode);
+        Assert.False(stream.CanRead);
+        Assert.Null(await runtime.Aggregator.FindPublishedMarkdownFenceAssetAsync(
+            original with { RoutePath = original.RoutePath.ToUpperInvariant() }, CancellationToken.None));
+
+        runtime.Aggregator.InvalidateCache();
+        var retired = CreateRequest(services, ProviderId, AssetId);
+        await AppSurfaceDocsMarkdownFenceAssetEndpoint.HandleDefaultAsync(retired);
+        Assert.Equal(StatusCodes.Status404NotFound, retired.Response.StatusCode);
+        A.CallTo(() => provider.GetAssetAsync(A<AppSurfaceDocsMarkdownFenceInstanceContext>._, AssetId, A<CancellationToken>._))
+            .MustHaveHappenedOnceExactly();
+    }
+
+    [Fact]
+    public async Task PinnedExportCannotReadAViewerFromAnEarlierLivePublication()
+    {
+        var provider = A.Fake<IAppSurfaceDocsMarkdownFenceProvider>();
+        using var services = await CreateServicesAsync(provider);
+        using var scope = services.CreateScope();
+        var runtime = scope.ServiceProvider.GetRequiredService<IAppSurfaceDocsRequestRuntimeAccessor>().GetRequiredRuntime();
+        var original = Assert.Single((await runtime.Aggregator.GetDocsAsync()).SelectMany(doc => doc.MarkdownFenceAssets ?? []));
+        A.CallTo(() => provider.Render(A<AppSurfaceDocsMarkdownFenceContext>._))
+            .Returns(new AppSurfaceDocsMarkdownFenceRenderResult(
+                new AppSurfaceDocsMarkdownFenceViewer { Payload = "{}", AssetId = "module-2" }, []));
+        runtime.Aggregator.InvalidateCache();
+        Assert.NotNull(await runtime.Aggregator.FindPublishedMarkdownFenceAssetAsync(original, CancellationToken.None));
+
+        var pinned = await runtime.Aggregator.PinProjectExportSnapshotAsync();
+
+        Assert.Equal("module-2", Assert.Single(pinned.MarkdownFenceAssets).AssetId);
+        Assert.Null(await runtime.Aggregator.FindPublishedMarkdownFenceAssetAsync(original, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task PinnedExportAndAssetLookupUseTheSameExactModuleReferences()
     {
         var provider = A.Fake<IAppSurfaceDocsMarkdownFenceProvider>();
@@ -83,12 +137,12 @@ public sealed class AppSurfaceDocsMarkdownFenceAssetEndpointTests : IDisposable
         var pinned = await runtime.Aggregator.PinProjectExportSnapshotAsync(CancellationToken.None);
 
         Assert.Equal(expected, Assert.Single(pinned.MarkdownFenceAssets));
-        Assert.True(await runtime.Aggregator.IsMarkdownFenceAssetPublishedAsync(expected, CancellationToken.None));
-        Assert.False(await runtime.Aggregator.IsMarkdownFenceAssetPublishedAsync(
+        Assert.NotNull(await runtime.Aggregator.FindPublishedMarkdownFenceAssetAsync(expected, CancellationToken.None));
+        Assert.Null(await runtime.Aggregator.FindPublishedMarkdownFenceAssetAsync(
             expected with { ProviderId = ProviderId.ToUpperInvariant() }, CancellationToken.None));
-        Assert.False(await runtime.Aggregator.IsMarkdownFenceAssetPublishedAsync(
+        Assert.Null(await runtime.Aggregator.FindPublishedMarkdownFenceAssetAsync(
             expected with { AssetId = AssetId.ToUpperInvariant() }, CancellationToken.None));
-        Assert.False(await runtime.Aggregator.IsMarkdownFenceAssetPublishedAsync(
+        Assert.Null(await runtime.Aggregator.FindPublishedMarkdownFenceAssetAsync(
             expected with { RoutePath = expected.RoutePath.ToUpperInvariant() }, CancellationToken.None));
     }
 
@@ -124,15 +178,21 @@ public sealed class AppSurfaceDocsMarkdownFenceAssetEndpointTests : IDisposable
             .Returns(new AppSurfaceDocsMarkdownFenceRenderResult(
                 new AppSurfaceDocsMarkdownFenceViewer { Payload = "{}", AssetId = AssetId }, []));
 
+        return CreateRuntimeServices(_root.FullName, provider);
+    }
+
+    /// <summary>Creates a real Docs runtime for the provided test repository and fence provider.</summary>
+    internal static ServiceProvider CreateRuntimeServices(string root, IAppSurfaceDocsMarkdownFenceProvider provider)
+    {
         var options = new AppSurfaceDocsOptions
         {
-            Source = new AppSurfaceDocsSourceOptions { RepositoryRoot = _root.FullName }
+            Source = new AppSurfaceDocsSourceOptions { RepositoryRoot = root }
         };
         var environment = A.Fake<IWebHostEnvironment>();
         A.CallTo(() => environment.ApplicationName).Returns(nameof(AppSurfaceDocsMarkdownFenceAssetEndpointTests));
         A.CallTo(() => environment.EnvironmentName).Returns(Environments.Production);
-        A.CallTo(() => environment.ContentRootPath).Returns(_root.FullName);
-        A.CallTo(() => environment.WebRootPath).Returns(_root.FullName);
+        A.CallTo(() => environment.ContentRootPath).Returns(root);
+        A.CallTo(() => environment.WebRootPath).Returns(root);
         A.CallTo(() => environment.ContentRootFileProvider).Returns(new NullFileProvider());
         A.CallTo(() => environment.WebRootFileProvider).Returns(new NullFileProvider());
 

@@ -463,17 +463,36 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
     }
 
     [Fact]
+    public void MarkdownFenceProviderSet_ShouldUseTheLiveRootForVersionedInstanceModules()
+    {
+        var urls = new DocsUrlBuilder(new AppSurfaceDocsOptions
+        {
+            Routing = new AppSurfaceDocsRoutingOptions { RouteRootPath = "/manual" },
+            Versioning = new AppSurfaceDocsVersioningOptions { Enabled = true, CatalogPath = "catalog.json" }
+        });
+        var provider = new AppSurfaceDocsTestMarkdownFenceProvider();
+        var providers = new AppSurfaceDocsMarkdownFenceProviderSet([provider], "architecture", urls);
+
+        var plan = providers.Render(":::testviz example\nCaption\n:::\n", "Guide.md");
+
+        Assert.Equal(new AppSurfaceDocsMarkdownFenceInstanceContext("architecture", "/manual/next", "/manual"),
+            provider.LastContext!.Instance);
+        var mount = Assert.Single(plan.Mounts);
+        Assert.Equal("/manual/next/_fence-assets/testviz/module-v1.js", mount.RoutePath);
+        Assert.Equal($"\nCaption\n<span data-appsurfacedocs-fence-placeholder=\"{mount.PlaceholderToken}\"></span>\n", plan.Markdown);
+    }
+
+    [Fact]
     public void MarkdownFenceProviderSet_ShouldRejectInvalidProviderIdsAndDirectiveClaims()
     {
-        var instance = new AppSurfaceDocsMarkdownFenceInstanceContext("default", "/docs", "/");
         var urls = new DocsUrlBuilder(new AppSurfaceDocsOptions());
 
         Assert.Throws<ArgumentNullException>(() =>
-            new AppSurfaceDocsMarkdownFenceProviderSet(null!, instance, urls));
+            new AppSurfaceDocsMarkdownFenceProviderSet(null!, "default", urls));
         Assert.Throws<ArgumentNullException>(() =>
             new AppSurfaceDocsMarkdownFenceProviderSet([], null!, urls));
         Assert.Throws<ArgumentNullException>(() =>
-            new AppSurfaceDocsMarkdownFenceProviderSet([], instance, null!));
+            new AppSurfaceDocsMarkdownFenceProviderSet([], "default", null!));
         Assert.Throws<InvalidOperationException>(() => CreateProviderSet([null!]));
         Assert.Throws<InvalidOperationException>(() => CreateProviderSet(
             [new ConfigurableMarkdownFenceProvider("../unsafe", ["safe"], _ => null)]));
@@ -519,15 +538,19 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
     }
 
     [Fact]
-    public void MarkdownFenceProviderSet_ShouldDiagnoseProviderFailuresAndMalformedResults()
+    public void MarkdownFenceProviderSet_ShouldDiagnoseProviderFailures()
     {
-        var failed = Render(_ => throw new InvalidOperationException("bad provider"));
+        var failed = RenderFixtureFence(_ => throw new InvalidOperationException("bad provider"));
         Assert.Equal("appsurfacedocs.markdown_fence.fixture.provider_failed", Assert.Single(failed.Diagnostics).Code);
 
-        var missing = Render(_ => null);
+        var missing = RenderFixtureFence(_ => null);
         Assert.Equal("appsurfacedocs.markdown_fence.fixture.provider_returned_null", Assert.Single(missing.Diagnostics).Code);
+    }
 
-        var nullPayload = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
+    [Fact]
+    public void MarkdownFenceProviderSet_ShouldRejectInvalidMountData()
+    {
+        var nullPayload = RenderFixtureFence(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
             new AppSurfaceDocsMarkdownFenceViewer { Payload = null!, AssetId = "module" },
             []));
         var nullPayloadDiagnostic = Assert.Single(nullPayload.Diagnostics);
@@ -535,28 +558,46 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         Assert.Contains("Guide.md', line 1", nullPayloadDiagnostic.Problem, StringComparison.Ordinal);
         Assert.Empty(nullPayload.Mounts);
 
-        var invalidAsset = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
+        var invalidAsset = RenderFixtureFence(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
             new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "../module" },
             []));
         Assert.Equal("appsurfacedocs.markdown_fence.fixture.invalid_mount_data", Assert.Single(invalidAsset.Diagnostics).Code);
         Assert.Empty(invalidAsset.Mounts);
 
-        var emptyCaption = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(null, []));
-        Assert.Empty(emptyCaption.Diagnostics);
-        Assert.Empty(emptyCaption.Mounts);
+        var oversizedPayload = RenderFixtureFence(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
+            new AppSurfaceDocsMarkdownFenceViewer { Payload = new string('x', 1_048_577), AssetId = "module" },
+            []));
+        Assert.Equal("appsurfacedocs.markdown_fence.fixture.invalid_mount_data", Assert.Single(oversizedPayload.Diagnostics).Code);
+    }
 
-        var noDiagnostics = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
+    [Fact]
+    public void MarkdownFenceProviderSet_ShouldKeepCaptionWhenProviderReturnsNoViewer()
+    {
+        var captionOnly = RenderFixtureFence(_ => new AppSurfaceDocsMarkdownFenceRenderResult(null, []));
+        Assert.Empty(captionOnly.Diagnostics);
+        Assert.Empty(captionOnly.Mounts);
+        Assert.Equal("\ncaption\n", captionOnly.Markdown);
+    }
+
+    [Fact]
+    public void MarkdownFenceProviderSet_ShouldHandleMissingDiagnosticsAndNullEntries()
+    {
+        var noDiagnostics = RenderFixtureFence(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
             new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
             null!));
         Assert.Empty(noDiagnostics.Diagnostics);
         Assert.Single(noDiagnostics.Mounts);
 
-        var nullDiagnostic = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
+        var nullDiagnostic = RenderFixtureFence(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
             new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
             [null!]));
         Assert.Equal("appsurfacedocs.markdown_fence.fixture.null_diagnostic", Assert.Single(nullDiagnostic.Diagnostics).Code);
+    }
 
-        var normalizedDiagnostic = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
+    [Fact]
+    public void MarkdownFenceProviderSet_ShouldNormalizeProviderDiagnosticCodes()
+    {
+        var normalizedDiagnostic = RenderFixtureFence(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
             new AppSurfaceDocsMarkdownFenceViewer { Payload = "payload", AssetId = "module" },
             [
                 new AppSurfaceDocsMarkdownFenceDiagnostic(
@@ -585,22 +626,10 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
                 "appsurfacedocs.markdown_fence.fixture.provider_diagnostic"
             ],
             normalizedDiagnostic.Diagnostics.Select(diagnostic => diagnostic.Code));
-
-        var oversizedPayload = Render(_ => new AppSurfaceDocsMarkdownFenceRenderResult(
-            new AppSurfaceDocsMarkdownFenceViewer { Payload = new string('x', 1_048_577), AssetId = "module" },
-            []));
-        Assert.Equal("appsurfacedocs.markdown_fence.fixture.invalid_mount_data", Assert.Single(oversizedPayload.Diagnostics).Code);
-
-        AppSurfaceDocsMarkdownFenceRenderPlan Render(
-            Func<AppSurfaceDocsMarkdownFenceContext, AppSurfaceDocsMarkdownFenceRenderResult?> render)
-        {
-            var provider = new ConfigurableMarkdownFenceProvider("fixture", ["fixture"], render);
-            return CreateProviderSet([provider]).Render(":::fixture args\ncaption\n:::", "Guide.md");
-        }
     }
 
     [Fact]
-    public void MarkdownFenceProviderSet_ShouldBoundNestedDirectivesAndMaterializeOnlySurvivingMounts()
+    public void MarkdownFenceProviderSet_ShouldBoundNestedDirectives()
     {
         var provider = new ConfigurableMarkdownFenceProvider(
             "fixture",
@@ -642,7 +671,11 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         Assert.Equal(
             "Markdown fence 'fixture' was not closed. Source: 'Overflow.md', line 1.",
             unclosedOuterDirective.Problem);
+    }
 
+    [Fact]
+    public void MarkdownFenceHtmlMaterializer_ShouldEmitOneModulePerSurvivingAsset()
+    {
         var firstMount = new AppSurfaceDocsMarkdownFenceMount("first", "fixture", "module", "/docs/module.js", "payload");
         var secondMount = new AppSurfaceDocsMarkdownFenceMount("second", "fixture", "module", "/docs/module.js", "payload");
         var placeholders = string.Join(
@@ -650,20 +683,20 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
             "<span data-appsurfacedocs-fence-placeholder=\"first\"></span>",
             "<span data-appsurfacedocs-fence-placeholder=\"second\"></span>");
 
-        var materialized = AppSurfaceDocsMarkdownFenceProviderSet.MaterializeAfterSanitization(
+        var materialized = AppSurfaceDocsMarkdownFenceHtmlMaterializer.MaterializeAfterSanitization(
             placeholders,
             [firstMount, secondMount]);
         Assert.Single(materialized.Assets);
         Assert.Equal(1, CountOccurrences(materialized.Content, "<script type=\"module\""));
 
-        var removedPlaceholder = AppSurfaceDocsMarkdownFenceProviderSet.MaterializeAfterSanitization(
+        var removedPlaceholder = AppSurfaceDocsMarkdownFenceHtmlMaterializer.MaterializeAfterSanitization(
             "sanitizer removed the server-issued placeholder",
             [firstMount]);
         Assert.Empty(removedPlaceholder.Assets);
         Assert.DoesNotContain("<script", removedPlaceholder.Content, StringComparison.Ordinal);
-        Assert.Empty(AppSurfaceDocsMarkdownFenceProviderSet.MaterializeAfterSanitization("", null).Assets);
+        Assert.Empty(AppSurfaceDocsMarkdownFenceHtmlMaterializer.MaterializeAfterSanitization("", null).Assets);
         Assert.Throws<ArgumentNullException>(() =>
-            AppSurfaceDocsMarkdownFenceProviderSet.MaterializeAfterSanitization(null!, [firstMount]));
+            AppSurfaceDocsMarkdownFenceHtmlMaterializer.MaterializeAfterSanitization(null!, [firstMount]));
     }
 
     [Fact]
@@ -796,14 +829,7 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
             Routing = new AppSurfaceDocsRoutingOptions { DocsRootPath = "/docs" }
         };
         var urls = new DocsUrlBuilder(options);
-        var instance = new AppSurfaceDocsMarkdownFenceInstanceContext(
-            "default",
-            urls.CurrentDocsRootPath,
-            urls.RouteRootPath);
-        var providerSet = new AppSurfaceDocsMarkdownFenceProviderSet(
-            providers,
-            instance,
-            urls);
+        var providerSet = new AppSurfaceDocsMarkdownFenceProviderSet(providers, "default", urls);
         var harvester = new MarkdownHarvester(
             NullLogger<MarkdownHarvester>.Instance,
             NullLoggerFactory.Instance,
@@ -824,6 +850,13 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
         return (aggregator, cache);
     }
 
+    private static AppSurfaceDocsMarkdownFenceRenderPlan RenderFixtureFence(
+        Func<AppSurfaceDocsMarkdownFenceContext, AppSurfaceDocsMarkdownFenceRenderResult?> render)
+    {
+        var provider = new ConfigurableMarkdownFenceProvider("fixture", ["fixture"], render);
+        return CreateProviderSet([provider]).Render(":::fixture args\ncaption\n:::", "Guide.md");
+    }
+
     private static AppSurfaceDocsMarkdownFenceProviderSet CreateProviderSet(
         IEnumerable<IAppSurfaceDocsMarkdownFenceProvider> providers)
     {
@@ -832,10 +865,7 @@ public sealed class AppSurfaceDocsMarkdownFenceTests : IDisposable
             Routing = new AppSurfaceDocsRoutingOptions { DocsRootPath = "/docs" }
         };
         var urls = new DocsUrlBuilder(options);
-        return new AppSurfaceDocsMarkdownFenceProviderSet(
-            providers,
-            new AppSurfaceDocsMarkdownFenceInstanceContext("default", urls.CurrentDocsRootPath, urls.RouteRootPath),
-            urls);
+        return new AppSurfaceDocsMarkdownFenceProviderSet(providers, "default", urls);
     }
 
     private async Task WriteMarkdownAsync(string relativePath, string markdown)

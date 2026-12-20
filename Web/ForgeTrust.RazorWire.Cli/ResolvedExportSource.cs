@@ -50,6 +50,14 @@ public sealed class ResolvedExportSource : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         var process = _ownedProcess
                       ?? throw new InvalidOperationException("This resolved source does not own a launched target process.");
+        await WaitForExitAsync(process, cancellationToken);
+    }
+
+    /// <summary>Waits for a launched process, including a private host whose origin is still unknown.</summary>
+    /// <remarks>Cancellation stops only this wait. Process ownership remains with the caller.</remarks>
+    internal static async Task WaitForExitAsync(ITargetAppProcess process, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         if (process.HasExited)
         {
             return;

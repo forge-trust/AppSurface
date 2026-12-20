@@ -102,6 +102,15 @@ public sealed record AppSurfaceDocsMarkdownFenceViewer
     /// checked against the provider's instance asset set.
     /// </summary>
     public required string AssetId { get; init; }
+
+    /// <summary>
+    /// Gets an optional server-side reader for this exact generation of the module. Docs retains the reader
+    /// with the published reference and invokes it only after authorizing the route. Each call must open a
+    /// fresh stream or return null if the original bytes are unavailable. When omitted, Docs calls
+    /// <see cref="IAppSurfaceDocsMarkdownFenceProvider.GetAssetAsync"/> instead.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Func<CancellationToken, ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>>? OpenAssetAsync { get; init; }
 }
 
 /// <summary>Identifies a module asset emitted by one harvested documentation page.</summary>
@@ -111,14 +120,26 @@ public sealed record AppSurfaceDocsMarkdownFenceViewer
 public sealed record AppSurfaceDocsMarkdownFencePageAssetReference(
     string ProviderId,
     string AssetId,
-    string RoutePath);
+    string RoutePath)
+{
+    /// <summary>Gets the server-only reader captured by the surviving mount, if the provider supplied one.</summary>
+    internal Func<CancellationToken, ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>>? OpenAssetAsync { get; init; }
+
+    /// <summary>Compares the public route identity independently of the server-side reader.</summary>
+    public bool Equals(AppSurfaceDocsMarkdownFencePageAssetReference? other) =>
+        other is not null && ProviderId == other.ProviderId && AssetId == other.AssetId && RoutePath == other.RoutePath;
+
+    /// <inheritdoc />
+    public override int GetHashCode() => HashCode.Combine(ProviderId, AssetId, RoutePath);
+}
 
 internal sealed record AppSurfaceDocsMarkdownFenceMount(
     string PlaceholderToken,
     string ProviderId,
     string AssetId,
     string RoutePath,
-    string Payload);
+    string Payload,
+    Func<CancellationToken, ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>>? OpenAssetAsync = null);
 
 /// <summary>Provides a module asset for live Docs and project-backed exports.</summary>
 /// <param name="Content">The stream, which Docs disposes after serving or hashing it, or if its media type is unsupported.</param>

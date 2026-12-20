@@ -23,7 +23,8 @@ public static class AppSurfaceDocsProjectHandoffServiceCollectionExtensions
     /// <returns>The same service collection for chaining.</returns>
     /// <remarks>
     /// Call this once after configuring AppSurface Docs. The CLI sets a per-run private output path and selects the
-    /// instance. Preview receipts contain the configured live Docs root. Export receipts additionally pin route,
+    /// instance. Both receipts include the server's bound loopback origin and the configured live Docs root.
+    /// The CLI uses this receipt for readiness even when lifetime logging is disabled. Export receipts also pin route,
     /// concept, health, and mounted module asset metadata. Export admission checks every matchable Docs reader and
     /// generated-asset endpoint. Explicit anonymous metadata permits an endpoint, while any effective host policy
     /// causes admission to fail closed without changing live endpoint authorization. Both modes require exactly one
@@ -57,11 +58,6 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
     internal const int MaxAssets = 4096;
     private const int MaxStrictFailureDiagnosticCodes = 8;
     private const int MaxStrictFailureDiagnosticCodeLength = 80;
-
-    private static readonly JsonSerializerOptions ReceiptSerializerOptions = new(JsonSerializerDefaults.Web)
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
 
     private readonly IConfiguration _configuration;
     private readonly IServiceProvider _services;
@@ -115,7 +111,7 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         var destination = ResolvePrivateDestination(
             _configuration[PathConfigurationKey],
             _configuration[RunIdConfigurationKey]);
-        ValidatePrivateListeningAddress();
+        var origin = ResolvePrivateOrigin();
         var runtime = _services.GetRequiredService<AppSurfaceDocsInstanceRegistry>()
             .GetRequiredRuntime(_configuration[InstanceConfigurationKey]);
 
@@ -128,8 +124,7 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
                 var health = await runtime.Aggregator.GetHarvestHealthAsync(cancellationToken);
                 if (health.Status == DocHarvestHealthStatus.Failed)
                 {
-                    var diagnostics = health.Diagnostics.Select(ToHandoffDiagnostic).ToArray();
-                    rejection = CreateStrictFailureRejection(diagnostics, healthFailed: true, operation: PreviewMode);
+                    rejection = CreateStrictFailureRejection(health.Diagnostics, healthFailed: true, operation: PreviewMode);
                 }
             }
 
@@ -166,10 +161,10 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
             }
         }
 
-        await WriteAtomicallyAsync(destination.Path, document, cancellationToken);
+        await WriteAtomicallyAsync(destination.Path, document.SerializeForOrigin(origin), cancellationToken);
     }
 
-    private void ValidatePrivateListeningAddress()
+    private string ResolvePrivateOrigin()
     {
         // The server feature contains the complete set of bound addresses after startup.
         var addresses = _services.GetService<IServer>()?.Features.Get<IServerAddressesFeature>()?.Addresses.ToArray();
@@ -179,18 +174,7 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
                 "The private Docs project handoff requires exactly one bound server address.");
         }
 
-        if (!Uri.TryCreate(addresses[0], UriKind.Absolute, out var address)
-            || address.Scheme is not ("http" or "https")
-            || !address.IsLoopback
-            || address.Port == 0
-            || address.UserInfo.Length != 0
-            || address.AbsolutePath != "/"
-            || address.Query.Length != 0
-            || address.Fragment.Length != 0)
-        {
-            throw new InvalidOperationException(
-                "The private Docs project handoff requires a bound HTTP or HTTPS loopback address.");
-        }
+        return AppSurfaceDocsProjectHandoffDocument.ValidateOrigin(addresses[0]);
     }
 
     private async Task WaitForApplicationStartedAsync(CancellationToken cancellationToken)
@@ -228,11 +212,8 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
             page.Title,
             page.SectionLanding,
             page.ConceptIdIsInvalid)).ToArray();
-        var diagnostics = snapshot.Health.Diagnostics
-            .Concat(routeManifest.Diagnostics)
-            .Distinct()
-            .Select(ToHandoffDiagnostic)
-            .ToArray();
+        var harvestDiagnostics = snapshot.Health.Diagnostics.Concat(routeManifest.Diagnostics).Distinct().ToArray();
+        var diagnostics = harvestDiagnostics.Select(ToHandoffDiagnostic).ToArray();
         var assets = await CreateAssetInventoryAsync(runtime, snapshot.MarkdownFenceAssets, cancellationToken);
         var snapshotId = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(
             runtime.DocsUrlBuilder.CurrentDocsRootPath,
@@ -244,10 +225,9 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         var generationId = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(assets);
         var healthFailed = snapshot.Health.Status == DocHarvestHealthStatus.Failed;
         var strictFailure = IsStrictHarvest(runtime)
-                            && (healthFailed
-                                || diagnostics.Any(IsStrictFenceFailure));
+                            && (healthFailed || harvestDiagnostics.Any(DocHarvestDiagnosticCodes.IsBlockingMarkdownFence));
         var rejection = strictFailure
-            ? CreateStrictFailureRejection(diagnostics, healthFailed, operation: ExportMode)
+            ? CreateStrictFailureRejection(harvestDiagnostics, healthFailed, operation: ExportMode)
             : null;
 
         return new AppSurfaceDocsProjectHandoffDocument(
@@ -330,20 +310,14 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
         return assets;
     }
 
-    private static bool IsStrictFenceFailure(AppSurfaceDocsProjectHandoffDiagnostic diagnostic)
-    {
-        return Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
-               && DocHarvestDiagnosticCodes.IsBlockingMarkdownFence(diagnostic.Code, severity);
-    }
-
     private static string CreateStrictFailureRejection(
-        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics,
+        IReadOnlyList<DocHarvestDiagnostic> diagnostics,
         bool healthFailed,
         string operation)
     {
         var codes = diagnostics
-            .Where(diagnostic => IsStrictFenceFailure(diagnostic)
-                                 || healthFailed && IsHardDiagnostic(diagnostic))
+            .Where(diagnostic => DocHarvestDiagnosticCodes.IsBlockingMarkdownFence(diagnostic)
+                                 || healthFailed && diagnostic.Severity >= DocHarvestDiagnosticSeverity.Error)
             .Select(diagnostic => SanitizeDiagnosticCode(diagnostic.Code))
             .Where(code => code.Length > 0)
             .Distinct(StringComparer.Ordinal)
@@ -354,12 +328,6 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
             : " Harvest health is failed, but no Error or Fatal diagnostic code was available.";
 
         return $"The selected Docs snapshot contains diagnostics that fail strict {operation}." + codeSummary;
-    }
-
-    private static bool IsHardDiagnostic(AppSurfaceDocsProjectHandoffDiagnostic diagnostic)
-    {
-        return Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
-               && severity >= DocHarvestDiagnosticSeverity.Error;
     }
 
     private static string SanitizeDiagnosticCode(string code)
@@ -427,10 +395,9 @@ internal sealed class AppSurfaceDocsProjectHandoffService : BackgroundService
 
     private static async Task WriteAtomicallyAsync(
         string destination,
-        AppSurfaceDocsProjectHandoffDocument document,
+        byte[] bytes,
         CancellationToken cancellationToken)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(document, ReceiptSerializerOptions);
         if (bytes.Length > MaxHandoffBytes)
         {
             throw new InvalidOperationException($"The project handoff exceeds the {MaxHandoffBytes}-byte limit.");
@@ -489,6 +456,49 @@ internal sealed record AppSurfaceDocsProjectHandoffDocument(
     IReadOnlyList<AppSurfaceDocsProjectHandoffAsset>? Assets,
     int? MaxRewrittenFileSizeBytes)
 {
+    private static readonly JsonSerializerOptions ReceiptSerializerOptions = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    /// <summary>Gets the actual bound HTTP(S) loopback origin, populated just before atomic publication.</summary>
+    public string? Origin { get; init; }
+
+    /// <summary>Serializes the receipt with the origin reported by the running host.</summary>
+    /// <param name="origin">The bound loopback origin for this launch.</param>
+    /// <returns>UTF-8 JSON with absent optional fields omitted.</returns>
+    internal byte[] SerializeForOrigin(string origin) =>
+        SerializeV1(this with { Origin = origin });
+
+    /// <summary>Serializes a v1 receipt or its digest projection with the same web names and null omission.</summary>
+    /// <typeparam name="T">The receipt or ordered projection type.</typeparam>
+    /// <param name="value">The exact fields to include in their contract order.</param>
+    /// <returns>The UTF-8 bytes used for publication or hashing.</returns>
+    internal static byte[] SerializeV1<T>(T value) =>
+        JsonSerializer.SerializeToUtf8Bytes(value, ReceiptSerializerOptions);
+
+    /// <summary>Validates the single server address on publication and again before preview or export.</summary>
+    /// <param name="value">Address reported by the server or read from a private receipt.</param>
+    /// <returns>The normalized origin without a trailing slash.</returns>
+    /// <exception cref="InvalidOperationException">The address is missing or is not a bound loopback origin.</exception>
+    internal static string ValidateOrigin(string? value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var address)
+            || address.Scheme is not ("http" or "https")
+            || !address.IsLoopback
+            || address.Port == 0
+            || address.UserInfo.Length != 0
+            || address.AbsolutePath != "/"
+            || address.Query.Length != 0
+            || address.Fragment.Length != 0)
+        {
+            throw new InvalidOperationException(
+                "The private Docs project handoff requires a bound HTTP or HTTPS loopback address.");
+        }
+
+        return address.GetLeftPart(UriPartial.Authority);
+    }
+
     /// <summary>Creates the preview result for the selected instance.</summary>
     /// <param name="runId">The private launch identifier expected by the CLI.</param>
     /// <param name="instanceName">The selected Docs instance.</param>

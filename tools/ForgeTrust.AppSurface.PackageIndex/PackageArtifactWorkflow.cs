@@ -104,8 +104,9 @@ internal sealed class PackageArtifactWorkflow
         PackageProofWorkDirectory.RequireDisjoint(
             request.CoverageProofWorkDirectory,
             request.DocsProofWorkDirectory);
-        var tailwindProofWorkDirectory = Path.Join(Path.GetTempPath(), "appsurface-tailwind-package-consumer-proof", Guid.NewGuid().ToString("N"));
-        var tailwindProofReportPath = Path.Join(request.ArtifactsOutputPath, "tailwind-package-consumer-proof.md");
+        var tailwindProofWorkDirectory = PathUtils.PathUnder(
+            Path.GetTempPath(), "appsurface-tailwind-package-consumer-proof", Guid.NewGuid().ToString("N"));
+        var tailwindProofReportPath = PathUtils.PathUnder(request.ArtifactsOutputPath, "tailwind-package-consumer-proof.md");
         PackageProofWorkDirectory.RequireDisjoint(
             tailwindProofWorkDirectory,
             request.CoverageProofWorkDirectory);
@@ -224,58 +225,117 @@ internal sealed class PackageArtifactWorkflow
             request.PackageVersion,
             request.RepositoryRoot,
             payloadInventory);
-        var hasTailwindPackage = plan.Entries.Any(static entry => string.Equals(
-            entry.PackageId,
-            TailwindMainPackageId,
-            StringComparison.OrdinalIgnoreCase));
-        if (hasTailwindPackage)
+
+        bool IncludesPackage(string packageId) =>
+            plan.Entries.Any(entry => string.Equals(entry.PackageId, packageId, StringComparison.OrdinalIgnoreCase));
+
+        var hasTailwindPackage = IncludesPackage(TailwindMainPackageId);
+        var retainTailwindWorkspace = false;
+        try
         {
-            DeleteFileIfPresent(tailwindProofReportPath);
-            try
+            if (hasTailwindPackage)
             {
-                await RunTailwindPackedConsumerProofAsync(
-                    request,
-                    tailwindProofWorkDirectory,
-                    tailwindProofReportPath,
-                    cancellationToken);
+                DeleteFileIfPresent(tailwindProofReportPath);
+                try
+                {
+                    await RunTailwindPackedConsumerProofAsync(
+                        request,
+                        tailwindProofWorkDirectory,
+                        tailwindProofReportPath,
+                        cancellationToken);
+                }
+                catch (PackageIndexException ex)
+                {
+                    retainTailwindWorkspace = true;
+                    await PublishTailwindProofFailureEvidenceAsync(
+                        request,
+                        report,
+                        tailwindProofReportPath,
+                        tailwindProofWorkDirectory,
+                        ex,
+                        cancellationToken);
+                    throw;
+                }
             }
-            catch (PackageIndexException ex)
+
+            if (IncludesPackage(CloudTasksPackageId))
             {
-                await PublishTailwindProofFailureEvidenceAsync(
-                    request,
-                    report,
-                    tailwindProofReportPath,
-                    tailwindProofWorkDirectory,
-                    ex,
+                try
+                {
+                    await _cloudTasksProof(
+                        new CloudTasksPackageConsumerProofRequest(
+                            request.RepositoryRoot,
+                            request.ArtifactsOutputPath,
+                            request.PackageVersion,
+                            request.Source,
+                            request.SourceCommit,
+                            request.CloudTasksBaselineRef),
+                        report,
+                        cancellationToken);
+                }
+                catch
+                {
+                    DeleteArtifactManifest(request.ArtifactManifestPath);
+                    throw;
+                }
+            }
+
+            await RunCoverageAndDocsProofsAsync(request, report, cancellationToken);
+
+            if (IncludesPackage(DurableTemplateStaging.PackageId))
+            {
+                var templateReceipt = await _templateProof(
+                    new DurableTemplateConsumerProofRequest(request.RepositoryRoot, request.ArtifactsOutputPath,
+                        request.PackageVersion, PathUtils.PathUnder(request.ArtifactsOutputPath, PackageEvidenceFileNames.DurableTemplateConsumerReceipt),
+                        request.Source, request.SourceCommit, RunFirstWork: OperatingSystem.IsLinux()), report.Entries,
                     cancellationToken);
-                throw;
+                if (!templateReceipt.Succeeded)
+                {
+                    DeleteArtifactManifest(request.ArtifactManifestPath);
+                    throw new PackageIndexException("Durable template installed-artifact proof failed; inspect the safe phase receipt and retry before publication.");
+                }
+            }
+
+            if (IncludesPackage(DocsLikeC4PackageConsumerProof.PackageId))
+            {
+                await likeC4Proof.RunAsync(request.RepositoryRoot, request.ArtifactsOutputPath, request.PackageVersion, cancellationToken);
+            }
+
+            await _artifactManifestWriter.WriteAsync(
+                report,
+                request.ArtifactsOutputPath,
+                request.ArtifactManifestPath,
+                cancellationToken);
+
+            if (producerIdentityCount == 4 && hasTailwindPackage)
+            {
+                var finalManifest = await new PackageArtifactManifestReader().ReadAsync(request.ArtifactManifestPath, cancellationToken);
+                var tailwindResolvedClosure = TailwindProofSubjectService.ReadResolvedClosure(
+                    PathUtils.PathUnder(tailwindProofWorkDirectory, "consumer", "obj", "project.assets.json"), finalManifest);
+                var subject = await TailwindProofSubjectService.CreateAsync(
+                    request.ArtifactsOutputPath,
+                    request.ArtifactManifestPath,
+                    request.RepositoryId!, request.ProducerRunId!, request.ProducerAttempt!, request.SourceCommit!,
+                    tailwindResolvedClosure, cancellationToken);
+                _ = await TailwindProofSubjectService.WriteAsync(subject, request.ArtifactsOutputPath, cancellationToken);
+            }
+
+            return report;
+        }
+        finally
+        {
+            if (hasTailwindPackage && !retainTailwindWorkspace)
+            {
+                PackageProofWorkDirectory.TryDelete(tailwindProofWorkDirectory);
             }
         }
-        var hasCloudTasksPackage = plan.Entries.Any(static entry => string.Equals(
-            entry.PackageId,
-            CloudTasksPackageId,
-            StringComparison.OrdinalIgnoreCase));
-        if (hasCloudTasksPackage)
-        {
-            try
-            {
-                await _cloudTasksProof(
-                    new CloudTasksPackageConsumerProofRequest(
-                        request.RepositoryRoot,
-                        request.ArtifactsOutputPath,
-                        request.PackageVersion,
-                        request.Source,
-                        request.SourceCommit,
-                        request.CloudTasksBaselineRef),
-                    report,
-                    cancellationToken);
-            }
-            catch
-            {
-                DeleteArtifactManifest(request.ArtifactManifestPath);
-                throw;
-            }
-        }
+    }
+
+    private async Task RunCoverageAndDocsProofsAsync(
+        PackageArtifactRequest request,
+        PackageArtifactValidationReport report,
+        CancellationToken cancellationToken)
+    {
         var coverageProofReport = await _coverageProofWorkflow.RunAsync(
             new CoverageCliConsumerProofRequest(
                 request.RepositoryRoot,
@@ -336,57 +396,6 @@ internal sealed class PackageArtifactWorkflow
 
             throw new PackageIndexException(string.Join(" ", failedProofs));
         }
-
-        if (plan.Entries.Any(entry => string.Equals(entry.PackageId, DurableTemplateStaging.PackageId, StringComparison.OrdinalIgnoreCase)))
-        {
-            var templateReceipt = await _templateProof(
-                new DurableTemplateConsumerProofRequest(request.RepositoryRoot, request.ArtifactsOutputPath,
-                    request.PackageVersion, PathUtils.PathUnder(request.ArtifactsOutputPath, PackageEvidenceFileNames.DurableTemplateConsumerReceipt),
-                    request.Source, request.SourceCommit, RunFirstWork: OperatingSystem.IsLinux()), report.Entries,
-                cancellationToken);
-            if (!templateReceipt.Succeeded)
-            {
-                DeleteArtifactManifest(request.ArtifactManifestPath);
-                throw new PackageIndexException("Durable template installed-artifact proof failed; inspect the safe phase receipt and retry before publication.");
-            }
-        }
-
-        if (plan.Entries.Any(entry => string.Equals(entry.PackageId, DocsLikeC4PackageConsumerProof.PackageId, StringComparison.OrdinalIgnoreCase)))
-        {
-            await likeC4Proof.RunAsync(request.RepositoryRoot, request.ArtifactsOutputPath, request.PackageVersion, cancellationToken);
-        }
-
-        await _artifactManifestWriter.WriteAsync(
-            report,
-            request.ArtifactsOutputPath,
-            request.ArtifactManifestPath,
-            cancellationToken);
-
-        if (producerIdentityCount == 4 && hasTailwindPackage)
-        {
-            try
-            {
-                var finalManifest = await new PackageArtifactManifestReader().ReadAsync(request.ArtifactManifestPath, cancellationToken);
-                var tailwindResolvedClosure = TailwindProofSubjectService.ReadResolvedClosure(
-                    Path.Join(tailwindProofWorkDirectory, "consumer", "obj", "project.assets.json"), finalManifest);
-                var subject = await TailwindProofSubjectService.CreateAsync(
-                    request.ArtifactsOutputPath,
-                    request.ArtifactManifestPath,
-                    request.RepositoryId!, request.ProducerRunId!, request.ProducerAttempt!, request.SourceCommit!,
-                    tailwindResolvedClosure, cancellationToken);
-                _ = await TailwindProofSubjectService.WriteAsync(subject, request.ArtifactsOutputPath, cancellationToken);
-            }
-            finally
-            {
-                PackageProofWorkDirectory.TryDelete(tailwindProofWorkDirectory);
-            }
-        }
-        else if (hasTailwindPackage)
-        {
-            PackageProofWorkDirectory.TryDelete(tailwindProofWorkDirectory);
-        }
-
-        return report;
     }
 
     private static void ValidateRequest(PackageArtifactRequest request)
@@ -525,18 +534,32 @@ internal sealed class PackageArtifactWorkflow
         PackageIndexException exception,
         CancellationToken cancellationToken)
     {
-        var failureDetails = FormatFailureDetails(exception.Message);
-        CreateParentDirectoryIfPresent(proofReportPath);
-        await File.WriteAllTextAsync(
-            proofReportPath,
-            $"# Tailwind packed-consumer proof\n\nStatus: **failed**\n\n## Captured failure\n\n{failureDetails}",
-            cancellationToken);
+        var reportPath = proofReportPath;
+        try
+        {
+            var failureDetails = FormatFailureDetails(exception.Message);
+            CreateParentDirectoryIfPresent(reportPath);
+            await File.WriteAllTextAsync(
+                reportPath,
+                $"# Tailwind packed-consumer proof\n\nStatus: **failed**\n\n## Captured failure\n\n{failureDetails}",
+                cancellationToken);
 
-        CreateParentDirectoryIfPresent(request.ReportPath);
-        await File.WriteAllTextAsync(
-            request.ReportPath,
-            $"{PackageArtifactReportRenderer.RenderMarkdown(report)}\n## Tailwind packed-consumer proof\n\nStatus: **failed**\n\nProof report: `{proofReportPath}`\n\nWorkspace retained for investigation: `{proofWorkDirectory}`\n\n## Captured failure\n\n{failureDetails}",
-            cancellationToken);
+            reportPath = request.ReportPath;
+            CreateParentDirectoryIfPresent(reportPath);
+            await File.WriteAllTextAsync(
+                reportPath,
+                $"{PackageArtifactReportRenderer.RenderMarkdown(report)}\n## Tailwind packed-consumer proof\n\nStatus: **failed**\n\nProof report: `{proofReportPath}`\n\nWorkspace retained for investigation: `{proofWorkDirectory}`\n\n## Captured failure\n\n{failureDetails}",
+                cancellationToken);
+        }
+        catch (Exception reportFailure) when (reportFailure is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException or OperationCanceledException)
+        {
+            // The CLI prints only Message. Keep the proof failure first and make the workspace discoverable.
+            throw new PackageIndexException(
+                $"{exception.Message}{Environment.NewLine}Could not write Tailwind failure evidence to '{reportPath}' ({reportFailure.GetType().Name})."
+                + $"{Environment.NewLine}Workspace retained for investigation: {proofWorkDirectory}",
+                exception);
+        }
     }
 
     private static string FormatFailureDetails(string details)

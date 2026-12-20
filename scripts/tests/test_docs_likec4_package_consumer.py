@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -53,6 +54,18 @@ def write_generated_output(root: Path) -> dict[str, object]:
     }
     (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
+
+
+def write_published_output(root: Path, *, nested: bool = False) -> tuple[Path, Path]:
+    output_root = root / "generated-output"
+    output_root.mkdir()
+    write_generated_output(output_root)
+    published_root = root / "published-output"
+    assets = published_root / "generated" if nested else published_root
+    assets.mkdir(parents=True)
+    (published_root / "manifest.json").write_bytes((output_root / "manifest.json").read_bytes())
+    (assets / "viewer.mjs").write_bytes((output_root / "generated" / "viewer.mjs").read_bytes())
+    return output_root, published_root
 
 
 def write_static_export(root: Path, prefix: str, viewer_prefix: str | None = None) -> str:
@@ -318,72 +331,30 @@ class GeneratedManifestTests(unittest.TestCase):
                             expected_overview_title="Packed consumer rebuilt overview",
                         )
 
+    def assert_published_receipt(self, output_root: Path, published_root: Path) -> None:
+        receipt = verifier.verify_generated_output(output_root, PRERELEASE_VERSION, published_root)
+        self.assertEqual(64, len(receipt.digest))
+        self.assertEqual(1, receipt.file_count)
+        self.assertEqual("viewer.mjs", receipt.bundles)
+
     def test_valid_output_matches_published_asset_and_returns_receipt(self):
         with tempfile.TemporaryDirectory(prefix="likec4-generated-") as directory:
-            output_root = Path(directory) / "generated-output"
-            output_root.mkdir()
-            write_generated_output(output_root)
-            published_root = Path(directory) / "published-output"
-            published_root.mkdir()
-            (published_root / "manifest.json").write_bytes((output_root / "manifest.json").read_bytes())
-            (published_root / "viewer.mjs").write_bytes((output_root / "generated" / "viewer.mjs").read_bytes())
-
-            receipt = verifier.verify_generated_output(
-                output_root,
-                PRERELEASE_VERSION,
-                published_root,
-            )
-
-            self.assertEqual(64, len(receipt.digest))
-            self.assertEqual(1, receipt.file_count)
-            self.assertEqual("viewer.mjs", receipt.bundles)
+            output_root, published_root = write_published_output(Path(directory))
+            self.assert_published_receipt(output_root, published_root)
 
     def test_flat_published_layout_ignores_symlinked_unused_generation_directory(self):
         with tempfile.TemporaryDirectory(prefix="likec4-published-flat-symlink-") as directory:
-            output_root = Path(directory) / "generated-output"
-            output_root.mkdir()
-            write_generated_output(output_root)
-            published_root = Path(directory) / "published-output"
-            published_root.mkdir()
-            (published_root / "manifest.json").write_bytes((output_root / "manifest.json").read_bytes())
-            (published_root / "viewer.mjs").write_bytes((output_root / "generated" / "viewer.mjs").read_bytes())
+            output_root, published_root = write_published_output(Path(directory))
             outside_root = Path(directory) / "outside"
             outside_root.mkdir()
             (published_root / "generated").symlink_to(outside_root, target_is_directory=True)
 
-            receipt = verifier.verify_generated_output(
-                output_root,
-                PRERELEASE_VERSION,
-                published_root,
-            )
-
-            self.assertEqual(64, len(receipt.digest))
-            self.assertEqual(1, receipt.file_count)
-            self.assertEqual("viewer.mjs", receipt.bundles)
+            self.assert_published_receipt(output_root, published_root)
 
     def test_valid_output_matches_published_asset_under_generation_directory(self):
         with tempfile.TemporaryDirectory(prefix="likec4-published-generation-") as directory:
-            output_root = Path(directory) / "generated-output"
-            output_root.mkdir()
-            write_generated_output(output_root)
-            published_root = Path(directory) / "published-output"
-            published_root.mkdir()
-            (published_root / "manifest.json").write_bytes((output_root / "manifest.json").read_bytes())
-            published_generation = published_root / "generated"
-            published_generation.mkdir()
-            (published_generation / "viewer.mjs").write_bytes(
-                (output_root / "generated" / "viewer.mjs").read_bytes()
-            )
-
-            receipt = verifier.verify_generated_output(
-                output_root,
-                PRERELEASE_VERSION,
-                published_root,
-            )
-
-            self.assertEqual(64, len(receipt.digest))
-            self.assertEqual(1, receipt.file_count)
-            self.assertEqual("viewer.mjs", receipt.bundles)
+            output_root, published_root = write_published_output(Path(directory), nested=True)
+            self.assert_published_receipt(output_root, published_root)
 
     def test_checks_size_and_sha256_for_each_generated_and_published_asset(self):
         for layout in ("generated", "published-flat", "published-generation"):
@@ -614,6 +585,33 @@ class NamedCliContractTests(unittest.TestCase):
             self.assertEqual("", rejected.stdout)
             self.assertIn("does not match candidate", rejected.stderr)
 
+    def test_generated_cli_rejects_stale_overview_title_then_accepts_rebuilt_manifest(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-cli-title-") as directory:
+            root = Path(directory)
+            manifest = write_generated_output(root)
+            rebuilt_title = "Packed consumer rebuilt overview"
+            arguments = (
+                "generated", "--output-root", str(root), "--version", PRERELEASE_VERSION,
+                "--expected-overview-title", rebuilt_title,
+            )
+
+            rejected = self.run_command(*arguments)
+            self.assertNotEqual(0, rejected.returncode)
+            self.assertEqual("", rejected.stdout)
+            self.assertIn("package_overview title does not match", rejected.stderr)
+
+            overview = next(
+                view
+                for view in manifest["projects"][0]["views"]
+                if view["id"] == "package_overview"
+            )
+            overview["title"] = rebuilt_title
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            accepted = self.run_command(*arguments)
+            self.assertEqual(0, accepted.returncode, accepted.stderr)
+            self.assertEqual({"digest", "file_count", "bundles"}, set(json.loads(accepted.stdout)))
+
     def test_static_returns_named_receipt_and_rejects_wrong_prefix(self):
         with tempfile.TemporaryDirectory(prefix="likec4-cli-static-") as directory:
             root = Path(directory)
@@ -666,6 +664,79 @@ class NamedCliContractTests(unittest.TestCase):
                 self.assertEqual("", result.stdout)
                 for argument in required:
                     self.assertIn(argument, result.stderr)
+
+
+class ProofScriptContractTests(unittest.TestCase):
+    script_path = Path(verifier.__file__).with_name("verify-docs-likec4-package-consumer.sh")
+
+    def create_candidate_artifacts(self, root: Path) -> Path:
+        artifacts = root / "artifacts"
+        artifacts.mkdir()
+        for package_name in (
+            "ForgeTrust.AppSurface.Docs",
+            "ForgeTrust.AppSurface.Docs.LikeC4",
+            "ForgeTrust.AppSurface.Cli",
+        ):
+            (artifacts / f"{package_name}.{PRERELEASE_VERSION}.nupkg").write_bytes(b"candidate")
+        return artifacts
+
+    def run_proof_script(self, artifacts: Path, work_directory: Path, environment=None):
+        return subprocess.run(
+            [
+                "bash", str(self.script_path),
+                "--artifacts", str(artifacts),
+                "--package-version", PRERELEASE_VERSION,
+                "--work-directory", str(work_directory),
+                "--report-path", str(work_directory.parent / "proof.md"),
+            ],
+            capture_output=True, text=True, check=False, env=environment,
+        )
+
+    def test_rejects_a_preexisting_nuget_cache_before_staging(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-script-cache-") as directory:
+            root = Path(directory)
+            artifacts = self.create_candidate_artifacts(root)
+            work_directory = root / "work"
+            (work_directory / "nuget-packages").mkdir(parents=True)
+            (work_directory / "nuget-packages" / "stale-package.nupkg").write_bytes(b"stale")
+
+            result = self.run_proof_script(artifacts, work_directory)
+
+            self.assertEqual(1, result.returncode, result.stderr)
+            self.assertIn("must be empty before staging", result.stderr)
+            self.assertFalse((work_directory / "consumer").exists())
+
+    def test_fails_closed_when_workspace_inspection_fails(self):
+        with tempfile.TemporaryDirectory(prefix="likec4-script-find-") as directory:
+            root = Path(directory)
+            artifacts = self.create_candidate_artifacts(root)
+            work_directory = root / "work"
+            work_directory.mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_find = fake_bin / "find"
+            fake_find.write_text("#!/bin/sh\nexit 17\n", encoding="utf-8")
+            fake_find.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = f"{fake_bin}{os.pathsep}{environment['PATH']}"
+
+            result = self.run_proof_script(artifacts, work_directory, environment)
+
+            self.assertEqual(1, result.returncode, result.stderr)
+            self.assertIn("Could not inspect the proof work directory", result.stderr)
+            self.assertFalse((work_directory / "consumer").exists())
+
+    def test_export_scopes_logging_override_to_handoff_startup(self):
+        script = self.script_path.read_text(encoding="utf-8")
+        logging_override = "Logging__LogLevel__Microsoft=Warning"
+        build_command = script.index('"$tool_directory/appsurface" docs likec4 build')
+        override = script.index(logging_override)
+        export_command = script.index('"$tool_directory/appsurface" docs export')
+
+        self.assertEqual(1, script.count(logging_override))
+        self.assertLess(build_command, override)
+        self.assertLess(override, export_command)
+        self.assertIn("--startup-timeout-seconds 300", script)
 
 
 class ReportTests(unittest.TestCase):

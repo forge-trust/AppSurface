@@ -137,6 +137,73 @@ def _resolve_under_root(
     return resolved_path
 
 
+def _verify_generated_views(
+    manifest: dict,
+    manifest_path: pathlib.Path,
+    expected_overview_title: str | None,
+) -> None:
+    projects = manifest.get("projects")
+    if not isinstance(projects, list) or not projects:
+        raise SystemExit(f"The LikeC4 manifest contains no configured model projects: {manifest_path}")
+    razorwire_project = next(
+        (project for project in projects if isinstance(project, dict) and project.get("name") == "razorwire"),
+        None,
+    )
+    if razorwire_project is None:
+        raise SystemExit(f"The LikeC4 manifest does not contain the configured razorwire project: {manifest_path}")
+    views = razorwire_project.get("views")
+    if not isinstance(views, list):
+        raise SystemExit(f"The LikeC4 manifest has no views for its razorwire project: {manifest_path}")
+    view_ids = {view.get("id") for view in views if isinstance(view, dict)}
+    required_views = {"index", "sidebar", "counter", "chat", "package_overview", "package_deployment"}
+    if not required_views.issubset(view_ids):
+        raise SystemExit(f"The LikeC4 manifest is missing configured pilot or extension views: {sorted(required_views - view_ids)}")
+    if expected_overview_title is not None:
+        overview = next(
+            (view for view in views if isinstance(view, dict) and view.get("id") == "package_overview"),
+            None,
+        )
+        if overview is None or overview.get("title") != expected_overview_title:
+            raise SystemExit(
+                f"The LikeC4 package_overview title does not match the rebuilt fixture title "
+                f"{expected_overview_title!r}: {manifest_path}"
+            )
+
+
+def _verify_generated_files(
+    files: list,
+    generation_root: pathlib.Path,
+    manifest_path: pathlib.Path,
+    manifest_bytes: bytes,
+) -> GeneratedReceipt:
+    digest = hashlib.sha256()
+    digest.update(manifest_bytes)
+    bundles = []
+    for entry in files:
+        relative = entry.get("path") if isinstance(entry, dict) else None
+        if not isinstance(relative, str) or not relative or "\\" in relative:
+            raise SystemExit(f"The LikeC4 manifest contains an invalid file path: {entry!r}")
+        relative_segments = pathlib.PurePosixPath(relative)
+        asset_escape_message = f"The LikeC4 manifest path escapes its generation directory: {relative}"
+        asset_path = _resolve_under_root(generation_root, relative_segments, asset_escape_message)
+        if not asset_path.is_file():
+            raise SystemExit(f"The LikeC4 manifest references a missing generated file: {asset_path}")
+        content = asset_path.read_bytes()
+        expected_size = entry.get("size")
+        expected_sha256 = entry.get("sha256")
+        if type(expected_size) is not int or expected_size < 0 or len(content) != expected_size:
+            raise SystemExit(f"The LikeC4 generated file size does not match its manifest: {asset_path}")
+        if not isinstance(expected_sha256, str) or hashlib.sha256(content).hexdigest() != expected_sha256:
+            raise SystemExit(f"The LikeC4 generated file SHA-256 does not match its manifest: {asset_path}")
+        digest.update(relative.encode("utf-8"))
+        digest.update(content)
+        if asset_path.suffix.lower() in {".js", ".mjs"} and content:
+            bundles.append(relative)
+    if not bundles:
+        raise SystemExit(f"The LikeC4 manifest contains no nonempty JavaScript viewer bundle: {manifest_path}")
+    return GeneratedReceipt(digest.hexdigest(), len(files), ",".join(bundles))
+
+
 def _verify_generated_root(
     root: pathlib.Path,
     expected_version: str,
@@ -171,58 +238,8 @@ def _verify_generated_root(
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise SystemExit(f"The LikeC4 manifest contains no generated files: {manifest_path}")
-    projects = manifest.get("projects")
-    if not isinstance(projects, list) or not projects:
-        raise SystemExit(f"The LikeC4 manifest contains no configured model projects: {manifest_path}")
-    razorwire_project = next(
-        (project for project in projects if isinstance(project, dict) and project.get("name") == "razorwire"),
-        None,
-    )
-    if razorwire_project is None:
-        raise SystemExit(f"The LikeC4 manifest does not contain the configured razorwire project: {manifest_path}")
-    views = razorwire_project.get("views")
-    if not isinstance(views, list):
-        raise SystemExit(f"The LikeC4 manifest has no views for its razorwire project: {manifest_path}")
-    view_ids = {view.get("id") for view in views if isinstance(view, dict)}
-    required_views = {"index", "sidebar", "counter", "chat", "package_overview", "package_deployment"}
-    if not required_views.issubset(view_ids):
-        raise SystemExit(f"The LikeC4 manifest is missing configured pilot or extension views: {sorted(required_views - view_ids)}")
-    if expected_overview_title is not None:
-        overview = next(
-            (view for view in views if isinstance(view, dict) and view.get("id") == "package_overview"),
-            None,
-        )
-        if overview is None or overview.get("title") != expected_overview_title:
-            raise SystemExit(
-                f"The LikeC4 package_overview title does not match the rebuilt fixture title "
-                f"{expected_overview_title!r}: {manifest_path}"
-            )
-    digest = hashlib.sha256()
-    digest.update(manifest_bytes)
-    bundles = []
-    for entry in files:
-        relative = entry.get("path") if isinstance(entry, dict) else None
-        if not isinstance(relative, str) or not relative or "\\" in relative:
-            raise SystemExit(f"The LikeC4 manifest contains an invalid file path: {entry!r}")
-        relative_segments = pathlib.PurePosixPath(relative)
-        asset_escape_message = f"The LikeC4 manifest path escapes its generation directory: {relative}"
-        asset_path = _resolve_under_root(generation_root, relative_segments, asset_escape_message)
-        if not asset_path.is_file():
-            raise SystemExit(f"The LikeC4 manifest references a missing generated file: {asset_path}")
-        content = asset_path.read_bytes()
-        expected_size = entry.get("size")
-        expected_sha256 = entry.get("sha256")
-        if type(expected_size) is not int or expected_size < 0 or len(content) != expected_size:
-            raise SystemExit(f"The LikeC4 generated file size does not match its manifest: {asset_path}")
-        if not isinstance(expected_sha256, str) or hashlib.sha256(content).hexdigest() != expected_sha256:
-            raise SystemExit(f"The LikeC4 generated file SHA-256 does not match its manifest: {asset_path}")
-        digest.update(relative.encode("utf-8"))
-        digest.update(content)
-        if asset_path.suffix.lower() in {".js", ".mjs"} and content:
-            bundles.append(relative)
-    if not bundles:
-        raise SystemExit(f"The LikeC4 manifest contains no nonempty JavaScript viewer bundle: {manifest_path}")
-    return GeneratedReceipt(digest.hexdigest(), len(files), ",".join(bundles))
+    _verify_generated_views(manifest, manifest_path, expected_overview_title)
+    return _verify_generated_files(files, generation_root, manifest_path, manifest_bytes)
 
 
 def verify_generated_output(

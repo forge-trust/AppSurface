@@ -20,7 +20,7 @@
     <_AppSurfaceDocsLikeC4TaskAssembly Condition="Exists('$(_AppSurfaceDocsLikeC4AssetsPackage)/package-lock.json')">$(_AppSurfaceDocsLikeC4TaskAssemblyPackage)</_AppSurfaceDocsLikeC4TaskAssembly>
     <_AppSurfaceDocsLikeC4TaskAssembly Condition="'$(_AppSurfaceDocsLikeC4TaskAssembly)' == ''">$(_AppSurfaceDocsLikeC4TaskAssemblySource)</_AppSurfaceDocsLikeC4TaskAssembly>
     <_AppSurfaceDocsLikeC4PackageRoot Condition="Exists('$(_AppSurfaceDocsLikeC4AssetsPackage)/package-lock.json')">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</_AppSurfaceDocsLikeC4PackageRoot>
-    <_AppSurfaceDocsLikeC4IntegrationVersion Condition="'$(_AppSurfaceDocsLikeC4PackageRoot)' != ''">$([System.IO.Path]::GetFileName('$(_AppSurfaceDocsLikeC4PackageRoot)'))</_AppSurfaceDocsLikeC4IntegrationVersion>
+    <_AppSurfaceDocsLikeC4IntegrationVersion Condition="'$(_AppSurfaceDocsLikeC4PackageRoot)' != ''">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)likec4.version').Trim())</_AppSurfaceDocsLikeC4IntegrationVersion>
   </PropertyGroup>
 
   <UsingTask TaskName="ForgeTrust.AppSurface.Docs.LikeC4.Tasks.BuildAppSurfaceDocsLikeC4Task"
@@ -32,14 +32,17 @@
     <!-- Evaluate the integration with the same reference properties used to build it. -->
     <ItemGroup>
       <_AppSurfaceDocsLikeC4ProjectReference Include="@(_MSBuildProjectReferenceExistent)"
-          Condition="'%(_MSBuildProjectReferenceExistent.FullPath)' == '$(_AppSurfaceDocsLikeC4ProjectSource)'" />
+          Condition="'%(_MSBuildProjectReferenceExistent.FullPath)' == '$(_AppSurfaceDocsLikeC4ProjectSource)'">
+        <IntegrationProperties>%(_MSBuildProjectReferenceExistent.SetConfiguration);%(_MSBuildProjectReferenceExistent.SetPlatform);%(_MSBuildProjectReferenceExistent.SetTargetFramework)</IntegrationProperties>
+        <IntegrationRemoveProperties>%(_MSBuildProjectReferenceExistent.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)</IntegrationRemoveProperties>
+      </_AppSurfaceDocsLikeC4ProjectReference>
     </ItemGroup>
     <Error Condition="'@(_AppSurfaceDocsLikeC4ProjectReference)' == ''"
            Text="ASLC4B008: The LikeC4 integration project reference could not be resolved. Fix: Reference ForgeTrust.AppSurface.Docs.LikeC4.csproj when importing its source targets." />
     <MSBuild Projects="@(_AppSurfaceDocsLikeC4ProjectReference)"
              Targets="GetAppSurfaceDocsLikeC4PackageVersion"
-             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.SetConfiguration);%(_AppSurfaceDocsLikeC4ProjectReference.SetPlatform);%(_AppSurfaceDocsLikeC4ProjectReference.SetTargetFramework)"
-             RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.IntegrationProperties)"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.IntegrationRemoveProperties)">
       <Output TaskParameter="TargetOutputs" PropertyName="_AppSurfaceDocsLikeC4IntegrationVersion" />
     </MSBuild>
     <Error Condition="'$(_AppSurfaceDocsLikeC4IntegrationVersion)' == ''"
@@ -55,8 +58,8 @@
          restores its own assets before building. -->
     <MSBuild Projects="@(_AppSurfaceDocsLikeC4ProjectReference)"
              Targets="BuildAppSurfaceDocsLikeC4TaskFiles"
-             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.SetConfiguration);%(_AppSurfaceDocsLikeC4ProjectReference.SetPlatform);%(_AppSurfaceDocsLikeC4ProjectReference.SetTargetFramework);SkipResolvePackageAssets=true"
-             RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+             Properties="%(_AppSurfaceDocsLikeC4ProjectReference.IntegrationProperties);SkipResolvePackageAssets=true"
+             RemoveProperties="%(_AppSurfaceDocsLikeC4ProjectReference.IntegrationRemoveProperties)">
       <Output TaskParameter="TargetOutputs" ItemName="_AppSurfaceDocsLikeC4BuiltTaskFiles" />
     </MSBuild>
     <Copy SourceFiles="@(_AppSurfaceDocsLikeC4BuiltTaskFiles)"

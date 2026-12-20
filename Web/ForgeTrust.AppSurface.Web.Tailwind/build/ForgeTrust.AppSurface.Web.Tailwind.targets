@@ -79,6 +79,7 @@
           Condition="'$(_TailwindIsSourceTreeImport)' == 'true' AND '$(_TailwindTaskAssembly)' == '$(_TailwindTaskAssemblySource)'">
     <MSBuild Projects="$(_TailwindTaskAssemblySourceProject)"
              Targets="BuildTailwindTaskFiles"
+             RemoveProperties="RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishSelfContained"
              Properties="Configuration=$(Configuration);TargetFramework=$(_TailwindTaskTargetFramework)">
       <Output TaskParameter="TargetOutputs" ItemName="_TailwindSourceTaskFiles" />
     </MSBuild>

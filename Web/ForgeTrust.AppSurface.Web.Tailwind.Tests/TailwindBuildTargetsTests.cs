@@ -103,6 +103,12 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "ForgeTrust.AppSurface.Web.Tailwind.Tasks.deps.json")));
         Assert.False(File.Exists(TestPathUtils.PathUnder(stageRoot, "Unrelated.dll")));
 
+        // The task runs on the build host. Only its staging path should follow the consumer RID.
+        await RunSourceTaskCommandAsync(repository, [
+            "msbuild", sourceProject, "-nologo", "-nodeReuse:false", "-target:BuildTailwindSourceTaskAssembly",
+            "-property:Configuration=Release", "-property:RuntimeIdentifier=linux-x64", layout, pivot]);
+        Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "linux-x64", "ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll")));
+
         var packageDirectory = TestPathUtils.PathUnder(_tempRoot, "packages");
         await RunSourceTaskCommandAsync(repository, [
             "pack", tailwindProject, "--no-restore", "-c", "Release", "--output", packageDirectory, layout, pivot]);

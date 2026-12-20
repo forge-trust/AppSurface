@@ -64,13 +64,40 @@ public sealed partial class PackageArtifactValidationTests
         DocsLikeC4PackageConsumerProof.RequireSinglePassingLikeC4BrowserTest(reportPath);
     }
 
+    /// <summary>Outcomes of the consumer and browser steps before manifest publication.</summary>
+    public enum LikeC4ProofCase
+    {
+        /// <summary>Both commands succeed and the proof is published.</summary>
+        Passed,
+
+        /// <summary>The consumer command fails before the browser check.</summary>
+        ConsumerFailed,
+
+        /// <summary>The consumer command succeeds without its report.</summary>
+        MissingReport,
+
+        /// <summary>The browser command fails.</summary>
+        BrowserFailed,
+
+        /// <summary>The browser test reports a skipped result.</summary>
+        BrowserSkipped,
+
+        /// <summary>The browser fails and its failure cannot be appended.</summary>
+        FailureReportUnwritable,
+
+        /// <summary>The browser succeeds but its result cannot be appended.</summary>
+        SuccessReportUnwritable
+    }
+
     [Theory]
-    [InlineData("passed")]
-    [InlineData("command-failed")]
-    [InlineData("missing-report")]
-    [InlineData("browser-command-failed")]
-    [InlineData("browser-skipped")]
-    public async Task LikeC4PackedConsumerRunsBeforeTheManifestAndReleasesItsPrivateWorkspace(string proofOutcome)
+    [InlineData(LikeC4ProofCase.Passed)]
+    [InlineData(LikeC4ProofCase.ConsumerFailed)]
+    [InlineData(LikeC4ProofCase.MissingReport)]
+    [InlineData(LikeC4ProofCase.BrowserFailed)]
+    [InlineData(LikeC4ProofCase.BrowserSkipped)]
+    [InlineData(LikeC4ProofCase.FailureReportUnwritable)]
+    [InlineData(LikeC4ProofCase.SuccessReportUnwritable)]
+    public async Task LikeC4PackedConsumerRunsBeforeTheManifestAndReleasesItsPrivateWorkspace(LikeC4ProofCase proofOutcome)
     {
         await WriteFileAsync("packages/package-index.yml", $$"""
             packages:
@@ -83,55 +110,20 @@ public sealed partial class PackageArtifactValidationTests
                 includes: Shared web hosting components.
                 does_not_include: LikeC4 authoring.
                 start_here_path: Web/ForgeTrust.AppSurface.Web/README.md
-              - project: {{LikeC4Project}}
-                product_family: appsurface
-                classification: public
-                publish_decision: publish
-                release_status: public_preview
-                commercial_status: commercial_ready
-                release_notes_path: releases/unreleased.md
-                order: 10
-                use_when: Render approved architecture views.
-                includes: The Docs model viewer.
-                does_not_include: Host authentication.
-                start_here_path: Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md
+            {{LikeC4PackageEntry(order: 10)}}
             """);
         await WriteFileAsync(WebProject, "<Project />");
         await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/README.md", "# AppSurface Web");
-        await WriteFileAsync(LikeC4Project, "<Project />");
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md", "# LikeC4");
-        await WriteFileAsync("releases/unreleased.md", "# Unreleased");
+        await WriteLikeC4ProjectAsync();
         await WriteFileAsync("packages/third-party-payloads.yml", $$"""
             schema_version: 1
             audits:
-              - id: likec4-workflow-fixture
-                package_id: {{LikeC4Package}}
-                applies_to:
-                  - README.md
-                evidence_kind: fixture_audit
-                source_paths:
-                  - packages/package-index.yml
-                reason: Prove candidate sequencing using a synthetic archive.
-                reviewed_on: 2026-12-12
-                source: test fixture
-                revalidate_when: fixture changes.
+            {{LikeC4Audit}}
             """);
 
-        var artifacts = TestPathUtils.PathUnder(_repositoryRoot, "artifacts");
-        var docsReport = TestPathUtils.PathUnder(artifacts, "docs-proof.md");
-        var request = new PackageArtifactRequest(
-            _repositoryRoot,
-            ManifestPath,
-            artifacts,
-            TestPathUtils.PathUnder(artifacts, "package-validation-report.md"),
-            PackageVersion,
-            TestPathUtils.PathUnder(artifacts, "package-artifact-manifest.json"),
-            TestPathUtils.PathUnder(artifacts, "coverage-proof"),
-            TestPathUtils.PathUnder(artifacts, "coverage-proof.md"),
-            TestPathUtils.PathUnder(artifacts, "docs-proof"),
-            docsReport,
-            "https://api.nuget.org/v3/index.json");
-        var reportPath = Path.ChangeExtension(docsReport, "likec4.md");
+        var request = CreatePackageWorkflowRequest();
+        var artifacts = request.ArtifactsOutputPath;
+        var reportPath = Path.ChangeExtension(request.DocsProofReportPath, "likec4.md");
         Directory.CreateDirectory(artifacts);
         await File.WriteAllTextAsync(reportPath, "stale success");
         await File.WriteAllTextAsync(
@@ -150,22 +142,30 @@ public sealed partial class PackageArtifactValidationTests
             new RecordingCoverageCliConsumerProofWorkflow(succeeded: true),
             new RecordingDocsPackageConsumerProofWorkflow(succeeded: true));
 
-        if (proofOutcome != "passed")
+        if (proofOutcome == LikeC4ProofCase.SuccessReportUnwritable)
+        {
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => workflow.RunAsync(request));
+
+            Assert.True(error is IOException or UnauthorizedAccessException, error.ToString());
+            Assert.True(Directory.Exists(reportPath));
+            Assert.False(File.Exists(request.ArtifactManifestPath));
+        }
+        else if (proofOutcome != LikeC4ProofCase.Passed)
         {
             var error = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(request));
             Assert.Contains(
                 proofOutcome switch
                 {
-                    "command-failed" => "simulated LikeC4 consumer",
-                    "missing-report" => "did not write its report",
-                    "browser-command-failed" => "simulated LikeC4 browser proof",
-                    "browser-skipped" => "zero skipped tests",
+                    LikeC4ProofCase.ConsumerFailed => "simulated LikeC4 consumer",
+                    LikeC4ProofCase.MissingReport => "did not write its report",
+                    LikeC4ProofCase.BrowserFailed or LikeC4ProofCase.FailureReportUnwritable => "simulated LikeC4 browser proof",
+                    LikeC4ProofCase.BrowserSkipped => "zero skipped tests",
                     _ => throw new InvalidOperationException($"Unknown proof outcome '{proofOutcome}'.")
                 },
                 error.Message,
                 StringComparison.Ordinal);
             Assert.False(File.Exists(request.ArtifactManifestPath));
-            if (proofOutcome is "browser-command-failed" or "browser-skipped")
+            if (proofOutcome is LikeC4ProofCase.BrowserFailed or LikeC4ProofCase.BrowserSkipped)
             {
                 var failedProof = await File.ReadAllTextAsync(reportPath);
                 Assert.Contains("Status: **failed**", failedProof, StringComparison.Ordinal);
@@ -187,8 +187,44 @@ public sealed partial class PackageArtifactValidationTests
         Assert.False(Directory.Exists(runner.Workspace));
     }
 
+    private static string LikeC4PackageEntry(int order) => $$"""
+              - project: {{LikeC4Project}}
+                product_family: appsurface
+                classification: public
+                publish_decision: publish
+                release_status: public_preview
+                commercial_status: commercial_ready
+                release_notes_path: releases/unreleased.md
+                order: {{order}}
+                use_when: Render approved architecture views.
+                includes: The Docs model viewer.
+                does_not_include: Host authentication.
+                start_here_path: Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md
+            """;
+
+    private const string LikeC4Audit = $$"""
+              - id: likec4-workflow-fixture
+                package_id: {{LikeC4Package}}
+                applies_to:
+                  - README.md
+                evidence_kind: fixture_audit
+                source_paths:
+                  - packages/package-index.yml
+                reason: Prove candidate sequencing using a synthetic archive.
+                reviewed_on: 2026-12-12
+                source: test fixture
+                revalidate_when: fixture changes.
+            """;
+
+    private async Task WriteLikeC4ProjectAsync()
+    {
+        await WriteFileAsync(LikeC4Project, "<Project />");
+        await WriteFileAsync("Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md", "# LikeC4");
+        await WriteFileAsync("releases/unreleased.md", "# Unreleased");
+    }
+
     private sealed class LikeC4ArtifactCommandRunner(
-        PackageArtifactRequest workflow, string reportPath, string proofOutcome) : ICommandRunner
+        PackageArtifactRequest workflow, string reportPath, LikeC4ProofCase proofOutcome) : ICommandRunner
     {
         public string? Workspace { get; private set; }
 
@@ -221,12 +257,13 @@ public sealed partial class PackageArtifactValidationTests
                         "--report-path", reportPath
                     ],
                     request.Arguments);
-                if (proofOutcome == "command-failed")
+                Assert.Equal(20 * 60 * 1_000, request.TimeoutMilliseconds);
+                if (proofOutcome == LikeC4ProofCase.ConsumerFailed)
                 {
                     throw new PackageIndexException("simulated LikeC4 consumer proof failure");
                 }
 
-                if (proofOutcome is not ("command-failed" or "missing-report"))
+                if (proofOutcome != LikeC4ProofCase.MissingReport)
                 {
                     File.WriteAllText(reportPath, "fresh proof");
                 }
@@ -252,15 +289,26 @@ public sealed partial class PackageArtifactValidationTests
                     request.Arguments);
                 Assert.Equal(Workspace, request.Environment!["APPSURFACE_DOCS_LIKEC4_PROOF_DIRECTORY"]);
 
-                if (proofOutcome == "browser-command-failed")
+                if (proofOutcome is LikeC4ProofCase.BrowserFailed or LikeC4ProofCase.FailureReportUnwritable)
                 {
+                    if (proofOutcome == LikeC4ProofCase.FailureReportUnwritable)
+                    {
+                        File.Delete(reportPath);
+                        Directory.CreateDirectory(reportPath);
+                    }
+
                     throw new PackageIndexException("simulated LikeC4 browser proof failure");
                 }
 
-                var outcome = proofOutcome == "browser-skipped" ? "NotExecuted" : "Passed";
+                var outcome = proofOutcome == LikeC4ProofCase.BrowserSkipped ? "NotExecuted" : "Passed";
                 File.WriteAllText(
                     TestPathUtils.PathUnder(workflow.ArtifactsOutputPath, "docs-proof.likec4.browser.trx"),
                     $"<TestRun><Results><UnitTestResult testName=\"package browser proof\" outcome=\"{outcome}\" /></Results></TestRun>");
+                if (proofOutcome == LikeC4ProofCase.SuccessReportUnwritable)
+                {
+                    File.Delete(reportPath);
+                    Directory.CreateDirectory(reportPath);
+                }
             }
 
             return Task.FromResult(new CommandRunResult(string.Empty, string.Empty));

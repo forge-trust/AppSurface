@@ -1418,6 +1418,9 @@ appsurface docs --repo .
 Options:
 
 - `--repo`, `-r`: Repository root to preview. Defaults to the current directory.
+- `--project`: Consuming ASP.NET Core project to publish and preview.
+- `--framework`: Target framework to publish when the project targets multiple frameworks. Requires `--project`.
+- `--instance`: Named Docs instance to preview. Requires `--project`.
 - `--urls`, `-u`: Explicit host URL binding, such as `http://127.0.0.1:5189`.
 - `--port`, `-p`: Localhost-only AppSurface Web port shortcut forwarded to the AppSurface Docs host.
 - `--all-hosts`: Binds `--port` previews to localhost and the all-hosts wildcard. Use this only when LAN, container, or other non-loopback preview access is intentional.
@@ -1431,6 +1434,12 @@ Options:
 `appsurface docs preview` is an alias for the same behavior, kept so the old deferred shape maps cleanly to the new AppSurface command family.
 
 When no endpoint is configured, the command runs the host in `Development` from the selected repository root and chooses the same stable localhost port for that repository or worktree. The CLI keeps routine ASP.NET Core lifecycle logs quiet, prints the resolved docs URL after Kestrel is listening, and then attempts to open that page in the system browser. If browser launch fails, the preview keeps running and reports the URL to open manually. Pass `--port`, `--urls`, `--environment Production`, or endpoint settings such as `ASPNETCORE_URLS`, HTTP/HTTPS ports, or Kestrel endpoints when you intentionally want to bypass that local preview default. `--port 5189` binds `http://localhost:5189`; add `--all-hosts` only when you intentionally want the wildcard binding `http://localhost:5189;http://*:5189`, which can expose the preview host beyond the local machine.
+
+With `--project`, choose either `--urls` for one absolute loopback HTTP or HTTPS origin or `--port` for a loopback port. Supplying both stops preview before publishing. Fixed-port `localhost` addresses work. Use `http://127.0.0.1:0` for an ephemeral port because Kestrel rejects `http://localhost:0`. Repository-backed preview forwards multiple semicolon-separated addresses.
+
+Preview and export use the consuming project's registrations and configuration. Call `services.AddAppSurfaceDocsProjectExportHandoff()` when registering the consuming host so the CLI can resolve its Docs routes and snapshot. When `--instance` selects a named instance, configure its source and routing in the instance's own configuration section. The CLI rejects `--repo`, `--route-root`, `--docs-root`, and `--public-origin` with `--instance` because a host can associate an instance name with any configuration section. Without `--instance`, these options target the default `AppSurfaceDocs` section. Explicitly blank `--project`, `--framework`, and `--instance` values are rejected.
+
+Project-backed static export requires anonymous read access. An authorization-protected instance can render the viewer in the live project under its normal policy. Selecting that instance for static export produces a diagnostic before crawl and leaves the output archive unwritten. Published archives carry the viewer assets used at export time.
 
 Packaged .NET tools usually do not carry ASP.NET Core static web asset manifests. The AppSurface CLI disables static web asset manifest loading for the preview host and relies on AppSurface Docs and RazorWire embedded asset fallbacks instead, so a global or local tool install stays self-contained.
 
@@ -1446,7 +1455,7 @@ appsurface docs export --project ./DocsHost/DocsHost.csproj --output ./dist/docs
 
 `--project` selects an existing C# project. Use `--framework` to select a framework in a multi-target project. The command restores the project and calls the same MSBuild target as a normal configured build. Supply the model inputs and LikeC4 build options in the consuming project. When MSBuild reports that the target is missing, confirm that the project directly references `ForgeTrust.AppSurface.Docs.LikeC4`.
 
-Preview and export use the consuming project's registrations and configuration. Call `services.AddAppSurfaceDocsProjectExportHandoff()` when registering the consuming host so the CLI can resolve its Docs routes and snapshot. Pass `--instance` to select a named Docs instance. Project-backed static export requires anonymous read access. An authorization-protected instance can render the viewer in the live project under its normal policy. Selecting that instance for static export produces a diagnostic before crawl and leaves the output archive unwritten. Published archives carry the viewer assets used at export time.
+The explicit build uses the project's default MSBuild configuration, usually `Debug`. Set the `Configuration` environment variable to `Release` to check that configuration. Preview and export publish their own Release output and can reuse the [LikeC4 toolchain cache](../../Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md).
 
 For project-backed preview, `--strict` checks the selected instance's aggregate harvest health before opening its Docs root. Project export applies the selected snapshot's strict harvest and Markdown-fence checks.
 
@@ -1473,7 +1482,7 @@ Use `cdn` when the output folder will be uploaded to GitHub Pages, Netlify, S3, 
 
 Options:
 
-- `--repo`, `-r`: Repository root to harvest. Repository-backed export defaults to the current directory. A consuming project uses its configured repository root unless you supply this option.
+- `--repo`, `-r`: Repository root to harvest. Repository-backed export defaults to the current directory. A consuming project with no `--instance` can use this option to override the default Docs source root.
 - `--project`: ASP.NET Core project that hosts AppSurface Docs.
 - `--framework`: Target framework for the consuming project when framework selection is needed.
 - `--instance`: Named Docs instance to export from the consuming project. Omit it to select the default instance.

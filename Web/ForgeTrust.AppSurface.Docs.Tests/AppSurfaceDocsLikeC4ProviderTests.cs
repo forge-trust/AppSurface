@@ -4,8 +4,10 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Docs.LikeC4;
 using ForgeTrust.AppSurface.Docs.Models;
+using ForgeTrust.AppSurface.Docs.Services;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
@@ -121,6 +123,33 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
     }
 
     [Fact]
+    public async Task InvalidReloadedManifestPathMakesDirectLookupUnavailableUntilConfigurationRecovers()
+    {
+        var path = WriteManifest("public", "viewer", "export {};");
+        using var services = CreateDefaultServices(path);
+        var provider = services.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
+        var cache = services.GetRequiredService<IOptionsMonitorCache<AppSurfaceDocsLikeC4Options>>();
+        var viewer = Assert.IsType<AppSurfaceDocsMarkdownFenceViewer>(Render(provider).Viewer);
+
+        Assert.True(cache.TryRemove(DefaultInstance.Name));
+        Assert.True(cache.TryAdd(DefaultInstance.Name, new AppSurfaceDocsLikeC4Options { ManifestPath = "bad\0path" }));
+        Assert.Null(await provider.GetAssetAsync(DefaultInstance, viewer.AssetId, CancellationToken.None));
+        AssertDiagnostic(Render(provider), "manifest_unavailable");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            provider.GetAssetAsync(DefaultInstance, viewer.AssetId, new CancellationToken(true)).AsTask());
+
+        // A published page keeps its original reader while direct calls consult current configuration.
+        var published = await viewer.OpenAssetAsync!(CancellationToken.None);
+        Assert.NotNull(published);
+        await published.Content.DisposeAsync();
+
+        Assert.True(cache.TryRemove(DefaultInstance.Name));
+        var recovered = await provider.GetAssetAsync(DefaultInstance, viewer.AssetId, CancellationToken.None);
+        Assert.NotNull(recovered);
+        await recovered.Content.DisposeAsync();
+    }
+
+    [Fact]
     public async Task RetainsIssuedViewerIdentityAcrossManifestChangesAndRejectsChangedBytes()
     {
         var path = WriteManifest("public", "old-viewer", "export const source = 'old';");
@@ -171,6 +200,64 @@ public sealed class AppSurfaceDocsLikeC4ProviderTests : IDisposable
         Assert.NotNull(previous);
         using var reader = new StreamReader(previous.Content);
         Assert.Equal("export const source = 'old';", await reader.ReadToEndAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnpublishedRendersCannotDisplaceALiveOrPinnedViewer(bool pinExport)
+    {
+        var path = WriteManifest("public", "original", "export const version = 1;");
+        using var registration = CreateDefaultServices(path);
+        var provider = registration.GetRequiredService<IAppSurfaceDocsMarkdownFenceProvider>();
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(_root.FullName, "Guide.md"),
+            "# Guide\n\n:::likec4 model walkthrough\nCaption.\n:::\n");
+        using var services = AppSurfaceDocsMarkdownFenceAssetEndpointTests.CreateRuntimeServices(_root.FullName, provider);
+        using var scope = services.CreateScope();
+        var runtime = scope.ServiceProvider.GetRequiredService<IAppSurfaceDocsRequestRuntimeAccessor>().GetRequiredRuntime();
+        var original = Assert.Single((await runtime.Aggregator.GetDocsAsync()).SelectMany(doc => doc.MarkdownFenceAssets ?? []));
+        Assert.Equal("original", original.AssetId);
+        if (pinExport)
+        {
+            Assert.Equal(original, Assert.Single((await runtime.Aggregator.PinProjectExportSnapshotAsync()).MarkdownFenceAssets));
+        }
+
+        WriteManifest("public", "second", "export const version = 2;");
+        Assert.Equal("second", Render(provider).Viewer?.AssetId);
+        Assert.Equal("second", Render(provider).Viewer?.AssetId);
+        WriteManifest("public", "invalid", "export {};");
+        AssertDiagnostic(Render(provider, "model absent"), "unknown_view");
+        var previous = await provider.GetAssetAsync(DefaultInstance, "original", CancellationToken.None);
+        Assert.NotNull(previous);
+        await previous.Content.DisposeAsync();
+
+        WriteManifest("public", "third", "export const version = 3;");
+        Assert.Equal("third", Render(provider).Viewer?.AssetId);
+        Assert.Null(await provider.GetAssetAsync(DefaultInstance, "original", CancellationToken.None));
+        Assert.Null(await runtime.GetMarkdownFenceAssetAsync("likec4", "third", CancellationToken.None));
+        if (!pinExport)
+        {
+            runtime.Aggregator.InvalidateCache();
+        }
+
+        var published = await runtime.GetMarkdownFenceAssetAsync("likec4", "original", CancellationToken.None);
+        Assert.NotNull(published);
+        using (var reader = new StreamReader(published.Content))
+        {
+            Assert.Equal("export const version = 1;", await reader.ReadToEndAsync());
+        }
+
+        if (pinExport)
+        {
+            WriteManifest("public", "original", "export const version = 4;");
+            Assert.Equal("original", Render(provider).Viewer?.AssetId);
+        }
+        else
+        {
+            runtime.Aggregator.InvalidateCache();
+        }
+
+        Assert.Null(await runtime.GetMarkdownFenceAssetAsync("likec4", "original", CancellationToken.None));
     }
 
     private static ServiceProvider CreateDefaultServices(string manifestPath)

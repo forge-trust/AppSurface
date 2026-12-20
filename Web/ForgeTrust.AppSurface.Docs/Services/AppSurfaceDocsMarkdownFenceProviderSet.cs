@@ -1,6 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
-using System.Text.Encodings.Web;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.ReleaseContracts;
 
@@ -10,19 +8,24 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
 {
     private const int MaximumDirectiveNestingDepth = 64;
     private const int MaximumPayloadLength = 1_048_576;
-    private const string PlaceholderPrefix = "<span " + AppSurfaceDocsMarkdownFenceProtocol.PlaceholderAttribute + "=\"";
     private readonly IReadOnlyDictionary<string, IAppSurfaceDocsMarkdownFenceProvider> _providersById;
     private readonly IReadOnlyDictionary<string, IAppSurfaceDocsMarkdownFenceProvider> _providersByDirective;
     private readonly DocsUrlBuilder _docsUrlBuilder;
 
+    /// <summary>Registers providers for one Docs instance using its module URL builder.</summary>
+    /// <param name="providers">The providers enabled for this instance.</param>
+    /// <param name="instanceName">The name used for per-instance provider configuration.</param>
+    /// <param name="docsUrlBuilder">Supplies both the provider context roots and the emitted module routes.</param>
     internal AppSurfaceDocsMarkdownFenceProviderSet(
         IEnumerable<IAppSurfaceDocsMarkdownFenceProvider> providers,
-        AppSurfaceDocsMarkdownFenceInstanceContext instance,
+        string instanceName,
         DocsUrlBuilder docsUrlBuilder)
     {
         ArgumentNullException.ThrowIfNull(providers);
-        Instance = instance ?? throw new ArgumentNullException(nameof(instance));
+        ArgumentNullException.ThrowIfNull(instanceName);
         _docsUrlBuilder = docsUrlBuilder ?? throw new ArgumentNullException(nameof(docsUrlBuilder));
+        Instance = new AppSurfaceDocsMarkdownFenceInstanceContext(
+            instanceName, docsUrlBuilder.CurrentDocsRootPath, docsUrlBuilder.RouteRootPath);
 
         var providersById = new Dictionary<string, IAppSurfaceDocsMarkdownFenceProvider>(StringComparer.OrdinalIgnoreCase);
         var providersByDirective = new Dictionary<string, IAppSurfaceDocsMarkdownFenceProvider>(StringComparer.OrdinalIgnoreCase);
@@ -89,8 +92,7 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
         var lines = markdown.Split('\n');
         var frames = new List<FenceFrame>();
         var overflowDepth = 0;
-        var clearOpeningLines = new HashSet<int>();
-        var closingPlaceholders = new Dictionary<int, string>();
+        var changed = false;
         var mounts = new List<AppSurfaceDocsMarkdownFenceMount>();
         var diagnostics = new List<DocHarvestDiagnostic>();
         var codeFenceTracker = new AppSurfaceDocsMarkdownCodeFenceTracker(markdown);
@@ -149,15 +151,16 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                 Instance);
             var (mount, fenceDiagnostics) = RenderClosedFence(provider, context);
             diagnostics.AddRange(fenceDiagnostics);
-            clearOpeningLines.Add(frame.OpeningLineIndex);
-            if (mount is null)
-            {
-                closingPlaceholders[lineIndex] = string.Empty;
-            }
-            else
+
+            // Both delimiters have been read. Keep their line slots so later source locations stay accurate.
+            changed = true;
+            lines[frame.OpeningLineIndex] = string.Empty;
+            lines[lineIndex] = mount is null
+                ? string.Empty
+                : AppSurfaceDocsMarkdownFenceHtmlMaterializer.BuildPlaceholder(mount.PlaceholderToken);
+            if (mount is not null)
             {
                 mounts.Add(mount);
-                closingPlaceholders[lineIndex] = BuildPlaceholder(mount.PlaceholderToken);
             }
         }
 
@@ -173,35 +176,8 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
                 "Add a matching ':::' closing fence."));
         }
 
-        if (clearOpeningLines.Count == 0 && closingPlaceholders.Count == 0 && diagnostics.Count == 0)
-        {
-            return AppSurfaceDocsMarkdownFenceRenderPlan.Unchanged(markdown);
-        }
-
-        var transformed = new StringBuilder(markdown.Length + mounts.Count * 96);
-        for (var index = 0; index < lines.Length; index++)
-        {
-            if (index > 0)
-            {
-                transformed.Append('\n');
-            }
-
-            if (clearOpeningLines.Contains(index))
-            {
-                continue;
-            }
-
-            if (closingPlaceholders.TryGetValue(index, out var placeholder))
-            {
-                transformed.Append(placeholder);
-                continue;
-            }
-
-            transformed.Append(lines[index]);
-        }
-
         return new AppSurfaceDocsMarkdownFenceRenderPlan(
-            transformed.ToString(),
+            changed ? string.Join('\n', lines) : markdown,
             mounts,
             diagnostics);
     }
@@ -264,74 +240,9 @@ internal sealed class AppSurfaceDocsMarkdownFenceProviderSet
             provider.Id,
             assetId,
             _docsUrlBuilder.BuildMarkdownFenceAssetUrl(provider.Id, assetId),
-            viewer.Payload);
+            viewer.Payload,
+            viewer.OpenAssetAsync);
         return (mount, diagnostics);
-    }
-
-    internal static AppSurfaceDocsMarkdownFenceMaterializedContent MaterializeAfterSanitization(
-        string sanitizedHtml,
-        IReadOnlyList<AppSurfaceDocsMarkdownFenceMount>? mounts)
-    {
-        ArgumentNullException.ThrowIfNull(sanitizedHtml);
-        if (mounts is null || mounts.Count == 0)
-        {
-            return new AppSurfaceDocsMarkdownFenceMaterializedContent(sanitizedHtml, []);
-        }
-
-        var content = sanitizedHtml;
-        var emittedAssets = new Dictionary<(string ProviderId, string AssetId), AppSurfaceDocsMarkdownFencePageAssetReference>();
-        foreach (var mount in mounts)
-        {
-            var placeholder = BuildPlaceholder(mount.PlaceholderToken);
-            var placeholderIndex = content.IndexOf(placeholder, StringComparison.Ordinal);
-            if (placeholderIndex < 0)
-            {
-                continue;
-            }
-
-            var trustedMount = BuildMount(mount);
-            content = string.Concat(
-                content.AsSpan(0, placeholderIndex),
-                trustedMount,
-                content.AsSpan(placeholderIndex + placeholder.Length));
-            emittedAssets.TryAdd(
-                (mount.ProviderId, mount.AssetId),
-                new AppSurfaceDocsMarkdownFencePageAssetReference(mount.ProviderId, mount.AssetId, mount.RoutePath));
-        }
-
-        if (emittedAssets.Count == 0)
-        {
-            return new AppSurfaceDocsMarkdownFenceMaterializedContent(content, []);
-        }
-
-        var scripts = emittedAssets.Values
-            .Select(BuildModuleScript)
-            .ToArray();
-        return new AppSurfaceDocsMarkdownFenceMaterializedContent(
-            content + Environment.NewLine + string.Join(Environment.NewLine, scripts),
-            emittedAssets.Values.ToArray());
-    }
-
-    private static string BuildPlaceholder(string token)
-    {
-        return $"{PlaceholderPrefix}{token}\"></span>";
-    }
-
-    private static string BuildMount(AppSurfaceDocsMarkdownFenceMount mount)
-    {
-        var encoder = HtmlEncoder.Default;
-        return "<div "
-               + AppSurfaceDocsMarkdownFenceProtocol.ProviderAttribute + "=\"" + encoder.Encode(mount.ProviderId) + "\" "
-               + AppSurfaceDocsMarkdownFenceProtocol.AssetAttribute + "=\"" + encoder.Encode(mount.AssetId) + "\" "
-               + AppSurfaceDocsMarkdownFenceProtocol.PayloadAttribute + "=\"" + encoder.Encode(mount.Payload) + "\"></div>";
-    }
-
-    private static string BuildModuleScript(AppSurfaceDocsMarkdownFencePageAssetReference asset)
-    {
-        var encoder = HtmlEncoder.Default;
-        return "<script type=\"module\" src=\"" + encoder.Encode(asset.RoutePath) + "\" "
-               + AppSurfaceDocsMarkdownFenceProtocol.ProviderAttribute + "=\"" + encoder.Encode(asset.ProviderId) + "\" "
-               + AppSurfaceDocsMarkdownFenceProtocol.AssetAttribute + "=\"" + encoder.Encode(asset.AssetId) + "\"></script>";
     }
 
     private static DocHarvestDiagnostic ToHarvestDiagnostic(
@@ -437,7 +348,3 @@ internal sealed record AppSurfaceDocsMarkdownFenceRenderPlan(
 {
     internal static AppSurfaceDocsMarkdownFenceRenderPlan Unchanged(string markdown) => new(markdown, [], []);
 }
-
-internal sealed record AppSurfaceDocsMarkdownFenceMaterializedContent(
-    string Content,
-    IReadOnlyList<AppSurfaceDocsMarkdownFencePageAssetReference> Assets);

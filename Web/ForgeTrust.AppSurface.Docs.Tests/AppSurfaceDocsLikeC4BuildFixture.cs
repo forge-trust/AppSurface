@@ -1,4 +1,5 @@
-using System.Diagnostics;
+using CliWrap;
+using CliWrap.Buffered;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
@@ -34,8 +35,7 @@ internal static class AppSurfaceDocsLikeC4BuildFixture
     /// <param name="commandName">The display name used in process-start and exit failure messages.</param>
     /// <param name="arguments">The individual command-line arguments passed to dotnet.</param>
     /// <returns>The command's standard output.</returns>
-    /// <exception cref="InvalidOperationException">The dotnet process could not be started.</exception>
-    /// <exception cref="TimeoutException">The process exceeded two minutes and its process tree was terminated.</exception>
+    /// <exception cref="TimeoutException">The command exceeded its two-minute budget.</exception>
     /// <remarks>
     /// Standard output and error are read concurrently. A nonzero exit code fails the test with both streams.
     /// </remarks>
@@ -45,37 +45,22 @@ internal static class AppSurfaceDocsLikeC4BuildFixture
         string commandName,
         params string[] arguments)
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "dotnet",
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        using var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException($"Could not start {commandName}.");
-        var standardOutput = process.StandardOutput.ReadToEndAsync();
-        var standardError = process.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         try
         {
-            await process.WaitForExitAsync(timeout.Token);
+            var result = await Cli.Wrap("dotnet")
+                .WithWorkingDirectory(workingDirectory)
+                .WithArguments(arguments)
+                .WithEnvironmentVariables(environment => environment.Set("MSBUILDDISABLENODEREUSE", "1"))
+                .WithValidation(CommandResultValidation.None)
+                .ExecuteBufferedAsync(timeout.Token);
+            Assert.True(result.ExitCode == 0,
+                $"{commandName} exited with {result.ExitCode}.{Environment.NewLine}{result.StandardOutput}{Environment.NewLine}{result.StandardError}");
+            return result.StandardOutput;
         }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (timeout.IsCancellationRequested)
         {
-            process.Kill(entireProcessTree: true);
-            throw new TimeoutException(timeoutMessage);
+            throw new TimeoutException(timeoutMessage, exception);
         }
-
-        var output = await standardOutput;
-        var error = await standardError;
-        Assert.True(process.ExitCode == 0, $"{commandName} exited with {process.ExitCode}.{Environment.NewLine}{output}{Environment.NewLine}{error}");
-        return output;
     }
 }

@@ -45,16 +45,13 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightFixture : IAsyncLifetim
     /// <inheritdoc />
     public async Task DisposeAsync()
     {
+        using var playwright = _playwright;
+        _playwright = null;
         var browser = Browser;
         Browser = null!;
         if (browser is not null)
         {
             await browser.DisposeAsync();
         }
-
-        var playwright = _playwright;
-        _playwright = null;
-        playwright?.Dispose();
     }
-
 }

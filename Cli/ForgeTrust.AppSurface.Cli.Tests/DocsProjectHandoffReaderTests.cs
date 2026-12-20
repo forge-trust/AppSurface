@@ -16,7 +16,30 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
 
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("appsurface-handoff-reader-test-");
 
+    private const string Origin = "http://127.0.0.1:5017";
+
     private string HandoffPath => TestPathUtils.PathUnder(_root.FullName, "handoff.json");
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("invalid")]
+    [InlineData("http://0.0.0.0:5001")]
+    [InlineData("https://192.0.2.1:5001")]
+    [InlineData("http://localhost:0")]
+    [InlineData("ftp://127.0.0.1")]
+    [InlineData("http://user@localhost")]
+    [InlineData("https://[::1]/path")]
+    [InlineData("http://localhost?query")]
+    [InlineData("http://localhost#fragment")]
+    public async Task RejectsMissingOrUnsafeListenerOrigins(string? origin)
+    {
+        var document = CreateExport() with { Origin = origin };
+        await File.WriteAllTextAsync(HandoffPath, JsonSerializer.Serialize(document, HandoffJson));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+
+        Assert.Contains("bound HTTP or HTTPS loopback", error.Message, StringComparison.Ordinal);
+    }
 
     [Fact]
     public async Task AcceptsTheConsumingHostsConfiguredPreviewRoot()
@@ -247,9 +270,12 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
             "bad generation digest" => document with { AssetGenerationId = "invalid" },
             "tampered snapshot digest" => document with { SnapshotId = new string('a', 64) },
             "tampered generation digest" => document with { AssetGenerationId = new string('a', 64) },
-            "duplicate viewer" => document with { Assets = [asset, asset] },
+            "duplicate viewer" => RecomputeDigests(document with { Assets = [asset, asset] }),
             "viewer length" => document with { Assets = [asset with { Length = -1 }] },
-            "viewer exceeds byte limit" => document with { Assets = [asset with { Length = 32 * 1024 * 1024 + 1 }] },
+            "viewer exceeds byte limit" => RecomputeDigests(document with
+            {
+                Assets = [asset with { Length = 32 * 1024 * 1024 + 1 }]
+            }),
             "viewer path" => document with { Assets = [asset with { RoutePath = "//example.test/viewer.js" }] },
             "viewer hash" => document with { Assets = [asset with { Sha256 = "invalid" }] },
             "null route record" => document with { Routes = [null!] },
@@ -268,7 +294,15 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         };
         await WriteAsync(document);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync());
+        if (scenario == "duplicate viewer")
+        {
+            Assert.Contains("repeats a module asset identity", failure.Message, StringComparison.Ordinal);
+        }
+        else if (scenario == "viewer exceeds byte limit")
+        {
+            Assert.Contains("invalid or oversized module asset inventory", failure.Message, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -286,6 +320,34 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync(strict: true));
 
         Assert.Contains("strict", failure.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("Unknown")]
+    [InlineData("999")]
+    public async Task RejectsUnrecognizedSeverityBeforeApplyingStrictPolicy(string severity)
+    {
+        var diagnostic = new AppSurfaceDocsProjectHandoffDiagnostic(
+            "appsurfacedocs.markdown_fence.likec4.unknown_view", severity, "MarkdownHarvester",
+            "The view is missing.", "The model lacks that view.", "Correct the view ID.");
+        await WriteAsync(CreateExport([diagnostic]));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync(strict: true));
+
+        Assert.Contains("unknown diagnostic severity", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RejectsANullDiagnosticCodeAsAnIncompleteRecordDuringStrictExport()
+    {
+        var diagnostic = new AppSurfaceDocsProjectHandoffDiagnostic(
+            null!, "Error", "MarkdownHarvester",
+            "The view is missing.", "The model lacks that view.", "Correct the view ID.");
+        await WriteAsync(CreateExport([diagnostic]));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync(strict: true));
+
+        Assert.Contains("incomplete route, concept, or diagnostic records", failure.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -314,7 +376,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
     {
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             AppSurfaceDocsProjectHandoffReader.ReadAsync(
-                new HostProcess(string.Empty), "preview", null, false, CancellationToken.None));
+                new FakeDocsProjectHostProcess(string.Empty), "preview", null, false, CancellationToken.None));
 
         Assert.Contains("private handoff path", failure.Message, StringComparison.OrdinalIgnoreCase);
     }
@@ -329,7 +391,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
 
         var target = TestPathUtils.PathUnder(_root.FullName, "outside-handoff.json");
         var document = AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "default", "/docs");
-        await File.WriteAllTextAsync(target, JsonSerializer.Serialize(document, HandoffJson));
+        await File.WriteAllBytesAsync(target, document.SerializeForOrigin(Origin));
         File.CreateSymbolicLink(HandoffPath, target);
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync("preview"));
@@ -342,20 +404,20 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
     {
         var staged = TestPathUtils.PathUnder(_root.FullName, "handoff.pending");
         var document = AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "default", "/docs");
-        await File.WriteAllTextAsync(staged, JsonSerializer.Serialize(document, HandoffJson));
+        await File.WriteAllBytesAsync(staged, document.SerializeForOrigin(Origin));
 
         var pending = ReadAsync("preview");
         Assert.False(pending.IsCompleted);
         File.Move(staged, HandoffPath);
 
         var actual = await pending;
-        Assert.Equal(new AppSurfaceDocsProjectHandoff(document.DocsRootPath, Export: null), actual);
+        Assert.Equal(new AppSurfaceDocsProjectHandoff(Origin, document.DocsRootPath, Export: null), actual);
     }
 
     [Fact]
     public async Task StopsWhenTheChildExitsWithoutItsReceipt()
     {
-        var process = new HostProcess(HandoffPath) { HasExited = true };
+        var process = new FakeDocsProjectHostProcess(HandoffPath) { HasExited = true };
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             AppSurfaceDocsProjectHandoffReader.ReadAsync(process, "export", null, true, CancellationToken.None));
@@ -368,7 +430,7 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
     {
         using var cancellation = new CancellationTokenSource();
         var read = AppSurfaceDocsProjectHandoffReader.ReadAsync(
-            new HostProcess(HandoffPath), "export", null, true, cancellation.Token);
+            new FakeDocsProjectHostProcess(HandoffPath), "export", null, true, cancellation.Token);
 
         cancellation.Cancel();
 
@@ -377,11 +439,11 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
 
     private Task<AppSurfaceDocsProjectHandoff> ReadAsync(string mode = "export", string? instance = null, bool strict = false) =>
         AppSurfaceDocsProjectHandoffReader.ReadAsync(
-            new HostProcess(HandoffPath), mode, instance, strict, CancellationToken.None)
+            new FakeDocsProjectHostProcess(HandoffPath), mode, instance, strict, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(10));
 
     private Task WriteAsync(AppSurfaceDocsProjectHandoffDocument document) =>
-        File.WriteAllTextAsync(HandoffPath, JsonSerializer.Serialize(document, HandoffJson));
+        File.WriteAllBytesAsync(HandoffPath, document.SerializeForOrigin(Origin));
 
     private static AppSurfaceDocsProjectHandoffDocument CreateExport(
         IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic>? diagnostics = null,
@@ -418,14 +480,18 @@ public sealed class DocsProjectHandoffReaderTests : IDisposable
             MaxRewrittenFileSizeBytes: 4096);
     }
 
-    private sealed class HostProcess(string handoffPath) : IAppSurfaceDocsProjectHostProcess
+    private static AppSurfaceDocsProjectHandoffDocument RecomputeDigests(
+        AppSurfaceDocsProjectHandoffDocument document)
     {
-        public string HandoffPath { get; } = handoffPath;
-        public string RunId => "run";
-        public string BaseUrl => "http://127.0.0.1:5017";
-        public bool HasExited { get; init; }
-        public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        var snapshot = AppSurfaceDocsProjectHandoffV1Digest.ComputeSnapshotId(
+            document.DocsRootPath!,
+            document.RouteRootPath!,
+            document.Routes!,
+            document.Concepts!,
+            document.Diagnostics!,
+            document.Assets!);
+        var generation = AppSurfaceDocsProjectHandoffV1Digest.ComputeGenerationId(document.Assets!);
+        return document with { SnapshotId = snapshot, AssetGenerationId = generation };
     }
 
     public void Dispose() => _root.Delete(recursive: true);

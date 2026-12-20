@@ -13,6 +13,34 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
 
     private string ProjectPath => TestPathUtils.PathUnder(_root.FullName, "Pilot.csproj");
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("http://127.0.0.1:51234")]
+    public async Task StartAndReadHandoffAsync_UsesTheReceiptOriginRegardlessOfListenerLogs(string? loggedAddress)
+    {
+        await WriteProjectAsync();
+        CapturingTargetAppProcessFactory? factory = null;
+        var process = new CapturingTargetAppProcess(loggedAddress, onStart: () =>
+        {
+            var variables = Assert.IsType<ProcessLaunchSpec>(factory?.LastSpec).EnvironmentOverrides;
+            var receipt = AppSurfaceDocsProjectHandoffDocument.CreatePreview(
+                variables["AppSurfaceDocs__ProjectHandoff__RunId"], "architecture", "/guide") with
+            {
+                Origin = "http://[::1]:5017"
+            };
+            File.WriteAllText(variables["AppSurfaceDocs__ProjectHandoff__Path"], JsonSerializer.Serialize(receipt));
+        });
+        factory = new CapturingTargetAppProcessFactory(process);
+        var launcher = CreateLauncher(new CapturingCommandExecutor(), factory);
+        var request = CreateRequest(CreateHostArgs([], TimeSpan.FromSeconds(10)), "Production", "preview");
+
+        await using var session = await launcher.StartAndReadHandoffAsync(request, CancellationToken.None);
+
+        Assert.Equal("http://[::1]:5017", session.Handoff.BaseUrl);
+        Assert.Equal("/guide", session.Handoff.DocsRootPath);
+        Assert.False(session.Process.HasExited);
+    }
+
     [Fact]
     public async Task StartAsync_UsesAnIsolatedPublishAndPrivateHandoffForTheSelectedProject()
     {
@@ -43,10 +71,9 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
 
         Assert.Equal(TestPathUtils.PathUnder(runDirectory, "artifacts"), artifactsPath);
         Assert.Equal("net10.0", GetArgument(publish.Arguments, "-f"));
-        Assert.Equal("http://127.0.0.1:51234", child.BaseUrl);
+        Assert.False(child.HasExited);
         Assert.Equal(handoffPath, child.HandoffPath);
         Assert.Equal(32, child.RunId.Length);
-        Assert.False(child.HasExited);
         Assert.True(Directory.Exists(runDirectory));
         Assert.False(File.Exists(handoffPath));
         Assert.Contains("Pilot.dll", processSpec.Arguments[0], StringComparison.Ordinal);
@@ -203,7 +230,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     {
         var runDirectory = TestPathUtils.PathUnder(_root.FullName, "run");
         var handoffPath = TestPathUtils.PathUnder(runDirectory, "handoff.json");
-        var source = new ResolvedExportSource("http://127.0.0.1:51240", null);
+        var source = new CapturingTargetAppProcess();
         var logger = _loggerFactory.CreateLogger<AppSurfaceDocsProjectHostProcess>();
 
         Assert.Throws<ArgumentNullException>(() => new AppSurfaceDocsProjectHostProcess(
@@ -223,7 +250,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     {
         var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
         await WritePreviewReceiptAsync(path);
-        var process = new FakeHandoffProcess(path) { HasExited = true };
+        var process = new FakeDocsProjectHostProcess(path) { HasExited = true };
         var launcher = new FakeHandoffLauncher(process);
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -242,7 +269,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     {
         var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
         var cleanupFailure = new InvalidOperationException("stop failed");
-        var process = new FakeHandoffProcess(path) { HasExited = true, DisposeException = cleanupFailure };
+        var process = new FakeDocsProjectHostProcess(path) { HasExited = true, DisposeException = cleanupFailure };
         var logger = new RecordingLogger { ThrowOnLog = loggingFails };
         var launcher = new FakeHandoffLauncher(process, logger: logger);
 
@@ -265,7 +292,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
         await WritePreviewReceiptAsync(path);
         using var cancellation = new CancellationTokenSource();
-        var process = new FakeHandoffProcess(path)
+        var process = new FakeDocsProjectHostProcess(path)
         {
             OnReadRunId = cancellation.Cancel,
             DisposeException = new InvalidOperationException("stop failed")
@@ -285,22 +312,17 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     public async Task StartAndReadHandoffAsync_PreservesStartupTimeoutWhenCleanupFails()
     {
         var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
-        var process = new FakeHandoffProcess(path) { DisposeException = new InvalidOperationException("stop failed") };
-        var launcher = new FakeHandoffLauncher(process, async token =>
+        var timeProvider = new DocsProjectHostTestTimeProvider();
+        var process = new FakeDocsProjectHostProcess(path)
         {
-            try
-            {
-                await Task.Delay(Timeout.InfiniteTimeSpan, token);
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                // Return the started process after the startup budget expires.
-            }
-        });
+            OnHasExitedRead = timeProvider.FireTimer,
+            DisposeException = new InvalidOperationException("stop failed")
+        };
+        var launcher = new FakeHandoffLauncher(process) { StartupTimeProvider = timeProvider };
 
         var failure = await Assert.ThrowsAsync<TimeoutException>(() =>
             launcher.StartAndReadHandoffAsync(
-                CreateRequest(CreateHostArgs([], TimeSpan.FromMilliseconds(100)), "Production", "preview"),
+                CreateRequest(CreateHostArgs([], TimeSpan.FromSeconds(5)), "Production", "preview"),
                 CancellationToken.None));
 
         Assert.Contains("private Docs handoff", failure.Message, StringComparison.Ordinal);
@@ -314,7 +336,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
         await WritePreviewReceiptAsync(path);
         using var cancellation = new CancellationTokenSource();
-        var process = new FakeHandoffProcess(path) { OnReadRunId = cancellation.Cancel };
+        var process = new FakeDocsProjectHostProcess(path) { OnReadRunId = cancellation.Cancel };
         var launcher = new FakeHandoffLauncher(process);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -326,35 +348,39 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     }
 
     [Fact]
-    public async Task StartAndReadHandoffAsync_PublishTokenExpiresWhileWaitingForReceipt()
+    public async Task StartAndReadHandoffAsync_StartupDeadlineExpiresWhileWaitingForReceipt()
     {
         var path = TestPathUtils.PathUnder(_root.FullName, "handoff.json");
-        var process = new FakeHandoffProcess(path);
-        CancellationToken publishToken = default;
-        var launcher = new FakeHandoffLauncher(process, async token =>
+        var timeProvider = new DocsProjectHostTestTimeProvider();
+        var receiptWaitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new FakeDocsProjectHostProcess(path)
         {
-            publishToken = token;
-            await Task.Delay(TimeSpan.FromMilliseconds(100), token);
-        });
+            OnHasExitedRead = () => receiptWaitStarted.TrySetResult()
+        };
+        var launcher = new FakeHandoffLauncher(process) { StartupTimeProvider = timeProvider };
 
-        var failure = await Assert.ThrowsAsync<TimeoutException>(() =>
-            launcher.StartAndReadHandoffAsync(
-                CreateRequest(CreateHostArgs([], TimeSpan.FromSeconds(2)), "Production", "preview"),
-                CancellationToken.None));
+        var pending = launcher.StartAndReadHandoffAsync(
+            CreateRequest(CreateHostArgs([], TimeSpan.FromSeconds(5)), "Production", "preview"),
+            CancellationToken.None);
+        await receiptWaitStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        timeProvider.FireTimer();
 
-        Assert.Contains("startup budget", failure.Message, StringComparison.Ordinal);
-        Assert.True(publishToken.IsCancellationRequested);
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() => pending);
+
+        Assert.Contains("private Docs handoff", failure.Message, StringComparison.Ordinal);
+        Assert.True(launcher.Started);
         Assert.True(process.Disposed);
     }
 
     [Fact]
-    public async Task StartAndReadHandoffAsync_ReportsLaunchTimeoutAndRemovesThePrivateRun()
+    public async Task StartAndReadHandoffAsync_TimeoutDuringPublishRemovesThePrivateRunBeforeStartingTheChild()
     {
         await WriteProjectAsync();
-        var executor = new CapturingCommandExecutor();
+        var timeProvider = new DocsProjectHostTestTimeProvider();
+        var executor = new CapturingCommandExecutor(onPublish: timeProvider.FireTimer);
         var process = new CapturingTargetAppProcess();
         var processFactory = new CapturingTargetAppProcessFactory(process);
-        var launcher = CreateLauncher(executor, processFactory);
+        var launcher = new ClockedLauncher(CreateLauncher(executor, processFactory), timeProvider);
         var args = CreateHostArgs([], TimeSpan.FromMilliseconds(100));
 
         var failure = await Assert.ThrowsAsync<TimeoutException>(() => launcher.StartAndReadHandoffAsync(
@@ -364,7 +390,8 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         var publish = Assert.Single(executor.Invocations, invocation => invocation.Arguments[0] == "publish");
         var runDirectory = Directory.GetParent(GetArgument(publish.Arguments, "-o"))!.FullName;
         Assert.Contains("0.1 seconds", failure.Message, StringComparison.Ordinal);
-        Assert.True(process.Disposed);
+        Assert.False(process.Started);
+        Assert.False(process.Disposed);
         Assert.False(Directory.Exists(runDirectory));
     }
 
@@ -471,7 +498,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     private static Task WritePreviewReceiptAsync(string path)
     {
         var receipt = AppSurfaceDocsProjectHandoffDocument.CreatePreview("run", "architecture", "/docs");
-        return File.WriteAllTextAsync(path, JsonSerializer.Serialize(receipt, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        return File.WriteAllBytesAsync(path, receipt.SerializeForOrigin("http://127.0.0.1:51240"));
     }
 
     private async Task WriteProjectAsync()
@@ -501,50 +528,31 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
     }
 
     private sealed class FakeHandoffLauncher(
-        FakeHandoffProcess process,
-        Func<CancellationToken, Task>? onStart = null,
+        FakeDocsProjectHostProcess process,
         ILogger? logger = null) : IAppSurfaceDocsProjectHostLauncher
     {
+        public bool Started { get; private set; }
         public ILogger? Logger => logger;
+        public TimeProvider StartupTimeProvider { get; init; } = TimeProvider.System;
 
-        public async Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
+        public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
             AppSurfaceDocsProjectHandoffRequest request,
             CancellationToken cancellationToken)
         {
-            if (onStart is not null)
-            {
-                await onStart(cancellationToken);
-            }
-
-            return process;
+            Started = true;
+            return Task.FromResult<IAppSurfaceDocsProjectHostProcess>(process);
         }
     }
 
-    private sealed class FakeHandoffProcess(string path) : IAppSurfaceDocsProjectHostProcess
+    private sealed class ClockedLauncher(IAppSurfaceDocsProjectHostLauncher inner, TimeProvider timeProvider)
+        : IAppSurfaceDocsProjectHostLauncher
     {
-        public string BaseUrl => "http://127.0.0.1:51240";
-        public string HandoffPath => path;
-        public Action? OnReadRunId { get; init; }
-        public string RunId
-        {
-            get
-            {
-                OnReadRunId?.Invoke();
-                return "run";
-            }
-        }
+        public ILogger? Logger => inner.Logger;
+        public TimeProvider StartupTimeProvider => timeProvider;
 
-        public bool HasExited { get; init; }
-        public bool Disposed { get; private set; }
-        public Exception? DisposeException { get; init; }
-
-        public Task WaitForExitAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-
-        public ValueTask DisposeAsync()
-        {
-            Disposed = true;
-            return DisposeException is { } exception ? ValueTask.FromException(exception) : ValueTask.CompletedTask;
-        }
+        public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
+            AppSurfaceDocsProjectHandoffRequest request,
+            CancellationToken cancellationToken) => inner.StartAsync(request, cancellationToken);
     }
 
     private sealed class RecordingLogger : ILogger
@@ -576,7 +584,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         IReadOnlyList<string> Arguments,
         string WorkingDirectory);
 
-    private sealed class CapturingCommandExecutor(int publishExitCode = 0) : ICommandExecutor
+    private sealed class CapturingCommandExecutor(int publishExitCode = 0, Action? onPublish = null) : ICommandExecutor
     {
         public List<CommandInvocation> Invocations { get; } = [];
 
@@ -595,6 +603,7 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
 
             if (args[0] == "publish")
             {
+                onPublish?.Invoke();
                 var outputDirectory = GetArgument(args, "-o");
                 if (publishExitCode == 0)
                 {
@@ -671,5 +680,44 @@ public sealed class DocsProjectHostLauncherTests : IDisposable
         public HttpClient CreateClient(string name) =>
             throw new InvalidOperationException("The private handoff launcher must skip the generic HTTP probe.");
     }
+}
 
+internal sealed class DocsProjectHostTestTimeProvider : TimeProvider
+{
+    private ControlledTimer? _timer;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        _timer = new ControlledTimer(callback, state);
+        return _timer;
+    }
+
+    public void FireTimer()
+    {
+        var timer = _timer ?? throw new Xunit.Sdk.XunitException("The startup deadline timer was not created.");
+        timer.Fire();
+    }
+
+    private sealed class ControlledTimer(TimerCallback callback, object? state) : ITimer
+    {
+        private bool _disposed;
+
+        public bool Change(TimeSpan dueTime, TimeSpan period) => !_disposed;
+
+        public void Dispose() => _disposed = true;
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+
+        public void Fire()
+        {
+            if (!_disposed)
+            {
+                callback(state);
+            }
+        }
+    }
 }

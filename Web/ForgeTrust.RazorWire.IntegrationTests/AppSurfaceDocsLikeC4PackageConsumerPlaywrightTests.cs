@@ -10,18 +10,26 @@ using Microsoft.Playwright;
 
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
-[Collection(AppSurfaceDocsVersionSwitchIntegrationCollection.Name)]
+/// <summary>Keeps the package proof serial without starting a browser before the test can skip.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class LikeC4PackageProofCollection
+{
+    /// <summary>Gets the fixture-free collection name for the opt-in package proof.</summary>
+    public const string Name = nameof(LikeC4PackageProofCollection);
+}
+
+[Collection(LikeC4PackageProofCollection.Name)]
 [Trait("Category", "Integration")]
-public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
+public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests : IAsyncLifetime
 {
     private const string ProofDirectoryVariable = "APPSURFACE_DOCS_LIKEC4_PROOF_DIRECTORY";
     private const string PayloadAttribute = "data-appsurfacedocs-fence-payload";
-    private readonly AppSurfaceDocsVersionSwitchPlaywrightFixture _fixture;
+    private readonly AppSurfaceDocsVersionSwitchPlaywrightFixture _fixture = new();
 
-    public AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests(AppSurfaceDocsVersionSwitchPlaywrightFixture fixture)
-    {
-        _fixture = fixture;
-    }
+    // Start only after Skip.If, but let xUnit report teardown failures separately from test failures.
+    Task IAsyncLifetime.InitializeAsync() => Task.CompletedTask;
+
+    Task IAsyncLifetime.DisposeAsync() => _fixture.DisposeAsync();
 
     [SkippableFact]
     public async Task PackedConsumer_RendersLiveAndPrefixedStaticDiagramsWithoutExternalRequests()
@@ -32,38 +40,9 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         var consumerDirectory = TestPathUtils.PathUnder(proofDirectory!, "consumer");
         var exportDirectory = TestPathUtils.PathUnder(proofDirectory!, "static-export");
 
+        await _fixture.InitializeAsync();
         await using var host = await PackagedConsumerHost.StartAsync(consumerDirectory);
-        var liveRequests = new ConcurrentQueue<string>();
-        var liveErrors = new ConcurrentQueue<string>();
-        await using (var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
-        {
-            ReducedMotion = ReducedMotion.NoPreference,
-            ViewportSize = new ViewportSize { Width = 1440, Height = 1000 }
-        }))
-        {
-            await RestrictRequestsToLoopbackAsync(context, host.Port, liveRequests);
-            var page = await context.NewPageAsync();
-            page.PageError += (_, error) => liveErrors.Enqueue(error);
-
-            var response = await page.GotoAsync(host.DocumentUrl, new PageGotoOptions
-            {
-                WaitUntil = WaitUntilState.DOMContentLoaded,
-                Timeout = 60_000
-            });
-            Assert.NotNull(response);
-            Assert.Equal((int)HttpStatusCode.OK, response.Status);
-
-            var mounts = GetPayloadMounts(page);
-            var sidebar = await FindPayloadMountAsync(mounts, "sidebar");
-            var counter = await FindPayloadMountAsync(mounts, "counter");
-            await WaitForDiagramAsync(sidebar);
-            await WaitForDiagramAsync(counter);
-
-            await ExerciseDiagramAndSequenceInteractionsAsync(sidebar, counter);
-
-            Assert.Empty(liveRequests);
-            Assert.Empty(liveErrors);
-        }
+        await VerifyDiagramPageAsync(host.DocumentUrl, host.Port, ReducedMotion.NoPreference, AssertLiveDiagramPageAsync);
 
         var routeManifestPath = TestPathUtils.PathUnder(exportDirectory, ".appsurface-docs-route-manifest.json");
         var canonicalArtifactPath = ResolveCanonicalArtifactPath(routeManifestPath, "architecture.md");
@@ -74,33 +53,63 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         Assert.StartsWith(staticPrefix + "/docs/", "/" + canonicalArtifactPath.TrimStart('/'), StringComparison.Ordinal);
 
         await using var staticHost = await AppSurfaceDocsVersionSwitchStaticHost.StartAsync(exportDirectory);
-        var staticRequests = new ConcurrentQueue<string>();
-        var staticErrors = new ConcurrentQueue<string>();
-        await using var staticContext = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
+        var staticBase = new Uri(staticHost.BaseUrl);
+        var staticDocumentUrl = new Uri(staticBase, "/" + canonicalArtifactPath.TrimStart('/')).AbsoluteUri;
+        await VerifyDiagramPageAsync(
+            staticDocumentUrl,
+            staticBase.Port,
+            ReducedMotion.Reduce,
+            (page, _) => AssertStaticDiagramPageAsync(page, staticPrefix));
+    }
+
+    private async Task VerifyDiagramPageAsync(
+        string documentUrl,
+        int allowedPort,
+        ReducedMotion reducedMotion,
+        Func<IPage, ILocator, Task> assertPage)
+    {
+        var externalRequests = new ConcurrentQueue<string>();
+        var errors = new ConcurrentQueue<string>();
+        await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
         {
-            ReducedMotion = ReducedMotion.Reduce,
+            ReducedMotion = reducedMotion,
             ViewportSize = new ViewportSize { Width = 1440, Height = 1000 }
         });
-        await RestrictRequestsToLoopbackAsync(staticContext, new Uri(staticHost.BaseUrl).Port, staticRequests);
-        var staticPage = await staticContext.NewPageAsync();
-        staticPage.PageError += (_, error) => staticErrors.Enqueue(error);
-        var staticDocumentUrl = new Uri(new Uri(staticHost.BaseUrl), "/" + canonicalArtifactPath.TrimStart('/')).AbsoluteUri;
-        var staticResponse = await staticPage.GotoAsync(staticDocumentUrl, new PageGotoOptions
+        await RestrictRequestsToLoopbackAsync(context, allowedPort, externalRequests);
+        var page = await context.NewPageAsync();
+        page.PageError += (_, error) => errors.Enqueue(error);
+
+        var response = await page.GotoAsync(documentUrl, new PageGotoOptions
         {
             WaitUntil = WaitUntilState.DOMContentLoaded,
             Timeout = 60_000
         });
-        Assert.NotNull(staticResponse);
-        Assert.Equal((int)HttpStatusCode.OK, staticResponse.Status);
+        Assert.NotNull(response);
+        Assert.Equal((int)HttpStatusCode.OK, response.Status);
 
-        var staticMounts = GetPayloadMounts(staticPage);
-        var staticSidebar = await FindPayloadMountAsync(staticMounts, "sidebar");
-        var staticCounter = await FindPayloadMountAsync(staticMounts, "counter");
-        var overview = await FindPayloadMountAsync(staticMounts, "package_overview");
-        await WaitForDiagramAsync(staticSidebar);
-        await WaitForDiagramAsync(staticCounter);
+        var mounts = GetPayloadMounts(page);
+        var sidebar = await FindPayloadMountAsync(mounts, "sidebar");
+        var counter = await FindPayloadMountAsync(mounts, "counter");
+        await WaitForDiagramAsync(sidebar);
+        await WaitForDiagramAsync(counter);
 
-        await ExerciseDiagramAndSequenceInteractionsAsync(staticSidebar, staticCounter);
+        await AssertEmbeddedControlsAsync(page, sidebar);
+        await ExerciseDiagramAndSequenceInteractionsAsync(sidebar, counter);
+        await assertPage(page, sidebar);
+
+        Assert.Empty(externalRequests);
+        Assert.Empty(errors);
+    }
+
+    private static async Task AssertLiveDiagramPageAsync(IPage page, ILocator sidebar)
+    {
+        await AssertThemeChangesKeepWalkthroughAsync(page, sidebar);
+        await AssertInvalidPayloadsAreIsolatedAsync(page, sidebar);
+    }
+
+    private static async Task AssertStaticDiagramPageAsync(IPage staticPage, string staticPrefix)
+    {
+        var overview = await FindPayloadMountAsync(GetPayloadMounts(staticPage), "package_overview");
 
         var moduleScripts = staticPage.Locator(
             "script[type='module'][data-appsurfacedocs-fence-provider='likec4'][data-appsurfacedocs-fence-asset]");
@@ -139,8 +148,6 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         {
             Exact = true
         }).WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Visible, Timeout = 30_000 });
-        Assert.Empty(staticRequests);
-        Assert.Empty(staticErrors);
     }
 
     private static ILocator GetPayloadMounts(IPage page) => page.Locator(
@@ -178,6 +185,125 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         });
     }
 
+    private static async Task AssertInvalidPayloadsAreIsolatedAsync(IPage page, ILocator mount)
+    {
+        // A single mutation can insert several fences during navigation. Bad payloads must fail locally.
+        await mount.EvaluateAsync(
+            """
+            source => {
+                const group = document.createElement('div');
+                group.id = 'payload-test';
+                const attribute = 'data-appsurfacedocs-fence-payload';
+                const valid = source.getAttribute(attribute);
+                for (const value of ['null', JSON.stringify({ ...JSON.parse(valid), viewId: 'missing-view' }), valid]) {
+                    const copy = source.cloneNode(false);
+                    copy.removeAttribute('id');
+                    copy.setAttribute(attribute, value);
+                    group.append(copy);
+                }
+                source.after(group);
+            }
+            """);
+        var group = page.Locator("#payload-test");
+        await Assertions.Expect(group.GetByText("The architecture viewer is unavailable.")).ToHaveCountAsync(2);
+        await WaitForDiagramAsync(group.Locator(":scope > :last-child"));
+        await group.EvaluateAsync("element => element.remove()");
+    }
+
+    private static async Task AssertEmbeddedControlsAsync(IPage page, ILocator mount)
+    {
+        var toolbar = mount.Locator("[data-panel='navigation']");
+        var flow = mount.Locator(".react-flow");
+        await page.SetViewportSizeAsync(1200, 920);
+        await page.Locator(".docs-outline-shell[data-outline-enhanced='true']").WaitForAsync();
+        Assert.True(await toolbar.EvaluateAsync<bool>(
+            """
+            bar => {
+                bar.scrollIntoView({ block: 'start', behavior: 'instant' });
+                const { x, y, width, height } = bar.getBoundingClientRect();
+                const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+                return !!hit?.closest('.docs-outline-shell');
+            }
+            """), "The sticky Docs outline must receive clicks when a diagram scrolls behind it.");
+
+        await page.SetViewportSizeAsync(320, 720);
+        await mount.EvaluateAsync("el => el.scrollIntoView({ block: 'center', behavior: 'instant' })");
+        await GetButton(mount, "Start").ClickAsync(new LocatorClickOptions { Trial = true });
+        await GetVariantLabel(mount, "Diagram").ClickAsync(new LocatorClickOptions { Trial = true });
+        var barBounds = await toolbar.BoundingBoxAsync();
+        var flowBounds = await flow.BoundingBoxAsync();
+        Assert.NotNull(barBounds);
+        Assert.NotNull(flowBounds);
+        Assert.True(barBounds.Y + barBounds.Height <= flowBounds.Y + 1, "The toolbar must reserve space above the canvas.");
+
+        var picker = mount.Locator("[data-likec4-breadcrumbs-dropdown]");
+        await toolbar.Locator(".likec4-navigation-panel__breadcrumb").ClickAsync();
+        await picker.Locator(".likec4-navlink__root").Last.ClickAsync(new LocatorClickOptions { Trial = true });
+        var pickerBounds = await picker.BoundingBoxAsync();
+        Assert.NotNull(pickerBounds);
+        Assert.True(pickerBounds.X + pickerBounds.Width <= flowBounds.X + flowBounds.Width + 1);
+        Assert.True(pickerBounds.Y + pickerBounds.Height <= flowBounds.Y + flowBounds.Height + 1);
+        await page.Keyboard.PressAsync("Escape");
+
+        // Exercise the actual shadow DOM cascade, including the offline archive's style policy.
+        await mount.EvaluateAsync(
+            """
+            el => {
+                el.style.setProperty('--docs-color-surface-raised', 'rgb(30, 45, 60)');
+                el.style.setProperty('--docs-color-surface-code', 'rgb(12, 23, 34)');
+            }
+            """);
+        await Assertions.Expect(toolbar).ToHaveCSSAsync("background-color", "rgb(30, 45, 60)");
+        await Assertions.Expect(flow).ToHaveCSSAsync("background-color", "rgb(12, 23, 34)");
+        await AssertResizableWalkthroughAsync(page, mount);
+        await mount.EvaluateAsync(
+            """
+            el => {
+                el.style.removeProperty('--docs-color-surface-raised');
+                el.style.removeProperty('--docs-color-surface-code');
+            }
+            """);
+        await page.SetViewportSizeAsync(1440, 1000);
+    }
+
+    private static async Task AssertResizableWalkthroughAsync(IPage page, ILocator mount)
+    {
+        await page.SetViewportSizeAsync(430, 840);
+        await GetVariantLabel(mount, "Diagram").ClickAsync();
+        await GetButton(mount, "Start").ClickAsync();
+        await GetButton(mount, "Next").ClickAsync();
+        await Assertions.Expect(mount.GetByText("Step 2 / 8", new LocatorGetByTextOptions { Exact = true })).ToBeVisibleAsync();
+
+        var handle = mount.GetByRole(AriaRole.Separator, new LocatorGetByRoleOptions { Name = "Resize panel" });
+        await Assertions.Expect(handle.Locator("..")).ToHaveCSSAsync("background-color", "rgb(30, 45, 60)");
+        await handle.HoverAsync();
+        var before = await handle.BoundingBoxAsync();
+        Assert.NotNull(before);
+        await page.Mouse.DownAsync();
+        await page.Mouse.MoveAsync(before.X + 120, before.Y + before.Height / 2, new MouseMoveOptions { Steps = 5 });
+        await page.Mouse.UpAsync();
+        var after = await handle.BoundingBoxAsync();
+        Assert.NotNull(after);
+        Assert.True(after.X > before.X, "Dragging the walkthrough divider should widen the outline.");
+        await GetButton(mount, "Zoom In").ClickAsync(new LocatorClickOptions { Trial = true });
+        await GetButton(mount, "Fit View").ClickAsync(new LocatorClickOptions { Trial = true });
+        await mount.Locator(".mantine-CloseButton-root").ClickAsync();
+        await GetVariantLabel(mount, "Sequence").ClickAsync();
+    }
+
+    private static async Task AssertThemeChangesKeepWalkthroughAsync(IPage page, ILocator mount)
+    {
+        var viewer = mount.Locator(".likec4-shadow-root");
+        await page.EmulateMediaAsync(new PageEmulateMediaOptions { ColorScheme = ColorScheme.Dark });
+        await page.EvaluateAsync("document.documentElement.style.colorScheme = 'light dark'");
+        await Assertions.Expect(viewer).ToHaveAttributeAsync("data-mantine-color-scheme", "dark");
+        await page.EmulateMediaAsync(new PageEmulateMediaOptions { ColorScheme = ColorScheme.Light });
+        await Assertions.Expect(viewer).ToHaveAttributeAsync("data-mantine-color-scheme", "light");
+        await page.EvaluateAsync("document.documentElement.style.colorScheme = 'dark'");
+        await Assertions.Expect(viewer).ToHaveAttributeAsync("data-mantine-color-scheme", "dark");
+        Assert.True(await GetButton(mount, "Back").IsEnabledAsync());
+    }
+
     private static async Task ExerciseDiagramAndSequenceInteractionsAsync(ILocator sidebar, ILocator counter)
     {
         var diagramVariant = sidebar.GetByRole(AriaRole.Radio, new LocatorGetByRoleOptions
@@ -209,6 +335,7 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         await firstNext.WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Visible });
         await firstBack.WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Visible });
         Assert.True(await firstBack.IsDisabledAsync());
+        await GetButton(first, "Fit View").ClickAsync(new LocatorClickOptions { Trial = true });
 
         await secondStart.ClickAsync();
         var secondNext = GetButton(second, "Next");
@@ -218,6 +345,7 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests
         Assert.True(await secondBack.IsDisabledAsync());
 
         await firstNext.ClickAsync();
+        await Assertions.Expect(first.GetByText("Step 2 / 8", new LocatorGetByTextOptions { Exact = true })).ToBeVisibleAsync();
         Assert.False(await firstBack.IsDisabledAsync());
         Assert.True(await secondBack.IsDisabledAsync());
 

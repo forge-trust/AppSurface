@@ -69,52 +69,6 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     }
 
     [Fact]
-    public async Task IsAnonymousEligibleAsync_ShouldFailClosedForMissingRolesUnsupportedRequirementsAndUnavailablePolicyServices()
-    {
-        using var services = new ServiceCollection().BuildServiceProvider();
-
-        var missingRole = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
-            services,
-            "default",
-            [],
-            CancellationToken.None);
-        Assert.False(missingRole.Eligible);
-        Assert.Contains("role 'Index' could not be identified", missingRole.Reason, StringComparison.Ordinal);
-
-        var unsupportedRequirement = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
-            services,
-            "default",
-            CreateExportEndpoints("default", (role, builder) =>
-            {
-                if (role == AppSurfaceDocsProjectExportEndpointRole.Index)
-                {
-                    builder.Metadata.Add(A.Fake<IAuthorizationRequirementData>());
-                }
-            }),
-            CancellationToken.None);
-        Assert.False(unsupportedRequirement.Eligible);
-        Assert.Contains("authorization requirements", unsupportedRequirement.Reason, StringComparison.Ordinal);
-
-        var unavailablePolicyServices = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
-            services,
-            "default",
-            CreateExportEndpoints("default"),
-            CancellationToken.None);
-        Assert.False(unavailablePolicyServices.Eligible);
-        Assert.Contains("could not be evaluated", unavailablePolicyServices.Reason, StringComparison.Ordinal);
-
-        var openServices = new ServiceCollection();
-        openServices.AddAuthorization();
-        using var openServiceProvider = openServices.BuildServiceProvider();
-        var noHostPolicy = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
-            openServiceProvider,
-            "default",
-            CreateExportEndpoints("default"),
-            CancellationToken.None);
-        Assert.True(noHostPolicy.Eligible);
-    }
-
-    [Fact]
     public async Task StartedAsync_WithoutHandoffMode_ShouldLeaveReceiptDestinationUntouched()
     {
         Directory.CreateDirectory(HandoffDirectory);
@@ -269,7 +223,8 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         if (shouldPublish)
         {
             Assert.Null(error);
-            Assert.True(File.Exists(destination));
+            using var receipt = JsonDocument.Parse(await File.ReadAllTextAsync(destination));
+            Assert.Equal(firstAddress, receipt.RootElement.GetProperty("origin").GetString());
         }
         else
         {
@@ -345,12 +300,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     [Fact]
     public async Task StartedAsync_OversizedReceipt_ShouldFailBeforeCreatingTemporaryFile()
     {
-        await WriteMarkdownAsync(
-            "Guide.md",
-            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
-        Directory.CreateDirectory(HandoffDirectory);
-        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
-        var configuration = CreateConfiguration("export", destination, "oversized-receipt-run");
+        var (destination, configuration) = await CreateSingleFenceHandoffAsync("oversized-receipt-run");
         var diagnostic = new AppSurfaceDocsMarkdownFenceDiagnostic(
             "appsurfacedocs.markdown_fence.handofftest.large_warning",
             DocHarvestDiagnosticSeverity.Warning,
@@ -376,12 +326,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     [Fact]
     public async Task StartedAsync_EligibleExport_ShouldPublishPinnedRouteConceptAndAssetMetadata()
     {
-        await WriteMarkdownAsync(
-            "Guide.md",
-            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
-        Directory.CreateDirectory(HandoffDirectory);
-        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
-        var configuration = CreateConfiguration("export", destination, "export-run");
+        var (destination, configuration) = await CreateSingleFenceHandoffAsync("export-run");
         var otherInstanceEndpoints = CreateExportEndpoints("private");
         var defaultEndpoints = AppSurfaceDocsProjectEndpointFixture.CreateEndpoints(
             role => HandoffRoutePattern("default", role),
@@ -450,12 +395,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         string? contentType,
         bool accepted)
     {
-        await WriteMarkdownAsync(
-            "Guide.md",
-            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
-        Directory.CreateDirectory(HandoffDirectory);
-        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
-        var configuration = CreateConfiguration("export", destination, "media-type-run");
+        var (destination, configuration) = await CreateSingleFenceHandoffAsync("media-type-run");
         var provider = new HandoffTestFenceProvider(
             ModuleAssetId,
             Encoding.UTF8.GetBytes(ModuleSource),
@@ -498,12 +438,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     [Fact]
     public async Task StartedAsync_RestrictiveFallbackDenial_ShouldOmitRouteAndAssetMetadata()
     {
-        await WriteMarkdownAsync(
-            "Guide.md",
-            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
-        Directory.CreateDirectory(HandoffDirectory);
-        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
-        var configuration = CreateConfiguration("export", destination, "denied-run");
+        var (destination, configuration) = await CreateSingleFenceHandoffAsync("denied-run");
         await using var serviceProvider = BuildDocsServices(
             configuration,
             new HandoffTestFenceProvider(ModuleAssetId, Encoding.UTF8.GetBytes(ModuleSource)),
@@ -527,12 +462,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     [Fact]
     public async Task StartedAsync_StrictExport_ShouldProjectFenceDiagnosticsAndRejectTheSnapshot()
     {
-        await WriteMarkdownAsync(
-            "Guide.md",
-            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
-        Directory.CreateDirectory(HandoffDirectory);
-        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
-        var configuration = CreateConfiguration("export", destination, "strict-run", strict: true);
+        var (destination, configuration) = await CreateSingleFenceHandoffAsync("strict-run", strict: true);
         await using var serviceProvider = BuildDocsServices(
             configuration,
             new HandoffTestFenceProvider(
@@ -619,12 +549,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     [Fact]
     public async Task StartedAsync_OversizedReferencedAsset_ShouldFailWithoutPublishingPartialReceipt()
     {
-        await WriteMarkdownAsync(
-            "Guide.md",
-            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
-        Directory.CreateDirectory(HandoffDirectory);
-        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
-        var configuration = CreateConfiguration("export", destination, "oversized-run");
+        var (destination, configuration) = await CreateSingleFenceHandoffAsync("oversized-run");
         var provider = new HandoffTestFenceProvider(ModuleAssetId, new byte[32 * 1024 * 1024 + 1]);
         await using var serviceProvider = BuildDocsServices(
             configuration,
@@ -641,12 +566,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     [Fact]
     public async Task StartedAsync_MissingReferencedAsset_ShouldFailWithoutPublishingReceipt()
     {
-        await WriteMarkdownAsync(
-            "Guide.md",
-            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
-        Directory.CreateDirectory(HandoffDirectory);
-        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
-        var configuration = CreateConfiguration("export", destination, "missing-asset-run");
+        var (destination, configuration) = await CreateSingleFenceHandoffAsync("missing-asset-run");
         await using var serviceProvider = BuildDocsServices(
             configuration,
             new HandoffTestFenceProvider(
@@ -665,16 +585,13 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     [Fact]
     public async Task StartedAsync_TooManyReferencedAssets_ShouldFailBeforePublishingReceipt()
     {
-        var markdown = new StringBuilder("# Large asset inventory\n");
-        for (var index = 0; index <= 4096; index++)
+        // The inventory limit spans the snapshot. Keep each page small so this exercises that boundary.
+        foreach (var page in Enumerable.Range(0, 4_097).Chunk(64))
         {
-            markdown.AppendLine()
-                .Append(":::").Append(ModuleProviderId).Append(" asset-").Append(index).AppendLine()
-                .AppendLine("Caption.")
-                .AppendLine(":::");
+            var fences = page.Select(index => $":::{ModuleProviderId} asset-{index}\nCaption.\n:::");
+            await WriteMarkdownAsync($"Guide-{page[0]}.md", $"# Asset inventory {page[0]}\n\n" + string.Join("\n\n", fences));
         }
 
-        await WriteMarkdownAsync("Guide.md", markdown.ToString());
         Directory.CreateDirectory(HandoffDirectory);
         var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
         var configuration = CreateConfiguration("export", destination, "too-many-assets-run");
@@ -778,6 +695,18 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
     private string SourceRoot => TestPathUtils.PathUnder(_root, "source");
 
     private string HandoffDirectory => TestPathUtils.PathUnder(_root, "private");
+
+    private async Task<(string Destination, IConfiguration Configuration)> CreateSingleFenceHandoffAsync(
+        string runId,
+        bool strict = false)
+    {
+        await WriteMarkdownAsync(
+            "Guide.md",
+            $"# Architecture\n\n:::{ModuleProviderId} model-a\nViewer caption.\n:::\n");
+        Directory.CreateDirectory(HandoffDirectory);
+        var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
+        return (destination, CreateConfiguration("export", destination, runId, strict: strict));
+    }
 
     private IConfiguration CreateConfiguration(
         string? mode,

@@ -1,6 +1,4 @@
 using System.Security.Cryptography;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace ForgeTrust.AppSurface.Docs;
 
@@ -11,11 +9,6 @@ namespace ForgeTrust.AppSurface.Docs;
 /// </remarks>
 internal static class AppSurfaceDocsProjectHandoffV1Digest
 {
-    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
-
     /// <summary>Hashes the ordered snapshot projection, including its mounted asset inventory.</summary>
     /// <param name="docsRootPath">The selected application-relative Docs root.</param>
     /// <param name="routeRootPath">The root for routes emitted by the Docs instance.</param>
@@ -32,9 +25,8 @@ internal static class AppSurfaceDocsProjectHandoffV1Digest
         IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics,
         IReadOnlyList<AppSurfaceDocsProjectHandoffAsset> assets)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(
-            new { docsRootPath, routeRootPath, routes, concepts, diagnostics, assets },
-            SerializerOptions);
+        var bytes = AppSurfaceDocsProjectHandoffDocument.SerializeV1(
+            new { docsRootPath, routeRootPath, routes, concepts, diagnostics, assets });
         return Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
 
@@ -48,7 +40,7 @@ internal static class AppSurfaceDocsProjectHandoffV1Digest
             .ThenBy(asset => asset.AssetId, StringComparer.Ordinal)
             .ThenBy(asset => asset.RoutePath, StringComparer.Ordinal)
             .ToArray();
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(
+        var bytes = AppSurfaceDocsProjectHandoffDocument.SerializeV1(
             canonicalAssets.Select(asset => new
             {
                 asset.ProviderId,
@@ -57,8 +49,7 @@ internal static class AppSurfaceDocsProjectHandoffV1Digest
                 asset.Length,
                 asset.Sha256,
                 asset.ContentType
-            }).ToArray(),
-            SerializerOptions);
+            }).ToArray());
         return Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
 }

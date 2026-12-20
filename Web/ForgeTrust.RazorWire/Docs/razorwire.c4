@@ -1,4 +1,4 @@
-// From the repository root: npx --yes likec4@1.61.1 start Web/ForgeTrust.RazorWire/Docs
+// From the repository root: npx --yes likec4@1.62.0 start Web/ForgeTrust.RazorWire/Docs
 // Start at index. Select an update path to follow it through examples/razorwire-mvc.
 
 specification {

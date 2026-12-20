@@ -79,14 +79,4 @@ public sealed record ExportSourceRequest(
     /// </remarks>
     public IReadOnlyDictionary<string, string> EnvironmentOverrides { get; init; } =
         new Dictionary<string, string>();
-
-    /// <summary>
-    /// Uses readiness checks for a consuming project's private handoff.
-    /// </summary>
-    /// <remarks>
-    /// The resolver requires the launched application to publish a loopback listener and skips its generic HTTP
-    /// readiness GET so the caller can inspect the private handoff before requesting application content. The caller's
-    /// cancellation token governs the listener wait. Ordinary resolver callers retain the listener timeout and HTTP probe.
-    /// </remarks>
-    internal bool UsePrivateHandoffReadiness { get; init; }
 }

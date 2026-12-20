@@ -38,6 +38,12 @@ internal sealed class DocsLikeC4PackageConsumerProof
     }
 
     /// <summary>Verifies the exact packed LikeC4 consumer before the package manifest is written.</summary>
+    /// <remarks>
+    /// The script has a 20-minute process deadline, planned as 10 minutes for cold restores, builds, and tool setup,
+    /// 5 minutes for the nested export startup and handoff allowance, and 5 minutes for export crawling, verification,
+    /// and report writing. If a failed browser proof cannot append its status because of an I/O or access error, the
+    /// browser failure remains primary. A passing browser proof still requires its success status to be written.
+    /// </remarks>
     /// <param name="repositoryRoot">Checkout containing the proof script and browser test.</param>
     /// <param name="artifactsDirectory">Directory containing the validated package artifacts.</param>
     /// <param name="packageVersion">Exact package version to install in the isolated consumer.</param>
@@ -68,7 +74,7 @@ internal sealed class DocsLikeC4PackageConsumerProof
                     PackageId,
                     "verify",
                     "verifying the packed LikeC4 consumer",
-                    300_000,
+                    20 * 60 * 1_000,
                     new Dictionary<string, string?> { ["CI"] = "true" },
                     IncludeStandardOutputOnFailure: true),
                 cancellationToken);
@@ -110,10 +116,18 @@ internal sealed class DocsLikeC4PackageConsumerProof
             }
             catch (PackageIndexException exception)
             {
-                await File.AppendAllTextAsync(
-                    _reportPath,
-                    $"\n## Packaged Playwright proof\n\nStatus: **failed**\n\nBrowser test results: `{_browserReportPath}`\n\nCaptured failure: {exception.Message}\n",
-                    cancellationToken);
+                try
+                {
+                    await File.AppendAllTextAsync(
+                        _reportPath,
+                        $"\n## Packaged Playwright proof\n\nStatus: **failed**\n\nBrowser test results: `{_browserReportPath}`\n\nCaptured failure: {exception.Message}\n",
+                        cancellationToken);
+                }
+                catch (Exception reportException) when (reportException is IOException or UnauthorizedAccessException)
+                {
+                    // Preserve the browser diagnostic when the optional failure-status append cannot be written.
+                }
+
                 throw;
             }
 

@@ -25,6 +25,13 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
     public string ProjectDirectory { get; set; } = string.Empty;
 
     /// <summary>Gets or sets the project-specific root for generated manifests and immutable generations.</summary>
+    /// <remarks>
+    /// The output and toolchain cache roots must stay outside scanned parts of every configured LikeC4 model
+    /// workspace. The output or cache root may be inside an excluded <c>.git</c>, <c>bin</c>,
+    /// <c>node_modules</c>, or <c>obj</c> subtree. Other overlaps are reported with diagnostic ASLC4B003 and both
+    /// paths. Interrupted private staging data is recovered by a later build while holding the matching lock.
+    /// Published generations remain available to readers.
+    /// </remarks>
     [Required]
     public string OutputRoot { get; set; } = string.Empty;
 
@@ -110,63 +117,8 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
                     requestPath,
                     JsonSerializer.Serialize(request, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
 
-                var startInfo = new ProcessStartInfo
+                if (!RunGenerator(scriptPath, projectDirectory, requestPath))
                 {
-                    FileName = NodePath,
-                    WorkingDirectory = projectDirectory,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                startInfo.ArgumentList.Add(scriptPath);
-                startInfo.ArgumentList.Add("--request");
-                startInfo.ArgumentList.Add(requestPath);
-
-                using var process = Process.Start(startInfo) ??
-                    throw new Win32Exception("The LikeC4 build process could not be started.");
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_cancellation.Token);
-                deadline.CancelAfter(GenerationTimeout);
-                var standardOutput = process.StandardOutput.ReadToEndAsync(deadline.Token);
-                var standardError = process.StandardError.ReadToEndAsync(deadline.Token);
-                try
-                {
-                    process.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult();
-                    System.Threading.Tasks.Task.WhenAll(standardOutput, standardError).GetAwaiter().GetResult();
-                }
-                catch (OperationCanceledException) when (deadline.IsCancellationRequested)
-                {
-                    try
-                    {
-                        process.Kill(entireProcessTree: true);
-                    }
-                    catch (InvalidOperationException) when (process.HasExited)
-                    {
-                        // The child exited while cancellation was being handled.
-                    }
-
-                    process.WaitForExit();
-                    if (_cancellation.IsCancellationRequested)
-                    {
-                        throw new OperationCanceledException(_cancellation.Token);
-                    }
-
-                    Log.LogError("ASLC4B002: LikeC4 generation exceeded the {0:g} build limit. Fix: Check the model and npm registry connectivity, then retry BuildAppSurfaceDocsLikeC4.", GenerationTimeout);
-                    return false;
-                }
-
-                _cancellation.Token.ThrowIfCancellationRequested();
-
-                var output = standardOutput.GetAwaiter().GetResult();
-                var error = standardError.GetAwaiter().GetResult();
-                foreach (var line in output.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    Log.LogMessage(MessageImportance.Low, "LikeC4: {0}", line);
-                }
-
-                if (process.ExitCode != 0)
-                {
-                    Log.LogError("ASLC4B003: LikeC4 generation failed with exit code {0}. {1}", process.ExitCode, Limit(error));
                     return false;
                 }
 
@@ -194,6 +146,71 @@ public sealed class BuildAppSurfaceDocsLikeC4Task : Microsoft.Build.Utilities.Ta
             Log.LogErrorFromException(exception, showStackTrace: false, showDetail: false, file: null);
             return false;
         }
+    }
+
+    private bool RunGenerator(string scriptPath, string projectDirectory, string requestPath)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = NodePath,
+            WorkingDirectory = projectDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        startInfo.ArgumentList.Add(scriptPath);
+        startInfo.ArgumentList.Add("--request");
+        startInfo.ArgumentList.Add(requestPath);
+
+        using var process = Process.Start(startInfo) ??
+            throw new Win32Exception("The LikeC4 build process could not be started.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_cancellation.Token);
+        deadline.CancelAfter(GenerationTimeout);
+        var standardOutput = process.StandardOutput.ReadToEndAsync(deadline.Token);
+        var standardError = process.StandardError.ReadToEndAsync(deadline.Token);
+        try
+        {
+            process.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult();
+            System.Threading.Tasks.Task.WhenAll(standardOutput, standardError).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException) when (process.HasExited)
+            {
+                // The child exited while cancellation was being handled.
+            }
+
+            process.WaitForExit();
+            if (_cancellation.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(_cancellation.Token);
+            }
+
+            Log.LogError("ASLC4B002: LikeC4 generation exceeded the {0:g} build limit. Fix: Check the model and npm registry connectivity, then retry BuildAppSurfaceDocsLikeC4.", GenerationTimeout);
+            return false;
+        }
+
+        _cancellation.Token.ThrowIfCancellationRequested();
+
+        var output = standardOutput.GetAwaiter().GetResult();
+        var error = standardError.GetAwaiter().GetResult();
+        foreach (var line in output.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries))
+        {
+            Log.LogMessage(MessageImportance.Low, "LikeC4: {0}", line);
+        }
+
+        if (process.ExitCode != 0)
+        {
+            Log.LogError("ASLC4B003: LikeC4 generation failed with exit code {0}. {1}", process.ExitCode, Limit(error));
+            return false;
+        }
+
+        return true;
     }
 
     private static ITaskItem[] CreateGeneratedContent(string outputRoot, string resultPath, string publishedManifestPath)

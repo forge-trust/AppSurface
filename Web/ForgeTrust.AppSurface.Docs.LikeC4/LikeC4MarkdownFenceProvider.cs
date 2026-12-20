@@ -21,7 +21,6 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
         .Single(attribute => attribute.Key == "AppSurfaceDocsLikeC4PackageVersion")
         .Value!;
     private readonly ConcurrentDictionary<string, ManifestCache> _manifests = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<(string ManifestPath, string AssetId), ViewerAsset> _publishedAssets = new();
 
     public string Id => "likec4";
 
@@ -43,37 +42,8 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
         try
         {
             var manifestPath = ResolveManifestPath(context.Instance);
-            var snapshot = _manifests.GetOrAdd(manifestPath, static path => new ManifestCache(path)).Read();
-            if (!snapshot.Projects.TryGetValue(projectName, out var project))
-            {
-                return Error("unknown_project",
-                    $"The LikeC4 project '{projectName}' is unavailable.",
-                    "The generated manifest for this Docs instance has no project with that name.",
-                    "Check the configured AppSurfaceDocsLikeC4Project name, then rebuild the consuming project.");
-            }
-
-            if (!project.ViewIds.Contains(viewId))
-            {
-                return Error("unknown_view",
-                    $"The LikeC4 view '{viewId}' is unavailable in project '{projectName}'.",
-                    "The built LikeC4 model does not declare that view ID.",
-                    "Use a view ID from the model, then rebuild if the model changed.");
-            }
-
-            var asset = project.Asset;
-            if (!File.Exists(asset.Path))
-            {
-                return Error("missing_viewer", "The LikeC4 viewer bundle is missing.",
-                    "The generated manifest points to a viewer file that is unavailable.",
-                    "Rebuild the consuming project or publish its full LikeC4 output.");
-            }
-
-            _publishedAssets[(manifestPath, asset.Id)] = asset;
-            var payload = JsonSerializer.Serialize(
-                new ViewerPayload(ViewerPayloadSchemaVersion, projectName, viewId), ManifestJson);
-            return new AppSurfaceDocsMarkdownFenceRenderResult(
-                new AppSurfaceDocsMarkdownFenceViewer { Payload = payload, AssetId = asset.Id },
-                []);
+            var cache = _manifests.GetOrAdd(context.Instance.Name, static _ => new ManifestCache());
+            return cache.Render(manifestPath, projectName, viewId);
         }
         catch (IncompatibleManifestException exception)
         {
@@ -88,42 +58,63 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
         }
     }
 
-    public async ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?> GetAssetAsync(
+    public ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?> GetAssetAsync(
         AppSurfaceDocsMarkdownFenceInstanceContext instance,
         string assetId,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var manifestPath = ResolveManifestPath(instance);
-        if (!_publishedAssets.TryGetValue((manifestPath, assetId), out var asset))
+        if (!_manifests.TryGetValue(instance.Name, out var cache))
         {
-            return null;
+            return default;
         }
 
-        FileStream? stream = null;
+        string manifestPath;
         try
         {
-            stream = File.OpenRead(asset.Path);
-            var digest = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancellationToken));
-            if (!string.Equals(digest, asset.Sha256, StringComparison.OrdinalIgnoreCase))
+            manifestPath = ResolveManifestPath(instance);
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException
+            or NotSupportedException or OptionsValidationException)
+        {
+            // A reload can invalidate the configured path. Never fall back to the last valid manifest.
+            return default;
+        }
+
+        return cache.FindIssuedAsset(manifestPath, assetId)?.OpenAsync(cancellationToken) ?? default;
+    }
+
+    private sealed record ViewerAsset(string Id, string Path, string Sha256)
+    {
+        /// <summary>Revalidates the bytes from the original manifest before returning a fresh stream.</summary>
+        internal async ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?> OpenAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            FileStream? stream = null;
+            try
+            {
+                stream = File.OpenRead(Path);
+                var digest = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancellationToken));
+                if (!string.Equals(digest, Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+
+                stream.Position = 0;
+                var content = new AppSurfaceDocsMarkdownFenceAssetContent(stream, "text/javascript");
+                stream = null;
+                return content;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 return null;
             }
-
-            stream.Position = 0;
-            var content = new AppSurfaceDocsMarkdownFenceAssetContent(stream, "text/javascript");
-            stream = null;
-            return content;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-        finally
-        {
-            if (stream is not null)
+            finally
             {
-                await stream.DisposeAsync();
+                if (stream is not null)
+                {
+                    await stream.DisposeAsync();
+                }
             }
         }
     }
@@ -222,34 +213,90 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
         return new ViewerSnapshot(projects);
     }
 
-    private sealed class ManifestCache(string path)
+    private sealed class ManifestCache
     {
         private readonly object _gate = new();
+        private string? _path;
         private ViewerSnapshot? _snapshot;
         private byte[]? _bytes;
+        private Dictionary<string, ViewerAsset>? _current;
+        private Dictionary<string, ViewerAsset>? _previous;
 
-        /// <summary>
-        /// Reads the current bounded manifest and reuses the parsed snapshot when its bytes are unchanged.
-        /// </summary>
-        /// <remarks>
-        /// Reading through one file handle keeps an atomic replacement from mixing generations. File
-        /// timestamps and lengths can match across replacements, so the bytes identify the snapshot.
-        /// Failed reads or parsing leave the previous cached snapshot intact for a later retry.
-        /// </remarks>
-        internal ViewerSnapshot Read()
+        /// <summary>Looks up an issued viewer in the two most recent successful manifest generations.</summary>
+        internal ViewerAsset? FindIssuedAsset(string path, string id)
         {
             lock (_gate)
             {
-                var bytes = ReadManifestBytes(path);
-                if (_snapshot is null || _bytes is null || !bytes.AsSpan().SequenceEqual(_bytes))
+                return path == _path ? _current?.GetValueOrDefault(id) ?? _previous?.GetValueOrDefault(id) : null;
+            }
+        }
+
+        /// <summary>Validates and issues a viewer under the same lock as manifest replacement.</summary>
+        internal AppSurfaceDocsMarkdownFenceRenderResult Render(string path, string projectName, string viewId)
+        {
+            lock (_gate)
+            {
+                var snapshot = Read(path);
+                if (!snapshot.Projects.TryGetValue(projectName, out var project))
                 {
-                    var snapshot = ReadManifest(path, bytes);
-                    _snapshot = snapshot;
-                    _bytes = bytes;
+                    return Error("unknown_project",
+                        $"The LikeC4 project '{projectName}' is unavailable.",
+                        "The generated manifest for this Docs instance has no project with that name.",
+                        "Check the configured AppSurfaceDocsLikeC4Project name, then rebuild the consuming project.");
                 }
 
-                return _snapshot;
+                if (!project.ViewIds.Contains(viewId))
+                {
+                    return Error("unknown_view",
+                        $"The LikeC4 view '{viewId}' is unavailable in project '{projectName}'.",
+                        "The built LikeC4 model does not declare that view ID.",
+                        "Use a view ID from the model, then rebuild if the model changed.");
+                }
+
+                var asset = project.Asset;
+                if (!File.Exists(asset.Path))
+                {
+                    return Error("missing_viewer", "The LikeC4 viewer bundle is missing.",
+                        "The generated manifest points to a viewer file that is unavailable.",
+                        "Rebuild the consuming project or publish its full LikeC4 output.");
+                }
+
+                // Only successful renders rotate the direct provider lookup. Published pages keep their
+                // own reader because a render can be discarded before it becomes a publication.
+                if (!ReferenceEquals(_current, snapshot.Issued))
+                {
+                    _previous = _current;
+                    _current = snapshot.Issued;
+                }
+
+                _current[asset.Id] = asset;
+                var payload = JsonSerializer.Serialize(
+                    new ViewerPayload(ViewerPayloadSchemaVersion, projectName, viewId), ManifestJson);
+                return new AppSurfaceDocsMarkdownFenceRenderResult(
+                    new AppSurfaceDocsMarkdownFenceViewer { Payload = payload, AssetId = asset.Id, OpenAssetAsync = asset.OpenAsync },
+                    []);
             }
+        }
+
+        // A single handle and byte comparison distinguish atomic replacements even when timestamps
+        // and lengths match. Failed reads or parsing leave the previous cached snapshot intact.
+        private ViewerSnapshot Read(string path)
+        {
+            var bytes = ReadManifestBytes(path);
+            if (_snapshot is null || path != _path || !bytes.AsSpan().SequenceEqual(_bytes))
+            {
+                var snapshot = ReadManifest(path, bytes);
+                if (path != _path)
+                {
+                    _current = _previous = null;
+                    _path = path;
+                }
+
+                _snapshot = snapshot;
+                _bytes = bytes;
+            }
+
+            return _snapshot;
         }
     }
 
@@ -263,8 +310,12 @@ internal sealed class LikeC4MarkdownFenceProvider(IOptionsMonitor<AppSurfaceDocs
     private sealed record GeneratedProject(string? Name, string? AssetId, GeneratedView?[]? Views);
     private sealed record GeneratedView(string? Id, string? Type, string? Variant);
 
-    private sealed record ViewerAsset(string Id, string Path, string Sha256);
     private sealed record ViewerProject(ViewerAsset Asset, IReadOnlySet<string> ViewIds);
-    private sealed record ViewerSnapshot(IReadOnlyDictionary<string, ViewerProject> Projects);
+    private sealed record ViewerSnapshot(IReadOnlyDictionary<string, ViewerProject> Projects)
+    {
+        /// <summary>Gets only the viewers issued by successful renders of this manifest.</summary>
+        internal Dictionary<string, ViewerAsset> Issued { get; } = new(StringComparer.Ordinal);
+    }
+
     private sealed record ViewerPayload(int SchemaVersion, string ProjectName, string ViewId);
 }

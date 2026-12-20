@@ -84,26 +84,13 @@ public class MarkdownHarvester : IDocHarvester, IDocHarvesterDiagnosticProvider
     /// <param name="loggerFactory">Logger factory used to create the TextMate grammar-load and highlighting fallback logger.</param>
     /// <param name="options">AppSurface Docs options that provide Markdown resource limits.</param>
     /// <param name="pathPolicy">Shared harvest path policy used to decide which Markdown candidates publish.</param>
-    internal MarkdownHarvester(
-        ILogger<MarkdownHarvester> logger,
-        ILoggerFactory loggerFactory,
-        AppSurfaceDocsOptions options,
-        AppSurfaceDocsHarvestPathPolicy pathPolicy)
-        : this(
-            logger,
-            File.ReadAllTextAsync,
-            CreateDefaultHighlighter(loggerFactory),
-            options,
-            pathPolicy)
-    {
-    }
-
+    /// <param name="markdownFenceProviders">Providers enabled for this instance. Omit to leave provider fences as ordinary Markdown.</param>
     internal MarkdownHarvester(
         ILogger<MarkdownHarvester> logger,
         ILoggerFactory loggerFactory,
         AppSurfaceDocsOptions options,
         AppSurfaceDocsHarvestPathPolicy pathPolicy,
-        AppSurfaceDocsMarkdownFenceProviderSet markdownFenceProviders)
+        AppSurfaceDocsMarkdownFenceProviderSet? markdownFenceProviders = null)
         : this(
             logger,
             File.ReadAllTextAsync,

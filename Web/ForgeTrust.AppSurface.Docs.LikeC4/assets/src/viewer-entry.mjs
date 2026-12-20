@@ -1,7 +1,9 @@
-import React, { useState } from 'react'
+import React, { useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { LayoutGroup, MotionConfig } from 'motion/react'
 import plexSansBytes from '@fontsource-variable/ibm-plex-sans/files/ibm-plex-sans-latin-wght-normal.woff2'
+import { ArchiveStyle } from '@appsurface/likec4/archive-style.mjs'
+import viewerCss from '@appsurface/likec4/viewer.css' with { type: 'text' }
 
 /* likec4-model-imports */
 
@@ -19,6 +21,25 @@ if (!globalThis[mountRegistryKey]) {
   Object.defineProperty(globalThis, mountRegistryKey, { value: mountRegistry })
 }
 const { mountedRoots, unavailableRoots } = mountRegistry
+const viewerStyle = React.createElement(ArchiveStyle, null, viewerCss)
+const prefersDark = window.matchMedia('(prefers-color-scheme: dark)')
+
+// Docs uses "light dark" for System. LikeC4 otherwise picks the first listed scheme.
+function docsColorScheme() {
+  const scheme = getComputedStyle(document.documentElement).colorScheme
+  if (scheme === 'dark' || scheme === 'light') return scheme
+  return prefersDark.matches ? 'dark' : 'light'
+}
+
+function subscribeToTheme(update) {
+  const observer = new MutationObserver(update)
+  observer.observe(document.documentElement, { attributeFilter: ['data-as-theme-mode', 'data-docs-theme-preset', 'style'] })
+  prefersDark.addEventListener('change', update)
+  return () => {
+    observer.disconnect()
+    prefersDark.removeEventListener('change', update)
+  }
+}
 
 const fontFace = new FontFace(
   'IBM Plex Sans Variable',
@@ -47,16 +68,16 @@ function mount(root) {
     return
   }
 
-  const Model = models.get(payload.projectName)
-  if (!Model || payload.schemaVersion !== 1 || typeof payload.viewId !== 'string') {
+  const Model = models.get(payload?.projectName)
+  if (payload?.schemaVersion !== 1 || !Model?.views.has(payload.viewId)) {
     showUnavailable(root)
     return
   }
 
   const viewer = document.createElement('div')
-  viewer.style.width = '100%'
-  viewer.style.height = 'min(72vh, 52rem)'
-  viewer.style.minHeight = '30rem'
+  // Keep all viewer layers, including popovers, below the sticky Docs outline.
+  viewer.style.isolation = 'isolate'
+  viewer.style.containerType = 'inline-size'
   root.replaceChildren(viewer)
 
   const reactRoot = createRoot(viewer)
@@ -121,6 +142,7 @@ function observeStartControl(viewer) {
 function LikeC4Mount({ navigationState, layoutGroupId }) {
   const { Model, payload } = navigationState
   const [viewId, setViewId] = useState(payload.viewId)
+  const colorScheme = useSyncExternalStore(subscribeToTheme, docsColorScheme)
   const viewInfo = Model.views.get(viewId)
   const viewType = viewInfo?.type
   const viewVariant = viewInfo?.variant
@@ -133,6 +155,7 @@ function LikeC4Mount({ navigationState, layoutGroupId }) {
 
   const likeC4 = React.createElement(Model.ReactLikeC4, {
     viewId,
+    colorScheme,
     onNavigateTo,
     dynamicViewVariant: viewType === 'dynamic' ? viewVariant : undefined,
     enableDynamicViewWalkthrough: viewType === 'dynamic',
@@ -144,8 +167,10 @@ function LikeC4Mount({ navigationState, layoutGroupId }) {
     showNavigationButtons: true,
     injectFontCss: false,
     fitView: true,
-    style: { width: '100%', height: '100%' },
-  })
+    // The toolbar occupies its own row, so fit only needs a gutter around the model.
+    fitViewPadding: '20px',
+    style: { width: '100%', height: 'clamp(22rem, min(72svh, 95cqw + 4rem), 52rem)' },
+  }, viewerStyle)
 
   return React.createElement(MotionConfig, { reducedMotion: 'user' },
     React.createElement(LayoutGroup, { id: layoutGroupId }, likeC4),

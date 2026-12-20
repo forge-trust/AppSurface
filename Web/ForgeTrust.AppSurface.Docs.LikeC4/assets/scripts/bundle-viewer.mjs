@@ -49,6 +49,8 @@ export async function bundleViewer({ assetsDirectory, toolchainDirectory, stagin
     minify: true,
     legalComments: 'inline',
     metafile: true,
+    // The generated entry lives alongside the models in staging, outside the module's source folder.
+    alias: { '@appsurface/likec4': path.join(assetsDirectory, 'src') },
     nodePaths: [nodeModulesDirectory],
     define: {
       'import.meta.env.DEV': 'false',

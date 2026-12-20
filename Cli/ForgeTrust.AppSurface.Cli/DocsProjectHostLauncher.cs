@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Docs;
@@ -12,11 +11,13 @@ internal interface IAppSurfaceDocsProjectHostLauncher
     /// <summary>Gets the logger for secondary startup cleanup failures, when available.</summary>
     ILogger? Logger => null;
 
+    /// <summary>Gets the clock used for the startup deadline.</summary>
+    TimeProvider StartupTimeProvider => TimeProvider.System;
+
     /// <summary>Starts a consuming project for the requested private Docs handoff.</summary>
     /// <remarks>
-    /// Implementations require a preview or export handoff mode and return only after the consuming process has
-    /// published its loopback listening address. The caller validates the required handoff path, run identity, and
-    /// process exit state before proceeding.
+    /// Returns after process startup. The caller must wait for the private receipt and validate its
+    /// bound origin, run identity and process exit state before proceeding.
     /// </remarks>
     /// <param name="request">The project, environment, and required handoff mode for this launch.</param>
     /// <param name="cancellationToken">Cancellation observed while publishing and starting the project.</param>
@@ -33,9 +34,6 @@ internal interface IAppSurfaceDocsProjectHostLauncher
 /// </remarks>
 internal interface IAppSurfaceDocsProjectHostProcess : IAsyncDisposable
 {
-    /// <summary>Gets the loopback base URL reported by the started application.</summary>
-    string BaseUrl { get; }
-
     /// <summary>Gets the private handoff file path created for this launch.</summary>
     string HandoffPath { get; }
 
@@ -66,7 +64,11 @@ internal interface IAppSurfaceDocsProjectHostProcess : IAsyncDisposable
 internal sealed record AppSurfaceDocsProjectHandoffRequest(
     AppSurfaceDocsHostArgs HostArgs,
     string EnvironmentName,
-    string HandoffMode);
+    string HandoffMode)
+{
+    /// <summary>Gets the Docs instance expected in both the launch environment and the private receipt.</summary>
+    internal string InstanceName => HostArgs.ProjectLaunch?.InstanceName ?? "default";
+}
 
 /// <summary>
 /// Holds a consuming project and its validated Docs handoff for the lifetime of a preview or export operation.
@@ -91,7 +93,7 @@ internal sealed class AppSurfaceDocsProjectHostSession : IAsyncDisposable
         Handoff = handoff ?? throw new ArgumentNullException(nameof(handoff));
     }
 
-    /// <summary>Gets the child process and its base URL and exit-wait operation.</summary>
+    /// <summary>Gets the child process and its exit-wait operation.</summary>
     internal IAppSurfaceDocsProjectHostProcess Process { get; }
 
     /// <summary>Gets the validated Docs root and any export data supplied by this launch.</summary>
@@ -130,12 +132,14 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
         var projectLaunch = request.HostArgs.ProjectLaunch;
         ArgumentNullException.ThrowIfNull(projectLaunch);
         var budget = request.HostArgs.StartupTimeout;
-        var startupClock = Stopwatch.StartNew();
-        using var startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (budget is { } duration)
-        {
-            startupCancellation.CancelAfter(duration);
-        }
+        var timeProvider = launcher.StartupTimeProvider;
+        var startupTimestamp = timeProvider.GetTimestamp();
+        using var startupDeadline = budget is { } duration
+            ? new CancellationTokenSource(duration, timeProvider)
+            : null;
+        using var startupCancellation = startupDeadline is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, startupDeadline.Token);
 
         IAppSurfaceDocsProjectHostProcess? process = null;
         try
@@ -145,12 +149,12 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
             var handoff = await AppSurfaceDocsProjectHandoffReader.ReadAsync(
                 process,
                 request.HandoffMode,
-                projectLaunch.InstanceName,
+                request.InstanceName,
                 request.HostArgs.StrictHarvest,
                 startupCancellation.Token);
 
             startupCancellation.Token.ThrowIfCancellationRequested();
-            if (budget is { } deadline && startupClock.Elapsed >= deadline)
+            if (budget is { } deadline && timeProvider.GetElapsedTime(startupTimestamp) >= deadline)
             {
                 throw CreateStartupTimeoutException(deadline, awaitingHandoff: true);
             }
@@ -170,16 +174,10 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
                 }
                 catch (Exception cleanupException)
                 {
-                    try
-                    {
+                    TryLogCleanupWarning(() =>
                         launcher.Logger?.LogWarning(
                             cleanupException,
-                            "Could not dispose the Docs project host after startup failed.");
-                    }
-                    catch (Exception)
-                    {
-                        // Logging must not replace the original startup failure either.
-                    }
+                            "Could not dispose the Docs project host after startup failed."));
                 }
             }
 
@@ -189,6 +187,20 @@ internal static class AppSurfaceDocsProjectHostLauncherExtensions
             }
 
             throw;
+        }
+    }
+
+    /// <summary>Logs a secondary cleanup failure without replacing the original failure.</summary>
+    /// <param name="logWarning">The warning operation to attempt.</param>
+    internal static void TryLogCleanupWarning(Action logWarning)
+    {
+        try
+        {
+            logWarning();
+        }
+        catch (Exception)
+        {
+            // Cleanup logging must preserve the original failure.
         }
     }
 
@@ -227,6 +239,7 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
+    /// <inheritdoc />
     public async Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
         AppSurfaceDocsProjectHandoffRequest request,
         CancellationToken cancellationToken)
@@ -259,8 +272,7 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         {
             var runId = Guid.NewGuid().ToString("N");
             var handoffPath = PathUtils.PathUnder(runDirectory, "handoff.json");
-            var isDefaultInstance = projectLaunch.InstanceName is null
-                                    || string.Equals(projectLaunch.InstanceName, "default", StringComparison.OrdinalIgnoreCase);
+            var isDefaultInstance = string.Equals(request.InstanceName, "default", StringComparison.OrdinalIgnoreCase);
             var processArgs = new ExportSourceRequest(
                 ExportSourceKind.Project,
                 projectLaunch.ProjectPath,
@@ -269,17 +281,10 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
                 NoBuild: false)
             {
                 PrivateRunDirectory = runDirectory,
-                UsePrivateHandoffReadiness = true,
-                EnvironmentOverrides = BuildEnvironmentOverrides(
-                    request.EnvironmentName,
-                    request.HandoffMode,
-                    handoffPath,
-                    runId,
-                    projectLaunch.InstanceName,
-                    args.StrictHarvest)
+                EnvironmentOverrides = BuildEnvironmentOverrides(request, handoffPath, runId)
             };
 
-            var source = await _sourceResolver.ResolveAsync(processArgs, cancellationToken);
+            var source = await _sourceResolver.StartForPrivateHandoffAsync(processArgs, cancellationToken);
             return new AppSurfaceDocsProjectHostProcess(source, runDirectory, handoffPath, runId, _logger);
         }
         catch
@@ -328,23 +333,26 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         return result;
     }
 
+    /// <summary>Builds the environment for the consuming project's private Docs handoff.</summary>
+    /// <param name="request">The selected host, environment, and handoff mode.</param>
+    /// <param name="handoffPath">The private receipt path for this launch.</param>
+    /// <param name="runId">The identity the receipt must report.</param>
+    /// <returns>Environment overrides for the consuming process.</returns>
     private static IReadOnlyDictionary<string, string> BuildEnvironmentOverrides(
-        string environmentName,
-        string handoffMode,
+        AppSurfaceDocsProjectHandoffRequest request,
         string handoffPath,
-        string runId,
-        string? instanceName,
-        bool strictHarvest)
+        string runId)
     {
         var overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            [AspNetCoreEnvironment] = environmentName,
-            [DotNetEnvironment] = environmentName,
-            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.ModeConfigurationKey)] = handoffMode,
+            [AspNetCoreEnvironment] = request.EnvironmentName,
+            [DotNetEnvironment] = request.EnvironmentName,
+            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.ModeConfigurationKey)] = request.HandoffMode,
             [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.PathConfigurationKey)] = handoffPath,
             [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.RunIdConfigurationKey)] = runId,
-            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.InstanceConfigurationKey)] = instanceName ?? "default",
-            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.StrictConfigurationKey)] = strictHarvest.ToString(CultureInfo.InvariantCulture)
+            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.InstanceConfigurationKey)] = request.InstanceName,
+            [ToEnvironmentVariableName(AppSurfaceDocsProjectHandoffService.StrictConfigurationKey)] =
+                request.HostArgs.StrictHarvest.ToString(CultureInfo.InvariantCulture)
         };
 
         return overrides;
@@ -354,6 +362,9 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
     private static string ToEnvironmentVariableName(string configurationKey) =>
         configurationKey.Replace(":", "__", StringComparison.Ordinal);
 
+    /// <summary>Removes a private run directory, logging cleanup failures when possible.</summary>
+    /// <param name="path">The private directory created for this launch.</param>
+    /// <param name="logger">The logger for secondary cleanup failures.</param>
     internal static void TryDeleteRunDirectory(string path, ILogger logger)
     {
         try
@@ -365,21 +376,22 @@ internal sealed class AppSurfaceDocsProjectHostLauncher : IAppSurfaceDocsProject
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            logger.LogWarning(exception, "Could not remove private Docs project run directory {RunDirectory}.", path);
+            AppSurfaceDocsProjectHostLauncherExtensions.TryLogCleanupWarning(() =>
+                logger.LogWarning(exception, "Could not remove private Docs project run directory {RunDirectory}.", path));
         }
     }
 }
 
 internal sealed class AppSurfaceDocsProjectHostProcess : IAppSurfaceDocsProjectHostProcess
 {
-    private readonly ResolvedExportSource _source;
+    private readonly ITargetAppProcess _source;
     private readonly string _runDirectory;
     private readonly string _handoffPath;
     private readonly string _runId;
     private readonly ILogger _logger;
 
     internal AppSurfaceDocsProjectHostProcess(
-        ResolvedExportSource source,
+        ITargetAppProcess source,
         string runDirectory,
         string handoffPath,
         string runId,
@@ -392,15 +404,14 @@ internal sealed class AppSurfaceDocsProjectHostProcess : IAppSurfaceDocsProjectH
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
-    public string BaseUrl => _source.BaseUrl;
-
     public string HandoffPath => _handoffPath;
 
     public string RunId => _runId;
 
     public bool HasExited => _source.HasExited;
 
-    public Task WaitForExitAsync(CancellationToken cancellationToken) => _source.WaitForExitAsync(cancellationToken);
+    public Task WaitForExitAsync(CancellationToken cancellationToken) =>
+        ResolvedExportSource.WaitForExitAsync(_source, cancellationToken);
 
     public async ValueTask DisposeAsync()
     {

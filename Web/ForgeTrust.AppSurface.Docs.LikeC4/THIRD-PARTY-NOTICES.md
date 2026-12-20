@@ -7,7 +7,7 @@ npm restores the versions and integrity hashes recorded in
 
 | Direct npm dependency | Version | License |
 | --- | --- | --- |
-| [LikeC4](https://github.com/likec4/likec4) | 1.61.1 | MIT |
+| [LikeC4](https://github.com/likec4/likec4) | 1.62.0 | MIT |
 | [React](https://github.com/facebook/react) | 19.3.1 | MIT |
 | [React DOM](https://github.com/facebook/react) | 19.3.1 | MIT |
 | [IBM Plex Sans via Fontsource](https://github.com/fontsource/fontsource) | 5.3.1 | SIL Open Font License 1.1 |

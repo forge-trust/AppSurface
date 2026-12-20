@@ -22,7 +22,7 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
             InstanceName = " architecture ",
             TargetFramework = framework
         };
-        var urls = $"http://{host}:1234;https://{host}:2345";
+        var urls = $"http://{host}:1234";
         var args = command.BuildHostArgs(urls, null, false, defaultEnvironmentName: "Production");
 
         var launch = Assert.IsType<AppSurfaceDocsProjectLaunch>(args.ProjectLaunch);
@@ -43,12 +43,58 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
     [InlineData("http://127.0.0.1:1234/?query=value")]
     [InlineData("http://127.0.0.1:1234/#fragment")]
     [InlineData("http://127.0.0.1:1234/path")]
+    [InlineData("http://127.0.0.1:1234;https://localhost:2345")]
     public void RejectsUrlsThatAreNotPlainLoopbackOrigins(string urls)
     {
         var command = CreateProjectCommand();
         var error = Assert.Throws<CommandException>(() => command.BuildHostArgs(urls, null, false, "Production"));
 
-        Assert.Contains("loopback HTTP or HTTPS origins", error.Message, StringComparison.Ordinal);
+        Assert.Contains("exactly one absolute loopback HTTP or HTTPS origin", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RejectsEphemeralPortOnLocalhostForProjectPreview()
+    {
+        var command = CreateProjectCommand();
+
+        var error = Assert.Throws<CommandException>(
+            () => command.BuildHostArgs("http://localhost:0", null, false, "Production"));
+
+        Assert.Contains("Use http://127.0.0.1:0", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AcceptsEphemeralPortOnLoopbackIpForProjectPreview()
+    {
+        var command = CreateProjectCommand();
+
+        var args = command.BuildHostArgs("http://127.0.0.1:0", null, false, "Production");
+
+        Assert.Contains("http://127.0.0.1:0", args.Args);
+    }
+
+    [Fact]
+    public void ForwardsOnlyTheSingleTrimmedProjectPreviewBinding()
+    {
+        var command = CreateProjectCommand();
+        const string urls = " ; http://127.0.0.1:1234 ; ; ";
+
+        var args = command.BuildHostArgs(urls, null, false, "Production");
+
+        Assert.Contains("http://127.0.0.1:1234", args.Args);
+        Assert.DoesNotContain(urls, args.Args);
+    }
+
+    [Fact]
+    public void PreservesMultipleUrlBindingsForRepositoryPreview()
+    {
+        var command = new StrictRepositoryCommand { RepositoryRoot = _root.FullName };
+        const string urls = "http://127.0.0.1:1234;https://localhost:2345";
+
+        var args = command.BuildHostArgs(urls, null, false, "Production");
+
+        Assert.Null(args.ProjectLaunch);
+        Assert.Contains(urls, args.Args);
     }
 
     [Theory]
@@ -79,10 +125,13 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
     [Theory]
     [InlineData("framework-without-project", "--framework and --instance require --project")]
     [InlineData("instance-without-project", "--framework and --instance require --project")]
+    [InlineData("blank-project", "--project value cannot be blank")]
     [InlineData("wrong-extension", ".csproj file")]
     [InlineData("missing-file", "does not exist")]
     [InlineData("blank-framework", "--framework value cannot be blank")]
     [InlineData("blank-instance", "--instance value cannot be blank")]
+    [InlineData("blank-framework-without-project", "--framework value cannot be blank")]
+    [InlineData("blank-instance-without-project", "--instance value cannot be blank")]
     public void DiagnosesInvalidProjectSelection(string scenario, string message)
     {
         var command = CreateProjectCommand();
@@ -96,6 +145,9 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
                 command.ProjectPath = null;
                 command.InstanceName = "docs";
                 break;
+            case "blank-project":
+                command.ProjectPath = "  ";
+                break;
             case "wrong-extension":
                 command.ProjectPath = TestPathUtils.PathUnder(_root.FullName, "Consumer.fsproj");
                 break;
@@ -108,11 +160,50 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
             case "blank-instance":
                 command.InstanceName = " ";
                 break;
+            case "blank-framework-without-project":
+                command.ProjectPath = null;
+                command.TargetFramework = " ";
+                break;
+            case "blank-instance-without-project":
+                command.ProjectPath = null;
+                command.InstanceName = " ";
+                break;
         }
 
         var error = Assert.Throws<CommandException>(() => command.BuildHostArgs("Production"));
 
         Assert.Contains(message, error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("repo")]
+    [InlineData("route-root")]
+    [InlineData("docs-root")]
+    [InlineData("public-origin")]
+    public void RejectsDefaultSectionOverridesForNamedInstances(string option)
+    {
+        var command = CreateProjectCommand();
+        command.InstanceName = "public-docs";
+        switch (option)
+        {
+            case "repo":
+                command.RepositoryRoot = _root.FullName;
+                break;
+            case "route-root":
+                command.RouteRootPath = "/reference";
+                break;
+            case "docs-root":
+                command.DocsRootPath = "/reference/current";
+                break;
+            case "public-origin":
+                command.PublicOrigin = "https://docs.example.com";
+                break;
+        }
+
+        var error = Assert.Throws<CommandException>(() => command.BuildHostArgs("Production"));
+
+        Assert.Contains("cannot be combined with --instance", error.Message, StringComparison.Ordinal);
+        Assert.Contains("configuration section", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -162,6 +253,16 @@ public sealed class DocsProjectCommandArgumentsTests : IDisposable
             AppSurfaceDocsPreviewUrlResolver.ResolveDocsUrl("http://127.0.0.1:5017", path));
 
         Assert.Equal("docsRootPath", error.ParamName);
+    }
+
+    [Fact]
+    public void PreviewKeepsRootedDocsPathWhenItContainsAColon()
+    {
+        var docsUrl = AppSurfaceDocsPreviewUrlResolver.ResolveDocsUrl(
+            "http://127.0.0.1:5017",
+            "/docs:next");
+
+        Assert.Equal("http://127.0.0.1:5017/docs:next", docsUrl.AbsoluteUri);
     }
 
     private StrictRepositoryCommand CreateProjectCommand()

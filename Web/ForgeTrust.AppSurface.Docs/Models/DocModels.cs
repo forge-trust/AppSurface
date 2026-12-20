@@ -1074,11 +1074,11 @@ public static class DocHarvestDiagnosticCodes
     internal const string MarkdownFencePrefix = "appsurfacedocs.markdown_fence.";
 
     /// <summary>Determines whether a Markdown fence diagnostic blocks strict harvest or export.</summary>
-    /// <param name="code">The stable diagnostic code from the harvest or handoff.</param>
-    /// <param name="severity">The validated severity. Parse serialized severities at the handoff boundary.</param>
+    /// <param name="diagnostic">The harvest diagnostic or a validated diagnostic from the project handoff.</param>
     /// <returns>Whether the diagnostic belongs to the fence family and has error severity or higher.</returns>
-    internal static bool IsBlockingMarkdownFence(string code, DocHarvestDiagnosticSeverity severity) =>
-        code.StartsWith(MarkdownFencePrefix, StringComparison.Ordinal) && severity >= DocHarvestDiagnosticSeverity.Error;
+    internal static bool IsBlockingMarkdownFence(DocHarvestDiagnostic diagnostic) =>
+        diagnostic.Code.StartsWith(MarkdownFencePrefix, StringComparison.Ordinal)
+        && diagnostic.Severity >= DocHarvestDiagnosticSeverity.Error;
 
     /// <summary>
     /// A harvester exceeded AppSurface Docs' per-harvester timeout budget.

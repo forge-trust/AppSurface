@@ -516,11 +516,21 @@ fences.
 
 Install the [LikeC4 package](../ForgeTrust.AppSurface.Docs.LikeC4/README.md) to embed architecture diagrams and animated sequence views. Markdown remains the source of the surrounding explanation and the diagram caption.
 
-A package can supply its own fence with `IAppSurfaceDocsMarkdownFenceProvider`. Register providers for the default Docs runtime with `AddAppSurfaceDocsMarkdownFenceProvider<TProvider>()`. A named Docs product uses `AddMarkdownFenceProvider<TProvider>()` on its instance handle before endpoint finalization. This allows the same directive to resolve different data per instance. Each directive name has one owner within an instance. Directive names are case-insensitive. The built-in [rich-authoring](#rich-authoring) directives `callout`, `tabs`, and `tab` are reserved. Registering a provider that claims one of these names fails during Docs setup.
+A package can supply its own fence with `IAppSurfaceDocsMarkdownFenceProvider`. Register providers for the default Docs runtime with `AddAppSurfaceDocsMarkdownFenceProvider<TProvider>()`. A named Docs product uses `AddMarkdownFenceProvider<TProvider>()` on its instance handle before endpoint finalization and also needs the provider implementation registered in the host service collection. Service registration makes the implementation resolvable, while the instance call opts that provider into only the selected Docs product.
+
+```csharp
+services.AddSingleton<ArchitectureFenceProvider>();
+var architectureDocs = services.AddAppSurfaceDocs("architecture", configuration.GetSection("ArchitectureDocs"));
+architectureDocs.AddMarkdownFenceProvider<ArchitectureFenceProvider>();
+```
+
+This allows the same directive to resolve different data per instance. Each directive name has one owner within an instance. Directive names are case-insensitive. The built-in [rich-authoring](#rich-authoring) directives `callout`, `tabs`, and `tab` are reserved. Registering a provider that claims one of these names fails during Docs setup.
 
 A provider validates the opening line's operands and returns an optional [`AppSurfaceDocsMarkdownFenceViewer`](AppSurfaceDocsMarkdownFences.cs) and any source diagnostics. The viewer requires an opaque `Payload` of at most 1,048,576 characters and an `AssetId` of 1–128 ASCII letters, digits, hyphens, or underscores. Docs validates these values, parses and sanitizes the caption, renders the trusted mount, and serves the module through the selected instance's asset route. Keep provider render calls stateless and resolve assets using the supplied server-side instance context. A null viewer leaves the caption visible. Supply a source diagnostic when the fence or its generated assets require a correction.
 
-Return a JavaScript module from [`GetAssetAsync`](AppSurfaceDocsMarkdownFences.cs) with `text/javascript`, `application/javascript`, `text/ecmascript`, or `application/ecmascript`. Docs preserves the supplied media type in the live response and export receipt. An unsupported media type makes the asset unavailable in live Docs and blocks project-backed export.
+Return a JavaScript module from [`GetAssetAsync`](AppSurfaceDocsMarkdownFences.cs) with `text/javascript`, `application/javascript`, `text/ecmascript`, or `application/ecmascript`. Docs preserves the supplied media type in the live response and export receipt. An unsupported media type makes the asset unavailable in live Docs and blocks project-backed export. Live Docs accepts exact module references from the current and immediately preceding published snapshot of the same instance. This gives browsers one refresh to fetch a module after receiving its page. The route still enforces authorization and asks the provider to verify the file. Project-backed exports accept only the pinned snapshot's references.
+
+For modules that change across rebuilds, a viewer can set `OpenAssetAsync` to a server-side reader for the exact bytes referenced by that render. Docs retains the reader only with the published reference and calls it after authorizing the route. Return a fresh stream on every call. If the original file is missing or has changed, return null. Docs uses `GetAssetAsync` when the viewer omits the reader.
 
 Match mounts and module scripts using the provider and asset data attributes defined by `AppSurfaceDocsMarkdownFenceProtocol`. A module needs its declared dependencies from the same captured generation. Script URLs can move when an exact archive mounts under a prefix. Stable data attributes let the bundled viewer find the right mount after that rewrite. Registering a provider adds no viewer request to pages without a valid fence.
 

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { withFileLock } from './sqlite-file-lock.mjs'
+import { removeAbandonedStaging } from './staging.mjs'
 
 const toolchainMarkerName = '.appsurface-likec4-ready.json'
 
@@ -86,8 +87,9 @@ function compareVersions(left, right) {
 }
 
 function assertSupportedNodeVersion() {
-  if (compareVersions(parseVersion(process.versions.node), [22, 23, 3]) < 0) {
-    fail(`Node.js 22.23.3 or newer is required. Current version is ${process.versions.node}.`)
+  const minimum = '22.24.0'
+  if (compareVersions(parseVersion(process.versions.node), parseVersion(minimum)) < 0) {
+    fail(`Node.js ${minimum} or newer is required. Current version is ${process.versions.node}.`)
   }
 }
 
@@ -197,6 +199,7 @@ export async function acquireToolchain(request, assetsDirectory) {
   }
 
   return withFileLock(path.join(request.cacheRoot, 'locks', `toolchain-${toolchainHash}.sqlite`), async () => {
+    await removeAbandonedStaging(path.join(request.cacheRoot, 'staging'), `toolchain-${toolchainHash}-`)
     if (await isToolchainReady(toolchainDirectory, toolchainHash, directDependencies)) {
       console.log(`Using prewarmed LikeC4 toolchain ${toolchainHash}.`)
       return toolchain
@@ -245,4 +248,9 @@ async function verifyToolchainVersions(toolchainDirectory, directDependencies) {
   return false
 }
 
-export { isToolchainReady, removeIncompleteToolchain, resolveNpmInvocation, verifyToolchainVersions }
+export {
+  isToolchainReady,
+  removeIncompleteToolchain,
+  resolveNpmInvocation,
+  verifyToolchainVersions,
+}

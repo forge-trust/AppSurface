@@ -8,6 +8,7 @@ using ForgeTrust.RazorWire.Streams;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.Extensions.Caching.Memory;
@@ -588,6 +589,33 @@ public sealed class AppSurfaceDocsInstancesTests
         Assert.All(
             internalEndpoints,
             endpoint => Assert.Equal("Internal", endpoint.Metadata.GetMetadata<AppSurfaceDocsEndpointMetadata>()?.Name));
+    }
+
+    [Fact]
+    public void NamedInstance_ShouldPairEachExportPageRoleWithItsControllerAction()
+    {
+        using var fixture = BuildApp(("Public", "/docs"));
+        var endpoints = (IEndpointRouteBuilder)fixture.App;
+        fixture.Instances[0].MapEndpoints(endpoints);
+        endpoints.FinalizeAppSurfaceDocsInstances();
+
+        var pages = GetDocsRouteEndpoints(endpoints)
+            .Select(endpoint => (
+                Role: endpoint.Metadata.GetMetadata<AppSurfaceDocsProjectExportEndpoint>()?.Role,
+                Action: endpoint.Metadata.GetMetadata<ControllerActionDescriptor>()?.ActionName,
+                Pattern: endpoint.RoutePattern.RawText?.TrimStart('/')))
+            .Where(page => page.Role is not null && page.Action is not null)
+            .Distinct()
+            .OrderBy(page => page.Action, StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(
+            [
+                (AppSurfaceDocsProjectExportEndpointRole.Details, "Details", "docs/{*path}"),
+                (AppSurfaceDocsProjectExportEndpointRole.Index, "Index", "docs"),
+                (AppSurfaceDocsProjectExportEndpointRole.Section, "Section", "docs/sections/{sectionSlug}")
+            ],
+            pages);
     }
 
     [Fact]

@@ -7,9 +7,10 @@ using ForgeTrust.AppSurface.ReleaseContracts;
 namespace ForgeTrust.AppSurface.Cli;
 
 /// <summary>Validated launch information produced by the consuming Docs host.</summary>
+/// <param name="BaseUrl">The validated HTTP(S) loopback origin reported by the consuming server.</param>
 /// <param name="DocsRootPath">The app-relative root of the selected Docs instance.</param>
 /// <param name="Export">The validated export data, or <see langword="null"/> for preview.</param>
-internal sealed record AppSurfaceDocsProjectHandoff(string DocsRootPath, AppSurfaceDocsProjectExportData? Export);
+internal sealed record AppSurfaceDocsProjectHandoff(string BaseUrl, string DocsRootPath, AppSurfaceDocsProjectExportData? Export);
 
 /// <summary>Export inputs derived from the verified, pinned Docs snapshot.</summary>
 /// <param name="RouteManifest">The canonical routes and aliases checked by the handoff reader.</param>
@@ -133,6 +134,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project handoff version, run identity, selected instance, or Docs root is invalid.");
         }
 
+        var origin = AppSurfaceDocsProjectHandoffDocument.ValidateOrigin(document.Origin);
         var isPreview = string.Equals(expectedMode, AppSurfaceDocsProjectHandoffService.PreviewMode, StringComparison.Ordinal);
         if (isPreview && document.Rejection is not null)
         {
@@ -143,7 +145,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
         }
 
         var export = isPreview ? null : ValidateExportDocument(document, strictHarvest);
-        return new AppSurfaceDocsProjectHandoff(document.DocsRootPath, export);
+        return new AppSurfaceDocsProjectHandoff(origin, document.DocsRootPath, export);
     }
 
     private static AppSurfaceDocsProjectExportData ValidateExportDocument(
@@ -172,23 +174,15 @@ internal static class AppSurfaceDocsProjectHandoffReader
             throw new InvalidOperationException("The project export handoff is missing required pinned snapshot fields.");
         }
 
-        if (document.Diagnostics.Any(diagnostic =>
-                diagnostic is null
-                || !Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
-                || !Enum.IsDefined(severity)))
-        {
-            throw new InvalidOperationException("The project export handoff contains an unknown diagnostic severity.");
-        }
+        var diagnostics = document.Diagnostics.Select(ParseDiagnostic).ToArray();
+        ValidateAssetInventory(document.DocsRootPath, document.Assets);
+        var routeManifest = ValidateSnapshotRecords(document.Routes, document.Concepts, diagnostics);
 
-        if (strictHarvest && document.Diagnostics.Any(diagnostic =>
-                Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
-                && DocHarvestDiagnosticCodes.IsBlockingMarkdownFence(diagnostic.Code, severity)))
+        if (strictHarvest && diagnostics.Any(DocHarvestDiagnosticCodes.IsBlockingMarkdownFence))
         {
             throw new InvalidOperationException("The selected Docs snapshot contains strict Markdown fence diagnostics.");
         }
 
-        ValidateAssetInventory(document.DocsRootPath, document.Assets);
-        var routeManifest = ValidateSnapshotRecords(document.Routes, document.Concepts, document.Diagnostics);
         ValidateDigests();
 
         var conceptPages = document.Concepts.Select(concept => new AppSurfaceDocsConceptExportPage(
@@ -257,28 +251,39 @@ internal static class AppSurfaceDocsProjectHandoffReader
         }
     }
 
+    private static DocHarvestDiagnostic ParseDiagnostic(AppSurfaceDocsProjectHandoffDiagnostic diagnostic)
+    {
+        if (diagnostic is null
+            || !Enum.TryParse<DocHarvestDiagnosticSeverity>(diagnostic.Severity, out var severity)
+            || !Enum.IsDefined(severity))
+        {
+            throw new InvalidOperationException("The project export handoff contains an unknown diagnostic severity.");
+        }
+
+        return new DocHarvestDiagnostic(
+            diagnostic.Code,
+            severity,
+            diagnostic.HarvesterType,
+            diagnostic.Problem,
+            diagnostic.Cause,
+            diagnostic.Fix);
+    }
+
     private static AppSurfaceDocsRouteManifest ValidateSnapshotRecords(
         IReadOnlyList<AppSurfaceDocsProjectHandoffRoute> routes,
         IReadOnlyList<AppSurfaceDocsProjectHandoffConcept> concepts,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics)
+        IReadOnlyList<DocHarvestDiagnostic> diagnostics)
     {
         if (routes.Any(route => route is null
                 || route.RecoveryAliases is null
                 || route.DeclaredAliases is null
-                || route.RecoveryAliases.Any(alias => alias is null
-                    || string.IsNullOrWhiteSpace(alias.RoutePath)
-                    || string.IsNullOrWhiteSpace(alias.LiveUrl)
-                    || string.IsNullOrWhiteSpace(alias.Kind))
-                || route.DeclaredAliases.Any(alias => alias is null
-                    || string.IsNullOrWhiteSpace(alias.RoutePath)
-                    || string.IsNullOrWhiteSpace(alias.LiveUrl)
-                    || string.IsNullOrWhiteSpace(alias.Kind))
+                || route.RecoveryAliases.Any(IsIncompleteAlias)
+                || route.DeclaredAliases.Any(IsIncompleteAlias)
                 || string.IsNullOrWhiteSpace(route.SourcePath)
                 || route.CanonicalRoutePath is null
                 || string.IsNullOrWhiteSpace(route.CanonicalLiveUrl))
             || concepts.Any(concept => concept is null || string.IsNullOrWhiteSpace(concept.Title))
-            || diagnostics.Any(diagnostic => diagnostic is null
-                || string.IsNullOrWhiteSpace(diagnostic.Code)
+            || diagnostics.Any(diagnostic => string.IsNullOrWhiteSpace(diagnostic.Code)
                 || string.IsNullOrWhiteSpace(diagnostic.Problem)
                 || string.IsNullOrWhiteSpace(diagnostic.Cause)
                 || string.IsNullOrWhiteSpace(diagnostic.Fix)))
@@ -301,7 +306,7 @@ internal static class AppSurfaceDocsProjectHandoffReader
 
     private static AppSurfaceDocsRouteManifest CreateRouteManifest(
         IReadOnlyList<AppSurfaceDocsProjectHandoffRoute> routes,
-        IReadOnlyList<AppSurfaceDocsProjectHandoffDiagnostic> diagnostics)
+        IReadOnlyList<DocHarvestDiagnostic> diagnostics)
     {
         var entries = routes.Select(route => new AppSurfaceDocsRouteManifestEntry(
             route.SourcePath,
@@ -310,15 +315,14 @@ internal static class AppSurfaceDocsProjectHandoffReader
             route.RecoveryAliases.Select(CreateAlias).ToArray(),
             route.DeclaredAliases.Select(CreateAlias).ToArray(),
             route.SourcePathIsMarkdown)).ToArray();
-        var harvestDiagnostics = diagnostics.Select(diagnostic => new DocHarvestDiagnostic(
-            diagnostic.Code,
-            Enum.Parse<DocHarvestDiagnosticSeverity>(diagnostic.Severity),
-            diagnostic.HarvesterType,
-            diagnostic.Problem,
-            diagnostic.Cause,
-            diagnostic.Fix)).ToArray();
-        return new AppSurfaceDocsRouteManifest(entries, harvestDiagnostics);
+        return new AppSurfaceDocsRouteManifest(entries, diagnostics);
     }
+
+    private static bool IsIncompleteAlias(AppSurfaceDocsProjectHandoffAlias alias) =>
+        alias is null
+        || string.IsNullOrWhiteSpace(alias.RoutePath)
+        || string.IsNullOrWhiteSpace(alias.LiveUrl)
+        || string.IsNullOrWhiteSpace(alias.Kind);
 
     private static AppSurfaceDocsRouteAlias CreateAlias(AppSurfaceDocsProjectHandoffAlias alias)
     {

@@ -1,3 +1,4 @@
+using FakeItEasy;
 using ForgeTrust.AppSurface.Docs.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
@@ -8,6 +9,68 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 
 public sealed class AppSurfaceDocsProjectEndpointAuthorizationTests
 {
+    [Fact]
+    public async Task MissingRoleFailsClosed()
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+
+        var result = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
+            services,
+            "default",
+            [],
+            CancellationToken.None);
+        Assert.False(result.Eligible);
+        Assert.Contains("role 'Index' could not be identified", result.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UnsupportedRequirementsFailClosed()
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+
+        var result = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
+            services,
+            "default",
+            CreateRoleEndpoints("default", (role, builder) =>
+            {
+                if (role == AppSurfaceDocsProjectExportEndpointRole.Index)
+                {
+                    builder.Metadata.Add(A.Fake<IAuthorizationRequirementData>());
+                }
+            }),
+            CancellationToken.None);
+        Assert.False(result.Eligible);
+        Assert.Contains("authorization requirements", result.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task MissingPolicyServicesFailClosed()
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+
+        var result = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
+            services,
+            "default",
+            CreateRoleEndpoints("default"),
+            CancellationToken.None);
+        Assert.False(result.Eligible);
+        Assert.Contains("could not be evaluated", result.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DefaultEndpointsWithoutHostPolicyAreEligible()
+    {
+        var openServices = new ServiceCollection();
+        openServices.AddAuthorization();
+        using var openServiceProvider = openServices.BuildServiceProvider();
+        var noHostPolicy = await AppSurfaceDocsProjectExportAuthorization.IsAnonymousEligibleAsync(
+            openServiceProvider,
+            "default",
+            CreateRoleEndpoints("default"),
+            CancellationToken.None);
+        Assert.True(noHostPolicy.Eligible);
+    }
+
     [Fact]
     public async Task NamedExplicitAnonymousEndpointsRemainEligibleUnderFallbackPolicy()
     {

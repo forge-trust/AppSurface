@@ -201,10 +201,7 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
         AssetVersioner = assetVersioner ?? throw new ArgumentNullException(nameof(assetVersioner));
         PublishedTreeHandler = publishedTreeHandler;
         MarkdownFenceProviders = markdownFenceProviders
-                                 ?? new AppSurfaceDocsMarkdownFenceProviderSet(
-                                     [],
-                                     new AppSurfaceDocsMarkdownFenceInstanceContext(Name, DocsUrlBuilder.CurrentDocsRootPath, DocsUrlBuilder.RouteRootPath),
-                                     DocsUrlBuilder);
+                                 ?? new AppSurfaceDocsMarkdownFenceProviderSet([], Name, DocsUrlBuilder);
         OwnedHarvestLifetime = ownsHarvestLifetime ? Aggregator.HarvestLifetime : null;
     }
 
@@ -253,7 +250,7 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
 
     internal AppSurfaceDocsMarkdownFenceProviderSet MarkdownFenceProviders { get; }
 
-    /// <summary>Reads a module asset published by the current or pinned snapshot of this Docs instance.</summary>
+    /// <summary>Reads a module asset from the current or preceding live snapshot, or exclusively from the pinned export.</summary>
     /// <param name="providerId">The provider that owns the module.</param>
     /// <param name="assetId">The provider's module identifier.</param>
     /// <param name="cancellationToken">Token for snapshot and asset access.</param>
@@ -272,12 +269,15 @@ public sealed class AppSurfaceDocsRuntime : IDisposable
 
         var expectedPath = DocsUrlBuilder.BuildMarkdownFenceAssetUrl(providerId, assetId);
         var reference = new AppSurfaceDocsMarkdownFencePageAssetReference(providerId, assetId, expectedPath);
-        if (!await Aggregator.IsMarkdownFenceAssetPublishedAsync(reference, cancellationToken).ConfigureAwait(false))
+        var published = await Aggregator.FindPublishedMarkdownFenceAssetAsync(reference, cancellationToken).ConfigureAwait(false);
+        if (published is null)
         {
             return null;
         }
 
-        var asset = await provider.GetAssetAsync(MarkdownFenceProviders.Instance, assetId, cancellationToken).ConfigureAwait(false);
+        var asset = published.OpenAssetAsync is { } open
+            ? await open(cancellationToken).ConfigureAwait(false)
+            : await provider.GetAssetAsync(MarkdownFenceProviders.Instance, assetId, cancellationToken).ConfigureAwait(false);
         if (asset is not null && !DocFenceModule.IsJavaScriptMediaType(asset.ContentType))
         {
             await asset.Content.DisposeAsync().ConfigureAwait(false);
@@ -903,7 +903,7 @@ internal sealed class AppSurfaceDocsInstanceRegistry : IDisposable, IAsyncDispos
         var docsUrlBuilder = new DocsUrlBuilder(options);
         var markdownFenceProviders = new AppSurfaceDocsMarkdownFenceProviderSet(
             declaration.MarkdownFenceProviderTypes.Select(providerType => ResolveMarkdownFenceProvider(services, providerType, name)),
-            new AppSurfaceDocsMarkdownFenceInstanceContext(name, docsUrlBuilder.CurrentDocsRootPath, docsUrlBuilder.RouteRootPath),
+            name,
             docsUrlBuilder);
         var pathPolicy = new AppSurfaceDocsHarvestPathPolicy(
             options,

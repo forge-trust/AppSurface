@@ -49,6 +49,16 @@ fi
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 artifacts_directory="$(cd "$artifacts_directory" && pwd)"
 work_directory="$(mkdir -p "$work_directory" && cd "$work_directory" && pwd)"
+
+if ! existing_work_entry="$(find "$work_directory" -mindepth 1 -maxdepth 1 -print -quit)"; then
+  printf 'Could not inspect the proof work directory before staging: %s\n' "$work_directory" >&2
+  exit 1
+fi
+if [[ -n "$existing_work_entry" ]]; then
+  printf 'The proof work directory must be empty before staging. Use a fresh work directory: %s\n' "$work_directory" >&2
+  exit 1
+fi
+
 report_path="$(mkdir -p "$(dirname "$report_path")" && cd "$(dirname "$report_path")" && pwd)/$(basename "$report_path")"
 
 docs_package="$artifacts_directory/ForgeTrust.AppSurface.Docs.$package_version.nupkg"
@@ -73,16 +83,12 @@ nuget_config_path="$consumer_directory/NuGet.config"
 consumer_project_path="$consumer_directory/Consumer.csproj"
 consumer_lock_path="$consumer_directory/packages.lock.json"
 assets_file_path="$consumer_directory/obj/project.assets.json"
-generated_output_root="$consumer_directory/obj/Release/net10.0/appsurface-docs/likec4"
-published_asset_root="$consumer_directory/bin/Release/net10.0/appsurface-docs/likec4"
+consumer_framework="net10.0"
+generated_output_root="$consumer_directory/obj/Release/$consumer_framework/appsurface-docs/likec4"
+published_asset_root="$consumer_directory/bin/Release/$consumer_framework/appsurface-docs/likec4"
 pilot_model_path="$repository_root/Web/ForgeTrust.RazorWire/Docs/razorwire.c4"
 consumer_extension_path="$repository_root/examples/appsurface-likec4-package-consumer/Architecture/package-consumer.likec4"
 consumer_icon_path="$repository_root/examples/appsurface-likec4-package-consumer/Architecture/icons/razorwire-runtime.svg"
-
-if [[ -e "$consumer_directory" || -e "$tool_directory" || -e "$toolchain_cache_directory" || -e "$static_export_directory" ]]; then
-  printf 'The proof work directory already contains consumer or tool output. Use a fresh work directory: %s\n' "$work_directory" >&2
-  exit 1
-fi
 
 mkdir -p "$consumer_directory" "$nuget_packages_directory" "$nuget_http_cache_directory" "$npm_cache_directory" "$tool_directory"
 cp "$repository_root/examples/appsurface-likec4-package-consumer/Consumer.csproj" "$consumer_directory/Consumer.csproj"
@@ -212,10 +218,11 @@ explicit_generation_receipt="$(verify_proof generated --output-root "$generated_
 
 verify_proof compare --normal-receipt "$normal_generation_receipt" --explicit-receipt "$explicit_generation_receipt"
 
-Configuration=Release npm_config_offline=true npm_config_audit=false npm_config_fund=false \
+# The child-host private handoff proves startup independently of Microsoft log output.
+Logging__LogLevel__Microsoft=Warning Configuration=Release npm_config_offline=true npm_config_audit=false npm_config_fund=false \
   "$tool_directory/appsurface" docs export \
   --project "$consumer_project_path" \
-  --framework net10.0 \
+  --framework "$consumer_framework" \
   --output "$static_export_directory" \
   --mode cdn \
   --route-root "$static_export_prefix" \

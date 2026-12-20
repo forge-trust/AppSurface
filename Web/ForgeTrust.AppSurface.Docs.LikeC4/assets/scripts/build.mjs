@@ -1,30 +1,28 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
-  access,
   mkdir,
   readFile,
-  readdir,
-  readlink,
   realpath,
   rename,
   rm,
-  stat,
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  assertGeneratedRootsOutsideModelInputs,
+  assetsDirectory,
+  computeInputHash,
+  viewerEntryPath,
+} from './build-inputs.mjs'
 import { bundleViewer } from './bundle-viewer.mjs'
 import { withFileLock } from './sqlite-file-lock.mjs'
+import { removeAbandonedStaging } from './staging.mjs'
 import { acquireToolchain } from './toolchain.mjs'
 
-const assetsDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const packageManifestPath = path.join(assetsDirectory, 'package.json')
-const packageLockPath = path.join(assetsDirectory, 'package-lock.json')
-const viewerEntryPath = path.join(assetsDirectory, 'src', 'viewer-entry.mjs')
 const generatedManifestName = 'manifest.json'
 const integrationPackageId = 'ForgeTrust.AppSurface.Docs.LikeC4'
 const manifestSchemaVersion = 1
-const excludedModelDirectories = new Set(['.git', 'bin', 'node_modules', 'obj'])
 const supportedViewTypes = new Set(['dynamic', 'element', 'deployment'])
 
 function fail(message) {
@@ -33,13 +31,6 @@ function fail(message) {
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex')
-}
-
-function hashRecord(hash, name, value) {
-  hash.update(name)
-  hash.update('\0')
-  hash.update(value)
-  hash.update('\0')
 }
 
 function parseRequestPath(argumentsList) {
@@ -85,101 +76,29 @@ async function readRequest(requestPath) {
   request.projectDirectory = path.resolve(request.projectDirectory)
   request.outputRoot = path.resolve(request.projectDirectory, request.outputRoot)
   request.cacheRoot = path.resolve(request.cacheRoot)
+  await assertGeneratedRootsOutsideModelInputs(request)
   return request
-}
-
-async function listWorkspaceFiles(workspaceRoot) {
-  try {
-    await access(workspaceRoot)
-  } catch (error) {
-    if (error.code === 'ENOENT') {
-      fail(`LikeC4 model workspace does not exist: ${workspaceRoot}`)
-    }
-    throw error
-  }
-
-  const results = []
-  async function visit(directory, relativeDirectory, ancestorDirectories = new Set()) {
-    const resolvedDirectory = await realpath(directory)
-    if (ancestorDirectories.has(resolvedDirectory)) {
-      fail(`LikeC4 model workspace contains a directory symlink cycle at '${relativeDirectory || '.'}'.`)
-    }
-    const nextAncestorDirectories = new Set(ancestorDirectories)
-    nextAncestorDirectories.add(resolvedDirectory)
-    const entries = await readdir(directory, { withFileTypes: true })
-    entries.sort((left, right) => left.name.localeCompare(right.name))
-    for (const entry of entries) {
-      if (excludedModelDirectories.has(entry.name)) continue
-      const absolutePath = path.join(directory, entry.name)
-      const relativePath = path.posix.join(relativeDirectory, entry.name)
-      if (entry.isDirectory()) {
-        await visit(absolutePath, relativePath, nextAncestorDirectories)
-      } else if (entry.isFile()) {
-        results.push({ absolutePath, relativePath, type: 'file' })
-      } else if (entry.isSymbolicLink()) {
-        const linkTarget = await readlink(absolutePath)
-        let targetStats
-        try {
-          targetStats = await stat(absolutePath)
-        } catch (error) {
-          if (error.code !== 'ENOENT' && error.code !== 'ELOOP') throw error
-          results.push({ relativePath, type: 'unresolved-symlink', linkTarget })
-          continue
-        }
-
-        if (targetStats.isDirectory()) {
-          results.push({ relativePath, type: 'directory-symlink', linkTarget })
-          await visit(absolutePath, relativePath, nextAncestorDirectories)
-        } else if (targetStats.isFile()) {
-          results.push({ absolutePath, relativePath, type: 'file', linkTarget })
-        } else {
-          results.push({ relativePath, type: 'special-symlink', linkTarget })
-        }
-      }
-    }
-  }
-
-  await visit(workspaceRoot, '')
-  return results
-}
-
-async function hashWorkspaceFiles(hash, prefix, files) {
-  for (const file of files) {
-    const recordName = `${prefix}:${file.relativePath}`
-    hashRecord(hash, `${recordName}:type`, file.type)
-    if (file.linkTarget !== undefined) {
-      hashRecord(hash, `${recordName}:link-target`, file.linkTarget)
-    }
-    if (file.absolutePath) {
-      hashRecord(hash, recordName, await readFile(file.absolutePath))
-    }
-  }
-}
-
-async function computeInputHash(request, toolchainHash) {
-  const hash = createHash('sha256')
-  hashRecord(hash, 'package-version', request.packageVersion)
-  hashRecord(hash, 'configuration', request.configuration)
-  hashRecord(hash, 'target-framework', request.targetFramework)
-  hashRecord(hash, 'toolchain-hash', toolchainHash)
-
-  for (const inputPath of [packageManifestPath, packageLockPath, viewerEntryPath]) {
-    hashRecord(hash, path.basename(inputPath), await readFile(inputPath))
-  }
-  await hashWorkspaceFiles(hash, 'generator', await listWorkspaceFiles(path.join(assetsDirectory, 'scripts')))
-  await hashWorkspaceFiles(hash, 'viewer', await listWorkspaceFiles(path.join(assetsDirectory, 'src')))
-
-  for (const project of request.projects) {
-    hashRecord(hash, `project:${project.name}`, project.path)
-    hashRecord(hash, `project-upstream:${project.name}`, project.project ?? '')
-    await hashWorkspaceFiles(hash, project.name, await listWorkspaceFiles(project.path))
-  }
-
-  return hash.digest('hex')
 }
 
 function isHash(value) {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+}
+
+function viewValidationError(views) {
+  if (!Array.isArray(views) || views.length === 0) return 'expected at least one view'
+
+  const ids = new Set()
+  for (const view of views) {
+    if (!view || typeof view.id !== 'string' || view.id.trim() === '') {
+      return 'view IDs must be nonblank strings'
+    }
+    if (!supportedViewTypes.has(view.type)) {
+      return `view ID ${JSON.stringify(view.id)} has an unsupported type`
+    }
+    if (ids.has(view.id)) return `duplicate view ID ${JSON.stringify(view.id)}`
+    ids.add(view.id)
+  }
+  return null
 }
 
 // The writer and the cached manifest reader use the same generation-relative layout.
@@ -224,19 +143,8 @@ async function readValidatedManifest(manifestPath, request, inputHash, toolchain
     for (const project of manifest.projects) {
       if (!project || !requestedProjectNames.delete(project.name)
         || project.assetId !== file.assetId
-        || !Array.isArray(project.views)
-        || project.views.length === 0) {
+        || viewValidationError(project.views)) {
         return null
-      }
-
-      const viewIds = new Set()
-      for (const view of project.views) {
-        if (!view || typeof view.id !== 'string' || view.id.trim() === ''
-          || !supportedViewTypes.has(view.type)
-          || viewIds.has(view.id)) {
-          return null
-        }
-        viewIds.add(view.id)
       }
     }
 
@@ -278,20 +186,21 @@ async function exportProject(project, index, toolchain, stagingDirectory) {
   ])
 
   const exported = JSON.parse(await readFile(jsonPath, 'utf8'))
-  const viewEntries = Object.entries(exported.views ?? {})
+  const viewEntries = Object.entries(exported?.views ?? {})
   if (viewEntries.length === 0) {
     fail(`LikeC4 project '${project.name}' exported no views.`)
   }
 
   const views = viewEntries.map(([key, view]) => {
-    const id = view.id ?? key
-    const type = view._type ?? view.type
-    if (typeof id !== 'string' || !supportedViewTypes.has(type)) {
-      fail(`LikeC4 project '${project.name}' contains an unsupported or malformed view record '${key}'.`)
-    }
-    const variant = type === 'dynamic' ? (view.variant === 'sequence' ? 'sequence' : 'diagram') : null
-    return { id, title: typeof view.title === 'string' ? view.title : id, type, variant }
+    const id = view?.id ?? key
+    const type = view?._type ?? view?.type
+    const variant = type === 'dynamic' ? (view?.variant === 'sequence' ? 'sequence' : 'diagram') : null
+    return { id, title: typeof view?.title === 'string' ? view.title : id, type, variant }
   })
+  const validationError = viewValidationError(views)
+  if (validationError) {
+    fail(`LikeC4 project '${project.name}' exported invalid views (${validationError}). Check the view IDs and types in the model.`)
+  }
 
   return {
     name: project.name,
@@ -301,7 +210,16 @@ async function exportProject(project, index, toolchain, stagingDirectory) {
   }
 }
 
-async function writeViewerEntry(stagingDirectory, projects, generationVersion) {
+function renderViewerEntry(source, projects, generationVersion) {
+  const importsMarker = '/* likec4-model-imports */'
+  const assetMarker = '__APPSURFACE_LIKEC4_ASSET_ID__'
+  for (const marker of [importsMarker, assetMarker]) {
+    const index = source.indexOf(marker)
+    if (index < 0 || index !== source.lastIndexOf(marker)) {
+      fail('The LikeC4 viewer entry must contain exactly one of each generator marker. Check ' + marker)
+    }
+  }
+
   const imports = projects.map((project, index) => `import * as project${index} from './project-${index}.mjs'`).join('\n')
   const models = projects.map((project, index) => {
     const views = project.views.map(view => [
@@ -310,14 +228,15 @@ async function writeViewerEntry(stagingDirectory, projects, generationVersion) {
     ].join(', ')).map(entry => `[${entry}]`).join(', ')
     return `  [${JSON.stringify(project.name)}, { ReactLikeC4: project${index}.ReactLikeC4, views: new Map([${views}]) }],`
   }).join('\n')
-  const source = await readFile(viewerEntryPath, 'utf8')
-  const completedSource = source
-    .replace('/* likec4-model-imports */', `${imports}\n\nconst models = new Map([\n${models}\n])`)
-    .replace('__APPSURFACE_LIKEC4_ASSET_ID__', generationVersion)
+  // Insert model strings last and literally, even if a view ID contains a marker or $&.
+  return source
+    .replace(assetMarker, () => generationVersion)
+    .replace(importsMarker, () => `${imports}\n\nconst models = new Map([\n${models}\n])`)
+}
 
-  if (completedSource === source) {
-    fail('The LikeC4 viewer entry is missing a generator replacement marker.')
-  }
+async function writeViewerEntry(stagingDirectory, projects, generationVersion) {
+  const source = await readFile(viewerEntryPath, 'utf8')
+  const completedSource = renderViewerEntry(source, projects, generationVersion)
   const entryPath = path.join(stagingDirectory, 'viewer-entry.mjs')
   await writeFile(entryPath, completedSource)
   return entryPath
@@ -362,8 +281,10 @@ async function publishGeneration(outputRoot, workspace, manifest) {
 async function generate(request, toolchain) {
   await mkdir(request.outputRoot, { recursive: true })
   const manifestPath = path.join(request.outputRoot, generatedManifestName)
+  const outputKey = sha256(await realpath(request.outputRoot)).slice(0, 16)
 
   return withFileLock(path.join(request.outputRoot, '.build-lock.sqlite'), async () => {
+    await removeAbandonedStaging(path.join(request.outputRoot, '.staging'), `generation-${outputKey}-`)
     const inputHash = await computeInputHash(request, toolchain.toolchainHash)
     const current = await readValidatedManifest(manifestPath, request, inputHash, toolchain.toolchainHash)
     if (current && await hasMatchingManifestSnapshot(request.outputRoot, current)) {
@@ -372,7 +293,7 @@ async function generate(request, toolchain) {
     }
 
     const generationVersion = `g-${inputHash.slice(0, 32)}-${randomBytes(12).toString('hex')}`
-    const stagingDirectory = path.join(request.outputRoot, '.staging', randomUUID())
+    const stagingDirectory = path.join(request.outputRoot, '.staging', `generation-${outputKey}-${randomUUID()}`)
     const { generationDirectory, assetPath } = generationPaths(generationVersion)
     const assetId = generationVersion
     await mkdir(stagingDirectory, { recursive: true })
@@ -454,4 +375,5 @@ if (invokedFile && invokedFile === await realpath(fileURLToPath(import.meta.url)
   })
 }
 
-export { computeInputHash, listWorkspaceFiles, publishGeneration, readValidatedManifest }
+export { assertGeneratedRootsOutsideModelInputs, computeInputHash, listWorkspaceFiles } from './build-inputs.mjs'
+export { exportProject, publishGeneration, readValidatedManifest, renderViewerEntry }

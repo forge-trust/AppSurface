@@ -4734,6 +4734,32 @@ public class DocAggregatorTests : IDisposable
     }
 
     [Fact]
+    public async Task GetDocsAsync_MergedNamespaceShouldKeepTheFirstReaderForEachFenceRoute()
+    {
+        const string route = "/docs/_fence-assets/testviz/current.js";
+        Func<CancellationToken, ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>> firstReader = _ => default;
+        var harvestedDocs = new List<DocNode>
+        {
+            new("Web", "Namespaces/ForgeTrust.Web", """<span data-appsurfacedocs-fence-placeholder="first"></span>""")
+            {
+                MarkdownFenceMounts = [new("first", "testviz", "current", route, "{}", firstReader)]
+            },
+            new("README", "docs/ForgeTrust.Web/README.md", """<span data-appsurfacedocs-fence-placeholder="second"></span>""")
+            {
+                MarkdownFenceMounts = [new("second", "testviz", "current", route, "{}", _ => default)]
+            }
+        };
+        A.CallTo(() => _harvesterFake.HarvestAsync(A<string>._, A<CancellationToken>._)).Returns(harvestedDocs);
+
+        var docs = await _aggregator.GetDocsAsync();
+
+        var merged = Assert.Single(docs, doc => doc.Path == "Namespaces/ForgeTrust.Web");
+        var asset = Assert.Single(merged.MarkdownFenceAssets!);
+        Assert.Equal(route, asset.RoutePath);
+        Assert.Same(firstReader, asset.OpenAssetAsync);
+    }
+
+    [Fact]
     public async Task GetDocsAsync_ShouldSuppressLeadingNamespaceReadmeH1_WhenReadmeIsMerged()
     {
         // Arrange

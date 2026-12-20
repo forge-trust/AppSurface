@@ -2033,58 +2033,26 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
             BaseAddress = new Uri(baseUrl, UriKind.Absolute)
         };
 
-        using var _ = await WaitForOkAsync(client, "/Reactivity", timeoutCts.Token);
-        await WaitForEmptyUserListAsync(client, "/Reactivity/UserList", timeoutCts.Token);
-        using var __ = await WaitForOkAsync(client, "/Reactivity/FormFailures", timeoutCts.Token);
+        await WaitForWarmupAsync(client, "/Reactivity", timeoutCts.Token);
+        await WaitForWarmupAsync(client, "/Reactivity/UserList", timeoutCts.Token, IsEmptyUserListMarkup);
+        await WaitForWarmupAsync(client, "/Reactivity/FormFailures", timeoutCts.Token);
     }
 
-    private async Task<HttpResponseMessage> WaitForOkAsync(HttpClient client, string path, CancellationToken token)
-    {
-        while (true)
-        {
-            try
-            {
-                var response = await client.GetAsync(path, token);
-                if (response.StatusCode == HttpStatusCode.OK)
-                {
-                    return response;
-                }
-
-                response.Dispose();
-            }
-            catch (HttpRequestException)
-            {
-                // Application is still starting.
-            }
-            catch (TaskCanceledException) when (!token.IsCancellationRequested)
-            {
-                // Retry until the overall warm-up timeout expires.
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                break;
-            }
-
-            await DelayWarmupRetryAsync(token);
-        }
-
-        throw new TimeoutException($"RazorWire MVC warm-up timed out waiting for '{path}'.{Environment.NewLine}{GetRecentLogs()}");
-    }
-
-    private async Task WaitForEmptyUserListAsync(HttpClient client, string path, CancellationToken token)
+    private async Task WaitForWarmupAsync(
+        HttpClient client,
+        string path,
+        CancellationToken token,
+        Func<string, bool>? isReady = null)
     {
         while (true)
         {
             try
             {
                 using var response = await client.GetAsync(path, token);
-                if (response.StatusCode == HttpStatusCode.OK)
+                if (response.StatusCode == HttpStatusCode.OK
+                    && (isReady is null || isReady(await response.Content.ReadAsStringAsync(token))))
                 {
-                    var html = await response.Content.ReadAsStringAsync(token);
-                    if (IsEmptyUserListMarkup(html))
-                    {
-                        return;
-                    }
+                    return;
                 }
             }
             catch (HttpRequestException)
@@ -2103,7 +2071,8 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
             await DelayWarmupRetryAsync(token);
         }
 
-        throw new TimeoutException($"RazorWire MVC warm-up timed out waiting for an empty '{path}' surface.{Environment.NewLine}{GetRecentLogs()}");
+        var surface = isReady is null ? $"'{path}'" : $"an empty '{path}' surface";
+        throw new TimeoutException($"RazorWire MVC warm-up timed out waiting for {surface}.{Environment.NewLine}{GetRecentLogs()}");
     }
 
     private static bool IsEmptyUserListMarkup(string html)
