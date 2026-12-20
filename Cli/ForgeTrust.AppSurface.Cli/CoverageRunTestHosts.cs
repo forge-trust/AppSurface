@@ -474,6 +474,44 @@ internal static partial class CoverageRunTestHosts
     };
 
     /// <summary>
+    /// Removes each host's Cobertura report once the project's merged report is published.
+    /// </summary>
+    /// <remarks>
+    /// The project report holds the hosts' combined coverage. Left in place, a hosted project's directory would hold
+    /// several <c>coverage.cobertura.xml</c> files, and a consumer that requires exactly one report per project, such as
+    /// the evidence validator's observation supplement, refuses the run. The hosts' Coverlet JSON, logs, listings and test
+    /// results stay. Called only for a clean run with managed retention, the same rule under which a project without
+    /// hosts removes its collector's duplicate report. A report that cannot be removed does not fail the project.
+    /// </remarks>
+    /// <param name="reports">The hosts whose reports were merged.</param>
+    /// <param name="project">The project's repository-relative path, for the warning.</param>
+    /// <param name="artifactPath">Formats an absolute path relative to the run output, for the warning.</param>
+    /// <param name="delete">Deletes one file; production passes <see cref="File.Delete(string)"/>.</param>
+    /// <returns>One <c>ASCOV147</c> warning per report left behind; empty when every report was removed.</returns>
+    internal static IReadOnlyList<string> RemoveHostReports(
+        IReadOnlyList<CoverageHostReport> reports,
+        string project,
+        Func<string, string> artifactPath,
+        Action<string> delete)
+    {
+        var warnings = new List<string>();
+        foreach (var report in reports)
+        {
+            try
+            {
+                delete(report.CoberturaPath);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add(
+                    $"ASCOV147 Test host '{report.Host}' of {project} kept its coverage report: {exception.GetType().Name}: {exception.Message}. The project report was published; remove {artifactPath(report.CoberturaPath)} before a consumer that requires one report per project reads this output.");
+            }
+        }
+
+        return warnings;
+    }
+
+    /// <summary>
     /// Combines the hosts' test result files of one format into the one file a project publishes.
     /// </summary>
     /// <param name="format">The result format. Only <see cref="CoverageRunTestResultFormat.Junit"/> can be combined.</param>
@@ -651,7 +689,21 @@ internal sealed partial class CoverageRunWorkflow
             }
 
             normalization ??= await MergeCoverageAsync(reports);
+            if (normalization.Status == "produced" && context.Request.RemovesRedundantArtifacts)
+            {
+                await RemoveHostReportsAsync(reports);
+            }
+
             return new CoverageRunTestHostsOutcome(exitCode, normalization, results, hangResultsDirectory);
+        }
+
+        /// <summary>Removes the hosts' Cobertura reports and writes an <c>ASCOV147</c> warning for each one left behind.</summary>
+        private async Task RemoveHostReportsAsync(IReadOnlyList<CoverageHostReport> reports)
+        {
+            foreach (var warning in CoverageRunTestHosts.RemoveHostReports(reports, _project.RelativePath, RelativeToOutput, File.Delete))
+            {
+                await context.Console.WriteErrorAsync(warning, context.CancellationToken);
+            }
         }
 
         /// <summary>
@@ -912,7 +964,8 @@ internal sealed partial class CoverageRunWorkflow
                 invocation,
                 context.CancellationToken,
                 context.Supervisor.Commit,
-                deleteStagedFile: workflow._dependencies.DeleteStagedCoverageFile);
+                deleteStagedFile: workflow._dependencies.DeleteStagedCoverageFile,
+                removeRedundantRaw: context.Request.RemovesRedundantArtifacts);
             if (normalization.Status != "produced")
             {
                 return (normalization, null);

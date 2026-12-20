@@ -463,7 +463,7 @@ internal sealed partial class CoverageRunWorkflow
         }
         foreach (var (id, count) in missing)
         {
-            await console.WriteErrorAsync($"ASCOV147 Resource '{id}' is uncapped for {count.ToString(CultureInfo.InvariantCulture)} workload(s). " +
+            await console.WriteErrorAsync($"ASCOV149 Resource '{id}' is uncapped for {count.ToString(CultureInfo.InvariantCulture)} workload(s). " +
                 $"Contention is not considered. Set --resource-capacity {id}=<limit> to enforce a limit.", token);
         }
     }

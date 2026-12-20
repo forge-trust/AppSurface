@@ -226,7 +226,7 @@ public sealed class CoverageResourceCommandFixture : IAsyncLifetime
         if (overlap) Assert.True(File.Exists(TestPathUtils.PathUnder(_workspace.Path, "barriers", name, "release.ready")));
 
         var warnings = result.StandardError.Split('\n', StringSplitOptions.TrimEntries)
-            .Where(line => line.Contains("ASCOV147", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
+            .Where(line => line.Contains("ASCOV149", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
         var timings = JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(TestPathUtils.PathUnder(output, "timings.json")));
         var project = Assert.Single(timings.GetProperty("projects").EnumerateArray());
         Assert.Equal("produced", project.GetProperty("coverageArtifactStatus").GetString());

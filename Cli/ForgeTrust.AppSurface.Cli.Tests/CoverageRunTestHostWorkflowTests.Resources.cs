@@ -214,7 +214,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         Assert.True(result.Success);
         var output = TestPathUtils.PathUnder(fixture.Root, "redirected");
         Assert.Contains(runner.Commands, a => a.Contains($"-property:OutputPath={output}"));
-        Assert.Contains("ASCOV147 Resource 'database'", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Contains("ASCOV149 Resource 'database'", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, a => a[0] == "build");
     }
 
@@ -512,7 +512,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         Assert.Contains("postgres=2", console.ReadOutputString(), StringComparison.Ordinal);
         Assert.Contains("browser", console.ReadOutputString(), StringComparison.Ordinal);
         Assert.Equal(cold, console.ReadOutputString().Contains("unresolved", StringComparison.Ordinal));
-        Assert.Contains("ASCOV147", console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Contains("ASCOV149", console.ReadErrorString(), StringComparison.Ordinal);
     }
 
     [Theory]
@@ -610,7 +610,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
 
         Assert.True(result.Success);
         Assert.Equal(1, runner.MostTestProcessesAtOnce);
-        var warning = Assert.Single(console.ReadErrorString().Split('\n'), line => line.Contains("ASCOV147", StringComparison.Ordinal));
+        var warning = Assert.Single(console.ReadErrorString().Split('\n'), line => line.Contains("ASCOV149", StringComparison.Ordinal));
         Assert.Contains("3 workload", warning, StringComparison.Ordinal);
         Assert.Contains("--resource-capacity Browser=", warning, StringComparison.OrdinalIgnoreCase);
         using var timings = fixture.ReadTimings();
@@ -618,6 +618,10 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         Assert.Equal(exclusive, row.GetProperty("exclusive").GetBoolean());
         Assert.Equal(5, row.GetProperty("launchOrdinal").GetInt32());
         Assert.Equal(4, row.GetProperty("listings").GetArrayLength());
+        var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
+        Assert.Equal(
+            [TestPathUtils.PathUnder(projectDirectory, "coverage.cobertura.xml")],
+            Directory.GetFiles(projectDirectory, "coverage.cobertura.xml", SearchOption.AllDirectories));
         Assert.Equal(4, runner.ListingLanguages.Count);
         Assert.All(runner.ListingLanguages, language => Assert.Equal("en", language));
         Assert.All(row.GetProperty("listings").EnumerateArray(), listing =>
@@ -781,7 +785,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         var command = Assert.Single(runner.Commands, c => c[0] == "test");
         Assert.DoesNotContain("--no-build", command);
         Assert.DoesNotContain(runner.Commands, c => c[0] == "build");
-        Assert.Equal(2, console.ReadErrorString().Split('\n').Count(l => l.Contains("ASCOV147", StringComparison.Ordinal)));
+        Assert.Equal(2, console.ReadErrorString().Split('\n').Count(l => l.Contains("ASCOV149", StringComparison.Ordinal)));
         using var timings = fixture.ReadTimings();
         var project = timings.RootElement.GetProperty("projects")[0];
         Assert.Equal(2, project.GetProperty("uncappedResources").GetArrayLength());
