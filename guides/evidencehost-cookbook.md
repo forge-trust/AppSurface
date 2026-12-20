@@ -301,11 +301,22 @@ Both pinned Skoolit gate equivalences preserve their existing consumer policy: t
 
 ## Release evidence
 
-Release profiles require an explicit `IEvidenceExecutionEnvelopeVerifier` registration. The verifier should validate protected CI inputs and return no secret material. An accepted v1 result produces `ValidatedNotAttested`, so release automation must describe it as validated CI context, not independently attested provenance.
+Register an `IEvidenceExecutionEnvelopeVerifier` from code controlled by the protected workflow. Have it validate the resolved plan against trusted CI inputs and keep secrets out of diagnostics. An accepted [v1 execution envelope](../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/README.md#execution-envelopes-and-observations) records `ValidatedNotAttested`. The verifier's `Attested` flag alone cannot establish artifact provenance.
 
 ```csharp
 registration.SetEnvelopeVerifier(githubActionsEnvelopeVerifier);
 ```
+
+To run the release checks for information only, call `host.RunAsync(observationOnly: true)` or `prepared.RunAsync(createResources, observationOnly: true)`. These calls can start resources and run producers. Even when every obligation closes, the manifest reports `ObservationOnly` with `Informational` eligibility.
+
+| Successful fresh release run | `EvidenceManifestBuilder.Verify` | `EvidenceManifestBuilder.VerifyForGate` |
+| --- | --- | --- |
+| Default request (`ReleaseComplete`) | Pass | Pass |
+| Observation request (`ObservationOnly`) | Pass | Fail |
+
+Use `Verify(expectedPlan, manifest)` to check integrity. For a release, follow the [protected workflow's example](#named-full-runs-on-protected-main) to resolve the expected plan independently and bind the artifact to the intended run. Require both `ReleaseComplete` and a passing `VerifyForGate(expectedPlan, manifest)`. The [gate check](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#claim-rules) also accepts pull request claims.
+
+Only run trusted registrations in either host. The observation flag provides no process isolation. The separate [protected Observation worker](../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#what-the-worker-can-claim) accepts only an empty plan and cannot authorize a release.
 
 Use [`appsurface evidence doctor`](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#doctor-preflight) to check the release policy, diff, and selected runtime prerequisites. The envelope check reports `unverified` in every environment. Validate the envelope through the registered verifier in the protected release workflow.
 

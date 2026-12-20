@@ -622,19 +622,18 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         Assert.Equal(1, producer.Disposals);
     }
 
-    [Fact]
-    public async Task RejectedExecutionEnvelope_ShouldStopPreparationBeforeRunAndDisposeProducer()
+    [Theory]
+    [InlineData(EvidenceProfileScope.Targeted, false)]
+    [InlineData(EvidenceProfileScope.Release, true)]
+    public async Task RejectedExecutionEnvelope_ShouldStopPreparationBeforeRunAndDisposeProducer(
+        EvidenceProfileScope scope, bool attested)
     {
         using var fixture = new Fixture();
         var producer = new Producer("check");
-        var verifier = new EnvelopeVerifier(accepted: false);
+        var verifier = new EnvelopeVerifier(accepted: false, attested: attested);
 
-        var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-            registration.SetEnvelopeVerifier(verifier);
-        }, requireEnvelope: true));
+        var failure = await Assert.ThrowsAsync<EvidenceHostException>(() =>
+            fixture.PrepareWithRequiredEnvelopeAsync(scope, producer, verifier));
 
         Assert.Equal("reuse.envelope_invalid", failure.Code);
         Assert.Equal(1, verifier.Calls);
@@ -642,22 +641,88 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         Assert.Equal(1, producer.Disposals);
     }
 
-    [Fact]
-    public async Task RequiredEnvelopeWithoutVerifier_ShouldRejectBeforeRegistrationTransfer()
+    [Theory]
+    [InlineData(EvidenceProfileScope.Targeted)]
+    [InlineData(EvidenceProfileScope.Release)]
+    public async Task RequiredEnvelopeWithoutVerifier_ShouldRejectBeforeRegistrationTransfer(EvidenceProfileScope scope)
     {
         using var fixture = new Fixture();
         var producer = new Producer("check");
 
-        var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        }, requireEnvelope: true));
+        var failure = await Assert.ThrowsAsync<EvidenceHostException>(() =>
+            fixture.PrepareWithRequiredEnvelopeAsync(scope, producer));
 
         Assert.Equal("ASEVD302", failure.Code);
         Assert.Contains("no execution-envelope verifier", failure.Message, StringComparison.Ordinal);
         Assert.Equal(0, producer.Runs);
         Assert.Equal(1, producer.Disposals);
+    }
+
+    public static TheoryData<bool, bool> ReleaseRequests => new()
+    {
+        { false, false },
+        { false, true },
+        { true, false },
+        { true, true },
+    };
+
+    [Theory]
+    [MemberData(nameof(ReleaseRequests))]
+    public async Task PreparedRelease_ShouldHonorObservationRequest(bool observationOnly, bool attested)
+    {
+        using var fixture = new Fixture();
+        var producer = new Producer("check");
+        var readiness = new Readiness("database");
+        var verifier = new EnvelopeVerifier(attested: attested);
+        await using var prepared = await fixture.PrepareWithRequiredEnvelopeAsync(
+            EvidenceProfileScope.Release, producer, verifier);
+        Assert.Equal(1, verifier.Calls);
+        Assert.Equal(prepared.Plan.PlanDigest, verifier.VerifiedPlanDigest);
+        Assert.Equal(0, producer.Runs);
+
+        var manifest = await prepared.RunAsync((_, _) =>
+            ValueTask.FromResult(new EvidenceHostResourceScope([readiness], new Owner())), observationOnly);
+
+        Assert.Equal(1, verifier.Calls);
+        Assert.Equal(1, readiness.ReadinessCalls);
+        Assert.Equal(1, producer.Runs);
+        AssertReleaseResult(prepared.Plan, manifest, observationOnly);
+    }
+
+    [Theory]
+    [MemberData(nameof(ReleaseRequests))]
+    public async Task DirectRelease_ShouldHonorObservationRequest(bool observationOnly, bool attested)
+    {
+        var plan = Fixture.PlanWithDatabase(EvidenceProfileScope.Release);
+        var producer = new Producer("check");
+        var readiness = new Readiness("database");
+        var verifier = new EnvelopeVerifier(attested: attested);
+        await using var host = EvidenceHostBootstrap.Create(plan, registration =>
+        {
+            registration.AddResource(readiness);
+            registration.AddProducer(producer);
+            registration.SetEnvelopeVerifier(verifier);
+        });
+
+        var manifest = await host.RunAsync(observationOnly);
+
+        Assert.Equal(1, verifier.Calls);
+        Assert.Equal(plan.PlanDigest, verifier.VerifiedPlanDigest);
+        Assert.Equal(1, readiness.ReadinessCalls);
+        Assert.Equal(1, producer.Runs);
+        AssertReleaseResult(plan, manifest, observationOnly);
+    }
+
+    private static void AssertReleaseResult(EvidencePlan plan, EvidenceManifest manifest, bool observationOnly)
+    {
+        Assert.Equal(EvidenceEnvelopeStatus.ValidatedNotAttested, manifest.EnvelopeStatus);
+        Assert.Equal(EvidenceExecutionVerdict.Passed, manifest.ExecutionVerdict);
+        Assert.Equal(observationOnly ? EvidenceClaimKind.ObservationOnly : EvidenceClaimKind.ReleaseComplete,
+            manifest.ClaimKind);
+        Assert.Equal(observationOnly ? EvidenceClaimEligibility.Informational : EvidenceClaimEligibility.ReleaseGate,
+            manifest.Eligibility);
+        Assert.True(EvidenceManifestBuilder.Verify(plan, manifest));
+        Assert.Equal(!observationOnly, EvidenceManifestBuilder.VerifyForGate(plan, manifest));
     }
 
     [Fact]
@@ -667,12 +732,8 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         var producer = new Producer("check");
         var verifier = new EnvelopeVerifier();
 
-        await using (var prepared = await fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-            registration.SetEnvelopeVerifier(verifier);
-        }, requireEnvelope: true))
+        await using (var prepared = await fixture.PrepareWithRequiredEnvelopeAsync(
+            EvidenceProfileScope.Targeted, producer, verifier))
         {
             Assert.Equal(EvidenceEnvelopeStatus.ValidatedNotAttested,
                 (await prepared.RunAsync((_, _) => ValueTask.FromException<EvidenceHostResourceScope>(
@@ -832,18 +893,27 @@ public sealed class EvidencePreparedRegistrationCoverageTests
             }
         }
 
-        internal Task<EvidencePreparedRun> PrepareAsync(Action<EvidenceHostPreparationRegistration> configure, bool requireEnvelope = false)
+        private EvidenceHostOptions Options => new()
         {
-            var plan = PlanWithDatabase();
-            return EvidenceHostBootstrap.PrepareAsync(plan, configure, new EvidenceHostOptions
+            RepositoryRoot = Repository,
+            ArtifactDirectory = TestPathUtils.PathUnder(Root, "artifacts"),
+            EnvironmentReader = _ => null,
+        };
+
+        internal Task<EvidencePreparedRun> PrepareAsync(Action<EvidenceHostPreparationRegistration> configure) =>
+            EvidenceHostBootstrap.PrepareAsync(PlanWithDatabase(EvidenceProfileScope.Targeted), configure, Options);
+
+        internal Task<EvidencePreparedRun> PrepareWithRequiredEnvelopeAsync(
+            EvidenceProfileScope scope, Producer producer, EnvelopeVerifier? verifier = null) =>
+            EvidenceHostBootstrap.PrepareAsync(PlanWithDatabase(scope), registration =>
             {
-                Reuse = false,
-                RequireTrustedEnvelope = requireEnvelope,
-                RepositoryRoot = Repository,
-                ArtifactDirectory = TestPathUtils.PathUnder(Root, "artifacts"),
-                EnvironmentReader = _ => null,
-            });
-        }
+                registration.AddProducer(producer, "fixture-v1");
+                registration.AddResource("database", "database@sha256:fixture");
+                if (verifier is not null)
+                {
+                    registration.SetEnvelopeVerifier(verifier);
+                }
+            }, Options with { RequireTrustedEnvelope = scope == EvidenceProfileScope.Targeted });
 
         internal EvidencePlan PlanWithCyclicResources()
         {
@@ -857,10 +927,10 @@ public sealed class EvidencePreparedRegistrationCoverageTests
                 [new NormalizedDiffPath("input.txt")]);
         }
 
-        private static EvidencePlan PlanWithDatabase()
+        internal static EvidencePlan PlanWithDatabase(EvidenceProfileScope scope)
         {
             var declaration = new EvidenceProducerDeclaration("check", "custom", "1", ["database"], ["valid"], [], 30);
-            var profile = new EvidenceProfile("local", EvidenceProfileScope.Targeted,
+            var profile = new EvidenceProfile("local", scope,
                 [new EvidenceResourceDeclaration("database", "completion", 30, [])], [declaration],
                 [new EvidenceObligation("check-obligation", "test", "Fixture", ["check"], "valid")]);
             return new EvidencePlanner().Resolve(
@@ -935,13 +1005,16 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         }
     }
 
-    private sealed class EnvelopeVerifier(bool accepted = true) : IEvidenceExecutionEnvelopeVerifier
+    private sealed class EnvelopeVerifier(bool accepted = true, bool attested = false) : IEvidenceExecutionEnvelopeVerifier
     {
         internal int Calls { get; private set; }
+        internal string? VerifiedPlanDigest { get; private set; }
+
         public ValueTask<EvidenceEnvelopeResult> VerifyAsync(EvidencePlan plan, CancellationToken cancellationToken)
         {
             Calls++;
-            return ValueTask.FromResult(new EvidenceEnvelopeResult(accepted, false));
+            VerifiedPlanDigest = plan.PlanDigest;
+            return ValueTask.FromResult(new EvidenceEnvelopeResult(accepted, attested));
         }
     }
 
