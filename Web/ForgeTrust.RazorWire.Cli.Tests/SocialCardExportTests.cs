@@ -15,6 +15,7 @@ public sealed class SocialCardExportTests
 {
     private const string BaseUrl = "http://localhost:5000";
     private const string PublicOrigin = "https://published.example";
+    private const string DemoUserInfo = "demo-user:demo-pass";
 
     [Theory]
     [InlineData(ExportMode.Cdn, false)]
@@ -1641,13 +1642,13 @@ public sealed class SocialCardExportTests
     }
 
     [Theory]
-    [InlineData("property='og:image'", "http://demo-user:demo-pass@localhost:5000/preview.svg?key=private-value#private-fragment", false)]
-    [InlineData("property='og:image' data-appsurface-card-source='/card'", "https://demo-user:demo-pass@outside.example/preview.png", false)]
-    [InlineData("property='og:image:secure_url'", "https://demo-user:demo-pass@outside.example/preview.svg", true)]
-    [InlineData("name='twitter:image'", "//demo-user:demo-pass@outside.example/preview.svg", false)]
+    [InlineData("property='og:image'", $"http://{DemoUserInfo}@localhost:5000/preview.svg?key=private-value#private-fragment", false)]
+    [InlineData("property='og:image' data-appsurface-card-source='/card'", $"https://{DemoUserInfo}@outside.example/preview.png", false)]
+    [InlineData("property='og:image:secure_url'", $"https://{DemoUserInfo}@outside.example/preview.svg", true)]
+    [InlineData("name='twitter:image'", $"//{DemoUserInfo}@outside.example/preview.svg", false)]
     [InlineData("name='twitter:image'", "https://demo-user@outside.example/preview.svg", false)]
-    [InlineData("name='twitter:image'", "https:///demo-user:demo-pass@outside.example/preview.svg", false)]
-    [InlineData("name='twitter:image'", "https://demo-user:demo-pass@", false)]
+    [InlineData("name='twitter:image'", $"https:///{DemoUserInfo}@outside.example/preview.svg", false)]
+    [InlineData("name='twitter:image'", $"https://{DemoUserInfo}@", false)]
     public async Task AppSurfaceRejectsCredentialBearingHeadMetadataWithoutLoggingIt(string attribute, string image, bool skip)
     {
         using var output = new TemporaryDirectory();
@@ -1674,7 +1675,7 @@ public sealed class SocialCardExportTests
     [Fact]
     public async Task CredentialCheckLeavesLegacyAndNonSocialMetadataAlone()
     {
-        const string image = "https://demo-user:demo-pass@outside.example/preview.svg";
+        const string image = $"https://{DemoUserInfo}@outside.example/preview.svg";
         foreach (var appSurface in new[] { false, true })
         {
             using var output = new TemporaryDirectory();
