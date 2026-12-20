@@ -1,8 +1,11 @@
+extern alias DogfoodAssembly;
+
 using System.Text;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using CoverageDogfoodCommand = DogfoodAssembly::CoverageDogfoodCommand;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -452,6 +455,29 @@ public sealed class CoverageRunProcessContractTests
         Assert.True(result.OutputTruncated);
         Assert.Null(result.BinaryStandardOutput);
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
+    }
+
+    [Theory]
+    [InlineData("streams", 0)]
+    [InlineData("stdout", 8192)]
+    [InlineData("stderr", 8192)]
+    public async Task DogfoodCommandDrainsBothStreamsAndRejectsEitherOverflow(string mode, int excess)
+    {
+        using var directory = TestDirectory.Create();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var limit = CoverageDogfoodCommand.MaximumOutputCharacters;
+        var request = CreateProbeRequest(directory.Path, mode, (limit + excess).ToString());
+
+        var result = await CoverageDogfoodCommand.RunAsync(directory.Path, TestDotnetHost.ResolveExisting(),
+            request.Arguments, deadline.Token);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(mode == "stderr" ? 0 : limit, result.StandardOutput.Length);
+        if (excess == 0)
+            Assert.Equal(result.StandardOutput, result.RequireSuccessfulOutput());
+        else
+            Assert.Contains("exceeded its output limit", Assert.Throws<InvalidDataException>(
+                () => result.RequireSuccessfulOutput()).Message, StringComparison.Ordinal);
     }
 
     [Theory]

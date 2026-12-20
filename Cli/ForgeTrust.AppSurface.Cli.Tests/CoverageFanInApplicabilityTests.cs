@@ -278,7 +278,9 @@ public sealed class CoverageFanInApplicabilityTests
         Assert.False(File.Exists(Path.Join(fixture.Accepted, "diff.patch")));
         if (passes)
         {
-            Assert.True(File.Exists(Path.Join(fixture.Accepted, "acceptance.json")));
+            var compositionReceipt = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(fixture.Composed, "verification.json"));
+            using var acceptanceReceipt = JsonDocument.Parse(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
+            Assert.Equal(Hash(compositionReceipt), acceptanceReceipt.RootElement.GetProperty("compositionReceiptSha256").GetString());
             Assert.False(File.Exists(Path.Join(fixture.Accepted, "rejection.json")));
             using var gate = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Accepted, "primary-gate.json")));
             Assert.True(gate.RootElement.GetProperty("passed").GetBoolean());

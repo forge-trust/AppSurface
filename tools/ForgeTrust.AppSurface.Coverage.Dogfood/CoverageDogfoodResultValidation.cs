@@ -1,31 +1,59 @@
 using System.Text.Json;
 using ForgeTrust.AppSurface.Coverage;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 
-/// <summary>Validates the installed CLI's current v3 acceptance and verification result envelope.</summary>
+/// <summary>Validates the installed CLI's v3 terminal result before recording its accounting.</summary>
 internal static class CoverageDogfoodResultValidation
 {
-    internal static void RequireV3AcceptedResult(string path, string operation, CoverageGateMode gateMode)
+    /// <summary>Checks operation identity, budget accounting, and any gate outcome from one bounded result snapshot.</summary>
+    /// <param name="path">The installed CLI's committed result file for this command.</param>
+    /// <param name="operation">The operation supplied to the CLI.</param>
+    /// <param name="gateMode">The selected coverage gate mode for acceptance and verification.</param>
+    /// <param name="expectedLimit">The fixed operation byte budget from the request policy.</param>
+    /// <returns>The qualified accounting projected into the adapter proof.</returns>
+    internal static OperationAccounting ReadV3OperationResult(
+        string path, string operation, CoverageGateMode gateMode, long expectedLimit)
     {
-        if (operation is not ("accept" or "verify"))
-            throw new InvalidDataException("The v3 result operation is not an acceptance or verification operation.");
+        using var stream = File.OpenRead(path);
+        var bytes = BoundedEvidenceDocument.Read(stream, CoverageFanInCliProtocol.MaximumResultBytes)
+            ?? throw new InvalidDataException("The v3 operation result exceeds the terminal JSON byte limit.");
+        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 64 });
+        var result = CoverageFanInCliProtocol.RequireSuccessfulResult(document.RootElement, 3, operation);
 
-        using var document = JsonDocument.Parse(File.ReadAllBytes(path), new JsonDocumentOptions { MaxDepth = 64 });
-        var root = document.RootElement;
-        var result = root.GetProperty("result");
-        var patchRequired = gateMode == CoverageGateMode.AggregateAndPatch;
-        if (gateMode is not (CoverageGateMode.AggregateOnly or CoverageGateMode.AggregateAndPatch)
-            || root.GetProperty("schemaVersion").GetInt32() != 3 || root.GetProperty("operation").GetString() != operation
-            || root.GetProperty("status").GetString() != "succeeded"
-            || result.GetProperty("outcome").GetString() != "succeeded"
-            || !result.GetProperty("verified").GetBoolean()
-            || operation == "accept" && !result.GetProperty("accepted").GetBoolean()
-            || result.GetProperty("patchOutcome").GetString() != (patchRequired ? "PatchAccepted" : "PatchNotRequested"))
-            throw new InvalidDataException("V3 result did not include a successful, verified current outcome for its gate mode.");
+        var accounting = ReadAccounting(result.GetProperty("accounting"), operation, expectedLimit);
+        if (operation is "accept" or "verify")
+        {
+            if (gateMode is not (CoverageGateMode.AggregateOnly or CoverageGateMode.AggregateAndPatch))
+                throw new InvalidDataException("The v3 result gate mode is invalid.");
 
-        var hasApplicability = result.TryGetProperty("patchApplicability", out var applicability);
-        if (patchRequired && (!hasApplicability || applicability.ValueKind != JsonValueKind.Object))
-            throw new InvalidDataException("The v3 CLI accepted result omitted its typed patch applicability claim.");
-        if (!patchRequired && hasApplicability && applicability.ValueKind != JsonValueKind.Null)
-            throw new InvalidDataException("The v3 aggregate-only result included an unrequested patch applicability claim.");
+            CoverageFanInCliProtocol.RequireVerifiedGateResult(result, 3, operation,
+                patchRequired: gateMode == CoverageGateMode.AggregateAndPatch);
+        }
+        return accounting;
+    }
+
+    private static OperationAccounting ReadAccounting(JsonElement accounting, string operation, long expectedLimit)
+    {
+        var used = accounting.GetProperty("usedBytes").GetInt64();
+        var limit = accounting.GetProperty("limitBytes").GetInt64();
+        if (used < 0 || limit != expectedLimit || used > limit)
+            throw new InvalidDataException("The v3 operation accounting is missing, inconsistent, or exceeds its fixed byte limit.");
+
+        long Counter(string name)
+        {
+            var value = accounting.GetProperty(name).GetInt64();
+            if (value < 0) throw new InvalidDataException("Negative v3 proof accounting.");
+            return value;
+        }
+
+        var record = new OperationAccounting(operation, used, limit, Counter("xmlBytes"), Counter("jsonBytes"),
+            Counter("lineRecords"), Counter("branchRecords"), Counter("stagedBytes"), Counter("stagedFiles"));
+        var maximumRecords = NativeCoverageProducerInventory.V3MaximumAdmittedRecords;
+        if (record.XmlBytes > used || record.JsonBytes > used || record.StagedBytes > used
+            || record.LineRecords > maximumRecords || record.BranchRecords > maximumRecords - record.LineRecords
+            || record.StagedFiles > NativeCoverageProducerInventory.V3MaximumStagedFiles)
+            throw new InvalidDataException("V3 proof counters exceed unchanged admission limits.");
+        return record;
     }
 }

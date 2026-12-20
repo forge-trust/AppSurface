@@ -31,7 +31,7 @@ internal static partial class CoverageFanInEngine
             if (baseline.Passed)
             {
                 CoverageFanInIndependentVerifier.VerifyGates(Parse(bytes), Parse(bytes), r.Expected.Policy, composed.PrimaryDocument, composed.Document);
-                files["acceptance.json"] = V3Receipt(r, io, bundles, bytes, null, null, null, null);
+                files["acceptance.json"] = V3Receipt(r, composed.ReceiptSha256, bundles, bytes, null, null, null, null);
             }
             else files["rejection.json"] = Serialize(new { schemaVersion = 3, policyDigest = r.Expected.Digest, source = r.Expected.Source, run = r.Expected.Run, accepted = false, reason = "gate-failed" });
             return new(files, baseline.Passed);
@@ -43,21 +43,9 @@ internal static partial class CoverageFanInEngine
         var changes = CoverageFanInDiffParser.Parse(input);
         var metadata = V3Metadata(input, changes);
         var metadataBytes = CoverageFanInV3Encoding.Canonical(metadata);
-        state.PatchApplicability = UnverifiedApplicability();
-        var completedGates = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        try
-        {
-            // Reuse the existing gate's bounded report/aggregate analysis. Writer patch classifications are derived
-            // separately so a legitimate exact-empty/no-addition patch never weakens the direct gate's strictness.
-            var primaryGate = await GateAsync(r, composed.Primary, PrimaryName, false, true, null, token).ConfigureAwait(false);
-            completedGates[PrimaryGateName] = GateJson(primaryGate);
-            var composedGate = await GateAsync(r, composed.Coverage, CoverageName, false, false, null, token).ConfigureAwait(false);
-            completedGates[ComposedGateName] = GateJson(composedGate);
-            var primaryMetrics = V3Metrics(composed.PrimaryDocument, changes, r, input.QualifiedPngPaths);
-            var composedMetrics = V3Metrics(composed.Document, changes, r, input.QualifiedPngPaths);
-            var primaryJson = V3Gate(primaryGate, primaryMetrics, input, r, isComposed: false);
-            var composedJson = V3Gate(composedGate, composedMetrics, input, r, isComposed: true);
-            var claim = CoverageFanInV3Encoding.Element(new
+
+        JsonElement BuildApplicabilityClaim(JsonElement primaryMetrics, JsonElement composedMetrics) =>
+            CoverageFanInV3Encoding.Element(new
             {
                 schemaVersion = 3,
                 reportProfileId = r.Expected.Policy.GetProperty("reportProfileId").GetString(),
@@ -72,6 +60,22 @@ internal static partial class CoverageFanInEngine
                 primary = primaryMetrics,
                 composed = composedMetrics
             });
+
+        state.PatchApplicability = UnverifiedApplicability();
+        var completedGates = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        try
+        {
+            // Reuse the existing gate's bounded report/aggregate analysis. Writer patch classifications are derived
+            // separately so a legitimate exact-empty/no-addition patch never weakens the direct gate's strictness.
+            var primaryGate = await GateAsync(r, composed.Primary, PrimaryName, false, true, null, token).ConfigureAwait(false);
+            completedGates[PrimaryGateName] = GateJson(primaryGate);
+            var composedGate = await GateAsync(r, composed.Coverage, CoverageName, false, false, null, token).ConfigureAwait(false);
+            completedGates[ComposedGateName] = GateJson(composedGate);
+            var primaryMetrics = V3Metrics(composed.PrimaryDocument, changes, r, input.QualifiedPngPaths);
+            var composedMetrics = V3Metrics(composed.Document, changes, r, input.QualifiedPngPaths);
+            var primaryJson = V3Gate(primaryGate, primaryMetrics, input, r, isComposed: false);
+            var composedJson = V3Gate(composedGate, composedMetrics, input, r, isComposed: true);
+            var claim = BuildApplicabilityClaim(primaryMetrics, composedMetrics);
             state.PatchApplicability = CoverageFanInV3Encoding.Element(new { primary = primaryMetrics, composed = composedMetrics });
             var primaryBytes = CoverageFanInV3Encoding.Canonical(primaryJson);
             var composedBytes = CoverageFanInV3Encoding.Canonical(composedJson);
@@ -92,7 +96,7 @@ internal static partial class CoverageFanInEngine
             CoverageFanInV3Verifier.Verify(primaryJson, composedJson, claim, metadata, r.Expected, composed.PrimaryDocument,
                 composed.Document, input, bundles.Select(x => x.ManifestHash).ToArray(), CoverageFanInIO.Hash(composed.Primary),
                 CoverageFanInIO.Hash(composed.Coverage), r.DiffContext.TrackedPaths);
-            if (passed) output["acceptance.json"] = V3Receipt(r, io, bundles, primaryBytes, composedBytes,
+            if (passed) output["acceptance.json"] = V3Receipt(r, composed.ReceiptSha256, bundles, primaryBytes, composedBytes,
                 CoverageFanInIO.Hash(input.Patch), CoverageFanInIO.Hash(metadataBytes), CoverageFanInIO.Hash(claimBytes));
             else output["rejection.json"] = CoverageFanInV3Encoding.Canonical(new
             {
@@ -115,21 +119,8 @@ internal static partial class CoverageFanInEngine
             state.PatchApplicability = UnverifiedApplicability();
             var failure = exception as CoverageFanInEvidenceException ?? ReportInvalid();
             var metrics = state.PatchApplicability.Value;
-            var rejectedClaim = CoverageFanInV3Encoding.Canonical(new
-            {
-                schemaVersion = 3,
-                reportProfileId = r.Expected.Policy.GetProperty("reportProfileId").GetString(),
-                policyDigest = r.Expected.Digest,
-                source = r.Expected.Source,
-                run = r.Expected.Run,
-                diffSha256 = CoverageFanInIO.Hash(input.Patch),
-                diffMetadataSha256 = CoverageFanInIO.Hash(metadataBytes),
-                captureManifestHashes = bundles.Select(x => x.ManifestHash).ToArray(),
-                primaryReportSha256 = CoverageFanInIO.Hash(composed.Primary),
-                composedReportSha256 = CoverageFanInIO.Hash(composed.Coverage),
-                primary = metrics.GetProperty("primary"),
-                composed = metrics.GetProperty("composed")
-            });
+            var rejectedClaim = CoverageFanInV3Encoding.Canonical(
+                BuildApplicabilityClaim(metrics.GetProperty("primary"), metrics.GetProperty("composed")));
             var rejectedFiles = new Dictionary<string, byte[]>(completedGates, StringComparer.Ordinal)
             {
                 [ApplicabilityName] = rejectedClaim,
@@ -168,7 +159,7 @@ internal static partial class CoverageFanInEngine
         return CoverageFanInV3Encoding.Element(new { primary = new { line = metric, branch = metric }, composed = new { line = metric, branch = metric } });
     }
 
-    private static byte[] V3Receipt(CoverageFanInEngineRequest r, CoverageFanInIO io, IReadOnlyList<CoverageFanInBundle> bundles,
+    private static byte[] V3Receipt(CoverageFanInEngineRequest r, string compositionReceiptSha256, IReadOnlyList<CoverageFanInBundle> bundles,
         byte[] primary, byte[]? composed, string? diffHash, string? metadataHash, string? applicabilityHash) =>
         CoverageFanInV3Encoding.Canonical(new
         {
@@ -177,7 +168,7 @@ internal static partial class CoverageFanInEngine
             source = r.Expected.Source,
             run = r.Expected.Run,
             evaluationIntent = r.HistoricalReplay ? "historicalReplay" : "currentTrustedRun",
-            compositionReceiptSha256 = CoverageFanInIO.Hash(io.Read(Path.Join(r.ComposedOutputDirectory!, ReceiptName))),
+            compositionReceiptSha256,
             inputs = bundles.Select(x => x.ManifestHash).ToArray(),
             patchOutcome = PatchOutcome(r),
             primaryGateSha256 = CoverageFanInIO.Hash(primary),
@@ -315,7 +306,7 @@ internal static partial class CoverageFanInEngine
         var diffBytes = patch ? io.Read(Path.Join(directory, "diff.patch")) : null;
         var metadataBytes = patch ? io.Read(Path.Join(directory, DiffMetadataName)) : null;
         var claimBytes = patch ? io.Read(Path.Join(directory, ApplicabilityName)) : null;
-        var expected = Parse(V3Receipt(r, io, bundles, primaryBytes, composedBytes,
+        var expected = Parse(V3Receipt(r, composed.ReceiptSha256, bundles, primaryBytes, composedBytes,
             diffBytes is null ? null : CoverageFanInIO.Hash(diffBytes), metadataBytes is null ? null : CoverageFanInIO.Hash(metadataBytes), claimBytes is null ? null : CoverageFanInIO.Hash(claimBytes)));
         if (!Same(receipt, expected)) throw new CoverageFanInEvidenceException("applicability-mismatch", "receipt", "Regenerate fresh current evidence with the matching v3 tools; receipt claims disagree.");
         if (!patch)

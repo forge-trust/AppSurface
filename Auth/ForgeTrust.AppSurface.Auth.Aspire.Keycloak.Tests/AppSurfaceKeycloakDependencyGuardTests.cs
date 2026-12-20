@@ -1,6 +1,9 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 using ForgeTrust.AppSurface.Auth.AspNetCore.Oidc;
+using ForgeTrust.AppSurface.Auth.Keycloak;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
@@ -23,6 +26,45 @@ public sealed class AppSurfaceKeycloakDependencyGuardTests
         Assert.Contains("Aspire.Hosting.Keycloak", packageReferences);
         Assert.Contains("../../Aspire/ForgeTrust.AppSurface.Aspire/ForgeTrust.AppSurface.Aspire.csproj", projectReferences);
         Assert.DoesNotContain(projectReferences, value => value?.Contains("Auth.AspNetCore.Oidc", StringComparison.OrdinalIgnoreCase) == true);
+    }
+
+    [Fact]
+    public void RealmReadyWorkerPublishRetainsBuildSymbolsButOmitsThemFromPublishedPayload()
+    {
+        var document = LoadProject("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.csproj");
+        var build = Assert.Single(document.Descendants("Target"), target => (string?)target.Attribute("Name") == "BuildRealmReadyWorker");
+        var properties = Assert.Single(build.Descendants("MSBuild")).Attribute("Properties")?.Value;
+
+        Assert.Contains("DebugType=portable", properties, StringComparison.Ordinal);
+        Assert.Contains("DebugSymbols=true", properties, StringComparison.Ordinal);
+        Assert.Contains("CopyOutputSymbolsToPublishDirectory=false", properties, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StandaloneKeycloakProjectGrantsFriendAccessToTheBuiltRealmReadyWorker()
+    {
+        var workerName = typeof(AppSurfaceKeycloakRealmReadyEntryPoint).Assembly.GetName().Name;
+        Assert.NotNull(workerName);
+
+        var project = LoadProject("Auth/ForgeTrust.AppSurface.Auth.Keycloak/ForgeTrust.AppSurface.Auth.Keycloak.csproj");
+        Assert.Contains(project.Descendants("InternalsVisibleTo"),
+            item => (string?)item.Attribute("Include") == workerName);
+
+        var friends = typeof(KeycloakReconcileCommand).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>();
+        Assert.Contains(friends, friend => friend.AssemblyName == workerName);
+    }
+
+    [Fact]
+    public void RealmReadyWorkerRestoreRunsOnlyAfterTheExplicitRestorePhase()
+    {
+        var document = LoadProject("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.csproj");
+        var restore = Assert.Single(document.Descendants("Target"), target => (string?)target.Attribute("Name") == "RestoreRealmReadyWorker");
+        var build = Assert.Single(document.Descendants("Target"), target => (string?)target.Attribute("Name") == "BuildRealmReadyWorker");
+
+        Assert.Equal("Restore", (string?)restore.Attribute("AfterTargets"));
+        Assert.Contains(restore.Descendants("MSBuild"), task => (string?)task.Attribute("Targets") == "Restore");
+        Assert.DoesNotContain(build.Descendants("MSBuild"), task => (string?)task.Attribute("Targets") == "Restore");
+        Assert.Contains(build.Descendants("MSBuild"), task => (string?)task.Attribute("Targets") == "Publish");
     }
 
     [Fact]

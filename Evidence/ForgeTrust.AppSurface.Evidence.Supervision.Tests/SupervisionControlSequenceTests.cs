@@ -102,40 +102,123 @@ public sealed class SupervisionControlSequenceTests
     public async Task ConcurrentStopAndWaitJoinAcceptedBlockedWorkWithoutHandlerSelfJoin()
     {
         var ledger = new SupervisionWorkRegistry();
+        using var requestHandler = ledger.BeginControl();
         var workload = ledger.BeginWorkload();
         using var stopHandler = ledger.BeginControl();
         using var waitHandler = ledger.BeginControl();
-        var stopEntered = Gate();
+        var admissionClosedAtStop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStop = Gate();
         var sequence = new SupervisionControlSequence(ledger, async _ =>
         {
-            Assert.True(ledger.IsWorkloadAdmissionClosed);
-            stopEntered.TrySetResult();
+            admissionClosedAtStop.TrySetResult(ledger.IsWorkloadAdmissionClosed);
             await releaseStop.Task;
-            Assert.True(workload.Complete());
             return Joined();
         });
 
+        sequence.CompleteWrite(sequence.ClaimReady(), true);
         var stop = sequence.StopAsync(default);
         var wait = sequence.JoinStartedStopAsync();
         try
         {
-            await stopEntered.Task.WaitAsync(Guard);
+            Assert.True(await admissionClosedAtStop.Task.WaitAsync(Guard));
             var concurrentStop = sequence.StopAsync(new CancellationToken(canceled: true));
             Assert.Same(stop, concurrentStop);
             Assert.False(wait.IsCompleted);
             Assert.Throws<InvalidOperationException>(() => ledger.BeginWorkload());
             Assert.Equal(1, ledger.ActiveWorkloads);
-            Assert.Equal(2, ledger.ActiveControls);
+            Assert.Equal(3, ledger.ActiveControls);
+
+            // N16: draining the accepted work alone must not publish the stop result.
+            Assert.True(workload.Complete());
+            Assert.Equal(0, ledger.ActiveWorkloads);
+            Assert.False(stop.IsCompleted);
+            Assert.False(wait.IsCompleted);
+            Reject(() => sequence.ClaimWait());
         }
         finally
         {
+            workload.Complete();
             releaseStop.TrySetResult();
             await Task.WhenAll(stop, wait).WaitAsync(Guard);
         }
         Assert.Equal(0, ledger.ActiveWorkloads);
-        Assert.Equal(2, ledger.ActiveControls); // Work join excludes both requesting control handlers.
-        Assert.True(sequence.ClaimWait().Positive);
+        Assert.Equal(3, ledger.ActiveControls);
+        var reply = sequence.ClaimWait();
+        Assert.True(reply.Positive);
+        sequence.CompleteWrite(reply, true);
+        sequence.CompleteWrite(sequence.ClaimExit(), true);
+        Assert.True(sequence.ExitAcknowledged);
+
+        var drained = ledger.CloseAndJoinControlsAsync();
+        Assert.True(stopHandler.Complete());
+        Assert.True(waitHandler.Complete());
+        Assert.False(drained.IsCompleted);
+        Assert.True(requestHandler.Complete());
+        Assert.True(await drained.WaitAsync(Guard));
+    }
+
+    [Fact]
+    public async Task CancellingAControlDrainCannotReleaseAcceptedWorkOrReplaceTheStopDeadline()
+    {
+        var ledger = new SupervisionWorkRegistry();
+        using var request = ledger.BeginControl();
+        using var waitHandler = ledger.BeginControl();
+        var workload = ledger.BeginWorkload();
+        using var owner = new CancellationTokenSource();
+        using var observer = new CancellationTokenSource();
+        var stopEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStop = Gate();
+        var failures = new LinuxControlFailureLatch();
+        var sequence = new SupervisionControlSequence(ledger, async token =>
+        {
+            stopEntered.SetResult(token);
+            await releaseStop.Task;
+            return Joined();
+        }, failures);
+        sequence.CompleteWrite(sequence.ClaimReady(), succeeded: true);
+        var stop = sequence.StopAsync(owner.Token);
+        var wait = sequence.JoinStartedStopAsync();
+        var interrupted = ledger.CloseAndJoinControlsAsync(observer.Token);
+        try
+        {
+            var stopToken = await stopEntered.Task.WaitAsync(Guard);
+            Assert.Equal(owner.Token, stopToken);
+            observer.Cancel();
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => interrupted.WaitAsync(Guard));
+            Assert.Equal(observer.Token, cancelled.CancellationToken);
+            Assert.False(stopToken.IsCancellationRequested);
+            Assert.False(sequence.Failed);
+            Assert.Same(stop, sequence.StopAsync(observer.Token));
+            Assert.Equal(2, ledger.ActiveControls);
+            Assert.Equal(1, ledger.ActiveWorkloads);
+            Assert.True(workload.Complete());
+            Assert.True(request.Complete());
+
+            // The original STOP is still outstanding even though the request has finished.
+            owner.Cancel();
+            Assert.False(stop.IsCompleted);
+            Assert.False(wait.IsCompleted);
+            Reject(() => sequence.ClaimWait());
+        }
+        finally
+        {
+            workload.Complete();
+            owner.Cancel();
+            releaseStop.TrySetResult();
+            await wait.WaitAsync(Guard);
+            await RejectAsync(stop);
+        }
+
+        var remaining = ledger.CloseAndJoinControlsAsync();
+        Assert.False(remaining.IsCompleted);
+        var reply = sequence.ClaimWait();
+        Assert.False(reply.Positive);
+        sequence.CompleteWrite(reply, succeeded: true);
+        Reject(() => sequence.ClaimExit());
+        Assert.True(waitHandler.Complete());
+        Assert.False(await remaining.WaitAsync(Guard));
+        Assert.Equal(0, ledger.ActiveControls);
+        Assert.Equal(EvidenceNativeObservationErrorKind.Cancelled, failures.First?.ErrorKind);
     }
 
     [Fact]

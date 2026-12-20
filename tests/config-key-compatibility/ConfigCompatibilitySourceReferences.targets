@@ -1,0 +1,13 @@
+<Project>
+  <!-- Plain checkout restore is used for dependency discovery. Compatibility runs
+       select the isolated package graph by supplying fixture version properties. -->
+  <PropertyGroup>
+    <NuGetLockFilePath Condition="'$(NuGetLockFilePath)' == ''">$(MSBuildProjectExtensionsPath)packages.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj" />
+    <ProjectReference Include="../../../Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj" />
+    <ProjectReference Include="../../../Config/ForgeTrust.AppSurface.Config.LocalSecrets/ForgeTrust.AppSurface.Config.LocalSecrets.csproj" />
+    <ProjectReference Include="../../../Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/ForgeTrust.AppSurface.Config.GoogleSecretManager.csproj" />
+  </ItemGroup>
+</Project>

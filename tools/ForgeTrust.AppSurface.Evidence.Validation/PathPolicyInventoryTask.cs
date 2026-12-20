@@ -10,7 +10,18 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <param name="Root">Absolute snapshot root used to identify standalone consumer projects.</param>
 /// <param name="Configuration">Build configuration shared by all evaluations.</param>
 /// <param name="Projects">Ordered absolute paths of the projects to evaluate, including projects outside the solution.</param>
-internal sealed record PathPolicyInventoryRequest(string Root, string Configuration, IReadOnlyCollection<string> Projects);
+/// <param name="DocsOverlayPath">Absolute head overlay for Docs fixtures, or null when using the source-built feed.</param>
+internal sealed record PathPolicyInventoryRequest(string Root, string Configuration, IReadOnlyCollection<string> Projects,
+    string? DocsOverlayPath);
+
+/// <summary>One fixture source compiled separately from the normal project inputs.</summary>
+/// <param name="Path">Absolute source path declared in this framework's SDK inventory.</param>
+/// <param name="AssemblyName">Optional assembly identity for the staged program. Defaults to the compiler owner's identity.</param>
+internal sealed record StagedFixtureSource(string Path, string? AssemblyName)
+{
+    /// <summary>MSBuild item queried by both the shared inventory and the command-line response-file inventory.</summary>
+    internal const string ItemName = "PathPolicyStagedSource";
+}
 
 /// <summary>Evaluated items for a single target framework before any build targets run.</summary>
 /// <param name="TargetFramework">Framework used for compiler capture.</param>
@@ -18,6 +29,9 @@ internal sealed record PathPolicyInventoryRequest(string Root, string Configurat
 /// <param name="ProjectReferences">Dependencies visible when built directly or as a single-target project reference.</param>
 internal sealed record ProjectEvaluationContext(string TargetFramework, string[] CompilePaths, string[] ProjectReferences)
 {
+    /// <summary>Staged programs grouped by directory at binding time. Empty for ordinary projects and graph-only queries.</summary>
+    public StagedFixtureSource[] StagedSources { get; init; } = [];
+
     /// <summary>Preserves dependencies that MSBuild sees only when it drops the explicit framework on a reference.</summary>
     /// <param name="initialReferences">References from discovery before setting TargetFramework.</param>
     /// <param name="singleTarget">Whether the project declares only TargetFramework, as determined by <see cref="ProjectInventory.SelectFrameworks"/>.</param>
@@ -83,13 +97,14 @@ public sealed class PathPolicyInventoryTask : ITask
     {
         var request = JsonSerializer.Deserialize<PathPolicyInventoryRequest>(File.ReadAllText(Input))!;
         using var collection = CreateCollection(BuildEngine, batch: false);
+        var projectSettings = new PathPolicyProjectSettings(request.DocsOverlayPath);
         var inventories = new List<ProjectInventory>();
         foreach (var project in request.Projects)
         {
-            var relative = Path.GetRelativePath(request.Root, project).Replace(Path.DirectorySeparatorChar, '/');
+            var relative = PathPolicyCompilerPaths.RelativePath(request.Root, project);
             try
             {
-                var settings = PathPolicyBuildSettings.ForCapture(project, relative, request.Configuration);
+                var settings = projectSettings.InventorySettings(project, relative, request.Configuration);
                 inventories.Add(Evaluate(collection, project, settings, includeSources: true));
             }
             catch (Microsoft.Build.Exceptions.InvalidProjectFileException exception)
@@ -147,7 +162,13 @@ public sealed class PathPolicyInventoryTask : ITask
             if (canBatch)
                 AddIntermediatePaths(effective, intermediatePaths);
             var context = new ProjectEvaluationContext(framework, includeSources ? Paths(effective, "Compile").ToArray() : [],
-                Paths(effective, "ProjectReference").ToArray());
+                Paths(effective, "ProjectReference").ToArray())
+            {
+                StagedSources = includeSources
+                    ? effective.GetItems(StagedFixtureSource.ItemName).Select(item => new StagedFixtureSource(
+                        item.GetMetadataValue("FullPath"), item.HasMetadata("AssemblyName") ? item.GetMetadataValue("AssemblyName") : null)).ToArray()
+                    : [],
+            };
             contexts.Add(context.ReconcileReferences(Paths(initial, "ProjectReference"), singleTarget));
         }
 

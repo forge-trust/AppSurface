@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Aspire;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
@@ -26,18 +27,23 @@ public sealed class EvidenceCoverageFanInCollectionTests
         Assert.Equal(scope == "solution", manifest["files"]!.AsObject().ContainsKey("timings.json"));
     }
 
-    [Fact]
-    public async Task CaptureAsync_RejectsIncompleteSolutionTimingInventory()
+    [Theory]
+    [InlineData("{}", "Primary solution timing summary failed.")]
+    [InlineData("""{"configuration":"Debug","coverageDriver":"collector","merge":{"exitCode":0},"artifacts":{"coverageFiles":1},"projects":[]}""",
+        "Primary solution project inventory is incomplete.")]
+    public async Task CaptureAsync_RejectsIncompleteSolutionTimingInventory(string timings, string expectedError)
     {
         using var fixture = new EvidenceCoverageFanInTests.FanInFixture();
         await fixture.WriteMinimalBundleAsync();
-        var badTimings = Path.Combine(fixture.Repository, "bad-timings.json");
-        await File.WriteAllTextAsync(badTimings, "{}");
+        var badTimings = TestPathUtils.PathUnder(fixture.Repository, "bad-timings.json");
+        var output = TestPathUtils.PathUnder(fixture.Repository, "captured");
+        await File.WriteAllTextAsync(badTimings, timings);
 
         var exception = await Assert.ThrowsAsync<InvalidDataException>(() => EvidenceCoverageFanIn.CaptureAsync(
-            CaptureRequest(fixture, "solution", Path.Combine(fixture.Repository, "captured"), timings: badTimings)).AsTask());
+            CaptureRequest(fixture, "solution", output, timings: badTimings)).AsTask());
 
-        Assert.Contains("Malformed coverage capture", exception.Message);
+        Assert.Equal(expectedError, exception.Message);
+        Assert.False(Directory.Exists(output));
     }
 
     [Theory]

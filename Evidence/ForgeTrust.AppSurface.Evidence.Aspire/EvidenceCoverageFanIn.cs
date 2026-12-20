@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Evidence.Aspire;
 
@@ -125,11 +126,7 @@ public static partial class EvidenceCoverageFanIn
         var root = Path.GetFullPath(r.RepositoryRoot);
         var solution = Path.GetFullPath(r.SolutionFile);
         if (!solution.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !File.Exists(solution)) throw new ArgumentException("The explicit solution file must be inside the repository root.");
-        var actualProjects = XDocument.Load(solution).Descendants("Project")
-            .Select(x => x.Attribute("Path")?.Value)
-            .Where(x => !string.IsNullOrWhiteSpace(x) && (x.EndsWith(".Tests.csproj", StringComparison.Ordinal) || x.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)))
-            .Select(x => x!.Replace('\\', '/'))
-            .ToHashSet(StringComparer.Ordinal);
+        var actualProjects = CoverageSolutionTestProjects.Read(solution).ToHashSet(StringComparer.Ordinal);
         if (!actualProjects.SetEquals(r.ExpectedTestProjects)) throw new ArgumentException("The trusted solution test-project inventory differs from the actual .slnx inventory.");
     }
 
@@ -335,22 +332,19 @@ public static partial class EvidenceCoverageFanIn
     }
     private static Exception Reject(string message, Exception? inner = null) => new InvalidDataException(message, inner);
 
-    private static void VerifySolution(JsonElement timings, EvidenceCoverageFanInRequest r)
+    private static void VerifySolution(JsonElement timings, EvidenceCoverageFanInRequest request)
     {
-        if (timings.GetProperty("configuration").GetString() != r.Configuration
-            || timings.GetProperty("coverageDriver").GetString() != "collector"
-            || timings.GetProperty("merge").GetProperty("exitCode").GetInt32() != 0
-            || timings.GetProperty("artifacts").GetProperty("coverageFiles").GetInt32() != r.ExpectedTestProjects.Count)
-            throw Reject("Primary solution timing summary failed.");
-        var projects = timings.GetProperty("projects").EnumerateArray().ToArray();
-        if (projects.Length != r.ExpectedTestProjects.Count) throw Reject("Primary solution project inventory is incomplete.");
-        var actual = projects.Select(x => x.GetProperty("project").GetString()!).ToArray();
-        if (actual.Distinct(StringComparer.Ordinal).Count() != actual.Length || !actual.ToHashSet(StringComparer.Ordinal).SetEquals(r.ExpectedTestProjects))
-            throw Reject("Primary solution project inventory differs.");
-        if (projects.Any(x => x.GetProperty("exitCode").GetInt32() != 0
-            || x.GetProperty("executionStatus").GetString() != "completed"
-            || x.GetProperty("coverageArtifactStatus").GetString() != "produced"))
-            throw Reject("Primary solution project did not complete successfully.");
+        var failure = CoverageTimingInventory.GetFailure(timings, request.ExpectedTestProjects.ToArray(),
+            request.Configuration, "collector");
+        if (failure is null) return;
+
+        throw Reject(failure switch
+        {
+            CoverageTimingInventory.Failure.Summary => "Primary solution timing summary failed.",
+            CoverageTimingInventory.Failure.ProjectCount => "Primary solution project inventory is incomplete.",
+            CoverageTimingInventory.Failure.ProjectInventory => "Primary solution project inventory differs.",
+            _ => "Primary solution project did not complete successfully.",
+        });
     }
 
     private static void VerifyNormalization(XDocument raw, XDocument normalized, string root)

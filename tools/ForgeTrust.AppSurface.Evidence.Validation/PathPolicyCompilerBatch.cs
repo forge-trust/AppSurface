@@ -76,7 +76,8 @@ internal static partial class PathPolicyCompilation
         foreach (var project in individual.Select(key => key.ProjectPath).Distinct(PathComparer))
         {
             var entry = RelativePath(workspace.SnapshotRoot, project);
-            var settings = PathPolicyBuildSettings.ForCapture(project, entry, workspace.Configuration);
+            var settings = PathPolicyBuildSettings.ForCapture(project, entry, workspace.Configuration,
+                docsOverlayPath: workspace.ProjectSettings.DocsOverlayPath);
             var arguments = settings.RestoreArguments(project);
             await workspace.AddFixtureArgumentsAsync(entry, arguments, cancellationToken).ConfigureAwait(false);
             await RestoreAsync(arguments, entry).ConfigureAwait(false);

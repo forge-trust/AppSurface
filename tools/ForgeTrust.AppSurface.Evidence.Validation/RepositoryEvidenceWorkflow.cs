@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -180,6 +181,7 @@ internal static class RepositoryEvidenceWorkflow
         var policy = Read<EvidencePolicy>(ValidationInputs.Required(request.Policy, "--policy"), cancellationToken);
         var paths = Read<NormalizedDiffPath[]>(ValidationInputs.Required(request.ChangedPaths, "--changed-paths"), cancellationToken);
         var rootPlan = new EvidencePlanner().Resolve(policy, paths);
+        var coverageRoute = new CoverageRoute(rootPlan);
         foreach (var profile in policy.Profiles) ValidateProfile(profile);
         var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
         ValidationProof.Require(EvidenceProducerCatalog.RepositoryIds.All(id =>
@@ -188,7 +190,7 @@ internal static class RepositoryEvidenceWorkflow
                 || path.PreviousPath == ".github/evidence.policy.json")
             || conservative.Producers.All(producer => rootPlan.Profile.Producers.Any(selected => selected.Id == producer.Id)), "policy changes require conservative evidence");
         var scope = request.Scope;
-        var plan = ResolveScope(policy, paths, scope, request.FullCoverage);
+        var plan = coverageRoute.ProjectScope(policy, scope, request.FullCoverage);
         ValidationConsole.Out.WriteLine($"Evidence profile: {plan.Profile.Id}; rules: {string.Join(", ", plan.MatchedRuleIds)}");
         ValidationConsole.Out.WriteLine("Required producers: " + string.Join(", ", plan.Profile.Producers.Select(producer => producer.Id)));
 
@@ -209,9 +211,7 @@ internal static class RepositoryEvidenceWorkflow
 
         var output = Path.GetFullPath(ValidationInputs.Required(request.Output, "--output"));
         var nativeCoverageDirectory = request.NativeCoverageDirectory;
-        if (request.NativeCoverageContractVersion is not null
-            && !plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId))
-            throw new ValidationUsageException("--native-coverage-contract-version requires a plan that selects solution coverage.");
+        var nativeCoverageContractVersion = coverageRoute.ResolveExecutionContract(request, plan, localExecution is not null);
         ValidationSettings? settings = null;
         RepositoryCheckSettings? checks = null;
         if (operation == RepositoryEvidenceOperation.Run && plan.Profile.Producers.Count > 0)
@@ -228,7 +228,8 @@ internal static class RepositoryEvidenceWorkflow
             checks = new RepositoryCheckSettings(repository, dotnet, output,
                 request.DiffBase, nativeCoverageDirectory, request.DiffFile, coverageCli)
             {
-                NativeCoverageContractVersion = request.NativeCoverageContractVersion ?? 2,
+                NativeCoverageContractVersion = nativeCoverageContractVersion,
+                IncludeKeycloakNativeCoverage = coverageRoute.IncludesKeycloakForContract(nativeCoverageContractVersion),
                 VerifyLocalSourceAsync = localExecution?.VerifySourceAsync,
                 PackageRestoreCache = managedRun?.PackageRestoreCache,
                 CoverageCollectionDirectory = ValidationInputs.OptionalPath(request.CoverageCollection, "--coverage-collection"),
@@ -240,18 +241,8 @@ internal static class RepositoryEvidenceWorkflow
         Directory.CreateDirectory(output);
         await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PlanFileName),
             EvidenceCanonicalJson.Serialize(plan), cancellationToken);
-        await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SelectionFileName), JsonSerializer.Serialize(new
-        {
-            profileId = plan.Profile.Id,
-            requiresPackage = RequiresPackage(plan.Profile),
-            hasProducers = plan.Profile.Producers.Count > 0,
-            requiresCoverage = RequiresCoverage(plan.Profile),
-            requiresSolutionCoverage = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId),
-            requiresScopedCoverage = plan.Profile.Producers.Any(ScopedCoverageProducer.IsScoped),
-            requiresNativeCoverage = RequiresNativeCoverage(rootPlan),
-            requiresPackageChecks = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.PackageChecksId),
-            producerIds = plan.Profile.Producers.Select(producer => producer.Id).ToArray(),
-        }, Program.JsonOptions), cancellationToken);
+        await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SelectionFileName),
+            coverageRoute.SerializeSelection(plan), cancellationToken);
         var summaryPath = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
         await File.WriteAllTextAsync(summaryPath, Summary(plan), cancellationToken);
         if (operation == RepositoryEvidenceOperation.Plan) return null;
@@ -429,6 +420,17 @@ internal static class RepositoryEvidenceWorkflow
     internal static bool RequiresPackage(EvidenceProfile profile) =>
         profile.Producers.Any(producer => producer.Id is EvidenceProducerCatalog.PackedStorageId or EvidenceProducerCatalog.InstalledConsumerId);
 
+    private static bool RequiresKeycloakNativeCoverage(EvidencePlan plan) =>
+        RequiresCoverage(plan.Profile)
+        && plan.ChangedPaths.Any(path => IsKeycloakCoveragePath(path.Path) || IsKeycloakCoveragePath(path.PreviousPath));
+
+    private static bool IsKeycloakCoveragePath(string? path) => path is not null
+        && (path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(NativeCoverageProducerInventory.KeycloakAdapterTestDirectory + "/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Keycloak/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(NativeCoverageProducerInventory.KeycloakCoreTestDirectory + "/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("examples/auth-aspire-keycloak-", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>
     /// Identifies an existing local tool manifest update with optional new, direct Markdown release entries.
     /// Only the native coverage supplement is omitted; all selected producers and direct coverage gates remain required.
@@ -450,28 +452,14 @@ internal static class RepositoryEvidenceWorkflow
     internal static bool RequiresCoverage(EvidenceProfile profile) =>
         profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId || ScopedCoverageProducer.IsScoped(producer));
 
-    /// <summary>
-    /// Whether the cross-platform native coverage matrix is required: only when the shared decision selects the
-    /// repository-wide gate together with another producer. Scoped routes never select it.
-    /// </summary>
-    /// <remarks>
-    /// <c>--full-coverage</c> neither adds nor removes the matrix. It changes only the coverage lane, while
-    /// <paramref name="rootPlan"/> is the unforced decision for the change itself, so a push to <c>main</c> keeps the matrix
-    /// for the same changes that select it on a pull request.
-    /// </remarks>
-    /// <param name="rootPlan">The shared plan resolved from the whole policy, before any lane projection.</param>
-    internal static bool RequiresNativeCoverage(EvidencePlan rootPlan) =>
-        rootPlan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId)
-        && rootPlan.Profile.Producers.Any(producer => producer.Id != EvidenceProducerCatalog.SolutionCoverageId && !ScopedCoverageProducer.IsScoped(producer))
-        && !IsToolManifestOnlyChange(rootPlan.ChangedPaths);
-
-    /// <summary>Projects a validated shared policy into one execution lane without reclassifying changed paths.</summary>
+    /// <summary>Resolves the shared policy once and projects its plan into one execution lane.</summary>
     /// <remarks>
     /// When the shared decision already selects <c>solution-coverage</c>, every scoped coverage producer is dropped:
     /// the repository-wide gate runs every test project and scores every changed line, so a scoped run would only
     /// repeat a subset of it. <paramref name="fullCoverage"/> replaces the coverage lane's selection with the
     /// conservative profile's <c>solution-coverage</c> whatever the changed paths select, so a push to <c>main</c>
     /// always runs the repository-wide gate even after a pull request passed on a scoped route.
+    /// Keycloak coverage uses the repository-wide producer so its ARM64 captures can feed the same gate.
     /// </remarks>
     /// <param name="policy">The validated shared repository policy.</param>
     /// <param name="paths">The complete normalized changed-path inventory.</param>
@@ -483,29 +471,99 @@ internal static class RepositoryEvidenceWorkflow
     {
         ValidationInputs.FullCoverage(fullCoverage, ValidationInputs.Scope(scope));
         var root = new EvidencePlanner().Resolve(policy, paths);
-        var redundantScoped = root.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId)
-            && root.Profile.Producers.Any(ScopedCoverageProducer.IsScoped);
-        if (scope == "all" && !redundantScoped) return root;
-        bool Includes(EvidenceProducerDeclaration producer) => scope switch
+        return new CoverageRoute(root).ProjectScope(policy, scope, fullCoverage);
+    }
+
+    /// <summary>Owns coverage decisions from the unprojected plan and their use in each execution lane.</summary>
+    private sealed class CoverageRoute
+    {
+        private readonly EvidencePlan _root;
+        private readonly bool _hasSolutionCoverage;
+        private readonly bool _requiresKeycloakNativeCoverage;
+        private readonly bool _requiresNativeCoverage;
+        private readonly bool _useV3FanIn;
+
+        internal CoverageRoute(EvidencePlan root)
         {
-            "all" => !ScopedCoverageProducer.IsScoped(producer),
-            "native" => producer.Id is EvidenceProducerCatalog.PackedStorageId or EvidenceProducerCatalog.InstalledConsumerId,
-            "coverage" when fullCoverage => producer.Id == EvidenceProducerCatalog.SolutionCoverageId,
-            "coverage" => producer.Id == EvidenceProducerCatalog.SolutionCoverageId || (!redundantScoped && ScopedCoverageProducer.IsScoped(producer)),
-            _ => producer.Id == EvidenceProducerCatalog.PackageChecksId,
-        };
-        // Resolve the shared decision first, then represent its projection as a deterministic
-        // one-profile policy so the normal planner and manifest verifier can rederive it later.
-        var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
-        var selected = Project(fullCoverage ? conservative : root.Profile, Includes);
-        var fallback = Project(conservative, Includes);
-        var profiles = selected.Id == fallback.Id ? new[] { fallback } : new[] { selected, fallback };
-        // Every path has already participated in the shared decision. Bind the actual inventory
-        // through the plan's diff digest without interpreting file names as bounded rule patterns.
-        EvidencePolicyRule[] rules = [new("selected", "**", selected.Id)];
-        var derived = new EvidencePolicy("lane-" + EvidenceDigest.CanonicalSha256(policy)[..32] + "-" + scope + (fullCoverage ? "-full" : ""),
-            policy.Version, fallback.Id, profiles, rules);
-        return new EvidencePlanner().Resolve(derived, paths);
+            _root = root;
+            _hasSolutionCoverage = root.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
+            _requiresKeycloakNativeCoverage = RequiresKeycloakNativeCoverage(root);
+            // The matrix follows the unforced root decision, even when the coverage lane is forced on main.
+            _requiresNativeCoverage = _requiresKeycloakNativeCoverage || (_hasSolutionCoverage
+                && root.Profile.Producers.Any(producer => producer.Id != EvidenceProducerCatalog.SolutionCoverageId
+                    && !ScopedCoverageProducer.IsScoped(producer))
+                && !IsToolManifestOnlyChange(root.ChangedPaths));
+            _useV3FanIn = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request" && _requiresNativeCoverage;
+        }
+
+        internal bool IncludesKeycloakForContract(int version) => version == 3 && _requiresKeycloakNativeCoverage;
+
+        internal int ResolveExecutionContract(RepositoryEvidenceRequest request, EvidencePlan plan, bool hasLocalSourceVerification)
+        {
+            var version = request.NativeCoverageContractVersion ?? 2;
+            var selectsSolution = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
+            if (request.NativeCoverageContractVersion is not null && !selectsSolution)
+                throw new ValidationUsageException("--native-coverage-contract-version requires a plan that selects solution coverage.");
+            if (request.Operation == RepositoryEvidenceOperation.Run && _useV3FanIn && _requiresKeycloakNativeCoverage
+                && selectsSolution && !hasLocalSourceVerification && version != 3)
+                throw new ValidationUsageException("Selected Keycloak pull-request coverage requires native v3 captures.");
+            return version;
+        }
+
+        internal string SerializeSelection(EvidencePlan plan) => JsonSerializer.Serialize(new
+        {
+            profileId = plan.Profile.Id,
+            requiresPackage = RequiresPackage(plan.Profile),
+            hasProducers = plan.Profile.Producers.Count > 0,
+            requiresCoverage = RequiresCoverage(plan.Profile),
+            requiresSolutionCoverage = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId),
+            requiresScopedCoverage = plan.Profile.Producers.Any(ScopedCoverageProducer.IsScoped),
+            requiresKeycloakNativeCoverage = _requiresKeycloakNativeCoverage,
+            requiresNativeCoverage = _requiresNativeCoverage,
+            useV3FanIn = _useV3FanIn,
+            includeKeycloakNativeCoverage = _useV3FanIn && _requiresKeycloakNativeCoverage,
+            requiresPackageChecks = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.PackageChecksId),
+            producerIds = plan.Profile.Producers.Select(producer => producer.Id).ToArray(),
+        }, Program.JsonOptions);
+
+        internal EvidencePlan ProjectScope(EvidencePolicy policy, string scope, bool fullCoverage)
+        {
+            var root = _root;
+            var hasSolutionCoverage = _hasSolutionCoverage;
+            var promoteKeycloakCoverage = !hasSolutionCoverage && _requiresKeycloakNativeCoverage;
+            var redundantScoped = (hasSolutionCoverage || promoteKeycloakCoverage)
+                && root.Profile.Producers.Any(ScopedCoverageProducer.IsScoped);
+            if (scope == "all" && !redundantScoped) return root;
+            bool Includes(EvidenceProducerDeclaration producer) => scope switch
+            {
+                "all" => !ScopedCoverageProducer.IsScoped(producer),
+                "native" => producer.Id is EvidenceProducerCatalog.PackedStorageId or EvidenceProducerCatalog.InstalledConsumerId,
+                "coverage" when fullCoverage => producer.Id == EvidenceProducerCatalog.SolutionCoverageId,
+                "coverage" => producer.Id == EvidenceProducerCatalog.SolutionCoverageId || (!redundantScoped && ScopedCoverageProducer.IsScoped(producer)),
+                _ => producer.Id == EvidenceProducerCatalog.PackageChecksId,
+            };
+            // Resolve the shared decision first, then represent its projection as a deterministic
+            // one-profile policy so the normal planner and manifest verifier can rederive it later.
+            var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
+            var fallback = Project(conservative, Includes);
+            var selected = fullCoverage ? fallback : Project(root.Profile, Includes);
+            if (!fullCoverage && promoteKeycloakCoverage && scope is "all" or "coverage")
+            {
+                var solution = Project(conservative, producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
+                selected = selected with
+                {
+                    Producers = [.. selected.Producers, .. solution.Producers],
+                    Obligations = [.. selected.Obligations, .. solution.Obligations],
+                };
+            }
+            var profiles = selected.Id == fallback.Id ? new[] { fallback } : new[] { selected, fallback };
+            // Every path has already participated in the shared decision. Bind the actual inventory
+            // through the plan's diff digest without interpreting file names as bounded rule patterns.
+            EvidencePolicyRule[] rules = [new("selected", "**", selected.Id)];
+            var derived = new EvidencePolicy("lane-" + EvidenceDigest.CanonicalSha256(policy)[..32] + "-" + scope + (fullCoverage ? "-full" : ""),
+                policy.Version, fallback.Id, profiles, rules);
+            return new EvidencePlanner().Resolve(derived, root.ChangedPaths);
+        }
     }
 
     private static EvidenceProfile Project(EvidenceProfile profile, Func<EvidenceProducerDeclaration, bool> includes)

@@ -35,7 +35,7 @@ internal static partial class CoverageFanInEngine
             : request.Expected.Limits.GetProperty("operationSeconds").GetInt32()));
         try
         {
-            ValidateRequest(operation, request);
+            var capture = ValidateRequest(operation, request);
             if (request.Expected.ContractVersion == 3)
             {
                 var budget = new CoverageFanInBudget(request.Expected.Bounds.TotalBytes, request.Expected.Bounds.TotalRecords);
@@ -49,7 +49,7 @@ internal static partial class CoverageFanInEngine
                     "Observed collection requires a rebuild; omit noBuild or set it to false.");
             deadline.Token.ThrowIfCancellationRequested();
             await VerifySourceAsync(request, deadline.Token, collecting: operation == "collect").ConfigureAwait(false);
-            if (operation == "collect") return await CollectAsync(request, writers, state, deadline.Token).ConfigureAwait(false);
+            if (operation == "collect") return await CollectAsync(request, capture!, writers, state, deadline.Token).ConfigureAwait(false);
             using var io = new CoverageFanInIO(request.Expected.Bounds, deadline.Token, request.Budget);
             var inputs = InputDirectories(operation, request);
             if (operation == "capture")
@@ -57,11 +57,11 @@ internal static partial class CoverageFanInEngine
             else RejectOverlap(inputs, request.OutputDirectory);
             io.Acquire(inputs.Select(path => (path, false)), requireCoordination: operation != "capture");
             Dictionary<string, byte[]> files;
-            if (operation == "capture") files = Capture(request, io, state);
+            if (capture is not null) files = Capture(request, capture, io, state);
             else
             {
                 var bundles = LoadSet(request, io);
-                state.Observation = bundles[0].Manifest.GetProperty("observation").GetString();
+                state.Observation = bundles[0].Manifest.Observation;
                 state.PrimaryImported = IsImported(bundles[0]);
                 state.Imported = state.PrimaryImported || bundles.Skip(1).Any(IsImported);
                 bool IsImported(CoverageFanInBundle bundle) =>
@@ -190,27 +190,28 @@ internal static partial class CoverageFanInEngine
         return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(context);
     }
 
-    private static void ValidateRequest(string operation, CoverageFanInEngineRequest r)
+    /// <summary>Shares the admitted form and project inventory between preflight and capture.</summary>
+    private sealed record CapturePlan(CoverageFanInCaptureForm Form, string[] Projects);
+
+    /// <summary>Validates an operation and returns its capture plan when it produces a capture.</summary>
+    private static CapturePlan? ValidateRequest(string operation, CoverageFanInEngineRequest r)
     {
         if (string.IsNullOrWhiteSpace(r.RepositoryRoot)) throw new ArgumentException("Explicit repository required.");
         if (operation != "verify" && string.IsNullOrWhiteSpace(r.OutputDirectory)) throw new ArgumentException("Explicit output required.");
+        CoverageFanInCompilerSymbols.ValidateRequest(operation, r);
+        CoverageFanInCaptureForm? form = null;
         if (operation == "capture")
         {
-            _ = Producer(r);
-            if (r.ImportDirectory is not null)
-            {
-                if (r.CoveragePath is not null || r.TimingsPath is not null || r.RawCoveragePath is not null || r.RawCoveragePaths is not null
-                    || string.IsNullOrWhiteSpace(r.OriginalSourceRoot)) throw new ArgumentException("Import selectors conflict.");
-            }
-            else if (r.OriginalSourceRoot is not null
-                || (r.ProducerId == "primary"
-                    ? string.IsNullOrWhiteSpace(r.CoveragePath) || string.IsNullOrWhiteSpace(r.TimingsPath)
-                        || r.RawCoveragePath is not null || r.RawCoveragePaths is not null
-                    : r.RawCoveragePaths is not null
-                        ? r.CoveragePath is not null || r.RawCoveragePath is not null || string.IsNullOrWhiteSpace(r.TimingsPath)
-                        : string.IsNullOrWhiteSpace(r.RawCoveragePath) || r.TimingsPath is not null
-                            || r.CoveragePath is not null && string.IsNullOrWhiteSpace(r.CoveragePath)))
-                throw new ArgumentException("Producer inputs incomplete.");
+            if (r.ImportDirectory is not null) _ = Producer(r);
+
+            var selectors = new CoverageFanInCaptureSelectors(
+                CoveragePath: r.CoveragePath, TimingsPath: r.TimingsPath, RawCoveragePath: r.RawCoveragePath,
+                ImportDirectory: r.ImportDirectory, OriginalSourceRoot: r.OriginalSourceRoot,
+                HasRawCoveragePaths: r.RawCoveragePaths is not null);
+            form = selectors.ResolveFor(r.ProducerId);
+            if (form is null)
+                throw new ArgumentException(r.ImportDirectory is not null
+                    ? "Import selectors conflict." : "Producer inputs incomplete.");
         }
         if (operation is "compose" or "accept" or "verify")
         {
@@ -222,9 +223,22 @@ internal static partial class CoverageFanInEngine
             throw new ArgumentException("Explicit composition required.");
         if (operation == "verify" && string.IsNullOrWhiteSpace(r.AcceptedOutputDirectory))
             throw new ArgumentException("Explicit accepted generation required.");
-        if (operation == "collect" && (r.DeadlineSeconds < 1 || r.DeadlineSeconds > 86400
-            || r.Parallelism < 1 || string.IsNullOrWhiteSpace(r.CollectionDirectory)))
-            throw new ArgumentException("Explicit collection deadline and destination required.");
+        if (operation == "collect")
+        {
+            if (r.DeadlineSeconds < 1 || r.DeadlineSeconds > 86400
+                || r.Parallelism < 1 || string.IsNullOrWhiteSpace(r.CollectionDirectory))
+                throw new ArgumentException("Explicit collection deadline and destination required.");
+
+            // Observed native collection retains indexed originals even for one project.
+            form = r.ProducerId == "primary" ? CoverageFanInCaptureForm.Primary : CoverageFanInCaptureForm.IndexedNative;
+        }
+
+        if (form is null) return null;
+        if (form == CoverageFanInCaptureForm.Import) return new(form.Value, []);
+
+        var projects = ProducerProjects(r.Expected, Producer(r));
+        ValidateCapturePayloadFileCount(r, form.Value, projects.Length);
+        return new(form.Value, projects);
     }
 
     private static JsonElement? Producer(CoverageFanInEngineRequest r) => r.ProducerId == "primary" ? null :
@@ -234,8 +248,10 @@ internal static partial class CoverageFanInEngine
     private static List<string> InputDirectories(string operation, CoverageFanInEngineRequest r)
     {
         if (operation == "capture") return r.ImportDirectory is not null ? [Full(r.ImportDirectory)] :
-            new[] { r.CoveragePath, r.TimingsPath, r.RawCoveragePath }.Concat(r.RawCoveragePaths?.Values ?? []).Where(x => x is not null)
-                .Select(x => Path.GetDirectoryName(Full(x!))!).Distinct(StringComparer.Ordinal).ToList();
+            new[] { r.CoveragePath, r.TimingsPath, r.RawCoveragePath }.Concat(r.RawCoveragePaths?.Values ?? [])
+                .Concat((r.CompilerSymbolAssemblies ?? []).SelectMany(path => new[] { path, CoverageFanInCompilerSymbols.PdbPath(path) }))
+                .Where(x => x is not null).Select(x => Path.GetDirectoryName(Full(x!))!)
+                .Distinct(StringComparer.Ordinal).ToList();
         var paths = new List<string> { Full(r.PrimaryCaptureDirectory!) };
         paths.AddRange(r.SupplementaryCaptureDirectories!.Select(Full));
         if (r.ComposedOutputDirectory is not null) paths.Add(Full(r.ComposedOutputDirectory));

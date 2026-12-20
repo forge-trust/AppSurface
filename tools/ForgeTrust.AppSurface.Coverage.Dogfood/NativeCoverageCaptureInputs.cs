@@ -9,9 +9,6 @@ using ForgeTrust.AppSurface.Evidence.Coverage;
 /// <param name="RawCoveragePaths">Original collector report paths keyed by repository-relative project identity.</param>
 internal sealed record NativeCoverageCaptureInputs(string TimingsPath, IReadOnlyDictionary<string, string> RawCoveragePaths)
 {
-    /// <summary>Filter declared for a capture selected from a collection that ran every test in its projects.</summary>
-    internal const string UnfilteredScope = "solution";
-
     /// <summary>Resolves the exact project inventory from the completed coverage run.</summary>
     /// <param name="collectionRoot">Output directory from the installed coverage run command.</param>
     /// <param name="expectedProjects">The project inventory in the native capture policy, matched ordinally.</param>
@@ -40,7 +37,7 @@ internal sealed record NativeCoverageCaptureInputs(string TimingsPath, IReadOnly
     /// The whole solution inventory is verified before any project is omitted. Selected project entries and reports
     /// are unchanged; only the project list and report count are narrowed, and <c>selectedFrom</c> records the
     /// original timings digest and project count. The collection must not use a test filter, so the policy
-    /// declares <see cref="UnfilteredScope"/> for this capture.
+    /// declares the <c>solution</c> filter for this capture.
     /// </remarks>
     internal static (NativeCoverageCaptureInputs Inputs, byte[] Timings) FromSolutionCollection(string collectionRoot,
         IReadOnlyList<string> solutionProjects, IReadOnlyList<string> nativeProjects, string configuration,

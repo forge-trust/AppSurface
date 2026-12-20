@@ -178,15 +178,22 @@ public sealed class CoverageFanInPolicyTests
         => Assert.Throws<ArgumentException>(() => CoveragePolicyEncoding.Freeze(Policy() with
         { ContractVersion = version }));
 
+    [Theory]
+    [InlineData(CoverageFanInReportProfiles.CoverletCobertura)]
+    [InlineData(CoverageFanInReportProfiles.CoverletCoberturaAsync)]
+    public void PolicyFreezeAcceptsEachSupportedV3ReportProfile(string profileId)
+        => Assert.Equal(profileId, CoveragePolicyEncoding.Freeze(V3Policy() with
+        { ReportProfileId = profileId }).ReportProfileId);
+
     [Fact]
     public void PolicyFreezeRequiresTheExactVersionSpecificProfile()
     {
         Assert.Throws<ArgumentException>(() => CoveragePolicyEncoding.Freeze(Policy() with
-        { ReportProfileId = "coverlet-collector-cobertura-v1" }));
+        { ReportProfileId = CoverageFanInReportProfiles.CoverletCobertura }));
         Assert.Throws<ArgumentException>(() => CoveragePolicyEncoding.Freeze(V3Policy() with
         { ReportProfileId = null }));
         Assert.Throws<ArgumentException>(() => CoveragePolicyEncoding.Freeze(V3Policy() with
-        { ReportProfileId = "coverlet-cobertura-v1" }));
+        { ReportProfileId = "coverlet-collector-cobertura-typo-v1" }));
     }
 
     [Fact]

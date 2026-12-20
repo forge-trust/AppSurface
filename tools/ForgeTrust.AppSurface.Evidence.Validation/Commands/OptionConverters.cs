@@ -35,6 +35,14 @@ internal sealed class EvidenceAttemptConverter : ScalarInputConverter<int?>
             : throw new CommandException("--evidence-attempt must be a positive workflow attempt number.");
 }
 
+/// <summary>Admits Keycloak native coverage only when its explicit true value is supplied.</summary>
+internal sealed class IncludeKeycloakNativeConverter : ScalarInputConverter<bool>
+{
+    /// <inheritdoc />
+    public override bool Convert(string? rawValue) => rawValue == "true" ? true
+        : throw new CommandException("--include-keycloak-native accepts only an explicit true value.");
+}
+
 /// <summary>Converts a switch; a bare switch means true.</summary>
 /// <param name="option">The option name, including its leading dashes.</param>
 internal abstract class SwitchConverter(string option) : ScalarInputConverter<bool>

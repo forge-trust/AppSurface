@@ -58,6 +58,232 @@ public sealed class RepositoryPathPolicyTests
     }
 
     [Fact]
+    public async Task Operation_CompilesDocsFixtureWithTheSourceFromEachSnapshot()
+    {
+        const string project = "tests/fixtures/docs-concept-consumer/DocsConceptConsumer.csproj";
+        const string source = "tests/fixtures/docs-concept-consumer/Paths.cs";
+        const string docsSource = "Web/ForgeTrust.AppSurface.Docs/Marker.cs";
+        const string overlay = "tests/fixtures/DocsPathPolicyReferences.targets";
+        const string originalSource = """
+            using System.IO;
+            using Fixture.Docs;
+
+            public static class DocsFixturePaths
+            {
+                public static string Existing(string root) => Path.Combine(root, Marker.Existing);
+            }
+            """;
+        var overlayContent = await File.ReadAllTextAsync(TestPathUtils.PathUnder(
+            TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), "tests", "fixtures", "DocsPathPolicyReferences.targets"));
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [project] = """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup>
+                        <TargetFramework>net10.0</TargetFramework>
+                      </PropertyGroup>
+                      <ItemGroup>
+                        <PackageReference Include="ForgeTrust.AppSurface.Docs" Version="[$(AppSurfacePackageVersion)]" />
+                      </ItemGroup>
+                    </Project>
+                    """,
+                [source] = originalSource,
+                ["Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj"] = """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                    </Project>
+                    """,
+                [docsSource] = """namespace Fixture.Docs; public static class Marker { public const string Existing = "old"; }""",
+            });
+
+        await repository.CreateBranchAsync("docs-reference", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [overlay] = overlayContent,
+            [docsSource] = """
+                namespace Fixture.Docs;
+                public static class Marker { public const string Existing = "old"; public const string Added = "new"; }
+                """,
+            [source] = originalSource.Replace("    public static string Existing", """
+                    public static string Added(string root) => Path.Combine(root, Marker.Added);
+                    public static string Existing
+                """, StringComparison.Ordinal),
+        });
+
+        var violation = await repository.RunLocalAsync("main");
+
+        AssertExitCode(violation, 1);
+        Assert.Contains(source + ":6:", violation.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain(source + ":7:", violation.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RescansDocsConsumersAfterAnEditToTheDocsProject()
+    {
+        const string docsProject = "Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj";
+        const string directSource = "tests/fixtures/docs-native-consumer/Direct/Caller.cs";
+        const string transitiveSource = "tests/fixtures/docs-native-consumer/Transitive/Caller.cs";
+        const string project = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <DefineConstants>INCLUDE_SHADOW</DefineConstants>
+              </PropertyGroup>
+            </Project>
+            """;
+        const string packageConsumer = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="ForgeTrust.AppSurface.Docs" Version="[$(AppSurfacePackageVersion)]" />
+              </ItemGroup>
+            </Project>
+            """;
+        const string caller = """
+            using System.IO;
+            namespace ReferencedBinding;
+            internal static class Caller
+            {
+                internal static string Read(string root, string child) => Path.Combine(root, child);
+            }
+            """;
+        var overlayContent = await File.ReadAllTextAsync(TestPathUtils.PathUnder(
+            TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), "tests", "fixtures", "DocsPathPolicyReferences.targets"));
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(new Dictionary<string, string>
+        {
+            ["tests/fixtures/DocsPathPolicyReferences.targets"] = overlayContent,
+            ["tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj"] = packageConsumer,
+            ["tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj"] = packageConsumer,
+            ["tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj"] = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../Bridge/DocsNativeBridge.csproj" /></ItemGroup>
+                </Project>
+                """,
+            [docsProject] = project,
+            ["Web/ForgeTrust.AppSurface.Docs/ConditionalDeclaration.cs"] = """
+                namespace ReferencedBinding;
+                #if INCLUDE_SHADOW
+                public static class Path
+                {
+                    public static string Combine(string root, string child) => child;
+                }
+                #endif
+                """,
+            [directSource] = caller,
+            [transitiveSource] = caller,
+        });
+        await repository.CreateBranchAsync("remove-docs-path-binding", new Dictionary<string, string>
+        {
+            [docsProject] = project.Replace("<DefineConstants>INCLUDE_SHADOW</DefineConstants>", "", StringComparison.Ordinal)
+        });
+
+        var violation = await repository.RunLocalAsync("main");
+
+        AssertExitCode(violation, 1);
+        Assert.Contains(directSource + ":", violation.StandardError, StringComparison.Ordinal);
+        Assert.Contains(transitiveSource + ":", violation.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_UsesSnapshotAndConfigurationSpecificConfigPackages()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // The checked-in preparation runner uses Bash and a Git archive-to-tar pipeline; manifest unit coverage remains cross-platform.
+            return;
+        }
+
+        const string packageProject = "tests/config-key-compatibility/packages/ConfigModeFixture/ConfigModeFixture.csproj";
+        const string packageLock = "tests/config-key-compatibility/packages/ConfigModeFixture/packages.lock.json";
+        const string packageSource = "tests/config-key-compatibility/packages/ConfigModeFixture/ModeApi.cs";
+        const string candidateProject = "tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj";
+        const string candidateSource = "tests/config-key-compatibility/candidate-bootstrap/Program.cs";
+        const string basePackageApi = """
+            namespace ConfigModeFixture;
+
+            public static class ModeApi
+            {
+            #if DEBUG
+                public static string DebugOnly() => "debug";
+            #else
+                public static string ReleaseOnly() => "release";
+            #endif
+                public static string BaseOnly() => "base";
+            }
+            """;
+        const string baseCandidateSource = """
+            using System.IO;
+            using ConfigModeFixture;
+
+            internal static class CandidateBootstrap
+            {
+                internal static string StablePath(string root, string child) => Path.Combine(root, child);
+
+                internal static string SelectMode()
+                {
+            #if DEBUG
+                    return ModeApi.DebugOnly() + ModeApi.BaseOnly();
+            #else
+                    return ModeApi.ReleaseOnly() + ModeApi.BaseOnly();
+            #endif
+                }
+            }
+            """;
+
+        var checkout = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var runner = await File.ReadAllTextAsync(TestPathUtils.PathUnder(checkout, "scripts", "verify-config-compatibility.sh"));
+        var baselineOverlay = await File.ReadAllTextAsync(TestPathUtils.PathUnder(checkout,
+            "tests", "config-key-compatibility", "old-build", "Directory.Build.targets"));
+        var inventory = "ForgeTrust.AppSurface.Config.ModeFixture\t" + packageProject + "\tFixtureConfigPackageVersion\n";
+
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["scripts/verify-config-compatibility.sh"] = runner,
+            ["tests/config-key-compatibility/package-family.tsv"] = inventory,
+            [packageProject] = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <PackageId>ForgeTrust.AppSurface.Config.ModeFixture</PackageId>
+                  </PropertyGroup>
+                </Project>
+                """,
+            [packageLock] = """
+                {
+                  "version": 1,
+                  "dependencies": {
+                    "net10.0": {}
+                  }
+                }
+                """,
+            [packageSource] = basePackageApi,
+            [candidateProject] = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="ForgeTrust.AppSurface.Config.ModeFixture" Version="$(FixtureConfigPackageVersion)" />
+                  </ItemGroup>
+                </Project>
+                """,
+            [candidateSource] = baseCandidateSource,
+        });
+
+        await repository.CreateBranchAsync("config-package-modes", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["tests/config-key-compatibility/baseline-commit.txt"] = repository.BaseCommit + "\n",
+            ["tests/config-key-compatibility/old-build/Directory.Build.targets"] = baselineOverlay,
+            [packageSource] = basePackageApi.Replace("BaseOnly", "HeadOnly", StringComparison.Ordinal),
+            [candidateSource] = baseCandidateSource.Replace("BaseOnly", "HeadOnly", StringComparison.Ordinal),
+        });
+
+        var result = await repository.RunLocalAsync("main");
+
+        AssertExitCode(result, 0);
+        Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Operation_UsesGitSnapshotsAndBoundPathSemanticsAcrossSourceKinds()
     {
         await using var repository = await PathPolicyRepository.CreateWithAllSourceKindsAsync();

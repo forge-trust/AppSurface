@@ -11,7 +11,7 @@ internal static class PathPolicyMsBuild
     /// <summary>Unevaluated property reference used by the drivers' UsingTask elements.</summary>
     internal const string ValidatorReference = "$(" + ValidatorProperty + ")";
 
-    /// <summary>Global property pointing to the batch's capture targets during traversal only.</summary>
+    /// <summary>Global import hook used by a batch capture or an isolated Docs overlay.</summary>
     internal const string CaptureImportProperty = "CustomAfterMicrosoftCommonTargets";
 
     /// <summary>Unevaluated import expression used to detect an existing hook before installing ours.</summary>
@@ -47,25 +47,37 @@ internal readonly record struct PathPolicyBuildSettings(
     /// <param name="entry">Normalized repository-relative project or file-based entry path.</param>
     /// <param name="configuration">Requested build configuration.</param>
     /// <returns>Settings that let the SDK discover the framework without running restore.</returns>
-    internal static PathPolicyBuildSettings ForEvaluation(string entry, string configuration) =>
-        new(configuration, TargetFramework: null, Locked: false,
-            StandaloneConsumer: entry.StartsWith("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/", StringComparison.Ordinal),
-            FileBasedConsole: entry == "examples/file-based-console/Program.cs");
+    internal static PathPolicyBuildSettings ForEvaluation(string entry, string configuration)
+    {
+        var fileBasedConsole = entry == "examples/file-based-console/Program.cs";
+        return new(configuration, TargetFramework: null, Locked: false,
+            StandaloneConsumer: fileBasedConsole || entry.StartsWith(
+                "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/", StringComparison.Ordinal),
+            FileBasedConsole: fileBasedConsole);
+    }
+
+    /// <summary>Optional Docs import for inventory. The isolated compiler build receives the same hook via its fixture arguments.</summary>
+    internal string? DocsOverlayPath { get; init; }
 
     /// <summary>Resolves the framework and restore policy before selecting individual or batch capture.</summary>
     /// <param name="input">Absolute project or script path in the snapshot.</param>
     /// <param name="entry">Normalized repository-relative entry path.</param>
     /// <param name="configuration">Requested build configuration.</param>
     /// <param name="framework">Explicit target, omitted during discovery and for file-based programs.</param>
+    /// <param name="docsOverlayPath">When present, Docs consumers use normal project locks instead of a private feed.</param>
     /// <returns>Compiler settings for inventory and build. Isolated package fixtures supply their own locks.</returns>
     internal static PathPolicyBuildSettings ForCapture(string input, string entry, string configuration,
-        string? framework = null) =>
-        ForEvaluation(entry, configuration) with
+        string? framework = null, string? docsOverlayPath = null)
+    {
+        var family = PathPolicyFixtureFeed.GetPackageFamily(entry);
+        var usesProjectLock = family is null || (family == PathPolicyFixturePackages.DocsCandidate && docsOverlayPath is not null);
+        return ForEvaluation(entry, configuration) with
         {
             TargetFramework = framework,
-            Locked = PathPolicyFixtureFeed.GetPackageFamily(entry) is null
+            Locked = usesProjectLock
                 && File.Exists(PathUtils.PathUnder(Path.GetDirectoryName(input)!, "packages.lock.json")),
         };
+    }
 
     private Dictionary<string, string> GlobalProperties()
     {
@@ -89,6 +101,8 @@ internal readonly record struct PathPolicyBuildSettings(
         var properties = GlobalProperties();
         properties["ProvideCommandLineArgs"] = "true";
         properties["EmitCompilerGeneratedFiles"] = "true";
+        if (DocsOverlayPath is not null)
+            properties[PathPolicyMsBuild.CaptureImportProperty] = PathPolicyMsBuild.EscapePath(DocsOverlayPath);
         if (Locked)
             properties["RestoreLockedMode"] = "true";
         return properties;
@@ -108,7 +122,8 @@ internal readonly record struct PathPolicyBuildSettings(
     /// and treats percent escapes in this filename literally.</remarks>
     internal List<string> InventoryArguments(string project, string output) =>
         ["msbuild", project, "-nologo", .. PropertyArguments(CaptureProperties()),
-            "-getProperty:TargetFramework,TargetFrameworks", "-getItem:Compile,ProjectReference", $"-getResultOutputFile:\"{output}\""];
+            "-getProperty:TargetFramework,TargetFrameworks", "-getItem:Compile,ProjectReference," + StagedFixtureSource.ItemName,
+            $"-getResultOutputFile:\"{output}\""];
 
     /// <summary>Restores an owner or traversal without compiling, so ordering can account for newly visible references.</summary>
     /// <param name="input">Absolute project or restore driver path. Individual projects retain automatic response files.</param>
