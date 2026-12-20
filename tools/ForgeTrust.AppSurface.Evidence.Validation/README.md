@@ -888,10 +888,17 @@ When a stage is interrupted, its `InterruptedWhile` field in `proof.json` record
 Candidate dependency keys in the installed tool and prepared host must use a nonempty `package-id/version` with a single separator and exact casing. The tool may bundle a coherent build version that differs from the archive version, because the proof also verifies the bundled assembly bytes. The proof checks two mutated feeds through the same admission code before it installs the candidate CLI. Each entry in `proof.json` under `negatives` records the exact contract that rejected the feed.
 
 For the [packed CLI reuse journey](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePackedReuseJourneyTests.cs),
-`proof.json` records the producer key for each run. The fresh, warm and audit stages share one key with
-both reload variables absent. The two remaining stages use the same store and inputs with explicit
+`proof.json` records the producer key for each coverage run. The fresh, warm and audit stages share one key with
+both reload variables absent. Two further coverage stages use the same store and inputs with explicit
 `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE` values of true and then false. Each must execute and publish
 fresh evidence with a distinct key. Only the fixture processes receive these environment changes.
+
+The [installed CLI test fixture](./fixtures/packed-cli/AlphaDecisionTests.cs) also checks the setting
+inside the test process. It loads a real JSON value, checks the default sources and edits the file.
+The host keeps the initial value by default and picks up the edit when the run opts in. The
+[test producer](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
+runs the same filtered test with each choice. Both runs require fresh discovery and execution.
+The coverage warm hit restores the original reports without starting another test host.
 
 The [neutral and packed reuse proofs](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md#installed-library-proof)
 both require a single private dependency pin with exact ID casing and a closed version range in each framework

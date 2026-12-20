@@ -8,6 +8,12 @@ The repository coverage path is selected by the shared [evidence policy](https:/
 
 Each project follows the [coverage test configuration reload policy](../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload). A mixed project can build before launching tests within the same slot. This leaves the fan-in inventory and required reports unchanged.
 
+Tests that observe JSON edits can pass `--hostBuilder:reloadConfigOnChange=true` when constructing
+that host. To enable reload for an entire test run, set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true`
+on the collecting invocation. Apply the same choice on each participating platform. A host argument
+takes precedence. When using [coverage receipts](./evidence-reuse.md#coverage-reload-and-reuse),
+changing the run setting requires fresh evidence.
+
 ## Current CI path
 
 In [build.yml](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml), the coverage planning job collects event-bound changed paths and resolves the policy. Its `selection.json` exposes `requiresNativeCoverage`, true when root selection includes `solution-coverage` and at least one other producer and the [tool-manifest exception](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#tool-manifest-coverage-selection) does not apply. Only that selection starts the Windows and macOS security-platform jobs, attests the [Linux capture](#linux-capture-from-solution-collection) in `coverage-collection`, downloads all three captures, and enables PR fan-in. The candidate, native captures and primary use the exact event head rather than the synthetic PR merge commit. Each capture records its actual source, SDK, platform, test scope, coverage policy, report hashes, and workflow run identity. The collected PR base supplies the identical patch baseline to all producers. Test-only changes and qualifying tool-manifest updates use the direct patch gate against the solution report. Qualifying tool-manifest updates still run all four evidence producers. Pull requests confined to a mapped leaf package or one test project instead take a [scoped patch coverage route](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes): `requires_solution_coverage` is false, so collection, the native matrix and fan-in are skipped, and the build job runs only the affected test projects. A change to a project file or `packages*.lock.json` file there keeps full-solution coverage. Every non-PR event plans with `--full-coverage true` and keeps the full-solution gate.

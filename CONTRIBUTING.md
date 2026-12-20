@@ -126,6 +126,15 @@ host. Default JSON files still load at startup. To exercise live edits, pass
 `--hostBuilder:reloadConfigOnChange=true` to the host or set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true`
 for the test invocation. Keep application entry points and caller-owned factories independent.
 
+Choose the narrowest opt-in that covers the test. A host argument takes precedence over the run setting.
+In [typed Aspire tests](./Aspire/ForgeTrust.AppSurface.Aspire.Testing/README.md#configuration-reload-in-typed-tests),
+profile arguments affect the graph only. Use the invocation setting to enable both activation and graph reload.
+[Coverage](./Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload) and
+[test evidence](./Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
+set the default in the test host. Its children and [auth factories](./Auth/ForgeTrust.AppSurface.Auth.Testing/README.md#configuration-reload-in-a-factory)
+can inherit it. Run production-default checks in an isolated child with both the `DOTNET_` and
+`ASPNETCORE_` reload variables absent. Keep the parent environment unchanged.
+
 ## Testing child processes
 
 For tests that launch a child process, use a [CliWrap-backed helper](./ForgeTrust.AppSurface.Core/README.md#process-execution-utilities)
