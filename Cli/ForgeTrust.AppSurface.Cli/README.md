@@ -1482,6 +1482,9 @@ appsurface docs --repo .
 Options:
 
 - `--repo`, `-r`: Repository root to preview. Defaults to the current directory.
+- `--project`: Consuming ASP.NET Core project to publish and preview.
+- `--framework`: Target framework to publish when the project targets multiple frameworks. Requires `--project`.
+- `--instance`: Named Docs instance to preview. Requires `--project`.
 - `--urls`, `-u`: Explicit host URL binding, such as `http://127.0.0.1:5189`.
 - `--port`, `-p`: Localhost-only AppSurface Web port shortcut forwarded to the AppSurface Docs host.
 - `--all-hosts`: Binds `--port` previews to localhost and the all-hosts wildcard. Use this only when LAN, container, or other non-loopback preview access is intentional.
@@ -1496,21 +1499,57 @@ Options:
 
 When no endpoint is configured, the command runs the host in `Development` from the selected repository root and chooses the same stable localhost port for that repository or worktree. The CLI keeps routine ASP.NET Core lifecycle logs quiet, prints the resolved docs URL after Kestrel is listening, and then attempts to open that page in the system browser. If browser launch fails, the preview keeps running and reports the URL to open manually. Pass `--port`, `--urls`, `--environment Production`, or endpoint settings such as `ASPNETCORE_URLS`, HTTP/HTTPS ports, or Kestrel endpoints when you intentionally want to bypass that local preview default. `--port 5189` binds `http://localhost:5189`; add `--all-hosts` only when you intentionally want the wildcard binding `http://localhost:5189;http://*:5189`, which can expose the preview host beyond the local machine.
 
+With `--project`, choose either `--urls` for one absolute loopback HTTP or HTTPS origin or `--port` for a loopback port. Supplying both stops preview before publishing. Fixed-port `localhost` addresses work. Use `http://127.0.0.1:0` for an ephemeral port because Kestrel rejects `http://localhost:0`. Repository-backed preview forwards multiple semicolon-separated addresses.
+
+Preview and export use the consuming project's registrations and configuration. Call `services.AddAppSurfaceDocsProjectExportHandoff()` when registering the consuming host so the CLI can resolve its Docs routes and snapshot. When `--instance` selects a named instance, configure its source and routing in the instance's own configuration section. The CLI rejects `--repo`, `--route-root`, `--docs-root`, and `--public-origin` with `--instance` because a host can associate an instance name with any configuration section. Without `--instance`, these options target the default `AppSurfaceDocs` section. Explicitly blank `--project`, `--framework`, and `--instance` values are rejected.
+
+Project-backed static export requires anonymous read access. An authorization-protected instance can render the viewer in the live project under its normal policy. Selecting that instance for static export produces a diagnostic before crawl and leaves the output archive unwritten. Published archives carry the viewer assets used at export time.
+
 Packaged .NET tools usually do not carry ASP.NET Core static web asset manifests. The AppSurface CLI disables static web asset manifest loading for the preview host and relies on AppSurface Docs and RazorWire embedded asset fallbacks instead, so a global or local tool install stays self-contained.
+
+### `appsurface docs likec4 build`
+
+Generate the viewer assets for a consuming project that references the optional [LikeC4 package](../../Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md).
+
+```bash
+appsurface docs likec4 build --project ./DocsHost/DocsHost.csproj
+appsurface docs preview --project ./DocsHost/DocsHost.csproj
+appsurface docs export --project ./DocsHost/DocsHost.csproj --output ./dist/docs --strict
+```
+
+`--project` selects an existing C# project. Use `--framework` to select a framework in a multi-target project. The command restores the project and calls the same MSBuild target as a normal configured build. Supply the model inputs and LikeC4 build options in the consuming project. When MSBuild reports that the target is missing, confirm that the project directly references `ForgeTrust.AppSurface.Docs.LikeC4`.
+
+The explicit build uses the project's default MSBuild configuration, usually `Debug`. Set the `Configuration` environment variable to `Release` to check that configuration. Preview and export publish their own Release output and can reuse the [LikeC4 toolchain cache](../../Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md).
+
+For project-backed preview, `--strict` checks the selected instance's aggregate harvest health before opening its Docs root. Project export applies the selected snapshot's strict harvest and Markdown-fence checks.
 
 ### `appsurface docs export`
 
-Export AppSurface Docs for a repository checkout to static files.
+Export AppSurface Docs from a repository checkout or a consuming project to static files.
 
 ```bash
 appsurface docs export --repo . --output ./dist/docs --mode cdn --strict
+appsurface docs export --project ./DocsHost/DocsHost.csproj --output ./dist/docs --mode cdn --strict
 ```
+
+```text
+CLI creates a private run directory and launches the published project
+  -> consuming host checks anonymous access and pins the Docs snapshot
+  -> child writes the route, concept, diagnostic, and asset handoff
+  -> CLI validates the handoff before crawling and verifies the archive
+  -> CLI stops the child and removes the private run directory
+```
+
+Use an output directory dedicated to the selected export. The generated archive includes the viewer from the pinned snapshot.
 
 Use `cdn` when the output folder will be uploaded to GitHub Pages, Netlify, S3, or a plain CDN. Use `hybrid` only when the exported pages remain behind app-aware routing or live RazorWire frames, forms, streams, or islands. Missing browser assets are never live-route escapes: a CSS reference such as `url('/img/map-image.png')`, an image path with the wrong casing, or a forgotten script file fails with `RWEXPORT003` until the asset is copied, corrected, externalized, or removed.
 
 Options:
 
-- `--repo`, `-r`: Repository root to harvest. Defaults to the current directory.
+- `--repo`, `-r`: Repository root to harvest. Repository-backed export defaults to the current directory. A consuming project with no `--instance` can use this option to override the default Docs source root.
+- `--project`: ASP.NET Core project that hosts AppSurface Docs.
+- `--framework`: Target framework for the consuming project when framework selection is needed.
+- `--instance`: Named Docs instance to export from the consuming project. Omit it to select the default instance.
 - `--output`, `-o`: Output directory for exported static docs. Defaults to `dist/docs`; the directory must be missing or empty before export starts. CI should pass this explicitly and create a fresh output location per run.
 - `--mode`, `-m`: Export mode. `cdn` is the default and validates plus rewrites managed URLs for plain static hosts. Use `hybrid` only when the output still sits behind application-aware routing. Hybrid tolerates missing live/page routes but still validates browser-delivered static assets.
 - `--redirects`: Redirect alias materialization strategy. `html` is the default for GitHub Pages and generic static hosts; it writes tiny alias HTML fallback files. Use `--mode cdn --redirects netlify` for Netlify-compatible CDN publishing; export writes one root `_redirects` file with exact `301!` rules and does not emit alias HTML files. Netlify export rejects self-redirects and conflicting same-source rules after provider path encoding. `--redirects netlify` is rejected with `--mode hybrid`.
@@ -1522,9 +1561,9 @@ Options:
 - `--live-origin`: Optional live origin for split-origin hybrid docs export, such as `https://api.example.com`. Use an absolute `http://` or `https://` origin only, with no path, query, fragment, or userinfo.
 - `--hybrid-credentials`: Credential behavior for RazorWire-managed live calls in split-origin hybrid export: `auto` (default), `include`, or `omit`. `auto` includes credentials when `--live-origin` is set.
 - `--environment`, `-e`: Host environment forwarded to the AppSurface Docs host. Defaults to `Production` for export.
-- `--startup-timeout-seconds`: Seconds to wait for the in-process AppSurface Docs host to start before failing fast. Defaults to `10`; use `0` to disable while investigating intentional pre-bind delays.
+- `--startup-timeout-seconds` sets the startup budget. For a consuming project, it covers publishing, binding the loopback listener, and validating the private handoff. Use `0` to wait without a deadline. The largest finite budget is `4294967.294` seconds.
 
-Export does not expose `--port`, `--urls`, or `--all-hosts`. It binds `http://127.0.0.1:0` internally, resolves the actual Kestrel listener, crawls that URL, then stops the host. Before crawling, it reads the AppSurface Docs route manifest from the in-process host, registers every public canonical docs route as an export seed, registers redirect aliases for source-shaped Markdown URLs and declared aliases, and writes `.appsurface-docs-route-manifest.json` into the export root. Export writes `.appsurface-docs-concepts.json` for every public canonical winner, including pages without an authored ID; `identityCoverage` is `partial` if any page has no ID. It writes the index before `.appsurface-docs-release-manifest.json`, so the exact release manifest covers it. After all final files are materialized, export writes `.appsurface-docs-release-manifest.json`, hashes it, and prints the real copy-ready `releaseManifestSha256` catalog value. Before release hashing, export replaces private canonical-live-URL staging data with validated whole-root ordinary HTML artifact mappings and declares `htmlUrlBase: "export-root"`; see [Frozen archive artifact routes](../../Web/ForgeTrust.AppSurface.Docs/README.md#frozen-archive-artifact-routes). Static HTML keeps publish-root URLs, while frozen search JSON keeps its distinct archive metadata paths. This keeps unlinked-but-public docs pages exportable, gives each alias a proven canonical target before the selected redirect strategy materializes it, lets exact version archives preserve the route identity that existed when the release was captured, and gives the runtime a catalog-pinned integrity proof for mounted archive HTML, JavaScript, CSS, SVG, search payloads, and concept index. Export fails with `ASDOCSARCHIVE005` when unsupported hidden files such as `.nojekyll` or `.well-known/...` are present, so export exact releases to a clean directory before copying the pin. RazorWire `RWEXPORT00x` diagnostics come from the shared export engine: for `RWEXPORT003`, add/copy the missing browser asset, correct path casing, make the URL external/data/hash-only when appropriate, or remove the reference; for `RWEXPORT008`, keep exporter-managed artifact redirects on the same scheme, host, port, and app path, or model the destination as an external reference instead of a static artifact; for `RWEXPORT009`, remove symlinks, junctions, reparse points, or lexical escapes from the generated output tree before retrying. Do not hand-author `_redirects` inside the export output; use `--redirects netlify` so the exporter can validate and own that provider file. See the [version-switching guide](../../guides/version-switching.md) for concept ID authoring, pinned legacy maps, static serving output, and the two-release validation walk-through. Use the generic `razorwire export` command when exporting arbitrary RazorWire apps via `--url`, `--project`, or `--dll`; use `appsurface docs export` when AppSurface owns the AppSurface Docs repository host.
+Export does not expose `--port`, `--urls`, or `--all-hosts`. It binds `http://127.0.0.1:0` internally, resolves the actual Kestrel listener, crawls that URL, then stops the host. Before crawling, it validates the project handoff or reads route metadata from the in-process host. It registers every public canonical docs route as an export seed, registers redirect aliases for source-shaped Markdown URLs and declared aliases, and writes `.appsurface-docs-route-manifest.json` into the export root. Export writes `.appsurface-docs-concepts.json` for every public canonical winner, including pages without an authored ID; `identityCoverage` is `partial` if any page has no ID. It writes the index before `.appsurface-docs-release-manifest.json`, so the exact release manifest covers it. After all final files are materialized, export writes `.appsurface-docs-release-manifest.json`, hashes it, and prints the real copy-ready `releaseManifestSha256` catalog value. Before release hashing, export replaces private canonical-live-URL staging data with validated whole-root ordinary HTML artifact mappings and declares `htmlUrlBase: "export-root"`; see [Frozen archive artifact routes](../../Web/ForgeTrust.AppSurface.Docs/README.md#frozen-archive-artifact-routes). Static HTML keeps publish-root URLs, while frozen search JSON keeps its distinct archive metadata paths. This keeps unlinked-but-public docs pages exportable, gives each alias a proven canonical target before the selected redirect strategy materializes it, lets exact version archives preserve the route identity that existed when the release was captured, and gives the runtime a catalog-pinned integrity proof for mounted archive HTML, JavaScript, CSS, SVG, search payloads, and concept index. Export fails with `ASDOCSARCHIVE005` when unsupported hidden files such as `.nojekyll` or `.well-known/...` are present, so export exact releases to a clean directory before copying the pin. RazorWire `RWEXPORT00x` diagnostics come from the shared export engine: for `RWEXPORT003`, add/copy the missing browser asset, correct path casing, make the URL external/data/hash-only when appropriate, or remove the reference; for `RWEXPORT008`, keep exporter-managed artifact redirects on the same scheme, host, port, and app path, or model the destination as an external reference instead of a static artifact; for `RWEXPORT009`, remove symlinks, junctions, reparse points, or lexical escapes from the generated output tree before retrying. Do not hand-author `_redirects` inside the export output; use `--redirects netlify` so the exporter can validate and own that provider file. See the [version-switching guide](../../guides/version-switching.md) for concept ID authoring, pinned legacy maps, static serving output, and the two-release validation walk-through. Use the generic `razorwire export` command when exporting arbitrary RazorWire apps via `--url`, `--project`, or `--dll`; use `appsurface docs export` when AppSurface owns the AppSurface Docs repository host.
 
 Generated docs export artifacts use the RazorWire [generated export artifact boundary](../../Web/ForgeTrust.RazorWire.Cli/README.md#generated-export-artifact-boundary). The guard covers `.appsurface-docs-route-manifest.json`, exported HTML/CSS/assets, docs partials, redirect alias HTML, `_redirects`, and `.appsurface-docs-release-manifest.json`. `RWEXPORT009` is a local filesystem boundary failure; `RWEXPORT008` is still reserved for unsafe HTTP redirects while fetching exporter-managed artifacts. Invalid nested recommendation data or missing same-tree HTML targets use [`RWEXPORT011`](../../Web/ForgeTrust.RazorWire.Cli/README.md#documentation-recommendation-export); correct the source data and re-export the complete tree before archive verification.
 
@@ -1574,7 +1613,8 @@ Migration map for repo-owned AppSurface Docs export:
 | `--seeds <file>` | `--seeds <file>` |
 | `--output <dir>` | `--output <dir>` |
 | `AppSurfaceDocs__Routing__PublicOrigin=https://docs.example.com` | `--public-origin https://docs.example.com` |
-| `--project`, `--dll`, `--url`, `--app-args`, `--no-build`, `--framework` | use `appsurface export` for arbitrary app export |
+| `--project` and `--framework` | use `appsurface docs export` for a consuming Docs project |
+| `--dll`, `--url`, `--app-args`, `--no-build` | use `appsurface export` for arbitrary app export |
 
 ### `appsurface deployment gcp-cloud-run observe-execution`
 

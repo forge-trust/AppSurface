@@ -295,7 +295,8 @@ def _run_fixture(context, native, runner, fixture, reviewed, control, output, *,
     dispatch = read(reviewed / "dispatch.sh", 131072, deadline=deadline).decode()
     # Reserve retention after setup, including the pinned dispatcher read.
     start = time.monotonic()
-    need(deadline - start > 665, "original-fixture-retention-reserve")
+    # Subtracting a fractional start can round an exact 665-second budget up.
+    need(deadline > start + 665, "original-fixture-retention-reserve")
     try:
         code, _ = runner.run(native.ROOT_PREFIX + ["-c", dispatch, "--", context["generation"],
             fixture[2]] + fixture, start + 630, allow_failure=True)

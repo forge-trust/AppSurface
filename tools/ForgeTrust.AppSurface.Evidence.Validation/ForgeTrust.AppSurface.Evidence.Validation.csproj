@@ -7,6 +7,9 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Command discovery loads ITask. Only the selected SDK process loads the evaluation engine. -->
+    <Reference Include="Microsoft.Build.Framework" HintPath="$(MSBuildToolsPath)/Microsoft.Build.Framework.dll" />
+    <Reference Include="Microsoft.Build" HintPath="$(MSBuildToolsPath)/Microsoft.Build.dll" Private="false" />
     <Compile Include="../shared/NativeCoverageProducerInventory.cs" Link="Shared/NativeCoverageProducerInventory.cs" />
     <Compile Include="../shared/KeycloakCoverageCompilerInputs.cs" Link="Shared/KeycloakCoverageCompilerInputs.cs" />
     <Compile Include="../ForgeTrust.AppSurface.Coverage.Dogfood/NativeCoverageTestInventory.cs" Link="Shared/NativeCoverageTestInventory.cs" />

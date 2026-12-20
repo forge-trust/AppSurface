@@ -148,19 +148,10 @@ public sealed class CoverageArtifactOperationLeaseProcessTests
 
         private static Process Start(string command, string directory, string mode, string? candidateDomain = null)
         {
-            var configuration = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
-                .Parent?.Name ?? "Debug";
-            var probeAssembly = Path.Join(
-                FindRepositoryRoot(),
-                "tests",
-                "ForgeTrust.AppSurface.CoverageLeaseProbe",
-                "bin",
-                configuration,
-                "net10.0",
-                "ForgeTrust.AppSurface.CoverageLeaseProbe.dll");
+            var probeAssembly = CoverageLeaseProbeStager.ResolveAssemblyPath();
             Assert.True(File.Exists(probeAssembly), $"The coverage lease probe was not built: {probeAssembly}");
 
-            var startInfo = new ProcessStartInfo("dotnet")
+            var startInfo = new ProcessStartInfo(TestDotnetHost.ResolveExisting())
             {
                 RedirectStandardInput = command == "hold",
                 RedirectStandardOutput = true,
@@ -174,19 +165,6 @@ public sealed class CoverageArtifactOperationLeaseProcessTests
             if (candidateDomain is not null) startInfo.ArgumentList.Add(candidateDomain);
             return Process.Start(startInfo)
                 ?? throw new InvalidOperationException("The coverage lease probe process could not start.");
-        }
-
-        private static string FindRepositoryRoot()
-        {
-            for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-            {
-                if (File.Exists(Path.Join(directory.FullName, "Cli", "ForgeTrust.AppSurface.Cli.Tests", "ForgeTrust.AppSurface.Cli.Tests.csproj")))
-                {
-                    return directory.FullName;
-                }
-            }
-
-            throw new DirectoryNotFoundException("Could not locate the repository root for the coverage lease probe.");
         }
 
         public async ValueTask DisposeAsync()

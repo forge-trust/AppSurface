@@ -30,7 +30,7 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
         Assert.Matches("src=\"/docs/minisearch\\.min\\.js\\?v=[^\"]+\"", html);
         Assert.Matches("src=\"/docs/search-client\\.js\\?v=[^\"]+\"", html);
 
-        Assert.Equal(0, Microsoft.Playwright.Program.Main(["install", "chromium"]));
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
         using var playwright = await Playwright.CreateAsync();
         await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
         {
@@ -88,7 +88,7 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
         await using var appHost = await StartReadyConsumerAsync();
         var docsSearchUrl = $"{appHost.BaseUrl}/docs/search";
 
-        Assert.Equal(0, Microsoft.Playwright.Program.Main(["install", "chromium"]));
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
         using var playwright = await Playwright.CreateAsync();
         await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
         await using var context = await browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Dark });
@@ -178,7 +178,7 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
     {
         await using var appHost = await StartReadyConsumerAsync();
 
-        Assert.Equal(0, Microsoft.Playwright.Program.Main(["install", "chromium"]));
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
         using var playwright = await Playwright.CreateAsync();
         await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
         await using var context = await browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Light });
@@ -206,7 +206,7 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
     {
         await using var appHost = await StartReadyConsumerAsync();
 
-        Assert.Equal(0, Microsoft.Playwright.Program.Main(["install", "chromium"]));
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
         using var playwright = await Playwright.CreateAsync();
         await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
         await using var context = await browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Light });

@@ -129,7 +129,7 @@ internal sealed class CloudTasksPackageConsumerProof
         }
         finally
         {
-            PackageArtifactWorkflow.TryDeleteProofWorkspace(workspace, Directory.Exists, static directory => Directory.Delete(directory, recursive: true));
+            PackageProofWorkDirectory.TryDelete(workspace);
         }
     }
 
