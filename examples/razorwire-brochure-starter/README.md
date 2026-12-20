@@ -73,6 +73,11 @@ Preview `/social-card.html` at 1200 × 630 in the running app. The export writes
 and leaves out the unlinked HTML. The sample uses system fonts to match the brochure.
 Ship a web font if you need the same typography on different machines or want to reuse cached cards.
 
-Run [the social card check](../razorwire-brochure-starter.tests/verify-social-card.sh) from the
-repository root with Bash and a supported browser. It publishes the sample once to a temporary
-directory, exports that DLL in CDN and hybrid modes, and compares the two PNGs.
+To check both export modes, run this command from the repository root with a supported browser installed.
+
+```bash
+bash examples/razorwire-brochure-starter.tests/verify-social-card.sh
+```
+
+The check publishes the sample once to a temporary directory, exports that DLL in CDN and hybrid
+modes, and compares the two PNGs.
