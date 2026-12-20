@@ -178,19 +178,7 @@ public sealed partial class PackageArtifactValidationTests
                 source: test fixture
                 revalidate_when: fixture changes.
             """);
-        var artifacts = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        return new PackageArtifactRequest(
-            _repositoryRoot,
-            ManifestPath,
-            artifacts,
-            CombineSafeChildPath(artifacts, "package-validation-report.md"),
-            PackageVersion,
-            CombineSafeChildPath(artifacts, "package-artifact-manifest.json"),
-            CombineSafeChildPath(artifacts, "coverage-proof"),
-            CombineSafeChildPath(artifacts, "coverage-proof.md"),
-            CombineSafeChildPath(artifacts, "docs-proof"),
-            CombineSafeChildPath(artifacts, "docs-proof.md"),
-            "https://api.nuget.org/v3/index.json");
+        return CreatePackageWorkflowRequest();
     }
 
     private PackageArtifactWorkflow CreateCloudTasksArtifactWorkflow(
@@ -224,9 +212,7 @@ public sealed partial class PackageArtifactValidationTests
                 throw new InvalidOperationException("simulated repository restore failure");
             if (request.OperationName == "dotnet pack")
             {
-                var output = request.Arguments[request.Arguments.ToList().IndexOf("--output") + 1];
-                var version = request.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))
-                    .Split('=', 2)[1];
+                var (output, version) = ReadPackArguments(request);
                 var project = request.Arguments[1];
                 var packageId = project.EndsWith(CloudTasksProject, StringComparison.Ordinal)
                     ? CloudTasksPackage

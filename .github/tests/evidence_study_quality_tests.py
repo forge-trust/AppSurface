@@ -15,10 +15,17 @@ sys.path.insert(0, str(SCRIPTS))
 
 from evidence_ci_artifacts import InvalidEvidence
 from evidence_study_quality import build_quality, validate_quality
+from evidence_study_replay import (
+    PILOT_UPLOAD_WORKFLOW_BLOB, PILOT_WORKFLOW_BLOBS, validate_study_replay,
+)
 from evidence_study_schedule import ARMS, STATES, parse_schedule
 
 
 DEFINITION_PATH = Path(__file__).resolve().parents[1] / "studies" / "issue-780" / "definition.json"
+PILOT_UPLOAD_LINE = (
+    b"            ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/"
+    b"docs-package-consumer-proof.likec4.*\n"
+)
 
 
 def observations(first_case, package_cases):
@@ -410,6 +417,58 @@ class EvidenceStudyQualityTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 self.assertEqual("", github_output.read_text())
 
+
+    def _read_pilot_replay_fixture(self):
+        workflow = (SCRIPTS.parent / "workflows/evidence-profile-replay.yml").read_bytes()
+        self.assertEqual(1, workflow.count(PILOT_UPLOAD_LINE))
+        previous = workflow.replace(PILOT_UPLOAD_LINE, b"", 1)
+        receipt = DEFINITION_PATH.with_name("untimed-replay-parity.json").read_bytes()
+        return previous, workflow, receipt
+
+    def test_pilot_workflow_upload_is_the_only_reviewed_change(self):
+        previous, workflow, receipt = self._read_pilot_replay_fixture()
+
+        def workflow_blob(data):
+            return sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+        self.assertEqual(PILOT_WORKFLOW_BLOBS[1], workflow_blob(previous))
+        self.assertEqual(PILOT_UPLOAD_WORKFLOW_BLOB, workflow_blob(workflow))
+
+        validate_study_replay(self.definition, receipt, previous)
+        validate_study_replay(self.definition, receipt, workflow)
+        for altered in (workflow + b"\n# unrelated change\n", previous + PILOT_UPLOAD_LINE):
+            with self.subTest(blob=workflow_blob(altered)):
+                with self.assertRaisesRegex(InvalidEvidence, "study-replay-workflow"):
+                    validate_study_replay(self.definition, receipt, altered)
+
+    def test_pilot_workflow_transition_requires_original_run_and_attempt(self):
+        previous, workflow, receipt_bytes = self._read_pilot_replay_fixture()
+        receipt = json.loads(receipt_bytes)
+        for field, value in (("replayRun", 46169069580), ("replayAttempt", 2)):
+            for candidate in (workflow, previous):
+                with self.subTest(field=field, current_blob=sha1(candidate).hexdigest()):
+                    definition = copy.deepcopy(self.definition)
+                    definition["priorUntimedReplayRun" if field == "replayRun" else "priorUntimedReplayAttempt"] = value
+                    changed = {
+                        **receipt, "schemaVersion": 2, field: value,
+                        "ordinaryReferenceSha256": definition["ordinaryReferenceSha256"],
+                    }
+                    amended_bytes = json.dumps(changed).encode()
+                    definition["priorUntimedReplayReportSha256"] = sha256(amended_bytes).hexdigest()
+                    with self.assertRaisesRegex(InvalidEvidence, "study-replay-workflow"):
+                        validate_study_replay(definition, amended_bytes, candidate)
+
+    def test_upload_transition_requires_archived_receipt_digest(self):
+        previous, workflow, receipt_bytes = self._read_pilot_replay_fixture()
+        receipt = json.loads(receipt_bytes)
+        definition = copy.deepcopy(self.definition)
+        receipt["schemaVersion"] = 2
+        receipt["ordinaryReferenceSha256"] = definition["ordinaryReferenceSha256"]
+        amended_bytes = json.dumps(receipt).encode()
+        definition["priorUntimedReplayReportSha256"] = sha256(amended_bytes).hexdigest()
+        with self.assertRaisesRegex(InvalidEvidence, "study-replay-workflow"):
+            validate_study_replay(definition, amended_bytes, workflow)
+        validate_study_replay(definition, amended_bytes, previous)
 
     def test_qualification_requires_a_current_digest_pinned_replay_receipt(self):
         reference = DEFINITION_PATH.with_name("untimed-replay-parity.json")

@@ -165,6 +165,11 @@ public static class AppSurfaceDocsServiceCollectionExtensions
         services.AddRazorWire();
         services.TryAddSingleton<IAppSurfaceDocsHtmlSanitizer, AppSurfaceDocsHtmlSanitizer>();
         services.TryAddSingleton<AppSurfaceDocsHarvestPathPolicy>();
+        services.TryAddSingleton<AppSurfaceDocsMarkdownFenceProviderSet>(sp =>
+            new AppSurfaceDocsMarkdownFenceProviderSet(
+                sp.GetServices<IAppSurfaceDocsMarkdownFenceProvider>(),
+                "default",
+                sp.GetRequiredService<DocsUrlBuilder>()));
         TryAddMarkdownHarvester(services);
         TryAddCSharpDocHarvester(services);
         TryAddJavaScriptDocHarvester(services);
@@ -617,7 +622,8 @@ public static class AppSurfaceDocsServiceCollectionExtensions
                 sp.GetRequiredService<ILogger<MarkdownHarvester>>(),
                 sp.GetRequiredService<ILoggerFactory>(),
                 sp.GetRequiredService<AppSurfaceDocsOptions>(),
-                sp.GetRequiredService<AppSurfaceDocsHarvestPathPolicy>()));
+                sp.GetRequiredService<AppSurfaceDocsHarvestPathPolicy>(),
+                sp.GetRequiredService<AppSurfaceDocsMarkdownFenceProviderSet>()));
     }
 
     private static void TryAddCSharpDocHarvester(IServiceCollection services)

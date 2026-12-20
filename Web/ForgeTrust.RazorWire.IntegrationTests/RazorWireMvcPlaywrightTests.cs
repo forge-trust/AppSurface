@@ -1745,8 +1745,6 @@ public sealed class RazorWireMvcPlaywrightTests
 
 public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
 {
-    private static readonly SemaphoreSlim PlaywrightInstallLock = new(1, 1);
-    private static bool _playwrightInstalled;
     private static readonly Regex ListeningUrlRegex = new(@"Now listening on:\s*(https?://\S+)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex EmptyUserCountRegex = new(
         "id=\"user-count\"[^>]*>\\s*0(?:\\s|<)",
@@ -1807,7 +1805,7 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await EnsurePlaywrightInstalledAsync();
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
 
         _playwright = await Playwright.CreateAsync();
         Browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
@@ -1841,35 +1839,6 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
         finally
         {
             await DisposeAppProcessAsync();
-        }
-    }
-
-    private static async Task EnsurePlaywrightInstalledAsync()
-    {
-        if (_playwrightInstalled)
-        {
-            return;
-        }
-
-        await PlaywrightInstallLock.WaitAsync();
-        try
-        {
-            if (_playwrightInstalled)
-            {
-                return;
-            }
-
-            var exitCode = Microsoft.Playwright.Program.Main(new[] { "install", "chromium" });
-            if (exitCode != 0)
-            {
-                throw new InvalidOperationException($"Playwright browser install failed with exit code {exitCode}.");
-            }
-
-            _playwrightInstalled = true;
-        }
-        finally
-        {
-            PlaywrightInstallLock.Release();
         }
     }
 
@@ -2064,58 +2033,26 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
             BaseAddress = new Uri(baseUrl, UriKind.Absolute)
         };
 
-        using var _ = await WaitForOkAsync(client, "/Reactivity", timeoutCts.Token);
-        await WaitForEmptyUserListAsync(client, "/Reactivity/UserList", timeoutCts.Token);
-        using var __ = await WaitForOkAsync(client, "/Reactivity/FormFailures", timeoutCts.Token);
+        await WaitForWarmupAsync(client, "/Reactivity", timeoutCts.Token);
+        await WaitForWarmupAsync(client, "/Reactivity/UserList", timeoutCts.Token, IsEmptyUserListMarkup);
+        await WaitForWarmupAsync(client, "/Reactivity/FormFailures", timeoutCts.Token);
     }
 
-    private async Task<HttpResponseMessage> WaitForOkAsync(HttpClient client, string path, CancellationToken token)
-    {
-        while (true)
-        {
-            try
-            {
-                var response = await client.GetAsync(path, token);
-                if (response.StatusCode == HttpStatusCode.OK)
-                {
-                    return response;
-                }
-
-                response.Dispose();
-            }
-            catch (HttpRequestException)
-            {
-                // Application is still starting.
-            }
-            catch (TaskCanceledException) when (!token.IsCancellationRequested)
-            {
-                // Retry until the overall warm-up timeout expires.
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                break;
-            }
-
-            await DelayWarmupRetryAsync(token);
-        }
-
-        throw new TimeoutException($"RazorWire MVC warm-up timed out waiting for '{path}'.{Environment.NewLine}{GetRecentLogs()}");
-    }
-
-    private async Task WaitForEmptyUserListAsync(HttpClient client, string path, CancellationToken token)
+    private async Task WaitForWarmupAsync(
+        HttpClient client,
+        string path,
+        CancellationToken token,
+        Func<string, bool>? isReady = null)
     {
         while (true)
         {
             try
             {
                 using var response = await client.GetAsync(path, token);
-                if (response.StatusCode == HttpStatusCode.OK)
+                if (response.StatusCode == HttpStatusCode.OK
+                    && (isReady is null || isReady(await response.Content.ReadAsStringAsync(token))))
                 {
-                    var html = await response.Content.ReadAsStringAsync(token);
-                    if (IsEmptyUserListMarkup(html))
-                    {
-                        return;
-                    }
+                    return;
                 }
             }
             catch (HttpRequestException)
@@ -2134,7 +2071,8 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
             await DelayWarmupRetryAsync(token);
         }
 
-        throw new TimeoutException($"RazorWire MVC warm-up timed out waiting for an empty '{path}' surface.{Environment.NewLine}{GetRecentLogs()}");
+        var surface = isReady is null ? $"'{path}'" : $"an empty '{path}' surface";
+        throw new TimeoutException($"RazorWire MVC warm-up timed out waiting for {surface}.{Environment.NewLine}{GetRecentLogs()}");
     }
 
     private static bool IsEmptyUserListMarkup(string html)
@@ -2182,46 +2120,4 @@ public sealed class RazorWireMvcPlaywrightFixture : IAsyncLifetime
     {
         return string.Join(Environment.NewLine, _appLogs);
     }
-
-    private sealed class CliWrapProcessLease : IAsyncDisposable
-    {
-        private readonly CancellationTokenSource _cancellation = new();
-        private readonly CommandTask<CliCommandResult> _commandTask;
-
-        private CliWrapProcessLease(CliWrap.Command command)
-        {
-            _commandTask = command.ExecuteAsync(_cancellation.Token);
-        }
-
-        public Task<CliCommandResult> Completion => _commandTask.Task;
-
-        public bool IsCancellationRequested => _cancellation.IsCancellationRequested;
-
-        public static CliWrapProcessLease Start(CliWrap.Command command)
-        {
-            return new CliWrapProcessLease(command);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            using var cancellation = _cancellation;
-            using var commandTask = _commandTask;
-
-            await cancellation.CancelAsync();
-
-            try
-            {
-                await commandTask.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-            {
-                // CliWrap converts cancellation into process-tree termination for this test child process.
-            }
-            catch (TimeoutException)
-            {
-                // Best-effort fixture cleanup should not hide the original test failure.
-            }
-        }
-    }
-
 }

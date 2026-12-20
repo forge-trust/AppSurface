@@ -98,7 +98,7 @@ internal static class ReleaseArchiveManifestWriter
         return new ReleaseArchiveManifestSummary(manifestPath, Schema, document.Files.Count, manifestDigest);
     }
 
-    private static IEnumerable<string> EnumerateArchiveFiles(string outputPath, CancellationToken cancellationToken)
+    internal static IEnumerable<string> EnumerateArchiveFiles(string outputPath, CancellationToken cancellationToken)
     {
         if (!Directory.Exists(outputPath))
         {

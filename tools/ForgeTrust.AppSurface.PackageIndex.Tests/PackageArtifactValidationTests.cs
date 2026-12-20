@@ -5060,11 +5060,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         var patchTargetGateRequest = Assert.Single(
             commandRunner.Requests,
             request => request.OperationName == "appsurface coverage gate patch targets");
-        var repositoryRootIndex = patchTargetGateRequest.Arguments.ToList().IndexOf("--repository-root");
-        Assert.InRange(repositoryRootIndex, 0, patchTargetGateRequest.Arguments.Count - 2);
         Assert.Equal(
             patchTargetGateRequest.WorkingDirectory,
-            patchTargetGateRequest.Arguments[repositoryRootIndex + 1]);
+            ReadOption(patchTargetGateRequest.Arguments, "--repository-root"));
         Assert.Contains(
             "Smoke.Browser.Tests/Smoke.Browser.Tests.csproj",
             report.Commands.Single(command => command.OperationName == "appsurface coverage run").StandardOutput,
@@ -5083,12 +5081,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             request => Assert.Equal(["tool", "run", "appsurface", "--"], request.Arguments.Take(4).ToArray()));
         Assert.All(
             commandRunner.Requests.Where(request => request.OperationName is "appsurface canary poll pass" or "appsurface canary poll non-pass"),
-            request =>
-            {
-                var timeoutIndex = request.Arguments.ToList().IndexOf("--timeout");
-                Assert.InRange(timeoutIndex, 0, request.Arguments.Count - 2);
-                Assert.Equal("30s", request.Arguments[timeoutIndex + 1]);
-            });
+            request => Assert.Equal("30s", ReadOption(request.Arguments, "--timeout")));
         Assert.All([canaryPassRequest, canaryNonPassRequest], request =>
         {
             Assert.Contains("--marker-env", request.Arguments);
@@ -7432,11 +7425,11 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Fact]
-    public void PackageArtifactWorkflow_TryDeleteProofWorkspaceIgnoresIoException()
+    public void PackageProofWorkDirectory_TryDeleteIgnoresIoException()
     {
         var deleteCalls = 0;
 
-        PackageArtifactWorkflow.TryDeleteProofWorkspace(
+        PackageProofWorkDirectory.TryDelete(
             "temporary-proof-workspace",
             static _ => true,
             _ =>
@@ -7449,11 +7442,11 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Fact]
-    public void PackageArtifactWorkflow_TryDeleteProofWorkspaceIgnoresUnauthorizedAccessException()
+    public void PackageProofWorkDirectory_TryDeleteIgnoresUnauthorizedAccessException()
     {
         var deleteCalls = 0;
 
-        PackageArtifactWorkflow.TryDeleteProofWorkspace(
+        PackageProofWorkDirectory.TryDelete(
             "temporary-proof-workspace",
             static _ => true,
             _ =>
@@ -7465,8 +7458,30 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.Equal(1, deleteCalls);
     }
 
-    [Fact]
-    public async Task PackageArtifactWorkflow_RunsRestoreBuildPackAndWritesReport()
+    private PackageArtifactRequest CreatePackageWorkflowRequest()
+    {
+        var artifacts = TestPathUtils.PathUnder(_repositoryRoot, "artifacts");
+        return new PackageArtifactRequest(
+            _repositoryRoot,
+            ManifestPath,
+            artifacts,
+            TestPathUtils.PathUnder(artifacts, "package-validation-report.md"),
+            PackageVersion,
+            TestPathUtils.PathUnder(artifacts, "package-artifact-manifest.json"),
+            TestPathUtils.PathUnder(artifacts, "coverage-proof"),
+            TestPathUtils.PathUnder(artifacts, "coverage-proof.md"),
+            TestPathUtils.PathUnder(artifacts, "docs-proof"),
+            TestPathUtils.PathUnder(artifacts, "docs-proof.md"),
+            "https://api.nuget.org/v3/index.json");
+    }
+
+    private PackagePublishPlanResolver CreateWebPackageResolver() =>
+        CreateResolver(new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase)
+        {
+            [WebProject] = CreateMetadata(WebProject, WebPackage)
+        });
+
+    private async Task<PackageArtifactRequest> PrepareWebArtifactWorkflowAsync()
     {
         await WriteFileAsync("packages/package-index.yml",
             """
@@ -7481,7 +7496,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 does_not_include: Extras.
                 start_here_path: Web/ForgeTrust.AppSurface.Web/README.md
             """);
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj", "<Project />");
+        await WriteFileAsync(WebProject, "<Project />");
         await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/README.md", "# Web");
         await WriteFileAsync("packages/third-party-payloads.yml",
             """
@@ -7499,10 +7514,26 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 source: test fixture
                 revalidate_when: fixture changes.
             """);
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        var reportPath = CombineSafeChildPath(artifactDirectory, "package-validation-report.md");
-        var artifactManifestPath = CombineSafeChildPath(artifactDirectory, "package-artifact-manifest.json");
-        var coverageProofWorkDirectory = CombineSafeChildPath(artifactDirectory, "coverage-proof");
+        return CreatePackageWorkflowRequest();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PackageArtifactWorkflow_RunsRestoreBuildPackAndWritesReport(bool nestedCoverageReport)
+    {
+        var request = await PrepareWebArtifactWorkflowAsync();
+        var artifactDirectory = request.ArtifactsOutputPath;
+        var coverageDirectory = nestedCoverageReport
+            ? TestPathUtils.PathUnder(artifactDirectory, "reports")
+            : artifactDirectory;
+        if (nestedCoverageReport)
+        {
+            request = request with { CoverageProofReportPath = TestPathUtils.PathUnder(coverageDirectory, "coverage-proof.md") };
+        }
+        var reportPath = request.ReportPath;
+        var artifactManifestPath = request.ArtifactManifestPath;
+        var coverageProofWorkDirectory = request.CoverageProofWorkDirectory;
         Directory.CreateDirectory(artifactDirectory);
         Directory.CreateDirectory(CombineSafeChildPath(coverageProofWorkDirectory, "consumer"));
         var staleCoverageProofProject = CombineSafeChildPath(coverageProofWorkDirectory, "consumer/Stale.csproj");
@@ -7515,30 +7546,13 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         var coverageProofWorkflow = new RecordingCoverageCliConsumerProofWorkflow(succeeded: true);
         var docsProofWorkflow = new RecordingDocsPackageConsumerProofWorkflow(succeeded: true);
         var workflow = new PackageArtifactWorkflow(
-            CreateResolver(new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj"] = CreateMetadata(
-                    "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
-                    "ForgeTrust.AppSurface.Web")
-            }),
+            CreateWebPackageResolver(),
             commandRunner,
             new PackageArtifactValidator(),
             coverageProofWorkflow,
             docsProofWorkflow);
 
-        var report = await workflow.RunAsync(
-            new PackageArtifactRequest(
-                _repositoryRoot,
-                ManifestPath,
-                artifactDirectory,
-                reportPath,
-                PackageVersion,
-                artifactManifestPath,
-                coverageProofWorkDirectory,
-                CombineSafeChildPath(artifactDirectory, "coverage-proof.md"),
-                CombineSafeChildPath(artifactDirectory, "docs-proof"),
-                CombineSafeChildPath(artifactDirectory, "docs-proof.md"),
-                "https://api.nuget.org/v3/index.json"));
+        var report = await workflow.RunAsync(request);
 
         Assert.Single(report.Entries);
         Assert.Single(coverageProofWorkflow.Requests);
@@ -7570,7 +7584,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.True(File.Exists(reportPath), $"Expected report at {reportPath}.");
         Assert.Contains("Coverage CLI consumer proof", await File.ReadAllTextAsync(reportPath), StringComparison.Ordinal);
         Assert.Contains("Docs package consumer proof", await File.ReadAllTextAsync(reportPath), StringComparison.Ordinal);
-        var coverageEvidencePath = CombineSafeChildPath(artifactDirectory, "coverage-cli-consumer-proof.evidence.json");
+        Assert.True(File.Exists(request.CoverageProofReportPath));
+        var coverageEvidencePath = TestPathUtils.PathUnder(coverageDirectory, "coverage-cli-consumer-proof.evidence.json");
         Assert.True(File.Exists(coverageEvidencePath), $"Expected public-safe evidence at {coverageEvidencePath}.");
         using var evidenceDocument = JsonDocument.Parse(await File.ReadAllTextAsync(coverageEvidencePath));
         Assert.Equal(
@@ -7592,65 +7607,16 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public async Task PackageArtifactWorkflow_IncludesRestoreStandardOutputWhenRepositoryRestoreFails()
     {
-        await WriteFileAsync("packages/package-index.yml",
-            """
-            packages:
-              - project: Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj
-                product_family: appsurface
-                classification: public
-                publish_decision: publish
-                order: 10
-                use_when: Install this first.
-                includes: Base web hosting.
-                does_not_include: Extras.
-                start_here_path: Web/ForgeTrust.AppSurface.Web/README.md
-            """);
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj", "<Project />");
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/README.md", "# Web");
-        await WriteFileAsync("packages/third-party-payloads.yml",
-            """
-            schema_version: 1
-            audits:
-              - id: workflow-fixture-proof
-                package_id: ForgeTrust.AppSurface.Web
-                applies_to:
-                  - README.md
-                evidence_kind: fixture_audit
-                source_paths:
-                  - packages/package-index.yml
-                reason: Keeps the workflow test focused on command orchestration.
-                reviewed_on: 2026-06-07
-                source: test fixture
-                revalidate_when: fixture changes.
-            """);
-
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
+        var request = await PrepareWebArtifactWorkflowAsync();
         var commandRunner = new FailedRepositoryRestoreCommandRunner();
         var workflow = new PackageArtifactWorkflow(
-            CreateResolver(new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj"] = CreateMetadata(
-                    "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
-                    "ForgeTrust.AppSurface.Web")
-            }),
+            CreateWebPackageResolver(),
             commandRunner,
             new PackageArtifactValidator(),
             new RecordingCoverageCliConsumerProofWorkflow(succeeded: true),
             new RecordingDocsPackageConsumerProofWorkflow(succeeded: true));
 
-        var error = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(
-            new PackageArtifactRequest(
-                _repositoryRoot,
-                ManifestPath,
-                artifactDirectory,
-                CombineSafeChildPath(artifactDirectory, "package-validation-report.md"),
-                PackageVersion,
-                CombineSafeChildPath(artifactDirectory, "package-artifact-manifest.json"),
-                CombineSafeChildPath(artifactDirectory, "coverage-proof"),
-                CombineSafeChildPath(artifactDirectory, "coverage-proof.md"),
-                CombineSafeChildPath(artifactDirectory, "docs-proof"),
-                CombineSafeChildPath(artifactDirectory, "docs-proof.md"),
-                "https://api.nuget.org/v3/index.json")));
+        var error = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(request));
 
         Assert.Contains("restore stdout diagnostic", error.Message, StringComparison.Ordinal);
         var restoreRequest = Assert.Single(commandRunner.Requests);
@@ -7658,16 +7624,211 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.True(restoreRequest.IncludeStandardOutputOnFailure);
     }
 
-    [Theory]
-    [InlineData(true, false, false)]
-    [InlineData(false, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(false, true, true)]
-    public async Task PackageArtifactWorkflow_HandlesTailwindProofEvidenceLifecycle(
-        bool proofFails,
-        bool includeProducerIdentity,
-        bool consumerClosureIsInvalid)
+    /// <summary>Named runs of the Tailwind proof and subsequent publication steps.</summary>
+    public enum TailwindProofCase
     {
+        /// <summary>The Tailwind command fails and both diagnostics are writable.</summary>
+        ProofFailed,
+
+        /// <summary>The Tailwind command fails and the proof report cannot be written.</summary>
+        ProofReportUnwritable,
+
+        /// <summary>The Tailwind command fails and the validation report cannot be written.</summary>
+        ValidationReportUnwritable,
+
+        /// <summary>A local run completes without a producer identity.</summary>
+        LocalSuccess,
+
+        /// <summary>A trusted producer writes a proof subject.</summary>
+        ProducerSuccess,
+
+        /// <summary>The consumer assets omit the required Tailwind package.</summary>
+        InvalidClosure,
+
+        /// <summary>The later LikeC4 proof fails after Tailwind succeeds.</summary>
+        LikeC4Failed,
+
+        /// <summary>A validated artifact disappears before the manifest is written.</summary>
+        ManifestFailed,
+
+        /// <summary>Coverage cancels the run after a successful Tailwind proof.</summary>
+        CancelledDuringCoverage,
+
+        /// <summary>The Tailwind proof itself is cancelled.</summary>
+        CancelledDuringTailwind
+    }
+
+    [Theory]
+    [InlineData(TailwindProofCase.ProofFailed)]
+    [InlineData(TailwindProofCase.ProofReportUnwritable)]
+    [InlineData(TailwindProofCase.ValidationReportUnwritable)]
+    [InlineData(TailwindProofCase.LocalSuccess)]
+    [InlineData(TailwindProofCase.ProducerSuccess)]
+    [InlineData(TailwindProofCase.InvalidClosure)]
+    [InlineData(TailwindProofCase.LikeC4Failed)]
+    [InlineData(TailwindProofCase.ManifestFailed)]
+    [InlineData(TailwindProofCase.CancelledDuringCoverage)]
+    [InlineData(TailwindProofCase.CancelledDuringTailwind)]
+    public async Task PackageArtifactWorkflow_HandlesTailwindProofEvidenceLifecycle(TailwindProofCase scenario)
+    {
+        var (request, tailwindProofReportPath) = await PrepareTailwindWorkflowAsync(scenario);
+        var artifactDirectory = request.ArtifactsOutputPath;
+        var artifactManifestPath = request.ArtifactManifestPath;
+        var commandRunner = new TailwindPackageRecordingCommandRunner(scenario);
+        using var cancellation = new CancellationTokenSource();
+        var sourceIdentityChecks = new List<(string RepositoryRoot, string SourceCommit)>();
+        var workflow = new PackageArtifactWorkflow(
+            CreateResolver(new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase)
+            {
+                [WebProject] = CreateMetadata(WebProject, WebPackage),
+                ["Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj"] = CreateMetadata(
+                    "Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj",
+                    "ForgeTrust.AppSurface.Web.Tailwind"),
+                [LikeC4Project] = CreateMetadata(LikeC4Project, LikeC4Package)
+            }),
+            commandRunner,
+            new PackageArtifactValidator(),
+            new RecordingCoverageCliConsumerProofWorkflow(succeeded: true, onRun: report =>
+            {
+                if (scenario == TailwindProofCase.ManifestFailed)
+                {
+                    var webArtifact = Assert.Single(report.Entries, entry => entry.PackageId == WebPackage);
+                    File.Delete(webArtifact.ArtifactPath);
+                }
+
+                if (scenario == TailwindProofCase.CancelledDuringCoverage)
+                {
+                    cancellation.Cancel();
+                }
+            }),
+            new RecordingDocsPackageConsumerProofWorkflow(succeeded: true),
+            (repositoryRoot, sourceCommit, _) =>
+            {
+                sourceIdentityChecks.Add((repositoryRoot, sourceCommit));
+                return Task.CompletedTask;
+            });
+
+        var includeProducerIdentity = scenario is TailwindProofCase.ProducerSuccess
+            or TailwindProofCase.InvalidClosure
+            or TailwindProofCase.LikeC4Failed
+            or TailwindProofCase.ManifestFailed
+            or TailwindProofCase.CancelledDuringCoverage;
+        var sourceCommit = new string('a', 40);
+        if (includeProducerIdentity)
+        {
+            request = request with
+            {
+                RepositoryId = "1",
+                ProducerRunId = "123",
+                ProducerAttempt = "1",
+                SourceCommit = sourceCommit
+            };
+        }
+
+        PackageIndexException? proofFailure = null;
+        if (IsTailwindProofFailure(scenario))
+        {
+            proofFailure = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(request, cancellation.Token));
+            Assert.StartsWith("simulated tailwind proof stderr", proofFailure.Message, StringComparison.Ordinal);
+        }
+        else if (scenario == TailwindProofCase.InvalidClosure)
+        {
+            var error = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(request, cancellation.Token));
+            Assert.Contains("did not resolve the Tailwind package", error.Message, StringComparison.Ordinal);
+        }
+        else if (scenario == TailwindProofCase.LikeC4Failed)
+        {
+            var error = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(request, cancellation.Token));
+            Assert.Equal("simulated later LikeC4 proof failure", error.Message);
+            Assert.Contains(commandRunner.Requests, command => command.OperationName == "LikeC4 packed consumer proof");
+            Assert.False(File.Exists(artifactManifestPath));
+        }
+        else if (scenario == TailwindProofCase.ManifestFailed)
+        {
+            var error = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(request, cancellation.Token));
+            Assert.Contains("Validated artifact", error.Message, StringComparison.Ordinal);
+            Assert.False(File.Exists(artifactManifestPath));
+        }
+        else if (scenario is TailwindProofCase.CancelledDuringCoverage or TailwindProofCase.CancelledDuringTailwind)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => workflow.RunAsync(request, cancellation.Token));
+            Assert.False(File.Exists(artifactManifestPath));
+        }
+        else
+        {
+            await workflow.RunAsync(request, cancellation.Token);
+        }
+
+        if (includeProducerIdentity)
+        {
+            Assert.Equal([(_repositoryRoot, sourceCommit)], sourceIdentityChecks);
+        }
+        else
+        {
+            Assert.Empty(sourceIdentityChecks);
+        }
+
+        var proofRequest = Assert.Single(commandRunner.Requests, request => request.OperationName == "Tailwind packed consumer proof");
+        var workDirectory = ReadOption(proofRequest.Arguments, "--work-directory");
+        var reportDestination = ReadOption(proofRequest.Arguments, "--report-path");
+        Assert.False(workDirectory.StartsWith(artifactDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(tailwindProofReportPath, reportDestination);
+        if (proofFailure is not null)
+        {
+            await AssertRetainedTailwindFailureAsync(scenario, request, workDirectory, tailwindProofReportPath, proofFailure);
+            return;
+        }
+
+        Assert.False(Directory.Exists(workDirectory), "Only a failed Tailwind proof should keep its workspace.");
+        var subjectPath = TestPathUtils.PathUnder(artifactDirectory, TailwindProofSubjectService.FileName);
+        if (scenario == TailwindProofCase.ProducerSuccess)
+        {
+            await AssertTailwindSubjectAsync(request, subjectPath);
+        }
+        else if (scenario == TailwindProofCase.LocalSuccess)
+        {
+            Assert.False(File.Exists(tailwindProofReportPath), "A successful rerun should remove stale failure evidence.");
+        }
+        else
+        {
+            Assert.False(File.Exists(subjectPath));
+            if (scenario == TailwindProofCase.InvalidClosure)
+            {
+                Assert.True(File.Exists(artifactManifestPath), "Artifact validation completed before the invalid resolved closure was rejected.");
+            }
+        }
+    }
+
+    private static async Task AssertTailwindSubjectAsync(PackageArtifactRequest request, string subjectPath)
+    {
+        Assert.True(File.Exists(subjectPath), "A successful proof with trusted producer identity should write its subject.");
+        var subjectBytes = await File.ReadAllBytesAsync(subjectPath);
+        var subjectHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(subjectBytes)).ToLowerInvariant();
+        var validatedSubject = await TailwindProofSubjectService.ValidateAsync(
+            subjectPath,
+            request.ArtifactsOutputPath,
+            request.ArtifactManifestPath,
+            subjectHash,
+            "1",
+            "123",
+            request.SourceCommit!,
+            "456",
+            CancellationToken.None);
+        Assert.Equal("1", validatedSubject.RepositoryId);
+        Assert.Equal("123", validatedSubject.ProducerRunId);
+        Assert.Equal(request.SourceCommit!, validatedSubject.SourceCommit);
+        Assert.Equal(2, validatedSubject.FirstPartyPackages.Count);
+    }
+
+    private static bool IsTailwindProofFailure(TailwindProofCase scenario) =>
+        scenario is TailwindProofCase.ProofFailed
+            or TailwindProofCase.ProofReportUnwritable
+            or TailwindProofCase.ValidationReportUnwritable;
+
+    private async Task<(PackageArtifactRequest Request, string ProofReportPath)> PrepareTailwindWorkflowAsync(
+        TailwindProofCase scenario)
+    {
+        var includeLikeC4 = scenario == TailwindProofCase.LikeC4Failed;
         await WriteFileAsync("packages/package-index.yml",
             """
             packages:
@@ -7689,8 +7850,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 includes: Host-scoped Tailwind resolution.
                 does_not_include: Native runtime payloads.
                 start_here_path: Web/ForgeTrust.AppSurface.Web.Tailwind/README.md
-            """);
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj", "<Project />");
+            """ + Environment.NewLine + (includeLikeC4 ? LikeC4PackageEntry(order: 15) : string.Empty));
+        await WriteFileAsync(WebProject, "<Project />");
         await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/README.md", "# Web");
         await WriteFileAsync("Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj", "<Project />");
         await WriteFileAsync("Web/ForgeTrust.AppSurface.Web.Tailwind/README.md", "# Tailwind");
@@ -7714,196 +7875,95 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 reviewed_on: 2026-06-07
                 source: test fixture
                 revalidate_when: fixture changes.
-            """);
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        var reportPath = CombineSafeChildPath(artifactDirectory, "package-validation-report.md");
-        var artifactManifestPath = CombineSafeChildPath(artifactDirectory, "package-artifact-manifest.json");
-        var tailwindProofReportPath = CombineSafeChildPath(artifactDirectory, "tailwind-package-consumer-proof.md");
+            """ + Environment.NewLine + (includeLikeC4 ? LikeC4Audit : string.Empty));
+        if (includeLikeC4)
+        {
+            await WriteLikeC4ProjectAsync();
+        }
+
+        var request = CreatePackageWorkflowRequest();
+        var artifactDirectory = request.ArtifactsOutputPath;
+        var reportPath = request.ReportPath;
+        var tailwindProofReportPath = TestPathUtils.PathUnder(artifactDirectory, "tailwind-package-consumer-proof.md");
         Directory.CreateDirectory(artifactDirectory);
-        await File.WriteAllTextAsync(tailwindProofReportPath, "stale successful proof", Encoding.UTF8);
-        var commandRunner = new TailwindPackageRecordingCommandRunner(proofFails, consumerClosureIsInvalid);
-        var sourceIdentityChecks = new List<(string RepositoryRoot, string SourceCommit)>();
-        var workflow = new PackageArtifactWorkflow(
-            CreateResolver(new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj"] = CreateMetadata(
-                    "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
-                    "ForgeTrust.AppSurface.Web"),
-                ["Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj"] = CreateMetadata(
-                    "Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj",
-                    "ForgeTrust.AppSurface.Web.Tailwind")
-            }),
-            commandRunner,
-            new PackageArtifactValidator(),
-            new RecordingCoverageCliConsumerProofWorkflow(succeeded: true),
-            new RecordingDocsPackageConsumerProofWorkflow(succeeded: true),
-            (repositoryRoot, sourceCommit, _) =>
-            {
-                sourceIdentityChecks.Add((repositoryRoot, sourceCommit));
-                return Task.CompletedTask;
-            });
-
-        var request = new PackageArtifactRequest(
-            _repositoryRoot,
-            ManifestPath,
-            artifactDirectory,
-            reportPath,
-            PackageVersion,
-            artifactManifestPath,
-            CombineSafeChildPath(artifactDirectory, "coverage-proof"),
-            CombineSafeChildPath(artifactDirectory, "coverage-proof.md"),
-            CombineSafeChildPath(artifactDirectory, "docs-proof"),
-            CombineSafeChildPath(artifactDirectory, "docs-proof.md"),
-            "https://api.nuget.org/v3/index.json");
-        var sourceCommit = new string('a', 40);
-        if (includeProducerIdentity)
+        if (scenario == TailwindProofCase.ProofReportUnwritable)
         {
-            request = request with
-            {
-                RepositoryId = "1",
-                ProducerRunId = "123",
-                ProducerAttempt = "1",
-                SourceCommit = sourceCommit
-            };
-        }
-
-        if (proofFails)
-        {
-            var error = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(request));
-            Assert.Contains("simulated tailwind proof stderr", error.Message, StringComparison.Ordinal);
-        }
-        else if (consumerClosureIsInvalid)
-        {
-            var error = await Assert.ThrowsAsync<PackageIndexException>(() => workflow.RunAsync(request));
-            Assert.Contains("did not resolve the Tailwind package", error.Message, StringComparison.Ordinal);
+            Directory.CreateDirectory(tailwindProofReportPath);
         }
         else
         {
-            await workflow.RunAsync(request);
+            await File.WriteAllTextAsync(tailwindProofReportPath, "stale successful proof", Encoding.UTF8);
         }
 
-        if (includeProducerIdentity)
-            Assert.Equal([(_repositoryRoot, sourceCommit)], sourceIdentityChecks);
-        else
-            Assert.Empty(sourceIdentityChecks);
+        if (scenario == TailwindProofCase.ValidationReportUnwritable)
+        {
+            Directory.CreateDirectory(reportPath);
+        }
 
-        var proofRequest = Assert.Single(commandRunner.Requests, request => request.OperationName == "Tailwind packed consumer proof");
-        var workDirectory = proofRequest.Arguments[proofRequest.Arguments.ToList().IndexOf("--work-directory") + 1];
-        var reportDestination = proofRequest.Arguments[proofRequest.Arguments.ToList().IndexOf("--report-path") + 1];
-        Assert.False(workDirectory.StartsWith(artifactDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(CombineSafeChildPath(artifactDirectory, "tailwind-package-consumer-proof.md"), reportDestination);
-        if (proofFails)
+        return (request, tailwindProofReportPath);
+    }
+
+    private static async Task AssertRetainedTailwindFailureAsync(
+        TailwindProofCase scenario,
+        PackageArtifactRequest request,
+        string workDirectory,
+        string tailwindProofReportPath,
+        PackageIndexException proofFailure)
+    {
+        var reportPath = request.ReportPath;
+        Assert.True(Directory.Exists(workDirectory), "A failed proof workspace should be retained for investigation.");
+        try
         {
-            Assert.True(Directory.Exists(workDirectory), "A failed proof workspace should be retained for investigation.");
-            Assert.True(File.Exists(tailwindProofReportPath), "A failed proof must publish failure evidence instead of retaining stale success evidence.");
-            var proofReport = await File.ReadAllTextAsync(tailwindProofReportPath);
-            Assert.Contains("Status: **failed**", proofReport, StringComparison.Ordinal);
-            Assert.Contains("simulated tailwind proof stderr", proofReport, StringComparison.Ordinal);
-            var validationReport = await File.ReadAllTextAsync(reportPath);
-            Assert.Contains("Workspace retained for investigation", validationReport, StringComparison.Ordinal);
-            Assert.Contains("simulated tailwind proof stderr", validationReport, StringComparison.Ordinal);
-            Assert.False(File.Exists(artifactManifestPath), "A failed Tailwind proof must not produce a publishable artifact manifest.");
+            Assert.False(File.Exists(request.ArtifactManifestPath), "A failed Tailwind proof must not produce a publishable artifact manifest.");
+            if (scenario != TailwindProofCase.ProofFailed)
+            {
+                var original = Assert.IsType<PackageIndexException>(proofFailure.InnerException);
+                Assert.Equal("simulated tailwind proof stderr", original.Message);
+                var failedReport = scenario == TailwindProofCase.ProofReportUnwritable ? tailwindProofReportPath : reportPath;
+                Assert.Contains(failedReport, proofFailure.Message, StringComparison.Ordinal);
+                Assert.Contains(workDirectory, proofFailure.Message, StringComparison.Ordinal);
+                Assert.False(File.Exists(reportPath));
+            }
+
+            if (scenario != TailwindProofCase.ProofReportUnwritable)
+            {
+                var proofReport = await File.ReadAllTextAsync(tailwindProofReportPath);
+                Assert.Contains("Status: **failed**", proofReport, StringComparison.Ordinal);
+                Assert.Contains("simulated tailwind proof stderr", proofReport, StringComparison.Ordinal);
+            }
+
+            if (scenario == TailwindProofCase.ProofFailed)
+            {
+                var validationReport = await File.ReadAllTextAsync(reportPath);
+                Assert.Contains("Workspace retained for investigation", validationReport, StringComparison.Ordinal);
+                Assert.Contains(workDirectory, validationReport, StringComparison.Ordinal);
+                Assert.Contains("simulated tailwind proof stderr", validationReport, StringComparison.Ordinal);
+            }
         }
-        else if (consumerClosureIsInvalid)
+        finally
         {
-            Assert.False(Directory.Exists(workDirectory), "The proof workspace should be removed when producer subject creation fails.");
-            Assert.False(File.Exists(CombineSafeChildPath(artifactDirectory, TailwindProofSubjectService.FileName)));
-            Assert.True(File.Exists(artifactManifestPath), "Artifact validation completed before the invalid resolved closure was rejected.");
-        }
-        else if (includeProducerIdentity)
-        {
-            Assert.False(Directory.Exists(workDirectory), "The proof workspace should be removed after producer subject creation.");
-            var subjectPath = CombineSafeChildPath(artifactDirectory, TailwindProofSubjectService.FileName);
-            Assert.True(File.Exists(subjectPath), "A successful proof with trusted producer identity should write its subject.");
-            var subjectBytes = await File.ReadAllBytesAsync(subjectPath);
-            var subjectHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(subjectBytes)).ToLowerInvariant();
-            var validatedSubject = await TailwindProofSubjectService.ValidateAsync(
-                subjectPath,
-                artifactDirectory,
-                artifactManifestPath,
-                subjectHash,
-                "1",
-                "123",
-                sourceCommit,
-                "456",
-                CancellationToken.None);
-            Assert.Equal("1", validatedSubject.RepositoryId);
-            Assert.Equal("123", validatedSubject.ProducerRunId);
-            Assert.Equal(sourceCommit, validatedSubject.SourceCommit);
-            Assert.Equal(2, validatedSubject.FirstPartyPackages.Count);
-        }
-        else
-        {
-            Assert.False(Directory.Exists(workDirectory), "The external proof workspace should be removed after its report is written.");
-            Assert.False(File.Exists(tailwindProofReportPath), "A successful rerun should remove stale failure evidence.");
+            PackageProofWorkDirectory.TryDelete(workDirectory);
         }
     }
 
     [Fact]
     public async Task PackageArtifactWorkflow_DoesNotWriteArtifactManifestWhenCoverageProofFails()
     {
-        await WriteFileAsync("packages/package-index.yml",
-            """
-            packages:
-              - project: Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj
-                product_family: appsurface
-                classification: public
-                publish_decision: publish
-                order: 10
-                use_when: Install this first.
-                includes: Base web hosting.
-                does_not_include: Extras.
-                start_here_path: Web/ForgeTrust.AppSurface.Web/README.md
-            """);
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj", "<Project />");
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/README.md", "# Web");
-        await WriteFileAsync("packages/third-party-payloads.yml",
-            """
-            schema_version: 1
-            audits:
-              - id: workflow-fixture-proof
-                package_id: ForgeTrust.AppSurface.Web
-                applies_to:
-                  - README.md
-                evidence_kind: fixture_audit
-                source_paths:
-                  - packages/package-index.yml
-                reason: Keeps the workflow test focused on command orchestration.
-                reviewed_on: 2026-06-07
-                source: test fixture
-                revalidate_when: fixture changes.
-            """);
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        var reportPath = CombineSafeChildPath(artifactDirectory, "package-validation-report.md");
-        var artifactManifestPath = CombineSafeChildPath(artifactDirectory, "package-artifact-manifest.json");
+        var request = await PrepareWebArtifactWorkflowAsync();
+        var artifactDirectory = request.ArtifactsOutputPath;
+        var reportPath = request.ReportPath;
+        var artifactManifestPath = request.ArtifactManifestPath;
         Directory.CreateDirectory(artifactDirectory);
         await File.WriteAllTextAsync(artifactManifestPath, "stale manifest", Encoding.UTF8);
         var workflow = new PackageArtifactWorkflow(
-            CreateResolver(new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj"] = CreateMetadata(
-                    "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
-                    "ForgeTrust.AppSurface.Web")
-            }),
+            CreateWebPackageResolver(),
             new RecordingCommandRunner(),
             new PackageArtifactValidator(),
             new RecordingCoverageCliConsumerProofWorkflow(succeeded: false),
             new RecordingDocsPackageConsumerProofWorkflow(succeeded: true));
 
         var error = await Assert.ThrowsAsync<PackageIndexException>(
-            () => workflow.RunAsync(
-                new PackageArtifactRequest(
-                    _repositoryRoot,
-                    ManifestPath,
-                    artifactDirectory,
-                    reportPath,
-                    PackageVersion,
-                    artifactManifestPath,
-                    CombineSafeChildPath(artifactDirectory, "coverage-proof"),
-                    CombineSafeChildPath(artifactDirectory, "coverage-proof.md"),
-                    CombineSafeChildPath(artifactDirectory, "docs-proof"),
-                    CombineSafeChildPath(artifactDirectory, "docs-proof.md"),
-                    "https://api.nuget.org/v3/index.json")));
+            () => workflow.RunAsync(request));
 
         Assert.Contains("Coverage CLI consumer proof failed", error.Message, StringComparison.Ordinal);
         Assert.True(File.Exists(reportPath), $"Expected failure report at {reportPath}.");
@@ -8075,69 +8135,22 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public async Task PackageArtifactWorkflow_DoesNotWriteArtifactManifestWhenBothProofsFail()
     {
-        await WriteFileAsync("packages/package-index.yml",
-            """
-            packages:
-              - project: Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj
-                product_family: appsurface
-                classification: public
-                publish_decision: publish
-                order: 10
-                use_when: Install this first.
-                includes: Base web hosting.
-                does_not_include: Extras.
-                start_here_path: Web/ForgeTrust.AppSurface.Web/README.md
-            """);
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj", "<Project />");
-        await WriteFileAsync("Web/ForgeTrust.AppSurface.Web/README.md", "# Web");
-        await WriteFileAsync("packages/third-party-payloads.yml",
-            """
-            schema_version: 1
-            audits:
-              - id: workflow-fixture-proof
-                package_id: ForgeTrust.AppSurface.Web
-                applies_to:
-                  - README.md
-                evidence_kind: fixture_audit
-                source_paths:
-                  - packages/package-index.yml
-                reason: Keeps the workflow test focused on command orchestration.
-                reviewed_on: 2026-06-07
-                source: test fixture
-                revalidate_when: fixture changes.
-            """);
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        var reportPath = CombineSafeChildPath(artifactDirectory, "package-validation-report.md");
-        var artifactManifestPath = CombineSafeChildPath(artifactDirectory, "package-artifact-manifest.json");
-        var docsProofReportPath = CombineSafeChildPath(artifactDirectory, "docs-proof.md");
+        var request = await PrepareWebArtifactWorkflowAsync();
+        var artifactDirectory = request.ArtifactsOutputPath;
+        var reportPath = request.ReportPath;
+        var artifactManifestPath = request.ArtifactManifestPath;
+        var docsProofReportPath = request.DocsProofReportPath;
         Directory.CreateDirectory(artifactDirectory);
         await File.WriteAllTextAsync(artifactManifestPath, "stale manifest", Encoding.UTF8);
         var workflow = new PackageArtifactWorkflow(
-            CreateResolver(new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj"] = CreateMetadata(
-                    "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
-                    "ForgeTrust.AppSurface.Web")
-            }),
+            CreateWebPackageResolver(),
             new RecordingCommandRunner(),
             new PackageArtifactValidator(),
             new RecordingCoverageCliConsumerProofWorkflow(succeeded: false),
             new RecordingDocsPackageConsumerProofWorkflow(succeeded: false));
 
         var error = await Assert.ThrowsAsync<PackageIndexException>(
-            () => workflow.RunAsync(
-                new PackageArtifactRequest(
-                    _repositoryRoot,
-                    ManifestPath,
-                    artifactDirectory,
-                    reportPath,
-                    PackageVersion,
-                    artifactManifestPath,
-                    CombineSafeChildPath(artifactDirectory, "coverage-proof"),
-                    CombineSafeChildPath(artifactDirectory, "coverage-proof.md"),
-                    CombineSafeChildPath(artifactDirectory, "docs-proof"),
-                    docsProofReportPath,
-                    "https://api.nuget.org/v3/index.json")));
+            () => workflow.RunAsync(request));
 
         Assert.Contains("Coverage CLI consumer proof failed", error.Message, StringComparison.Ordinal);
         Assert.Contains("Docs package consumer proof failed", error.Message, StringComparison.Ordinal);
@@ -10306,6 +10319,25 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         }
     }
 
+    private static string ReadOption(IReadOnlyList<string> arguments, string option)
+    {
+        var index = arguments.ToList().IndexOf(option);
+        if (index < 0 || index + 1 >= arguments.Count)
+        {
+            throw new InvalidOperationException($"Expected option '{option}'.");
+        }
+
+        return arguments[index + 1];
+    }
+
+    private static (string Output, string Version) ReadPackArguments(CommandRunRequest request)
+    {
+        var output = ReadOption(request.Arguments, "--output");
+        var version = request.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))
+            .Split('=', 2)[1];
+        return (output, version);
+    }
+
     private sealed class RecordingCommandRunner : ICommandRunner
     {
         public List<CommandRunRequest> Requests { get; } = [];
@@ -10317,10 +10349,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             Requests.Add(request);
             if (request.OperationName == "dotnet pack")
             {
-                var outputIndex = request.Arguments.ToList().IndexOf("--output");
-                var artifactsDirectory = request.Arguments[outputIndex + 1];
-                var packageVersion = request.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))
-                    .Split('=', 2)[1];
+                var (artifactsDirectory, packageVersion) = ReadPackArguments(request);
                 WritePackage(
                     artifactsDirectory,
                     "ForgeTrust.AppSurface.Web",
@@ -10346,17 +10375,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         }
     }
 
-    private sealed class TailwindPackageRecordingCommandRunner : ICommandRunner
+    private sealed class TailwindPackageRecordingCommandRunner(TailwindProofCase scenario) : ICommandRunner
     {
-        private readonly bool _failTailwindProof;
-        private readonly bool _writeInvalidTailwindAssets;
-
-        public TailwindPackageRecordingCommandRunner(bool failTailwindProof = false, bool writeInvalidTailwindAssets = false)
-        {
-            _failTailwindProof = failTailwindProof;
-            _writeInvalidTailwindAssets = writeInvalidTailwindAssets;
-        }
-
         public List<CommandRunRequest> Requests { get; } = [];
 
         public Task<CommandRunResult> RunAsync(CommandRunRequest request, CancellationToken cancellationToken)
@@ -10364,14 +10384,17 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             Requests.Add(request);
             if (request.OperationName == "dotnet pack")
             {
-                var outputIndex = request.Arguments.ToList().IndexOf("--output");
-                var artifactsDirectory = request.Arguments[outputIndex + 1];
-                var packageVersion = request.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))
-                    .Split('=', 2)[1];
+                var (artifactsDirectory, packageVersion) = ReadPackArguments(request);
                 var projectPath = request.Arguments[1];
-                var packageId = projectPath.Contains("Web.Tailwind", StringComparison.Ordinal)
-                    ? "ForgeTrust.AppSurface.Web.Tailwind"
-                    : "ForgeTrust.AppSurface.Web";
+                var packageId = WebPackage;
+                if (projectPath.EndsWith(LikeC4Project, StringComparison.Ordinal))
+                {
+                    packageId = LikeC4Package;
+                }
+                else if (projectPath.Contains("Web.Tailwind", StringComparison.Ordinal))
+                {
+                    packageId = "ForgeTrust.AppSurface.Web.Tailwind";
+                }
                 WritePackage(
                     artifactsDirectory,
                     packageId,
@@ -10382,17 +10405,28 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                         : null);
             }
 
-            if (_failTailwindProof && request.OperationName == "Tailwind packed consumer proof")
+            if (scenario == TailwindProofCase.LikeC4Failed && request.OperationName == "LikeC4 packed consumer proof")
             {
-                return Task.FromException<CommandRunResult>(new PackageIndexException("simulated tailwind proof stderr"));
+                return Task.FromException<CommandRunResult>(new PackageIndexException("simulated later LikeC4 proof failure"));
             }
 
             if (request.OperationName == "Tailwind packed consumer proof")
             {
-                var workDirectory = request.Arguments[request.Arguments.ToList().IndexOf("--work-directory") + 1];
-                var assetsPath = Path.Combine(workDirectory, "consumer", "obj", "project.assets.json");
+                if (scenario == TailwindProofCase.CancelledDuringTailwind)
+                {
+                    return Task.FromCanceled<CommandRunResult>(new CancellationToken(canceled: true));
+                }
+
+                if (IsTailwindProofFailure(scenario))
+                {
+                    return Task.FromException<CommandRunResult>(new PackageIndexException("simulated tailwind proof stderr"));
+                }
+
+                var workDirectory = ReadOption(request.Arguments, "--work-directory");
+                var assetsPath = TestPathUtils.PathUnder(workDirectory, "consumer", "obj", "project.assets.json");
                 Directory.CreateDirectory(Path.GetDirectoryName(assetsPath)!);
-                File.WriteAllText(assetsPath, CreateTailwindConsumerAssets(request.Arguments[request.Arguments.ToList().IndexOf("--package-version") + 1], _writeInvalidTailwindAssets));
+                var version = ReadOption(request.Arguments, "--package-version");
+                File.WriteAllText(assetsPath, CreateTailwindConsumerAssets(version, scenario == TailwindProofCase.InvalidClosure));
             }
 
             return Task.FromResult(new CommandRunResult(string.Empty, string.Empty));
@@ -10463,10 +10497,14 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     private sealed class RecordingCoverageCliConsumerProofWorkflow : ICoverageCliConsumerProofWorkflow
     {
         private readonly bool _succeeded;
+        private readonly Action<PackageArtifactValidationReport>? _onRun;
 
-        public RecordingCoverageCliConsumerProofWorkflow(bool succeeded)
+        public RecordingCoverageCliConsumerProofWorkflow(
+            bool succeeded,
+            Action<PackageArtifactValidationReport>? onRun = null)
         {
             _succeeded = succeeded;
+            _onRun = onRun;
         }
 
         public List<CoverageCliConsumerProofRequest> Requests { get; } = [];
@@ -10477,6 +10515,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             CancellationToken cancellationToken)
         {
             Requests.Add(request);
+            _onRun?.Invoke(validationReport);
             var selectedArtifact = validationReport.Entries
                 .Select(entry => new CoverageCliConsumerProofSelectedArtifact(
                     entry.PackageId,
@@ -10935,17 +10974,6 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             }
 
             return new ExternalCommandResult(exitCode, standardOutput, standardError);
-        }
-
-        private static string ReadOption(IReadOnlyList<string> arguments, string option)
-        {
-            var index = arguments.ToList().IndexOf(option);
-            if (index < 0 || index + 1 >= arguments.Count)
-            {
-                throw new InvalidOperationException($"Expected option '{option}'.");
-            }
-
-            return arguments[index + 1];
         }
 
         private static void CreateCoverageRunArtifacts(

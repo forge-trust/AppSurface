@@ -5,6 +5,7 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -53,11 +54,11 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         // A later failure inside the key callback retains its generic, exception-redacted reason.
         Assert.Equal(mode == "fail-after-first" ? "reuse.material_failed" : "reuse.sdk_unavailable", decision.Reason);
         if (mode == "fail-after-first")
-            Assert.True(File.Exists(TestPathUtils.PathUnder(repository.Root, "sdk-probe.first-query")));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(repository.Root, SdkFirstQueryFile)));
         Assert.Equal("suppressed", decision.Publication);
         Assert.DoesNotContain("private-sdk-probe-error-marker", decision.Diagnostic ?? string.Empty, StringComparison.Ordinal);
         if (mode != "unlaunchable")
-            Assert.Equal(mode, await File.ReadAllTextAsync(TestPathUtils.PathUnder(repository.Root, "sdk-probe.observed")));
+            Assert.Equal(mode, await File.ReadAllTextAsync(TestPathUtils.PathUnder(repository.Root, SdkObservedFile)));
         Assert.True(runner.TestInvocationCount > 0);
         Assert.True(File.Exists(TestPathUtils.PathUnder(output, "coverage", "coverage.cobertura.xml")));
     }
@@ -78,8 +79,8 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             TestPathUtils.PathUnder(repository.Root, "receipts"), TimeSpan.FromSeconds(3), cancellation.Token);
         try
         {
-            var childPid = TestPathUtils.PathUnder(repository.Root, "sdk-probe.child-pid");
-            var rootPid = TestPathUtils.PathUnder(repository.Root, "sdk-probe.root-pid");
+            var childPid = TestPathUtils.PathUnder(repository.Root, SdkChildPidFile);
+            var rootPid = TestPathUtils.PathUnder(repository.Root, SdkRootPidFile);
             while (!File.Exists(childPid) || !File.Exists(rootPid))
             {
                 // gstack-timing-ok: readiness waits for published PIDs, not elapsed-time evidence.
@@ -113,7 +114,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             try
             {
                 cancellation.Cancel();
-                await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, "stop-sdk-probe"), "stop");
+                await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, SdkStopFile), "stop");
                 if (child is not null)
                 {
                     try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
@@ -158,7 +159,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             decision.Diagnostic);
         Assert.Equal("suppressed", decision.Publication);
         Assert.DoesNotContain("private-sdk-probe-error-marker", decision.Diagnostic ?? string.Empty, StringComparison.Ordinal);
-        Assert.Equal("nonzero", await File.ReadAllTextAsync(TestPathUtils.PathUnder(repository.Root, "sdk-probe.observed")));
+        Assert.Equal("nonzero", await File.ReadAllTextAsync(TestPathUtils.PathUnder(repository.Root, SdkObservedFile)));
         Assert.Equal(0, runner.TestInvocationCount);
     }
 
@@ -180,7 +181,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             Assert.Equal("Miss", decision.Status);
             Assert.NotNull(decision.ProducerKey);
         });
-        var invocationCount = await File.ReadAllLinesAsync(TestPathUtils.PathUnder(repository.Root, "sdk-probe.invocations"));
+        var invocationCount = await File.ReadAllLinesAsync(TestPathUtils.PathUnder(repository.Root, SdkInvocationsFile));
         // One invocation-wide query plus one live key-material query for each coverage producer.
         Assert.Equal(3, invocationCount.Length);
         Assert.Equal(0, runner.TestInvocationCount);
@@ -208,7 +209,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         Assert.Equal("reuse.solution_required", decision.Reason);
         Assert.Null(decision.ProducerKey);
         Assert.Equal(0, runner.TestInvocationCount);
-        Assert.False(File.Exists(TestPathUtils.PathUnder(repository.Root, "sdk-probe.invocations")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(repository.Root, SdkInvocationsFile)));
         Assert.False(Directory.Exists(store));
     }
 
@@ -247,8 +248,8 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         Assert.NotEqual(firstKey, Assert.Single(stableB.Decisions).ProducerKey);
         Assert.Equal("restored", Assert.Single(restored.Decisions).Publication);
         Assert.Equal(freshTestCount, runner.TestInvocationCount);
-        Assert.True(File.Exists(TestPathUtils.PathUnder(repository.Root, "sdk-probe.first-query")));
-        Assert.Equal("change", await File.ReadAllTextAsync(TestPathUtils.PathUnder(repository.Root, "sdk-probe.observed")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(repository.Root, SdkFirstQueryFile)));
+        Assert.Equal("change", await File.ReadAllTextAsync(TestPathUtils.PathUnder(repository.Root, SdkObservedFile)));
 
         Task<EvidenceReuseRunResult> RunAsync(string name) => resolver.RunAsync(plan, null, solution,
             TestPathUtils.PathUnder(repository.Root, name), false, false,
@@ -366,7 +367,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             TestPathUtils.PathUnder(repository.Root, "receipts"), TimeSpan.FromSeconds(3), cancellation.Token);
         try
         {
-            var pid = TestPathUtils.PathUnder(repository.Root, "sdk-probe.pid");
+            var pid = TestPathUtils.PathUnder(repository.Root, SdkPidFile);
             while (!File.Exists(pid))
             {
                 deadline.Token.ThrowIfCancellationRequested();
@@ -386,7 +387,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             try
             {
                 cancellation.Cancel();
-                await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, "stop-sdk-probe"), "stop");
+                await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, SdkStopFile), "stop");
                 if (query is not null)
                 {
                     try { await query.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
@@ -466,8 +467,8 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             _directory = Directory.GetCurrentDirectory();
             var values = new Dictionary<string, string?>
             {
-                ["APPSURFACE_IDENTITY_SDK_PROBE_ROOT"] = root,
-                ["APPSURFACE_IDENTITY_SDK_PROBE_MODE"] = mode,
+                [SdkRootVariable] = root,
+                [SdkModeVariable] = mode,
                 ["APPSURFACE_ARTIFACT_HOME"] = TestPathUtils.PathUnder(root, "history"),
                 ["GITHUB_ACTIONS"] = null,
             };
@@ -499,7 +500,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             CoverageLeaseProbeStager.DeleteAfterExit(ExecutablePath);
         }
 
-        internal void SetMode(string mode) => Environment.SetEnvironmentVariable("APPSURFACE_IDENTITY_SDK_PROBE_MODE", mode);
+        internal void SetMode(string mode) => Environment.SetEnvironmentVariable(SdkModeVariable, mode);
     }
 
     private sealed class ThrowOnProgressWriter : TextWriter

@@ -15,6 +15,85 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     private readonly string _root = Directory.CreateTempSubdirectory("path-policy-infrastructure-").FullName;
     private readonly RepositoryGitChanges _changes = new();
 
+    private const int SharingViolation = unchecked((int)0x80070020);
+    private const int LockViolation = unchecked((int)0x80070021);
+
+    [Theory]
+    [InlineData(SharingViolation)]
+    [InlineData(LockViolation)]
+    public async Task Scratch_RetriesOnlyDeletionWhenWindowsReleasesAnSdkFile(int hresult)
+    {
+        var scans = 0;
+        var deletions = 0;
+        var result = await PathPolicyScratch.RunWithCleanupAsync(() => Task.FromResult(++scans), () =>
+        {
+            if (++deletions == 1)
+                throw new IOException("File still in use", hresult);
+        }, windows: true);
+
+        Assert.Equal(1, result);
+        Assert.Equal(1, scans);
+        Assert.Equal(2, deletions);
+    }
+
+    [Theory]
+    [InlineData(true, SharingViolation, 4)]
+    [InlineData(false, SharingViolation, 1)]
+    [InlineData(true, unchecked((int)0x80070005), 1)]
+    public async Task Scratch_ReportsCleanupFailureAfterSuccessfulScan(bool windows, int hresult, int expectedAttempts)
+    {
+        var failure = new IOException("Cannot delete", hresult);
+        var attempts = 0;
+        var error = await Assert.ThrowsAsync<IOException>(() =>
+            PathPolicyScratch.RunWithCleanupAsync(() => Task.FromResult(0), () =>
+            {
+                attempts++;
+                throw failure;
+            }, windows));
+
+        Assert.Same(failure, error);
+        Assert.Equal(expectedAttempts, attempts);
+    }
+
+    [Fact]
+    public async Task Scratch_PreservesCompilerFailureWhenWindowsCannotRemoveTheSnapshot()
+    {
+        using var diagnostics = new StringWriter();
+        ValidationConsole.Use(TextWriter.Null, diagnostics);
+        var compilerFailure = new InvalidOperationException("SDK compiler-context acquisition failed: error CS0103");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyScratch.RunWithCleanupAsync(() => Task.FromException<int>(compilerFailure),
+                () => throw new IOException("Locked file\nsecond line", SharingViolation), windows: true));
+
+        Assert.Same(compilerFailure, error);
+        Assert.Contains("Locked file second line", diagnostics.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Scratch_PreservesCallerCancellationWhenCleanupIsDenied()
+    {
+        using var diagnostics = new StringWriter();
+        ValidationConsole.Use(TextWriter.Null, diagnostics);
+        var cancelled = new CancellationToken(canceled: true);
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            PathPolicyScratch.RunWithCleanupAsync(() => Task.FromCanceled<int>(cancelled),
+                () => throw new UnauthorizedAccessException("Denied"), windows: true));
+
+        Assert.Equal(cancelled, error.CancellationToken);
+        Assert.Contains("Denied", diagnostics.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Scratch_DoesNotHideUnexpectedCleanupErrors()
+    {
+        var failure = new InvalidOperationException("Unexpected failure");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            PathPolicyScratch.RunWithCleanupAsync(() => Task.FromException<int>(new IOException()),
+                () => throw failure, windows: true));
+
+        Assert.Same(failure, error);
+    }
+
     [Fact]
     public void SafeText_BoundsDiagnosticsAndRemovesWorkflowLineBreaks()
     {

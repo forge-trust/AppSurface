@@ -1,13 +1,27 @@
 namespace ForgeTrust.AppSurface.Testing;
 
-/// <summary>Stages the built CoverageLeaseProbe as a renamed executable for test fixtures.</summary>
+/// <summary>Locates the built CoverageLeaseProbe and stages renamed executables for test fixtures.</summary>
 public static class CoverageLeaseProbeStager
 {
+    private const string ProbeName = "ForgeTrust.AppSurface.CoverageLeaseProbe";
+    private const string DefaultTargetFramework = "net10.0";
     private const int AccessDenied = unchecked((int)0x80070005);
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int LockViolation = unchecked((int)0x80070021);
     private const int MaxDeleteRetries = 50;
     private static readonly TimeSpan DeleteRetryDelay = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>Resolves the probe assembly in the current test configuration's build output.</summary>
+    /// <param name="targetFramework">The probe target framework directory, which defaults to <c>net10.0</c>.</param>
+    /// <returns>The full assembly path, whether or not the probe has been built.</returns>
+    /// <remarks>
+    /// Use this path when launching the probe through <c>dotnet</c>. Call <see cref="Stage"/> when a renamed
+    /// apphost is required. Callers can check the returned path to report a fixture-specific build failure.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The repository root cannot be found from the test output.</exception>
+    /// <exception cref="ArgumentException">The target framework is not a valid relative path segment.</exception>
+    public static string ResolveAssemblyPath(string targetFramework = DefaultTargetFramework) =>
+        TestPathUtils.PathUnder(ResolveOutputDirectory(targetFramework), ProbeName + ".dll");
 
     /// <summary>
     /// Copies the current test configuration's CoverageLeaseProbe build output and creates a renamed apphost.
@@ -16,7 +30,8 @@ public static class CoverageLeaseProbeStager
     /// The fixture directory that will contain the copied build output. It is created when needed.
     /// </param>
     /// <param name="executableName">
-    /// The staged apphost name without an extension. Windows appends <c>.exe</c>.
+    /// A single file name. Omit the suffix on Windows because staging always appends <c>.exe</c>.
+    /// Unix uses the name verbatim, including any extension supplied by the caller.
     /// </param>
     /// <returns>The full path to the renamed apphost.</returns>
     /// <remarks>
@@ -34,12 +49,8 @@ public static class CoverageLeaseProbeStager
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(executableName);
 
-        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var configuration = new DirectoryInfo(
-            AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).Parent!.Name;
-        var source = TestPathUtils.PathUnder(repository, "tests", "ForgeTrust.AppSurface.CoverageLeaseProbe", "bin",
-            configuration, "net10.0");
-        var appHostName = "ForgeTrust.AppSurface.CoverageLeaseProbe" + (OperatingSystem.IsWindows() ? ".exe" : "");
+        var source = ResolveOutputDirectory(DefaultTargetFramework);
+        var appHostName = ProbeName + (OperatingSystem.IsWindows() ? ".exe" : "");
         var appHostPath = TestPathUtils.PathUnder(source, appHostName);
         if (!File.Exists(appHostPath))
             throw new FileNotFoundException(
@@ -57,6 +68,14 @@ public static class CoverageLeaseProbeStager
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
         return stagedExecutable;
+    }
+
+    private static string ResolveOutputDirectory(string targetFramework)
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var configuration = new DirectoryInfo(
+            AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)).Parent?.Name ?? "Debug";
+        return TestPathUtils.PathUnder(repository, "tests", ProbeName, "bin", configuration, targetFramework);
     }
 
     /// <summary>Deletes the staged apphost after its owning test has joined the probe process.</summary>

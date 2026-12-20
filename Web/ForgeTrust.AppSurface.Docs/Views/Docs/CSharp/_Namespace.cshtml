@@ -23,6 +23,13 @@
             runtime.DocsUrlBuilder.CurrentDocsRootPath,
             Context.Request.PathBase.Value,
             runtime.DocsUrlBuilder.RouteRootPath);
+    if (introHtml is not null && Context.Request.PathBase.HasValue)
+    {
+        introHtml = DocContentLinkRewriter.PrefixPathBaseForFenceModules(
+            introHtml,
+            runtime.DocsUrlBuilder.CurrentDocsRootPath,
+            src => Url.PathBaseAware(src));
+    }
 }
 
 @if (document.ChildNamespaces.Count > 0)

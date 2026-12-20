@@ -558,7 +558,11 @@ public sealed partial class CoverageRunTestHostWorkflowTests
     {
         using var fixture = Fixture.Create();
         var request = fixture.Request(testResults: CoverageRunTestResultFormat.Junit) with { Clean = false };
-        Assert.True((await fixture.Workflow(fixture.Runner()).RunAsync(request, new FakeInMemoryConsole(), CancellationToken.None)).Success);
+        using (var firstConsole = new FakeInMemoryConsole())
+        {
+            Assert.True((await fixture.Workflow(fixture.Runner()).RunAsync(request, firstConsole, CancellationToken.None)).Success);
+        }
+
         var projectDirectory = Assert.Single(Directory.GetDirectories(TestPathUtils.PathUnder(fixture.Output, "projects")));
         var staleResults = TestPathUtils.PathUnder(projectDirectory, "hosts", "a", "junit.xml");
         File.Delete(staleResults);
@@ -598,8 +602,9 @@ public sealed partial class CoverageRunTestHostWorkflowTests
 
         // No host can copy while the file is locked, so every host fails before its tests start and the first one is read.
         using (new FileStream(copyBlocker, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        using (var lockedConsole = new FakeInMemoryConsole())
         {
-            await Assert.ThrowsAsync<CoverageExecutionException>(() => workflow.RunAsync(request, new FakeInMemoryConsole(), CancellationToken.None));
+            await Assert.ThrowsAsync<CoverageExecutionException>(() => workflow.RunAsync(request, lockedConsole, CancellationToken.None));
         }
 
         Assert.Contains($"{Path.DirectorySeparatorChar}hosts{Path.DirectorySeparatorChar}default{Path.DirectorySeparatorChar}", Assert.Single(inspected), StringComparison.Ordinal);
@@ -611,8 +616,9 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         var staleResults = TestPathUtils.PathUnder(projectDirectory, "hosts", "a", "junit.xml");
         Directory.CreateDirectory(TestPathUtils.PathUnder(staleResults, "occupied"));
         runner.TestExitCodes["TestHost=b"] = 3;
+        using var failingConsole = new FakeInMemoryConsole();
         await Assert.ThrowsAsync<CoverageExecutionException>(() => workflow.RunAsync(
-            request with { TestResults = CoverageRunTestResultFormat.Junit, Clean = false }, new FakeInMemoryConsole(), CancellationToken.None));
+            request with { TestResults = CoverageRunTestResultFormat.Junit, Clean = false }, failingConsole, CancellationToken.None));
 
         Assert.Contains($"{Path.DirectorySeparatorChar}hosts{Path.DirectorySeparatorChar}b{Path.DirectorySeparatorChar}", Assert.Single(inspected), StringComparison.Ordinal);
     }

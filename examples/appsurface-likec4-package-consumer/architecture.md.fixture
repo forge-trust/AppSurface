@@ -1,0 +1,41 @@
+# RazorWire Architecture
+
+Explore the RazorWire views and the packaged consumer deployment.
+
+:::likec4 razorwire index
+Open a linked view from the overview.
+:::
+
+## Load the sidebar
+
+:::likec4 razorwire sidebar
+Step through the sidebar request and open the Razor view note.
+:::
+
+## Update the counter
+
+:::likec4 razorwire counter
+Compare the stream response with the HTML form submission.
+:::
+
+## Broadcast a chat message
+
+:::likec4 razorwire chat
+Follow the POST and the stream subscription.
+:::
+
+## Choose browser behavior and hosting
+
+:::likec4 razorwire enhancements
+Explore the browser behavior options.
+:::
+
+:::likec4 razorwire hosting
+Compare hosted, static, and hybrid deployment.
+:::
+
+## Packaged consumer deployment
+
+:::likec4 razorwire package_overview
+Select the MVC node to open the package deployment view.
+:::
