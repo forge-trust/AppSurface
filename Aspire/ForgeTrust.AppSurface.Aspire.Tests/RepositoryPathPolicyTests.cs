@@ -5,10 +5,11 @@ using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
-public sealed class RepositoryPathPolicyTests
+public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 {
     [Theory]
     [InlineData("Release")]
@@ -45,6 +46,41 @@ public sealed class RepositoryPathPolicyTests
         Assert.Same(failure, error);
         Assert.True(peerSettled);
         Assert.False(timeout.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData("Debug")]
+    [InlineData("Release")]
+    public async Task ScanConfigurationsAsync_PreservesCompilerErrorWhenCancelledPeerHasAFileInUse(string failingConfiguration)
+    {
+        using var diagnostics = new StringWriter();
+        ValidationConsole.Use(TextWriter.Null, diagnostics);
+        var compiler = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = new TaskCompletionSource<int>();
+        var failure = new InvalidOperationException("Compiler failed");
+        var scans = PathPolicyVerifier.ScanConfigurationsAsync<int>((configuration, token) =>
+        {
+            if (configuration == failingConfiguration)
+                return compiler.Task;
+
+            token.Register(() => peer.SetException(new IOException("File in use")));
+            return peer.Task;
+        }, CancellationToken.None);
+
+        compiler.SetException(failure);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => scans.WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Same(failure, error);
+        Assert.Contains("File in use", diagnostics.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ScanConfigurationsAsync_PropagatesAnIndependentFileError()
+    {
+        var failure = new IOException("Cannot read project");
+        var error = await Assert.ThrowsAsync<IOException>(() => PathPolicyVerifier.ScanConfigurationsAsync<int>(
+            (_, _) => throw failure, CancellationToken.None));
+
+        Assert.Same(failure, error);
     }
 
     [Fact]
@@ -1979,6 +2015,7 @@ public sealed class RepositoryPathPolicyTests
 
         var result = await repository.RunPullRequestAsync();
 
+        output.WriteLine(result.StandardError);
         AssertExitCode(result, 2);
         Assert.Contains("Path policy check error:", result.StandardError, StringComparison.Ordinal);
         Assert.Contains("SDK compiler-context acquisition failed for 'src/ForgeTrust.Production.csproj",

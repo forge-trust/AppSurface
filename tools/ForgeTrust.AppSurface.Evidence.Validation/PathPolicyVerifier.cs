@@ -107,8 +107,7 @@ internal static partial class PathPolicyVerifier
             return 0;
         }
 
-        var temporary = Directory.CreateTempSubdirectory("appsurface-path-policy-");
-        try
+        return await PathPolicyScratch.RunAsync("appsurface-path-policy-", async temporary =>
         {
             // The SDK and its children must agree on absolute paths even when the OS temp
             // root has a symbolic-link ancestor, as it does on macOS.
@@ -190,11 +189,7 @@ internal static partial class PathPolicyVerifier
             if (violations.Count > 0) return 1;
             ValidationConsole.Out.WriteLine("C# path policy passed.");
             return 0;
-        }
-        finally
-        {
-            temporary.Delete(recursive: true);
-        }
+        }).ConfigureAwait(false);
     }
 
     private static void WriteViolations(IReadOnlyCollection<Occurrence> violations)
@@ -554,6 +549,8 @@ internal static partial class PathPolicyVerifier
     /// Return ordinary policy violations as results. Throw only when the scan cannot complete.</param>
     /// <param name="cancellationToken">Caller cancellation, shared by both scans.</param>
     /// <returns>Results in configuration order. A failed scan cancels its peer and propagates the failure after both settle.</returns>
+    /// <remarks>A filesystem error in a peer interrupted by the other scan is reported separately.
+    /// An independent filesystem failure still fails the scan.</remarks>
     internal static async Task<T[]> ScanConfigurationsAsync<T>(Func<string, CancellationToken, Task<T>> scan,
         CancellationToken cancellationToken)
     {
@@ -564,6 +561,15 @@ internal static partial class PathPolicyVerifier
             {
                 lifetime.Token.ThrowIfCancellationRequested();
                 return await scan(configuration, lifetime.Token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested
+                && error is IOException or UnauthorizedAccessException)
+            {
+                // Task.WhenAll can surface the interrupted build's file error ahead of the compiler
+                // failure that stopped it. Keep this scan cancelled and retain its diagnostic.
+                RepositoryEvidenceOutputMessages.ReportFileFailure(
+                    $"Path policy {configuration} scan interrupted: {SafeText(error.Message)}");
+                throw new OperationCanceledException("Scan cancelled by the other configuration.", error, lifetime.Token);
             }
             catch
             {
