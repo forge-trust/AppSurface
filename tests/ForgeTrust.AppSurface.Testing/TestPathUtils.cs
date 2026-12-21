@@ -7,8 +7,9 @@ using System.Diagnostics.CodeAnalysis;
 /// </summary>
 /// <remarks>
 /// These helpers make test path intent explicit instead of relying on <see cref="Path.Combine(string, string)" />,
-/// whose rooted later segments can discard earlier arguments. They normalize syntactic separators and full paths, but
-/// they do not resolve symlink targets; use them for test fixture construction, not as a production filesystem sandbox.
+/// whose rooted later segments can discard earlier arguments. Path construction is lexical. Use
+/// <see cref="ResolveDirectoryAliases(string)"/> separately to compare existing fixture directories across symlinks.
+/// None of these helpers provides a production filesystem sandbox.
 /// When a test fixture creates a path beneath a known root, prefer <see cref="PathUnder(string, string[])" /> over
 /// raw <see cref="Path.Combine(string, string)" /> or <see cref="Path.Join(string, string)" /> composition, even when
 /// the current segments are literals. The containment contract should survive later fixture changes.
@@ -44,6 +45,40 @@ public static class TestPathUtils
         }
 
         return candidatePath;
+    }
+
+    /// <summary>Follows directory links in every component of a trusted fixture directory.</summary>
+    /// <param name="path">An existing directory path, such as a NuGet feed or a package cache used by a test.</param>
+    /// <returns>An absolute path with directory aliases resolved, retaining the separator on a filesystem root.</returns>
+    /// <remarks>
+    /// Use this when a tool reports a physical path for an alias such as /var on macOS. The result can leave
+    /// the original tree. Use <see cref="PathUnder"/> separately for lexical construction beneath a known root.
+    /// </remarks>
+    /// <exception cref="IOException">A link could not be resolved or its target contains more than 40 nested aliases.</exception>
+    public static string ResolveDirectoryAliases(string path) => ResolveDirectoryAliases(path, remainingDepth: 40);
+
+    private static string ResolveDirectoryAliases(string path, int remainingDepth)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var current = Path.GetPathRoot(fullPath)
+            ?? throw new InvalidOperationException($"Expected an absolute directory path, received '{path}'.");
+        foreach (var segment in fullPath[current.Length..].Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var child = PathUnder(current, segment);
+            // A link's final target can itself have an aliased parent, such as /var on macOS.
+            if (new DirectoryInfo(child).ResolveLinkTarget(returnFinalTarget: true) is { } target)
+            {
+                if (remainingDepth == 0) throw new IOException("Too many nested directory aliases.");
+                current = ResolveDirectoryAliases(target.FullName, remainingDepth - 1);
+            }
+            else
+            {
+                current = child;
+            }
+        }
+
+        return Path.GetFullPath(current);
     }
 
     /// <summary>

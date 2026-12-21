@@ -21,10 +21,13 @@ internal static class TestHostConfiguration
     private const string Key = TestConfigurationReload.HostKey;
     private const string Fallback = "false";
 
+    /// <summary>Identifies the managed default so a later web host can distinguish it from an explicit in-memory choice.</summary>
+    internal sealed class FallbackSource : MemoryConfigurationSource;
+
     /// <summary>Places the fallback below all host sources on a deferred generic builder.</summary>
     /// <param name="configuration">Host configuration, before application configuration is built.</param>
     internal static void InsertFallback(IConfigurationBuilder configuration) =>
-        configuration.Sources.Insert(0, new MemoryConfigurationSource { InitialData = [new(Key, Fallback)] });
+        configuration.Sources.Insert(0, new FallbackSource { InitialData = [new(Key, Fallback)] });
 
     /// <summary>Prepares private arguments before constructing an eager test host.</summary>
     /// <param name="args">Host arguments in their original order, or null for no arguments.</param>

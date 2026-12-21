@@ -150,6 +150,40 @@ public sealed class TestPathUtilsTests : IDisposable
     }
 
     [Fact]
+    public void ResolveDirectoryAliases_PreservesRootsAndIgnoresTrailingSeparators()
+    {
+        var root = Path.GetPathRoot(_tempRoot)!;
+        Assert.Equal(root, TestPathUtils.ResolveDirectoryAliases(root));
+
+        Directory.CreateDirectory(_tempRoot);
+        var resolved = TestPathUtils.ResolveDirectoryAliases(_tempRoot);
+        Assert.Equal(Path.GetFileName(_tempRoot), Path.GetFileName(resolved));
+        Assert.Equal(resolved, TestPathUtils.ResolveDirectoryAliases(_tempRoot + Path.DirectorySeparatorChar));
+    }
+
+    [Fact]
+    public void ResolveDirectoryAliases_FollowsLinksInParentDirectories()
+    {
+        var target = TestPathUtils.PathUnder(_tempRoot, "target");
+        var child = TestPathUtils.PathUnder(target, "nested");
+        Directory.CreateDirectory(child);
+        var alias = TestPathUtils.PathUnder(_tempRoot, "alias");
+        if (!TryCreateDirectorySymbolicLink(alias, target))
+        {
+            return;
+        }
+
+        var linkedChild = TestPathUtils.PathUnder(alias, "nested");
+        var expected = TestPathUtils.ResolveDirectoryAliases(child);
+        Assert.Equal(expected, TestPathUtils.ResolveDirectoryAliases(linkedChild));
+
+        // The target's parent is itself a link, even on systems without a /var alias.
+        var secondAlias = TestPathUtils.PathUnder(_tempRoot, "second-alias");
+        Directory.CreateSymbolicLink(secondAlias, linkedChild);
+        Assert.Equal(expected, TestPathUtils.ResolveDirectoryAliases(secondAlias));
+    }
+
+    [Fact]
     public void FindRepoRoot_ShouldFindRootFromDirectoryStartPath()
     {
         var repoRoot = CreateRepositoryRoot();

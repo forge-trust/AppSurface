@@ -391,20 +391,7 @@ public sealed class WebApplicationFactoryReloadTests
     [Fact]
     public async Task WebOnlyInvocationPreservesReloadAndHonorsFactoryOverride()
     {
-        var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (string name in Environment.GetEnvironmentVariables().Keys)
-        {
-            var normalized = name.Replace("__", ":", StringComparison.Ordinal);
-            if (normalized.Equals("DOTNET_" + TestWebApplicationFactory<Program>.ReloadKey, StringComparison.OrdinalIgnoreCase)
-                || normalized.Equals("ASPNETCORE_" + TestWebApplicationFactory<Program>.ReloadKey, StringComparison.OrdinalIgnoreCase))
-            {
-                environment[name] = null;
-            }
-        }
-
-        environment[WebApplicationFactoryReloadTestProcess.DotNetKey] = null;
-        environment[WebApplicationFactoryReloadTestProcess.WebKey] = "true";
-
+        var environment = TestHostDefaults.ChildEnvironment(dotNet: null, web: "true");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         var child = await Cli.Wrap(TestDotnetHost.ResolveExisting())
             .WithArguments([TestPathUtils.PathUnder(AppContext.BaseDirectory, "AuthWebRazorWireProofExample.Tests.dll")])

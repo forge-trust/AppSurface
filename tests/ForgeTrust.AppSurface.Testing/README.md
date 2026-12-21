@@ -11,7 +11,7 @@ Setting the key after creating an eager builder leaves the original subscription
 | Fixture | Where to apply the default |
 | --- | --- |
 | Deferred generic host | Call `builder.WithTestConfigurationDefaults()` before `Build()`. It inserts a memory source below all host inputs, so command arguments stay intact. |
-| Deferred web startup | Call `builder.WithTestWebConfigurationDefaults().Build()` after the last `ConfigureWebHost` call. Each web callback can import the web environment again, even when it only sets the listener URL. The helper preserves higher-priority host inputs for the reload key alone. |
+| Deferred web startup | Call `builder.WithTestWebConfigurationDefaults().Build()` after the last `ConfigureWebHost` call. Each web callback can import the web environment again, even when it only sets the listener URL. The helper preserves higher-priority host inputs for the reload key alone. A fallback from an earlier `WithTestConfigurationDefaults()` call stays below an explicit web choice. |
 | Direct Aspire test graph | Pass `TestHostDefaults.GenericArguments()` to `DistributedApplication.CreateBuilder`, or supply existing arguments to `GenericArguments(args)`. The [typed test factories](../../Aspire/ForgeTrust.AppSurface.Aspire.Testing/README.md#configuration-reload-in-typed-tests) apply the same rule themselves. |
 | Full or slim web host | Call `TestHostDefaults.CreateWebBuilder(options)` or `CreateSlimBuilder(options)`. Omit the options for a host without arguments. |
 | Wrapper that creates its own web builder | Pass `TestHostDefaults.WebOptions(options)` or `TestHostDefaults.WebArguments(args)` only to the builder. These methods make private copies and prepend a fallback when needed. Keep the original arguments for command dispatch. |
@@ -24,6 +24,12 @@ Explicit false works the same way. A host argument wins over the run choice. Web
 that prefix. Manual refresh, in-memory changes and separately configured files retain their own behavior.
 Use the original application builder for an independent production control. Never set process-wide
 variables from an in-process test.
+
+For a child process, pass `TestHostDefaults.ChildEnvironment(dotNet: null, web: "true")` to a launcher
+that removes keys with null values. This isolates a web-only choice even if the parent uses a different
+case or a colon instead of a double underscore. Pass two nulls to clear both choices. Add any polling
+override separately to the returned dictionary. Each call creates a fresh dictionary and leaves the
+parent environment intact.
 
 [TestHostConfiguration](../Shared/TestHostConfiguration.cs) supplies the deferred fallback and prepares private
 argument arrays in the Testing and Aspire assemblies. Its provider lookups use framework normalization.
@@ -137,6 +143,12 @@ var outputPath = TestPathUtils.PathUnder(projectDirectory, outputRelativePath);
 ```
 
 `PathUnder` rejects rooted segments, Windows absolute-looking segments, blank segments, and parent traversal before returning the normalized full path.
+
+When a tool reports the physical location of a trusted fixture directory, compare the two paths
+with [`TestPathUtils.ResolveDirectoryAliases(path)`](./TestPathUtils.cs). It walks each directory
+component and follows links, including a macOS `/var` alias. A link can lead outside the original
+tree. Keep using `PathUnder` to construct fixture paths, and resolve aliases only for comparison
+or when the subprocess must use the physical directory.
 
 ## Use `RelativePath` only for relative strings
 

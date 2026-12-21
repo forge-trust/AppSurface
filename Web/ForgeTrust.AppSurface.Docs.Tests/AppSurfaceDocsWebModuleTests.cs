@@ -1002,9 +1002,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldMapDefaultDocsRoutesWithoutAppWideFallback()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1077,9 +1075,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldReserveDisabledMarkdownDownloadForAnonymousGetAndHead404Handling()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
 
         _module.ConfigureEndpoints(context, (IEndpointRouteBuilder)app);
@@ -1103,9 +1099,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldRequireConfiguredPolicyForEnabledMarkdownDownload()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -1136,9 +1130,7 @@ public class AppSurfaceDocsWebModuleTests
     public async Task MarkdownDownloadUnsupportedMethodEndpoint_ShouldReturnMethodNotAllowedAndDisableStatusPages()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1181,9 +1173,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldMapHarvestRebuildWithPostOnlyOperatorRoute()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1226,9 +1216,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldMapSearchIndexRefreshWithPostOnlyOperatorRoute()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1271,9 +1259,7 @@ public class AppSurfaceDocsWebModuleTests
     public async Task HarvestRebuildUnsupportedMethodEndpoint_ShouldReturnMethodNotAllowedAndDisableStatusPages()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1310,9 +1296,7 @@ public class AppSurfaceDocsWebModuleTests
     public async Task HarvestRebuildUnsupportedMethodEndpoint_ShouldReturnMethodNotAllowed_WhenStatusPagesAreAbsent()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1345,9 +1329,7 @@ public class AppSurfaceDocsWebModuleTests
     public async Task SearchIndexRefreshUnsupportedMethodEndpoint_ShouldReturnMethodNotAllowedAndDisableStatusPages()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1384,9 +1366,7 @@ public class AppSurfaceDocsWebModuleTests
     public async Task MetricsCollectUnsupportedMethodEndpoint_ShouldReturnMethodNotAllowedAndDisableStatusPages()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -1435,9 +1415,7 @@ public class AppSurfaceDocsWebModuleTests
     public async Task MetricsCollectUnsupportedMethodEndpoint_ShouldReturnMethodNotAllowedWithoutStatusPagesFeature()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -1490,9 +1468,7 @@ public class AppSurfaceDocsWebModuleTests
         bool shouldMapSearchQuality)
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -1528,9 +1504,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldNotMapHostedMetricsRoutesWhenMetricsOptionsAreMissing()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         builder.Services.AddSingleton(new AppSurfaceDocsOptions { Metrics = null! });
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
@@ -1552,9 +1526,7 @@ public class AppSurfaceDocsWebModuleTests
     {
         var envFake = A.Fake<IEnvironmentProvider>();
         var context = new StartupContext(Array.Empty<string>(), _module, "AppSurfaceDocsStandalone", envFake);
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1575,9 +1547,7 @@ public class AppSurfaceDocsWebModuleTests
     {
         var envFake = A.Fake<IEnvironmentProvider>();
         var context = new StartupContext(Array.Empty<string>(), _module, "AppSurfaceDocsStandalone", envFake);
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1605,9 +1575,7 @@ public class AppSurfaceDocsWebModuleTests
     {
         var envFake = A.Fake<IEnvironmentProvider>();
         var context = new StartupContext(Array.Empty<string>(), _module, "AppSurfaceDocsStandalone", envFake);
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1636,9 +1604,7 @@ public class AppSurfaceDocsWebModuleTests
     {
         var envFake = A.Fake<IEnvironmentProvider>();
         var context = new StartupContext(Array.Empty<string>(), _module, "AppSurfaceDocsStandalone", envFake);
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Routing = new AppSurfaceDocsRoutingOptions
@@ -1666,9 +1632,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldNotMapBareRootRedirect_WhenAppSurfaceDocsIsEmbedded()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1783,9 +1747,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldApplyConfiguredHealthAuthorizationPolicyOnlyToHealthRoutes()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Harvest = new AppSurfaceDocsHarvestOptions
@@ -1817,9 +1779,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldApplyOperatorReadPolicyToExposedDiagnosticsReadRoutes()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Diagnostics = new AppSurfaceDocsDiagnosticsOptions
@@ -1856,9 +1816,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldPreferHealthAuthorizationPolicyForHealthRoutes()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Diagnostics = new AppSurfaceDocsDiagnosticsOptions
@@ -1927,9 +1885,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldNotApplyHealthAuthorizationPolicy_WhenUnset()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         using var app = builder.Build();
         var routeBuilder = (IEndpointRouteBuilder)app;
 
@@ -1945,9 +1901,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldNotApplyHealthAuthorizationPolicy_WhenPolicyIsBlank(string authorizationPolicy)
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Harvest = new AppSurfaceDocsHarvestOptions
@@ -1974,9 +1928,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldNotApplyHealthAuthorizationPolicy_WhenHarvestOptionsAreNull()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Harvest = null!
@@ -1997,9 +1949,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldNotApplyHealthAuthorizationPolicy_WhenHealthOptionsAreNull()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Harvest = new AppSurfaceDocsHarvestOptions
@@ -2086,9 +2036,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldMapVersionedRoutes_WhenVersioningIsEnabled()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Routing = new AppSurfaceDocsRoutingOptions
@@ -2133,9 +2081,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldTrimLeadingSlash_ForRootMountedSectionAndDetailsRoutes()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         var options = new AppSurfaceDocsOptions
         {
             Routing = new AppSurfaceDocsRoutingOptions
@@ -2305,9 +2251,7 @@ public class AppSurfaceDocsWebModuleTests
     public void ConfigureEndpoints_ShouldReserveMarkdownDownloadWhenOptionsAreNull()
     {
         var context = CreateStartupContext();
-        var builder = TestHostDefaults.CreateWebBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        var builder = CreateDocsEndpointBuilder();
         builder.Services.AddSingleton(new AppSurfaceDocsOptions { MarkdownDownload = null! });
         using var app = builder.Build();
 
@@ -2809,6 +2753,14 @@ public class AppSurfaceDocsWebModuleTests
         _module.ConfigureWebApplication(context, appBuilder);
 
         Assert.True(true);
+    }
+
+    private static WebApplicationBuilder CreateDocsEndpointBuilder()
+    {
+        var builder = TestHostDefaults.CreateWebBuilder();
+        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        builder.Services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment());
+        return builder;
     }
 
     private static StartupContext CreateStartupContext()

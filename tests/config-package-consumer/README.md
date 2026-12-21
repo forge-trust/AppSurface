@@ -159,7 +159,9 @@ directory:
   --work-directory /absolute/path/to/new-consumer-run
 ```
 
-Every subprocess has a five-minute deadline. Logs and per-stage verifier timings
+The [outer verifier](../../scripts/verify_config_package_consumer.py) allows five minutes per stage.
+Within the [reload check](verify_host_reload.py), each consumer launch has a 60-second deadline.
+Logs and per-stage verifier timings
 remain in the work directory, together with `evidence.json`, which records the SDK,
 OS, baseline revision references, actual checkout/input and package hashes,
 coordinated package graphs, version, isolated cache state, stage timings, and

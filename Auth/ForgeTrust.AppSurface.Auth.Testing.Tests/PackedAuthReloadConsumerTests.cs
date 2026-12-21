@@ -220,22 +220,8 @@ public sealed class PackedAuthReloadConsumerTests(ITestOutputHelper output)
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
 
-    private static string CanonicalDirectory(string directory)
-    {
-        // NuGet may resolve /var to /private/var on macOS. Resolve each existing directory
-        // segment so that aliases compare equal while distinct locations remain distinct.
-        var fullPath = Path.GetFullPath(directory);
-        var current = Path.GetPathRoot(fullPath)
-            ?? throw new InvalidOperationException($"Expected an absolute directory, received '{directory}'.");
-        foreach (var segment in fullPath[current.Length..].Split(
-                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
-        {
-            var child = TestPathUtils.PathUnder(current, segment);
-            current = new DirectoryInfo(child).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? child;
-        }
-
-        return Path.TrimEndingDirectorySeparator(current);
-    }
+    private static string CanonicalDirectory(string directory) =>
+        Path.TrimEndingDirectorySeparator(TestPathUtils.ResolveDirectoryAliases(directory));
 
     private async Task<string> RunAsync(
         string executable, string directory, IReadOnlyList<string> arguments, string stage,
@@ -245,20 +231,17 @@ public sealed class PackedAuthReloadConsumerTests(ITestOutputHelper output)
         var remaining = TimeSpan.FromMinutes(8) - budget.Elapsed;
         if (remaining <= TimeSpan.Zero) throw new TimeoutException($"The packed proof exceeded its budget before {stage}.");
         var timeout = remaining < stageTimeout ? remaining : stageTimeout;
-        var childEnvironment = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var childEnvironment = clearReloadSettings
+            ? TestHostDefaults.ChildEnvironment(dotNet: null, web: null)
+            : new Dictionary<string, string?>(StringComparer.Ordinal);
         childEnvironment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
         childEnvironment["MSBUILDDISABLENODEREUSE"] = "1";
         if (clearReloadSettings)
         {
             foreach (string key in Environment.GetEnvironmentVariables().Keys)
             {
-                var normalized = key.Replace("__", ":", StringComparison.Ordinal);
-                if (normalized.Equals("DOTNET_HOSTBUILDER:RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase)
-                    || normalized.Equals("ASPNETCORE_HOSTBUILDER:RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase)
-                    || normalized.Equals("DOTNET_USE_POLLING_FILE_WATCHER", StringComparison.OrdinalIgnoreCase))
-                {
+                if (key.Equals("DOTNET_USE_POLLING_FILE_WATCHER", StringComparison.OrdinalIgnoreCase))
                     childEnvironment[key] = null;
-                }
             }
         }
 

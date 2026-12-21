@@ -11,6 +11,21 @@ namespace ForgeTrust.AppSurface.Testing.Tests;
 /// <summary>Exercises the default providers themselves, including the early eager-builder decision.</summary>
 public sealed class TestHostDefaultsTests
 {
+    [Fact]
+    public void ChildEnvironment_RemovesAliasesAndAppliesCanonicalChoicesLast()
+    {
+        const string dotNetAlias = "dotnet_hostBuilder:reloadConfigOnChange";
+        const string webAlias = "ASPNETCORE_hostBuilder__reloadConfigOnChange";
+        var environment = TestHostDefaults.ChildEnvironment("malformed", null,
+            [dotNetAlias, webAlias, TestConfigurationReload.DotNetKey, "DOTNET_USE_POLLING_FILE_WATCHER", "OTHER"]);
+
+        Assert.Null(environment[dotNetAlias]);
+        Assert.Null(environment[webAlias]);
+        Assert.Equal("malformed", environment[TestConfigurationReload.DotNetKey]);
+        Assert.Null(environment[TestConfigurationReload.AspNetCoreKey]);
+        Assert.Equal(4, environment.Count);
+    }
+
     [Theory]
     [InlineData("true", true)]
     [InlineData("false", false)]
@@ -119,19 +134,7 @@ public sealed class TestHostDefaultsTests
     public async Task IsolatedInvocation_ChecksRealProviderPrecedenceAndIndependentStartup(
         string? dotNet, string? web, bool expectedGeneric, bool expectedWeb, bool polling)
     {
-        var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (string name in Environment.GetEnvironmentVariables().Keys)
-        {
-            var normalized = name.Replace("__", ":", StringComparison.Ordinal);
-            if (normalized.Equals("DOTNET_" + TestConfigurationReload.HostKey, StringComparison.OrdinalIgnoreCase)
-                || normalized.Equals("ASPNETCORE_" + TestConfigurationReload.HostKey, StringComparison.OrdinalIgnoreCase))
-            {
-                environment[name] = null;
-            }
-        }
-
-        environment[TestConfigurationReload.DotNetKey] = dotNet;
-        environment[TestConfigurationReload.AspNetCoreKey] = web;
+        var environment = TestHostDefaults.ChildEnvironment(dotNet, web);
         environment["DOTNET_USE_POLLING_FILE_WATCHER"] = polling ? "1" : "0";
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));

@@ -16,6 +16,34 @@ public static class TestHostDefaults
 {
     private const string Key = TestConfigurationReload.HostKey;
 
+    /// <summary>Creates reload overrides for a single child process without changing the current environment.</summary>
+    /// <param name="dotNet">Raw generic host value, or null to remove the inherited value.</param>
+    /// <param name="web">Raw web host value, or null to remove the inherited value.</param>
+    /// <returns>A fresh map for a launcher such as CliWrap that treats a null value as removal.</returns>
+    /// <remarks>Clear all inherited spellings before setting the canonical keys. Add other test inputs to this map
+    /// after creation. Neither polling nor unrelated host settings are changed.</remarks>
+    public static Dictionary<string, string?> ChildEnvironment(string? dotNet, string? web) =>
+        ChildEnvironment(dotNet, web, Environment.GetEnvironmentVariables().Keys.Cast<string>());
+
+    /// <summary>Builds child overrides from explicit inherited names so tests can exercise aliases without global changes.</summary>
+    internal static Dictionary<string, string?> ChildEnvironment(string? dotNet, string? web, IEnumerable<string> inheritedNames)
+    {
+        var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var name in inheritedNames)
+        {
+            var normalized = name.Replace("__", ":", StringComparison.Ordinal);
+            if (normalized.Equals("DOTNET_" + Key, StringComparison.OrdinalIgnoreCase)
+                || normalized.Equals("ASPNETCORE_" + Key, StringComparison.OrdinalIgnoreCase))
+            {
+                environment[name] = null;
+            }
+        }
+
+        environment[TestConfigurationReload.DotNetKey] = dotNet;
+        environment[TestConfigurationReload.AspNetCoreKey] = web;
+        return environment;
+    }
+
     /// <summary>Places the fallback below every other host source, including environment and command line.</summary>
     /// <param name="builder">A deferred builder whose default providers have not been built yet.</param>
     /// <returns>The original builder. Its arguments and later host configuration remain authoritative.</returns>
@@ -40,11 +68,12 @@ public static class TestHostDefaults
                 return;
             }
 
-            // Read the actual host sources before inserting our own fallback. Replaying arbitrary
-            // configuration sources here would risk starting watchers or invoking application code.
+            // A generic fixture may already have supplied a fallback. Only replay explicit choices
+            // from known providers, since arbitrary sources could start watchers or invoke application code.
             foreach (var source in config.Sources.Reverse())
             {
-                if (source is not (CommandLineConfigurationSource or MemoryConfigurationSource
+                if (source is TestHostConfiguration.FallbackSource
+                    || source is not (CommandLineConfigurationSource or MemoryConfigurationSource
                     or EnvironmentVariablesConfigurationSource { Prefix: "DOTNET_" }))
                 {
                     continue;

@@ -33,6 +33,8 @@ internal static class ReloadTestProcess
         // A fixture can add another web callback after startup, for example to redirect a listener.
         using var deferred = BuildDeferredWebHost([]);
         TestHostDefaultsTests.AssertJson(deferred.Services.GetRequiredService<IConfiguration>(), webFlag);
+        using var composed = BuildDeferredWebHost([], applyGenericDefaults: true);
+        TestHostDefaultsTests.AssertJson(composed.Services.GetRequiredService<IConfiguration>(), webFlag);
         using var explicitHost = BuildDeferredWebHost(args);
         TestHostDefaultsTests.AssertJson(explicitHost.Services.GetRequiredService<IConfiguration>(), !webFlag);
 
@@ -43,12 +45,18 @@ internal static class ReloadTestProcess
         }
     }
 
-    private static IHost BuildDeferredWebHost(string[] args) =>
-        Host.CreateDefaultBuilder(args)
+    private static IHost BuildDeferredWebHost(string[] args, bool applyGenericDefaults = false)
+    {
+        var builder = Host.CreateDefaultBuilder(args);
+        if (applyGenericDefaults)
+            builder.WithTestConfigurationDefaults();
+
+        return builder
             .ConfigureWebHostDefaults(web => web.Configure(_ => { }))
             .ConfigureWebHost(web => web.UseUrls("http://127.0.0.1:0"))
             .WithTestWebConfigurationDefaults()
             .Build();
+    }
 
     private static bool ReloadEnabled(IConfiguration configuration)
     {

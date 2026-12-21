@@ -86,8 +86,10 @@ public partial class CommandServiceTests
         }
     }
 
+    /// <summary>Captures the bound arguments for the reload startup tests.</summary>
+    /// <param name="tracker">The tracker registered with the current host.</param>
     [Command("reload-probe export")]
-    public partial class ReloadProbeCommand(IServiceProvider services) : ICommand
+    public partial class ReloadProbeCommand(ExecutionTracker tracker) : ICommand
     {
         [CommandParameter(0)] public required string Target { get; set; }
         [CommandOption("count")] public int Count { get; set; }
@@ -96,7 +98,7 @@ public partial class CommandServiceTests
 
         public ValueTask ExecuteAsync(IConsole console)
         {
-            services.GetRequiredService<ProbeCapture>().Result.TrySetResult(new(Target, Count, Force, Label));
+            tracker.ReloadProbe.TrySetResult(new(Target, Count, Force, Label));
             return ValueTask.CompletedTask;
         }
     }
@@ -108,8 +110,8 @@ public partial class CommandServiceTests
         var original = args.ToArray();
         using var files = new ProbeFiles();
         using var console = new FakeInMemoryConsole();
-        var capture = new ProbeCapture();
-        using var host = BuildProbeHost(args, files.Root, console, capture);
+        using var host = BuildProbeHost(args, files.Root, console);
+        var tracker = host.Services.GetRequiredService<ExecutionTracker>();
         var previousProvider = CommandService.PrimaryServiceProvider;
         try
         {
@@ -125,8 +127,8 @@ public partial class CommandServiceTests
             await host.StartAsync();
             try
             {
-                var result = await capture.Result.Task.WaitAsync(TimeSpan.FromSeconds(15));
-                Assert.Equal(new ProbeResult("folder with spaces", 42, true, "two words"), result);
+                var result = await tracker.ReloadProbe.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.Equal(new ReloadProbeResult("folder with spaces", 42, true, "two words"), result);
                 Assert.Equal(original, args);
             }
             finally
@@ -172,18 +174,19 @@ public partial class CommandServiceTests
             CommandService.PrimaryServiceProvider = previousProvider;
         }
 
-        async Task<(int ExitCode, string Error, ProbeResult? Result)> ExecuteAsync(bool applyDefaults)
+        async Task<(int ExitCode, string Error, ReloadProbeResult? Result)> ExecuteAsync(bool applyDefaults)
         {
             var input = args.ToArray();
             using var console = new FakeInMemoryConsole();
-            var capture = new ProbeCapture();
-            using var host = BuildProbeHost(input, files.Root, console, capture, applyDefaults);
+            using var host = BuildProbeHost(input, files.Root, console, applyDefaults);
+            var tracker = host.Services.GetRequiredService<ExecutionTracker>();
             // This boundary returns parse errors without changing the process exit code.
             var service = Assert.Single(host.Services.GetServices<IHostedService>().OfType<CommandService>());
             var code = await service.ExecuteCommandAsync(host.Services);
             Assert.Same(input, host.Services.GetRequiredService<StartupContext>().Args);
             Assert.Equal(args, input);
-            return (code, console.ReadErrorString(), capture.Result.Task.IsCompletedSuccessfully ? await capture.Result.Task : null);
+            var result = tracker.ReloadProbe.Task.IsCompletedSuccessfully ? await tracker.ReloadProbe.Task : null;
+            return (code, console.ReadErrorString(), result);
         }
     }
 
@@ -191,7 +194,6 @@ public partial class CommandServiceTests
         string[] args,
         string root,
         IConsole console,
-        ProbeCapture capture,
         bool applyDefaults = true) =>
         ((IAppSurfaceStartup)new ProbeStartup())
         .CreateHostBuilder(new StartupContext(args, new TestModule { ApplyTestDefaults = applyDefaults }))
@@ -200,19 +202,11 @@ public partial class CommandServiceTests
         .ConfigureServices(services =>
         {
             services.AddSingleton(console);
-            services.AddSingleton(capture);
             services.AddSingleton<ExecutionTracker>();
         })
         .Build();
 
     private sealed class ProbeStartup : ConsoleStartup<TestModule>;
-
-    private sealed record ProbeResult(string Target, int Count, bool Force, string? Label);
-
-    private sealed class ProbeCapture
-    {
-        public TaskCompletionSource<ProbeResult> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    }
 
     private sealed class ProbeFiles : IDisposable
     {
