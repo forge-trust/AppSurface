@@ -42,6 +42,8 @@ check the [release notes](./releases/README.md) and the [pre-1.0 upgrade policy]
 - [Use your existing authorization policies](./start-here/auth-adoption-ladder.md). Switch personas in the
   [Auth and RazorWire example](./examples/auth-web-razorwire-proof/README.md) to see how one ASP.NET Core
   policy determines both the API response and what the page shows.
+- [Generate link previews](./Cli/ForgeTrust.AppSurface.Cli/README.md#social-card-images) from a Razor page.
+  Render one PNG for your site or a different card for each route when you export.
 - [Run background work with PostgreSQL](./start-here/durable-worker.md). Generate a worker, submit its first
   job, and inspect the saved result.
 - [Publish docs from a repository](./Web/ForgeTrust.AppSurface.Docs/use-appsurface-docs.md). Serve Markdown
