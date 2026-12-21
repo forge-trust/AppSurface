@@ -24,6 +24,7 @@
     <PathPolicyStagedSource Include="normal-supervised-apphost/Program.cs" />
     <PathPolicyStagedSource Include="packed-worker-single-file/Program.cs" />
     <PathPolicyStagedSource Include="public-capture/PublicCaptureProbe.cs" AssemblyName="Issue888.PublicCaptureConsumer" />
+    <PathPolicyStagedSource Include="package-consumer/Program.cs" AssemblyName="PackageConsumer" />
     <PathPolicyStagedSource Include="supervised-seed/Program.cs" />
     <PathPolicyStagedSource Include="supervised-web/Program.cs" />
   </ItemGroup>

@@ -16,7 +16,19 @@ The November 15 lifecycle experiment found that the supported Aspire stop result
 | R3-6 | A privileged seed must respect the managed-field contract. The [adoption proof](../supervised-keycloak-execution.md#defaults-and-constraints) checks managed state after seeding through an independent read-only observer. Maintainer and consumer acceptance of the seed contract is required before API commitment. |
 | R3-7 | Apply `AllowedEnvironmentNames` during local registration. Preserve the default local policy and the refusal in Aspire Publish mode. |
 
-Andrew is the named AppSurface maintainer, Skoolit consumer maintainer, and release owner. Role identification and planning approval are recorded. Acceptance of the daemon-and-volume lease scope, local registration and legacy migration changes, and seed contract remains required before API commitment. Coordinated publication, published-package-only replay, and actual Skoolit adoption under #608 are separate gates.
+Andrew is the named AppSurface maintainer, Skoolit consumer maintainer, and release owner. The [design approval](../designs/issue-888-keycloak-identity-readiness.md) and supervised-boundary decision above cover planning. Record each subsequent decision separately, with role, date, reviewed source and fixture, objections and disposition. Resolve objections before API commitment.
+
+## Outstanding decisions after [#956](https://github.com/forge-trust/AppSurface/pull/956)
+
+| Decision to review against the integrated candidate | Maintainer | Consumer owner |
+| --- | --- | --- |
+| Accept exclusive ownership by local daemon ID and physical volume across aliases, worktrees **and realms**, amending the original realm-specific key. Retain the shared stop deadline and [guarded recovery](../supervised-keycloak-execution.md#shutdown-and-guarded-recovery). | Pending | Pending |
+| Accept the [local registration policy](../supervised-keycloak-execution.md#register-and-run), typed bindings, supervised overload and migration guidance. Document breaking Run/environment restrictions and what legacy callers must change. | Pending | Pending |
+| Review [volume reuse](../supervised-keycloak-execution.md#legacy-volume-migration) separately from explicit [realm adoption](https://github.com/forge-trust/AppSurface/issues/1008), including backup, drift and interrupted transitions. | Pending | Pending |
+| Accept privileged host seeds as trusted. Require independent reads after the worker and after the seed, before releasing web startup. A drift control must keep web blocked. | Pending | Pending |
+| Agree on the [platform and workload boundary](../supervised-keycloak-execution.md#candidate-boundary), including the qualified image, mixed graph and unsupported combinations. | Pending | Pending |
+
+Release-owner authorization remains **pending**. Use the [combined acceptance checklist](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/package-consumer/README.md) for the evidence inventory, package-only consumer and release sequence. [Downstream adoption and CI](https://github.com/forge-trust/skoolit/issues/608) remain independent.
 
 ## Proof gates
 

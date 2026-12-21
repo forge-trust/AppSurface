@@ -6,7 +6,14 @@ import json
 import ssl
 from urllib.parse import quote, urlencode
 
-MANAGED_GOOGLE_ENDPOINTS = ('authorizationUrl', 'tokenUrl', 'userInfoUrl', 'logoutUrl', 'issuer')
+MANAGED_GOOGLE_ENDPOINTS = ('authorizationUrl', 'tokenUrl', 'userInfoUrl', 'logoutUrl')
+
+
+def google_issuer_state(config):
+    """Classify the built-in Google issuer without copying its value or normalizing URLs."""
+    if 'issuer' not in config:
+        return 'omitted'
+    return 'canonical' if config['issuer'] == 'https://accounts.google.com' else 'invalid'
 
 
 def observe(port, certificate, admin_password, *, realm_name='sample', client_id='sample-web', seed=False,
@@ -59,8 +66,9 @@ def observe(port, certificate, admin_password, *, realm_name='sample', client_id
             config = broker['config']
             broker_config = fields(config, 'appsurface.issue888.managed clientId defaultScope syncMode')
             if broker['providerId'] == 'google':
+                broker_config['googleIssuerState'] = google_issuer_state(config)
                 broker_config['managedEndpointOverridesSet'] = {
-                    key: config.get(key) is not None for key in MANAGED_GOOGLE_ENDPOINTS
+                    key: key in config for key in MANAGED_GOOGLE_ENDPOINTS
                 }
             return {
                 **fields(broker, 'alias providerId enabled trustEmail storeToken linkOnly'),
