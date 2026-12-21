@@ -916,10 +916,9 @@ jobs:
       needs.observation-worker-qualification.result == 'skipped')) }}
     # Microsoft.Playwright 1.60.0 supports this image; ubuntu-latest may advance beyond its host table.
     runs-on: ubuntu-24.04
-    # Full collection takes 53 to 60 minutes, and 60-minute limits cancelled healthy runs. The validator stops
-    # the coverage command after 75 minutes, which leaves 10 for setup and for uploading failure diagnostics.
-    # Keep this limit above SolutionCoverageProducer.CollectionCommandTimeout.
-    timeout-minutes: 85
+    # Run 50683991798 spent over 10 minutes in setup and reached the Observation merge after 70 minutes.
+    # Allow 15 minutes beyond SolutionCoverageProducer.CollectionCommandTimeout for setup, Linux capture and uploads.
+    timeout-minutes: 105
     permissions:
       contents: read
       actions: read
