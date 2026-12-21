@@ -30,6 +30,9 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
     public string RuntimeImage { get; set; } = "mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b";
     /// <summary>Gets or sets the pinned Keycloak image qualified by this profile.</summary>
     public string KeycloakImage { get; set; } = QualifiedKeycloakImage;
+    /// <summary>Internal inspection binding for the branded qualification fixture. Absent for ordinary runs.</summary>
+    internal SupervisedKeycloakBrandedImage? BrandedImage { get; set; }
+
     /// <summary>Gets or sets the maximum transport startup wait; defaults to 120 seconds.</summary>
     public TimeSpan TransportReadyTimeout { get; set; } = TimeSpan.FromSeconds(120);
     /// <summary>Gets or sets the deadline for each required consumer seed; defaults to 120 seconds.</summary>

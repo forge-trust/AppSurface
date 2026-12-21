@@ -87,6 +87,8 @@ Aspire exposes completion and diagnostic handles while the package supervises Do
 record the tested profiles and source commit, including heartbeat fencing and launch uncertainty controls.
 The legacy host-project seed API has its own lifecycle contract.
 
+The [branded server fixture](../../tests/keycloak-identity-feasibility/branded-image/README.md) exercises an internal inspection binding, public theme links and historical user selection. The stock supervised defaults remain unchanged.
+
 ## Ordered Local Seed Projects
 
 Use `RealmReady()` and `WithLocalSeed(...)` when a local AppHost needs a small number of finite, consumer-owned

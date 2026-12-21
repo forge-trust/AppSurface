@@ -61,7 +61,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         _bindings = bindings;
         _docker = docker ?? new(_execution.DockerEndpoint);
         _theme = registration.Theme;
-        _keycloakImage = _theme?.BaseImage.Value
+        _keycloakImage = _execution.BrandedImage?.ManifestDigest ?? _theme?.BaseImage.Value
             ?? (_execution.KeycloakImage == QualifiedKeycloakImage ? TaggedQualifiedKeycloakImage : _execution.KeycloakImage);
         _transportOrigin = registration.TransportOrigin.OriginalString;
         _httpClient = httpClient;
@@ -397,7 +397,8 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         // Validate both exact image references before creating a durable owner reservation. Keep
         // LaunchAsync's per-container image identity observation to detect changes after preflight.
         _ = await _docker.ImageIdAsync(_execution.RuntimeImage, ct);
-        _ = await _docker.ImageIdAsync(_keycloakImage, ct);
+        var imageId = await _docker.ImageIdAsync(_keycloakImage, ct);
+        _execution.BrandedImage?.VerifyLocalId(imageId);
         var mounts = _keycloak.Resource.Annotations.OfType<ContainerMountAnnotation>()
             .Where(m => m.Target == ServerDataDirectory).ToArray();
         if (mounts.Length > 1) throw ForSupervisedExecution(OwnershipUnavailable);
@@ -411,6 +412,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         if (_lease.HasActive) throw ForSupervisedExecution(OwnershipConflict);
         var existing = volume is not null ? await _docker.VolumeAsync(volume, ct) : null;
         if (legacyNamedVolume && existing is null) throw LegacyVolumeUnavailable();
+        _execution.BrandedImage?.VerifyVolume(daemon, existing);
         using var self = Process.GetCurrentProcess();
         var active = ActiveRecord.CreateReservation(
             OwnerId, daemon, volume, RunDirectory, self.Id, self.StartTime.ToUniversalTime().Ticks);
@@ -422,7 +424,9 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         if (volume is not null)
         {
             var volumeOwnership = await ownership.PreparePersistentVolumeAsync(
-                existing, existing is not null && HasQualifiedKeycloakImageIdentity(_keycloakImage), ct);
+                existing, existing is not null && (_execution.BrandedImage is not null
+                    || HasQualifiedKeycloakImageIdentity(_keycloakImage)), ct);
+            _execution.BrandedImage?.VerifyVolumeRoot(ownership.Active.Volume);
             _useHistoricalServerUser = SupervisedKeycloakContainerProfile.CanUseHistoricalServerUser(volumeOwnership);
         }
         _privateValues = await _stager.StageInputsAsync(
@@ -534,6 +538,13 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     private async Task<StartedContainer> StartServerAndWaitForTransportAsync(
         SupervisedKeycloakOwnership ownership, string anchorId, CancellationToken ct)
     {
+        // The source is intentionally live after start. Recheck its registration bytes immediately before mounting.
+        if (_execution.BrandedImage is not null)
+        {
+            var current = _options.LoginTheme!.CreateSupervisedRegistration(AppContext.BaseDirectory, _execution);
+            if (current.SourceDirectory != _theme?.SourceDirectory || current.Registration != _theme.Registration)
+                throw ForSupervisedExecution(OwnershipUnavailable);
+        }
         var serverMounts = new List<OwnedMount> { Mount(ServerPrivate), Mount(Public) };
         if (ownership.Active.VolumeName is { } volume)
             serverMounts.Add(new(volume, ServerDataDirectory, Writable: true, Volume: true));
@@ -554,7 +565,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             serverArgs.AddRange(["--spi-theme--static-max-age=-1", "--spi-theme--cache-themes=false", "--spi-theme--cache-templates=false"]);
         }
         var server = await ownership.StartServerAsync(anchorId, _keycloakImage, serverMounts, serverArgs,
-            _useHistoricalServerUser, _privateValues, ct);
+            _useHistoricalServerUser, _privateValues, _execution.BrandedImage, ct);
         using (var ready = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             ready.CancelAfter(_execution.TransportReadyTimeout);

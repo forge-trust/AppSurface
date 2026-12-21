@@ -24,6 +24,18 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
     private const string VolumeName = "simulated-keycloak-data";
     private const string SyntheticAdminPassword = "SyntheticAdminSecret888";
 
+    // testcard protects: branded launch and the existing ownership decision through verified teardown.
+    // fails_when: the wrapper is bypassed, public links escape to other roles or fresh data selects historical UID.
+    // no_claim: synthetic Docker does not establish H2 permissions, real OIDC tokens or native image qualification.
+    [MacOSArm64Theory]
+    [InlineData("new")]
+    [InlineData("uid1000")]
+    [InlineData("mixed")]
+    [InlineData(null)]
+    public Task BrandedServerUsesInspectedManifestAndObservedOwnership(string? storage) =>
+        RunScenarioAsync(new WorkflowScenario(WorkloadFailure.None, Confidential: true, UnverifiedStop: false,
+            Storage: storage, PublicThemeAndSeeds: storage is null, Branded: true));
+
     [MacOSArm64Theory]
     [InlineData(false, false, false, null)]
     [InlineData(true, false, false, null)]
@@ -309,7 +321,8 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
         bool HostDisposeFailure = false,
         bool HoldCancellationCallback = false,
         bool? HoldHostStopSynchronously = null,
-        string? OmittedServerCreateFlag = null)
+        string? OmittedServerCreateFlag = null,
+        bool Branded = false)
     {
         // Declare each fault's outcome and shutdown trigger independently of the fixture code that injects it.
         private WorkflowOutcome FaultOutcome => Failure switch
@@ -471,6 +484,13 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 options.LoginTheme = AppSurfaceKeycloakThemeOptions.Login(themeName, themeRoot,
                     AppSurfaceKeycloakImageReference.Parse(expectedKeycloakImage));
                 options.LoginTheme.Platform = "linux/arm64";
+            }
+            if (scenario.Branded)
+            {
+                Orchard.Configure(options, storage is "uid1000" or "mixed"
+                    ? new(DaemonId, new(VolumeName, "created", SyntheticDockerFixture.VolumeRoot, SyntheticDockerFixture.Stamp))
+                    : null);
+                expectedKeycloakImage = Orchard.Manifest;
             }
             var declaredBindings = new AppSurfaceKeycloakCredentialBindings();
             if (confidential)
@@ -807,6 +827,18 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                 {
                     var server = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "keycloak");
                     Assert.Equal(expectedKeycloakImage, server.Image);
+                    if (scenario.Branded)
+                    {
+                        Assert.Equal("/opt/keycloak/bin/appsurface-entrypoint.sh", ValueAfter(server.CreateArguments, "--entrypoint"));
+                        Assert.Contains("APPSURFACE_PRIVACY_URL=https://orchard.example/privacy/", server.CreateArguments);
+                        Assert.Contains("APPSURFACE_TERMS_URL=https://orchard.example/terms/", server.CreateArguments);
+                        Assert.Contains("APPSURFACE_SUPPORT_URL=https://help.orchard.example/support/", server.CreateArguments);
+                        Assert.DoesNotContain(dockerFixture.Containers.Values.Where(item => item != server)
+                            .SelectMany(item => item.CreateArguments), arg => execution.BrandedImage!.Environment.ContainsKey(arg.Split('=')[0]));
+                        if (storage == "new") Assert.Equal(SupervisedKeycloakContainerProfile.UserId() + ":0", server.User);
+                    }
+                    else
+                        Assert.Equal("/opt/keycloak/bin/kc.sh", ValueAfter(server.CreateArguments, "--entrypoint"));
                     const string disposableDataMount = "/opt/keycloak/data:rw,mode=1777,size=256m";
                     var namedDataMounts = server.Mounts.Where(mount => mount.Type == "volume" && mount.Source == VolumeName);
                     if (storage is null)
@@ -831,11 +863,17 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
                         Assert.Equal(SupervisedKeycloakContainerProfile.UserId() + ":0", server.User);
                         Assert.Contains("--https-certificate-file=/proof/public/server.crt", server.CreateArguments);
                     }
+                    if (publicThemeAndSeeds || scenario.Branded)
+                    {
+                        var mount = Assert.Single(server.Mounts, candidate => candidate.Destination ==
+                            "/opt/keycloak/themes/" + (scenario.Branded ? "orchard" : themeName));
+                        Assert.Equal(scenario.Branded ? Orchard.Theme : themeRoot, mount.Source);
+                        Assert.False(mount.Writable);
+                        Assert.Contains("--spi-theme--cache-themes=false", server.CreateArguments);
+                        Assert.Contains("--spi-theme--static-max-age=-1", server.CreateArguments);
+                    }
                     if (publicThemeAndSeeds)
                     {
-                        var mount = Assert.Single(server.Mounts, candidate => candidate.Destination == "/opt/keycloak/themes/" + themeName);
-                        Assert.Equal(themeRoot, mount.Source);
-                        Assert.False(mount.Writable);
                         Assert.Contains("--hostname=" + publicIssuer, server.CreateArguments);
                         Assert.Contains("--hostname-admin=https://localhost:" + keycloakPort, server.CreateArguments);
                         Assert.Contains("--spi-theme--cache-templates=false", server.CreateArguments);
@@ -1111,7 +1149,7 @@ public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
 
     private sealed class SyntheticDockerFixture
     {
-        private const string VolumeRoot = "/fixture/volumes/simulated-keycloak-data/_data";
+        internal const string VolumeRoot = "/fixture/volumes/simulated-keycloak-data/_data";
         private readonly WorkflowScenario _scenario;
         private readonly CancellationTokenSource _lifetime;
         private readonly int _keycloakPort;

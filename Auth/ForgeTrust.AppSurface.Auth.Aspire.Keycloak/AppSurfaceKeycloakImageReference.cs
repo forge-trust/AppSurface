@@ -93,6 +93,10 @@ public sealed class AppSurfaceKeycloakImageReference
             : -1;
     }
 
+    /// <summary>Identifies a bare platform manifest used only by the internal local inspection handoff.</summary>
+    internal static bool IsLocalManifest(string? value) =>
+        value is not null && value.StartsWith("sha256:", StringComparison.Ordinal) && IsSha256Digest(value.AsSpan(7));
+
     private static bool IsSha256Digest(ReadOnlySpan<char> digest)
     {
         if (digest.Length != 64) return false;
