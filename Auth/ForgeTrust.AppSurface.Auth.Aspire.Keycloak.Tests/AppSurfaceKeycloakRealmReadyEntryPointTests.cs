@@ -132,16 +132,63 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Equal("AppSurface Keycloak realm-ready gate was cancelled.", error.ToString().Trim());
     }
 
-    [Fact]
-    public async Task RejectsUnknownArgumentsWithoutStartingWorker()
+    [Theory]
+    [InlineData()]
+    [InlineData("--unexpected")]
+    [InlineData("--help")]
+    [InlineData("--version")]
+    [InlineData("realm-ready")]
+    [InlineData("--appsurface-keycloak-Realm-Ready")]
+    [InlineData("--appsurface-keycloak-realm-ready", "--help")]
+    [InlineData("--appsurface-keycloak-volume-incarnation", "--version")]
+    [InlineData("--appsurface-keycloak-volume-ownership", "private-extra-value")]
+    [InlineData("--appsurface-keycloak-initialize-volume")]
+    [InlineData("--appsurface-keycloak-initialize-volume", "1000", "{}", "unexpected")]
+    [InlineData("--appsurface-keycloak-fenced-memory-anchor", "input", "ready", "1234")]
+    public async Task RejectsNonProtocolCommandsSilently(params string[] args)
     {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        using var files = new TestFiles();
+
+        var exit = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            args, _ => null, output, error, CancellationToken.None, volumeRoot: files.Root);
+
+        Assert.Equal(1, exit);
+        Assert.Empty(output.ToString());
+        Assert.Empty(error.ToString());
+        Assert.False(Directory.Exists(files.Root));
+    }
+
+    [Theory]
+    [InlineData("--help")]
+    [InlineData("--")]
+    [InlineData("")]
+    [InlineData("=value")]
+    public async Task ReconciliationPreservesLiteralParametersAndRejectsSurplusInput(string value)
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        using var files = new TestFiles();
+        var receipt = files.Write("result.json", "unchanged");
+        var request = new KeycloakReconcileCommand(value, files.FilePath("missing"), receipt);
+        using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
-            ["--unexpected"], _ => null, TextWriter.Null, error, CancellationToken.None);
-
-        Assert.Equal(1, exitCode);
+        var invalid = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            [.. request.ToArguments(), "--version"], _ => null, output, error, CancellationToken.None);
+        Assert.Equal(1, invalid);
         Assert.Empty(error.ToString());
+        Assert.Equal("unchanged", File.ReadAllText(receipt));
+
+        var exit = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            request.ToArguments(), _ => null, output, error, CancellationToken.None);
+        Assert.Equal(70, exit);
+        Assert.Empty(output.ToString());
+        Assert.Equal("AppSurface Keycloak realm-ready gate failed. Code: WorkerBoundaryFailure.", error.ToString().Trim());
+        using var envelope = JsonDocument.Parse(File.ReadAllText(receipt));
+        Assert.Equal("configuration", envelope.RootElement.GetProperty("stage").GetString());
+        Assert.Equal(receipt, Assert.Single(Directory.EnumerateFiles(files.Root)));
     }
 
     [Theory]
@@ -190,13 +237,11 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var result = AppSurfaceKeycloakVolumeCommands.RunVolumeMetadataCommand(
-            [KeycloakWorkerProtocol.VolumeIncarnation], volumeRoot, output, error,
-            path => { Assert.Equal(volumeRoot, path); return expected; },
-            _ => throw new InvalidOperationException("ownership reader must not run"),
-            _ => throw new InvalidOperationException("database reader must not run"));
+        var result = AppSurfaceKeycloakVolumeCommands.ReadIncarnation(
+            volumeRoot, output, error,
+            path => { Assert.Equal(volumeRoot, path); return expected; });
 
-        Assert.Equal<int?>(0, result);
+        Assert.Equal(0, result);
         Assert.Equal(JsonSerializer.Serialize(expected), output.ToString().TrimEnd());
         Assert.Equal(expected, JsonSerializer.Deserialize<KeycloakVolumeIncarnation>(
             output.ToString(), KeycloakWorkerProtocol.VolumeMetadataJson));
@@ -204,13 +249,11 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
 
         using var failedOutput = new StringWriter();
         using var failedError = new StringWriter();
-        result = AppSurfaceKeycloakVolumeCommands.RunVolumeMetadataCommand(
-            [KeycloakWorkerProtocol.VolumeIncarnation], volumeRoot, failedOutput, failedError,
-            _ => throw new IOException("fixture-only failure"),
-            _ => throw new InvalidOperationException("ownership reader must not run"),
-            _ => throw new InvalidOperationException("database reader must not run"));
+        result = AppSurfaceKeycloakVolumeCommands.ReadIncarnation(
+            volumeRoot, failedOutput, failedError,
+            _ => throw new IOException("fixture-only failure"));
 
-        Assert.Equal<int?>(1, result);
+        Assert.Equal(1, result);
         Assert.Empty(failedOutput.ToString());
         Assert.Equal("AppSurface Keycloak volume identity unavailable.", failedError.ToString().Trim());
     }
@@ -227,9 +270,8 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var result = AppSurfaceKeycloakVolumeCommands.RunVolumeMetadataCommand(
-            [KeycloakWorkerProtocol.VolumeOwnership], volumeRoot, output, error,
-            _ => throw new InvalidOperationException("identity reader must not run"),
+        var result = AppSurfaceKeycloakVolumeCommands.ReadOwnership(
+            volumeRoot, output, error,
             path =>
             {
                 reads.Add("root-ownership");
@@ -243,7 +285,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
                 return databaseExists ? (1002u, 42u) : null;
             });
 
-        Assert.Equal<int?>(0, result);
+        Assert.Equal(0, result);
         Assert.Equal(new[] { "root-ownership", "pinned-database" }, reads);
         Assert.Empty(error.ToString());
         var ownership = JsonSerializer.Deserialize<KeycloakWorkerVolumeOwnership>(
@@ -266,13 +308,12 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var result = AppSurfaceKeycloakVolumeCommands.RunVolumeMetadataCommand(
-            [KeycloakWorkerProtocol.VolumeOwnership], files.FilePath("volume"), output, error,
-            _ => throw new InvalidOperationException("identity reader must not run"),
+        var result = AppSurfaceKeycloakVolumeCommands.ReadOwnership(
+            files.FilePath("volume"), output, error,
             _ => (expected, 1001u, 0u),
             _ => throw new IOException("fixture-only pinned-path failure"));
 
-        Assert.Equal<int?>(1, result);
+        Assert.Equal(1, result);
         Assert.Empty(output.ToString());
         Assert.Equal("AppSurface Keycloak volume ownership unavailable.", error.ToString().Trim());
     }
@@ -421,6 +462,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
 
     [Theory]
     [InlineData("not-a-uid")]
+    [InlineData("4294967296")]
     [InlineData("0")]
     [InlineData("1001")]
     public async Task VolumeInitializationLeavesExistingVolumeDataIntact(string requestedUid)
@@ -441,9 +483,9 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
     }
 
     [Theory]
-    [InlineData("0")]
-    [InlineData("4294967295")]
-    public void VolumeInitializationRejectsReservedUidValuesBeforeCallingInitializer(string requestedUid)
+    [InlineData(0u)]
+    [InlineData(uint.MaxValue)]
+    public void VolumeInitializationRejectsReservedUidValuesBeforeCallingInitializer(uint requestedUid)
     {
         using var error = new StringWriter();
         var calls = 0;
@@ -465,7 +507,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var error = new StringWriter();
         (string Root, uint Uid, KeycloakVolumeIncarnation? ExpectedRoot)? observed = null;
 
-        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(files.Root, "1001", error, (root, uid, expectedRoot) =>
+        var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(files.Root, 1001, error, (root, uid, expectedRoot) =>
         {
             observed = (root, uid, expectedRoot);
             if (fail) throw new IOException("fixture-only native detail");
@@ -486,7 +528,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         (string Root, uint Uid, KeycloakVolumeIncarnation? ExpectedRoot)? observed = null;
 
         var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
-            path, "1001", error, (root, uid, expectedRoot) =>
+            path, 1001, error, (root, uid, expectedRoot) =>
             {
                 observed = (root, uid, expectedRoot);
                 return 0;
@@ -509,7 +551,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         using var error = new StringWriter();
 
         var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
-            "/fixture-volume", "1001", error,
+            "/fixture-volume", 1001, error,
             (_, _, _) => throw new InvalidOperationException("Invalid identity must not reach the initializer."),
             expectedRootJson: identity);
 
@@ -524,7 +566,7 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         var identity = JsonSerializer.Serialize(new KeycloakVolumeIncarnation(8, 9, 10, 11, 12));
 
         var result = AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
-            "/fixture-volume", "1001", error,
+            "/fixture-volume", 1001, error,
             (_, _, _) => throw new InvalidOperationException("Oversized identity must not reach the initializer."),
             expectedRootJson: identity.PadRight(257));
 

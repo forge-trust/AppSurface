@@ -67,6 +67,15 @@ The preparation scripts, [packed single-file smoke](verify-packed-worker-single-
 
 The packed single-file smoke extracts the adapter build files once. Both publish layouts and the two-version upgrade and Clean check use those same bytes and the SDK pin selected before packing. The standalone upgrade command uses the same [shared worker proof](worker_consumer_proof.py). The pack uses private artifacts and a private worker build root. For normal package restores, source `~/.config/developer-caches/env.sh` to use the shared developer caches. The offline consumers keep their own package, HTTP, and scratch caches.
 
+Run `python3 -B tests/keycloak-identity-feasibility/verify-packed-worker-single-file.py --dotnet /absolute/path/to/dotnet` with the pinned SDK.
+The smoke’s [dispatch check](worker_dispatch_proof.py) launches the [internal worker](../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#internal-worker-protocol)
+from the recursive archive payload outside the checkout with a private empty NuGet cache. It checks the dependency
+manifest and files for Aspire dependencies. A deliberately invalid local origin produces a non-ready receipt
+before network access, so the smoke can verify the loaded Console, Core and CliFx paths and exact process output.
+Separate baseline runs connect to a test-owned loopback listener and must handle SIGTERM and SIGINT within
+30 seconds. These checks cover worker dispatch. The [supervised replay](run-normal-supervised.py) separately
+proves the whole graph stops before cleanup.
+
 The shared preparation runner requires both command log paths before restore. It verifies assets before starting build or publish and checks them and the empty package cache again before handing off outputs. The runner exposes one failed stage for callers and keeps its command history limited to actual SDK exits. A verification rejection has its own result field and the corresponding command log records the reason.
 
 The [worker-anchor preparer](prepare-worker-anchor.py) requires the worker DLL, deps file, and runtimeconfig from the candidate archive and the reader's corresponding files from its own publish before combining the two. It checks every archived worker hash against the assembled runtime inventory and records that same inventory in the receipt. For `--worker-anchor`, pass the successful preparation receipt with `--preparation` and use its `preparedRoot` as `--prepared-root`. Before launching, the [sealed-memory replay](run-sealed-memory.py) verifies the copied runtime inventory and hashes, the probe source, and both package digests against the preparation receipt. It checks for all three reader files, compares the observed runtime inventory against every archived worker hash, and records the digest of the preparation receipt.
