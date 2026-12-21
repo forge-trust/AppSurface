@@ -74,11 +74,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         using var fixture = new Fixture();
         var producer = new Producer("check");
 
-        await using (var prepared = await fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        }))
+        await using (var prepared = await fixture.PrepareWithDatabaseAsync(producer))
         {
             Assert.Equal("check", Assert.Single(prepared.Plan.Profile.Producers).Id);
             Assert.Equal(["database"], prepared.RequiredResourceIds);
@@ -99,11 +95,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         var database = new Readiness("database");
         var extra = new Readiness("extra");
         var owner = new Owner();
-        await using var prepared = await fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        });
+        await using var prepared = await fixture.PrepareWithDatabaseAsync(producer);
 
         var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => prepared.RunAsync((_, _) =>
         {
@@ -127,11 +119,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         var producer = new Producer("check");
         var readiness = new Readiness("database", disposalFailure: new IOException("controlled readiness disposal failure"));
         var owner = new Owner();
-        await using var prepared = await fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        });
+        await using var prepared = await fixture.PrepareWithDatabaseAsync(producer);
 
         var result = await prepared.RunAsync((_, _) =>
             ValueTask.FromResult(new EvidenceHostResourceScope([readiness], owner)));
@@ -153,11 +141,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         var producer = new Producer("check");
         var readiness = new Readiness("database");
         var owner = new Owner(new IOException("controlled application owner disposal failure"));
-        await using var prepared = await fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        });
+        await using var prepared = await fixture.PrepareWithDatabaseAsync(producer);
 
         var result = await prepared.RunAsync((_, _) =>
             ValueTask.FromResult(new EvidenceHostResourceScope([readiness], owner)));
@@ -179,11 +163,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         var producer = new Producer("check");
         var readiness = new Readiness("database", readinessFailure: new TimeoutException("controlled probe timeout"));
         var owner = new Owner();
-        await using var prepared = await fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        });
+        await using var prepared = await fixture.PrepareWithDatabaseAsync(producer);
 
         var result = await prepared.RunAsync((_, _) =>
             ValueTask.FromResult(new EvidenceHostResourceScope([readiness], owner)));
@@ -199,11 +179,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
     {
         using var fixture = new Fixture();
         var owner = new SharedProducerReadinessOwner();
-        await using var prepared = await fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(owner, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        });
+        await using var prepared = await fixture.PrepareWithDatabaseAsync(owner);
 
         var result = await prepared.RunAsync((_, _) =>
             ValueTask.FromResult(new EvidenceHostResourceScope([owner], new Owner())));
@@ -217,20 +193,18 @@ public sealed class EvidencePreparedRegistrationCoverageTests
     {
         using var fixture = new Fixture();
         var producer = new Producer("check");
-        var plan = fixture.PlanWithCyclicResources();
+        var plan = Fixture.PlanWithResources(EvidenceProfileScope.Targeted,
+        [
+            new EvidenceResourceDeclaration("database", "completion", 30, ["secondary"]),
+            new EvidenceResourceDeclaration("secondary", "completion", 30, ["database"]),
+        ]);
 
         var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => EvidenceHostBootstrap.PrepareAsync(
             plan, registration =>
             {
-                registration.AddProducer(producer, "fixture-v1");
-                registration.AddResource("database", "database@sha256:fixture");
+                RegisterDatabaseCheck(registration, producer);
                 registration.AddResource("secondary", "secondary@sha256:fixture");
-            }, new EvidenceHostOptions
-            {
-                RepositoryRoot = fixture.Repository,
-                ArtifactDirectory = TestPathUtils.PathUnder(fixture.Root, "artifacts"),
-                EnvironmentReader = _ => null,
-            }));
+            }, fixture.Options));
 
         Assert.Equal("ASEVD304", failure.Code);
         Assert.Contains("cycle", failure.Message, StringComparison.OrdinalIgnoreCase);
@@ -246,11 +220,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         var producer = new Producer("check", new IOException("controlled producer disposal failure"));
         var readiness = new Readiness("database");
         var owner = new Owner();
-        await using var prepared = await fixture.PrepareAsync(registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        });
+        await using var prepared = await fixture.PrepareWithDatabaseAsync(producer);
 
         var result = await prepared.RunAsync((_, _) =>
             ValueTask.FromResult(new EvidenceHostResourceScope([readiness], owner)));
@@ -302,11 +272,8 @@ public sealed class EvidencePreparedRegistrationCoverageTests
             EnvironmentReader = _ => null,
         };
 
-        var prepared = await EvidenceHostBootstrap.PrepareAsync(plan, registration =>
-        {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
-        }, options);
+        var prepared = await EvidenceHostBootstrap.PrepareAsync(plan,
+            registration => RegisterDatabaseCheck(registration, producer), options);
         try
         {
             var decision = Assert.Single(prepared.Decisions);
@@ -551,8 +518,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         await using (var prepared = await fixture.PrepareAsync(registration =>
         {
             captured = registration;
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
+            RegisterDatabaseCheck(registration, producer);
         }))
         {
             Assert.Throws<InvalidOperationException>(() => captured!.AddProducer(lateProducer, "fixture-v1"));
@@ -612,8 +578,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
 
         var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => fixture.PrepareAsync(registration =>
         {
-            registration.AddProducer(producer, "fixture-v1");
-            registration.AddResource("database", "database@sha256:fixture");
+            RegisterDatabaseCheck(registration, producer);
             registration.AddResource("undeclared", "extra@sha256:fixture");
         }));
 
@@ -854,6 +819,12 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         }, [first]));
     }
 
+    private static void RegisterDatabaseCheck(EvidenceHostPreparationRegistration registration, IEvidenceProducer producer)
+    {
+        registration.AddProducer(producer, "fixture-v1");
+        registration.AddResource("database", "database@sha256:fixture");
+    }
+
     private sealed class Fixture : IDisposable
     {
         internal const string SelectedInput = "input.txt";
@@ -893,7 +864,7 @@ public sealed class EvidencePreparedRegistrationCoverageTests
             }
         }
 
-        private EvidenceHostOptions Options => new()
+        internal EvidenceHostOptions Options => new()
         {
             RepositoryRoot = Repository,
             ArtifactDirectory = TestPathUtils.PathUnder(Root, "artifacts"),
@@ -903,39 +874,32 @@ public sealed class EvidencePreparedRegistrationCoverageTests
         internal Task<EvidencePreparedRun> PrepareAsync(Action<EvidenceHostPreparationRegistration> configure) =>
             EvidenceHostBootstrap.PrepareAsync(PlanWithDatabase(EvidenceProfileScope.Targeted), configure, Options);
 
+        internal Task<EvidencePreparedRun> PrepareWithDatabaseAsync(IEvidenceProducer producer) =>
+            PrepareAsync(registration => RegisterDatabaseCheck(registration, producer));
+
         internal Task<EvidencePreparedRun> PrepareWithRequiredEnvelopeAsync(
             EvidenceProfileScope scope, Producer producer, EnvelopeVerifier? verifier = null) =>
             EvidenceHostBootstrap.PrepareAsync(PlanWithDatabase(scope), registration =>
             {
-                registration.AddProducer(producer, "fixture-v1");
-                registration.AddResource("database", "database@sha256:fixture");
+                RegisterDatabaseCheck(registration, producer);
                 if (verifier is not null)
                 {
                     registration.SetEnvelopeVerifier(verifier);
                 }
             }, Options with { RequireTrustedEnvelope = scope == EvidenceProfileScope.Targeted });
 
-        internal EvidencePlan PlanWithCyclicResources()
-        {
-            var declaration = new EvidenceProducerDeclaration("check", "custom", "1", ["database"], ["valid"], [], 30);
-            var profile = new EvidenceProfile("local", EvidenceProfileScope.Targeted,
-                [new EvidenceResourceDeclaration("database", "completion", 30, ["secondary"]),
-                 new EvidenceResourceDeclaration("secondary", "completion", 30, ["database"])],
-                [declaration], [new EvidenceObligation("check-obligation", "test", "Fixture", ["check"], "valid")]);
-            return new EvidencePlanner().Resolve(
-                new("fixture", "1", "local", [profile], [new("all", "**", "local")]),
-                [new NormalizedDiffPath("input.txt")]);
-        }
+        internal static EvidencePlan PlanWithDatabase(EvidenceProfileScope scope) =>
+            PlanWithResources(scope, [new EvidenceResourceDeclaration("database", "completion", 30, [])]);
 
-        internal static EvidencePlan PlanWithDatabase(EvidenceProfileScope scope)
+        internal static EvidencePlan PlanWithResources(
+            EvidenceProfileScope scope, IReadOnlyList<EvidenceResourceDeclaration> resources)
         {
             var declaration = new EvidenceProducerDeclaration("check", "custom", "1", ["database"], ["valid"], [], 30);
-            var profile = new EvidenceProfile("local", scope,
-                [new EvidenceResourceDeclaration("database", "completion", 30, [])], [declaration],
+            var profile = new EvidenceProfile("local", scope, resources, [declaration],
                 [new EvidenceObligation("check-obligation", "test", "Fixture", ["check"], "valid")]);
             return new EvidencePlanner().Resolve(
                 new("fixture", "1", "local", [profile], [new("all", "**", "local")]),
-                [new NormalizedDiffPath("input.txt")]);
+                [new NormalizedDiffPath(SelectedInput)]);
         }
 
         public void Dispose() => NativeEvidenceTestDirectory.Delete(Root);

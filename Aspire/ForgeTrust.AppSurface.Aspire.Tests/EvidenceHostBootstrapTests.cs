@@ -118,13 +118,7 @@ public sealed partial class EvidenceHostBootstrapTests
     [Fact]
     public async Task RunAsync_ShouldEmitObservationOnlyWhenRequested()
     {
-        await using var host = EvidenceHostBootstrap.Create(
-            CreatePlan(),
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
+        await using var host = EvidenceHostBootstrap.Create(CreatePlan(), RegisterPassingCoverage);
 
         var manifest = await host.RunAsync(observationOnly: true);
 
@@ -156,8 +150,7 @@ public sealed partial class EvidenceHostBootstrapTests
             CreatePlan(scope: EvidenceProfileScope.Release),
             registration =>
             {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
+                RegisterPassingCoverage(registration);
                 registration.SetEnvelopeVerifier(new StaticEnvelopeVerifier(accepted: true));
             });
 
@@ -270,13 +263,7 @@ public sealed partial class EvidenceHostBootstrapTests
     [Fact]
     public async Task RunAsync_ShouldRejectSecondExecution()
     {
-        await using var host = EvidenceHostBootstrap.Create(
-            CreatePlan(),
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
+        await using var host = EvidenceHostBootstrap.Create(CreatePlan(), RegisterPassingCoverage);
         await host.RunAsync();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => host.RunAsync());
@@ -361,13 +348,7 @@ public sealed partial class EvidenceHostBootstrapTests
                 ],
             },
         };
-        await using var requiredArtifact = EvidenceHostBootstrap.Create(
-            artifactPlan,
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
+        await using var requiredArtifact = EvidenceHostBootstrap.Create(artifactPlan, RegisterPassingCoverage);
         var requiredArtifactManifest = await requiredArtifact.RunAsync();
         Assert.Equal(EvidenceProducerOutcome.Passed, Assert.Single(requiredArtifactManifest.ProducerResults).Outcome);
         Assert.Equal(EvidenceExecutionVerdict.Invalid, requiredArtifactManifest.ExecutionVerdict);
@@ -465,13 +446,7 @@ public sealed partial class EvidenceHostBootstrapTests
                 Resources = [new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["missing"])],
             },
         };
-        await using var missingDependency = EvidenceHostBootstrap.Create(
-            missingDependencyPlan,
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
+        await using var missingDependency = EvidenceHostBootstrap.Create(missingDependencyPlan, RegisterPassingCoverage);
         var missingDependencyException = await Assert.ThrowsAsync<EvidenceHostException>(() => missingDependency.RunAsync());
         Assert.Equal("ASEVD305", missingDependencyException.Code);
         Assert.Equal("ASEVD305: Resource 'postgres' requires undeclared resource 'missing'. Fix: Declare every required resource in the selected profile.",
@@ -611,6 +586,12 @@ public sealed partial class EvidenceHostBootstrapTests
             Disposed = true;
             return ValueTask.CompletedTask;
         }
+    }
+
+    private static void RegisterPassingCoverage(EvidenceHostRegistration registration)
+    {
+        registration.AddResource(new ReadyResource("postgres"));
+        registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
     }
 
     private static EvidencePlan CreatePlan(
