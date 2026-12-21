@@ -93,6 +93,19 @@ internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageR
 /// </summary>
 internal sealed class CoverageReloadArguments
 {
+    /// <summary>The shape of a potential environment option in the original test arguments.</summary>
+    internal enum EnvironmentOptionKind
+    {
+        /// <summary>The token is unrelated to an environment option.</summary>
+        None,
+        /// <summary>The option takes its assignment from the next token.</summary>
+        Separate,
+        /// <summary>The assignment follows the option's colon or equals sign.</summary>
+        Joined,
+        /// <summary>The token resembles an environment option but has an unsupported spelling.</summary>
+        Unknown
+    }
+
     /// <summary>Explicit target selector, or null to use all declared frameworks.</summary>
     internal string? Framework { get; private set; }
 
@@ -165,6 +178,16 @@ internal sealed class CoverageReloadArguments
                 continue;
             }
 
+            var environmentOption = ReadEnvironmentOption(arguments, ref index, out var pair);
+            if (environmentOption is EnvironmentOptionKind.Separate or EnvironmentOptionKind.Joined)
+            {
+                if (string.IsNullOrWhiteSpace(pair) || pair == "--") throw Invalid();
+                var split = pair.IndexOf('=');
+                if (split <= 0) throw Invalid();
+                environment[pair[..split]] = pair[(split + 1)..];
+                continue;
+            }
+
             switch (option)
             {
                 case "-f" or "--framework":
@@ -173,12 +196,6 @@ internal sealed class CoverageReloadArguments
                 case "-r" or "--runtime": runtime = Value(); break;
                 case "-a" or "--arch": arch = Value(); break;
                 case "--os": os = Value(); break;
-                case "-e" or "--environment":
-                    var pair = Value();
-                    var split = pair.IndexOf('=');
-                    if (split <= 0) throw Invalid();
-                    environment[pair[..split]] = pair[(split + 1)..];
-                    continue;
                 case "--no-build": NoBuild = true; continue;
                 case "--no-restore": NoRestore = true; continue;
                 case "--filter" or "--logger" or "-l" or "--settings" or "-s":
@@ -227,5 +244,40 @@ internal sealed class CoverageReloadArguments
 
         CoverageExecutionException Invalid() =>
             CoverageReloadPlan.Refuse(project, "the supplied test options do not identify unambiguous evaluation inputs");
+    }
+
+    /// <summary>Reads the shape and raw assignment of an environment option before the VSTest separator.</summary>
+    /// <param name="arguments">The original ordered test arguments.</param>
+    /// <param name="index">The current token index. Advances to the value for a separate option, even when absent.</param>
+    /// <param name="assignment">The unvalidated assignment, or null when no value is available.</param>
+    /// <returns>The recognized shape, an unsupported environment spelling, or an unrelated token.</returns>
+    /// <remarks>
+    /// Callers stop at the VSTest separator and validate the assignment for their own purpose. Build
+    /// projection treats unknown options as unclassified, while reload resolution must reject them.
+    /// </remarks>
+    internal static EnvironmentOptionKind ReadEnvironmentOption(
+        IReadOnlyList<string> arguments, ref int index, out string? assignment)
+    {
+        var argument = arguments[index];
+        assignment = null;
+        if (argument is "-e" or "--environment")
+        {
+            assignment = ++index < arguments.Count ? arguments[index] : null;
+            return EnvironmentOptionKind.Separate;
+        }
+
+        var delimiter = argument.IndexOfAny([':', '=']);
+        if (delimiter >= 0 && argument[..delimiter] is "-e" or "--environment")
+        {
+            assignment = argument[(delimiter + 1)..];
+            return EnvironmentOptionKind.Joined;
+        }
+
+        // A misspelling can otherwise look like an unset reload choice to the resolver.
+        return argument.StartsWith("--environment", StringComparison.OrdinalIgnoreCase)
+            || argument.Equals("-e", StringComparison.OrdinalIgnoreCase)
+            || argument.StartsWith("-e", StringComparison.OrdinalIgnoreCase) && argument.Contains('=')
+            ? EnvironmentOptionKind.Unknown
+            : EnvironmentOptionKind.None;
     }
 }

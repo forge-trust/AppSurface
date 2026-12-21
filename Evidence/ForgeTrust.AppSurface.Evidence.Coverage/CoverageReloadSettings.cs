@@ -96,31 +96,12 @@ internal static class CoverageReloadSettings
             var argument = arguments[index];
             if (argument == "--") break;
 
-            string? assignment = null;
-            if (argument is "--environment" or "-e")
-            {
-                if (++index >= arguments.Count || arguments[index].StartsWith("--", StringComparison.Ordinal))
-                    return false;
-                assignment = arguments[index];
-            }
-            else
-            {
-                foreach (var prefix in new[] { "--environment=", "--environment:", "-e=", "-e:" })
-                {
-                    if (!argument.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                    assignment = argument[prefix.Length..];
-                    break;
-                }
-
-                // A misspelled environment option could otherwise silently become an unset choice.
-                if (assignment is null
-                    && (argument.StartsWith("--environment", StringComparison.OrdinalIgnoreCase)
-                        || argument.Equals("-e", StringComparison.OrdinalIgnoreCase)
-                        || argument.StartsWith("-e", StringComparison.OrdinalIgnoreCase) && argument.Contains('=')))
-                    return false;
-            }
-
-            if (assignment is null) continue;
+            var option = CoverageReloadArguments.ReadEnvironmentOption(arguments, ref index, out var assignment);
+            if (option == CoverageReloadArguments.EnvironmentOptionKind.Unknown) return false;
+            if (option == CoverageReloadArguments.EnvironmentOptionKind.None) continue;
+            // A split option cannot consume another long option as its assignment.
+            if (assignment is null || option == CoverageReloadArguments.EnvironmentOptionKind.Separate
+                && assignment.StartsWith("--", StringComparison.Ordinal)) return false;
             var separator = assignment.IndexOf('=');
             if (separator <= 0) return false;
             var name = assignment[..separator];

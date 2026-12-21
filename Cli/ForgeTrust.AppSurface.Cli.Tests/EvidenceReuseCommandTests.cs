@@ -1,7 +1,8 @@
-using System.Diagnostics;
 using System.Text.Json;
 using CliFx;
 using CliFx.Infrastructure;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
@@ -162,45 +163,27 @@ public sealed class EvidenceReuseCommandTests
         await File.WriteAllBytesAsync(policy, EvidenceCanonicalJson.Serialize(scopedPolicy));
 
         // Isolate CI and step-summary settings. No solution or diff is supplied, so this cannot run tests.
-        var start = new ProcessStartInfo(TestDotnetHost.ResolveExisting())
-        {
-            WorkingDirectory = directory.Path,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var argument in new[]
-        {
-            "exec", "--runtimeconfig",
-            TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.Tests.runtimeconfig.json"),
-            "--depsfile", TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.Tests.deps.json"),
-            TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.dll"), "evidence", command,
-            "--policy", policy, "--path", "Config/ForgeTrust.AppSurface.Config/Feature.cs",
-            "--reuse", "--output", output, "--receipt-store", store,
-        })
-        {
-            start.ArgumentList.Add(argument);
-        }
-        start.Environment.Remove("GITHUB_ACTIONS");
-        start.Environment.Remove("GITHUB_STEP_SUMMARY");
-
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the CLI.");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
-        var stdout = process.StandardOutput.ReadToEndAsync(deadline.Token);
-        var stderr = process.StandardError.ReadToEndAsync(deadline.Token);
-        try
-        {
-            await Task.WhenAll(process.WaitForExitAsync(deadline.Token), stdout, stderr);
-        }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
-        {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync();
-            throw;
-        }
+        var result = await global::CliWrap.Cli.Wrap(TestDotnetHost.ResolveExisting())
+            .WithArguments([
+                "exec", "--runtimeconfig",
+                TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.Tests.runtimeconfig.json"),
+                "--depsfile", TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.Tests.deps.json"),
+                TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.dll"), "evidence", command,
+                "--policy", policy, "--path", "Config/ForgeTrust.AppSurface.Config/Feature.cs",
+                "--reuse", "--output", output, "--receipt-store", store,
+            ])
+            .WithWorkingDirectory(directory.Path)
+            .WithEnvironmentVariables(new Dictionary<string, string?>
+            {
+                ["GITHUB_ACTIONS"] = null,
+                ["GITHUB_STEP_SUMMARY"] = null,
+            })
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(deadline.Token);
 
-        var diagnostic = await stdout + "\n" + await stderr;
-        Assert.NotEqual(0, process.ExitCode);
+        var diagnostic = result.StandardOutput + "\n" + result.StandardError;
+        Assert.True(result.ExitCode != 0, diagnostic);
         Assert.Contains("ASEVD220", diagnostic, StringComparison.Ordinal);
         Assert.Contains("reuse.scoped_coverage_requires_fresh", diagnostic, StringComparison.Ordinal);
         Assert.Contains("without --reuse", diagnostic, StringComparison.Ordinal);

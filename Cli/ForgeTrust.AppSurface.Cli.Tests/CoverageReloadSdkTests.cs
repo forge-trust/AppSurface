@@ -1,8 +1,9 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Text.Json;
 using System.Xml.Linq;
 using CliFx.Infrastructure;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
@@ -154,6 +155,9 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     {
         internal const string DotNetKey = "DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE";
         internal const string WebKey = "ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE";
+        // The driver proofs retain their independently pinned Coverlet versions.
+        private const string CollectorVersion = "10.0.1";
+        private const string MsbuildVersion = "10.0.1";
         private readonly TestDirectory _directory = TestDirectory.Create();
         private string? _unavailable;
         internal string Root => _directory.Path;
@@ -166,15 +170,15 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             if (string.IsNullOrWhiteSpace(source))
                 source = TestPathUtils.PathUnder(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
             source = Path.GetFullPath(source);
-            string[] packages =
+            (string Id, string Version)[] packages =
             [
-                "microsoft.net.test.sdk/18.5.1/microsoft.net.test.sdk.18.5.1.nupkg",
-                "xunit/2.9.3/xunit.2.9.3.nupkg",
-                "xunit.runner.visualstudio/3.1.5/xunit.runner.visualstudio.3.1.5.nupkg",
-                "coverlet.collector/10.0.1/coverlet.collector.10.0.1.nupkg",
-                "coverlet.msbuild/10.0.1/coverlet.msbuild.10.0.1.nupkg"
+                (SdkTestPackageVersions.TestSdkId, SdkTestPackageVersions.TestSdkVersion),
+                (SdkTestPackageVersions.XunitId, SdkTestPackageVersions.XunitVersion),
+                (SdkTestPackageVersions.XunitRunnerId, SdkTestPackageVersions.XunitRunnerVersion),
+                ("coverlet.collector", CollectorVersion),
+                ("coverlet.msbuild", MsbuildVersion)
             ];
-            if (packages.Any(package => !File.Exists(TestPathUtils.PathUnder(source, package.Split('/')))))
+            if (packages.Any(package => !File.Exists(SdkTestPackageVersions.CachePath(source, package.Id, package.Version))))
             {
                 _unavailable = "The offline VSTest and Coverlet packages are not in the local NuGet cache.";
                 return;
@@ -268,7 +272,9 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         // VSTest emits one collector attachment per framework and Coverlet MSBuild names multi-target
         // reports with a framework suffix. Observe the hosts even when the existing single-report guard
         // correctly refuses publication. A test failure or a different refusal still fails this test.
-        internal async Task<RunContext> RunAsync(CoverageRunDriver driver, string scenario, bool build = false,
+        /// <summary>Runs with a fixture-owned console and returns only the observations that outlive the invocation.</summary>
+        internal async Task<(ObservingRunner Runner, string ObservationDirectory)> RunAsync(
+            CoverageRunDriver driver, string scenario, bool build = false,
             bool noRestore = false, string? framework = null, bool noBuild = false, string[]? settingsArguments = null)
         {
             var run = CreateRun(driver, scenario, build, noRestore, framework, settingsArguments);
@@ -286,7 +292,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 Assert.Contains(driver == CoverageRunDriver.Collector ? "multiple Cobertura files" : "zero Cobertura files",
                     exception.Message, StringComparison.Ordinal);
             }
-            return run;
+            return (run.Runner, run.ObservationDirectory);
         }
 
         internal void AssertHost(string directory, string target, string? dotNet, string? web, string sibling = "kept")
@@ -321,37 +327,14 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         {
             var observations = TestPathUtils.PathUnder(_directory.Path, "setup-observations");
             Directory.CreateDirectory(observations);
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo("dotnet")
-                {
-                    WorkingDirectory = _directory.Path,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                }
-            };
-            process.StartInfo.ArgumentList.Add("restore");
-            process.StartInfo.ArgumentList.Add(Project);
-            process.StartInfo.ArgumentList.Add("--verbosity");
-            process.StartInfo.ArgumentList.Add("quiet");
-            foreach (var (key, value) in ObservingRunner.EnvironmentFor("unset", observations))
-            {
-                if (value is null) process.StartInfo.Environment.Remove(key);
-                else process.StartInfo.Environment[key] = value;
-            }
-            Assert.True(process.Start());
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-            try { await process.WaitForExitAsync(timeout.Token); }
-            catch (OperationCanceledException)
-            {
-                if (!process.HasExited) process.Kill(entireProcessTree: true);
-                await process.WaitForExitAsync();
-                throw;
-            }
-            return (process.ExitCode, await stdout + await stderr);
+            var result = await global::CliWrap.Cli.Wrap("dotnet")
+                .WithArguments(["restore", Project, "--verbosity", "quiet"])
+                .WithWorkingDirectory(_directory.Path)
+                .WithEnvironmentVariables(ObservingRunner.EnvironmentFor("unset", observations))
+                .WithValidation(CommandResultValidation.None)
+                .ExecuteBufferedAsync(timeout.Token);
+            return (result.ExitCode, result.StandardOutput + result.StandardError);
         }
 
         private void WriteProject(string second)
@@ -379,11 +362,11 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                     <VSTestSetting Condition="'$(T5_CASE)' == 'paths-vstest' or '$(T5_CASE)' == 'paths-cli'">probe.runsettings</VSTestSetting>
                   </PropertyGroup>
                   <ItemGroup>
-                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.5.1" />
-                    <PackageReference Include="xunit" Version="2.9.3" />
-                    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
-                    <PackageReference Include="coverlet.collector" Version="10.0.1" />
-                    <PackageReference Include="coverlet.msbuild" Version="10.0.1" />
+                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="{{SdkTestPackageVersions.TestSdkVersion}}" />
+                    <PackageReference Include="xunit" Version="{{SdkTestPackageVersions.XunitVersion}}" />
+                    <PackageReference Include="xunit.runner.visualstudio" Version="{{SdkTestPackageVersions.XunitRunnerVersion}}" />
+                    <PackageReference Include="coverlet.collector" Version="{{CollectorVersion}}" />
+                    <PackageReference Include="coverlet.msbuild" Version="{{MsbuildVersion}}" />
                     <ProjectReference Include="../Subject/Subject.csproj" />
                   </ItemGroup>
                   <Target Name="RecordRestore" BeforeTargets="Restore" Condition="'$(T5_OBSERVATIONS)' != ''">

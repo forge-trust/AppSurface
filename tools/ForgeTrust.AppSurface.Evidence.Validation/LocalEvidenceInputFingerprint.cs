@@ -34,11 +34,13 @@ internal static class LocalEvidenceInputFingerprint
     /// <param name="PolicyDigest">The raw policy snapshot digest.</param>
     /// <param name="Scope">The requested validation lane.</param>
     /// <param name="Dotnet">The selected .NET host, or null when the plan has no producers.</param>
-    /// <param name="IncludesPackageChecks">Whether the plan selects repository package discovery and validation.</param>
-    /// <param name="Profile">The resolved profile for this invocation. Managed execution always supplies it.</param>
+    /// <param name="Profile">The resolved producer selection. Use an empty selection only for plans without producers.</param>
     internal sealed record Inputs(string Repository, string ComparisonRevision, string ComparisonCommit,
-        string PlanDigest, string PolicyDigest, string Scope, string? Dotnet, bool IncludesPackageChecks,
-        EvidenceProfile? Profile = null);
+        string PlanDigest, string PolicyDigest, string Scope, string? Dotnet, EvidenceProfile Profile)
+    {
+        /// <summary>Whether this same selection requires an independent inventory of package projects.</summary>
+        internal bool IncludesPackageChecks => Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.PackageChecksId);
+    }
 
     /// <summary>Describes why current inputs could not be given a reusable identity.</summary>
     internal enum UnavailableReason
@@ -105,7 +107,7 @@ internal static class LocalEvidenceInputFingerprint
         {
             // An outer archive must never make a fresh-only producer reusable, even if another
             // producer in the same profile has a reusable coverage identity.
-            if (inputs.Profile is { } profile && !LocalCoverageReloadIdentity.AllowsArchiveReuse(profile))
+            if (!EvidenceProducerCatalog.AllowsLocalArchiveReuse(inputs.Profile))
                 return new(null, packageProjects, UnavailableReason.FreshProducerRequired);
 
             var ignoredBuildDirectories = inputs.IncludesPackageChecks || inputs.Dotnet is not null
@@ -148,12 +150,12 @@ internal static class LocalEvidenceInputFingerprint
             }
 
             string? coverageIdentity = null;
-            if (inputs.Profile is { } selected && RepositoryEvidenceWorkflow.RequiresCoverage(selected))
+            if (RepositoryEvidenceWorkflow.RequiresCoverage(inputs.Profile))
             {
                 if (inputs.Dotnet is null)
                     return new(null, packageProjects, UnavailableReason.CoverageIdentityUnavailable);
                 coverageIdentity = await LocalCoverageReloadIdentity.CaptureAsync(inputs.Repository, inputs.Dotnet,
-                    selected, settlement, probeCommand, cancellationToken, sdk?.BasePath);
+                    inputs.Profile, settlement, probeCommand, cancellationToken, sdk?.BasePath);
                 if (coverageIdentity is null)
                     return new(null, packageProjects, UnavailableReason.CoverageIdentityUnavailable);
             }

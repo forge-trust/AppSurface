@@ -181,7 +181,8 @@ public sealed class LocalEvidenceReuseTests
         internal string Revocation => TestPathUtils.PathUnder(Control, "latest-pass.revoked");
         internal string Commit { get; private set; } = string.Empty;
         internal LocalEvidenceInputFingerprint.Inputs Inputs => new(Root, "HEAD", Commit,
-            new string('a', 64), new string('b', 64), "local", null, IncludesPackageChecks: false);
+            new string('a', 64), new string('b', 64), "local", null,
+            new EvidenceProfile("empty", EvidenceProfileScope.Targeted, [], [], []));
 
         internal static async Task<ReuseFixture> CreateAsync()
         {

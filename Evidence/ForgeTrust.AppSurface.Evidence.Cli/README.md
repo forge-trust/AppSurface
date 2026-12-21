@@ -222,8 +222,10 @@ evidence run: test producer 'tooling-tests' is incomplete for tests/Tooling.Test
       test
       Tooling.Tests.csproj
       ...
-  as one POSIX shell line: dotnet test Tooling.Tests.csproj -c Release --no-build --nologo --disable-build-servers -nodeReuse:false -tl:off
+  as one POSIX shell line: dotnet test Tooling.Tests.csproj -c Release --no-build --disable-build-servers -nodeReuse:false -tl:off --nologo -- RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false
 ```
+
+This example assumes neither reload setting is inherited. When either prefix supplies a choice, the [test source](DotnetCliTestRunSource.cs) omits the separator and inline default. Rerun in the same environment to preserve that choice.
 
 Compiler and test output are not shown and not kept, because they can contain test names. The one-line shell form is printed only when every argument can be quoted safely.
 
@@ -271,7 +273,7 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates a nonblank `RunSettingsFilePath`, `VSTestSetting`, or `VSTestCLIRunSettings`. | Clear RunSettingsFilePath, VSTestSetting and VSTestCLIRunSettings for this project or use other evidence. Project settings can change test selection, and inline settings can be overwritten. Rerunning unchanged cannot help. |
 | <a id="reason-unsupportedrunner"></a>`UnsupportedRunner` | `Unavailable` | The nearest `global.json` or `TestingPlatformDotnetTestSupport` selects a runner other than VSTest. | Microsoft.Testing.Platform is not supported in this preview (tracked in TODOS.md); use a VSTest project. Rerunning unchanged cannot help. |
 | <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed, package, or lockfile error. Rerunning unchanged can help after an outage. |
-| <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. An incomplete evaluation capture includes a sub-reason in the receipt and the CI summary. | Run the printed command to diagnose a build error or incomplete evaluation output. Rerunning unchanged can help after a transient drain timeout. |
+| <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, project evaluation failed, or conflicting reload aliases prevented evaluation. An incomplete evaluation capture includes a sub-reason in the receipt and the CI summary. | Run the printed command to diagnose a build error or incomplete evaluation output. Rerunning unchanged can help after a transient drain timeout. |
 | <a id="reason-discoveryfailed"></a>`DiscoveryFailed` | `Unavailable` | The listing failed to start or exited nonzero (`ExitCode`), had an unrecognized shape (`ListingShapeUnrecognized`), or returned an incomplete capture. | Run the printed listing command and check the reported sub-reason. Rerunning unchanged can help after a transient exit failure or drain timeout. |
 | <a id="reason-runaborted"></a>`RunAborted` | `Failed` | The test host stopped, or the run exited non-zero without reporting a failed test. | The test host stopped without reporting a failed test; run the printed command to see why. Rerunning unchanged can help. |
 | <a id="reason-resultsmissingorstale"></a>`ResultsMissingOrStale` | `Unavailable` | The results file was missing, malformed, too large, or disagreed with its own counters. | The results file was missing, malformed or inconsistent. Rerunning unchanged can help. |
@@ -337,11 +339,13 @@ jq -e '.ClaimKind == "TargetedComplete" and .Eligibility == "PullRequestGate"' T
 
 ### Finding an ambiguous or missing test
 
-`AmbiguousIdentity`, `MissingResult` and `UnexpectedResult` name no test, by design. To find it, run the two printed commands from the project directory and compare:
+`AmbiguousIdentity`, `MissingResult` and `UnexpectedResult` name no test, by design. To find it, compare the listing and results from the project directory. The examples use the default reload policy. If the original run inherited a `DOTNET_` or `ASPNETCORE_` reload choice, keep that environment and omit the trailing `-- RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false` from both commands.
 
 ```bash
-dotnet test My.Tests.csproj -c Release --no-build --list-tests --filter "<your filter>" | sort > listed.txt
-dotnet test My.Tests.csproj -c Release --no-build --filter "<your filter>" --logger "trx;LogFileName=local.trx"
+dotnet test My.Tests.csproj -c Release --no-build --list-tests --filter "<your filter>" \
+  -- RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false | sort > listed.txt
+dotnet test My.Tests.csproj -c Release --no-build --filter "<your filter>" --logger "trx;LogFileName=local.trx" \
+  -- RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false
 ```
 
 A name that appears twice in `listed.txt` is ambiguous. A `testName` in the TRX file that is not in `listed.txt`, or the reverse, is the unexpected or missing one. The usual causes are theory rows with non-serializable data and long string arguments that xunit shortens to the same text.

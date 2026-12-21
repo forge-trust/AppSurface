@@ -19,16 +19,6 @@ internal static class LocalCoverageReloadIdentity
     private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan CaptureTimeout = TimeSpan.FromMinutes(2);
 
-    /// <summary>Whether every producer is supported by the local archive's verification contract.</summary>
-    /// <param name="profile">The resolved local profile.</param>
-    /// <returns>False for test producers and any other producer outside the repository's closed set.</returns>
-    internal static bool AllowsArchiveReuse(EvidenceProfile profile) => profile.Producers.All(producer =>
-        ScopedCoverageProducer.IsScoped(producer)
-        || (producer.Id is EvidenceProducerCatalog.SolutionCoverageId or EvidenceProducerCatalog.PackageChecksId
-            && producer.Kind == "repository-validation")
-        || (producer.Id is EvidenceProducerCatalog.PackedStorageId or EvidenceProducerCatalog.InstalledConsumerId
-            && producer.Kind == "native-validation"));
-
     /// <summary>Captures all selected coverage policies using evaluation-only SDK commands.</summary>
     /// <param name="repository">The absolute worktree root and coverage command working directory.</param>
     /// <param name="dotnet">The same absolute SDK host used by the local producers.</param>
@@ -44,7 +34,7 @@ internal static class LocalCoverageReloadIdentity
         CancellationToken cancellationToken, string? sdkBasePath = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!AllowsArchiveReuse(profile) || !RepositoryEvidenceWorkflow.RequiresCoverage(profile)
+        if (!EvidenceProducerCatalog.AllowsLocalArchiveReuse(profile) || !RepositoryEvidenceWorkflow.RequiresCoverage(profile)
             || !Path.IsPathFullyQualified(repository) || !Path.IsPathFullyQualified(dotnet))
             return null;
 
@@ -84,8 +74,8 @@ internal static class LocalCoverageReloadIdentity
             {
                 if (producer.Id == EvidenceProducerCatalog.SolutionCoverageId)
                 {
-                    // SolutionCoverageProducer launches coverage with --configuration Release.
-                    selections.Add((producer.Id, "Release", solutionProjects!.Order(StringComparer.Ordinal).ToArray()));
+                    selections.Add((producer.Id, SolutionCoverageProducer.TestConfiguration,
+                        solutionProjects!.Order(StringComparer.Ordinal).ToArray()));
                 }
                 else if (ScopedCoverageProducer.IsScoped(producer))
                 {

@@ -39,7 +39,7 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
     {
         var proofStopwatch = Stopwatch.StartNew();
         var packageRun = _producer.Packages;
-        var workDirectory = ResolveDirectoryAliases(packageRun.WorkDirectory);
+        var workDirectory = TestPathUtils.ResolveDirectoryAliases(packageRun.WorkDirectory);
         var feedDirectory = packageRun.FeedDirectory;
         var consumerDirectory = Path.Join(workDirectory, "consumer-aspire-override");
         var consumerPackagesDirectory = Path.Join(workDirectory, "consumer-cache", "aspire-override-packages");
@@ -388,7 +388,7 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
                     $"Aspire installed consumer reload proof ({choice})",
                     childEnvironment,
                     RemainingBudget(packageRun.Budget, $"reload proof ({choice})"),
-                    [dotNetReload, "ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE"]);
+                    clearReloadSettings: true);
                 Assert.Contains($"ISSUE998_RELOAD_PROOF choice={choice}", reloadOutput, StringComparison.Ordinal);
                 _output.WriteLine(reloadOutput);
             }
@@ -744,17 +744,21 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
     }
 
     /// <summary>Runs a shell-free, bounded dotnet command shared by packed proofs and version regressions.</summary>
-    /// <remarks>A nonzero exit or timeout fails the proof after capturing output and terminating owned child processes.</remarks>
+    /// <remarks>
+    /// Set <paramref name="clearReloadSettings"/> to clear inherited .NET and web reload aliases before applying
+    /// <paramref name="environmentVariables"/>. Other runs keep their inherited settings.
+    /// A nonzero exit or timeout fails the proof after capturing output and terminating owned child processes.
+    /// </remarks>
     internal static async Task<string> RunDotNetAsync(
         string workingDirectory,
         IReadOnlyList<string> arguments,
         string stage,
         IReadOnlyDictionary<string, string>? environmentVariables = null,
         TimeSpan? timeout = null,
-        IReadOnlyCollection<string>? environmentVariablesToRemove = null)
+        bool clearReloadSettings = false)
     {
         return await RunProcessAsync(
-            "dotnet", arguments, workingDirectory, stage, environmentVariables, timeout, environmentVariablesToRemove);
+            "dotnet", arguments, workingDirectory, stage, environmentVariables, timeout, clearReloadSettings);
     }
 
     private static async Task<string> RunProcessAsync(
@@ -764,7 +768,7 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
         string stage,
         IReadOnlyDictionary<string, string>? environmentVariables = null,
         TimeSpan? timeout = null,
-        IReadOnlyCollection<string>? environmentVariablesToRemove = null)
+        bool clearReloadSettings = false)
     {
         using var process = new Process
         {
@@ -779,20 +783,10 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
         process.StartInfo.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
         process.StartInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
         process.StartInfo.Environment["UseSharedCompilation"] = "false";
-        if (environmentVariablesToRemove is not null)
+        if (clearReloadSettings)
         {
-            // The environment provider normalizes double underscores to colons and ignores case.
-            // Remove every inherited spelling in the child before applying the requested value.
-            var normalizedNames = environmentVariablesToRemove
-                .Select(name => name.Replace("__", ":", StringComparison.Ordinal))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var name in process.StartInfo.Environment.Keys.ToArray())
-            {
-                if (normalizedNames.Contains(name.Replace("__", ":", StringComparison.Ordinal)))
-                {
-                    process.StartInfo.Environment.Remove(name);
-                }
-            }
+            foreach (var key in TestHostDefaults.ChildEnvironment(dotNet: null, web: null).Keys)
+                process.StartInfo.Environment.Remove(key);
         }
 
         if (environmentVariables is not null)
@@ -890,27 +884,6 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
         var codeEnd = guide.IndexOf(closingFence, codeStart, sectionEnd - codeStart, StringComparison.Ordinal);
         Assert.True(codeEnd >= 0, "Expected the repository-relative assets C# example to close its code fence.");
         return guide[codeStart..codeEnd];
-    }
-
-    private static string ResolveDirectoryAliases(string path)
-    {
-        var fullPath = Path.GetFullPath(path);
-        var currentPath = Path.GetPathRoot(fullPath)
-            ?? throw new InvalidOperationException($"Expected an absolute directory path, received '{path}'.");
-
-        foreach (var segment in fullPath[currentPath.Length..].Split(
-                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
-                     StringSplitOptions.RemoveEmptyEntries))
-        {
-            currentPath = TestPathUtils.PathUnder(currentPath, segment);
-            var linkTarget = new DirectoryInfo(currentPath).ResolveLinkTarget(returnFinalTarget: true);
-            if (linkTarget is not null)
-            {
-                currentPath = linkTarget.FullName;
-            }
-        }
-
-        return Path.GetFullPath(currentPath);
     }
 
     private static string GetRepositoryRoot()

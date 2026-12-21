@@ -140,6 +140,8 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         await repository.CommitAsync();
         var solution = TestPathUtils.PathUnder(repository.Root, "sample.slnx");
         const string solutionProjectPath = "tests/Sample.Tests/Sample.Tests.csproj";
+        Assert.True(File.Exists(solution), "Expected the committed sample solution before checking receipt reuse.");
+        Assert.True(File.Exists(TestPathUtils.PathUnder(repository.Root, solutionProjectPath)));
 
         var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
         var starter = await workflow.InitializeAsync(Path.Join(directory.Path, "starter"), false, CancellationToken.None);

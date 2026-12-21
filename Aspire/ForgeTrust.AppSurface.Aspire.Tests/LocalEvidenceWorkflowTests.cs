@@ -8,6 +8,7 @@ using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.RepositoryTooling;
 using ForgeTrust.AppSurface.Testing;
 using Xunit.Abstractions;
+using static ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceTestRepository;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
@@ -530,7 +531,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         }, (_, _) =>
         {
             var name = Interlocked.Increment(ref evaluations) == 1 ? "first.runsettings" : "second.runsettings";
-            return Task.FromResult(Fixture.EvaluationResult("Release", "net10.0",
+            return Task.FromResult(EvaluationResult("Release", "net10.0",
                 TestPathUtils.PathUnder(fixture.Root, "Tests", name)));
         });
 
@@ -540,109 +541,6 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
 
         await VerifyInitialReuseAsync(workflow, options);
         Assert.Equal(2, runs);
-    }
-
-    [Fact]
-    public async Task CoverageIdentity_UsesScopedProjectsAndTheirConfigurationAndRejectsUnsafeInputs()
-    {
-        var fixture = await CreateFixtureAsync();
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var producer = ScopedCoverageProducer.Declaration("scoped-fixture", scope) with
-        {
-            CoverageExecution = new("Release"),
-        };
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [], [producer], []);
-        var settlement = new RepositoryCommandSettlement();
-        var calls = 0;
-        var dotnet = DotnetHost.Resolve(null);
-        var sdkBasePath = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        Task<EvidenceCommandResult> Evaluate(EvidenceCommandRequest request, CancellationToken token)
-        {
-            calls++;
-            Assert.Contains("-property:Configuration=Release", request.Arguments);
-            Assert.Contains(request.Arguments[1], new[]
-            {
-                TestPathUtils.PathUnder(fixture.Root, "Tests", "Fixture.Tests.csproj"),
-                TestPathUtils.PathUnder(fixture.Root, "Tests", "Other.Tests.csproj"),
-            });
-            return Task.FromResult(fixture.Evaluate(request));
-        }
-
-        var original = await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement, Evaluate,
-            CancellationToken.None, sdkBasePath);
-        Assert.NotNull(original);
-        Assert.True(calls > 0);
-        var initialCalls = calls;
-
-        // Scoped execution selects explicit projects even when they are outside the solution.
-        var outsideSolution = profile with
-        {
-            Producers = [producer with { CoverageScope = scope with { Projects = ["Tests/Other.Tests.csproj"] } }],
-        };
-        Assert.NotNull(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, outsideSolution, settlement, Evaluate,
-            CancellationToken.None, sdkBasePath));
-        Assert.Equal(initialCalls + 1, calls);
-
-        var missingProject = profile with
-        {
-            Producers = [producer with { CoverageScope = scope with { Projects = ["Tests/Missing.Tests.csproj"] } }],
-        };
-        Assert.Null(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, missingProject, settlement, Evaluate,
-            CancellationToken.None, sdkBasePath));
-        Assert.Equal(initialCalls + 1, calls);
-
-        var external = TestPathUtils.PathUnder(_root, "external.runsettings");
-        await File.WriteAllTextAsync(external, Settings("true"));
-        var unsafeIdentity = await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement,
-            (_, _) => Task.FromResult(Fixture.EvaluationResult("Release", "net10.0", external)), CancellationToken.None, sdkBasePath);
-        Assert.Null(unsafeIdentity);
-
-        var undeclared = TestPathUtils.PathUnder(fixture.Root, ".git", "private.runsettings");
-        await File.WriteAllTextAsync(undeclared, Settings("false"));
-        Assert.Null(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement,
-            (_, _) => Task.FromResult(Fixture.EvaluationResult("Release", "net10.0", undeclared)), CancellationToken.None, sdkBasePath));
-
-        var missing = TestPathUtils.PathUnder(fixture.Root, "Tests", "missing.runsettings");
-        Assert.Null(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement,
-            (_, _) => Task.FromResult(Fixture.EvaluationResult("Release", "net10.0", missing)), CancellationToken.None, sdkBasePath));
-    }
-
-    [Fact]
-    public async Task CoverageIdentity_BindsSettingsBytesConfigurationAndSolutionSelectionIndependently()
-    {
-        var fixture = await CreateFixtureAsync();
-        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("true"));
-        var solution = new EvidenceProfile("solution", EvidenceProfileScope.Targeted, [],
-            [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var scoped = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", scope)], []);
-        var settlement = new RepositoryCommandSettlement();
-        var dotnet = DotnetHost.Resolve(null);
-        var sdkBasePath = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        Task<EvidenceCommandResult> Evaluate(EvidenceCommandRequest request, CancellationToken _) =>
-            Task.FromResult(fixture.Evaluate(request));
-        Task<string?> Capture(EvidenceProfile profile) =>
-            LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement, Evaluate, CancellationToken.None, sdkBasePath);
-
-        var initial = await Capture(solution);
-        var scopedInitial = await Capture(scoped);
-        Assert.NotNull(initial);
-        Assert.NotNull(scopedInitial);
-        Assert.NotEqual(initial, scopedInitial); // Release solution and default Debug scoped execution.
-        Assert.Equal(initial, await Capture(solution));
-
-        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("false"));
-        var changed = await Capture(solution);
-        Assert.NotNull(changed);
-        Assert.NotEqual(initial, changed);
-        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("true"));
-        Assert.Equal(initial, await Capture(solution));
-
-        await ChangeAsync(fixture, "ForgeTrust.AppSurface.slnx",
-            "<Solution><Project Path=\"Tests/Fixture.Tests.csproj\" /><Project Path=\"Tests/Other.Tests.csproj\" /></Solution>");
-        Assert.NotEqual(initial, await Capture(solution));
-        Assert.Equal(scopedInitial, await Capture(scoped));
     }
 
     [Fact]
@@ -660,8 +558,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         Assert.NotNull(planJson);
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(System.Text.Encoding.UTF8.GetBytes(planJson));
         var inputs = new LocalEvidenceInputFingerprint.Inputs(fixture.Root, fixture.Head, fixture.Head, plan.PlanDigest,
-            EvidenceDigest.Sha256(await File.ReadAllBytesAsync(options.Policy!)), options.Scope, DotnetHost.Resolve(null),
-            false, plan.Profile);
+            EvidenceDigest.Sha256(await File.ReadAllBytesAsync(options.Policy!)), options.Scope, DotnetHost.Resolve(null), plan.Profile);
         var settlement = new RepositoryCommandSettlement();
         var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
         var reuse = new LocalEvidenceReuse(control, TestPathUtils.PathUnder(retained, "latest.zip"));
@@ -683,69 +580,12 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var test = new EvidenceProducerDeclaration("test", EvidenceTestProducerContract.Kind, "1.0.0", [], [], [], 60);
         var profile = new EvidenceProfile("mixed", EvidenceProfileScope.Targeted, [], [coverage, test], []);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(fixture.Root, fixture.Head, fixture.Head, "plan", "policy",
-            "coverage", DotnetHost.Resolve(null), false, profile);
+            "coverage", DotnetHost.Resolve(null), profile);
         var snapshot = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(),
             CancellationToken.None, (_, _) => throw new Xunit.Sdk.XunitException("Fresh-only profiles must not probe."));
 
         Assert.Null(snapshot.Digest);
         Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.FreshProducerRequired, snapshot.Reason);
-    }
-
-    [Fact]
-    public void CoverageIdentity_OnlyKnownProducerShapesCanReuseAnArchive()
-    {
-        var profile = new EvidenceProfile("coverage", EvidenceProfileScope.Targeted, [], [], []);
-        foreach (var id in new[]
-        {
-            EvidenceProducerCatalog.SolutionCoverageId,
-            EvidenceProducerCatalog.PackageChecksId,
-            EvidenceProducerCatalog.PackedStorageId,
-            EvidenceProducerCatalog.InstalledConsumerId,
-        })
-        {
-            var producer = EvidenceProducerCatalog.Declaration(id);
-            Assert.True(LocalCoverageReloadIdentity.AllowsArchiveReuse(profile with { Producers = [producer] }));
-            Assert.False(LocalCoverageReloadIdentity.AllowsArchiveReuse(profile with
-            {
-                Producers = [producer with { Kind = "unknown" }],
-            }));
-        }
-
-        var unknown = new EvidenceProducerDeclaration("custom", "repository-validation", "1", [], [], [], 60);
-        Assert.False(LocalCoverageReloadIdentity.AllowsArchiveReuse(profile with { Producers = [unknown] }));
-    }
-
-    [Fact]
-    public void CoverageIdentity_SdkOverridesMustResolveToTheSelectedSdk()
-    {
-        var sdk = TestPathUtils.PathUnder(_root, "sdk");
-        var msbuild = TestPathUtils.PathUnder(sdk, "MSBuild.dll");
-        var sdks = TestPathUtils.PathUnder(sdk, "Sdks");
-        Assert.True(LocalCoverageReloadIdentity.HasSafeSdkEnvironment(null, new Dictionary<string, string?>()));
-        Assert.True(LocalCoverageReloadIdentity.HasSafeSdkEnvironment(sdk, new Dictionary<string, string?>
-        {
-            ["Path"] = "unrelated",
-            ["msbuild_exe_path"] = msbuild,
-            ["MSBuildSDKsPath"] = sdks,
-        }));
-
-        foreach (var name in new[] { "MSBUILDENABLEALLPROPERTYFUNCTIONS", "msbuildadditionalSdkresolversfolder" })
-        {
-            Assert.False(LocalCoverageReloadIdentity.HasSafeSdkEnvironment(sdk,
-                new Dictionary<string, string?> { [name] = "" }));
-        }
-
-        foreach (var name in new[] { "MSBUILD_EXE_PATH", "MSBuildSDKsPath" })
-        {
-            var expected = name == "MSBUILD_EXE_PATH" ? msbuild : sdks;
-            Assert.False(LocalCoverageReloadIdentity.HasSafeSdkEnvironment(null,
-                new Dictionary<string, string?> { [name] = expected }));
-            foreach (var value in new string?[] { null, "", "relative", TestPathUtils.PathUnder(_root, "other-sdk") })
-            {
-                Assert.False(LocalCoverageReloadIdentity.HasSafeSdkEnvironment(sdk,
-                    new Dictionary<string, string?> { [name] = value }));
-            }
-        }
     }
 
     [Fact]
@@ -755,261 +595,13 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var profile = new EvidenceProfile("coverage", EvidenceProfileScope.Targeted, [],
             [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(fixture.Root, fixture.Head, fixture.Head,
-            "plan", "policy", "coverage", null, false, profile);
+            "plan", "policy", "coverage", null, profile);
         var snapshot = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(),
             CancellationToken.None, (_, _) => throw new Xunit.Sdk.XunitException("A missing host must not probe."));
 
         Assert.Null(snapshot.Digest);
         Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.CoverageIdentityUnavailable, snapshot.Reason);
     }
-
-    [Fact]
-    public async Task CoverageIdentity_RejectsUnsupportedProfilesAndInvalidSelectionsBeforeProbing()
-    {
-        var fixture = await CreateFixtureAsync();
-        var dotnet = DotnetHost.Resolve(null);
-        var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var settlement = new RepositoryCommandSettlement();
-        var solution = EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var scoped = ScopedCoverageProducer.Declaration("scoped-fixture", scope);
-        var profile = new EvidenceProfile("coverage", EvidenceProfileScope.Targeted, [], [solution], []);
-        Task<EvidenceCommandResult> Unexpected(EvidenceCommandRequest _, CancellationToken __) =>
-            throw new Xunit.Sdk.XunitException("An invalid selection must not probe.");
-        Task<string?> Capture(EvidenceProfile selection, string? root = null, string? host = null) =>
-            LocalCoverageReloadIdentity.CaptureAsync(root ?? fixture.Root, host ?? dotnet, selection, settlement,
-                Unexpected, CancellationToken.None, sdk);
-
-        Assert.Null(await Capture(profile, root: "relative"));
-        Assert.Null(await Capture(profile, host: "dotnet"));
-        Assert.Null(await Capture(profile, root: TestPathUtils.PathUnder(fixture.Root, "Tests")));
-        Assert.Null(await Capture(profile with { Producers = [] }));
-        Assert.Null(await Capture(profile with { Producers = [solution with { Kind = "unknown" }] }));
-        Assert.Null(await Capture(profile with { Producers = [scoped with { CoverageScope = scope with { Projects = [] } }] }));
-        Assert.Null(await Capture(profile with
-        {
-            Producers = [scoped with { CoverageScope = scope with { Projects = ["Tests/Fixture.Tests.csproj", "tests/fixture.tests.csproj"] } }],
-        }));
-        Assert.Null(await Capture(profile with
-        {
-            Producers = [scoped with { CoverageScope = scope with { Projects = ["../Fixture.Tests.csproj"] } }],
-        }));
-    }
-
-    [Fact]
-    public async Task CoverageIdentity_RejectsFailedAmbiguousAndChangingSolutionListings()
-    {
-        var fixture = await CreateFixtureAsync();
-        var dotnet = DotnetHost.Resolve(null);
-        var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var profile = new EvidenceProfile("solution", EvidenceProfileScope.Targeted, [],
-            [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
-        var settlement = new RepositoryCommandSettlement();
-        var valid = fixture.Evaluate(new EvidenceCommandRequest(dotnet,
-            ["sln", TestPathUtils.PathUnder(fixture.Root, "ForgeTrust.AppSurface.slnx"), "list"],
-            fixture.Root, TimeSpan.FromSeconds(15)));
-        var tooMany = string.Join('\n', Enumerable.Range(0, 1025).Select(i => $"Tests/P{i}.Tests.csproj"));
-        foreach (var response in new[]
-        {
-            valid with { ExitCode = 1 },
-            valid with { OutputTruncated = true },
-            valid with { StandardError = "warning" },
-            valid with { StandardOutput = "Project(s)\nTests/Library.csproj" },
-            valid with { StandardOutput = "Tests/Fixture.Tests.csproj\nTests/fixture.Tests.csproj" },
-            valid with { StandardOutput = "../Bad.Tests.csproj" },
-            valid with { StandardOutput = tooMany },
-        })
-        {
-            var calls = 0;
-            var identity = await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement,
-                (request, _) =>
-                {
-                    calls++;
-                    Assert.Equal("sln", request.Arguments[0]);
-                    return Task.FromResult(response);
-                }, CancellationToken.None, sdk);
-            Assert.Null(identity);
-            Assert.Equal(1, calls);
-        }
-
-        var changed = await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement,
-            async (request, _) =>
-            {
-                Assert.Equal("sln", request.Arguments[0]);
-                await ChangeAsync(fixture, "ForgeTrust.AppSurface.slnx", "<Solution />");
-                return valid;
-            }, CancellationToken.None, sdk);
-        Assert.Null(changed);
-    }
-
-    [Fact]
-    public async Task CoverageIdentity_FailedEvaluationsAndRecoverableExceptionsRequireAMiss()
-    {
-        var fixture = await CreateFixtureAsync();
-        var dotnet = DotnetHost.Resolve(null);
-        var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", scope)], []);
-        var valid = Fixture.EvaluationResult("Debug", "net10.0");
-        foreach (var response in new[]
-        {
-            valid with { ExitCode = 1 },
-            valid with { OutputTruncated = true },
-            valid with { StandardError = "warning" },
-            valid with { StandardOutput = "" },
-            valid with { StandardOutput = "{" },
-            valid with { StandardOutput = "{}" },
-            Fixture.EvaluationResult("Release", "net10.0"),
-        })
-        {
-            Assert.Null(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile,
-                new RepositoryCommandSettlement(), (request, _) =>
-                {
-                    Assert.Equal("msbuild", request.Arguments[0]);
-                    Assert.Contains("-property:Configuration=Debug", request.Arguments);
-                    return Task.FromResult(response);
-                }, CancellationToken.None, sdk));
-        }
-
-        foreach (var failure in new Exception[]
-        {
-            new IOException("unavailable"),
-            new UnauthorizedAccessException("unavailable"),
-            new ArgumentException("unavailable"),
-            new InvalidOperationException("unavailable"),
-            new NotSupportedException("unavailable"),
-            new EvidenceCommandException("start_failed", "unavailable"),
-        })
-        {
-            Assert.Null(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile,
-                new RepositoryCommandSettlement(), (_, _) => Task.FromException<EvidenceCommandResult>(failure),
-                CancellationToken.None, sdk));
-        }
-
-        var unexpected = new FormatException("unexpected");
-        var propagated = await Assert.ThrowsAsync<FormatException>(() =>
-            LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, new RepositoryCommandSettlement(),
-                (request, _) =>
-                {
-                    Assert.Equal(dotnet, request.FileName);
-                    Assert.Equal(fixture.Root, request.WorkingDirectory);
-                    Assert.Equal(TimeSpan.FromSeconds(15), request.Timeout);
-                    Assert.Equal(32 * 1024, request.MaximumOutputBytes);
-                    Assert.Equal(new[]
-                    {
-                        "msbuild", TestPathUtils.PathUnder(fixture.Root, "Tests", "Fixture.Tests.csproj"),
-                        "-getProperty:Configuration,TargetFramework,TargetFrameworks,VSTestSetting,RunSettingsFilePath,VSTestCLIRunSettings",
-                        "-property:Configuration=Debug", "-nologo",
-                    }, request.Arguments);
-                    return Task.FromException<EvidenceCommandResult>(unexpected);
-                }, CancellationToken.None, sdk));
-        Assert.Same(unexpected, propagated);
-    }
-
-    [Fact]
-    public async Task CoverageIdentity_CancellationAndUnconfirmedCleanupPropagate()
-    {
-        var fixture = await CreateFixtureAsync();
-        var dotnet = DotnetHost.Resolve(null);
-        var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", scope)], []);
-        var settlement = new RepositoryCommandSettlement();
-        using var cancelled = new CancellationTokenSource();
-        cancelled.Cancel();
-        Task<EvidenceCommandResult> Unexpected(EvidenceCommandRequest _, CancellationToken __) =>
-            throw new Xunit.Sdk.XunitException("A cancelled capture must not probe.");
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement, Unexpected, cancelled.Token, sdk));
-
-        using var duringProbe = new CancellationTokenSource();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement, (_, token) =>
-            {
-                duringProbe.Cancel();
-                token.ThrowIfCancellationRequested();
-                throw new Xunit.Sdk.XunitException("The probe must observe cancellation.");
-            }, duringProbe.Token, sdk));
-
-        var failure = new EvidenceCommandException(EvidenceCommandException.CleanupFailedCode, "cleanup unconfirmed");
-        var actual = await Assert.ThrowsAsync<EvidenceCommandException>(() =>
-            LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement,
-                (_, _) => Task.FromException<EvidenceCommandResult>(failure), CancellationToken.None, sdk));
-        Assert.Same(failure, actual);
-        Assert.True(settlement.HasUnconfirmedCleanup);
-    }
-
-    [Fact]
-    public async Task CoverageIdentity_RejectsLinkedSolutionAndProjectInputs()
-    {
-        var fixture = await CreateFixtureAsync();
-        var dotnet = DotnetHost.Resolve(null);
-        var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", scope)], []);
-        Task<EvidenceCommandResult> Unexpected(EvidenceCommandRequest _, CancellationToken __) =>
-            throw new Xunit.Sdk.XunitException("Linked inputs must not be evaluated.");
-        Task<string?> Capture() => LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile,
-            new RepositoryCommandSettlement(), Unexpected, CancellationToken.None, sdk);
-
-        var solution = TestPathUtils.PathUnder(fixture.Root, "ForgeTrust.AppSurface.slnx");
-        var savedSolution = TestPathUtils.PathUnder(_root, "saved.slnx");
-        File.Copy(solution, savedSolution);
-        File.Delete(solution);
-        try
-        {
-            File.CreateSymbolicLink(solution, savedSolution);
-        }
-        catch (Exception exception) when (OperatingSystem.IsWindows() && exception is IOException or UnauthorizedAccessException)
-        {
-            return; // Windows can deny creation of symbolic links to the test account.
-        }
-        Assert.Null(await Capture());
-
-        File.Delete(solution);
-        File.Copy(savedSolution, solution);
-        var project = TestPathUtils.PathUnder(fixture.Root, "Tests", "Fixture.Tests.csproj");
-        var other = TestPathUtils.PathUnder(fixture.Root, "Tests", "Other.Tests.csproj");
-        File.Delete(project);
-        File.CreateSymbolicLink(project, other);
-        Assert.Null(await Capture());
-    }
-
-    [Fact]
-    public async Task CoverageIdentity_RealSdkEvaluatesSelectedFrameworksWithoutBuilding()
-    {
-        var fixture = await CreateFixtureAsync();
-        await ChangeAsync(fixture, "Tests/Fixture.Tests.csproj",
-            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>"
-            + "<TargetFrameworks>net10.0;net9.0</TargetFrameworks>"
-            + "<IsTestProject>true</IsTestProject>"
-            + "<RunSettingsFilePath>$(MSBuildProjectDirectory)/policy.runsettings</RunSettingsFilePath>"
-            + "</PropertyGroup></Project>");
-        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("true"));
-        var dotnet = DotnetHost.Resolve(null);
-        var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var profile = new EvidenceProfile("solution", EvidenceProfileScope.Targeted, [],
-            [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
-        Task<string?> Capture() => LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile,
-            new RepositoryCommandSettlement(), null, CancellationToken.None, sdk);
-
-        var original = await Capture();
-        Assert.NotNull(original);
-        Assert.Equal(original, await Capture());
-        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("false"));
-        var changed = await Capture();
-        Assert.NotNull(changed);
-        Assert.NotEqual(original, changed);
-        Assert.False(Directory.Exists(TestPathUtils.PathUnder(fixture.Root, "Tests", "obj")));
-        Assert.False(Directory.Exists(TestPathUtils.PathUnder(fixture.Root, "Tests", "bin")));
-    }
-
-    private static string Settings(string value) =>
-        "<RunSettings><RunConfiguration><EnvironmentVariables><DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE>"
-        + value + "</DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE></EnvironmentVariables></RunConfiguration></RunSettings>";
 
     [Fact]
     public async Task ManagedOutput_ArchivePathReplacementDuringHashInvalidatesReceiptAndRunsFresh()
@@ -1039,7 +631,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         var archivedPlan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(System.Text.Encoding.UTF8.GetBytes(plan));
         var policyBytes = await File.ReadAllBytesAsync(options.Policy!);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(fixture.Root, fixture.Head, fixture.Head,
-            archivedPlan.PlanDigest, EvidenceDigest.Sha256(policyBytes), options.Scope, null, false, archivedPlan.Profile);
+            archivedPlan.PlanDigest, EvidenceDigest.Sha256(policyBytes), options.Scope, null, archivedPlan.Profile);
         var replacements = 0;
         var reuse = new LocalEvidenceReuse(control, archive, async (stream, token) =>
         {
@@ -2585,43 +2177,18 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         }
     }
 
-    private static async Task<string> GetSdkBasePathAsync(string dotnet, string directory)
-    {
-        var request = new EvidenceCommandRequest(dotnet, ["--info"], directory, TimeSpan.FromSeconds(15))
-        {
-            Environment = new Dictionary<string, string> { ["DOTNET_CLI_UI_LANGUAGE"] = "en-US" },
-            MaximumOutputBytes = 16 * 1024,
-        };
-        var result = await new EvidenceCommandRunner().RunAsync(request, CancellationToken.None);
-        Assert.Equal(0, result.ExitCode);
-        return Assert.IsType<DotnetToolchainReport.SdkIdentity>(DotnetToolchainReport.ReadIdentity(result.StandardOutput)).BasePath;
-    }
-
     private async Task<Fixture> CreateFixtureAsync(string? parent = null)
     {
         var root = TestPathUtils.PathUnder(parent ?? _root, Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        TestSdkSelection.CopyTo(root);
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(root, ".gitignore"), "TestResults/\n[Bb]in/\n[Oo]bj/\n");
-        var tests = Directory.CreateDirectory(TestPathUtils.PathUnder(root, "Tests")).FullName;
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(tests, "Fixture.Tests.csproj"),
-            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>true</IsTestProject></PropertyGroup></Project>");
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(tests, "Other.Tests.csproj"),
-            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>true</IsTestProject></PropertyGroup></Project>");
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
-            "<Solution><Project Path=\"Tests/Fixture.Tests.csproj\" /></Solution>");
-        var policy = TestPathUtils.PathUnder(root, ".github", "evidence.policy.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(policy)!);
-        File.Copy(TestPathUtils.PathUnder(_repo, ".github", "evidence.policy.json"), policy);
-        await GitAsync(root, "init", "-q");
-        await GitAsync(root, "config", "user.email", "evidence-tests@example.invalid");
-        await GitAsync(root, "config", "user.name", "Evidence Tests");
-        await GitAsync(root, "add", ".");
-        await GitAsync(root, "commit", "-qm", "baseline");
-        var head = await GitAsync(root, "rev-parse", "HEAD");
+        var repository = await LocalEvidenceTestRepository.CreateAsync(root, () =>
+        {
+            var policy = TestPathUtils.PathUnder(root, ".github", "evidence.policy.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(policy)!);
+            File.Copy(TestPathUtils.PathUnder(_repo, ".github", "evidence.policy.json"), policy);
+        });
         var nuGetConfigPath = TestPathUtils.PathUnder(root, ".git", "fixture-nuget.config");
         await File.WriteAllTextAsync(nuGetConfigPath, "<configuration />");
-        return new Fixture(root, head.Trim(), nuGetConfigPath);
+        return new Fixture(root, repository.Head, nuGetConfigPath);
     }
 
     private async Task<bool> CreateExternalPackageDirectoryLinkAsync(Fixture fixture)
@@ -2648,12 +2215,8 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
 
     private static string ShellLiteral(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
-    private static async Task ChangeAsync(Fixture fixture, string relativePath, string content)
-    {
-        var path = TestPathUtils.PathUnder(fixture.Root, relativePath.Split('/'));
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await File.WriteAllTextAsync(path, content);
-    }
+    private static Task ChangeAsync(Fixture fixture, string relativePath, string content) =>
+        fixture.ChangeAsync(relativePath, content);
 
     private LocalEvidenceRequest Options(Fixture fixture, bool planOnly = false, string scope = "all")
     {
@@ -2702,19 +2265,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         return EvidenceManifestBuilder.Build(plan, results);
     }
 
-    private static async Task<string> GitAsync(string workingDirectory, params string[] arguments)
-    {
-        using var process = new Process { StartInfo = new ProcessStartInfo("git") { WorkingDirectory = workingDirectory, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false } };
-        foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
-        process.Start();
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        if (process.ExitCode != 0) throw new InvalidOperationException(await stderr);
-        return await stdout;
-    }
-
-    private sealed record Fixture(string Root, string Head, string NuGetConfigPath)
+    private sealed record Fixture(string Root, string Head, string NuGetConfigPath) : LocalEvidenceTestRepository(Root, Head)
     {
         internal LocalEvidenceWorkflow CreateWorkflow(
             Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>> workflow,
@@ -2734,40 +2285,6 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
                 ["msbuild", ..] => evaluate is null ? Task.FromResult(Evaluate(request)) : evaluate(request, token),
                 _ => throw new Xunit.Sdk.XunitException($"Unexpected local evidence probe arguments ({string.Join(" ", request.Arguments)})."),
             };
-        }
-
-        internal EvidenceCommandResult Evaluate(EvidenceCommandRequest request)
-        {
-            if (request.Arguments is ["sln", var solution, "list"])
-            {
-                // This fixture models the selected SDK's solution listing without starting an SDK process.
-                var paths = System.Xml.Linq.XDocument.Load(solution).Descendants("Project")
-                    .Select(project => project.Attribute("Path")!.Value);
-                return new(0, "Project(s)\n----------\n" + string.Join('\n', paths), string.Empty, 0);
-            }
-            var configuration = request.Arguments.Single(argument => argument.StartsWith("-property:Configuration=", StringComparison.Ordinal))
-                ["-property:Configuration=".Length..];
-            var framework = request.Arguments.FirstOrDefault(argument => argument.StartsWith("-property:TargetFramework=", StringComparison.Ordinal))
-                ?["-property:TargetFramework=".Length..] ?? "net10.0";
-            var settings = TestPathUtils.PathUnder(Root, "Tests", "policy.runsettings");
-            return EvaluationResult(configuration, framework, File.Exists(settings) ? settings : null);
-        }
-
-        internal static EvidenceCommandResult EvaluationResult(string configuration, string framework, string? settings = null)
-        {
-            var json = JsonSerializer.Serialize(new
-            {
-                Properties = new
-                {
-                    Configuration = configuration,
-                    TargetFramework = framework,
-                    TargetFrameworks = "",
-                    VSTestSetting = "",
-                    RunSettingsFilePath = settings ?? "",
-                    VSTestCLIRunSettings = "",
-                }
-            });
-            return new(0, json, string.Empty, 0);
         }
     }
 

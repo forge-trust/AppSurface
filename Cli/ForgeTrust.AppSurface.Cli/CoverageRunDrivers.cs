@@ -111,10 +111,10 @@ internal static class CoverageRunDriverPreflight
             getEnvironmentVariable ?? Environment.GetEnvironmentVariable, Environment.GetEnvironmentVariables().Keys.Cast<string>());
         var inherited = TestConfigurationReload.Resolve(null, dotNet, aspNetCore);
 
+        var probe = new CapabilityProbe(resolution.SolutionDirectory, configuration, processRunner, supervisor,
+            inputs, requiredCollectorVersion is not null, cancellationToken);
         foreach (var project in resolution.Projects)
         {
-            var targets = new List<TestReloadSnapshot.Target>();
-            var evaluations = new List<(string? Framework, string Output)>();
             if (requiredCollectorVersion is not null && !noRestore)
             {
                 using var restore = supervisor.Start("restore", project.RelativePath, commandOptions: ["restore"]);
@@ -127,118 +127,62 @@ internal static class CoverageRunDriverPreflight
                     continue;
                 }
             }
-            var result = await EvaluateCapabilitiesAsync(
-                project,
-                configuration,
-                targetFramework: null,
-                resolution.SolutionDirectory,
-                processRunner,
-                supervisor,
-                cancellationToken,
-                inputs, includePackageVersions: requiredCollectorVersion is not null);
+            var outer = await ReadEvaluationAsync(project, framework: null);
+            if (outer is null) continue;
 
-            if (result.ExitCode != 0
-                || result.StandardOutput is null
-                || !TryReadCapabilities(
-                    result.StandardOutput,
-                    requiredPackage,
-                    out var hasPackage,
-                    out var hasDuplicatePackage,
-                    out var usesMtp,
-                    out var targetFrameworks,
-                    out var requiresPerFrameworkEvaluation))
+            if (requiredCollectorVersion is not null)
             {
-                failures.Add($"{project.RelativePath}: capability evaluation failed");
-                continue;
-            }
-            observeCapabilities?.Invoke(project, null, result.StandardOutput);
-
-            if (requiredCollectorVersion is not null
-                && !CoverageRunCollectorVersionPreflight.HasExactVersion(
-                    result.StandardOutput,
-                    framework: null,
-                    requiredVersion: requiredCollectorVersion))
-            {
-                failures.Add($"{project.RelativePath}: coverlet.collector must be exactly {requiredCollectorVersion}");
-            }
-            if (requiredCollectorVersion is not null && !CoverageRunCollectorVersionPreflight.HasRestoredVersion(
-                result.StandardOutput, null, requiredCollectorVersion, project.FullPath))
-                failures.Add($"{project.RelativePath}: restored coverlet.collector must be exactly {requiredCollectorVersion}");
-
-            if (hasDuplicatePackage)
-            {
-                failures.Add($"{project.RelativePath}: duplicate direct {requiredPackage}; fix: remove the duplicate PackageReference");
-                continue;
+                if (!CoverageRunCollectorVersionPreflight.HasExactVersion(outer.Json, null, requiredCollectorVersion))
+                    failures.Add($"{project.RelativePath}: coverlet.collector must be exactly {requiredCollectorVersion}");
+                if (!CoverageRunCollectorVersionPreflight.HasRestoredVersion(outer.Json, null, requiredCollectorVersion, project.FullPath))
+                    failures.Add($"{project.RelativePath}: restored coverlet.collector must be exactly {requiredCollectorVersion}");
             }
 
-            if (targetFrameworks.Count == 0)
+            if (HasDuplicatePackage(project.RelativePath, outer)) continue;
+            var frameworks = outer.Properties.TargetFrameworks;
+            if (frameworks.Count == 0)
             {
                 var failureCount = failures.Count;
-                AddCapabilityFailure(project.RelativePath, hasPackage, usesMtp, driver, requiredPackage, failures);
+                CheckDriver(project.RelativePath, outer);
                 if (failures.Count == failureCount)
-                {
                     failures.Add($"{project.RelativePath}: capability evaluation returned no TargetFramework or TargetFrameworks");
-                }
-
                 continue;
             }
 
-            if (inputs.Framework is not null && !targetFrameworks.Contains(inputs.Framework, StringComparer.OrdinalIgnoreCase))
+            if (inputs.Framework is not null && !frameworks.Contains(inputs.Framework, StringComparer.OrdinalIgnoreCase))
                 throw CoverageReloadPlan.Refuse(project.RelativePath, "the requested framework is not declared by this project");
 
-            if (!requiresPerFrameworkEvaluation)
+            var targets = new List<TestReloadSnapshot.Target>();
+            var evaluations = new List<(string? Framework, string Output)>();
+            if (!outer.Properties.DeclaresTargetFrameworks)
             {
-                AddCapabilityFailure(project.RelativePath, hasPackage, usesMtp, driver, requiredPackage, failures);
-                targets.Add(Resolve(targetFrameworks[0], result.StandardOutput));
-                plans.Add(project.FullPath, new(new TestReloadSnapshot(project.RelativePath, inherited, targets), inputs));
-                continue;
+                CheckDriver(project.RelativePath, outer);
+                targets.Add(Resolve(frameworks[0], outer.Json));
             }
-
-            // A cross-targeting outer build can declare settings that no test host ever uses.
-            evaluations.Add((null, result.StandardOutput));
-            foreach (var targetFramework in targetFrameworks)
+            else
             {
-                if (inputs.Framework is not null && !string.Equals(inputs.Framework, targetFramework, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                var innerResult = await EvaluateCapabilitiesAsync(
-                    project,
-                    configuration,
-                    targetFramework,
-                    resolution.SolutionDirectory,
-                    processRunner,
-                    supervisor,
-                    cancellationToken,
-                    inputs, includePackageVersions: requiredCollectorVersion is not null);
-                if (innerResult.ExitCode != 0
-                    || innerResult.StandardOutput is null
-                    || !TryReadCapabilities(innerResult.StandardOutput, requiredPackage, out var innerHasPackage, out var innerHasDuplicatePackage, out var innerUsesMtp, out _, out _))
+                // Outer settings need not apply to any selected inner framework.
+                evaluations.Add((null, outer.Json));
+                foreach (var framework in frameworks)
                 {
-                    failures.Add($"{project.RelativePath} [{targetFramework}]: capability evaluation failed");
-                    continue;
-                }
-                observeCapabilities?.Invoke(project, targetFramework, innerResult.StandardOutput);
-                evaluations.Add((targetFramework, innerResult.StandardOutput));
-                targets.Add(Resolve(targetFramework, innerResult.StandardOutput));
-                if (requiredCollectorVersion is not null && !CoverageRunCollectorVersionPreflight.HasRestoredVersion(
-                    innerResult.StandardOutput, targetFramework, requiredCollectorVersion, project.FullPath))
-                    failures.Add($"{project.RelativePath} [{targetFramework}]: restored coverlet.collector must be exactly {requiredCollectorVersion}");
+                    if (inputs.Framework is not null && !string.Equals(inputs.Framework, framework, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var inner = await ReadEvaluationAsync(project, framework);
+                    if (inner is null) continue;
 
-                if (requiredCollectorVersion is not null
-                    && !CoverageRunCollectorVersionPreflight.HasExactVersion(
-                        innerResult.StandardOutput,
-                        targetFramework,
-                        requiredVersion: requiredCollectorVersion))
-                {
-                    failures.Add($"{project.RelativePath} [{targetFramework}]: coverlet.collector must be exactly {requiredCollectorVersion}");
-                }
+                    evaluations.Add((framework, inner.Json));
+                    targets.Add(Resolve(framework, inner.Json));
+                    var targetLabel = $"{project.RelativePath} [{framework}]";
+                    if (requiredCollectorVersion is not null)
+                    {
+                        if (!CoverageRunCollectorVersionPreflight.HasRestoredVersion(inner.Json, framework, requiredCollectorVersion, project.FullPath))
+                            failures.Add($"{targetLabel}: restored coverlet.collector must be exactly {requiredCollectorVersion}");
+                        if (!CoverageRunCollectorVersionPreflight.HasExactVersion(inner.Json, framework, requiredCollectorVersion))
+                            failures.Add($"{targetLabel}: coverlet.collector must be exactly {requiredCollectorVersion}");
+                    }
 
-                if (innerHasDuplicatePackage)
-                {
-                    failures.Add($"{project.RelativePath} [{targetFramework}]: duplicate direct {requiredPackage}; fix: remove the duplicate PackageReference");
-                    continue;
+                    if (!HasDuplicatePackage(targetLabel, inner)) CheckDriver(targetLabel, inner);
                 }
-
-                AddCapabilityFailure($"{project.RelativePath} [{targetFramework}]", innerHasPackage, innerUsesMtp, driver, requiredPackage, failures);
             }
 
             var plan = new CoverageReloadPlan(new TestReloadSnapshot(project.RelativePath, inherited, targets), inputs);
@@ -246,28 +190,7 @@ internal static class CoverageRunDriverPreflight
             if (failures.Count == 0 && plan.IsMixed)
             {
                 plan.Validate(implicitBuild);
-                // Even --no-build evaluates the project. Simulate only that evaluation (no targets or
-                // restore) and refuse if the fallback itself changes selection, settings or capabilities.
-                foreach (var evaluation in evaluations)
-                {
-                    var probe = await EvaluateCapabilitiesAsync(project, configuration, evaluation.Framework,
-                        resolution.SolutionDirectory, processRunner, supervisor, cancellationToken, inputs,
-                        requiredCollectorVersion is not null, simulateTestEnvironment: true);
-                    if (probe.ExitCode != 0 || !string.Equals(probe.StandardOutput, evaluation.Output, StringComparison.Ordinal))
-                        throw CoverageReloadPlan.Refuse(project.RelativePath, "the isolated test environment changes project evaluation");
-
-                    // A differently cased Unix variable can coexist with the fallback but normalize
-                    // to the same configuration key. Verify the value the test host will actually see.
-                    if (evaluation.Framework is { } framework)
-                    {
-                        var isolated = CoverageReloadSettings.Resolve(project, framework, evaluation.Output,
-                            configuration, testArguments, "false", aspNetCore);
-                        var original = targets.Single(target => target.Framework == framework);
-                        if (isolated.Effective?.Origin != TestConfigurationReload.Source.DotNet
-                            || isolated.Effective.Enabled != original.Effective!.Enabled)
-                            throw CoverageReloadPlan.Refuse(project.RelativePath, "the isolated fallback conflicts with a framework setting");
-                    }
-                }
+                await probe.VerifyFallbackAsync(project, plan.Snapshot, evaluations, testArguments, aspNetCore);
             }
 
             TestReloadSnapshot.Target Resolve(string framework, string json) =>
@@ -286,71 +209,110 @@ internal static class CoverageRunDriverPreflight
 
         foreach (var plan in plans.Values) plan.Validate(implicitBuild);
         return plans;
-    }
 
-    private static async Task<CoverageRunProcessResult> EvaluateCapabilitiesAsync(
-        CoverageRunProject project,
-        string configuration,
-        string? targetFramework,
-        string solutionDirectory,
-        ICoverageRunProcessRunner processRunner,
-        CoverageRunWatchdogSupervisor supervisor,
-        CancellationToken cancellationToken,
-        CoverageReloadArguments inputs,
-        bool includePackageVersions,
-        bool simulateTestEnvironment = false)
-    {
-        var args = new List<string>
+        async Task<Evaluation?> ReadEvaluationAsync(CoverageRunProject project, string? framework)
         {
-            "msbuild",
-            project.FullPath,
-            includePackageVersions ? "-getItem:PackageReference,PackageVersion" : "-getItem:PackageReference",
-            includePackageVersions
-                ? "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,VSTestSetting,VSTestCLIRunSettings,Configuration,ProjectAssetsFile,MSBuildProjectExtensionsPath,MSBuildProjectFullPath"
-                : "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,VSTestSetting,VSTestCLIRunSettings,Configuration",
-            $"-property:Configuration={configuration}",
-            "-nologo",
-        };
-        args.AddRange(inputs.Properties);
-        if (targetFramework is not null)
-        {
-            args.Insert(args.Count - 1, $"-property:TargetFramework={targetFramework}");
+            var result = await probe.QueryAsync(project, framework);
+            if (result.ExitCode != 0 || result.StandardOutput is not { } json
+                || ReadCapabilities(json, requiredPackage) is not { } evaluation)
+            {
+                var name = framework is null ? project.RelativePath : $"{project.RelativePath} [{framework}]";
+                failures.Add($"{name}: capability evaluation failed");
+                return null;
+            }
+
+            observeCapabilities?.Invoke(project, framework, json);
+            return evaluation;
         }
 
-        using var operation = supervisor.Start("discovery", project.RelativePath, commandOptions: ["msbuild", "-getItem", "-getProperty", "-nologo"]);
-        try
+        bool HasDuplicatePackage(string name, Evaluation evaluation)
         {
-            return await processRunner.RunAsync(
-                new CoverageRunProcessRequest("dotnet", args, solutionDirectory, null, operation.ObserveBytes, operation.ReserveProcess())
-                {
-                    EnvironmentOverrides = simulateTestEnvironment
-                        ? CoverageReloadPlan.WithFallback(inputs.EnvironmentOverrides)
-                        : inputs.EnvironmentOverrides,
-                },
-                cancellationToken);
+            if (evaluation.PackageCount <= 1) return false;
+            failures.Add($"{name}: duplicate direct {requiredPackage}; fix: remove the duplicate PackageReference");
+            return true;
         }
-        catch (OperationCanceledException)
+
+        void CheckDriver(string projectLabel, Evaluation evaluation)
         {
-            supervisor.ThrowIfFailed();
-            throw;
+            if (evaluation.Properties.UsesTestingPlatform)
+            {
+                failures.Add($"{projectLabel}: TestingPlatformDotnetTestSupport=true requires coverlet.MTP, not the VSTest {DriverName(driver)} driver");
+            }
+            else if (evaluation.PackageCount == 0)
+            {
+                failures.Add($"{projectLabel}: missing direct {requiredPackage}; fix: dotnet add {Quote(projectLabel.Split(" [", 2, StringSplitOptions.None)[0])} package {requiredPackage}");
+            }
         }
     }
 
-    private static void AddCapabilityFailure(
-        string projectLabel,
-        bool hasPackage,
-        bool usesMtp,
-        CoverageRunDriver driver,
-        string requiredPackage,
-        List<string> failures)
+    // Keep the simulated query identical to discovery except for the private test environment.
+    private sealed class CapabilityProbe(
+        string solutionDirectory, string configuration, ICoverageRunProcessRunner processRunner,
+        CoverageRunWatchdogSupervisor supervisor, CoverageReloadArguments inputs,
+        bool includePackageVersions, CancellationToken cancellationToken)
     {
-        if (usesMtp)
+        private const string Properties = "-getProperty:TestingPlatformDotnetTestSupport," + CoverageArtifactSettings.EvaluationProperties;
+        private const string CollectorProperties = ",ProjectAssetsFile,MSBuildProjectExtensionsPath,MSBuildProjectFullPath";
+
+        /// <summary>Checks whether the fallback alters SDK evaluation or masks an explicit framework choice.</summary>
+        internal async Task VerifyFallbackAsync(
+            CoverageRunProject project, TestReloadSnapshot snapshot,
+            IReadOnlyList<(string? Framework, string Output)> evaluations,
+            IReadOnlyList<string> testArguments, string? aspNetCore)
         {
-            failures.Add($"{projectLabel}: TestingPlatformDotnetTestSupport=true requires coverlet.MTP, not the VSTest {DriverName(driver)} driver");
+            // Even --no-build evaluates the project. Simulate only that evaluation, without running targets.
+            foreach (var (framework, output) in evaluations)
+            {
+                var probe = await QueryAsync(project, framework, simulateTestEnvironment: true);
+                if (probe.ExitCode != 0 || !string.Equals(probe.StandardOutput, output, StringComparison.Ordinal))
+                    throw CoverageReloadPlan.Refuse(project.RelativePath, "the isolated test environment changes project evaluation");
+
+                // Differently cased Unix variables can coexist but normalize to the same configuration key.
+                if (framework is null) continue;
+                var isolated = CoverageReloadSettings.Resolve(project, framework, output, configuration, testArguments, "false", aspNetCore);
+                var original = snapshot.Targets.Single(target => target.Framework == framework);
+                if (isolated.Effective?.Origin != TestConfigurationReload.Source.DotNet
+                    || isolated.Effective.Enabled != original.Effective!.Enabled)
+                    throw CoverageReloadPlan.Refuse(project.RelativePath, "the isolated fallback conflicts with a framework setting");
+            }
         }
-        else if (!hasPackage)
+
+        /// <summary>Queries the outer project or one inner framework under the current discovery watchdog.</summary>
+        internal async Task<CoverageRunProcessResult> QueryAsync(
+            CoverageRunProject project, string? targetFramework, bool simulateTestEnvironment = false)
         {
-            failures.Add($"{projectLabel}: missing direct {requiredPackage}; fix: dotnet add {Quote(projectLabel.Split(" [", 2, StringSplitOptions.None)[0])} package {requiredPackage}");
+            var args = new List<string>
+            {
+                "msbuild",
+                project.FullPath,
+                includePackageVersions ? "-getItem:PackageReference,PackageVersion" : "-getItem:PackageReference",
+                includePackageVersions ? Properties + CollectorProperties : Properties,
+                $"-property:Configuration={configuration}",
+                "-nologo",
+            };
+            args.AddRange(inputs.Properties);
+            if (targetFramework is not null)
+            {
+                args.Insert(args.Count - 1, $"-property:TargetFramework={targetFramework}");
+            }
+
+            using var operation = supervisor.Start("discovery", project.RelativePath, commandOptions: ["msbuild", "-getItem", "-getProperty", "-nologo"]);
+            try
+            {
+                return await processRunner.RunAsync(
+                    new CoverageRunProcessRequest("dotnet", args, solutionDirectory, null, operation.ObserveBytes, operation.ReserveProcess())
+                    {
+                        EnvironmentOverrides = simulateTestEnvironment
+                            ? CoverageReloadPlan.WithFallback(inputs.EnvironmentOverrides)
+                            : inputs.EnvironmentOverrides,
+                    },
+                    cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                supervisor.ThrowIfFailed();
+                throw;
+            }
         }
     }
 
@@ -371,20 +333,10 @@ internal static class CoverageRunDriverPreflight
             "Use VSTest for collector or msbuild mode; native Microsoft Testing Platform coverage requires coverlet.MTP and is outside #672.",
             "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-driver-selection");
 
-    private static bool TryReadCapabilities(
-        string json,
-        string requiredPackage,
-        out bool hasPackage,
-        out bool hasDuplicatePackage,
-        out bool usesMtp,
-        out IReadOnlyList<string> targetFrameworks,
-        out bool requiresPerFrameworkEvaluation)
+    private sealed record Evaluation(string Json, VsTestEvaluatedProperties Properties, int PackageCount);
+
+    private static Evaluation? ReadCapabilities(string json, string requiredPackage)
     {
-        hasPackage = false;
-        hasDuplicatePackage = false;
-        usesMtp = false;
-        targetFrameworks = [];
-        requiresPerFrameworkEvaluation = false;
         try
         {
             using var document = JsonDocument.Parse(json);
@@ -393,31 +345,25 @@ internal static class CoverageRunDriverPreflight
                 || !items.TryGetProperty("PackageReference", out var packageReferences)
                 || packageReferences.ValueKind != JsonValueKind.Array)
             {
-                return false;
+                return null;
             }
 
             if (properties.ValueKind != JsonValueKind.Object)
             {
-                return false;
+                return null;
             }
 
             var evaluated = VsTestRunnerProbe.ReadEvaluatedProperties(properties);
-            usesMtp = evaluated.UsesTestingPlatform;
-            targetFrameworks = evaluated.TargetFrameworks;
-            requiresPerFrameworkEvaluation = evaluated.DeclaresTargetFrameworks;
-
             var matches = packageReferences.EnumerateArray()
                 .Count(item => item.ValueKind == JsonValueKind.Object
                     && item.TryGetProperty("Identity", out var identity)
                     && identity.ValueKind == JsonValueKind.String
                     && string.Equals(identity.GetString(), requiredPackage, StringComparison.OrdinalIgnoreCase));
-            hasPackage = matches == 1;
-            hasDuplicatePackage = matches > 1;
-            return true;
+            return new(json, evaluated, matches);
         }
         catch (JsonException)
         {
-            return false;
+            return null;
         }
     }
 

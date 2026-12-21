@@ -1,13 +1,14 @@
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Cli;
-using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class DotnetCliTestRunSourceTests
 {
     private const string Marker = DotnetCliTestRunSource.ListingMarker;
+    private const string InlineDefault = "RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false";
 
     [Fact]
     public void TryParseListing_ShouldReadFourSpaceNamesAfterTheSingleMarker()
@@ -282,9 +283,12 @@ public sealed class DotnetCliTestRunSourceTests
         var listed = await source.DiscoverAsync(project, CancellationToken.None);
         Assert.Null(listed.Step.Failure);
         Assert.Equal(["A.One"], listed.Identities);
-        AssertTestArguments(
-            ["test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo", "--filter", "Name=a b|Name=c&d", "--list-tests"],
-            runner.Requests[0].Arguments);
+        var expected = ExpectedTestArguments("--filter", "Name=a b|Name=c&d", "--list-tests");
+        var request = Assert.Single(runner.Requests);
+        Assert.Equal("dotnet", request.FileName);
+        Assert.Equal(project.Directory, request.WorkingDirectory);
+        Assert.Equal(expected, request.Arguments);
+        Assert.Equal(["dotnet", .. expected], listed.Step.Command);
         Assert.Equal("ExitCode", (await source.DiscoverAsync(project, CancellationToken.None)).Step.SubReason);
         Assert.Equal("ExitCode", (await source.DiscoverAsync(project, CancellationToken.None)).Step.SubReason);
         var unrecognized = await source.DiscoverAsync(project, CancellationToken.None);
@@ -304,8 +308,6 @@ public sealed class DotnetCliTestRunSourceTests
         var ok = await Run(project, Path.Join(directory.Path, "r1"), 0, Trx(1, passed));
         Assert.Null(ok.Step.Failure);
         Assert.Equal([new TestCaseResult("A.One", TestCaseOutcome.Passed)], ok.Results);
-        AssertTestArguments(["dotnet", "test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo"], ok.Step.Command);
-
         Assert.Null((await Run(project, Path.Join(directory.Path, "r2"), 1, Trx(1, failed))).Step.Failure);
         Assert.Equal(TestRunReason.RunAborted, (await Run(project, Path.Join(directory.Path, "r3"), 1, Trx(1, passed))).Step.Failure);
         Assert.Equal(TestRunReason.RunAborted, (await Run(project, Path.Join(directory.Path, "r4"), 134, null)).Step.Failure);
@@ -330,29 +332,47 @@ public sealed class DotnetCliTestRunSourceTests
     private static Task<TestRunStep> Evaluate(TestRunProject project, ChildProcessResult result) =>
         new DotnetCliTestRunSource(new ScriptedRunner(result), "dotnet-x", "Debug").EvaluateAsync(project, CancellationToken.None);
 
-    private static Task<TestRunResults> Run(TestRunProject project, string resultsDirectory, int exitCode, string? trx)
+    private static async Task<TestRunResults> Run(TestRunProject project, string resultsDirectory, int exitCode, string? trx)
     {
         var runner = new ScriptedRunner(new ChildProcessResult(true, exitCode, "", ""))
         {
             OnRun = request =>
             {
-                var driverArguments = request.Arguments.TakeWhile(static argument => argument != "--").ToArray();
-                Assert.Equal(["--logger", "trx;LogFileName=results.trx", "--results-directory", resultsDirectory], driverArguments.TakeLast(4));
-                AssertTestArguments(driverArguments, request.Arguments);
+                Assert.Equal("dotnet", request.FileName);
+                Assert.Equal(project.Directory, request.WorkingDirectory);
+                Assert.Equal(
+                    ExpectedTestArguments("--logger", "trx;LogFileName=results.trx", "--results-directory", resultsDirectory),
+                    request.Arguments);
                 if (trx is not null)
                 {
                     File.WriteAllText(TestPathUtils.PathUnder(resultsDirectory, DotnetCliTestRunSource.ResultsFileName), trx);
                 }
             },
         };
-        return new DotnetCliTestRunSource(runner, "dotnet", "Debug").RunAsync(project, resultsDirectory, CancellationToken.None);
+        var result = await new DotnetCliTestRunSource(runner, "dotnet", "Debug").RunAsync(project, resultsDirectory, CancellationToken.None);
+        Assert.Single(runner.Requests);
+        Assert.Equal(["dotnet", .. ExpectedTestArguments()], result.Step.Command);
+        return result;
     }
 
-    private static void AssertTestArguments(IReadOnlyList<string> driverArguments, IReadOnlyList<string> actual)
+    private static string[] ExpectedTestArguments(params string[] options)
     {
-        Assert.Equal(driverArguments, actual.Take(driverArguments.Count));
-        var suffix = actual.Skip(driverArguments.Count).ToArray();
-        Assert.True(suffix.Length == 0 || suffix.SequenceEqual(["--", CoverageReloadPlan.InlineDefault]));
+        // Read the invocation independently so a missing or extra default fails for either command.
+        var dotNet = ReadInvocationPrefix("DOTNET_");
+        var web = ReadInvocationPrefix("ASPNETCORE_");
+        string[] reload = dotNet is null && web is null ? ["--", InlineDefault] : [];
+        return [
+            "test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--disable-build-servers",
+            "-nodeReuse:false", "-tl:off", "--nologo", .. options, .. reload,
+        ];
+    }
+
+    private static string? ReadInvocationPrefix(string prefix)
+    {
+        var provider = new EnvironmentVariablesConfigurationProvider(prefix);
+        provider.Load();
+        provider.TryGet("hostBuilder:reloadConfigOnChange", out var value);
+        return value;
     }
 
     private static TestRunProject Project(string root)

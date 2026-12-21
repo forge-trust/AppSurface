@@ -519,7 +519,7 @@ public sealed class EvidenceReuseCliCoverageTests
     public async Task ResolverExplainMarksOutsideSolutionIdentityIneligibleAndStoreCollisionUnavailable()
     {
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
+        TestSdkSelection.CopyTo(repository.Root);
         await repository.WriteAsync("src/input.txt", "declared stable source");
         await CoverageCapabilityFixture.WriteSolutionAsync(repository, "src/repository.slnx");
         await repository.CommitAsync();
@@ -610,7 +610,7 @@ public sealed class EvidenceReuseCliCoverageTests
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
         const string solutionName = "sample.slnx";
         const string project = "tests/Sample.Tests/Sample.Tests.csproj";
-        await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
+        TestSdkSelection.CopyTo(repository.Root);
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
 
@@ -696,7 +696,7 @@ public sealed class EvidenceReuseCliCoverageTests
     public async Task ResolverRechecksActualSettingsBeforeLaunchAndSuppressesTransientDrift(string property)
     {
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
+        TestSdkSelection.CopyTo(repository.Root);
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         const string project = "tests/Sample.Tests/Sample.Tests.csproj";
         const string settings = "tests/Sample.Tests/selected.runsettings";
@@ -791,8 +791,7 @@ public sealed class EvidenceReuseCliCoverageTests
     public async Task ResolverRunsFreshThenRestoresInformationalReceiptAndSuccessfullyAuditsIt()
     {
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        var sdkJson = FindPinnedSdkConfiguration();
-        await repository.WriteAsync("global.json", sdkJson);
+        TestSdkSelection.CopyTo(repository.Root);
         await repository.WriteAsync("src/input.txt", "declared stable source");
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
@@ -1022,7 +1021,7 @@ public sealed class EvidenceReuseCliCoverageTests
     public async Task ResolverCancellationDuringFreshProducerSettlesAuthorityAndAllowsAReadOnlyMiss()
     {
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
+        TestSdkSelection.CopyTo(repository.Root);
         await repository.WriteAsync("src/input.txt", "declared stable source");
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
@@ -1073,7 +1072,7 @@ public sealed class EvidenceReuseCliCoverageTests
     public async Task ResolverPreservesFreshReportsButWithholdsClaimWhenAdmittedChildDisconnects()
     {
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        await repository.WriteAsync("global.json", FindPinnedSdkConfiguration());
+        TestSdkSelection.CopyTo(repository.Root);
         await repository.WriteAsync("src/input.txt", "declared stable source");
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
@@ -1222,16 +1221,6 @@ public sealed class EvidenceReuseCliCoverageTests
             snapshot.Add("F:" + relative, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant());
         }
         return snapshot;
-    }
-
-    private static string FindPinnedSdkConfiguration()
-    {
-        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-        {
-            var candidate = TestPathUtils.PathUnder(directory.FullName, "global.json");
-            if (File.Exists(candidate)) return File.ReadAllText(candidate);
-        }
-        throw new InvalidOperationException("The test assembly must be located beneath the pinned SDK repository configuration.");
     }
 
     private sealed record SyntheticLocalContext(string OriginalDirectory, string? OriginalActions)

@@ -117,6 +117,7 @@ public sealed partial class CoverageRunTests
     [InlineData("Collector", "web")]
     [InlineData("Msbuild", "web")]
     [InlineData("Collector", "drift")]
+    [InlineData("Msbuild", "drift")]
     [InlineData("Msbuild", "unsafe")]
     [InlineData("Msbuild", "missing")]
     public async Task Reload_RefusesBeforeOutputOrLaunch(string name, string reason)
@@ -126,7 +127,14 @@ public sealed partial class CoverageRunTests
         using var current = PushCurrentDirectory(repo.Path);
         using var console = new FakeInMemoryConsole();
         var runner = ReloadRunner(repo, reason == "web" ? "web" : "true", null);
-        if (reason == "drift") runner.IsolatedCapabilityOutput = ReloadCapability("net10.0", null);
+        if (reason == "drift")
+        {
+            var isolated = ReloadCapability("net10.0", null);
+            runner.ProcessCompleted = (request, result) =>
+                request.Arguments is ["msbuild", ..] && request.EnvironmentOverrides?.ContainsKey(Reload.DotNetKey) == true
+                    ? result with { Output = isolated + runner.CapabilityError, StandardOutput = isolated }
+                    : result;
+        }
         string[] arguments = reason switch
         {
             "unsafe" => ["--unknown=SENSITIVE"],
@@ -199,7 +207,12 @@ public sealed partial class CoverageRunTests
         var runner = ReloadRunner(repo, null, "true");
         runner.CancelBuild = outcome == "cancel";
         if (outcome == "failure") runner.BuildExitCode = 17;
-        if (outcome == "between") runner.BuildFinished = caller.Cancel;
+        if (outcome == "between")
+            runner.ProcessCompleted = (request, result) =>
+            {
+                if (request.Arguments is ["build", ..]) caller.Cancel();
+                return result;
+            };
         var reports = new RecordingReportGenerator();
         var run = CreateWorkflow(runner, reports).RunAsync(CreateRequest(TestProjects: [project]), console, caller.Token);
         if (outcome == "failure")
@@ -237,8 +250,9 @@ public sealed partial class CoverageRunTests
         // Hold the second slot until the queued project takes the failed build's slot.
         var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thirdStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        runner.ProjectBuild = async project =>
+        runner.BuildExitCodeProvider = async request =>
         {
+            var project = request.Arguments[1];
             if (project == first)
             {
                 await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -292,8 +306,10 @@ public sealed partial class CoverageRunTests
         }
     }
 
-    [Fact]
-    public async Task Reload_MixedTestTimeout_DrainsTheProjectAndSkipsMerge()
+    [Theory]
+    [InlineData("Collector")]
+    [InlineData("Msbuild")]
+    public async Task Reload_MixedTestTimeout_DrainsTheProjectAndSkipsMerge(string driver)
     {
         using var repo = TempDirectory.Create("coverage-mixed-timeout-");
         var project = repo.WriteFile("Sample.Tests.csproj", "<Project />");
@@ -307,7 +323,8 @@ public sealed partial class CoverageRunTests
         var workflow = new CoverageRunWorkflow(runner, reports, clock, getEnvironmentVariable: _ => null);
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var error = await Assert.ThrowsAsync<CoverageExecutionException>(() => workflow.RunAsync(
-            CreateRequest(TestProjects: [project], WatchdogMode: CoverageRunWatchdogMode.Fail, NoProgressTimeout: TimeSpan.FromMilliseconds(50)),
+            CreateRequest(TestProjects: [project], CoverageDriver: Enum.Parse<CoverageRunDriver>(driver),
+                WatchdogMode: CoverageRunWatchdogMode.Fail, NoProgressTimeout: TimeSpan.FromMilliseconds(50)),
             console, limit.Token));
 
         Assert.Equal(124, error.ExitCode);

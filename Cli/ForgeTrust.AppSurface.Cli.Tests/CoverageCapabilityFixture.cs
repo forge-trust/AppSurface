@@ -4,7 +4,7 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
-/// <summary>Models one VSTest project with no settings file and the configuration requested by the capability probe.</summary>
+/// <summary>Builds evaluated VSTest project properties for settings tests and complete capability responses for the driver.</summary>
 internal static class CoverageCapabilityFixture
 {
     /// <summary>Writes a real evaluation-only solution matching the runner's single-target capability response.</summary>
@@ -17,6 +17,25 @@ internal static class CoverageCapabilityFixture
         var relative = Path.GetRelativePath(repository.Root, TestPathUtils.PathUnder(folder, project));
         await repository.WriteAsync(relative,
             "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+    }
+
+    /// <summary>Builds just the evaluated properties read by the settings parser, without package items.</summary>
+    /// <remarks>Null omits a property. Pass an empty string to model a present but empty MSBuild value.</remarks>
+    /// <param name="file">The evaluated RunSettingsFilePath.</param>
+    /// <param name="vstest">The higher-priority VSTestSetting.</param>
+    /// <param name="framework">The selected target framework. Defaults to net10.0.</param>
+    /// <param name="frameworks">The outer TargetFrameworks list.</param>
+    /// <param name="configuration">The evaluated configuration. Defaults to Debug.</param>
+    internal static string Capability(string? file = null, string? vstest = null, string? framework = "net10.0",
+        string? frameworks = null, string? configuration = "Debug")
+    {
+        var properties = new Dictionary<string, string>();
+        if (configuration is not null) properties["Configuration"] = configuration;
+        if (framework is not null) properties["TargetFramework"] = framework;
+        if (frameworks is not null) properties["TargetFrameworks"] = frameworks;
+        if (vstest is not null) properties["VSTestSetting"] = vstest;
+        if (file is not null) properties["RunSettingsFilePath"] = file;
+        return JsonSerializer.Serialize(new { Properties = properties });
     }
 
     /// <summary>Returns matching evaluated properties so missing configuration remains a real preflight failure.</summary>

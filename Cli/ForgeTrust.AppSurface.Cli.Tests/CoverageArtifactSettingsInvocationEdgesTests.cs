@@ -1,6 +1,6 @@
-using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageCapabilityFixture;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -17,7 +17,7 @@ public sealed class CoverageArtifactSettingsInvocationEdgesTests
     {
         using var temp = TestDirectory.Create();
         var project = new CoverageRunProject(relative, TestPathUtils.PathUnder(temp.Path, "Sample.csproj"), "fixture", false);
-        var result = CoverageArtifactSettings.Observe(project, "net10.0", Capability(null), "Debug", ["--settings", "enabled.runsettings"]);
+        var result = CoverageArtifactSettings.Observe(project, "net10.0", Capability(), "Debug", ["--settings", "enabled.runsettings"]);
         Assert.Equal("unknown", result.State);
         Assert.Equal("settings-path-unusable", result.Cause);
     }
@@ -38,7 +38,7 @@ public sealed class CoverageArtifactSettingsInvocationEdgesTests
             InvocationDirectory = explicitDirectory ? temp.Path : null
         };
 
-        foreach (var capability in new[] { Capability("probe.runsettings"), Capability(null, "probe.runsettings") })
+        foreach (var capability in new[] { Capability("probe.runsettings"), Capability(vstest: "probe.runsettings") })
         {
             var result = CoverageArtifactSettings.Observe(project, "net10.0", capability, "Debug", []);
             Assert.Equal("enabled", result.State);
@@ -63,7 +63,7 @@ public sealed class CoverageArtifactSettingsInvocationEdgesTests
         {
             InvocationDirectory = temp.Path
         };
-        var capability = Capability(null);
+        var capability = Capability();
 
         foreach (var option in new[] { "VSTestSetting", "RunSettingsFilePath" })
         {
@@ -93,7 +93,7 @@ public sealed class CoverageArtifactSettingsInvocationEdgesTests
         var result = CoverageArtifactSettings.Observe(project, "net10.0", Capability("probe.runsettings"), "Debug", []);
         Assert.Equal("disabled", result.State);
         Assert.Equal(settings, result.EffectivePath);
-        Assert.Equal("settings-path-unusable", CoverageArtifactSettings.Observe(project, "net10.0", Capability(null), "Debug",
+        Assert.Equal("settings-path-unusable", CoverageArtifactSettings.Observe(project, "net10.0", Capability(), "Debug",
             ["--settings", "probe.runsettings"]).Cause);
     }
 
@@ -122,7 +122,7 @@ public sealed class CoverageArtifactSettingsInvocationEdgesTests
     {
         using var temp = TestDirectory.Create();
         var project = new CoverageRunProject("Sample.csproj", Path.Join(temp.Path, "Sample.csproj"), "fixture", false);
-        var result = CoverageArtifactSettings.Observe(project, "net10.0", Capability(null), "Debug", [option, value]);
+        var result = CoverageArtifactSettings.Observe(project, "net10.0", Capability(), "Debug", [option, value]);
         Assert.Equal("unknown", result.State);
         Assert.Equal("settings-override-unusable", result.Cause);
     }
@@ -134,10 +134,10 @@ public sealed class CoverageArtifactSettingsInvocationEdgesTests
     {
         using var temp = TestDirectory.Create();
         var project = new CoverageRunProject("Sample.csproj", Path.Join(temp.Path, "Sample.csproj"), "fixture", false);
-        var result = CoverageArtifactSettings.Observe(project, "net10.0", Capability(null), "Debug", [option, new string('x', 16385)]);
+        var result = CoverageArtifactSettings.Observe(project, "net10.0", Capability(), "Debug", [option, new string('x', 16385)]);
         Assert.Equal("settings-arguments-over-limit", result.Cause);
         var many = Enumerable.Repeat(new string('a', 16384), 4).Concat([option, "selected.runsettings"]).ToArray();
-        var total = CoverageArtifactSettings.Observe(project, "net10.0", Capability(null), "Debug", many);
+        var total = CoverageArtifactSettings.Observe(project, "net10.0", Capability(), "Debug", many);
         Assert.Equal("settings-arguments-over-limit", total.Cause);
     }
 
@@ -161,17 +161,5 @@ public sealed class CoverageArtifactSettingsInvocationEdgesTests
         Assert.Equal("framework-evaluation-unavailable", CoverageArtifactSettings.Observe(project, null, blank, "Debug", []).Cause);
         var oversized = CoverageArtifactSettings.Observe(project, "net10.0", Capability(new string('x', 4097)), "Debug", []);
         Assert.Equal("settings-path-unusable", oversized.Cause);
-    }
-
-    private static string Capability(string? settings, string? vstest = null)
-    {
-        var properties = new Dictionary<string, string?>
-        {
-            ["Configuration"] = "Debug",
-            ["TargetFramework"] = "net10.0"
-        };
-        if (settings is not null) properties["RunSettingsFilePath"] = settings;
-        if (vstest is not null) properties["VSTestSetting"] = vstest;
-        return JsonSerializer.Serialize(new { Properties = properties });
     }
 }

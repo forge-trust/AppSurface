@@ -42,6 +42,18 @@ internal static class EvidenceReusePackageProof
     private static readonly EvidenceCoverageGateRequirements CliProofGate = new(95, 85, TolerancePercent: 0);
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
+    // Fresh must precede warm, which verifies the original report and skips the test host.
+    private static readonly CliProofCase[] CliProofCases =
+    [
+        new("fresh", CliProofKind.FreshCoverage, InheritedReload: null, ExpectedReload: false),
+        new("warm", CliProofKind.WarmReuse, InheritedReload: null, ExpectedReload: false),
+        new("audit", CliProofKind.AuditedReuse, InheritedReload: null, ExpectedReload: false),
+        new("reload-enabled", CliProofKind.ReloadCoverage, InheritedReload: true, ExpectedReload: true),
+        new("reload-disabled", CliProofKind.ReloadCoverage, InheritedReload: false, ExpectedReload: false),
+        new("test-default", CliProofKind.Test, InheritedReload: null, ExpectedReload: false),
+        new("test-reload-enabled", CliProofKind.Test, InheritedReload: true, ExpectedReload: true)
+    ];
+
     /// <summary>Gets the exact package identities restored by the independent prepared host.</summary>
     private static IReadOnlyList<string> PreparedHostPackageIds { get; } = Array.AsReadOnly(new[]
     {
@@ -481,27 +493,27 @@ internal static class EvidenceReusePackageProof
         var fixture = await PrepareCliFixtureAsync(output, config, version, runner, token).ConfigureAwait(false);
         var results = new List<object>();
         string? originSha = null;
-        foreach (var mode in new[] { CliProofMode.Fresh, CliProofMode.Warm, CliProofMode.Audit,
-                     CliProofMode.ReloadEnabled, CliProofMode.ReloadDisabled, CliProofMode.TestDefault, CliProofMode.TestReloadEnabled })
+        foreach (var proofCase in CliProofCases)
         {
-            var stage = "cli-" + CliModeLabel(mode);
+            var stage = "cli-" + proofCase.Label;
             var root = PathUtils.PathUnder(output, stage);
-            var arguments = IsTestMode(mode)
+            var arguments = proofCase.Kind == CliProofKind.Test
                 ? new List<string> { "evidence", "run", "--policy", "evidence.policy.json", "--profile", "test", "--output", root }
                 : new List<string> { "evidence", "run", "--policy", "evidence.policy.json", "--solution", "Consumer.slnx", "--path", "Consumer.Alpha/AlphaDecision.cs", "--reuse", "--receipt-store", PathUtils.PathUnder(output, "cli-receipts"), "--output", root };
-            if (mode == CliProofMode.Audit) arguments.Add("--verify-reuse");
-            await runner.RunSyntheticLocalAsync(stage, command, arguments, fixture.Repository, token, cliMode: mode).ConfigureAwait(false);
+            if (proofCase.Kind == CliProofKind.AuditedReuse) arguments.Add("--verify-reuse");
+            await runner.RunSyntheticLocalAsync(stage, command, arguments, fixture.Repository, token,
+                configureEnvironment: environment => ConfigureReloadProbe(output, proofCase, environment)).ConfigureAwait(false);
             runner.Progress?.Record(stage, "artifact-validation-started");
-            var reload = ReadReloadProbe(output, mode, token);
-            if (IsTestMode(mode))
+            var reload = ReadReloadProbe(output, proofCase, token);
+            if (proofCase.Kind == CliProofKind.Test)
             {
-                results.Add(await ValidateCliTestRunAsync(root, mode, reload, token).ConfigureAwait(false));
+                results.Add(await ValidateCliTestRunAsync(root, proofCase, reload, token).ConfigureAwait(false));
             }
             else
             {
-                var run = await ValidateCliRunAsync(root, mode, output, reload, token).ConfigureAwait(false);
-                if (mode == CliProofMode.Fresh) originSha = run.CoverageSha;
-                else if (mode == CliProofMode.Warm)
+                var run = await ValidateCliRunAsync(root, proofCase, output, reload, token).ConfigureAwait(false);
+                if (proofCase.Kind == CliProofKind.FreshCoverage) originSha = run.CoverageSha;
+                else if (proofCase.Kind == CliProofKind.WarmReuse)
                 {
                     Require(run.CoverageSha == originSha, "warm-original-report-byte-identity");
                     await runner.RunSyntheticLocalAsync("restored-coverage-reader", command,
@@ -569,20 +581,30 @@ internal static class EvidenceReusePackageProof
         return (repository, inputHashes);
     }
 
-    // The expectation comes from the selected proof mode, independently of the value observed in the host.
-    private static bool ExpectedReload(CliProofMode mode)
-        => mode is CliProofMode.ReloadEnabled or CliProofMode.TestReloadEnabled;
-
-    private static bool IsTestMode(CliProofMode mode)
-        => mode is CliProofMode.TestDefault or CliProofMode.TestReloadEnabled;
-
-    private static string ReloadProbeRoot(string output, CliProofMode mode)
-        => PathUtils.PathUnder(output, "reload-probe-" + CliModeLabel(mode));
-
-    private static JsonElement? ReadReloadProbe(string output, CliProofMode mode, CancellationToken token)
+    private static void ConfigureReloadProbe(string output, CliProofCase proofCase, IDictionary<string, string?> environment)
     {
-        var root = ReloadProbeRoot(output, mode);
-        if (mode == CliProofMode.Warm)
+        // Keep the fixture's initial choice deterministic even when the parent opted in.
+        foreach (var name in environment.Keys.Where(name =>
+            name.Replace(":", "__", StringComparison.Ordinal).Equals(TestConfigurationReload.DotNetKey, StringComparison.OrdinalIgnoreCase)
+            || name.Replace(":", "__", StringComparison.Ordinal).Equals(TestConfigurationReload.AspNetCoreKey, StringComparison.OrdinalIgnoreCase)).ToArray())
+            environment.Remove(name);
+        if (proofCase.InheritedReload is { } inheritedReload)
+            environment[TestConfigurationReload.DotNetKey] = inheritedReload ? "true" : "false";
+        var probe = ReloadProbeRoot(output, proofCase);
+        Directory.CreateDirectory(probe);
+        environment["APPSURFACE_PACKED_RELOAD_EXPECTED"] = proofCase.ExpectedReload ? "true" : "false";
+        environment["APPSURFACE_PACKED_RELOAD_SETTINGS"] = PathUtils.PathUnder(probe, "appsettings.json");
+        environment["APPSURFACE_PACKED_RELOAD_RESULT"] = PathUtils.PathUnder(probe, "result.json");
+        environment["DOTNET_USE_POLLING_FILE_WATCHER"] = "0";
+    }
+
+    private static string ReloadProbeRoot(string output, CliProofCase proofCase)
+        => PathUtils.PathUnder(output, "reload-probe-" + proofCase.Label);
+
+    private static JsonElement? ReadReloadProbe(string output, CliProofCase proofCase, CancellationToken token)
+    {
+        var root = ReloadProbeRoot(output, proofCase);
+        if (proofCase.Kind == CliProofKind.WarmReuse)
         {
             Require(!Directory.EnumerateFileSystemEntries(root).Any(), "warm-reuse-skips-test-host");
             return null;
@@ -592,7 +614,7 @@ internal static class EvidenceReusePackageProof
     }
 
     private static async Task<(object Proof, string CoverageSha)> ValidateCliRunAsync(
-        string root, CliProofMode mode, string output, object? reload, CancellationToken token)
+        string root, CliProofCase proofCase, string output, object? reload, CancellationToken token)
     {
         EvidenceManifest manifest;
         await using (var input = File.OpenRead(PathUtils.PathUnder(root, "evidence-manifest.json")))
@@ -601,36 +623,37 @@ internal static class EvidenceReusePackageProof
         }
         Require(manifest.ExecutionVerdict == EvidenceExecutionVerdict.Passed, "cli-manifest-passed");
         var producer = manifest.ProducerResults.Single();
-        var expected = mode == CliProofMode.Warm ? EvidenceProducerOutcome.Reused : EvidenceProducerOutcome.Passed;
+        var expected = proofCase.Kind == CliProofKind.WarmReuse ? EvidenceProducerOutcome.Reused : EvidenceProducerOutcome.Passed;
         Require(producer.Outcome == expected, "cli-fresh-warm-audit-outcome");
         using var summary = ValidationProof.ReadJsonFile(PathUtils.PathUnder(root, "evidence-summary.json"), MaximumProofDocumentBytes, token);
         var decision = summary.RootElement.GetProperty("reuseDecisions").EnumerateArray().Single();
         var key = decision.GetProperty("ProducerKey").GetString();
         Require(key is { Length: 64 }, "cli-reload-producer-key");
-        if (mode is CliProofMode.ReloadEnabled or CliProofMode.ReloadDisabled)
+        if (proofCase.Kind == CliProofKind.ReloadCoverage)
             Require(decision.GetProperty("Publication").GetString() == "published", "cli-reload-fresh-publication");
-        if (mode == CliProofMode.Audit)
+        if (proofCase.Kind == CliProofKind.AuditedReuse)
         {
             Require(summary.RootElement.GetProperty("reuseDecisions").EnumerateArray().Any(decision =>
                 decision.GetProperty("ProducerId").GetString() == producer.ProducerId
                 && decision.TryGetProperty("VerifiedReceiptCompared", out var compared) && compared.GetBoolean()),
                 "cli-audit-compared-verified-receipt");
         }
-        if (mode == CliProofMode.Warm)
+        if (proofCase.Kind == CliProofKind.WarmReuse)
         {
+            var freshCase = CliProofCases.Single(item => item.Kind == CliProofKind.FreshCoverage);
             Require(manifest.ClaimKind == EvidenceClaimKind.LocalReusedComplete
                 && manifest.Eligibility == EvidenceClaimEligibility.Informational, "cli-reuse-informational");
             Require(producer.Diagnostic is { } diagnostic
                 && diagnostic.Contains("coverage/coverage-gate.md", StringComparison.Ordinal)
                 && diagnostic.Contains("relative to the producer artifact root", StringComparison.Ordinal)
-                && !diagnostic.Contains(PathUtils.PathUnder(output, "cli-" + CliModeLabel(CliProofMode.Fresh)), StringComparison.Ordinal),
+                && !diagnostic.Contains(PathUtils.PathUnder(output, "cli-" + freshCase.Label), StringComparison.Ordinal),
                 "cli-reuse-diagnostic-current-artifacts");
         }
         var artifacts = producer.Artifacts?.ToArray() ?? [];
         var (testCases, testProjects, bytes, coverageSha) = await VerifyCliCoverageReportsAsync(root, artifacts, token).ConfigureAwait(false);
         return (new
         {
-            mode = CliModeLabel(mode),
+            mode = proofCase.Label,
             producerKey = key,
             outcome = expected.ToString(),
             claim = manifest.ClaimKind.ToString(),
@@ -644,7 +667,7 @@ internal static class EvidenceReusePackageProof
         }, coverageSha);
     }
 
-    private static async Task<object> ValidateCliTestRunAsync(string root, CliProofMode mode, object? reload, CancellationToken token)
+    private static async Task<object> ValidateCliTestRunAsync(string root, CliProofCase proofCase, object? reload, CancellationToken token)
     {
         await using var input = File.OpenRead(PathUtils.PathUnder(root, "evidence-manifest.json"));
         var manifest = await EvidenceCanonicalJson.DeserializeAsync<EvidenceManifest>(input, cancellationToken: token).ConfigureAwait(false);
@@ -655,7 +678,7 @@ internal static class EvidenceReusePackageProof
         Require(artifact.RelativePath == "test/test-receipt.json", "cli-test-receipt-path");
         var bytes = await ReadVerifiedCliReportAsync(PathUtils.PathUnder(root, "artifacts", producer.ProducerId, artifact.RelativePath), artifact, token).ConfigureAwait(false);
         using var receipt = JsonDocument.Parse(bytes);
-        return new { mode = CliModeLabel(mode), outcome = producer.Outcome.ToString(), receipt = receipt.RootElement.Clone(), reload };
+        return new { mode = proofCase.Label, outcome = producer.Outcome.ToString(), receipt = receipt.RootElement.Clone(), reload };
     }
 
     /// <summary>Verifies the packed CLI artifact inventory and counts tests in the reports named by the verified timings document.</summary>
@@ -764,20 +787,14 @@ internal static class EvidenceReusePackageProof
         return count;
     }
 
-    // These labels also appear in proof.json and the on-disk stage paths.
-    private static string CliModeLabel(CliProofMode mode) => mode switch
-    {
-        CliProofMode.Fresh => "fresh",
-        CliProofMode.Warm => "warm",
-        CliProofMode.Audit => "audit",
-        CliProofMode.ReloadEnabled => "reload-enabled",
-        CliProofMode.ReloadDisabled => "reload-disabled",
-        CliProofMode.TestDefault => "test-default",
-        CliProofMode.TestReloadEnabled => "test-reload-enabled",
-        _ => throw new ArgumentOutOfRangeException(nameof(mode))
-    };
+    /// <summary>Describes one packed CLI proof run.</summary>
+    /// <param name="Label">Stable label for the stage, output paths, and proof JSON.</param>
+    /// <param name="Kind">Selects the command and its assertions.</param>
+    /// <param name="InheritedReload">The .NET environment override, or null to leave the setting absent.</param>
+    /// <param name="ExpectedReload">The expected host value, independently specified from the override.</param>
+    private sealed record CliProofCase(string Label, CliProofKind Kind, bool? InheritedReload, bool ExpectedReload);
 
-    private enum CliProofMode { Fresh, Warm, Audit, ReloadEnabled, ReloadDisabled, TestDefault, TestReloadEnabled }
+    private enum CliProofKind { FreshCoverage, WarmReuse, AuditedReuse, ReloadCoverage, Test }
 
     private static async Task PrepareGitAsync(string root, ProofRunner runner, string stage, CancellationToken token)
     {
@@ -861,13 +878,17 @@ internal static class EvidenceReusePackageProof
             string workingDirectory, CancellationToken cancellationToken)
             => RunStageAsync(stage, executable, arguments, workingDirectory, cancellationToken, syntheticLocal: false);
 
+        /// <summary>Runs a local-only proof stage, optionally configuring the child environment after isolation.</summary>
+        /// <remarks>The callback operates on this stage alone. Only set fixture inputs and leave the private caches intact.</remarks>
         internal Task<PackedProofProcess.Result> RunSyntheticLocalAsync(string stage, string executable, IReadOnlyList<string> arguments,
-            string workingDirectory, CancellationToken cancellationToken, TimeSpan? stageTimeout = null, CliProofMode? cliMode = null)
+            string workingDirectory, CancellationToken cancellationToken, TimeSpan? stageTimeout = null,
+            Action<IDictionary<string, string?>>? configureEnvironment = null)
             => RunStageAsync(stage, executable, arguments, workingDirectory, cancellationToken,
-                syntheticLocal: true, stageTimeout: stageTimeout, cliMode: cliMode);
+                syntheticLocal: true, stageTimeout: stageTimeout, configureEnvironment: configureEnvironment);
 
         private async Task<PackedProofProcess.Result> RunStageAsync(string stage, string executable, IReadOnlyList<string> arguments,
-            string workingDirectory, CancellationToken cancellationToken, bool syntheticLocal, TimeSpan? stageTimeout = null, CliProofMode? cliMode = null)
+            string workingDirectory, CancellationToken cancellationToken, bool syntheticLocal, TimeSpan? stageTimeout = null,
+            Action<IDictionary<string, string?>>? configureEnvironment = null)
         {
             var start = PackedProofProcess.CreateStartInfo(executable, arguments, workingDirectory);
             var environment = start.Environment;
@@ -888,23 +909,7 @@ internal static class EvidenceReusePackageProof
                 || key.StartsWith("GIT_CONFIG_KEY_", StringComparison.OrdinalIgnoreCase)
                 || key.StartsWith("GIT_CONFIG_VALUE_", StringComparison.OrdinalIgnoreCase)).ToArray()) environment.Remove(key);
             if (syntheticLocal) environment.Remove("GITHUB_ACTIONS");
-            if (cliMode is not null)
-            {
-                // Keep the fixture's initial choice deterministic even when the parent opted in.
-                foreach (var name in environment.Keys.Where(name =>
-                    name.Replace(":", "__", StringComparison.Ordinal).Equals(TestConfigurationReload.DotNetKey, StringComparison.OrdinalIgnoreCase)
-                    || name.Replace(":", "__", StringComparison.Ordinal).Equals(TestConfigurationReload.AspNetCoreKey, StringComparison.OrdinalIgnoreCase)).ToArray())
-                    environment.Remove(name);
-                var mode = cliMode.Value;
-                if (mode is CliProofMode.ReloadEnabled or CliProofMode.ReloadDisabled or CliProofMode.TestReloadEnabled)
-                    environment[TestConfigurationReload.DotNetKey] = ExpectedReload(mode) ? "true" : "false";
-                var probe = ReloadProbeRoot(root, mode);
-                Directory.CreateDirectory(probe);
-                environment["APPSURFACE_PACKED_RELOAD_EXPECTED"] = ExpectedReload(mode) ? "true" : "false";
-                environment["APPSURFACE_PACKED_RELOAD_SETTINGS"] = PathUtils.PathUnder(probe, "appsettings.json");
-                environment["APPSURFACE_PACKED_RELOAD_RESULT"] = PathUtils.PathUnder(probe, "result.json");
-                environment["DOTNET_USE_POLLING_FILE_WATCHER"] = "0";
-            }
+            configureEnvironment?.Invoke(environment);
             var result = await PackedProofProcess.RunAsync(stage, start, PathUtils.PathUnder(root, stage + ".log"), cancellationToken,
                 stageTimeout ?? TimeSpan.FromMinutes(5), exit =>
                     stages.Add(new(stage, exit.ExitCode, exit.ElapsedMilliseconds, syntheticLocal, exit.InterruptedWhile)),

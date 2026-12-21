@@ -14,6 +14,10 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Runs the complete repository solution coverage workflow and closes its aggregate and optional patch gates.</summary>
 internal sealed class SolutionCoverageProducer : IEvidenceProducer
 {
+    /// <summary>The configuration used to evaluate, execute and verify the full solution's test projects.</summary>
+    /// <remarks>Keep the local reload fingerprint on this configuration. Scoped producers specify their own.</remarks>
+    internal const string TestConfiguration = "Release";
+
     private const string ProducerId = EvidenceProducerCatalog.SolutionCoverageId;
     private const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
     private const int MaxJson = 2 * 1024 * 1024;
@@ -147,7 +151,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 {
                     "run", "--project", Path.Join(root, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood", "ForgeTrust.AppSurface.Coverage.Dogfood.csproj"),
                     "--configuration", "Release", "--", "--operation", "fanin", "--repository", root,
-                    "--cli", _settings.CoverageCliPath!, "--output", fanInOutput, "--configuration", "Release",
+                    "--cli", _settings.CoverageCliPath!, "--output", fanInOutput, "--configuration", TestConfiguration,
                     "--contract-version", nativeContract.ToString(CultureInfo.InvariantCulture),
                     "--primary", report, "--timings", timings, "--native-inputs", _settings.NativeCoverageDirectory!,
                     "--diff-base", _settings.DiffBase!, "--run-scope", run.Repository,
@@ -208,7 +212,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 commit = identity.Commit,
                 tree = identity.Tree,
                 sdk = identity.Sdk,
-                configuration = "Release",
+                configuration = TestConfiguration,
                 fullSolution = true,
                 nativeFanInContractVersion = nativeFanIn ? (int?)nativeContract : null,
                 nativeFanInProofSha256 = nativeProof?.ReceiptSha256,
@@ -300,7 +304,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (_settings.IncludeKeycloakNativeCoverage)
         {
             await RequireUnchangedSourceAsync(root, commit, proof, cancellationToken).ConfigureAwait(false);
-            var symbols = await KeycloakCompilerSymbolHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
+            var symbols = await KeycloakCompilerSymbolHandoff.StageCompilerSymbolsAsync(root, coverage, TestConfiguration, cancellationToken).ConfigureAwait(false);
             collectedOutputs = collectedOutputs with { CompilerSymbols = symbols };
         }
         if (replay is not null)
@@ -321,10 +325,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             ? [
                 "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
                 "--configuration", "Release", "--", "coverage", "run", "--solution", RepositorySolution.PathIn(root),
-                "--output", coverage, "--configuration", "Release", "--parallelism", "2",
+                "--output", coverage, "--configuration", TestConfiguration, "--parallelism", "2",
             ]
             : ["coverage", "run", "--solution", RepositorySolution.PathIn(root),
-                "--output", coverage, "--configuration", "Release", "--parallelism", "2"];
+                "--output", coverage, "--configuration", TestConfiguration, "--parallelism", "2"];
         runArgs.AddRange(["--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);
@@ -387,12 +391,12 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// <summary>Returns project entries from the validated timings snapshot, owned by the caller's JSON document.</summary>
     private static JsonElement[] ValidateCollectedCoverage(JsonElement root, IReadOnlyList<string> expected, string report)
     {
-        var failure = CoverageTimingInventory.GetFailure(root, expected, "Release", "collector",
+        var failure = CoverageTimingInventory.GetFailure(root, expected, TestConfiguration, "collector",
             normalizeProjectSeparators: true);
         if (failure is not null)
             throw new InvalidDataException(failure switch
             {
-                CoverageTimingInventory.Failure.Summary => "Coverage timings do not prove a successful Release collector run.",
+                CoverageTimingInventory.Failure.Summary => $"Coverage timings do not prove a successful {TestConfiguration} collector run.",
                 CoverageTimingInventory.Failure.ProjectCount or CoverageTimingInventory.Failure.ProjectInventory
                     => "Coverage timings do not contain the exact full solution test-project inventory.",
                 _ => "A solution test project did not complete with coverage artifacts."
@@ -505,7 +509,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             throw new InvalidDataException("Native acceptance receipt does not match the verified contract version.");
         if (receipt.GetProperty("policyDigest").GetString() != policyDigest
             || source.GetProperty("commit").GetString() != identity.Commit || source.GetProperty("tree").GetString() != identity.Tree
-            || source.GetProperty("sdk").GetString() != identity.Sdk || source.GetProperty("configuration").GetString() != "Release"
+            || source.GetProperty("sdk").GetString() != identity.Sdk || source.GetProperty("configuration").GetString() != TestConfiguration
             || workflow.GetProperty("runScope").GetString() != run.Repository
             || workflow.GetProperty("runId").GetString() != run.RunId
             || workflow.GetProperty("attempt").GetInt32() != int.Parse(run.EvidenceAttempt, CultureInfo.InvariantCulture))

@@ -1,6 +1,7 @@
-using System.Diagnostics;
 using System.Text.Json;
 using System.Xml.Linq;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -14,7 +15,6 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class DotnetCliTestRunSourceSdkTests
 {
     private const string DotNetKey = "DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE";
-    private const string WebKey = "ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE";
     private const string InlineDefault = "RunConfiguration.EnvironmentVariables." + DotNetKey + "=false";
     private const string SelectedFilter = "FullyQualifiedName~Cases.Selected_host|FullyQualifiedName~Cases.Selected_second";
 
@@ -167,50 +167,22 @@ public sealed class DotnetCliTestRunSourceSdkTests
     // Only the child receives these environment changes. The test process and its other tests retain their values.
     private static async Task<Observation[]> RunHarness(string dotnet, string project, string report, Scenario scenario, CancellationToken cancellationToken)
     {
-        var start = new ProcessStartInfo(dotnet)
-        {
-            WorkingDirectory = Path.GetDirectoryName(project)!,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var argument in new[]
-        {
-            "test", project, "--no-build", "--no-restore", "--nologo", "--filter", "FullyQualifiedName=Fixture.Tests.Harness.Exercise",
-        }) start.ArgumentList.Add(argument);
+        var environment = TestHostDefaults.ChildEnvironment(scenario.DotNet, scenario.Web);
+        environment["FIXTURE_GENERIC"] = scenario.Generic ? "true" : "false";
+        environment["FIXTURE_WEB"] = scenario.WebExpected ? "true" : "false";
+        environment["FIXTURE_SCENARIO"] = scenario.Name;
+        environment["FIXTURE_PROJECT"] = project;
+        environment["FIXTURE_REPORT"] = report;
+        environment["FIXTURE_DOTNET"] = dotnet;
+        if (scenario.Conflict) environment["dotnet_hostbuilder__reloadconfigonchange"] = "false";
 
-        foreach (var name in start.Environment.Keys.ToArray())
-        {
-            if (name.Equals(DotNetKey, StringComparison.OrdinalIgnoreCase)
-                || name.Equals(WebKey, StringComparison.OrdinalIgnoreCase)
-                || name.Equals("DOTNET_HOSTBUILDER:RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase)
-                || name.Equals("ASPNETCORE_HOSTBUILDER:RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase))
-                start.Environment.Remove(name);
-        }
-        if (scenario.DotNet is not null) start.Environment[DotNetKey] = scenario.DotNet;
-        if (scenario.Web is not null) start.Environment[WebKey] = scenario.Web;
-        if (scenario.Conflict) start.Environment["dotnet_hostbuilder__reloadconfigonchange"] = "false";
-        start.Environment["FIXTURE_GENERIC"] = scenario.Generic ? "true" : "false";
-        start.Environment["FIXTURE_WEB"] = scenario.WebExpected ? "true" : "false";
-        start.Environment["FIXTURE_SCENARIO"] = scenario.Name;
-        start.Environment["FIXTURE_PROJECT"] = project;
-        start.Environment["FIXTURE_REPORT"] = report;
-        start.Environment["FIXTURE_DOTNET"] = dotnet;
-
-        using var process = Process.Start(start)!;
-        var output = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var error = process.StandardError.ReadToEndAsync(cancellationToken);
-        try
-        {
-            await process.WaitForExitAsync(cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-            throw;
-        }
-        var text = await output + await error;
-        Assert.True(process.ExitCode == 0 && File.Exists(report), text);
+        var result = await global::CliWrap.Cli.Wrap(dotnet)
+            .WithArguments(["test", project, "--no-build", "--no-restore", "--nologo", "--filter", "FullyQualifiedName=Fixture.Tests.Harness.Exercise"])
+            .WithWorkingDirectory(Path.GetDirectoryName(project)!)
+            .WithEnvironmentVariables(environment)
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(cancellationToken);
+        Assert.True(result.ExitCode == 0 && File.Exists(report), result.StandardOutput + result.StandardError);
         return JsonSerializer.Deserialize<Observation[]>(await File.ReadAllTextAsync(report, cancellationToken))!;
     }
 
@@ -236,9 +208,9 @@ public sealed class DotnetCliTestRunSourceSdkTests
                 new XElement("ImplicitUsings", "enable")),
             new XElement("ItemGroup",
                 new XElement("FrameworkReference", new XAttribute("Include", "Microsoft.AspNetCore.App")),
-                new XElement("PackageReference", new XAttribute("Include", "Microsoft.NET.Test.Sdk"), new XAttribute("Version", "18.5.1")),
-                new XElement("PackageReference", new XAttribute("Include", "xunit"), new XAttribute("Version", "2.9.3")),
-                new XElement("PackageReference", new XAttribute("Include", "xunit.runner.visualstudio"), new XAttribute("Version", "3.1.5")),
+                new XElement("PackageReference", new XAttribute("Include", SdkTestPackageVersions.TestSdkId), new XAttribute("Version", SdkTestPackageVersions.TestSdkVersion)),
+                new XElement("PackageReference", new XAttribute("Include", SdkTestPackageVersions.XunitId), new XAttribute("Version", SdkTestPackageVersions.XunitVersion)),
+                new XElement("PackageReference", new XAttribute("Include", SdkTestPackageVersions.XunitRunnerId), new XAttribute("Version", SdkTestPackageVersions.XunitRunnerVersion)),
                 references.Select(static assembly => new XElement("Reference", new XAttribute("Include", assembly.GetName().Name!),
                     new XElement("HintPath", assembly.Location)))));
         File.WriteAllText(project, document.ToString());

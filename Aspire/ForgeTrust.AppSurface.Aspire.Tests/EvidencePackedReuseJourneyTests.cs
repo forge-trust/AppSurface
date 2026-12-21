@@ -272,55 +272,87 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             Assert.Equal("Reused", host.GetProperty("secondOutcome").GetString());
         }
 
-        var runs = proof.GetProperty("cli").GetProperty("runs").EnumerateArray().ToArray();
-        Assert.Equal(["fresh", "warm", "audit", "reload-enabled", "reload-disabled", "test-default", "test-reload-enabled"],
-            runs.Select(run => run.GetProperty("mode").GetString()));
-        Assert.Equal(["Passed", "Reused", "Passed", "Passed", "Passed", "Passed", "Passed"],
-            runs.Select(run => run.GetProperty("outcome").GetString()));
-        var keys = runs.Take(5).Select(run => run.GetProperty("producerKey").GetString()).ToArray();
-        Assert.Single(keys.Take(3).Distinct(StringComparer.Ordinal));
-        Assert.Equal(3, keys.Distinct(StringComparer.Ordinal).Count());
-        Assert.Equal(runs[0].GetProperty("coverageSha256").GetString(), runs[1].GetProperty("coverageSha256").GetString());
-        Assert.All(runs.Take(5), run =>
+        AssertCliRuns(proof.GetProperty("cli").GetProperty("runs"));
+    }
+
+    private static void AssertCliRuns(JsonElement runs)
+    {
+        // The expected order and identities are independent of the producer's case definitions.
+        // A warm hit has no reload observation. Test-only runs have no coverage key.
+        (string Mode, string Outcome, bool? Reload, string? CoverageGroup)[] expected =
+        [
+            ("fresh", "Passed", false, "default"),
+            ("warm", "Reused", null, "default"),
+            ("audit", "Passed", false, "default"),
+            ("reload-enabled", "Passed", true, "enabled"),
+            ("reload-disabled", "Passed", false, "disabled"),
+            ("test-default", "Passed", false, null),
+            ("test-reload-enabled", "Passed", true, null),
+        ];
+        Assert.Equal(expected.Select(item => item.Mode), runs.EnumerateArray().Select(run => run.GetProperty("mode").GetString()));
+        var byMode = runs.EnumerateArray().ToDictionary(run => run.GetProperty("mode").GetString()!, StringComparer.Ordinal);
+        var keys = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var (mode, outcome, reload, coverageGroup) in expected)
         {
-            Assert.Equal(6, run.GetProperty("testCaseCount").GetInt32());
-            Assert.Equal(2, run.GetProperty("testProjectCount").GetInt32());
-            var inventory = run.GetProperty("inventory").EnumerateArray().ToArray();
-            Assert.True(run.GetProperty("artifactCount").GetInt32() > 5);
-            Assert.Equal(inventory.Sum(artifact => artifact.GetProperty("LengthBytes").GetInt64()),
-                run.GetProperty("artifactBytes").GetInt64());
-            var coverage = Assert.Single(inventory,
-                artifact => artifact.GetProperty("RelativePath").GetString() == "coverage/coverage.cobertura.xml");
-            Assert.Equal(coverage.GetProperty("Sha256").GetString(), run.GetProperty("coverageSha256").GetString());
-        });
-        foreach (var run in runs.Where(run => run.GetProperty("mode").GetString() != "warm"))
-        {
-            var mode = run.GetProperty("mode").GetString();
-            var enabled = mode is "reload-enabled" or "test-reload-enabled";
-            var reload = run.GetProperty("reload");
-            Assert.Equal("Consumer.Alpha.Tests.AlphaDecisionTests.DescribesNonNegativeValue", reload.GetProperty("testIdentity").GetString());
-            Assert.Equal(enabled ? "true" : "false", reload.GetProperty("dotNetReload").GetString());
-            Assert.Equal(enabled, reload.GetProperty("sourceReloadOnChange").GetBoolean());
-            Assert.Equal("before", reload.GetProperty("initialValue").GetString());
-            Assert.Equal("after", reload.GetProperty("fileValue").GetString());
-            Assert.Equal(enabled ? "after" : "before", reload.GetProperty("finalValue").GetString());
+            var run = byMode[mode];
+            Assert.Equal(outcome, run.GetProperty("outcome").GetString());
+            if (reload is { } enabled)
+                AssertReload(run.GetProperty("reload"), enabled);
+            else
+                Assert.Equal(JsonValueKind.Null, run.GetProperty("reload").ValueKind);
+
+            if (coverageGroup is null)
+            {
+                AssertTestReceipt(run.GetProperty("receipt"));
+                continue;
+            }
+
+            AssertCoverageArtifacts(run);
+            var key = run.GetProperty("producerKey").GetString();
+            if (!keys.TryAdd(coverageGroup, key))
+                Assert.Equal(keys[coverageGroup], key);
         }
-        Assert.Equal(JsonValueKind.Null, runs[1].GetProperty("reload").ValueKind);
-        foreach (var run in runs.Skip(5))
-        {
-            var receipt = run.GetProperty("receipt");
-            Assert.Equal(1, receipt.GetProperty("schemaVersion").GetInt32());
-            var project = Assert.Single(receipt.GetProperty("projects").EnumerateArray());
-            Assert.Equal("Consumer.Alpha.Tests/Consumer.Alpha.Tests.csproj", project.GetProperty("path").GetString());
-            const string filter = "FullyQualifiedName=Consumer.Alpha.Tests.AlphaDecisionTests.DescribesNonNegativeValue";
-            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(filter))), project.GetProperty("filterSha256").GetString());
-            Assert.Equal(1, project.GetProperty("discovered").GetInt32());
-            Assert.Equal(1, project.GetProperty("executed").GetInt32());
-            Assert.Equal(1, project.GetProperty("passed").GetInt32());
-            Assert.Equal(0, project.GetProperty("failed").GetInt32());
-            Assert.Equal(0, project.GetProperty("skipped").GetInt32());
-            Assert.Equal("Complete", project.GetProperty("reason").GetString());
-        }
+
+        Assert.Distinct(keys.Values);
+        Assert.Equal(byMode["fresh"].GetProperty("coverageSha256").GetString(), byMode["warm"].GetProperty("coverageSha256").GetString());
+    }
+
+    private static void AssertCoverageArtifacts(JsonElement run)
+    {
+        Assert.Equal(6, run.GetProperty("testCaseCount").GetInt32());
+        Assert.Equal(2, run.GetProperty("testProjectCount").GetInt32());
+        var inventory = run.GetProperty("inventory").EnumerateArray().ToArray();
+        Assert.True(run.GetProperty("artifactCount").GetInt32() > 5);
+        Assert.Equal(inventory.Sum(artifact => artifact.GetProperty("LengthBytes").GetInt64()),
+            run.GetProperty("artifactBytes").GetInt64());
+        var coverage = Assert.Single(inventory,
+            artifact => artifact.GetProperty("RelativePath").GetString() == "coverage/coverage.cobertura.xml");
+        Assert.Equal(coverage.GetProperty("Sha256").GetString(), run.GetProperty("coverageSha256").GetString());
+    }
+
+    private static void AssertReload(JsonElement reload, bool enabled)
+    {
+        Assert.Equal("Consumer.Alpha.Tests.AlphaDecisionTests.DescribesNonNegativeValue", reload.GetProperty("testIdentity").GetString());
+        Assert.Equal(enabled ? "true" : "false", reload.GetProperty("dotNetReload").GetString());
+        Assert.Equal(enabled, reload.GetProperty("sourceReloadOnChange").GetBoolean());
+        Assert.Equal("before", reload.GetProperty("initialValue").GetString());
+        Assert.Equal("after", reload.GetProperty("fileValue").GetString());
+        Assert.Equal(enabled ? "after" : "before", reload.GetProperty("finalValue").GetString());
+    }
+
+    private static void AssertTestReceipt(JsonElement receipt)
+    {
+        Assert.Equal(1, receipt.GetProperty("schemaVersion").GetInt32());
+        var project = Assert.Single(receipt.GetProperty("projects").EnumerateArray());
+        Assert.Equal("Consumer.Alpha.Tests/Consumer.Alpha.Tests.csproj", project.GetProperty("path").GetString());
+        const string filter = "FullyQualifiedName=Consumer.Alpha.Tests.AlphaDecisionTests.DescribesNonNegativeValue";
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(filter))), project.GetProperty("filterSha256").GetString());
+        Assert.Equal(1, project.GetProperty("discovered").GetInt32());
+        Assert.Equal(1, project.GetProperty("executed").GetInt32());
+        Assert.Equal(1, project.GetProperty("passed").GetInt32());
+        Assert.Equal(0, project.GetProperty("failed").GetInt32());
+        Assert.Equal(0, project.GetProperty("skipped").GetInt32());
+        Assert.Equal("Complete", project.GetProperty("reason").GetString());
     }
 
     /// <summary>Creates private test scratch, optionally beneath an existing diagnostics parent outside the checkout.</summary>

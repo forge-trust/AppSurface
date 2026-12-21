@@ -156,8 +156,7 @@ internal sealed class LocalEvidenceWorkflow
         await execution.VerifySourceAsync(cancellationToken);
         var dotnet = plan.Profile.Producers.Count > 0 ? DotnetHost.Resolve(request.Dotnet) : null;
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository, request.Base, changes.ComparisonCommit,
-            plan.PlanDigest, policyDigest, request.Scope, dotnet,
-            plan.Profile.Producers.Any(producer => producer.Id == "package-checks"), plan.Profile);
+            plan.PlanDigest, policyDigest, request.Scope, dotnet, plan.Profile);
         string? initialInputDigest = null;
         var packageProjects = PackageProjectSnapshot.NotSelected;
         if (managedRun.Reuse is { } reuse)

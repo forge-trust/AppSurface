@@ -7,7 +7,6 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// <remarks>Callers select trusted projects and supervise evaluation-only SDK processes under a bounded deadline.</remarks>
 internal sealed class CoverageReloadIdentity
 {
-    private const string Properties = "Configuration,TargetFramework,TargetFrameworks,VSTestSetting,RunSettingsFilePath,VSTestCLIRunSettings";
     private readonly string _root;
 
     private CoverageReloadIdentity(string root, TestReloadSnapshot[] projects)
@@ -29,7 +28,8 @@ internal sealed class CoverageReloadIdentity
     {
         var arguments = new List<string>
         {
-            "msbuild", projectPath, "-getProperty:" + Properties, $"-property:Configuration={configuration}", "-nologo",
+            "msbuild", projectPath, "-getProperty:" + CoverageArtifactSettings.EvaluationProperties,
+            $"-property:Configuration={configuration}", "-nologo",
         };
         if (framework is not null) arguments.Add($"-property:TargetFramework={framework}");
         return arguments;
@@ -134,7 +134,7 @@ internal sealed class CoverageReloadIdentity
             if (property.Value.ValueKind != JsonValueKind.String || !values.TryAdd(property.Name, property.Value.GetString()!))
                 return false;
         }
-        if (!Properties.Split(',').All(values.ContainsKey)
+        if (!CoverageArtifactSettings.EvaluationProperties.Split(',').All(values.ContainsKey)
             || !configuration.Equals(values["Configuration"], StringComparison.OrdinalIgnoreCase)) return false;
         multi = !string.IsNullOrWhiteSpace(values["TargetFrameworks"]);
         frameworks = multi ? values["TargetFrameworks"].Split(';', StringSplitOptions.TrimEntries)

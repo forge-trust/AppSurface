@@ -1,7 +1,7 @@
-using System.Text.Json;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageCapabilityFixture;
 using CoverageArtifactSettingsResult = ForgeTrust.AppSurface.Evidence.Coverage.CoverageArtifactSettingsResult;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -170,17 +170,6 @@ public sealed class CoverageArtifactSettingsRemainingTests
         Assert.Equal("<project>", controlNameResult.Project);
         Assert.Equal("absent", longNameResult.State);
         Assert.Equal("absent", controlNameResult.State);
-    }
-
-    private static string Capability(string? settingsPath = null)
-    {
-        var properties = new Dictionary<string, string?>
-        {
-            ["Configuration"] = "Debug",
-            ["TargetFramework"] = "net10.0"
-        };
-        if (settingsPath is not null) properties["RunSettingsFilePath"] = settingsPath;
-        return JsonSerializer.Serialize(new { Properties = properties });
     }
 
     private static CoverageArtifactSettingsResult Observe(

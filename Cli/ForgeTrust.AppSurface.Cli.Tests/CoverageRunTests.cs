@@ -5272,7 +5272,13 @@ public sealed partial class CoverageRunTests
                 """,
         };
         foreach (var framework in new[] { "net9.0", "net10.0" })
-            runner.CapabilityOutputsByFramework[framework] = ReloadCapability(framework, null);
+        {
+            runner.CapabilityOutputsByFramework[framework] = JsonSerializer.Serialize(new
+            {
+                Properties = new { Configuration = "Debug", TargetFramework = framework, TargetFrameworks = "net9.0;net10.0" },
+                Items = new { PackageReference = new[] { new { Identity = "coverlet.collector" } } },
+            });
+        }
         return runner;
     }
 
@@ -6125,13 +6131,14 @@ public sealed partial class CoverageRunTests
         public bool CancelSlnList { get; init; }
         public bool CancelCapability { get; init; }
         public bool CancelBuild { get; set; }
-        public Action? BuildFinished { get; set; }
-        public string? IsolatedCapabilityOutput { get; set; }
         public bool CancelTest { get; init; }
         public int SlnExitCode { get; init; }
         public int CapabilityExitCode { get; init; }
         public int BuildExitCode { get; set; }
-        public Func<string, Task<int>>? ProjectBuild { get; set; }
+        // Called after recording the build request and before writing its log.
+        public Func<CoverageRunProcessRequest, Task<int>>? BuildExitCodeProvider { get; set; }
+        // Called after the log and finish timestamp are recorded, before returning to the workflow.
+        public Func<CoverageRunProcessRequest, CoverageRunProcessResult, CoverageRunProcessResult>? ProcessCompleted { get; set; }
         public int TestExitCode { get; init; }
         public string TestOutput { get; init; } = "test output";
         public string? CapabilityOutput { get; init; }
@@ -6181,8 +6188,7 @@ public sealed partial class CoverageRunTests
                     throw new OperationCanceledException(cancellationToken);
                 }
 
-                command.Finish();
-                return new CoverageRunProcessResult(SlnExitCode, SlnListOutput);
+                return Finish(new CoverageRunProcessResult(SlnExitCode, SlnListOutput));
             }
 
             if (arguments.FirstOrDefault() == "build")
@@ -6192,12 +6198,10 @@ public sealed partial class CoverageRunTests
                     throw new OperationCanceledException(cancellationToken);
                 }
 
-                var exitCode = ProjectBuild is null ? BuildExitCode : await ProjectBuild(arguments[1]);
+                var exitCode = BuildExitCodeProvider is null ? BuildExitCode : await BuildExitCodeProvider(request);
                 if (outputFile is not null)
                     await File.WriteAllTextAsync(outputFile, "build output" + Environment.NewLine, cancellationToken);
-                command.Finish();
-                BuildFinished?.Invoke();
-                return new CoverageRunProcessResult(exitCode, outputFile is null ? "build output" : "");
+                return Finish(new CoverageRunProcessResult(exitCode, outputFile is null ? "build output" : ""));
             }
 
             if (arguments.FirstOrDefault() == "msbuild")
@@ -6212,13 +6216,10 @@ public sealed partial class CoverageRunTests
                     && CapabilityOutputsByFramework.TryGetValue(targetFrameworkArgument["-property:TargetFramework=".Length..], out var frameworkOutput)
                         ? frameworkOutput
                         : CapabilityOutput ?? CoverageCapabilityFixture.Evaluate(request, msbuild: true).StandardOutput!;
-                if (request.EnvironmentOverrides?.ContainsKey(ForgeTrust.AppSurface.Evidence.Coverage.TestConfigurationReload.DotNetKey) == true)
-                    capabilityOutput = IsolatedCapabilityOutput ?? capabilityOutput;
-                command.Finish();
-                return new CoverageRunProcessResult(
+                return Finish(new CoverageRunProcessResult(
                     CapabilityExitCode,
                     capabilityOutput + CapabilityError,
-                    StandardOutput: capabilityOutput);
+                    StandardOutput: capabilityOutput));
             }
 
             if (arguments.FirstOrDefault() == "test")
@@ -6279,12 +6280,16 @@ public sealed partial class CoverageRunTests
                         cancellationToken);
                 }
 
-                command.Finish();
-                return new CoverageRunProcessResult(TestExitCode, TestOutput);
+                return Finish(new CoverageRunProcessResult(TestExitCode, TestOutput));
             }
 
-            command.Finish();
-            return new CoverageRunProcessResult(0, string.Empty);
+            return Finish(new CoverageRunProcessResult(0, string.Empty));
+
+            CoverageRunProcessResult Finish(CoverageRunProcessResult result)
+            {
+                command.Finish();
+                return ProcessCompleted?.Invoke(request, result) ?? result;
+            }
         }
     }
 

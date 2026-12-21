@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text.Json;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
@@ -59,6 +58,144 @@ public sealed class CoverageReloadArgumentEdgeTests
             Assert.DoesNotContain("private-sentinel", error.Message, StringComparison.Ordinal);
             Assert.Equal(original, arguments);
         }
+    }
+
+    [Theory]
+    [InlineData("-e", false)]
+    [InlineData("--environment", false)]
+    [InlineData("-e=", true)]
+    [InlineData("-e:", true)]
+    [InlineData("--environment=", true)]
+    [InlineData("--environment:", true)]
+    public void EnvironmentOptions_ProjectAndResolveTheSameAssignmentBeforeTheSeparator(string option, bool joined)
+    {
+        using var temp = TestDirectory.Create();
+        string[] arguments = joined
+            ? [option + DotNet + "=false", "--", "--environment", DotNet + "=true"]
+            : [option, DotNet + "=false", "--", "--environment", DotNet + "=true"];
+        var original = arguments.ToArray();
+
+        var inputs = new CoverageReloadArguments("project", arguments);
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug",
+            arguments, "true", null);
+
+        Assert.True(inputs.CanSplitBuild);
+        Assert.Empty(inputs.BuildArguments);
+        Assert.Equal("false", inputs.EnvironmentOverrides![DotNet]);
+        Assert.Equal(TestConfigurationReload.Source.DotNet, target.Effective!.Origin);
+        Assert.False(target.Effective.Enabled);
+        Assert.Equal(original, arguments);
+    }
+
+    [Theory]
+    [InlineData("--Environment=OTHER=value", false)]
+    [InlineData("--environment-extra=OTHER=value", false)]
+    [InlineData("-E", false)]
+    [InlineData("-E=OTHER=value", false)]
+    [InlineData("-eExtra=OTHER=value", false)]
+    [InlineData("--future-option", true)]
+    [InlineData("-experimental", true)]
+    public void UnknownOptions_OnlyReloadResolutionRejectsEnvironmentLikeSpellings(string argument, bool resolved)
+    {
+        using var temp = TestDirectory.Create();
+        string[] arguments = [argument];
+
+        var inputs = new CoverageReloadArguments("project", arguments);
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug",
+            arguments, null, null);
+
+        Assert.False(inputs.CanSplitBuild);
+        Assert.Null(inputs.EnvironmentOverrides);
+        Assert.Equal(resolved, target.Effective is not null);
+    }
+
+    [Theory]
+    [InlineData("--NAME=value")]
+    [InlineData(" NAME=value")]
+    [InlineData("NAME =value")]
+    [InlineData("NAME\t=value")]
+    public void SplitEnvironmentValues_KeepLauncherValidationAndRejectUnsafeResolution(string assignment)
+    {
+        using var temp = TestDirectory.Create();
+        string[] arguments = ["-e", assignment];
+
+        var inputs = new CoverageReloadArguments("project", arguments);
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug",
+            arguments, null, null);
+
+        var separator = assignment.IndexOf('=');
+        Assert.Equal("value", inputs.EnvironmentOverrides![assignment[..separator]]);
+        Assert.Null(target.Effective);
+    }
+
+    [Fact]
+    public void EnvironmentOptions_RejectMissingOrMalformedAssignments()
+    {
+        using var temp = TestDirectory.Create();
+        IReadOnlyList<string>[] cases =
+        [
+            ["--environment"], ["-e", "--"], ["-e", ""], ["--environment="], ["-e:NAME"],
+            ["--environment==value"], ["-e=--"],
+        ];
+
+        foreach (var arguments in cases)
+        {
+            var error = Assert.Throws<CoverageExecutionException>(() => new CoverageReloadArguments("project", arguments));
+            Assert.Contains("ASCOV117", error.Message, StringComparison.Ordinal);
+            var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug",
+                arguments, null, null);
+            Assert.Null(target.Effective);
+        }
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("false")]
+    public void DuplicateEnvironmentAssignments_ProjectionUsesLastValueAndResolutionRejectsReloadDuplicates(string last)
+    {
+        using var temp = TestDirectory.Create();
+        string[] arguments = ["-e", DotNet + "=true", "--environment=" + DotNet + "=" + last,
+            "-e:OTHER=first", "--environment:OTHER=last"];
+
+        var inputs = new CoverageReloadArguments("project", arguments);
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug",
+            arguments, null, null);
+        var unrelated = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug",
+            arguments[3..], null, null);
+
+        Assert.Equal(last, inputs.EnvironmentOverrides![DotNet]);
+        Assert.Equal("last", inputs.EnvironmentOverrides!["OTHER"]);
+        Assert.Null(target.Effective);
+        Assert.Equal(TestConfigurationReload.Source.Default, unrelated.Effective!.Origin);
+    }
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("TRUE", false)]
+    [InlineData("false", false)]
+    public void EnvironmentAliases_ResolveOnlyIdenticalValues(string aliasValue, bool resolved)
+    {
+        using var temp = TestDirectory.Create();
+        string[] arguments = ["--environment", DotNet + "=true", "-e:dotnet_hostbuilder:reloadconfigonchange=" + aliasValue];
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug",
+            arguments, null, null);
+
+        Assert.Equal(resolved, target.Effective is not null);
+        if (resolved) Assert.True(target.Effective!.Enabled);
+    }
+
+    [Fact]
+    public void EnvironmentOptionCasing_UsesThePlatformVariableNameComparer()
+    {
+        using var temp = TestDirectory.Create();
+        var lower = DotNet.ToLowerInvariant();
+        string[] arguments = ["-e", DotNet + "=true", "--environment=" + lower + "=true"];
+        var inputs = new CoverageReloadArguments("project", arguments);
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug",
+            arguments, null, null);
+
+        Assert.Equal(OperatingSystem.IsWindows() ? 1 : 2, inputs.EnvironmentOverrides!.Count);
+        Assert.Equal(!OperatingSystem.IsWindows(), target.Effective is not null);
     }
 
     [Fact]
@@ -330,7 +467,7 @@ public sealed class CoverageReloadArgumentEdgeTests
         new("Probe.csproj", TestPathUtils.PathUnder(root, "Probe.csproj"), "probe", false) { InvocationDirectory = root };
 
     private static string Capability(string framework, string? vstest = null, string? file = null) =>
-        JsonSerializer.Serialize(new { Properties = new { Configuration = "Debug", TargetFramework = framework, VSTestSetting = vstest ?? "", RunSettingsFilePath = file ?? "" } });
+        CoverageCapabilityFixture.Capability(file: file ?? "", vstest: vstest ?? "", framework: framework);
 
     private static void WriteSettings(string root, string name, string key, string value)
     {

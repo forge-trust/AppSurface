@@ -1,9 +1,9 @@
-using System.Text.Json;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageCapabilityFixture;
 using CoverageArtifactSettingsResult = ForgeTrust.AppSurface.Evidence.Coverage.CoverageArtifactSettingsResult;
 using CoverageRunProject = ForgeTrust.AppSurface.Evidence.Coverage.CoverageRunProject;
 using ReloadSource = ForgeTrust.AppSurface.Evidence.Coverage.TestConfigurationReload.Source;
@@ -289,7 +289,7 @@ public sealed class CoverageArtifactSettingsTests
     {
         using var temp = TestDirectory.Create();
         var project = Project(temp.Path);
-        var json = Capability(includeConfiguration: false);
+        var json = Capability(configuration: null);
 
         Assert.Equal("unknown", Observe(project, json, []).State);
         Assert.Null(Reload(project, json, []).Effective);
@@ -359,18 +359,6 @@ public sealed class CoverageArtifactSettingsTests
             new XElement("EnvironmentVariables", variables.Select(variable => new XElement(variable.Name, variable.Value)))));
         File.WriteAllText(path, xml.ToString(SaveOptions.DisableFormatting));
         return path;
-    }
-
-    private static string Capability(
-        string? vstest = null, string? file = null, string framework = "net10.0",
-        string? frameworks = null, bool includeConfiguration = true)
-    {
-        var properties = new Dictionary<string, string> { ["TargetFramework"] = framework };
-        if (includeConfiguration) properties["Configuration"] = "Debug";
-        if (frameworks is not null) properties["TargetFrameworks"] = frameworks;
-        if (vstest is not null) properties["VSTestSetting"] = vstest;
-        if (file is not null) properties["RunSettingsFilePath"] = file;
-        return JsonSerializer.Serialize(new { Properties = properties });
     }
 
     private static TestReloadSnapshot.Target Reload(

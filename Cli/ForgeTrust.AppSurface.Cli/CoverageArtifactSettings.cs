@@ -20,6 +20,11 @@ internal sealed record CoverageArtifactSettingsResult(string State, string Cause
 /// <summary>Resolves and inspects runsettings for the actual test invocation without changing its arguments.</summary>
 internal static class CoverageArtifactSettings
 {
+    /// <summary>MSBuild properties shared by receipt lookup and driver preflight for the same settings resolution.</summary>
+    /// <remarks>Driver support and package checks add their own fields. Lookup requires every field in this list.</remarks>
+    internal const string EvaluationProperties =
+        "Configuration,TargetFramework,TargetFrameworks,VSTestSetting,RunSettingsFilePath,VSTestCLIRunSettings";
+
     private const int MaximumCapabilityJsonCharacters = 1024 * 1024;
     private const int MaximumArgumentCount = 1024;
     private const int MaximumArgumentCharacters = 64 * 1024;
@@ -91,103 +96,16 @@ internal static class CoverageArtifactSettings
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(testArguments);
         absolutePath = null;
-        cause = "capability-json-over-limit";
-        if (capabilityJson.Length > MaximumCapabilityJsonCharacters)
+        if (!TryReadEvaluatedSettings(capabilityJson, configuration, framework, out var evaluated, out cause))
             return false;
-
-        string? runSettingsFilePath;
-        string? vstestSetting;
-        try
-        {
-            using var document = JsonDocument.Parse(capabilityJson, new JsonDocumentOptions { MaxDepth = 32 });
-            var root = document.RootElement;
-            if (!CoverageJsonProperties.TryGetUniqueProperty(root, "Properties", out var properties, ignoreCase: true)
-                || properties.ValueKind != JsonValueKind.Object)
-            {
-                cause = "capability-properties-unavailable";
-                return false;
-            }
-
-            if (!TryReadUniqueString(properties, "Configuration", required: true, out var evaluatedConfiguration)
-                || string.IsNullOrWhiteSpace(evaluatedConfiguration))
-            {
-                cause = "configuration-evaluation-unavailable";
-                return false;
-            }
-            if (!string.Equals(evaluatedConfiguration, configuration, StringComparison.OrdinalIgnoreCase))
-            {
-                cause = "configuration-evaluation-mismatch";
-                return false;
-            }
-
-            if (!TryReadUniqueString(properties, "TargetFrameworks", required: false, out var targetFrameworks))
-            {
-                cause = "framework-evaluation-unavailable";
-                return false;
-            }
-            var evaluatedFrameworks = targetFrameworks?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
-
-            if (framework is null && evaluatedFrameworks.Length > 0)
-            {
-                // The preflight reports both the outer evaluation and each selected inner framework.
-                // The outer RunSettingsFilePath can be a global default that no selected test uses.
-                cause = "framework-specific-evaluation-required";
-                return false;
-            }
-
-            if (framework is not null)
-            {
-                if (string.IsNullOrWhiteSpace(framework)
-                    || !TryReadUniqueString(properties, "TargetFramework", required: true, out var evaluatedFramework)
-                    || string.IsNullOrWhiteSpace(evaluatedFramework))
-                {
-                    cause = "framework-evaluation-unavailable";
-                    return false;
-                }
-                if (!string.Equals(evaluatedFramework, framework, StringComparison.OrdinalIgnoreCase)
-                    || evaluatedFrameworks.Length > 0 && !evaluatedFrameworks.Contains(framework, StringComparer.OrdinalIgnoreCase))
-                {
-                    cause = "framework-evaluation-mismatch";
-                    return false;
-                }
-            }
-            else if (!TryReadUniqueString(properties, "TargetFramework", required: true, out var singleFramework)
-                || string.IsNullOrWhiteSpace(singleFramework))
-            {
-                cause = "framework-evaluation-unavailable";
-                return false;
-            }
-
-            if (!TryReadUniqueString(properties, "RunSettingsFilePath", required: false, out runSettingsFilePath)
-                || !TryReadUniqueString(properties, "VSTestSetting", required: false, out vstestSetting)
-                || IsBlankPath(runSettingsFilePath) || IsBlankPath(vstestSetting))
-            {
-                cause = "settings-property-unusable";
-                return false;
-            }
-            // Inline settings passed through this MSBuild property have a separate escaping format.
-            // The literal arguments after -- can be inspected directly, but this value cannot.
-            if (!TryReadUniqueString(properties, "VSTestCLIRunSettings", required: false, out var inlineProperty)
-                || !string.IsNullOrEmpty(inlineProperty))
-            {
-                cause = "settings-inline-property-unusable";
-                return false;
-            }
-        }
-        catch (JsonException)
-        {
-            cause = "capability-json-invalid";
-            return false;
-        }
-
         if (!TryReadOverrides(testArguments, out var vstestOverrides, out var fileOverrides, out cause))
             return false;
         if (!TryResolveOverride(project, vstestOverrides, out var resolvedVstest, out cause)
             || !TryResolveOverride(project, fileOverrides, out var resolvedFile, out cause))
             return false;
 
-        vstestSetting = vstestOverrides.Count > 0 ? resolvedVstest : vstestSetting;
-        runSettingsFilePath = fileOverrides.Count > 0 ? resolvedFile : runSettingsFilePath;
+        var vstestSetting = vstestOverrides.Count > 0 ? resolvedVstest : evaluated.VSTestSetting;
+        var runSettingsFilePath = fileOverrides.Count > 0 ? resolvedFile : evaluated.RunSettingsFilePath;
         var effective = string.IsNullOrEmpty(vstestSetting) ? runSettingsFilePath : vstestSetting;
         if (string.IsNullOrEmpty(effective))
         {
@@ -195,15 +113,10 @@ internal static class CoverageArtifactSettings
             return true;
         }
 
-        if (effective.Length > MaximumSettingsPathCharacters || string.IsNullOrWhiteSpace(effective))
-        {
-            cause = "settings-path-unusable";
-            return false;
-        }
-
         // Overrides have already been resolved against their source directory. An evaluated
         // property is still relative to the project directory.
-        if (!TryResolveSettingsPath(project, effective, invocationRelative: false, out var resolvedPath))
+        if (effective.Length > MaximumSettingsPathCharacters || string.IsNullOrWhiteSpace(effective)
+            || !TryResolveSettingsPath(project, effective, invocationRelative: false, out var resolvedPath))
         {
             cause = "settings-path-unusable";
             return false;
@@ -212,8 +125,88 @@ internal static class CoverageArtifactSettings
         absolutePath = resolvedPath;
         cause = "settings-resolved";
         return true;
+    }
+
+    private static bool TryReadEvaluatedSettings(
+        string json, string configuration, string? framework,
+        out (string? VSTestSetting, string? RunSettingsFilePath) settings, out string cause)
+    {
+        settings = default;
+        cause = "capability-json-over-limit";
+        if (json.Length > MaximumCapabilityJsonCharacters) return false;
+
+        try
+        {
+            using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 32 });
+            cause = "capability-properties-unavailable";
+            if (!CoverageJsonProperties.TryGetUniqueProperty(document.RootElement, "Properties", out var properties, ignoreCase: true)
+                || properties.ValueKind != JsonValueKind.Object)
+                return false;
+
+            cause = "configuration-evaluation-unavailable";
+            if (!TryReadUniqueString(properties, "Configuration", required: true, out var evaluatedConfiguration)
+                || string.IsNullOrWhiteSpace(evaluatedConfiguration))
+                return false;
+
+            cause = "configuration-evaluation-mismatch";
+            if (!string.Equals(evaluatedConfiguration, configuration, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!TryValidateFramework(properties, framework, out cause)) return false;
+
+            cause = "settings-property-unusable";
+            if (!TryReadUniqueString(properties, "RunSettingsFilePath", required: false, out var file)
+                || !TryReadUniqueString(properties, "VSTestSetting", required: false, out var vstest)
+                || IsBlankPath(file) || IsBlankPath(vstest))
+                return false;
+
+            // Only literal arguments after -- can be inspected without interpreting MSBuild escaping.
+            cause = "settings-inline-property-unusable";
+            if (!TryReadUniqueString(properties, "VSTestCLIRunSettings", required: false, out var inlineProperty)
+                || !string.IsNullOrEmpty(inlineProperty))
+                return false;
+
+            settings = (vstest, file);
+            cause = string.Empty;
+            return true;
+        }
+        catch (JsonException)
+        {
+            cause = "capability-json-invalid";
+            return false;
+        }
 
         static bool IsBlankPath(string? value) => value is { Length: > 0 } && string.IsNullOrWhiteSpace(value);
+    }
+
+    private static bool TryValidateFramework(JsonElement properties, string? framework, out string cause)
+    {
+        cause = "framework-evaluation-unavailable";
+        if (!TryReadUniqueString(properties, "TargetFrameworks", required: false, out var targetFrameworks))
+            return false;
+
+        var declared = targetFrameworks?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+        if (framework is null && declared.Length > 0)
+        {
+            // An outer default may apply to none of the selected inner frameworks.
+            cause = "framework-specific-evaluation-required";
+            return false;
+        }
+
+        if (framework is not null && string.IsNullOrWhiteSpace(framework)
+            || !TryReadUniqueString(properties, "TargetFramework", required: true, out var evaluated)
+            || string.IsNullOrWhiteSpace(evaluated))
+            return false;
+
+        if (framework is not null && (!string.Equals(evaluated, framework, StringComparison.OrdinalIgnoreCase)
+            || declared.Length > 0 && !declared.Contains(framework, StringComparer.OrdinalIgnoreCase)))
+        {
+            cause = "framework-evaluation-mismatch";
+            return false;
+        }
+
+        cause = string.Empty;
+        return true;
     }
 
     private static bool TryResolveOverride(

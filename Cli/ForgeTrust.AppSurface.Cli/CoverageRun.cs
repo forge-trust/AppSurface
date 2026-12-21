@@ -2551,44 +2551,7 @@ internal sealed class CoverageRunWorkflow
                 }
                 else
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var hangPlan = CoverageRunHangPolicy.Plan(request);
-                    var driverInvocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
-                    if (driverInvocation.RawResultsDirectory is not null)
-                        request.ArtifactSession?.Inventory.RecordFreshTree(driverInvocation.RawResultsDirectory);
-                    var args = CreateTestArguments(request, project, driverInvocation, testResults, skipBuildDuringTests, hangPlan, state.Reload);
-                    state.InvocationId = Guid.NewGuid().ToString("N");
-                    state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
-                    state.HangPlan = hangPlan;
-                    processResult = await _dependencies.ProcessRunner.RunAsync(
-                        new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
-                        {
-                            AppendOutput = build is not null,
-                            EnvironmentOverrides = state.Reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
-                        },
-                        cancellationToken);
-                    InspectHangDiagnostics(state, outputDirectory);
-                    operation.Transition("finalizing");
-                    normalization = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
-                        driverInvocation,
-                        cancellationToken,
-                        supervisor.Commit,
-                        deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
-                        removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
-                    if (normalization.Status == "produced")
-                        request.ArtifactSession?.Inventory.RecordFile(Path.Join(projectOutputDirectory, "coverage.cobertura.xml"));
-                    if (normalization.CleanupDiagnostic is not null)
-                    {
-                        var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
-                            cleanupLogFile,
-                            normalization.CleanupDiagnostic,
-                            cancellationToken);
-                        normalization = normalization with
-                        {
-                            CleanupDiagnostic = cleanupLog.Diagnostic,
-                        };
-                        cleanupLogPath = cleanupLog.Written ? cleanupLogFile : null;
-                    }
+                    (processResult, normalization, cleanupLogPath) = await RunTestsAsync(operation, appendOutput: build is not null);
                 }
             }
             catch (OperationCanceledException)
@@ -2632,6 +2595,44 @@ internal sealed class CoverageRunWorkflow
             normalization.Cause,
             cleanupLogPath,
             normalization.CleanupDiagnostic);
+
+        async Task<(CoverageRunProcessResult Result, CoverageRunDriverNormalization Normalization, string? CleanupLog)>
+            RunTestsAsync(CoverageRunOperation operation, bool appendOutput)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var hangPlan = CoverageRunHangPolicy.Plan(request);
+            var driverInvocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
+            if (driverInvocation.RawResultsDirectory is not null)
+                request.ArtifactSession?.Inventory.RecordFreshTree(driverInvocation.RawResultsDirectory);
+            var args = CreateTestArguments(request, project, driverInvocation, testResults, skipBuildDuringTests, hangPlan, state.Reload);
+            state.InvocationId = Guid.NewGuid().ToString("N");
+            state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
+            state.HangPlan = hangPlan;
+            var result = await _dependencies.ProcessRunner.RunAsync(
+                new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
+                {
+                    AppendOutput = appendOutput,
+                    EnvironmentOverrides = state.Reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
+                },
+                cancellationToken);
+            InspectHangDiagnostics(state, outputDirectory);
+            operation.Transition("finalizing");
+            var normalized = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
+                driverInvocation,
+                cancellationToken,
+                supervisor.Commit,
+                deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
+                removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
+            if (normalized.CoverageFile is { } coverageFile)
+                request.ArtifactSession?.Inventory.RecordFile(coverageFile);
+
+            if (normalized.CleanupDiagnostic is null)
+                return (result, normalized, null);
+
+            var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
+                cleanupLogFile, normalized.CleanupDiagnostic, cancellationToken);
+            return (result, normalized with { CleanupDiagnostic = cleanupLog.Diagnostic }, cleanupLog.Written ? cleanupLogFile : null);
+        }
     }
 
     private static IReadOnlyList<string> CreateTestArguments(
