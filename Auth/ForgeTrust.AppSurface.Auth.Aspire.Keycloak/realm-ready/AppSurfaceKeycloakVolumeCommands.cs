@@ -19,7 +19,11 @@ internal static class AppSurfaceKeycloakVolumeCommands
             standardOutput.WriteLine(JsonSerializer.Serialize(incarnation, KeycloakWorkerProtocol.VolumeMetadataJson));
             return 0;
         }
-        catch { standardError.WriteLine("AppSurface Keycloak volume identity unavailable."); return 1; }
+        catch (Exception error) when (!WorkerInvocation.IsProcessFatal(error))
+        {
+            standardError.WriteLine("AppSurface Keycloak volume identity unavailable.");
+            return 1;
+        }
     }
 
     /// <summary>Reads both owners before emitting a single JSON line. A missing database has a null owner.</summary>
@@ -36,7 +40,11 @@ internal static class AppSurfaceKeycloakVolumeCommands
             standardOutput.WriteLine(JsonSerializer.Serialize(ownership, KeycloakWorkerProtocol.VolumeMetadataJson));
             return 0;
         }
-        catch { standardError.WriteLine("AppSurface Keycloak volume ownership unavailable."); return 1; }
+        catch (Exception error) when (!WorkerInvocation.IsProcessFatal(error))
+        {
+            standardError.WriteLine("AppSurface Keycloak volume ownership unavailable.");
+            return 1;
+        }
     }
 
     /// <summary>Validates the initializer arguments and reports failures without echoing native details.</summary>
@@ -62,7 +70,11 @@ internal static class AppSurfaceKeycloakVolumeCommands
         }
 
         try { return initializeVolume(volumeRoot, uid, expectedRoot); }
-        catch { standardError.WriteLine("AppSurface Keycloak new-volume initialization failed."); return 1; }
+        catch (Exception error) when (!WorkerInvocation.IsProcessFatal(error))
+        {
+            standardError.WriteLine("AppSurface Keycloak new-volume initialization failed.");
+            return 1;
+        }
     }
 
     /// <summary>Runs the guarded native initializer against the worker's fixed volume root.</summary>

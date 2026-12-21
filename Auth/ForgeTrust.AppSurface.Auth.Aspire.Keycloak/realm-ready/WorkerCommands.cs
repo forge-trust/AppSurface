@@ -30,6 +30,11 @@ internal sealed class WorkerInvocation(
     /// <summary>Gets the protocol status, including failures distinct from CliFx usage errors.</summary>
     internal int ExitCode { get; private set; } = 1;
 
+    /// <summary>Identifies runtime failures that must bypass the worker's ordinary command diagnostics.</summary>
+    /// <remarks>Other exceptions can contain credentials or private paths. Report only the command's safe message.</remarks>
+    internal static bool IsProcessFatal(Exception error) =>
+        error is OutOfMemoryException or StackOverflowException or AccessViolationException;
+
     /// <summary>Records the result of a synchronous volume operation.</summary>
     internal ValueTask Complete(int status)
     {
@@ -70,7 +75,7 @@ internal sealed class WorkerInvocation(
         {
             Error.WriteLine("AppSurface Keycloak realm-ready gate failed. Code: " + error.Code + ".");
         }
-        catch (Exception)
+        catch (Exception error) when (!IsProcessFatal(error))
         {
             Error.WriteLine($"AppSurface Keycloak realm-ready gate failed. Code: {KeycloakBaselineDiagnosticCodes.InvalidOptions}.");
         }

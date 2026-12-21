@@ -220,6 +220,9 @@ each as one JSON line. Safe diagnostics go to stderr. Unknown modes and wrong ar
 Success exits `0` and ordinary failure exits `1`. Fenced modes exit `71` on owner loss or initial fence expiry.
 SIGTERM and Ctrl+C cancel asynchronous commands. Cancellation that reaches the entry point exits `124`.
 When reconciliation returns a cancellation result, it follows the usual non-ready receipt path.
+The [volume commands](realm-ready/AppSurfaceKeycloakVolumeCommands.cs) and the dispatcher's fallback report
+ordinary failures without printing exception messages or private paths. Out-of-memory, stack overflow and
+access violation exceptions bypass these handlers. A missing diagnostic alone never indicates success.
 
 The default `RealmReady()` gate verifies the read-only public-client baseline. Configured registration checks
 same-AppHost administrator, client, and enabled provider secret bindings before resolving any values.

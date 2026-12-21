@@ -135,6 +135,23 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
     }
 
     [Fact]
+    public async Task ProcessFatalBaselineFailureDoesNotExposeDetailsOrReportInvalidOptions()
+    {
+        var environment = BaselineEnvironment("unused");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        var exitCode = await AppSurfaceKeycloakRealmReadyEntryPoint.RunAsync(
+            ["--appsurface-keycloak-realm-ready"], environment.GetValueOrDefault, output, error,
+            CancellationToken.None,
+            checkBaseline: (_, _, _, _) => Task.FromException(new OutOfMemoryException("private verifier detail")));
+
+        Assert.Equal(1, exitCode);
+        Assert.Empty(output.ToString());
+        Assert.Empty(error.ToString());
+    }
+
+    [Fact]
     public async Task CancelledBaselineReturnsTheCancellationExitCode()
     {
         var environment = BaselineEnvironment("unused");
@@ -243,6 +260,24 @@ public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
         Assert.Equal(1, exitCode);
         Assert.Empty(output.ToString());
         Assert.Equal(diagnostic, error.ToString().Trim());
+    }
+
+    [Fact]
+    public void VolumeCommandsLetProcessFatalExceptionsEscapeWithoutWritingDiagnostics()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        const string root = "/fixture-volume";
+
+        Assert.Throws<OutOfMemoryException>(() => AppSurfaceKeycloakVolumeCommands.ReadIncarnation(
+            root, output, error, _ => throw new OutOfMemoryException()));
+        Assert.Throws<AccessViolationException>(() => AppSurfaceKeycloakVolumeCommands.ReadOwnership(
+            root, output, error, _ => throw new AccessViolationException(), _ => null));
+        Assert.Throws<StackOverflowException>(() => AppSurfaceKeycloakVolumeCommands.RunInitializeVolumeCommand(
+            root, 1001, error, (_, _, _) => throw new StackOverflowException()));
+
+        Assert.Empty(output.ToString());
+        Assert.Empty(error.ToString());
     }
 
     [Fact]
