@@ -12,9 +12,11 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// <param name="sdkExecutableForTests">Optional fully qualified executable used only for SDK version queries in
 /// deterministic process-lifetime tests. Production callers omit it to retain normal <c>dotnet</c> resolution.
 /// It does not replace the coverage engine's process runner or add a user-facing executable override.</param>
+/// <param name="sdkTimeProvider">Clock for the 30-second SDK probe deadline only. Defaults to system time.
+/// Tests may advance this clock once the real query process signals readiness.</param>
 /// <exception cref="ArgumentException">The supplied test executable path is not fully qualified.</exception>
 internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer coverageProducer,
-    string? sdkExecutableForTests = null)
+    string? sdkExecutableForTests = null, TimeProvider? sdkTimeProvider = null)
 {
     private const string CoverageImplementationIdentity = "appsurface-coverage-evidence-adapter-v1";
     private const string ConsumerHostRequired = "reuse.consumer_host_required";
@@ -158,7 +160,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
         var fullSolutionPath = ResolveCoverageSolutionPath(plan, solutionPath, invocationDirectory);
         var hasSolutionIdentity = IsSolutionIdentitySafe(repositoryRoot, fullSolutionPath);
         var initialSdkVersion = hasSolutionIdentity && plan.Profile.Producers.Any(RequiresCoverageIdentity)
-            ? await ReadDotnetSdkVersionAsync(fullSolutionPath, cancellationToken, _sdkExecutable).ConfigureAwait(false)
+            ? await ReadDotnetSdkVersionAsync(fullSolutionPath, cancellationToken).ConfigureAwait(false)
             : null;
         var adapters = new Dictionary<string, CoverageProducerAdapter>(StringComparer.Ordinal);
         var registrations = new Dictionary<string, EvidenceReuseProducerRegistration>(StringComparer.Ordinal);
@@ -174,7 +176,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
             }
             var sdkVersion = RequiresCoverageIdentity(producer) ? initialSdkVersion : null;
             var adapter = new CoverageProducerAdapter(producer.Id, coverageProducer, fullSolutionPath, runOutput,
-                sdkVersion, _sdkExecutable, repositoryRoot);
+                sdkVersion, ReadDotnetSdkVersionAsync, repositoryRoot);
             var isCoverageProducer = producer.IsCoverageProducer();
             var implementationIdentity = isCoverageProducer
                 ? CoverageImplementationIdentity
@@ -341,17 +343,16 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
             Path.Combine([outputDirectory, .. EvidenceReuseOutput.GetCustodyComponents(producerId, useInvocationArtifactRoot)]));
     }
 
-    private static async Task<string> ReadDotnetSdkVersionAsync(string? solutionPath, CancellationToken cancellationToken,
-        string sdkExecutable)
+    private async Task<string> ReadDotnetSdkVersionAsync(string? solutionPath, CancellationToken cancellationToken)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), sdkTimeProvider ?? TimeProvider.System);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         var workingDirectory = string.IsNullOrWhiteSpace(solutionPath)
             ? Directory.GetCurrentDirectory()
             : Path.GetDirectoryName(Path.GetFullPath(solutionPath)) ?? Directory.GetCurrentDirectory();
         using var process = new Process
         {
-            StartInfo = new ProcessStartInfo(sdkExecutable, "--version")
+            StartInfo = new ProcessStartInfo(_sdkExecutable, "--version")
             {
                 WorkingDirectory = workingDirectory,
                 UseShellExecute = false,
@@ -404,7 +405,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
 
     private sealed class CoverageProducerAdapter(
         string id, CoverageEvidenceProducer producer, string? solutionPath, ProducerRunOutput? runOutput,
-        string? initialSdkVersion, string sdkExecutable,
+        string? initialSdkVersion, Func<string?, CancellationToken, Task<string>> querySdkAsync,
         string repositoryRoot) : IEvidenceProducer, IEvidenceProducerKeyMaterial, IEvidenceProducerReceiptEligibility
     {
         private string? _receiptIneligibilityReason;
@@ -457,7 +458,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
                 throw new InvalidOperationException("reuse.solution_required");
             if (initialSdkVersion is null || !IsSolutionIdentitySafe(repositoryRoot, solutionPath))
                 throw new InvalidOperationException("reuse.solution_identity_unavailable");
-            var currentSdkVersion = await ReadDotnetSdkVersionAsync(solutionPath, cancellationToken, sdkExecutable).ConfigureAwait(false);
+            var currentSdkVersion = await querySdkAsync(solutionPath, cancellationToken).ConfigureAwait(false);
             if (string.Equals(initialSdkVersion, "unavailable", StringComparison.Ordinal)
                 || string.Equals(currentSdkVersion, "unavailable", StringComparison.Ordinal))
                 throw new InvalidOperationException("reuse.sdk_unavailable");

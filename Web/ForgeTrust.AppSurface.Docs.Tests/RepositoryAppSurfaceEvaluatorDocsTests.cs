@@ -33,7 +33,7 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
     [Fact]
     public async Task EvaluatorDocs_ShouldBeHarvestedWithMetadata_AndFeaturedFromRootLanding()
     {
-        var docs = await HarvestRepositoryDocsAsync();
+        var docs = await RepositoryMarkdownHarvest.GetDocumentsAsync();
         var rootLanding = SingleDoc(docs, "README.md");
 
         foreach (var path in AuthoredPages)
@@ -72,7 +72,7 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
     [Fact]
     public async Task EvaluatorDocs_ShouldResolveSequenceRelatedPages_AndSearchMetadata()
     {
-        var docs = await HarvestRepositoryDocsAsync();
+        var docs = await RepositoryMarkdownHarvest.GetDocumentsAsync();
         var aggregator = CreateAggregator(docs);
 
         await AssertStartHereLandingAndOrderAsync(aggregator);
@@ -116,7 +116,7 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
     [Fact]
     public async Task CurrentReleaseNote_ShouldBeHarvestedWithTrustMetadata_AndIndexedAsRelease()
     {
-        var docs = await HarvestRepositoryDocsAsync();
+        var docs = await RepositoryMarkdownHarvest.GetDocumentsAsync();
         var releaseNote = SingleDoc(docs, "releases/v0.1.0.md");
 
         Assert.Equal("Release 0.1.0", releaseNote.Metadata?.Title);
@@ -152,7 +152,7 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
     [Fact]
     public async Task CoordinatedCurrentPointer_ShouldBeHarvestedAsATreeLocalReleasePage()
     {
-        var docs = await HarvestRepositoryDocsAsync();
+        var docs = await RepositoryMarkdownHarvest.GetDocumentsAsync();
         var pointer = SingleDoc(docs, "releases/current.md");
 
         Assert.Equal("Current coordinated release", pointer.Metadata?.Title);
@@ -178,14 +178,6 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
             searchIndex.Documents,
             document => string.Equals(document.SourcePath, "releases/current.md", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("/docs/releases/current", searchDocument.Path);
-    }
-
-    private static async Task<IReadOnlyList<DocNode>> HarvestRepositoryDocsAsync()
-    {
-        var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var harvester = new MarkdownHarvester(A.Fake<ILogger<MarkdownHarvester>>());
-
-        return (await harvester.HarvestAsync(repoRoot)).ToList();
     }
 
     private static DocAggregator CreateAggregator(IReadOnlyList<DocNode> docs)

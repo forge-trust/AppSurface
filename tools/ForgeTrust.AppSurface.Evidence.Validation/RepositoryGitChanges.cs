@@ -50,16 +50,22 @@ internal sealed class RepositoryGitChanges
         if (indexEntries.Any(entry => entry.Length > 0 && (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')))
             throw new InvalidOperationException("Local evidence cannot bind tracked source with assume-unchanged or skip-worktree flags. Clear those flags explicitly before collecting evidence.");
         var head = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
-        var baseSha = await ResolveCommitAsync(root, baseRevision, ct);
-        var merge = await GitText(root, ct, "merge-base", baseSha, head);
+        // Source rechecks use a pinned comparison commit. An exact match has already been resolved
+        // by the HEAD probe above. Always resolve symbolic revisions afresh so a moved ref is visible.
+        var baseSha = baseRevision == head ? head : await ResolveCommitAsync(root, baseRevision, ct);
+        var merge = baseSha == head ? head : await GitText(root, ct, "merge-base", baseSha, head);
         var paths = new List<NormalizedDiffPath>();
-        paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", merge, head, "--")));
+        if (merge != head)
+        {
+            paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z",
+                "--find-renames", "--find-copies", "--find-copies-harder", merge, head, "--")));
+        }
         paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", "--cached", head, "--")));
         paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", "--")));
         var untracked = await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z");
         foreach (var path in ParsePathList(untracked)) paths.Add(new NormalizedDiffPath(path, "added"));
         var normalized = Canonicalize(paths);
-        var digest = await ComputeLocalDigest(root, head, merge, normalized, ct);
+        var digest = await ComputeLocalDigest(root, head, merge, normalized, untracked, ct);
         return new(head, merge, normalized, digest) { ComparisonCommit = baseSha };
     }
 
@@ -547,7 +553,8 @@ internal sealed class RepositoryGitChanges
         return ParsePathList(await GitBytes(root, ct, "ls-tree", "-r", "--name-only", "-z", head)).Select(path => new NormalizedDiffPath(path, "added")).ToArray();
     }
 
-    private static async Task<string> ComputeLocalDigest(string root, string head, string @base, IReadOnlyList<NormalizedDiffPath> paths, CancellationToken ct)
+    private static async Task<string> ComputeLocalDigest(string root, string head, string @base,
+        IReadOnlyList<NormalizedDiffPath> paths, byte[] untracked, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Add(hash, head);
@@ -556,7 +563,9 @@ internal sealed class RepositoryGitChanges
         // state changes remain visible even when the checked-out file content is identical.
         Add(hash, EvidenceDigest.Sha256(await GitBytes(root, ct, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--cached", head, "--")));
         Add(hash, EvidenceDigest.Sha256(await GitBytes(root, ct, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--")));
-        Add(hash, EvidenceDigest.Sha256(await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z")));
+        // Bind exactly the NUL-delimited inventory used to select the paths in this observation.
+        // A later source check reads its own inventory and file contents from scratch.
+        Add(hash, EvidenceDigest.Sha256(untracked));
         foreach (var p in paths)
         {
             Add(hash, p.Kind);

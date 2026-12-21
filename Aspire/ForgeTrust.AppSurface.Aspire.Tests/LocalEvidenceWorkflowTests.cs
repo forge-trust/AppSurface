@@ -2057,8 +2057,6 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         Directory.CreateDirectory(Path.GetDirectoryName(policy)!);
         File.Copy(TestPathUtils.PathUnder(_repo, ".github", "evidence.policy.json"), policy);
         await GitAsync(root, "init", "-q");
-        await GitAsync(root, "config", "user.email", "evidence-tests@example.invalid");
-        await GitAsync(root, "config", "user.name", "Evidence Tests");
         await GitAsync(root, "add", ".");
         await GitAsync(root, "commit", "-qm", "baseline");
         var head = await GitAsync(root, "rev-parse", "HEAD");
@@ -2148,6 +2146,13 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
     private static async Task<string> GitAsync(string workingDirectory, params string[] arguments)
     {
         using var process = new Process { StartInfo = new ProcessStartInfo("git") { WorkingDirectory = workingDirectory, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false } };
+        if (arguments is ["commit", ..])
+        {
+            process.StartInfo.ArgumentList.Add("-c");
+            process.StartInfo.ArgumentList.Add("user.email=evidence-tests@example.invalid");
+            process.StartInfo.ArgumentList.Add("-c");
+            process.StartInfo.ArgumentList.Add("user.name=Evidence Tests");
+        }
         foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
         process.Start();
         var stdout = process.StandardOutput.ReadToEndAsync();

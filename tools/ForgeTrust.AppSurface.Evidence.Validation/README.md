@@ -265,6 +265,11 @@ merge conflicts first. Nothing needs to be committed to select evidence. The col
 once without fetching; fetch explicitly when an updated remote comparison is needed. Missing base history
 fails with no claim. An empty local inventory exits successfully without creating an evidence manifest;
 this is distinct from a reviewed documentation change selecting `NoEvidenceRequired`.
+Each local source observation uses the same NUL-delimited untracked inventory for path selection and
+digest calculation. An exact comparison commit equal to HEAD needs no second lookup or merge-base
+query. When the merge base is HEAD, the committed diff is empty. Named comparisons still resolve
+on each collection. Staged, unstaged and untracked changes are checked afresh even on the same commit.
+
 The initial policy digest and the policy used for planning come from the same byte snapshot. The
 snapshot applies the 20 MiB input limit while reading. Local execution hashes the current policy as
 a stream when it checks for drift against the initial digest.

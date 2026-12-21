@@ -9,7 +9,8 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
-public sealed class CoverageFanInWorkflowTests
+public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultInputs inputs)
+    : IClassFixture<CoverageFanInWorkflowTests.FaultInputs>
 {
     [Theory]
     [InlineData(false)]
@@ -411,10 +412,8 @@ public sealed class CoverageFanInWorkflowTests
     [InlineData("operationId")]
     public async Task PublicComposeRejectsCaptureWithInvalidLocalGenerationBinding(string field)
     {
-        using var fixture = await Fixture.Create();
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
-        var markerPath = Path.Join(fixture.Captured, CoverageFanInIO.CompletionName);
+        using var fixture = await inputs.CreateAsync(Through.Capture);
+        var markerPath = TestPathUtils.PathUnder(fixture.Captured, CoverageFanInIO.CompletionName);
         MutateGenerationMarker(markerPath, field);
         var captureAfterMutation = Snapshot(fixture.Captured);
 
@@ -437,12 +436,8 @@ public sealed class CoverageFanInWorkflowTests
     [InlineData("operationId")]
     public async Task PublicAcceptRejectsCompositionWithInvalidGenerationBinding(string field)
     {
-        using var fixture = await Fixture.Create();
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.ComposeAsync(fixture.Compose())).Outcome);
-        var markerPath = Path.Join(fixture.Composed, CoverageFanInIO.CompletionName);
+        using var fixture = await inputs.CreateAsync(Through.Composition);
+        var markerPath = TestPathUtils.PathUnder(fixture.Composed, CoverageFanInIO.CompletionName);
         MutateGenerationMarker(markerPath, field);
         var compositionAfterMutation = Snapshot(fixture.Composed);
 
@@ -714,15 +709,8 @@ public sealed class CoverageFanInWorkflowTests
     [InlineData("operationId")]
     public async Task PublicVerifyRejectsEachInvalidCompletionBindingWithoutChangingCustody(string field)
     {
-        using var fixture = await Fixture.Create();
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.ComposeAsync(fixture.Compose())).Outcome);
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.AcceptAsync(fixture.Accept())).Outcome);
-
-        var markerPath = Path.Join(fixture.Accepted, "generation.json");
+        using var fixture = await inputs.CreateAsync(Through.Acceptance);
+        var markerPath = TestPathUtils.PathUnder(fixture.Accepted, CoverageFanInIO.CompletionName);
         MutateGenerationMarker(markerPath, field);
         var afterMutation = Snapshot(fixture.Accepted);
 
@@ -802,9 +790,7 @@ public sealed class CoverageFanInWorkflowTests
     [InlineData("inputs.0.producerId", "\"other\"")]
     public async Task AcceptanceRejectsSelfConsistentlyPublishedCompositionFaults(string field, string value)
     {
-        using var fixture = await Fixture.Create();
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.ComposeAsync(fixture.Compose())).Outcome);
+        using var fixture = await inputs.CreateAsync(Through.Composition);
         // A producer can publish internally consistent hashes and custody for false semantic facts.
         // Acceptance must independently bind those facts to the original captures.
         await RepublishFault(fixture, fixture.Composed, "composition", "verification.json", field, value);
@@ -829,11 +815,7 @@ public sealed class CoverageFanInWorkflowTests
     [InlineData("diffSha256", "\"other\"")]
     public async Task VerificationRejectsSelfConsistentlyPublishedAcceptanceFaults(string field, string value)
     {
-        using var fixture = await Fixture.Create();
-        await fixture.SelectPatch();
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.ComposeAsync(fixture.Compose())).Outcome);
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.AcceptAsync(fixture.Accept())).Outcome);
+        using var fixture = await inputs.CreateAsync(Through.PatchAcceptance);
         await RepublishFault(fixture, fixture.Accepted, "acceptance", "acceptance.json", field, value);
         var before = Snapshot(fixture.Accepted);
         AssertVerifyRejected(await CoverageFanIn.VerifyAsync(fixture.Verify()));
@@ -843,9 +825,7 @@ public sealed class CoverageFanInWorkflowTests
     private static async Task RepublishFault(Fixture fixture, string directory, string stage, string artifact,
         string field, string value)
     {
-        var files = Directory.EnumerateFiles(directory).Where(path => !Path.GetFileName(path).StartsWith('.')
-            && Path.GetFileName(path) != CoverageFanInIO.CompletionName)
-            .ToDictionary(path => Path.GetFileName(path), File.ReadAllBytes, StringComparer.Ordinal);
+        var files = Payload(directory);
         var node = JsonNode.Parse(files[artifact])!;
         var path = field.Split('.');
         var parent = node;
@@ -853,12 +833,23 @@ public sealed class CoverageFanInWorkflowTests
         if (parent is JsonArray) parent[int.Parse(path[^1])] = JsonNode.Parse(value);
         else parent[path[^1]] = JsonNode.Parse(value);
         files[artifact] = JsonSerializer.SerializeToUtf8Bytes(node);
+        await PublishAsync(fixture, directory, stage, files, replace: true);
+    }
+
+    private static Dictionary<string, byte[]> Payload(string directory) =>
+        Directory.EnumerateFiles(directory).Where(path => !Path.GetFileName(path).StartsWith('.')
+            && Path.GetFileName(path) != CoverageFanInIO.CompletionName)
+            .ToDictionary(path => Path.GetFileName(path), File.ReadAllBytes, StringComparer.Ordinal);
+
+    private static async Task PublishAsync(Fixture fixture, string directory, string stage,
+        Dictionary<string, byte[]> files, bool replace)
+    {
         var limits = CoveragePolicyEncoding.Freeze(fixture.Policy).Limits!;
         var bounds = new CoverageFanInBounds(limits.XmlBytes, limits.JsonBytes, limits.TotalBytes, limits.Depth,
             limits.LineRecordsPerReport, limits.XmlElementsPerReport, limits.AttributesPerElement,
             limits.TokenCharacters, limits.BranchRecordsPerReport, limits.TotalRecords);
         await CoverageFanInPublication.PublishAsync(directory, fixture.Repository, stage,
-            Guid.NewGuid().ToString("N"), CoveragePolicyEncoding.Digest(fixture.Policy), files, true, bounds, CancellationToken.None);
+            Guid.NewGuid().ToString("N"), CoveragePolicyEncoding.Digest(fixture.Policy), files, replace, bounds, CancellationToken.None);
     }
 
     [Theory]
@@ -1017,36 +1008,135 @@ public sealed class CoverageFanInWorkflowTests
         .OrderBy(item => item.Path, StringComparer.Ordinal)
         .Select(item => item.Path + ":" + item.Hash).ToArray();
 
-    private sealed class Fixture : IDisposable
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RepublishedFaultInputsVerifyBeforeMutation(bool patch)
     {
+        using var fixture = await inputs.CreateAsync(patch ? Through.PatchAcceptance : Through.Acceptance);
+        var result = await CoverageFanIn.VerifyAsync(fixture.Verify());
+        Assert.Equal(CoverageOperationOutcome.Succeeded, result.Outcome);
+        Assert.True(result.Verified);
+    }
+
+    /// <summary>Last valid stage needed by one corruption case.</summary>
+    internal enum Through { Capture, Composition, Acceptance, PatchAcceptance }
+
+    /// <summary>
+    /// Runs a healthy public pipeline once for each gate mode the class needs. Only fault-injection
+    /// cases use it. The xUnit collection serializes changes to the process artifact home.
+    /// </summary>
+    public sealed class FaultInputs : IDisposable
+    {
+        private readonly Dictionary<bool, Fixture> _baselines = new();
+
+        /// <summary>
+        /// Publishes the original payloads in a fresh store. Every case owns its directories, file
+        /// identities, generation markers and registrations. The Git source stays read-only.
+        /// </summary>
+        internal async Task<Fixture> CreateAsync(Through stage)
+        {
+            var patch = stage == Through.PatchAcceptance;
+            if (!_baselines.TryGetValue(patch, out var baseline))
+            {
+                baseline = await CreateBaselineAsync(patch);
+                _baselines.Add(patch, baseline);
+            }
+
+            var row = new Fixture(baseline);
+            try
+            {
+                await PublishAsync(row, row.Captured, "capture", Payload(baseline.Captured), replace: false);
+                if (stage >= Through.Composition)
+                    await PublishAsync(row, row.Composed, "composition", Payload(baseline.Composed), replace: false);
+                if (stage >= Through.Acceptance)
+                    await PublishAsync(row, row.Accepted, "acceptance", Payload(baseline.Accepted), replace: false);
+                return row;
+            }
+            catch
+            {
+                row.Dispose();
+                throw;
+            }
+        }
+
+        private static async Task<Fixture> CreateBaselineAsync(bool patch)
+        {
+            var baseline = await Fixture.Create();
+            try
+            {
+                if (patch) await baseline.SelectPatch();
+                Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(baseline.Capture())).Outcome);
+                Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.ComposeAsync(baseline.Compose())).Outcome);
+                Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.AcceptAsync(baseline.Accept())).Outcome);
+                return baseline;
+            }
+            catch
+            {
+                baseline.Temp.Dispose();
+                throw;
+            }
+            finally
+            {
+                baseline.RestoreHome();
+            }
+        }
+
+        /// <inheritdoc />
+        public void Dispose()
+        {
+            foreach (var baseline in _baselines.Values) baseline.Temp.Dispose();
+        }
+    }
+
+    /// <summary>Owns one case's artifact store and a fresh or explicitly read-only repository.</summary>
+    internal sealed class Fixture : IDisposable
+    {
+        internal Fixture(Fixture? baseline = null)
+        {
+            Repository = baseline?.Repository ?? TestPathUtils.PathUnder(Temp.Path, "repo");
+            if (baseline is not null) Policy = baseline.Policy;
+            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", StoreHome);
+        }
+
         internal TestDirectory Temp { get; } = TestDirectory.Create();
         private readonly string? _priorHome = Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME");
-        internal string Repository => Path.Join(Temp.Path, "repo");
-        internal string Report => Path.Join(Temp.Path, "producer", "coverage.xml");
-        internal string Timings => Path.Join(Temp.Path, "producer", "timings.json");
-        internal string Captured => Path.Join(Temp.Path, "captured");
-        internal string Composed => Path.Join(Temp.Path, "composed");
-        internal string Accepted => Path.Join(Temp.Path, "accepted");
-        internal string StoreHome => Path.Join(Temp.Path, "store");
+        internal string Repository { get; }
+        internal string Report => TestPathUtils.PathUnder(Temp.Path, "producer", "coverage.xml");
+        internal string Timings => TestPathUtils.PathUnder(Temp.Path, "producer", "timings.json");
+        internal string Captured => TestPathUtils.PathUnder(Temp.Path, "captured");
+        internal string Composed => TestPathUtils.PathUnder(Temp.Path, "composed");
+        internal string Accepted => TestPathUtils.PathUnder(Temp.Path, "accepted");
+        internal string StoreHome => TestPathUtils.PathUnder(Temp.Path, "store");
         internal static string CurrentPlatform => OperatingSystem.IsMacOS() ? "Darwin"
             : OperatingSystem.IsWindows() ? "Windows" : "Linux";
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
         internal static async Task<Fixture> Create()
         {
-            var f = new Fixture();
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", Path.Join(f.Temp.Path, "store"));
-            f.Temp.WriteFile("repo/checks/Verification.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
-            await Command(f.Repository, "git", "init");
-            await Command(f.Repository, "git", "config", "user.email", "test@example.invalid");
-            await Command(f.Repository, "git", "config", "user.name", "AppSurface tests");
-            await Command(f.Repository, "git", "add", ".");
-            await Command(f.Repository, "git", "commit", "-m", "fixture");
-            f.Policy = new(new(await Command(f.Repository, "git", "rev-parse", "HEAD"),
-                    await Command(f.Repository, "git", "rev-parse", "HEAD^{tree}"), await Command(f.Repository, "dotnet", "--version"), "Release"),
+            var fixture = new Fixture();
+            try
+            {
+                await fixture.InitializeAsync();
+                return fixture;
+            }
+            catch
+            {
+                fixture.Dispose();
+                throw;
+            }
+        }
+
+        private async Task InitializeAsync()
+        {
+            Temp.WriteFile("repo/checks/Verification.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+            await Command(Repository, "git", "init");
+            await Command(Repository, "git", "add", ".");
+            await CommitAsync("fixture");
+            Policy = new(new(await Command(Repository, "git", "rev-parse", "HEAD"),
+                    await Command(Repository, "git", "rev-parse", "HEAD^{tree}"), await Command(Repository, "dotnet", "--version"), "Release"),
                 new("local", "workflow-tests", Guid.NewGuid().ToString("N"), 1), ["checks/Verification.csproj"], [], new(CoverageGateMode.AggregateOnly));
-            f.Temp.WriteFile("producer/coverage.xml", """<coverage lines-covered="1" lines-valid="1" branches-covered="2" branches-valid="2" line-rate="1" branch-rate="1"><packages><package name="Example"><classes><class name="Example" filename="src/Example.cs"><lines><line number="1" hits="1" branch="true" condition-coverage="100% (2/2)"/></lines></class></classes></package></packages></coverage>""");
-            f.Temp.WriteFile("producer/timings.json", """{"configuration":"Release","coverageDriver":"collector","merge":{"exitCode":0},"artifacts":{"coverageFiles":1},"projects":[{"project":"checks/Verification.csproj","exitCode":0,"executionStatus":"completed","coverageArtifactStatus":"produced"}]}""");
-            return f;
+            Temp.WriteFile("producer/coverage.xml", """<coverage lines-covered="1" lines-valid="1" branches-covered="2" branches-valid="2" line-rate="1" branch-rate="1"><packages><package name="Example"><classes><class name="Example" filename="src/Example.cs"><lines><line number="1" hits="1" branch="true" condition-coverage="100% (2/2)"/></lines></class></classes></package></packages></coverage>""");
+            Temp.WriteFile("producer/timings.json", """{"configuration":"Release","coverageDriver":"collector","merge":{"exitCode":0},"artifacts":{"coverageFiles":1},"projects":[{"project":"checks/Verification.csproj","exitCode":0,"executionStatus":"completed","coverageArtifactStatus":"produced"}]}""");
         }
         internal CoverageCaptureRequest Capture() => new(Policy, Repository, Captured, "primary", Report, Timings);
         internal void SetSupplements(IReadOnlyList<CoverageSupplement> supplements) =>
@@ -1085,7 +1175,7 @@ public sealed class CoverageFanInWorkflowTests
         {
             Temp.WriteFile("repo/src/Example.cs", source);
             await Command(Repository, "git", "add", ".");
-            await Command(Repository, "git", "commit", "-m", "measurable source");
+            await CommitAsync("measurable source");
             Policy = Policy with
             {
                 Source = Policy.Source with
@@ -1093,6 +1183,10 @@ public sealed class CoverageFanInWorkflowTests
                 Gate = new(CoverageGateMode.AggregateAndPatch, DiffBase: "HEAD^")
             };
         }
+        private Task<string> CommitAsync(string message) =>
+            Command(Repository, "git", "-c", "user.name=AppSurface tests", "-c", "user.email=test@example.invalid",
+                "commit", "-m", message);
+
         private static async Task<string> Command(string root, string executable, params string[] args)
         {
             using var process = new Process
@@ -1112,6 +1206,12 @@ public sealed class CoverageFanInWorkflowTests
             Assert.True(process.ExitCode == 0, await error);
             return (await output).Trim();
         }
-        public void Dispose() { Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _priorHome); Temp.Dispose(); }
+        internal void RestoreHome() => Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _priorHome);
+
+        public void Dispose()
+        {
+            RestoreHome();
+            Temp.Dispose();
+        }
     }
 }

@@ -81,6 +81,35 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task LocalSourceRechecks_BindOneUntrackedInventoryAndResolveMovingComparisonRefs()
+    {
+        Initialize();
+        Write("tracked.txt", "baseline");
+        var head = CommitAll("base");
+        Git("branch", "comparison");
+        Write("new.txt", "untracked");
+        var pinned = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var named = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None);
+        Assert.Equal(head, named.ComparisonCommit);
+        Assert.Equal(head, pinned.BaseCommit);
+        Assert.Equal(pinned.SourceDigest, named.SourceDigest);
+        Assert.Equal("new.txt", Assert.Single(pinned.Paths).Path);
+
+        Write("other.txt", "untracked");
+        var added = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.NotEqual(pinned.SourceDigest, added.SourceDigest);
+        Assert.Equal(["new.txt", "other.txt"], added.Paths.Select(path => path.Path));
+
+        Git("checkout", "-q", "comparison");
+        var ahead = CommitAll("next");
+        Git("checkout", "-q", "--detach", head);
+        var moved = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None);
+        Assert.Equal(ahead, moved.ComparisonCommit);
+        Assert.Equal(head, moved.BaseCommit);
+        Assert.Empty(moved.Paths);
+    }
+
+    [Fact]
     public async Task ListIgnoredPathsAsync_KeepsReportedDirectoriesThatMatchIgnoreRules()
     {
         Initialize();

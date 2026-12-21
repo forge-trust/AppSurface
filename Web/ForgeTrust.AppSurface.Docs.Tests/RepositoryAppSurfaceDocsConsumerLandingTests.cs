@@ -1,7 +1,3 @@
-using FakeItEasy;
-using ForgeTrust.AppSurface.Docs.Services;
-using Microsoft.Extensions.Logging;
-
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
 public sealed class RepositoryAppSurfaceDocsConsumerLandingTests
@@ -11,10 +7,7 @@ public sealed class RepositoryAppSurfaceDocsConsumerLandingTests
     [Fact]
     public async Task ConsumerLanding_ShouldBeHarvestedAndFeaturedFromRootLanding()
     {
-        var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var harvester = new MarkdownHarvester(A.Fake<ILogger<MarkdownHarvester>>());
-
-        var docs = (await harvester.HarvestAsync(repoRoot)).ToList();
+        var docs = await RepositoryMarkdownHarvest.GetDocumentsAsync();
 
         var rootLanding = Assert.Single(docs, doc => string.Equals(doc.Path, "README.md", StringComparison.OrdinalIgnoreCase));
         var consumerLanding = Assert.Single(
