@@ -7,6 +7,15 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 public sealed class SolutionCoverageProducerCollectionTests
 {
     [Fact]
+    public void ObservationMergeStillHasTimeAfterSeventyFiveMinutesOfCollection()
+    {
+        // A full solution run passed all projects but reached the merge after the old 70-minute cutoff.
+        var remaining = SolutionCoverageProducer.ObservationMergeTimeout(TimeSpan.FromMinutes(75));
+
+        Assert.Equal(TimeSpan.FromMinutes(10), remaining);
+    }
+
+    [Fact]
     public void ObservationMergeSharesTheOriginalCollectionBudget()
     {
         var limit = SolutionCoverageProducer.CollectionCommandTimeout;
