@@ -118,13 +118,7 @@ public sealed partial class EvidenceHostBootstrapTests
     [Fact]
     public async Task RunAsync_ShouldEmitObservationOnlyWhenRequested()
     {
-        await using var host = EvidenceHostBootstrap.Create(
-            CreatePlan(),
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
+        await using var host = EvidenceHostBootstrap.Create(CreatePlan(), RegisterPassingCoverage);
 
         var manifest = await host.RunAsync(observationOnly: true);
 
@@ -156,8 +150,7 @@ public sealed partial class EvidenceHostBootstrapTests
             CreatePlan(scope: EvidenceProfileScope.Release),
             registration =>
             {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
+                RegisterPassingCoverage(registration);
                 registration.SetEnvelopeVerifier(new StaticEnvelopeVerifier(accepted: true));
             });
 
@@ -167,39 +160,38 @@ public sealed partial class EvidenceHostBootstrapTests
         Assert.Equal(EvidenceEnvelopeStatus.ValidatedNotAttested, manifest.EnvelopeStatus);
     }
 
-    [Fact]
-    public async Task RunAsync_ShouldReturnNoClaimWhenReleaseEnvelopeIsMissing()
+    [Theory]
+    [InlineData(EvidenceProfileScope.Release, false)]
+    [InlineData(EvidenceProfileScope.Release, true)]
+    [InlineData(EvidenceProfileScope.Targeted, false)]
+    [InlineData(EvidenceProfileScope.Targeted, true)]
+    public async Task RunAsync_ShouldStopBeforeReadinessWhenRequiredEnvelopeIsMissingOrRejected(
+        EvidenceProfileScope scope, bool registerRejectingVerifier)
     {
+        var resource = new ReadyResource("postgres");
+        var producer = new PassingProducer("coverage", "coverage/assertion@1");
         await using var host = EvidenceHostBootstrap.Create(
-            CreatePlan(scope: EvidenceProfileScope.Release),
+            CreatePlan(scope: scope),
             registration =>
             {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
+                registration.AddResource(resource);
+                registration.AddProducer(producer);
+                if (registerRejectingVerifier)
+                {
+                    registration.SetEnvelopeVerifier(new StaticEnvelopeVerifier(accepted: false, attested: true));
+                }
+            },
+            new EvidenceHostOptions(RequireTrustedEnvelope: scope == EvidenceProfileScope.Targeted));
 
         var manifest = await host.RunAsync();
 
+        Assert.Equal(0, resource.WaitCount);
+        Assert.Equal(0, producer.RunCount);
+        Assert.Empty(manifest.ResourceResults);
         Assert.Equal(EvidenceClaimKind.None, manifest.ClaimKind);
-        Assert.Equal(EvidenceEnvelopeStatus.Unavailable, manifest.EnvelopeStatus);
-    }
-
-    [Fact]
-    public async Task RunAsync_ShouldReturnNoClaimWhenTheRegisteredReleaseEnvelopeRejectsThePlan()
-    {
-        await using var host = EvidenceHostBootstrap.Create(
-            CreatePlan(scope: EvidenceProfileScope.Release),
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-                registration.SetEnvelopeVerifier(new StaticEnvelopeVerifier(accepted: false));
-            });
-
-        var manifest = await host.RunAsync();
-
-        Assert.Equal(EvidenceClaimKind.None, manifest.ClaimKind);
-        Assert.Equal(EvidenceEnvelopeStatus.Invalid, manifest.EnvelopeStatus);
+        Assert.Equal(EvidenceClaimEligibility.None, manifest.Eligibility);
+        Assert.Equal(registerRejectingVerifier ? EvidenceEnvelopeStatus.Invalid : EvidenceEnvelopeStatus.Unavailable,
+            manifest.EnvelopeStatus);
         Assert.Equal(EvidenceProducerOutcome.Invalid, Assert.Single(manifest.ProducerResults).Outcome);
     }
 
@@ -257,32 +249,24 @@ public sealed partial class EvidenceHostBootstrapTests
     }
 
     [Fact]
-    public async Task RunAsync_ShouldRequireResourcesEnvelopesAndSingleExecutionExplicitly()
+    public async Task RunAsync_ShouldRejectMissingResourceRegistration()
     {
-        await using var missingResource = EvidenceHostBootstrap.Create(CreatePlan(), _ => { });
-        var resourceException = await Assert.ThrowsAsync<EvidenceHostException>(() => missingResource.RunAsync());
-        Assert.Contains("ASEVD302", resourceException.Message, StringComparison.Ordinal);
-
-        await using var envelopeRequired = EvidenceHostBootstrap.Create(
+        await using var host = EvidenceHostBootstrap.Create(
             CreatePlan(),
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            },
-            new EvidenceHostOptions(RequireTrustedEnvelope: true));
-        var envelopeManifest = await envelopeRequired.RunAsync();
-        Assert.Equal(EvidenceEnvelopeStatus.Unavailable, envelopeManifest.EnvelopeStatus);
+            registration => registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1")));
 
-        await using var singleUse = EvidenceHostBootstrap.Create(
-            CreatePlan(),
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
-        await singleUse.RunAsync();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => singleUse.RunAsync());
+        var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => host.RunAsync());
+
+        Assert.Equal("ASEVD302", failure.Code);
+    }
+
+    [Fact]
+    public async Task RunAsync_ShouldRejectSecondExecution()
+    {
+        await using var host = EvidenceHostBootstrap.Create(CreatePlan(), RegisterPassingCoverage);
+        await host.RunAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => host.RunAsync());
     }
 
     [Fact]
@@ -323,19 +307,13 @@ public sealed partial class EvidenceHostBootstrapTests
     }
 
     [Fact]
-    public async Task RunAsync_ShouldProtectResourceOrderingAndRequiredArtifactIntegrity()
+    public async Task RunAsync_ShouldRejectCyclicResourceDependencies()
     {
-        var cyclicPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Resources =
-                [
-                    new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["redis"]),
-                    new EvidenceResourceDeclaration("redis", "aspire_health", 30, ["postgres"]),
-                ],
-            },
-        };
+        var cyclicPlan = CreatePlanWithResources(
+        [
+            new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["redis"]),
+            new EvidenceResourceDeclaration("redis", "aspire_health", 30, ["postgres"]),
+        ]);
         await using var cyclic = EvidenceHostBootstrap.Create(
             cyclicPlan,
             registration =>
@@ -346,34 +324,17 @@ public sealed partial class EvidenceHostBootstrapTests
             });
         var cycleException = await Assert.ThrowsAsync<EvidenceHostException>(() => cyclic.RunAsync());
         Assert.Contains("ASEVD304", cycleException.Message, StringComparison.Ordinal);
+    }
 
-        var artifactPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Producers =
-                [
-                    new EvidenceProducerDeclaration(
-                        "coverage",
-                        "coverage",
-                        "1.0.0",
-                        ["postgres"],
-                        ["coverage/assertion@1"],
-                        [new EvidenceArtifactSlot("report", "coverage", "text/plain", Required: true, MaximumBytes: 16)],
-                        30),
-                ],
-            },
-        };
-        await using var requiredArtifact = EvidenceHostBootstrap.Create(
-            artifactPlan,
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
-        var requiredArtifactManifest = await requiredArtifact.RunAsync();
-        Assert.Equal(EvidenceProducerOutcome.Passed, Assert.Single(requiredArtifactManifest.ProducerResults).Outcome);
-        Assert.Equal(EvidenceExecutionVerdict.Invalid, requiredArtifactManifest.ExecutionVerdict);
+    [Fact]
+    public async Task RunAsync_ShouldInvalidateExecutionWhenPassingProducerOmitsRequiredReport()
+    {
+        await using var host = EvidenceHostBootstrap.Create(CreatePlanWithRequiredReport(), RegisterPassingCoverage);
+
+        var manifest = await host.RunAsync();
+
+        Assert.Equal(EvidenceProducerOutcome.Passed, Assert.Single(manifest.ProducerResults).Outcome);
+        Assert.Equal(EvidenceExecutionVerdict.Invalid, manifest.ExecutionVerdict);
     }
 
     [Fact]
@@ -381,27 +342,10 @@ public sealed partial class EvidenceHostBootstrapTests
     {
         var artifactDirectory = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-evidence-{Guid.NewGuid():N}");
         Directory.CreateDirectory(artifactDirectory);
-        var artifactPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Producers =
-                [
-                    new EvidenceProducerDeclaration(
-                        "coverage",
-                        "coverage",
-                        "1.0.0",
-                        ["postgres"],
-                        ["coverage/assertion@1"],
-                        [new EvidenceArtifactSlot("report", "coverage", "text/plain", Required: true, MaximumBytes: 16)],
-                        30),
-                ],
-            },
-        };
         try
         {
             await using var host = EvidenceHostBootstrap.Create(
-                artifactPlan,
+                CreatePlanWithRequiredReport(),
                 registration =>
                 {
                     registration.AddResource(new ReadyResource("postgres"));
@@ -422,31 +366,25 @@ public sealed partial class EvidenceHostBootstrapTests
     }
 
     [Fact]
-    public async Task RunAsync_ShouldProtectLifecycleBoundsSharedDependenciesAndCallerCancelledProducers()
+    public async Task RunAsync_ShouldRejectTooManyResources()
     {
-        var oversizedPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Resources = Enumerable.Range(0, 17).Select(index => new EvidenceResourceDeclaration($"resource-{index}", "aspire_health", 30, [])).ToArray(),
-            },
-        };
+        var oversizedPlan = CreatePlanWithResources(Enumerable.Range(0, 17)
+            .Select(index => new EvidenceResourceDeclaration($"resource-{index}", "aspire_health", 30, []))
+            .ToArray());
         await using var oversized = EvidenceHostBootstrap.Create(oversizedPlan, _ => { });
         var oversizedException = await Assert.ThrowsAsync<EvidenceHostException>(() => oversized.RunAsync());
         Assert.Contains("ASEVD301", oversizedException.Message, StringComparison.Ordinal);
+    }
 
-        var dependencyPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Resources =
-                [
-                    new EvidenceResourceDeclaration("postgres", "aspire_health", 30, []),
-                    new EvidenceResourceDeclaration("cache", "aspire_health", 30, ["postgres"]),
-                    new EvidenceResourceDeclaration("search", "aspire_health", 30, ["postgres"]),
-                ],
-            },
-        };
+    [Fact]
+    public async Task RunAsync_ShouldDisposeSharedResourceDependencyOnce()
+    {
+        var dependencyPlan = CreatePlanWithResources(
+        [
+            new EvidenceResourceDeclaration("postgres", "aspire_health", 30, []),
+            new EvidenceResourceDeclaration("cache", "aspire_health", 30, ["postgres"]),
+            new EvidenceResourceDeclaration("search", "aspire_health", 30, ["postgres"]),
+        ]);
         var postgres = new SyncDisposableReadyResource("postgres");
         await using var dependencyHost = EvidenceHostBootstrap.Create(
             dependencyPlan,
@@ -460,26 +398,23 @@ public sealed partial class EvidenceHostBootstrapTests
         var dependencyManifest = await dependencyHost.RunAsync();
         Assert.Equal(EvidenceClaimKind.TargetedComplete, dependencyManifest.ClaimKind);
         Assert.Equal(1, postgres.DisposeCount);
+    }
 
-        var missingDependencyPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Resources = [new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["missing"])],
-            },
-        };
-        await using var missingDependency = EvidenceHostBootstrap.Create(
-            missingDependencyPlan,
-            registration =>
-            {
-                registration.AddResource(new ReadyResource("postgres"));
-                registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
-            });
+    [Fact]
+    public async Task RunAsync_ShouldRejectUndeclaredResourceDependency()
+    {
+        var missingDependencyPlan = CreatePlanWithResources(
+            [new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["missing"])]);
+        await using var missingDependency = EvidenceHostBootstrap.Create(missingDependencyPlan, RegisterPassingCoverage);
         var missingDependencyException = await Assert.ThrowsAsync<EvidenceHostException>(() => missingDependency.RunAsync());
         Assert.Equal("ASEVD305", missingDependencyException.Code);
         Assert.Equal("ASEVD305: Resource 'postgres' requires undeclared resource 'missing'. Fix: Declare every required resource in the selected profile.",
             missingDependencyException.Message);
+    }
 
+    [Fact]
+    public async Task RunAsync_ShouldReportCallerCancellationDuringProducerExecution()
+    {
         using var cancellation = new CancellationTokenSource();
         var producer = new CallerCancellableProducer("coverage");
         await using var cancelled = EvidenceHostBootstrap.Create(
@@ -616,6 +551,28 @@ public sealed partial class EvidenceHostBootstrapTests
         }
     }
 
+    private static void RegisterPassingCoverage(EvidenceHostRegistration registration)
+    {
+        registration.AddResource(new ReadyResource("postgres"));
+        registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
+    }
+
+    private static EvidencePlan CreatePlanWithResources(IReadOnlyList<EvidenceResourceDeclaration> resources)
+    {
+        var plan = CreatePlan();
+        return plan with { Profile = plan.Profile with { Resources = resources } };
+    }
+
+    private static EvidencePlan CreatePlanWithRequiredReport()
+    {
+        var plan = CreatePlan();
+        var producer = Assert.Single(plan.Profile.Producers) with
+        {
+            ArtifactSlots = [new EvidenceArtifactSlot("report", "coverage", "text/plain", Required: true, MaximumBytes: 16)],
+        };
+        return plan with { Profile = plan.Profile with { Producers = [producer] } };
+    }
+
     private static EvidencePlan CreatePlan(
         int resourceDeadlineSeconds = 30,
         EvidenceProfileScope scope = EvidenceProfileScope.Targeted,
@@ -690,10 +647,10 @@ public sealed partial class EvidenceHostBootstrapTests
         }
     }
 
-    private sealed class StaticEnvelopeVerifier(bool accepted) : IEvidenceExecutionEnvelopeVerifier
+    private sealed class StaticEnvelopeVerifier(bool accepted, bool attested = false) : IEvidenceExecutionEnvelopeVerifier
     {
         public ValueTask<EvidenceEnvelopeResult> VerifyAsync(EvidencePlan plan, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(new EvidenceEnvelopeResult(accepted, Attested: false, accepted ? null : "Envelope rejected."));
+            ValueTask.FromResult(new EvidenceEnvelopeResult(accepted, attested, accepted ? null : "Envelope rejected."));
     }
 
     private sealed class FailingProducer(string id) : IEvidenceProducer
@@ -740,7 +697,8 @@ public sealed partial class EvidenceHostBootstrapTests
         public async ValueTask<EvidenceProducerResult> ProduceAsync(EvidenceProducerContext context, CancellationToken cancellationToken)
         {
             await context.Artifacts!.WriteAsync("report", "coverage/report.txt", "written"u8.ToArray(), cancellationToken);
-            await File.WriteAllTextAsync(Path.Join(artifactDirectory, Id, "coverage", "report.txt"), "changed", cancellationToken);
+            var report = TestPathUtils.PathUnder(artifactDirectory, Id, "coverage", "report.txt");
+            await File.WriteAllTextAsync(report, "changed", cancellationToken);
             return new EvidenceProducerResult(Id, EvidenceProducerOutcome.Passed, ["coverage/assertion@1"]);
         }
     }
