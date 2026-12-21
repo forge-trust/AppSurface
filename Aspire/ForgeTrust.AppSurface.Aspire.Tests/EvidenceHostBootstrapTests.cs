@@ -718,7 +718,8 @@ public sealed partial class EvidenceHostBootstrapTests
         public async ValueTask<EvidenceProducerResult> ProduceAsync(EvidenceProducerContext context, CancellationToken cancellationToken)
         {
             await context.Artifacts!.WriteAsync("report", "coverage/report.txt", "written"u8.ToArray(), cancellationToken);
-            await File.WriteAllTextAsync(Path.Join(artifactDirectory, Id, "coverage", "report.txt"), "changed", cancellationToken);
+            var report = TestPathUtils.PathUnder(artifactDirectory, Id, "coverage", "report.txt");
+            await File.WriteAllTextAsync(report, "changed", cancellationToken);
             return new EvidenceProducerResult(Id, EvidenceProducerOutcome.Passed, ["coverage/assertion@1"]);
         }
     }
