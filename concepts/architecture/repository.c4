@@ -1,0 +1,80 @@
+model {
+  inputs = artifact 'Changed paths and policy' {
+    summary 'Define which rules apply.'
+    link https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json 'AppSurface repository policy'
+  }
+  planner = component 'EvidencePlanner' {
+    summary 'Selects a profile and records its obligations in a plan.'
+    description 'An unmatched path falls back to the conservative profile. An explicit empty profile can require no evidence.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md 'Planning rules'
+  }
+  run = component 'Evidence run' {
+    technology 'appsurface evidence run'
+    summary 'Invokes selected producers and records their assertions.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md 'Producer support'
+  }
+  bundle = artifact 'Manifest and artifacts' {
+    summary 'Record the claim and its files.'
+    description 'A local run that restored a producer result can be useful to a developer while remaining ineligible for a protected gate.'
+    link https://github.com/forge-trust/AppSurface/blob/main/guides/evidence-reuse.md 'Local reuse'
+  }
+  verifier = component 'Verifier' {
+    technology 'appsurface evidence verify'
+    summary 'Checks the plan, manifest and listed files.'
+    description 'Use --for-gate to require an eligible claim. In protected CI bind the artifact to the intended checkout, workflow run and attempt.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence 'Verification options'
+  }
+  inputs -> planner 'Determine the profile'
+  planner -> run 'Selects required work'
+  run -> bundle 'Writes results'
+  planner -> verifier 'Provides expected plan'
+  bundle -> verifier 'Records actual results'
+
+  pages = artifact 'Guides and API source' {
+    summary 'Markdown, metadata and API comments.'
+  }
+  diagrams = artifact 'LikeC4 model' {
+    technology '.c4'
+    summary 'Defines named views and walkthrough steps.'
+    link https://github.com/forge-trust/AppSurface/tree/main/concepts/architecture 'This model'
+  }
+  compiler = component 'LikeC4 build' {
+    technology 'MSBuild and Node.js'
+    summary 'Generates the manifest and bundles the viewer with the model.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md 'Enable a model'
+  }
+  exportTool = application 'Docs export' {
+    technology 'AppSurface CLI and RazorWire'
+    summary 'Crawls the project host and copies the referenced assets.'
+    link https://github.com/forge-trust/AppSurface/blob/main/scripts/export-appsurface-docs.sh 'Repository export command'
+  }
+  site = store 'Static site' {
+    technology 'HTML and assets'
+    summary 'Serves the guide and its interactive views from files.'
+  }
+  diagrams -> compiler 'Defines views'
+  compiler -> docs 'Provides viewer and manifest'
+  pages -> docs 'Supply guide text and APIs'
+  docs -> exportTool 'Serves pages and assets'
+  exportTool -> site 'Writes the static tree'
+}
+
+views {
+  view verification {
+    title 'How does a change become a verifiable claim?'
+    description 'Follow the expected plan and the actual results separately. The verifier checks both inputs without re-running producers.'
+    include inputs, planner, run, bundle, verifier
+    rank same { inputs, planner }
+    rank same { run, bundle }
+    autoLayout TopBottom 65 64
+  }
+
+  view publishing {
+    title 'How does a diagram reach this page?'
+    description 'This repository uses a project host with the optional LikeC4 module. Live preview stops at the host. Static export captures its rendered output.'
+    include pages, diagrams, compiler, docs, exportTool, site
+    rank same { diagrams, compiler }
+    rank same { exportTool, site }
+    autoLayout TopBottom 65 64
+  }
+}
