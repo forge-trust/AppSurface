@@ -183,7 +183,13 @@ internal sealed partial class CardBrowser : IAsyncDisposable
     }
 
     /// <summary>Serializes sends but allows responses to arrive out of order, including during a paused navigation.</summary>
-    public async Task<JsonElement> SendAsync(string method, object parameters, string? sessionId, CancellationToken cancellationToken)
+    /// <remarks>
+    /// By default, cancellation applies to the entire command. If a peer operation can stop the
+    /// reply wait early, supply the render deadline for the frame write. Interrupting a write
+    /// can abort the shared WebSocket. Queued commands and replies still honor the early stop.
+    /// </remarks>
+    public async Task<JsonElement> SendAsync(string method, object parameters, string? sessionId,
+        CancellationToken cancellationToken, CancellationToken? writeDeadline = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var id = Interlocked.Increment(ref _nextId);
@@ -200,7 +206,8 @@ internal sealed partial class CardBrowser : IAsyncDisposable
                     throw new InvalidOperationException("Browser connection closed.");
                 }
 
-                await _socket.SendAsync(payload.AsMemory(), WebSocketMessageType.Text, true, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                await _socket.SendAsync(payload.AsMemory(), WebSocketMessageType.Text, true, writeDeadline ?? cancellationToken);
             }
             finally
             {

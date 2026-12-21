@@ -153,13 +153,15 @@ public sealed class CardBrowserTests
     ];
 
     [Theory]
-    [InlineData(false, "Card navigation failed")]
-    [InlineData(true, "Card asset failed to load")]
-    [InlineData(null, "Context already closed")]
-    [InlineData(null, "different document", "wrong-loader")]
-    [InlineData(null, "navigation changed", "second-navigation")]
-    public async Task Failed_context_cleanup_preserves_the_original_capture_error(bool? assetFailure, string expected, string? navigation = null)
+    [InlineData("navigation-refused", "Card navigation failed")]
+    [InlineData("asset-failure", "Card asset failed to load")]
+    [InlineData("pending-navigation", "Card asset failed to load")]
+    [InlineData("cleanup-only", "Context already closed")]
+    [InlineData("wrong-loader", "different document")]
+    [InlineData("second-navigation", "navigation changed")]
+    public async Task Failed_context_cleanup_preserves_the_original_capture_error(string scenario, string expected)
     {
+        var loadsDocument = scenario is "cleanup-only" or "wrong-loader" or "second-navigation";
         var socket = new FakeWebSocket();
         await using var browser = new CardBrowser(socket);
         using var client = new HttpClient();
@@ -168,6 +170,7 @@ public sealed class CardBrowserTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var render = capture.RunAsync([], timeout.Token);
         var screenshotTaken = false;
+        CancellationToken navigationWrite = default;
         while (true)
         {
             var command = await socket.ReadSentAsync();
@@ -188,8 +191,8 @@ public sealed class CardBrowserTests
                 "Target.createBrowserContext" => new { browserContextId = "ctx" },
                 "Target.createTarget" => new { targetId = "target" },
                 "Target.attachToTarget" => new { sessionId = "session" },
-                "Page.navigate" when assetFailure == false => new { errorText = "navigation refused" },
-                "Page.navigate" => new { frameId = "main", loaderId = navigation == "wrong-loader" ? "other" : "requested" },
+                "Page.navigate" when scenario == "navigation-refused" => new { errorText = "navigation refused" },
+                "Page.navigate" => new { frameId = "main", loaderId = scenario == "wrong-loader" ? "other" : "requested" },
                 "DOMSnapshot.captureSnapshot" => new { documents = new[] { new { nodes = new { } } } },
                 "Runtime.evaluate" when command.GetProperty("params").TryGetProperty("awaitPromise", out _) => new { result = new { value = true } },
                 "Runtime.evaluate" when expression == CardCaptureScripts.EmbeddedImages
@@ -198,8 +201,18 @@ public sealed class CardBrowserTests
                 "Page.captureScreenshot" => new { data = Convert.ToBase64String(new byte[] { 1, 2, 3 }) },
                 _ => new { }
             };
-            await socket.RespondAsync(id, result);
-            if (method == "Page.navigate" && assetFailure == true)
+            if (method == "Page.navigate" && scenario == "pending-navigation")
+            {
+                // Fail the asset before the navigation reply. Stopping the reply wait must
+                // leave the socket write under the original render deadline.
+                navigationWrite = socket.LastWriteToken;
+            }
+            else
+            {
+                await socket.RespondAsync(id, result);
+            }
+
+            if (method == "Page.navigate" && scenario is "asset-failure" or "pending-navigation")
             {
                 await socket.EmitAsync(new { sessionId = "session", method = "Page.frameResized" });
                 await socket.EmitAsync(new
@@ -209,7 +222,7 @@ public sealed class CardBrowserTests
                     @params = new { type = "Font", errorText = "missing font" }
                 });
             }
-            else if (method == "Page.navigate" && assetFailure is null)
+            else if (method == "Page.navigate" && loadsDocument)
             {
                 async Task Request(string loaderId) => await socket.EmitAsync(new
                 {
@@ -226,7 +239,7 @@ public sealed class CardBrowserTests
                 await Load("about-blank");
                 await Request("requested");
                 await Load("about-blank");
-                if (navigation == "second-navigation")
+                if (scenario == "second-navigation")
                 {
                     await Request("replacement");
                 }
@@ -235,7 +248,7 @@ public sealed class CardBrowserTests
                     await Load("requested");
                 }
             }
-            else if (assetFailure is null && expression is CardCaptureScripts.Ready or CardCaptureScripts.Captured)
+            else if (loadsDocument && expression is CardCaptureScripts.Ready or CardCaptureScripts.Captured)
             {
                 var checkpoint = command.GetProperty("params").TryGetProperty("awaitPromise", out _) ? "ready" : "captured";
                 await socket.EmitAsync(new
@@ -253,7 +266,13 @@ public sealed class CardBrowserTests
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => render);
         Assert.Contains(expected, error.Message);
-        Assert.Equal(assetFailure is null && navigation is null, screenshotTaken);
+        Assert.Equal(scenario == "cleanup-only", screenshotTaken);
+        if (scenario == "pending-navigation")
+        {
+            Assert.False(navigationWrite.IsCancellationRequested);
+            await timeout.CancelAsync();
+            Assert.True(navigationWrite.IsCancellationRequested);
+        }
     }
 
     [Theory]
@@ -584,6 +603,45 @@ public sealed class CardBrowserTests
     }
 
     [Fact]
+    public async Task SendAsync_finishes_a_started_frame_when_the_capture_stops_waiting()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var socket = new FakeWebSocket { WriteBarrier = release.Task };
+        await using var browser = new CardBrowser(socket);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var first = browser.SendAsync("Page.navigate", new { }, null, stop.Token, deadline.Token);
+        var navigation = await socket.ReadSentAsync();
+        await stop.CancelAsync();
+        Assert.False(socket.LastWriteToken.IsCancellationRequested);
+        Assert.False(first.IsCompleted);
+
+        var next = browser.SendAsync("Browser.getVersion", new { }, null, deadline.Token);
+        release.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        var version = await socket.ReadSentAsync();
+        await socket.RespondAsync(navigation.GetProperty("id").GetInt64(), new { stale = true });
+        await socket.RespondAsync(version.GetProperty("id").GetInt64(), new { product = "Chrome" });
+        Assert.Equal("Chrome", (await next).GetProperty("product").GetString());
+    }
+
+    [Fact]
+    public async Task SendAsync_interrupts_a_blocked_frame_at_the_write_deadline()
+    {
+        var socket = new FakeWebSocket { WriteBarrier = Task.Delay(Timeout.InfiniteTimeSpan) };
+        await using var browser = new CardBrowser(socket);
+        using var deadline = new CancellationTokenSource();
+        // Keep the reply wait live so only the blocked frame can report cancellation.
+        var command = browser.SendAsync("Page.navigate", new { }, null, CancellationToken.None, deadline.Token);
+        await socket.ReadSentAsync();
+        Assert.False(command.IsCompleted);
+
+        await deadline.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
     public async Task SendAsync_cancellation_removes_pending_request_and_ignores_late_response()
     {
         var socket = new FakeWebSocket();
@@ -836,6 +894,12 @@ public sealed class CardBrowserTests
 
         public Exception? NextSendFailure { get; set; }
 
+        /// <summary>Token used for the most recent frame, recorded before the test receives it.</summary>
+        internal CancellationToken LastWriteToken { get; private set; }
+
+        /// <summary>Delays completion of a frame after its contents become visible to the test.</summary>
+        internal Task? WriteBarrier { get; init; }
+
         public override WebSocketCloseStatus? CloseStatus => _closeStatus;
 
         public override string? CloseStatusDescription => _closeStatusDescription;
@@ -950,7 +1014,12 @@ public sealed class CardBrowserTests
             }
 
             using var document = JsonDocument.Parse(buffer.AsMemory());
+            LastWriteToken = cancellationToken;
             await _sent.Writer.WriteAsync(document.RootElement.Clone(), cancellationToken);
+            if (WriteBarrier is not null)
+            {
+                await WriteBarrier.WaitAsync(cancellationToken);
+            }
         }
 
         private Task EnqueueTextAsync(string value) =>

@@ -563,7 +563,8 @@ public sealed class SocialCardRendererTests : IDisposable
         Assert.Equal(original, await File.ReadAllBytesAsync(entry));
 
         site.Text("card.css", "text/css", "body::before { content:''; display:block; width:20px; height:20px; background:url(picture.png) }");
-        await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        var pseudoError = await Assert.ThrowsAsync<InvalidOperationException>(() => renderer.RenderAsync(Card, default));
+        Assert.Contains("failed", pseudoError.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(original, await File.ReadAllBytesAsync(entry));
 
         site.Text("card.css", "text/css", "body { background: red url(broken.svg) }");

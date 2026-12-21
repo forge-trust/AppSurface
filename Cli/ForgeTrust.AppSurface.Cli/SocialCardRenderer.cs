@@ -112,6 +112,7 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     private string? _session;
     private string? _contextId;
     private string? _decoderSession;
+    private CancellationToken _writeDeadline;
     private readonly SemaphoreSlim _decoderGate = new(1);
     private readonly HashSet<string> _decodedImages = new(StringComparer.Ordinal);
     private bool _cacheable = true;
@@ -121,6 +122,9 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     /// <summary>Disposes the context independently of the caller's deadline even if navigation fails.</summary>
     internal async Task<(byte[] Png, bool Cacheable)> RunAsync(Dictionary<string, string> inputs, CancellationToken token)
     {
+        // An asset failure stops the screenshot task, but only the caller or render deadline
+        // may interrupt a frame already being written to the browser shared by later cards.
+        _writeDeadline = token;
         // Fail closed if a browser feature attempts to use a network channel outside Fetch interception.
         var context = await browser.SendAsync("Target.createBrowserContext",
             new { proxyServer = "http://127.0.0.1:0", proxyBypassList = "<-loopback>", disposeOnDetach = true }, null, token);
@@ -280,16 +284,16 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
             if (_decoderSession is null)
             {
                 var target = await browser.SendAsync("Target.createTarget",
-                    new { url = "about:blank", browserContextId = _contextId, background = true }, null, token);
+                    new { url = "about:blank", browserContextId = _contextId, background = true }, null, token, _writeDeadline);
                 var attached = await browser.SendAsync("Target.attachToTarget",
-                    new { targetId = target.GetProperty("targetId"), flatten = true }, null, token);
+                    new { targetId = target.GetProperty("targetId"), flatten = true }, null, token, _writeDeadline);
                 _decoderSession = attached.GetProperty("sessionId").GetString();
             }
 
             var expression = CardCaptureScripts.DecodeImage + "(" + JsonSerializer.Serialize(Convert.ToBase64String(resource.Body))
                 + "," + JsonSerializer.Serialize(resource.ContentType) + ")";
             var result = await browser.SendAsync("Runtime.evaluate",
-                new { expression, awaitPromise = true, returnByValue = true }, _decoderSession, token);
+                new { expression, awaitPromise = true, returnByValue = true }, _decoderSession, token, _writeDeadline);
             if (result.TryGetProperty("exceptionDetails", out _) ||
                 !result.GetProperty("result").TryGetProperty("value", out var decoded) || decoded.ValueKind != JsonValueKind.True)
             {
@@ -519,5 +523,5 @@ internal sealed class CardCapture(CardBrowser browser, CardResources resources, 
     }
 
     private Task<JsonElement> SendAsync(string method, object parameters, CancellationToken token)
-        => browser.SendAsync(method, parameters, _session, token);
+        => browser.SendAsync(method, parameters, _session, token, _writeDeadline);
 }

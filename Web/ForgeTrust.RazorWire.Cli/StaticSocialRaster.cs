@@ -426,12 +426,14 @@ internal static partial class StaticSocialRaster
 
     private static bool IsIcon(ReadOnlySpan<byte> data)
     {
-        if (data.Length < 6 || !data.StartsWith((ReadOnlySpan<byte>)[0, 0, 1, 0]))
+        const int headerSize = 6;
+        const int entrySize = 16;
+        if (data.Length < headerSize || !data.StartsWith((ReadOnlySpan<byte>)[0, 0, 1, 0]))
         {
             return false;
         }
         var count = ReadUInt16LittleEndian(data[4..]);
-        var end = 6 + 16 * count;
+        var end = headerSize + entrySize * count;
         if (count == 0 || end > data.Length)
         {
             return false;
@@ -439,12 +441,9 @@ internal static partial class StaticSocialRaster
 
         // Count every entry, including overlapping payloads, before decoding any PNGs.
         long totalBytes = 0, totalPixels = 0;
-        for (var i = 6; i < end; i += 16)
+        for (var i = headerSize; i < end; i += entrySize)
         {
-            var width = data[i] == 0 ? 256 : data[i];
-            var height = data[i + 1] == 0 ? 256 : data[i + 1];
-            var size = ReadUInt32LittleEndian(data[(i + 8)..]);
-            var offset = ReadUInt32LittleEndian(data[(i + 12)..]);
+            var (width, height, size, offset) = ReadIconEntry(data[i..]);
             totalBytes += size;
             totalPixels += width * height;
             if (offset < end || offset > data.Length || size > data.Length - offset
@@ -454,12 +453,9 @@ internal static partial class StaticSocialRaster
             }
         }
 
-        for (var i = 6; i < end; i += 16)
+        for (var i = headerSize; i < end; i += entrySize)
         {
-            var width = data[i] == 0 ? 256 : data[i];
-            var height = data[i + 1] == 0 ? 256 : data[i + 1];
-            var size = ReadUInt32LittleEndian(data[(i + 8)..]);
-            var offset = ReadUInt32LittleEndian(data[(i + 12)..]);
+            var (width, height, size, offset) = ReadIconEntry(data[i..]);
             var image = data.Slice((int)offset, (int)size);
             var png = image.StartsWith((ReadOnlySpan<byte>)[137, 80, 78, 71, 13, 10, 26, 10]);
             if (png ? image.Length < 24 || ReadUInt32BigEndian(image[16..]) != width
@@ -472,6 +468,11 @@ internal static partial class StaticSocialRaster
 
         return true;
     }
+
+    /// <summary>Reads a complete ICO directory entry. A zero dimension represents 256 pixels.</summary>
+    private static (int Width, int Height, uint Size, uint Offset) ReadIconEntry(ReadOnlySpan<byte> entry)
+        => (entry[0] == 0 ? 256 : entry[0], entry[1] == 0 ? 256 : entry[1],
+            ReadUInt32LittleEndian(entry[8..]), ReadUInt32LittleEndian(entry[12..]));
 
     private static bool IsDib(ReadOnlySpan<byte> data, int pixelOffset, int iconWidth, int iconHeight)
     {
