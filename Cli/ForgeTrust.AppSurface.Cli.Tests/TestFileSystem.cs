@@ -34,6 +34,10 @@ internal sealed class TestDirectory(string path) : IDisposable
     }
 
     /// <summary>Removes the temporary root after the test completes.</summary>
+    /// <remarks>
+    /// A process killed by the test can keep its working directory open briefly on Windows, so deletion is retried there
+    /// for up to 10 seconds. A directory that is still in use after that fails the test.
+    /// </remarks>
     public void Dispose()
     {
         if (Directory.Exists(Path))
@@ -46,7 +50,19 @@ internal sealed class TestDirectory(string path) : IDisposable
                 { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
                     File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
             }
-            Directory.Delete(Path, recursive: true);
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    Directory.Delete(Path, recursive: true);
+                    return;
+                }
+                catch (IOException) when (OperatingSystem.IsWindows() && elapsed.Elapsed < TimeSpan.FromSeconds(10))
+                {
+                    Thread.Sleep(50);
+                }
+            }
         }
     }
 }
