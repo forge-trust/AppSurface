@@ -135,7 +135,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         using var localContext = new EnvironmentVariableScope("GITHUB_ACTIONS", null);
         using var directory = TestDirectory.Create();
         using var history = new EnvironmentVariableScope("APPSURFACE_ARTIFACT_HOME", TestPathUtils.PathUnder(directory.Path, "history"));
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
         var solution = TestPathUtils.PathUnder(repository.Root, "sample.slnx");

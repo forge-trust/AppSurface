@@ -117,7 +117,10 @@ internal sealed class ReloadFiles : IDisposable
     internal string Root { get; } = Directory.CreateTempSubdirectory("appsurface-reload-").FullName;
 
     /// <summary>Creates both initial inputs before any provider subscribes.</summary>
-    internal ReloadFiles() => Write("initial");
+    internal ReloadFiles()
+    {
+        Write("initial");
+    }
 
     /// <summary>Replaces each file atomically to avoid exposing partial JSON to a watcher.</summary>
     internal void Edit() => Write("changed");

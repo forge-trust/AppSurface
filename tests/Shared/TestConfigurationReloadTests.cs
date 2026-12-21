@@ -18,6 +18,18 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class TestConfigurationReloadTests
 {
     [Theory]
+    [InlineData("dotnet_hostBuilder:reloadConfigOnChange", nameof(Source.DotNet))]
+    [InlineData("DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE", nameof(Source.DotNet))]
+    [InlineData("ASPNETCORE_HOSTBUILDER:RELOADCONFIGONCHANGE", nameof(Source.AspNetCore))]
+    [InlineData("aspnetcore_hostbuilder__ReloadConfigOnChange", nameof(Source.AspNetCore))]
+    [InlineData("DOTNET_HOSTBUILDER_RELOADCONFIGONCHANGE", null)]
+    [InlineData("DOTNET_HOSTBUILDER___RELOADCONFIGONCHANGE", null)]
+    [InlineData("hostBuilder:reloadConfigOnChange", null)]
+    [InlineData("ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE_EXTRA", null)]
+    public void EnvironmentSource_RecognizesOnlyCompleteReloadKeys(string name, string? expected) =>
+        Assert.Equal(expected, TestConfigurationReload.EnvironmentSource(name)?.ToString());
+
+    [Theory]
     [InlineData(null, null, null, false, nameof(Source.Default))]
     [InlineData(null, "true", null, true, nameof(Source.DotNet))]
     [InlineData(null, "false", null, false, nameof(Source.DotNet))]

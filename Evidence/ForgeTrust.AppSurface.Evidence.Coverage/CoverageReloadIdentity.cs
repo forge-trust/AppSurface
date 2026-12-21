@@ -7,6 +7,7 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// <remarks>Callers select trusted projects and supervise evaluation-only SDK processes under a bounded deadline.</remarks>
 internal sealed class CoverageReloadIdentity
 {
+    private const int MaximumProjects = 1024;
     private readonly string _root;
 
     private CoverageReloadIdentity(string root, TestReloadSnapshot[] projects)
@@ -22,6 +23,22 @@ internal sealed class CoverageReloadIdentity
 
     /// <summary>The complete immutable selection in ordinal repository path order.</summary>
     internal IReadOnlyList<TestReloadSnapshot> Projects { get; }
+
+    /// <summary>Reads the bounded set of solution-relative test paths shared by receipt and local archive lookup.</summary>
+    /// <param name="listing">Complete SDK solution listing, before project paths are rebased to the repository.</param>
+    /// <returns>Test paths in ordinal order, or null for an empty, duplicate, unsafe or oversized selection.</returns>
+    internal static string[]? ReadSolutionTestProjects(string listing)
+    {
+        var projects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in CoverageRunWorkflow.ReadSolutionProjects(listing))
+        {
+            if (!CoverageRunWorkflow.IsDiscoveredTestProject(path)) continue;
+            if (!EvidenceProducerIdentityBuilder.IsValidInputRelativePath(path)
+                || !projects.Add(path) || projects.Count > MaximumProjects) return null;
+        }
+
+        return projects.Count == 0 ? null : projects.Order(StringComparer.Ordinal).ToArray();
+    }
 
     /// <summary>Builds evaluation-only dotnet arguments. A null framework selects the outer evaluation.</summary>
     internal static IReadOnlyList<string> QueryArguments(string projectPath, string? framework, string configuration)
@@ -50,7 +67,7 @@ internal sealed class CoverageReloadIdentity
         CancellationToken cancellationToken, Func<string, string?>? getEnvironmentVariable = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (projects.Count is 0 or > 1024 || !IsLiteral(configuration)
+        if (projects.Count is 0 or > MaximumProjects || !IsLiteral(configuration)
             || !Path.IsPathFullyQualified(repositoryRoot) || !Path.IsPathFullyQualified(workingDirectory)) return null;
         try
         {

@@ -6,24 +6,27 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// <summary>Reads the shared test-tool versions used by the generated SDK projects.</summary>
 internal static class SdkTestPackageVersions
 {
-    internal const string TestSdkId = "Microsoft.NET.Test.Sdk";
-    internal const string XunitId = "xunit";
-    internal const string XunitRunnerId = "xunit.runner.visualstudio";
-
     private static readonly XDocument CentralVersions = XDocument.Load(
         TestPathUtils.PathUnder(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), "Directory.Packages.props"));
 
-    /// <summary>Version of the VSTest SDK used by the generated projects.</summary>
-    internal static string TestSdkVersion { get; } = ReadVersion(TestSdkId);
+    private static readonly string[] TestPackages = ["Microsoft.NET.Test.Sdk", "xunit", "xunit.runner.visualstudio"];
+    private static readonly string[] CoveragePackages = [.. TestPackages, "coverlet.collector", "coverlet.msbuild"];
 
-    /// <summary>Version of the xUnit package used by the generated projects.</summary>
-    internal static string XunitVersion { get; } = ReadVersion(XunitId);
+    /// <summary>Creates fresh SDK and runner references for a standalone VSTest project.</summary>
+    internal static IEnumerable<XElement> TestReferences() => TestPackages.Select(Reference);
 
-    /// <summary>Version of the Visual Studio xUnit runner used by the generated projects.</summary>
-    internal static string XunitRunnerVersion { get; } = ReadVersion(XunitRunnerId);
+    /// <summary>Includes both coverage drivers with their independently pinned versions from the repository restore.</summary>
+    internal static IEnumerable<XElement> CoverageReferences() => CoveragePackages.Select(Reference);
 
-    /// <summary>Returns the local NuGet cache path for a package's versioned archive.</summary>
-    internal static string CachePath(string root, string packageId, string version)
+    /// <summary>Checks the same package inventory used to generate the offline coverage project.</summary>
+    /// <param name="root">The local NuGet package cache used as the probe's only source.</param>
+    internal static bool HasCoveragePackages(string root) =>
+        CoveragePackages.All(id => File.Exists(CachePath(root, id, ReadVersion(id))));
+
+    private static XElement Reference(string id) =>
+        new("PackageReference", new XAttribute("Include", id), new XAttribute("Version", ReadVersion(id)));
+
+    private static string CachePath(string root, string packageId, string version)
     {
         var id = packageId.ToLowerInvariant();
         var normalizedVersion = version.ToLowerInvariant();

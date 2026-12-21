@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <DefineConstants>$(DefineConstants);APPSURFACE_TESTING</DefineConstants>
     <RepositoryRoot Condition="'$(RepositoryRoot)' == ''">$(MSBuildThisFileDirectory)../..</RepositoryRoot>
   </PropertyGroup>
 
@@ -32,7 +33,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="../../tests/ForgeTrust.AppSurface.Testing/ForgeTrust.AppSurface.Testing.csproj" />
+    <!-- Both runs compile the same test support. The isolated feed contains only shipped packages. -->
+    <Compile Include="$(RepositoryRoot)/tests/Shared/TestConfigurationReload.cs" Link="PackedSupport/TestConfigurationReload.cs" />
+    <Compile Include="$(RepositoryRoot)/tests/Shared/TestHostConfiguration.cs" Link="PackedSupport/TestHostConfiguration.cs" />
     <ProjectReference Include="../durable-external-activation/DurableExternalActivationExample.csproj" />
   </ItemGroup>
 

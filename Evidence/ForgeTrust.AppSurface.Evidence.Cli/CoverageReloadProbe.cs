@@ -35,14 +35,11 @@ internal static class CoverageReloadProbe
             TimeSpan.Zero, TimeSpan.FromSeconds(30), CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null),
             TimeProvider.System, token);
         var listing = await QueryAsync(["sln", selected, "list"], token).ConfigureAwait(false);
-        if (listing is null) return null;
-        var projects = new List<string>();
-        foreach (var line in listing.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        if (listing is null || CoverageReloadIdentity.ReadSolutionTestProjects(listing) is not { } selectedProjects)
+            return null;
+        var projects = new List<string>(selectedProjects.Length);
+        foreach (var path in selectedProjects)
         {
-            var path = line.Trim().Replace('\\', '/');
-            if (!path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
-                || !CoverageRunWorkflow.IsDiscoveredTestProject(path)) continue;
-            if (!EvidenceProducerIdentityBuilder.IsValidInputRelativePath(path)) return null;
             var full = PathUtils.PathUnder(directory, path.Split('/'));
             projects.Add(Path.GetRelativePath(root, full).Replace(Path.DirectorySeparatorChar, '/'));
         }

@@ -1128,13 +1128,7 @@ public sealed partial class AppSurfaceDevAuthEndpointTests
     [Fact]
     public void MapAppSurfaceDevAuth_WithEquivalentParameterNameReservedPathConflict_ThrowsSafeDiagnostic()
     {
-        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
-        {
-            EnvironmentName = Environments.Development,
-        });
-        builder.Services.AddAppSurfaceDevAuth(builder.Environment, options =>
-            options.Users.Add("admin", user => user.Subject("admin-1")));
-        var app = builder.Build();
+        var app = BuildUnmappedDevAuthApp();
         app.MapPost("/_appsurface/dev-auth/select/{id}", () => Results.Ok());
 
         var ex = Assert.Throws<AppSurfaceDevAuthException>(() => app.MapAppSurfaceDevAuth());
@@ -1146,13 +1140,7 @@ public sealed partial class AppSurfaceDevAuthEndpointTests
     [Fact]
     public void MapAppSurfaceDevAuth_WithReservedPathConflict_ThrowsSafeDiagnostic()
     {
-        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
-        {
-            EnvironmentName = Environments.Development,
-        });
-        builder.Services.AddAppSurfaceDevAuth(builder.Environment, options =>
-            options.Users.Add("admin", user => user.Subject("admin-1")));
-        var app = builder.Build();
+        var app = BuildUnmappedDevAuthApp();
         app.MapGet("/_appsurface/dev-auth/status", () => Results.Ok());
 
         var ex = Assert.Throws<AppSurfaceDevAuthException>(() => app.MapAppSurfaceDevAuth());
@@ -1164,13 +1152,7 @@ public sealed partial class AppSurfaceDevAuthEndpointTests
     [Fact]
     public void MapAppSurfaceDevAuth_WithReservedPathConflictWithoutLeadingSlash_ThrowsSafeDiagnostic()
     {
-        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
-        {
-            EnvironmentName = Environments.Development,
-        });
-        builder.Services.AddAppSurfaceDevAuth(builder.Environment, options =>
-            options.Users.Add("admin", user => user.Subject("admin-1")));
-        var app = builder.Build();
+        var app = BuildUnmappedDevAuthApp();
         app.MapGet("_appsurface/dev-auth/status", () => Results.Ok());
 
         var ex = Assert.Throws<AppSurfaceDevAuthException>(() => app.MapAppSurfaceDevAuth());
@@ -1201,6 +1183,17 @@ public sealed partial class AppSurfaceDevAuthEndpointTests
 
         var body = await ReadBodyAsync(proofContext);
         Assert.True(body.Contains("allowed", StringComparison.Ordinal), body);
+    }
+
+    private static WebApplication BuildUnmappedDevAuthApp()
+    {
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
+        {
+            EnvironmentName = Environments.Development,
+        });
+        builder.Services.AddAppSurfaceDevAuth(builder.Environment, options =>
+            options.Users.Add("admin", user => user.Subject("admin-1")));
+        return builder.Build();
     }
 
     private static WebApplication BuildApp(bool mapProofEndpoint = false)

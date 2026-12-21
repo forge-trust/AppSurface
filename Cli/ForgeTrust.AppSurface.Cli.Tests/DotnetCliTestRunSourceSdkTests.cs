@@ -208,9 +208,7 @@ public sealed class DotnetCliTestRunSourceSdkTests
                 new XElement("ImplicitUsings", "enable")),
             new XElement("ItemGroup",
                 new XElement("FrameworkReference", new XAttribute("Include", "Microsoft.AspNetCore.App")),
-                new XElement("PackageReference", new XAttribute("Include", SdkTestPackageVersions.TestSdkId), new XAttribute("Version", SdkTestPackageVersions.TestSdkVersion)),
-                new XElement("PackageReference", new XAttribute("Include", SdkTestPackageVersions.XunitId), new XAttribute("Version", SdkTestPackageVersions.XunitVersion)),
-                new XElement("PackageReference", new XAttribute("Include", SdkTestPackageVersions.XunitRunnerId), new XAttribute("Version", SdkTestPackageVersions.XunitRunnerVersion)),
+                SdkTestPackageVersions.TestReferences(),
                 references.Select(static assembly => new XElement("Reference", new XAttribute("Include", assembly.GetName().Name!),
                     new XElement("HintPath", assembly.Location)))));
         File.WriteAllText(project, document.ToString());

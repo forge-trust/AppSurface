@@ -14,13 +14,24 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
     private Task<LocalEvidenceTestRepository> CreateFixtureAsync() =>
         LocalEvidenceTestRepository.CreateAsync(TestPathUtils.PathUnder(_root, Guid.NewGuid().ToString("N")));
 
+    private static EvidenceCoverageScope FixtureScope() =>
+        new(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
+
+    private static EvidenceProfile ScopedProfile() =>
+        new("scoped", EvidenceProfileScope.Targeted, [],
+            [ScopedCoverageProducer.Declaration("scoped-fixture", FixtureScope())], []);
+
+    private static EvidenceProfile SolutionProfile() =>
+        new("solution", EvidenceProfileScope.Targeted, [],
+            [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
+
     public void Dispose() => NativeEvidenceTestDirectory.Delete(_root);
 
     [Fact]
     public async Task CoverageIdentity_UsesScopedProjectsAndTheirConfigurationAndRejectsUnsafeInputs()
     {
         var fixture = await CreateFixtureAsync();
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
+        var scope = FixtureScope();
         var producer = ScopedCoverageProducer.Declaration("scoped-fixture", scope) with
         {
             CoverageExecution = new("Release"),
@@ -86,11 +97,8 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
     {
         var fixture = await CreateFixtureAsync();
         await fixture.ChangeAsync("Tests/policy.runsettings", Settings("true"));
-        var solution = new EvidenceProfile("solution", EvidenceProfileScope.Targeted, [],
-            [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var scoped = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", scope)], []);
+        var solution = SolutionProfile();
+        var scoped = ScopedProfile();
         var settlement = new RepositoryCommandSettlement();
         var dotnet = DotnetHost.Resolve(null);
         var sdkBasePath = await GetSdkBasePathAsync(dotnet, fixture.Root);
@@ -184,7 +192,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
         var settlement = new RepositoryCommandSettlement();
         var solution = EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
+        var scope = FixtureScope();
         var scoped = ScopedCoverageProducer.Declaration("scoped-fixture", scope);
         var profile = new EvidenceProfile("coverage", EvidenceProfileScope.Targeted, [], [solution], []);
         Task<EvidenceCommandResult> Unexpected(EvidenceCommandRequest _, CancellationToken __) =>
@@ -215,8 +223,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         var fixture = await CreateFixtureAsync();
         var dotnet = DotnetHost.Resolve(null);
         var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var profile = new EvidenceProfile("solution", EvidenceProfileScope.Targeted, [],
-            [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
+        var profile = SolutionProfile();
         var settlement = new RepositoryCommandSettlement();
         var valid = fixture.Evaluate(new EvidenceCommandRequest(dotnet,
             ["sln", TestPathUtils.PathUnder(fixture.Root, "ForgeTrust.AppSurface.slnx"), "list"],
@@ -261,9 +268,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         var fixture = await CreateFixtureAsync();
         var dotnet = DotnetHost.Resolve(null);
         var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", scope)], []);
+        var profile = ScopedProfile();
         var valid = EvaluationResult("Debug", "net10.0");
         foreach (var response in new[]
         {
@@ -326,9 +331,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         var fixture = await CreateFixtureAsync();
         var dotnet = DotnetHost.Resolve(null);
         var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", scope)], []);
+        var profile = ScopedProfile();
         var settlement = new RepositoryCommandSettlement();
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
@@ -360,9 +363,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         var fixture = await CreateFixtureAsync();
         var dotnet = DotnetHost.Resolve(null);
         var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var scope = new EvidenceCoverageScope(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", scope)], []);
+        var profile = ScopedProfile();
         Task<EvidenceCommandResult> Unexpected(EvidenceCommandRequest _, CancellationToken __) =>
             throw new Xunit.Sdk.XunitException("Linked inputs must not be evaluated.");
         Task<string?> Capture() => LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile,
@@ -404,8 +405,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         await fixture.ChangeAsync("Tests/policy.runsettings", Settings("true"));
         var dotnet = DotnetHost.Resolve(null);
         var sdk = await GetSdkBasePathAsync(dotnet, fixture.Root);
-        var profile = new EvidenceProfile("solution", EvidenceProfileScope.Targeted, [],
-            [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
+        var profile = SolutionProfile();
         Task<string?> Capture() => LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile,
             new RepositoryCommandSettlement(), null, CancellationToken.None, sdk);
 

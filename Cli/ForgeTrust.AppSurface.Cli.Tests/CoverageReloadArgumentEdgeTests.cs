@@ -453,6 +453,7 @@ public sealed class CoverageReloadArgumentEdgeTests
     [InlineData("<RunSettings><RunConfiguration><environmentvariables /></RunConfiguration></RunSettings>")]
     [InlineData("<RunSettings><RunConfiguration><EnvironmentVariables x='1' /></RunConfiguration></RunSettings>")]
     [InlineData("<RunSettings><RunConfiguration><EnvironmentVariables><OTHER x='1' /></EnvironmentVariables></RunConfiguration></RunSettings>")]
+    [InlineData("<RunSettings><RunConfiguration><EnvironmentVariables><OTHER>one</OTHER><OTHER>two</OTHER></EnvironmentVariables></RunConfiguration></RunSettings>")]
     public void ReloadSettings_RefusesAmbiguousSections(string xml)
     {
         using var temp = TestDirectory.Create();

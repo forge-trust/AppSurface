@@ -143,33 +143,7 @@ internal static class CoverageReloadSettings
 
                 digest = Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan(0, count)));
                 using var data = new MemoryStream(bytes, 0, count, writable: false);
-                using var reader = XmlReader.Create(data, new XmlReaderSettings
-                {
-                    DtdProcessing = DtdProcessing.Prohibit,
-                    XmlResolver = null,
-                    MaxCharactersInDocument = MaximumSettingsBytes
-                });
-                var root = XDocument.Load(reader, LoadOptions.PreserveWhitespace).Root;
-                if (root is null || root.Name != "RunSettings" || HasNonWhitespaceText(root)
-                    || !TryGetChild(root, "RunConfiguration", out var runConfiguration))
-                    return false;
-                if (runConfiguration is null) return true;
-                if (runConfiguration.HasAttributes || HasNonWhitespaceText(runConfiguration)) return false;
-                if (!TryGetChild(runConfiguration, "EnvironmentVariables", out var environment)) return false;
-                if (environment is null) return true;
-                if (environment.HasAttributes || HasNonWhitespaceText(environment)) return false;
-
-                var seen = new HashSet<string>(comparer);
-                var names = new HashSet<string>(comparer);
-                foreach (var variable in environment.Elements())
-                {
-                    if (variable.Name.Namespace != XNamespace.None || variable.HasAttributes || variable.HasElements
-                        || !names.Add(variable.Name.LocalName)
-                        || !TrySetVariable(variable.Name.LocalName, variable.Value, values, seen))
-                        return false;
-                }
-
-                return true;
+                return TryApplySettingsXml(data, values, comparer);
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
@@ -177,6 +151,38 @@ internal static class CoverageReloadSettings
         {
             return false;
         }
+    }
+
+    private static bool TryApplySettingsXml(Stream data, Dictionary<string, string> values, StringComparer comparer)
+    {
+        using var reader = XmlReader.Create(data, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = MaximumSettingsBytes
+        });
+        var root = XDocument.Load(reader, LoadOptions.PreserveWhitespace).Root;
+        if (root is null || root.Name != "RunSettings" || HasNonWhitespaceText(root)
+            || !TryGetChild(root, "RunConfiguration", out var runConfiguration))
+            return false;
+        if (runConfiguration is null) return true;
+        if (runConfiguration.HasAttributes || HasNonWhitespaceText(runConfiguration)) return false;
+        if (!TryGetChild(runConfiguration, "EnvironmentVariables", out var environment)) return false;
+        if (environment is null) return true;
+        if (environment.HasAttributes || HasNonWhitespaceText(environment)) return false;
+
+        var names = new HashSet<string>(comparer);
+        foreach (var variable in environment.Elements())
+        {
+            if (variable.Name.Namespace != XNamespace.None || variable.HasAttributes || variable.HasElements
+                || !names.Add(variable.Name.LocalName))
+                return false;
+
+            if (TestConfigurationReload.EnvironmentSource(variable.Name.LocalName) is not null)
+                values[variable.Name.LocalName] = variable.Value;
+        }
+
+        return true;
     }
 
     private static bool TryGetChild(XElement parent, string name, out XElement? child)
@@ -244,7 +250,7 @@ internal static class CoverageReloadSettings
     private static bool TrySetVariable(
         string name, string value, Dictionary<string, string> values, HashSet<string> seen)
     {
-        if (!IsDotNet(name) && !IsWeb(name)) return true;
+        if (TestConfigurationReload.EnvironmentSource(name) is null) return true;
         if (!seen.Add(name)) return false;
         values[name] = value;
         return true;
@@ -257,28 +263,19 @@ internal static class CoverageReloadSettings
         aspNetCore = null;
         foreach (var (name, value) in values)
         {
-            if (IsDotNet(name))
+            switch (TestConfigurationReload.EnvironmentSource(name))
             {
-                if (dotNet is not null && !string.Equals(dotNet, value, StringComparison.Ordinal)) return false;
-                dotNet = value;
-            }
-            else if (IsWeb(name))
-            {
-                if (aspNetCore is not null && !string.Equals(aspNetCore, value, StringComparison.Ordinal)) return false;
-                aspNetCore = value;
+                case TestConfigurationReload.Source.DotNet:
+                    if (dotNet is not null && !string.Equals(dotNet, value, StringComparison.Ordinal)) return false;
+                    dotNet = value;
+                    break;
+                case TestConfigurationReload.Source.AspNetCore:
+                    if (aspNetCore is not null && !string.Equals(aspNetCore, value, StringComparison.Ordinal)) return false;
+                    aspNetCore = value;
+                    break;
             }
         }
 
         return true;
     }
-
-    // The framework environment provider maps __ to : and compares configuration keys without case.
-    // Retain the original spelling above because distinct Unix variables may normalize to the same key.
-    private static bool IsDotNet(string name) =>
-        name.Equals(TestConfigurationReload.DotNetKey, StringComparison.OrdinalIgnoreCase)
-        || name.Equals("DOTNET_HOSTBUILDER:RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsWeb(string name) =>
-        name.Equals(TestConfigurationReload.AspNetCoreKey, StringComparison.OrdinalIgnoreCase)
-        || name.Equals("ASPNETCORE_HOSTBUILDER:RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase);
 }

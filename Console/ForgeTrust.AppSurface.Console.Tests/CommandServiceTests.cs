@@ -212,7 +212,10 @@ public partial class CommandServiceTests
     {
         public string Root { get; } = Directory.CreateTempSubdirectory("appsurface-console-t3-").FullName;
 
-        public ProbeFiles() => File.WriteAllText(TestPathUtils.PathUnder(Root, "appsettings.json"), """{"Probe":"configured"}""");
+        public ProbeFiles()
+        {
+            File.WriteAllText(TestPathUtils.PathUnder(Root, "appsettings.json"), """{"Probe":"configured"}""");
+        }
 
         public void Dispose() => Directory.Delete(Root, recursive: true);
     }

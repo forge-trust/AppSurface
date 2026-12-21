@@ -40,6 +40,20 @@ internal sealed record TestConfigurationReload
         AspNetCore
     }
 
+    /// <summary>Classifies an environment key using the host provider's case and separator rules.</summary>
+    /// <param name="name">Original variable name, retained by the caller to detect conflicting aliases.</param>
+    /// <returns>The generic or web source for either spelling of the reload key, or null for unrelated variables.</returns>
+    internal static Source? EnvironmentSource(string name)
+    {
+        if (name.Equals(DotNetKey, StringComparison.OrdinalIgnoreCase)
+            || name.Equals("DOTNET_" + HostKey, StringComparison.OrdinalIgnoreCase))
+            return Source.DotNet;
+        if (name.Equals(AspNetCoreKey, StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ASPNETCORE_" + HostKey, StringComparison.OrdinalIgnoreCase))
+            return Source.AspNetCore;
+        return null;
+    }
+
     private TestConfigurationReload(Source origin, bool? enabled)
     {
         Origin = origin;

@@ -7,6 +7,7 @@ using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Publishing;
 using ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 using ForgeTrust.AppSurface.Auth.Keycloak;
+using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.SyntheticAspireHostFixture;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
@@ -62,11 +63,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     public void AddAppSurfaceKeycloak_WhenLocalEnvironmentIsExplicitlyAllowed_WritesOriginalDevelopmentProof()
     {
         using var directory = new TempDirectory();
-        var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = TestHostDefaults.GenericArguments(["--environment", "LocalProof"]),
-            DisableDashboard = true,
-        });
+        var builder = SyntheticAspireHostFixture.CreateForEnvironment("LocalProof");
 
         var (resource, keycloakPort) = WithAvailablePorts(
             (keycloak, web) =>
@@ -92,11 +89,7 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
     public void AddAppSurfaceKeycloak_WhenEnvironmentIsNotAllowed_RejectsBeforeWritingImport()
     {
         using var directory = new TempDirectory();
-        var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = TestHostDefaults.GenericArguments(["--environment", "Staging"]),
-            DisableDashboard = true,
-        });
+        var builder = SyntheticAspireHostFixture.CreateForEnvironment("Staging");
         var realmDirectory = TestPathUtils.PathUnder(directory.Path, "realms");
 
         var exception = Assert.Throws<AppSurfaceKeycloakException>(() => builder.AddAppSurfaceKeycloak(
@@ -451,13 +444,6 @@ public sealed class AppSurfaceKeycloakHostingExtensionsTests
         Assert.Throws<ArgumentNullException>(() => new AppSurfaceKeycloakResource(keycloak, projection, null!, "/tmp/appsurface-dev-realm.json"));
         Assert.Throws<ArgumentException>(() => new AppSurfaceKeycloakResource(keycloak, projection, readiness, " "));
     }
-
-    private static IDistributedApplicationBuilder CreateLocalBuilder() =>
-        DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = TestHostDefaults.GenericArguments(["--environment", "Development"]),
-            DisableDashboard = true,
-        });
 
     private static int GetAvailablePort()
     {

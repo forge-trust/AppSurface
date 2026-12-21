@@ -17,7 +17,10 @@ public sealed class AspireReloadTests : IDisposable
     private const string Key = "hostBuilder:reloadConfigOnChange";
     private readonly ReloadProbe _probe = new();
 
-    public AspireReloadTests() => ReloadModule.Current = _probe;
+    public AspireReloadTests()
+    {
+        ReloadModule.Current = _probe;
+    }
 
     public void Dispose() => ReloadModule.Current = null;
 

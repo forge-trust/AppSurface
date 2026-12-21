@@ -51,11 +51,15 @@ internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageR
         var web = read(TestConfigurationReload.AspNetCoreKey);
         foreach (var name in names)
         {
-            var normalized = name.Replace(":", "__", StringComparison.Ordinal);
-            if (normalized.Equals(TestConfigurationReload.DotNetKey, StringComparison.OrdinalIgnoreCase))
-                Merge(ref dotNet, name, TestConfigurationReload.DotNetKey);
-            else if (normalized.Equals(TestConfigurationReload.AspNetCoreKey, StringComparison.OrdinalIgnoreCase))
-                Merge(ref web, name, TestConfigurationReload.AspNetCoreKey);
+            switch (TestConfigurationReload.EnvironmentSource(name))
+            {
+                case TestConfigurationReload.Source.DotNet:
+                    Merge(ref dotNet, name, TestConfigurationReload.DotNetKey);
+                    break;
+                case TestConfigurationReload.Source.AspNetCore:
+                    Merge(ref web, name, TestConfigurationReload.AspNetCoreKey);
+                    break;
+            }
         }
         return (dotNet, web);
 

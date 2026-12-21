@@ -63,6 +63,8 @@ jobs:
       - name: Restore and build validator
         shell: pwsh
         run: ./.github/scripts/build-locked-validator.ps1
+      - name: Prepare pinned Aspire CLI bundle
+        run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
       - name: Check pull request path policy
         shell: bash
         run: |

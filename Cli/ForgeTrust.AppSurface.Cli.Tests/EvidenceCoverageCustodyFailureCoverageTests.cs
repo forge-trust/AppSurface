@@ -165,12 +165,12 @@ public sealed class EvidenceCoverageCustodyFailureCoverageTests
             Assert.Equal("caller-owned sentinel", await File.ReadAllTextAsync(occupied));
     }
 
-    private static CoverageEvidenceProducer Adapter(out EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner runner,
+    private static CoverageEvidenceProducer Adapter(out CoverageEvidenceFixture.ProcessRunner runner,
         Action? timingsStaged = null)
     {
         runner = new("tests/Sample.Tests/Sample.Tests.csproj");
         return new(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(runner,
-            new EvidenceCoverageInventoryEdgeTests.FixtureReportGenerator(), TimeProvider.System,
+            new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System,
             timingsStaged: timingsStaged)));
     }
 

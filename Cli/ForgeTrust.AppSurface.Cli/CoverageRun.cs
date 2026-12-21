@@ -1584,13 +1584,8 @@ internal sealed class CoverageRunWorkflow
             pattern => pattern,
             _ => new List<string>(),
             StringComparer.OrdinalIgnoreCase);
-        foreach (var candidate in list.Output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(line => Normalize(line.Trim())))
+        foreach (var candidate in ReadSolutionProjects(list.Output))
         {
-            if (!candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
             if (IsDiscoveredTestProject(candidate))
             {
                 discoveredTestProjects.Add(candidate);
@@ -1932,6 +1927,13 @@ internal sealed class CoverageRunWorkflow
             })
             .ToArray();
     }
+
+    /// <summary>Reads C# project paths in SDK order, retaining non-test projects for discovery diagnostics.</summary>
+    /// <param name="listing">The output of a successful <c>dotnet sln list</c> invocation.</param>
+    internal static IEnumerable<string> ReadSolutionProjects(string listing) =>
+        listing.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => Normalize(line.Trim()))
+            .Where(path => path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Classifies solution entries identically during discovery and receipt evaluation.</summary>
     internal static bool IsDiscoveredTestProject(string projectPath)

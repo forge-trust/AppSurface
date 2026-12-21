@@ -584,9 +584,7 @@ internal static class EvidenceReusePackageProof
     private static void ConfigureReloadProbe(string output, CliProofCase proofCase, IDictionary<string, string?> environment)
     {
         // Keep the fixture's initial choice deterministic even when the parent opted in.
-        foreach (var name in environment.Keys.Where(name =>
-            name.Replace(":", "__", StringComparison.Ordinal).Equals(TestConfigurationReload.DotNetKey, StringComparison.OrdinalIgnoreCase)
-            || name.Replace(":", "__", StringComparison.Ordinal).Equals(TestConfigurationReload.AspNetCoreKey, StringComparison.OrdinalIgnoreCase)).ToArray())
+        foreach (var name in environment.Keys.Where(name => TestConfigurationReload.EnvironmentSource(name) is not null).ToArray())
             environment.Remove(name);
         if (proofCase.InheritedReload is { } inheritedReload)
             environment[TestConfigurationReload.DotNetKey] = inheritedReload ? "true" : "false";

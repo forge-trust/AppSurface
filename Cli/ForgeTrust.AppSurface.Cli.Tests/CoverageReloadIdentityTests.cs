@@ -20,6 +20,16 @@ public sealed class CoverageReloadIdentityTests
         "VSTestCLIRunSettings"
     ];
 
+    [Fact]
+    public void SolutionSelection_NormalizesSdkPathsAndRejectsAliasesAcrossPlatforms()
+    {
+        const string listing = "Project(s)\r\nLibrary.csproj\n sample\\Z.Tests.csproj \r\nsample/A.IntegrationTests.CSPROJ\n";
+        var projects = CoverageReloadIdentity.ReadSolutionTestProjects(listing);
+        Assert.NotNull(projects);
+        Assert.Equal(["sample/A.IntegrationTests.CSPROJ", "sample/Z.Tests.csproj"], projects);
+        Assert.Null(CoverageReloadIdentity.ReadSolutionTestProjects(listing + "SAMPLE/Z.Tests.csproj"));
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("net10.0")]
@@ -613,7 +623,10 @@ public sealed class CoverageReloadIdentityTests
         internal string ProjectPath => TestPathUtils.PathUnder(Root, Project);
         internal HashSet<string> Declared { get; } = new(StringComparer.Ordinal);
 
-        internal ProbeFixture() => Write(Project, "<Project />");
+        internal ProbeFixture()
+        {
+            Write(Project, "<Project />");
+        }
 
         internal string Write(string path, string contents, bool declared = true)
         {

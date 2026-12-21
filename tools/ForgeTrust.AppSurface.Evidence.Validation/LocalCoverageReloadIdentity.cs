@@ -14,7 +14,6 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal static class LocalCoverageReloadIdentity
 {
     private const int MaximumSolutionBytes = 4 * 1024 * 1024;
-    private const int MaximumSolutionProjects = 1024;
     private const int MaximumEvaluationOutputBytes = 32 * 1024;
     private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan CaptureTimeout = TimeSpan.FromMinutes(2);
@@ -52,7 +51,7 @@ internal static class LocalCoverageReloadIdentity
             var solution = RequirePlainFile(root, solutionPath);
             var run = settlement.Track(probeCommand ?? new EvidenceCommandRunner().RunAsync);
             var environment = new RepositoryCheckSettings(root, dotnet, root).CommandEnvironment;
-            HashSet<string>? solutionProjects = null;
+            string[]? solutionProjects = null;
             if (profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId))
             {
                 // Match coverage discovery through the selected SDK. Check the solution bytes around
@@ -65,8 +64,8 @@ internal static class LocalCoverageReloadIdentity
                 }, token);
                 if (listing.ExitCode != 0 || listing.OutputTruncated || !string.IsNullOrWhiteSpace(listing.StandardError)
                     || before != ReadSolutionDigest(solution, token)) return null;
-                solutionProjects = ReadSolutionProjects(listing.StandardOutput);
-                if (solutionProjects is null || solutionProjects.Count == 0) return null;
+                solutionProjects = CoverageReloadIdentity.ReadSolutionTestProjects(listing.StandardOutput);
+                if (solutionProjects is null) return null;
             }
 
             var selections = new List<(string Id, string Configuration, string[] Projects)>();
@@ -75,7 +74,7 @@ internal static class LocalCoverageReloadIdentity
                 if (producer.Id == EvidenceProducerCatalog.SolutionCoverageId)
                 {
                     selections.Add((producer.Id, SolutionCoverageProducer.TestConfiguration,
-                        solutionProjects!.Order(StringComparer.Ordinal).ToArray()));
+                        solutionProjects!));
                 }
                 else if (ScopedCoverageProducer.IsScoped(producer))
                 {
@@ -181,19 +180,5 @@ internal static class LocalCoverageReloadIdentity
     {
         using var input = LocalEvidenceInputFile.Open(solution, out _);
         return EvidenceDigest.Sha256(ValidationProof.ReadBoundedBytes(input, MaximumSolutionBytes, token).Span);
-    }
-
-    private static HashSet<string>? ReadSolutionProjects(string listing)
-    {
-        var projects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var line in listing.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            var path = line.Trim().Replace('\\', '/');
-            if (!path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
-                || !CoverageRunWorkflow.IsDiscoveredTestProject(path)) continue;
-            if (!EvidenceProducerIdentityBuilder.IsValidInputRelativePath(path)
-                || !projects.Add(path) || projects.Count > MaximumSolutionProjects) return null;
-        }
-        return projects;
     }
 }

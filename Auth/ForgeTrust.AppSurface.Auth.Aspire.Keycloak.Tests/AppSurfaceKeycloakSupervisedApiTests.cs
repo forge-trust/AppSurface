@@ -903,8 +903,10 @@ public sealed class AppSurfaceKeycloakSupervisedApiTests
     }
 
     private static AppSurfaceKeycloakSupervisedWorkload Workload(string directory, string name) => new(name, directory, "App.dll", []);
-    private static IDistributedApplicationBuilder Builder(string environment = "Testing") => DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-    { Args = TestHostDefaults.GenericArguments(["--environment", environment]), DisableDashboard = true });
+
+    private static IDistributedApplicationBuilder Builder(string environment = "Testing") =>
+        SyntheticAspireHostFixture.CreateForEnvironment(environment);
+
     private static void Configure(AppSurfaceKeycloakOptions options, AppSurfaceKeycloakSupervisedOptions execution)
     {
         options.ClientMode = KeycloakClientMode.Confidential;

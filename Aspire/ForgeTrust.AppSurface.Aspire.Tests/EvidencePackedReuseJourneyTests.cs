@@ -1,6 +1,6 @@
 using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Coverage;
@@ -24,8 +24,8 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         var temporaryRoot = new DirectoryInfo(Path.GetTempPath()).Root;
         var applicationRoot = new DirectoryInfo(AppContext.BaseDirectory).Root;
 
-        Assert.Equal(temporaryRoot.FullName, PhysicalDirectory(temporaryRoot));
-        Assert.Equal(applicationRoot.FullName, PhysicalDirectory(applicationRoot));
+        Assert.Equal(temporaryRoot.FullName, TestPathUtils.ResolveDirectoryAliases(temporaryRoot.FullName));
+        Assert.Equal(applicationRoot.FullName, TestPathUtils.ResolveDirectoryAliases(applicationRoot.FullName));
     }
 
     [Fact]
@@ -80,7 +80,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             var first = CreateScratchDirectory(repository, parent);
             var second = CreateScratchDirectory(repository, parent);
             Assert.NotEqual(first, second);
-            Assert.Equal(PhysicalDirectory(new DirectoryInfo(parent)), Directory.GetParent(first)!.FullName);
+            Assert.Equal(TestPathUtils.ResolveDirectoryAliases(parent), Directory.GetParent(first)!.FullName);
             Assert.True(Directory.Exists(first));
             Assert.True(Directory.Exists(second));
             if (OperatingSystem.IsWindows())
@@ -360,6 +360,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
     /// A configured parent receives a random private child (Unix mode 0700 or protected current-user Windows ACL),
     /// including when runner diagnostics and platform temporary storage occupy different volumes.
     /// Successful journeys delete only their child; failures retain it. Without a parent, BCL temporary creation is used.
+    /// <see cref="TestPathUtils.ResolveDirectoryAliases"/> follows aliases in each component with a 40-level recursion limit.
     /// Physical paths reject a diagnostics parent that resolves into the checkout. This is trusted runner setup,
     /// not an adversarial filesystem sandbox. The caller owns cleanup and must not treat retained logs as acceptance.
     /// </remarks>
@@ -370,8 +371,8 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         {
             if (!Path.IsPathFullyQualified(diagnosticsParent) || !Directory.Exists(diagnosticsParent))
                 throw new ArgumentException("Packed journey diagnostics require an existing absolute parent.", nameof(diagnosticsParent));
-            parent = PhysicalDirectory(new DirectoryInfo(diagnosticsParent));
-            var checkout = Path.TrimEndingDirectorySeparator(PhysicalDirectory(new DirectoryInfo(repository)));
+            parent = TestPathUtils.ResolveDirectoryAliases(diagnosticsParent);
+            var checkout = Path.TrimEndingDirectorySeparator(TestPathUtils.ResolveDirectoryAliases(repository));
             using var checkoutLease = CoverageRunOutputLease.AcquireArtifactDirectory(checkout, false, false)
                 ?? throw new IOException("The checkout identity is unavailable.");
             for (var ancestor = new DirectoryInfo(parent); ancestor is not null; ancestor = ancestor.Parent)
@@ -383,8 +384,8 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             }
         }
 
-        if (parent is null) return PhysicalDirectory(Directory.CreateTempSubdirectory("evidence-packed-journey-"));
-        var destination = Path.Join(parent, "evidence-packed-journey-" + Guid.NewGuid().ToString("N"));
+        if (parent is null) return TestPathUtils.ResolveDirectoryAliases(Directory.CreateTempSubdirectory("evidence-packed-journey-").FullName);
+        var destination = TestPathUtils.PathUnder(parent, "evidence-packed-journey-" + Guid.NewGuid().ToString("N"));
         if (OperatingSystem.IsWindows())
         {
             var owner = WindowsIdentity.GetCurrent().User ?? throw new IOException("Current Windows user has no security identifier.");
@@ -396,15 +397,6 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             new DirectoryInfo(destination).Create(security);
         }
         else Directory.CreateDirectory(destination, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        return PhysicalDirectory(new DirectoryInfo(destination));
-    }
-
-    private static string PhysicalDirectory(DirectoryInfo directory)
-    {
-        // Volume and UNC roots are terminal; Windows cannot inspect them as links.
-        if (directory.Parent is not { } parent) return directory.FullName;
-        if (directory.ResolveLinkTarget(returnFinalTarget: true) is { } target)
-            return PhysicalDirectory(new DirectoryInfo(target.FullName));
-        return TestPathUtils.PathUnder(PhysicalDirectory(parent), directory.Name);
+        return TestPathUtils.ResolveDirectoryAliases(destination);
     }
 }

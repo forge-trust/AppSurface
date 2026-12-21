@@ -511,6 +511,9 @@ internal static partial class PathPolicyCompilation
             "ForgeTrust.AppSurface.Evidence.Validation.csproj");
         var aspireTestsProject = PathUtils.PathUnder(snapshotRoot, "Aspire", "ForgeTrust.AppSurface.Aspire.Tests",
             "ForgeTrust.AppSurface.Aspire.Tests.csproj");
+        var configTestsProject = PathUtils.PathUnder(snapshotRoot, "Config", "ForgeTrust.AppSurface.Config.Tests",
+            "ForgeTrust.AppSurface.Config.Tests.csproj");
+        var configConsumer = PathUtils.PathUnder(snapshotRoot, "tests", "config-package-consumer");
         var docsTestsProject = PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests",
             "ForgeTrust.AppSurface.Docs.Tests.csproj");
         var razorIntegrationProject = PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests",
@@ -522,6 +525,14 @@ internal static partial class PathPolicyCompilation
                 = validationProject,
             [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-cli", "OwnedChildTests.cs")]
                 = aspireTestsProject,
+            [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-cli", "AlphaDecisionTests.cs")]
+                = aspireTestsProject,
+            // verify_config_package_consumer.py stages these together in Consumer.csproj outside the checkout.
+            [PathUtils.PathUnder(configConsumer, "Program.cs")] = configTestsProject,
+            [PathUtils.PathUnder(configConsumer, "EnvironmentCandidateInspectionProof.cs")] = configTestsProject,
+            [PathUtils.PathUnder(configConsumer, "ExplicitRegistrationExample.cs")] = configTestsProject,
+            [PathUtils.PathUnder(configConsumer, "WorkerRootConfigs.cs")] = configTestsProject,
+            [PathUtils.PathUnder(configConsumer, "WorkerStageProof.cs")] = configTestsProject,
             [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests", "TestData", "Issue164CSharpApi", "ApiFixtures.cs")]
                 = docsTestsProject,
             [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests", "TestData", "Issue164CSharpApi", "ChildFixtures.cs")]

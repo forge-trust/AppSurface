@@ -8,7 +8,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 internal static class CoverageCapabilityFixture
 {
     /// <summary>Writes a real evaluation-only solution matching the runner's single-target capability response.</summary>
-    internal static async Task WriteSolutionAsync(EvidenceIdentityCoverageTests.TestRepository repository,
+    internal static async Task WriteSolutionAsync(EvidenceTestRepository repository,
         string solution = "sample.slnx")
     {
         const string project = "tests/Sample.Tests/Sample.Tests.csproj";

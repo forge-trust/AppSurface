@@ -17,7 +17,10 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     private readonly SdkFixture _fixture;
 
     /// <summary>Shares one disposable, offline-restored SDK project between the driver cases.</summary>
-    public CoverageReloadSdkTests(SdkFixture fixture) => _fixture = fixture;
+    public CoverageReloadSdkTests(SdkFixture fixture)
+    {
+        _fixture = fixture;
+    }
 
     /// <summary>Checks the inline leaf, mixed child fallback, and web-only refusal for each driver.</summary>
     [Theory]
@@ -155,9 +158,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     {
         internal const string DotNetKey = "DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE";
         internal const string WebKey = "ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE";
-        // The driver proofs retain their independently pinned Coverlet versions.
-        private const string CollectorVersion = "10.0.1";
-        private const string MsbuildVersion = "10.0.1";
         private readonly TestDirectory _directory = TestDirectory.Create();
         private string? _unavailable;
         internal string Root => _directory.Path;
@@ -170,15 +170,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             if (string.IsNullOrWhiteSpace(source))
                 source = TestPathUtils.PathUnder(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
             source = Path.GetFullPath(source);
-            (string Id, string Version)[] packages =
-            [
-                (SdkTestPackageVersions.TestSdkId, SdkTestPackageVersions.TestSdkVersion),
-                (SdkTestPackageVersions.XunitId, SdkTestPackageVersions.XunitVersion),
-                (SdkTestPackageVersions.XunitRunnerId, SdkTestPackageVersions.XunitRunnerVersion),
-                ("coverlet.collector", CollectorVersion),
-                ("coverlet.msbuild", MsbuildVersion)
-            ];
-            if (packages.Any(package => !File.Exists(SdkTestPackageVersions.CachePath(source, package.Id, package.Version))))
+            if (!SdkTestPackageVersions.HasCoveragePackages(source))
             {
                 _unavailable = "The offline VSTest and Coverlet packages are not in the local NuGet cache.";
                 return;
@@ -362,11 +354,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                     <VSTestSetting Condition="'$(T5_CASE)' == 'paths-vstest' or '$(T5_CASE)' == 'paths-cli'">probe.runsettings</VSTestSetting>
                   </PropertyGroup>
                   <ItemGroup>
-                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="{{SdkTestPackageVersions.TestSdkVersion}}" />
-                    <PackageReference Include="xunit" Version="{{SdkTestPackageVersions.XunitVersion}}" />
-                    <PackageReference Include="xunit.runner.visualstudio" Version="{{SdkTestPackageVersions.XunitRunnerVersion}}" />
-                    <PackageReference Include="coverlet.collector" Version="{{CollectorVersion}}" />
-                    <PackageReference Include="coverlet.msbuild" Version="{{MsbuildVersion}}" />
+                    {{string.Join(Environment.NewLine, SdkTestPackageVersions.CoverageReferences())}}
                     <ProjectReference Include="../Subject/Subject.csproj" />
                   </ItemGroup>
                   <Target Name="RecordRestore" BeforeTargets="Restore" Condition="'$(T5_OBSERVATIONS)' != ''">

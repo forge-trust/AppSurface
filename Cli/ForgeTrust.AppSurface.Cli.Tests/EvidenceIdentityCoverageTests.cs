@@ -11,7 +11,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task FixtureOwnsItsCreatedDirectoryDespiteInheritedGitOverrides()
     {
-        using var outside = await TestRepository.CreateAsync();
+        using var outside = await EvidenceTestRepository.CreateAsync();
         await outside.WriteAsync("sentinel.txt", "caller-owned bytes");
         await outside.CommitAsync();
         var outsideIndex = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(outside.Root, ".git", "index"));
@@ -30,7 +30,7 @@ public sealed class EvidenceIdentityCoverageTests
         try
         {
             foreach (var (name, value) in overrides) Environment.SetEnvironmentVariable(name, value);
-            using (var created = await TestRepository.CreateAsync())
+            using (var created = await EvidenceTestRepository.CreateAsync())
             {
                 ownedRoot = created.Root;
                 Assert.NotEqual(outside.Root, ownedRoot);
@@ -54,7 +54,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task InvalidMaterialDoesNotProduceReusableIdentityOrLeakMaterial()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/input.txt", "stable input");
         await repository.CommitAsync();
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", [], [], [], 10)
@@ -74,7 +74,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task ToolResourceAndMaterialChangesEachInvalidateTheContentIdentity()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/input.txt", "stable input");
         await repository.CommitAsync();
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", ["database"], [], [], 10)
@@ -107,7 +107,7 @@ public sealed class EvidenceIdentityCoverageTests
     [InlineData(true)]
     public async Task PatchGateRequiresTwoValidMatchingDigestsAndNormalizesHexCase(bool branchOnly)
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/input.txt", "stable input");
         await repository.CommitAsync();
         var gate = branchOnly
@@ -138,7 +138,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task TransitiveResourceClosureRequiresEveryDeclarationAndIdentity()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/input.txt", "stable input");
         await repository.CommitAsync();
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", ["api"], [], [], 10)
@@ -174,7 +174,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task SharedTransitiveDependencyChangesInvalidateTheProducerResourceIdentity()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("input.txt", "stable input");
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", ["left", "right"], [], [], 10)
         { Inputs = new(["input.txt"], []) };
@@ -196,7 +196,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task IncludeAndExcludePatternsSelectOnlyTheDeclaredPortableInventory()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/a/keep-one.txt", "one");
         await repository.WriteAsync("src/a/omit-one.txt", "excluded");
         await repository.WriteAsync("src/b/keep-two.txt", "two");
@@ -215,7 +215,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task InvalidExcludeAndIncompleteRepositoryInventoryRefuseIdentity()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/input.txt", "stable input");
         await repository.CommitAsync();
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", [], [], [], 10)
@@ -242,7 +242,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task MaterialAcceptsPairedSurrogatesAndRejectsMalformedUtf16WithoutLeakingValues()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/input.txt", "stable input");
         await repository.CommitAsync();
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", [], [], [], 10)
@@ -265,7 +265,7 @@ public sealed class EvidenceIdentityCoverageTests
     [InlineData(false, true)]
     public async Task NullMaterialKeyOrValueReturnsSafeIneligibility(bool nullKey, bool nullValue)
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/input.txt", "stable input");
         await repository.CommitAsync();
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", [], [], [], 10)
@@ -284,7 +284,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task UnderreportedMaterialCountCannotAdmitMoreThanTheEntryLimit()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("input.txt", "stable");
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", [], [], [], 10)
         { Inputs = new EvidenceProducerInputs(["input.txt"], []) };
@@ -303,7 +303,7 @@ public sealed class EvidenceIdentityCoverageTests
     [Fact]
     public async Task IdentityHashesTheSameMaterialEnumerationItValidated()
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("input.txt", "stable");
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", [], [], [], 10)
         { Inputs = new EvidenceProducerInputs(["input.txt"], []) };
@@ -326,7 +326,7 @@ public sealed class EvidenceIdentityCoverageTests
     [InlineData("\u0800")]
     public async Task BoundedReplacementEncodedMaterialRemainsUsable(string value)
     {
-        using var repository = await TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("input.txt", "stable");
         var producer = new EvidenceProducerDeclaration("producer", "check", "1", [], [], [], 10)
         { Inputs = new EvidenceProducerInputs(["input.txt"], []) };
@@ -358,7 +358,7 @@ public sealed class EvidenceIdentityCoverageTests
             [File("a/kept"), File("z/removed")], [File("a/kept")]));
     }
 
-    private static Task<EvidenceProducerIdentityResult> BuildIdentityAsync(TestRepository repository,
+    private static Task<EvidenceProducerIdentityResult> BuildIdentityAsync(EvidenceTestRepository repository,
         EvidenceProducerDeclaration producer, IReadOnlyList<EvidenceResourceDeclaration> resources,
         IReadOnlyDictionary<string, string> resourceIdentities, string? plannedPatch = null, string? capturedPatch = null,
         IReadOnlyDictionary<string, string>? material = null, string? repositoryRoot = null)
@@ -400,66 +400,5 @@ public sealed class EvidenceIdentityCoverageTests
         }
 
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
-    }
-
-    internal sealed class TestRepository : IDisposable
-    {
-        private readonly TestDirectory _directory;
-
-        private TestRepository(string root, TestDirectory directory)
-        {
-            _directory = directory;
-            Root = root;
-        }
-
-        internal string Root { get; }
-        internal static async Task<TestRepository> CreateAsync()
-        {
-            var created = Directory.CreateTempSubdirectory("evidence-identity-coverage-");
-            var directory = new TestDirectory(created.FullName);
-            try
-            {
-                // Resolve the owned directory independently of Git, including macOS /var -> /private/var.
-                var repository = new TestRepository(PhysicalDirectory(created), directory);
-                await repository.GitAsync("init", "--quiet");
-                await repository.GitAsync("config", "user.email", "test@example.invalid");
-                await repository.GitAsync("config", "user.name", "Identity Coverage Test");
-                await repository.GitAsync("config", "commit.gpgsign", "false");
-                await repository.GitAsync("config", "core.hooksPath", TestPathUtils.PathUnder(repository.Root, "no-hooks"));
-                var gitRoot = Path.GetFullPath((await repository.GitAsync("rev-parse", "--show-toplevel")).Trim());
-                if (!string.Equals(repository.Root, gitRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                    throw new InvalidOperationException("Git did not initialize the fixture-owned directory.");
-                return repository;
-            }
-            catch
-            {
-                // Never use a Git-derived path as deletion authority, even when initialization fails.
-                directory.Dispose();
-                throw;
-            }
-        }
-
-        private static string PhysicalDirectory(DirectoryInfo directory)
-        {
-            if (directory.Parent is not { } parent) return directory.FullName;
-            if (directory.ResolveLinkTarget(returnFinalTarget: true) is { } target)
-                return PhysicalDirectory(new DirectoryInfo(target.FullName));
-            return TestPathUtils.PathUnder(PhysicalDirectory(parent), directory.Name);
-        }
-        internal async Task WriteAsync(string path, string contents)
-        {
-            var fullPath = TestPathUtils.PathUnder(Root, path);
-            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-            await File.WriteAllTextAsync(fullPath, contents);
-        }
-        internal async Task CommitAsync()
-        {
-            await GitAsync("add", "--all");
-            await GitAsync("commit", "--quiet", "--allow-empty", "-m", "identity coverage");
-        }
-        private Task<string> GitAsync(params string[] arguments)
-            => EvidenceGitTestRunner.RunAsync(Root, arguments);
-
-        public void Dispose() => _directory.Dispose();
     }
 }

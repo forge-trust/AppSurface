@@ -31,9 +31,7 @@ public static class TestHostDefaults
         var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var name in inheritedNames)
         {
-            var normalized = name.Replace("__", ":", StringComparison.Ordinal);
-            if (normalized.Equals("DOTNET_" + Key, StringComparison.OrdinalIgnoreCase)
-                || normalized.Equals("ASPNETCORE_" + Key, StringComparison.OrdinalIgnoreCase))
+            if (TestConfigurationReload.EnvironmentSource(name) is not null)
             {
                 environment[name] = null;
             }

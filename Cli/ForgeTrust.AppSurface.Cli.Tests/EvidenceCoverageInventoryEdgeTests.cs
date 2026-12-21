@@ -164,9 +164,9 @@ public sealed class EvidenceCoverageInventoryEdgeTests
         var custodyRoot = TestPathUtils.PathUnder(directory.Path, "custody");
         var finalReportRoot = TestPathUtils.PathUnder(directory.Path, "ordinary-reports");
         var writer = new EvidenceArtifactWriter(declaration, custodyRoot);
-        var runner = new FixtureProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
+        var runner = new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            runner, new FixtureReportGenerator(), TimeProvider.System)));
+            runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
         await using var childLifetime = EvidenceChildLifetimeSession.Start("inventory-cap-" + Guid.NewGuid().ToString("N"));
 
         var execution = await adapter.RunWithInventoryAsync(new(
@@ -219,9 +219,9 @@ public sealed class EvidenceCoverageInventoryEdgeTests
             : "occupied by a regular file";
         Directory.CreateDirectory(Path.GetDirectoryName(occupied)!);
         await File.WriteAllTextAsync(occupied, sentinel);
-        var runner = new FixtureProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
+        var runner = new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            runner, new FixtureReportGenerator(), TimeProvider.System)));
+            runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
 
         var execution = await adapter.RunWithInventoryAsync(new(
             Producer: declaration,
@@ -259,9 +259,9 @@ public sealed class EvidenceCoverageInventoryEdgeTests
             CoverageExecution = new EvidenceCoverageExecutionOptions(TestResults: EvidenceCoverageTestResultFormat.Junit),
         };
         var runRoot = TestPathUtils.PathUnder(directory.Path, "run");
-        var runner = new FixtureProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
+        var runner = new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            runner, new FixtureReportGenerator(), TimeProvider.System)));
+            runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
 
         var execution = await adapter.RunWithInventoryAsync(new(
             Producer: declaration,
@@ -276,7 +276,7 @@ public sealed class EvidenceCoverageInventoryEdgeTests
         Assert.Null(execution.Result.Artifacts);
         Assert.Equal("reuse.child_lifetime_required", execution.InventoryIneligibilityReason);
         Assert.Contains(runRoot, execution.Result.Diagnostic!, StringComparison.Ordinal);
-        Assert.Equal(Cobertura, await File.ReadAllTextAsync(TestPathUtils.PathUnder(runRoot, "coverage", "coverage.cobertura.xml")));
+        Assert.Equal(CoverageEvidenceFixture.Cobertura, await File.ReadAllTextAsync(TestPathUtils.PathUnder(runRoot, "coverage", "coverage.cobertura.xml")));
         foreach (var report in new[] { "coverage-gate.json", "coverage-gate.md", "timings.json", "summary.txt" })
             Assert.True(File.Exists(TestPathUtils.PathUnder(runRoot, "coverage", report)), report);
         Assert.NotEmpty(await File.ReadAllTextAsync(TestPathUtils.PathUnder(runRoot, "coverage", "summary.txt")));
@@ -353,7 +353,7 @@ public sealed class EvidenceCoverageInventoryEdgeTests
         var reportRoot = TestPathUtils.PathUnder(directory.Path, "ordinary-reports");
         var writer = new EvidenceArtifactWriter(declaration, custodyRoot);
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            new FixtureProcessRunner("tests/Sample.Tests/Sample.Tests.csproj"), new FixtureReportGenerator(), TimeProvider.System)));
+            new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj"), new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
 
         var execution = await adapter.RunWithInventoryAsync(new(
             Producer: declaration,
@@ -385,56 +385,5 @@ public sealed class EvidenceCoverageInventoryEdgeTests
     {
         public Task<CoverageRunMergeResult> MergeAsync(IReadOnlyList<string> coverageFiles, string outputDirectory, CancellationToken cancellationToken)
             => throw new InvalidOperationException("Admission refusal must happen before report generation.");
-    }
-
-    private const string Cobertura = "<coverage lines-covered=\"10\" lines-valid=\"10\" branches-covered=\"10\" branches-valid=\"10\" line-rate=\"1\" branch-rate=\"1\"><packages /></coverage>";
-
-    internal sealed class FixtureProcessRunner(string projectPath, Action? onTestInvocation = null) : ICoverageRunProcessRunner
-    {
-        internal int InvocationCount { get; private set; }
-        internal int TestInvocationCount { get; private set; }
-
-        public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
-        {
-            InvocationCount++;
-            request.Lease.Complete();
-            if (request.Arguments[0] == "sln") return new(0, $"Project(s)\n----------\n{projectPath}\n");
-            if (request.Arguments[0] == "msbuild")
-            {
-                return CoverageCapabilityFixture.Evaluate(request);
-            }
-            if (request.OutputFile is not null)
-                await File.WriteAllTextAsync(request.OutputFile, "fixture process output", cancellationToken);
-            if (request.Arguments[0] == "test")
-            {
-                TestInvocationCount++;
-                onTestInvocation?.Invoke();
-                var resultIndex = request.Arguments.ToList().IndexOf("--results-directory");
-                var raw = TestPathUtils.PathUnder(request.Arguments[resultIndex + 1], "collector");
-                Directory.CreateDirectory(raw);
-                await File.WriteAllTextAsync(TestPathUtils.PathUnder(raw, "coverage.cobertura.xml"), Cobertura, cancellationToken);
-                var junitLogger = request.Arguments.FirstOrDefault(argument => argument.StartsWith("--logger:junit;LogFilePath=", StringComparison.Ordinal));
-                if (junitLogger is not null)
-                {
-                    var junitPath = junitLogger["--logger:junit;LogFilePath=".Length..];
-                    Directory.CreateDirectory(Path.GetDirectoryName(junitPath)!);
-                    await File.WriteAllTextAsync(junitPath, "<testsuites><testsuite tests=\"1\" /></testsuites>", cancellationToken);
-                }
-            }
-            return new(0, "fixture output");
-        }
-    }
-
-    internal sealed class FixtureReportGenerator : ICoverageRunReportGenerator
-    {
-        public async Task<CoverageRunMergeResult> MergeAsync(IReadOnlyList<string> coverageFiles, string outputDirectory, CancellationToken cancellationToken)
-        {
-            Directory.CreateDirectory(outputDirectory);
-            var cobertura = TestPathUtils.PathUnder(outputDirectory, "Cobertura.xml");
-            var summary = TestPathUtils.PathUnder(outputDirectory, "Summary.txt");
-            await File.WriteAllTextAsync(cobertura, Cobertura, cancellationToken);
-            await File.WriteAllTextAsync(summary, "fixture summary", cancellationToken);
-            return new(0, cobertura, summary);
-        }
     }
 }

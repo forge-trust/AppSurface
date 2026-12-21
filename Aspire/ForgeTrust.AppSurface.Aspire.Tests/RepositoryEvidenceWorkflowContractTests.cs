@@ -122,6 +122,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     [Theory]
     [InlineData("code-quality.yml", "dotnet-format", "Build project")]
     [InlineData("package-gate.yml", "package-gate", "Run and verify scoped package evidence")]
+    [InlineData("build.yml", "path-policy", "Check pull request path policy")]
     [InlineData("build.yml", "coverage-collection", "Verify Durable template release artifact transport")]
     [InlineData("package-artifacts.yml", "package-artifacts", "Verify package artifacts")]
     [InlineData("nuget-prerelease-publish.yml", "pack-and-verify", "Verify package artifacts")]

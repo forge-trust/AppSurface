@@ -2367,6 +2367,50 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public async Task LoadAsync_BindsGeneratedConfigAndPackedCliConsumersToSeparateTestOwners()
+    {
+        using var scratch = new ScratchDirectory();
+        const string configProject = "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj";
+        const string aspireProject = "Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj";
+        const string config = "tests/config-package-consumer";
+        const string cli = "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-cli";
+        WriteFile(scratch.Snapshot, configProject, ExcludedFixtureTestProject("fixtures/**/*.cs"));
+        WriteFile(scratch.Snapshot, aspireProject, ExcludedFixtureTestProject("fixtures/**/*.cs"));
+
+        var fixtures = new[]
+        {
+            (Directory: config, Project: configProject, Files: new[] { "Program.cs", "EnvironmentCandidateInspectionProof.cs",
+                "ExplicitRegistrationExample.cs", "WorkerRootConfigs.cs", "WorkerStageProof.cs" }),
+            (Directory: cli, Project: aspireProject, Files: new[] { "AlphaDecisionTests.cs", "OwnedChildTests.cs" })
+        };
+        var sources = new List<string>();
+        foreach (var fixture in fixtures)
+        {
+            foreach (var file in fixture.Files)
+            {
+                var path = TestPathUtils.RelativePath(fixture.Directory, file).Replace('\\', '/');
+                WriteFile(scratch.Snapshot, path, File.ReadAllText(TestPathUtils.PathUnder(FindRepositoryRoot(), path.Split('/'))));
+                sources.Add(path);
+            }
+        }
+
+        var contexts = await scratch.LoadAsync(sources);
+
+        Assert.Equal(sources.Order(StringComparer.Ordinal), contexts.Select(context => context.Path));
+        foreach (var fixture in fixtures)
+        {
+            var owner = new PathPolicyOwner(fixture.Project, "net10.0", "Release", fixture.Directory);
+            var group = contexts.Where(context => context.Owner == owner).ToArray();
+            Assert.Equal(fixture.Files.Length, group.Length);
+            Assert.All(group, context =>
+            {
+                Assert.True(context.IsTest);
+                Assert.Same(group[0].Model.Compilation, context.Model.Compilation);
+            });
+        }
+    }
+
+    [Fact]
     public async Task LoadAsync_AssignsExplicitlyExcludedIssue164FixturesToTheirTestProjectOwners()
     {
         using var scratch = new ScratchDirectory();

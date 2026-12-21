@@ -318,11 +318,7 @@ public sealed class AppSurfaceKeycloakIdentityOptionsTests
     }
 
     private static IDistributedApplicationBuilder CreateBuilder() =>
-        DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = TestHostDefaults.GenericArguments(["--environment", "Test"]),
-            DisableDashboard = true,
-        });
+        SyntheticAspireHostFixture.CreateForEnvironment("Test");
 
     private static AppSurfaceKeycloakException AssertInvalidOptions(Action action)
     {
