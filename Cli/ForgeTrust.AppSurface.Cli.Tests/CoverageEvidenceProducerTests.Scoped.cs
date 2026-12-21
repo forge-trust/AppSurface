@@ -36,6 +36,7 @@ public sealed partial class CoverageEvidenceProducerTests
         Assert.Equal(ScopedCoverageReceipt.ReceiptRelativePath, artifact.RelativePath);
         var arguments = Assert.Single(fixture.Runner.TestArguments);
         Assert.Contains(TestPathUtils.PathUnder(fixture.Root, ScopedProject), arguments);
+        Assert.Contains("--logger:console;verbosity=normal", arguments);
         Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage-scoped", ScopedProducerId, "coverage-patch-targets.json")));
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage", "coverage-gate.json")));
         using var receipt = fixture.ReadReceipt();
