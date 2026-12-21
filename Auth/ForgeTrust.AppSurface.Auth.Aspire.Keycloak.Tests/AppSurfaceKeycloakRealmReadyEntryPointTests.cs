@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection.Metadata;
 using System.Runtime.Versioning;
 using System.Security.Authentication;
 using System.Security.Cryptography;
@@ -14,6 +15,22 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
 public sealed class AppSurfaceKeycloakRealmReadyEntryPointTests
 {
+    [Fact]
+    public void NativeCoverageResolvesGeneratedCommandDocumentsUnderTheWorkerProject()
+    {
+        var pdb = Path.ChangeExtension(typeof(AppSurfaceKeycloakRealmReadyEntryPoint).Assembly.Location, ".pdb");
+        using var stream = File.OpenRead(pdb);
+        using var provider = MetadataReaderProvider.FromPortablePdbStream(stream);
+        var reader = provider.GetMetadataReader();
+        var documents = reader.Documents.Select(handle => reader.GetString(reader.GetDocument(handle).Name)).ToArray();
+        var commands = Assert.Single(documents, file => Path.GetFileName(file) == "WorkerCommands.cs");
+        var generated = documents.Where(file => file.Contains("CliFx.Generators", StringComparison.Ordinal)).ToArray();
+
+        Assert.NotEmpty(generated);
+        var expected = TestPathUtils.PathUnder(Path.GetDirectoryName(commands)!, "obj") + Path.DirectorySeparatorChar;
+        Assert.All(generated, file => Assert.StartsWith(expected, file, StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData("localhost", "application", "application")]
     [InlineData("localhost", " \t", null)]

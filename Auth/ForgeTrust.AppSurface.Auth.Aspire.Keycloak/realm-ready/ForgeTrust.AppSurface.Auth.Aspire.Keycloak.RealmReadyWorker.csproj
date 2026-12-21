@@ -15,6 +15,10 @@
   <!-- Keep default build outputs out of source globbing when native coverage relocates them. -->
   <PropertyGroup Condition="'$(AppSurfaceKeycloakWorkerBuildRoot)' != ''">
     <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**</DefaultItemExcludes>
+    <!-- Keep CliFx document paths in the worker's normal source tree for native coverage fan-in. -->
+    <_WorkerObj>$(BaseIntermediateOutputPath.Replace(',', ',,').Replace('=', '=='))</_WorkerObj>
+    <_WorkerSource>$(MSBuildProjectDirectory.Replace(',', ',,').Replace('=', '=='))</_WorkerSource>
+    <PathMap>$(_WorkerObj)=$(_WorkerSource)/obj/,$(PathMap)</PathMap>
   </PropertyGroup>
 
   <ItemGroup>

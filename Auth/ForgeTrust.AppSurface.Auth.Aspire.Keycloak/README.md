@@ -188,6 +188,11 @@ the referenced project outputs first. The nested worker publish disables project
 output. The worker no longer has a reference back to its adapter. Use a normal build-enabled pack after source changes.
 A `--no-build` pack requires matching, previously built project-reference outputs.
 
+The [native coverage jobs](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) set
+`AppSurfaceKeycloakWorkerBuildRoot` to keep worker build outputs outside the checkout. The worker maps the relocated
+intermediate directory to `realm-ready/obj/` in its debug symbols so [coverage fan-in](../../guides/coverage-fan-in.md)
+can resolve CliFx-generated sources under the repository root. The files stay in the external build directory.
+
 AppHosts that reference the adapter project get the same worker publish payload under
 `appsurface-keycloak-realm-ready/` through the SDK's project-reference output and publish copy steps.
 Supervised startup requires a dedicated worker directory so container staging copies only that payload.
