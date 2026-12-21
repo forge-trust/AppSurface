@@ -22,6 +22,17 @@ await WebApp<ExampleModule>.RunAsync(args);
 
 A dependent module is another module registered by a module through `RegisterDependentModules`. Use dependencies when one module needs another module's services, options, middleware, endpoints, or host behavior.
 
+In the [web example](../examples/web-app/README.md), you can trace OpenAPI back to
+[Scalar's registration](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Web.Scalar/AppSurfaceWebScalarModule.cs).
+The [dependency builder](https://github.com/forge-trust/AppSurface/blob/main/ForgeTrust.AppSurface.Core/ModuleDependencyBuilder.cs)
+registers each concrete dependency type once, even when two modules ask for it.
+
+:::likec4 appsurface modules
+ExampleModule adds Observability and Scalar. Scalar adds OpenAPI. The arrows show declarations inside one process. Use **Navigate to view** on ExampleModule to step through startup.
+:::
+
+See [the other architecture diagrams](architecture.md) or follow the [startup hooks](../start-here/first-success-path.md#repo-first-path).
+
 ## Host Module
 
 A host module participates in .NET host setup through the core module lifecycle. `IAppSurfaceHostModule` is the core contract for modules that can configure services and host behavior.

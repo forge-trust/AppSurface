@@ -1,4 +1,4 @@
-import React, { useState, useSyncExternalStore } from 'react'
+import React, { useEffect, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { LayoutGroup, MotionConfig } from 'motion/react'
 import plexSansBytes from '@fontsource-variable/ibm-plex-sans/files/ibm-plex-sans-latin-wght-normal.woff2'
@@ -145,7 +145,14 @@ function LikeC4Mount({ navigationState, layoutGroupId }) {
   const colorScheme = useSyncExternalStore(subscribeToTheme, docsColorScheme)
   const viewInfo = Model.views.get(viewId)
   const viewType = viewInfo?.type
-  const viewVariant = viewInfo?.variant
+  const requestedVariant = viewType === 'dynamic' ? viewInfo.variant : undefined
+  const [dynamicViewVariant, setDynamicViewVariant] = useState(requestedVariant)
+
+  // LikeC4 processes variant switches before view changes. Switching both in one
+  // render can restore the previous diagram. Apply the layout after navigation.
+  useEffect(() => {
+    setDynamicViewVariant(requestedVariant)
+  }, [requestedVariant])
 
   function onNavigateTo(nextViewId) {
     if (!Model.views.has(nextViewId)) return
@@ -157,7 +164,7 @@ function LikeC4Mount({ navigationState, layoutGroupId }) {
     viewId,
     colorScheme,
     onNavigateTo,
-    dynamicViewVariant: viewType === 'dynamic' ? viewVariant : undefined,
+    dynamicViewVariant,
     enableDynamicViewWalkthrough: viewType === 'dynamic',
     enableElementDetails: true,
     enableRelationshipDetails: true,

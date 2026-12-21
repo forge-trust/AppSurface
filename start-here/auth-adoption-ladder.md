@@ -55,6 +55,15 @@ Sharp edges: a healthy Keycloak container is not proof that the intended realm, 
 
 ## Adopt Without Changing Enforcement
 
+In the [Auth and RazorWire example](../examples/auth-web-razorwire-proof/README.md), open `/?proofUser=viewer`
+to see the forbidden branch. Then request `/api/auth-proof?proofUser=viewer` to see `403`. The sample
+reads the persona on each request. Without the query parameter or an `X-Proof-User` header, the API
+returns `401` for an anonymous caller. Both paths evaluate the host's `OperatorsOnly` policy.
+
+:::likec4 appsurface authorization
+The API uses the policy result to choose an HTTP response. RazorWire uses it to select HTML. A caller can bypass the page, so enforce access at the endpoint even when the page hides a control.
+:::
+
 For an existing ASP.NET Core app, the safest adoption path is:
 
 1. Leave authentication handlers, middleware order, policy definitions, identity provider setup, user stores, and production behavior in the host app.
