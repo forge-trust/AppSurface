@@ -184,6 +184,7 @@ internal sealed class LocalEvidenceWorkflow
         };
         if (dotnet is not null)
         {
+            managedRun.RequireProducerCapacity(RepositoryEvidenceWorkflow.RequiresPackage(plan.Profile));
             run = run with { Dotnet = dotnet, Repository = repository, DiffBase = changes.BaseCommit };
             // Both the repository-wide gate and scoped routes score the same pinned local patch.
             if (RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
@@ -206,7 +207,9 @@ internal sealed class LocalEvidenceWorkflow
                     MaximumOutputBytes = 4 * 1024 * 1024,
                     Environment = new RepositoryCheckSettings(repository, dotnet, output).CommandEnvironment,
                 };
+                managedRun.Journal?.Record("packing", cleanupUnconfirmed: true);
                 var result = await managedRun.Settlement.Track(_command)(pack, cancellationToken);
+                managedRun.Journal?.Record("packed", managedRun.CleanupUnconfirmed);
                 await File.WriteAllTextAsync(PathUtils.PathUnder(output, "package-build.log"), result.StandardOutput + "\n" + result.StandardError, cancellationToken);
                 ValidationProof.Require(result.ExitCode == 0 && !result.OutputTruncated && File.Exists(package), "local candidate package build");
                 await execution.VerifySourceAsync(cancellationToken);

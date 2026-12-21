@@ -190,13 +190,66 @@ Both `local` and `local-plan` record their output path in `appsurface-local-evid
 when there is no earlier marker. It lives beside `run.lock`, relative to `git rev-parse --absolute-git-dir`.
 If writing the new marker fails before validation starts, the validator tries to remove the partial marker
 and reports the original write error.
-A crash or unconfirmed cleanup leaves the marker in place and blocks execution even with an explicit
+A crash during execution or unconfirmed child cleanup leaves the marker in place and blocks execution even with an explicit
 `--output`. After the prior validator exits, `local-plan` remains available and preserves any earlier
 marker. Remove the printed marker only after confirming all earlier validation processes have stopped,
 and keep any scratch needed for investigation. Run recovery
 planning with `--no-build --no-restore` to avoid rebuilding the validator during diagnosis. The private
 `.scratch/package-restore/` cache keeps package discovery out of restored fixtures and keeps the package-gate build warm and its worktree restore metadata usable
 between runs. Installed-consumer and cold-cache proofs still have their own isolated restores and feeds.
+
+### Retained workspaces and disk pressure
+
+[Managed local output](./LocalEvidenceOutput.cs) inventories earlier `evidence-workspace-<id>`
+directories under the worktree lock before allocating new scratch. Both managed commands report retained
+paths and logical byte counts, including older runs without journals. A compressed file can occupy less disk
+space than its logical length. The private warm restore cache and caller-owned output are outside the count.
+
+For diagnosis, use the already built validator from the affected checkout. This produces a compact plan
+and reports prior workspace sizes without starting the selected producers.
+
+```sh
+dotnet run --no-build --no-restore --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local-plan
+```
+
+The [per-run journal](./LocalEvidenceLifecycle.cs) lives in the worktree Git metadata directory under
+`appsurface-local-evidence/evidence-workspace-<id>.jsonl`. Its first record identifies the operation,
+workspace, process ID and start time. Later records track packing, host settlement, publication, disposal
+and retention as applicable. Publication records include a verified archive digest when captured for reuse.
+The validator retires the record after it removes its own workspace. A crash can leave a partial line or an
+orphan record. A journal, an absent retry marker or a newer ZIP cannot establish that an older run is safe
+to remove. Never replay a partial proof as a passing claim.
+
+A managed execution checks for a reusable pass before admitting fresh producers. The
+[storage checks](./LocalEvidenceDiskBudget.cs) apply the following defaults.
+
+- At **2.5 GiB of retained logical data per checkout**, defer another fresh producer run. This is roughly
+  one large validation. Incomplete inventory, links inside retained trees, more than 100,000 entries or
+  excessive nesting also defer production. Planning and pass reuse remain available subject to their
+  normal lock, cleanup and workspace requirements.
+- Require **6 GiB available** for managed production. The allowance covers two estimated 2.5 GiB runs
+  sharing a volume plus 1 GiB for recovery. Check before building a candidate and again before starting
+  the host, including the native scratch volume when applicable. This is a point-in-time estimate.
+  Stagger other disk-heavy work when space is tight. Workspace creation still needs the
+  [normal minimum](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/EvidenceWorkspace.cs).
+- A refusal before any producer starts preserves earlier failure diagnostics. A refusal after packing
+  keeps the candidate and its build log for inspection. A later failed or
+  cancelled attempt uses the normal diagnostic publication and conservative cleanup rules. The
+  managed limits leave CI and explicitly requested unpacked output under their existing policies.
+
+[Process cancellation](./ValidationProcessCancellation.cs) sends keyboard interrupts and Unix SIGTERM
+received by the validator through the same cooperative token. Allow the process to finish stopping children
+and draining their output. Killing a wrapper may bypass signal delivery. A hard kill can prevent finalization.
+
+For recovery, identify the exact worktree and run, inspect the journal and marker, and verify that the
+validator, child processes and readers are idle. Keep logs, receipts, reports, patches, feeds, packages and
+failed attempts together. Compact archives omit parts of scratch. Preserve every file and restore path
+when compressing evidence. Before relocating a historical workspace, independently verify a full private
+backup by restoring and comparing all paths, bytes and metadata, then check consumers and package isolation.
+The validator never sweeps previous runs or infers permission from age. For an exhausted volume, wait for
+active work to finish or free independently verified space before retrying.
+
+### Reusing a verified pass
 
 Managed `local` can reuse the last verified pass in the same worktree
 as long as the selected inputs and the entire archive still match. The worktree lock and cleanup guard also

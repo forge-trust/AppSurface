@@ -16,6 +16,62 @@ internal static class LocalEvidenceOutput
     {
         private bool _hostCleanupUnconfirmed;
 
+        /// <summary>Gets or sets the managed journal. Explicit caller-owned output does not participate.</summary>
+        internal LocalEvidenceLifecycle? Journal { get; set; }
+
+        /// <summary>Gets the prior managed workspace inventory, or null for an incomplete scan.</summary>
+        internal long? RetainedBytes { get; init; } = 0;
+
+        /// <summary>Defers fresh producers when retained data already occupies a full run's budget.</summary>
+        /// <remarks>Only checked after reuse. A deferred run has produced a plan but no proof or package.</remarks>
+        /// <param name="checkSpace">Whether to check available space before the next storage-intensive stage.</param>
+        /// <param name="readAvailableBytes">Optional volume reader for deterministic admission tests.</param>
+        internal void RequireProducerCapacity(bool checkSpace, Func<string, long>? readAvailableBytes = null)
+        {
+            if (PackageRestoreCache is null) return;
+            if (RetainedBytes is null or >= LocalEvidenceDiskBudget.EstimatedRunBytes)
+            {
+                Deferred = true;
+                throw LocalEvidenceDiskBudget.Refuse("Review retained local evidence before starting another managed run. " +
+                    "The worktree has at least 2.5 GiB of logical scratch or the inventory is incomplete. " +
+                    "Use local-plan to list retained paths. Keep all unverified evidence.");
+            }
+            if (!checkSpace) return;
+            try
+            {
+                LocalEvidenceDiskBudget.RequireAvailableSpace(Path.GetDirectoryName(PackageRestoreCache)!, readAvailableBytes);
+            }
+            catch (IOException)
+            {
+                Deferred = true;
+                throw;
+            }
+        }
+
+        /// <summary>Checks space again after packing. A refusal now leaves the candidate and its log intact.</summary>
+        /// <param name="output">The future proof directory on the managed volume.</param>
+        /// <param name="scratchParent">The native host's scratch parent, potentially on another volume.</param>
+        /// <param name="readAvailableBytes">Optional volume reader for deterministic tests.</param>
+        internal void RecheckAfterPack(string output, string scratchParent, Func<string, long>? readAvailableBytes = null)
+        {
+            try
+            {
+                LocalEvidenceDiskBudget.RequireAvailableSpace(output, readAvailableBytes);
+                LocalEvidenceDiskBudget.RequireAvailableSpace(scratchParent, readAvailableBytes);
+            }
+            catch (IOException)
+            {
+                RetainCandidate = true;
+                throw;
+            }
+        }
+
+        /// <summary>Gets whether storage admission failed after the package and build log were produced.</summary>
+        internal bool RetainCandidate { get; private set; }
+
+        /// <summary>Gets whether a planning-only admission failure occurred before any producer ran.</summary>
+        internal bool Deferred { get; private set; }
+
         /// <summary>Gets the private package-gate restore cache when output is managed.</summary>
         internal string? PackageRestoreCache { get; } = packageRestoreCache;
 
@@ -29,10 +85,18 @@ internal static class LocalEvidenceOutput
         internal bool CleanupUnconfirmed => _hostCleanupUnconfirmed || Settlement.HasUnconfirmedCleanup;
 
         /// <summary>Records that host execution must report cleanup before publishing a result.</summary>
-        internal void BeginHostExecution() => _hostCleanupUnconfirmed = true;
+        internal void BeginHostExecution()
+        {
+            _hostCleanupUnconfirmed = true;
+            Journal?.Record("host-started", cleanupUnconfirmed: true);
+        }
 
         /// <summary>Records whether the host confirmed cleanup.</summary>
-        internal void RecordHostCleanup(bool completed) => _hostCleanupUnconfirmed = !completed;
+        internal void RecordHostCleanup(bool completed)
+        {
+            _hostCleanupUnconfirmed = !completed;
+            Journal?.Record("host-returned", CleanupUnconfirmed);
+        }
 
         /// <summary>Gets the callback's outcome, even if clearing the retry marker subsequently fails.</summary>
         internal RunOutcome? Outcome { get; private set; }
@@ -188,7 +252,8 @@ internal static class LocalEvidenceOutput
         var scratch = RequireDirectory(PathUtils.PathUnder(root, RepositoryPackageProjectPaths.LocalEvidenceScratchName));
         var packageCache = PathUtils.PathUnder(scratch, "package-restore");
         RequirePlainPath(packageCache);
-        var workspace = EvidenceWorkspace.Create(scratch, new(MinimumFreeBytes: 0));
+        var retained = LocalEvidenceLifecycle.Inspect(scratch);
+        var workspace = EvidenceWorkspace.Create(scratch);
         var output = workspace.GetPath("run");
         var archivePrefix = operation == "local-plan"
             ? LocalEvidenceArchive.PlanArchivePrefix
@@ -197,22 +262,28 @@ internal static class LocalEvidenceOutput
         var reuse = operation == "local"
             ? new LocalEvidenceReuse(control, publisher.SuccessfulArchivePath)
             : null;
-        var state = new ManagedRun(packageCache, reuse);
+        LocalEvidenceLifecycle? journal = null;
+        var state = new ManagedRun(packageCache, reuse) { RetainedBytes = retained };
         var cleanup = false;
         var runFailed = false;
         var archivePublished = false;
         RunOutcome outcome;
-        ValidationConsole.Out.WriteLine("Local evidence scratch: " + output);
+
         try
         {
             try
             {
+                journal = LocalEvidenceLifecycle.Start(control, workspace.RootPath, operation);
+                state.Journal = journal;
+                RepositoryEvidenceOutputMessages.AnnounceBestEffort("Local evidence scratch: " + output);
                 outcome = await state.RunWithRetryGuardAsync(output, pending, operation, run);
+                journal.Record("settled");
                 if (outcome.Publication is { } publication)
                 {
                     var inputDigest = outcome.ReusableInputDigest;
                     var archiveDigest = await publisher.PublishSuccessAsync(publication, inputDigest is not null, cancellationToken);
                     archivePublished = true;
+                    journal.Record("published", archiveDigest: archiveDigest);
                     if (reuse is not null && inputDigest is not null && archiveDigest is not null)
                         reuse.RecordSuccess(inputDigest, archiveDigest);
                 }
@@ -220,15 +291,18 @@ internal static class LocalEvidenceOutput
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
             {
                 runFailed = true;
+                journal?.Record(exception is OperationCanceledException ? "cancelled" : "failed", state.CleanupUnconfirmed);
                 try
                 {
-                    if (Directory.Exists(output))
+                    // A storage refusal produces no execution evidence. Preserve the earlier failure ZIP.
+                    if (!state.Deferred && Directory.Exists(output))
                     {
                         publisher.PublishDiagnostic($"Failed: {exception.GetType().Name}: {exception.Message}",
                             finalized: state.Outcome?.Publication?.Manifest is not null,
                             cancelled: exception is OperationCanceledException);
+                        journal?.Record("diagnostics-published", state.CleanupUnconfirmed);
                     }
-                    cleanup = !state.CleanupUnconfirmed && await CanCleanFailedRunAsync(output);
+                    cleanup = !state.CleanupUnconfirmed && !state.RetainCandidate && await CanCleanFailedRunAsync(output);
                 }
                 catch (Exception archiveFailure) when (archiveFailure is IOException or UnauthorizedAccessException or InvalidDataException)
                 {
@@ -243,8 +317,11 @@ internal static class LocalEvidenceOutput
         }
         finally
         {
+            using var currentJournal = journal;
             if (!cleanup)
             {
+                workspace.ReleaseOwnership();
+                journal?.Record("retained", state.CleanupUnconfirmed);
                 RepositoryEvidenceOutputMessages.ReportFileFailure(
                     "Local evidence scratch retained for inspection: " + workspace.RootPath);
             }
@@ -252,12 +329,15 @@ internal static class LocalEvidenceOutput
             {
                 try
                 {
+                    journal?.Record("disposing");
                     await workspace.DisposeAsync();
+                    journal?.MarkRemoved();
                 }
-                catch (Exception exception) when ((runFailed || archivePublished)
-                    && exception is (IOException or UnauthorizedAccessException))
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
                     workspace.ReleaseOwnership();
+                    journal?.Record("disposal-failed", state.CleanupUnconfirmed);
+                    if (!runFailed && !archivePublished) throw;
                     RepositoryEvidenceOutputMessages.ReportFileFailure(
                         $"Could not remove local evidence scratch at {workspace.RootPath}: {exception.Message}");
                 }

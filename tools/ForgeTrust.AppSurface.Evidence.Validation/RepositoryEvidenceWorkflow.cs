@@ -236,6 +236,15 @@ internal static class RepositoryEvidenceWorkflow
                 EvidenceAttempt = request.EvidenceAttempt,
                 CoverageScheduleTimingsPath = ValidationInputs.OptionalPath(request.CoverageScheduleTimings, "--coverage-schedule-timings"),
             };
+
+            // Only managed local execution owns this scratch. Explicit output and CI runs retain their existing behavior.
+            if (managedRun?.PackageRestoreCache is not null)
+            {
+                if (settings is null)
+                    managedRun.RequireProducerCapacity(checkSpace: true);
+                else
+                    managedRun.RecheckAfterPack(output, settings.ScratchParent);
+            }
         }
 
         Directory.CreateDirectory(output);
