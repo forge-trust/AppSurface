@@ -316,7 +316,6 @@ public sealed class PathPolicyCompilerContextTests
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        var compilerScratch = scratch.Compiler;
         WriteDocsPackageProjects(snapshot, includeLikeC4: true);
         WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4FixtureApi.cs",
             "public sealed class LikeC4FixtureApi { }");
@@ -337,8 +336,7 @@ public sealed class PathPolicyCompilerContextTests
         const string consumer = fixture + "Fixture.cs";
         WriteFile(snapshot, consumer, "public sealed class Consumer { public LikeC4FixtureApi Value { get; } = new(); }");
 
-        var context = Assert.Single(await PathPolicyCompilation.LoadAsync(snapshot, [consumer],
-            TestDotnetHost.ResolveExisting(), compilerScratch, CancellationToken.None));
+        var context = Assert.Single(await scratch.LoadAsync([consumer]));
 
         Assert.Equal(fixture + "Consumer.csproj", context.Owner.EntryPath);
         var api = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
