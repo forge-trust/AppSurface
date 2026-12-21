@@ -981,6 +981,9 @@ public sealed class ProgramEntryPointTests
         Assert.Contains("docs export", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--repo", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--strict", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--project", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--framework", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--instance", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--public-origin", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--all-hosts", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--startup-timeout-seconds", result.AllText, StringComparison.Ordinal);
@@ -1028,6 +1031,54 @@ public sealed class ProgramEntryPointTests
     }
 
     [Fact]
+    public async Task DocsCommand_Should_Forward_Project_Framework_And_Instance()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-project-repo-");
+        var projectPath = await WriteDocsProjectAsync(TestPathUtils.PathUnder(repository.Path, "src"));
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            [
+                "docs",
+                "--project", projectPath,
+                "--framework", "net10.0",
+                "--instance", "public-docs",
+                "--strict"
+            ],
+            options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
+        Assert.Equal(
+            new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
+            projectHostArgs.ProjectLaunch);
+        Assert.DoesNotContain("--AppSurfaceDocs:Source:RepositoryRoot", projectHostArgs.Args);
+        Assert.True(projectHostArgs.StrictHarvest);
+    }
+
+    [Fact]
+    public async Task DocsProjectCommands_Should_Reject_Blank_Project_Selectors_At_The_EntryPoint()
+    {
+        foreach (var option in new[]
+                 {
+                     (Name: "--project", Message: "--project value cannot be blank"),
+                     (Name: "--framework", Message: "--framework value cannot be blank"),
+                     (Name: "--instance", Message: "--instance value cannot be blank")
+                 })
+        {
+            var runner = new CapturingAppSurfaceDocsHostRunner();
+            var result = await InvokeProgramEntryPointAsync(
+                ["docs", "preview", option.Name, " "],
+                options => RegisterRunner(options, runner));
+
+            Assert.NotEqual(0, result.ExitCode);
+            Assert.Contains(option.Message, result.AllText, StringComparison.Ordinal);
+            Assert.Null(runner.ProjectHostArgs);
+            Assert.Null(runner.Args);
+        }
+    }
+
+    [Fact]
     public async Task DocsPreviewAlias_Should_Forward_AppSurfaceDocs_Host_Arguments()
     {
         using var repository = TempDirectory.Create("appsurface-docs-repo-");
@@ -1061,6 +1112,262 @@ public sealed class ProgramEntryPointTests
         Assert.Contains("--port", runner.Args);
         Assert.Contains("5189", runner.Args);
         Assert.Contains("--all-hosts", runner.Args);
+    }
+
+    [Fact]
+    public async Task DocsPreview_Should_Forward_Project_Framework_Instance_And_Loopback_Port()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-repo-");
+        var projectPath = await WriteDocsProjectAsync(TestPathUtils.PathUnder(repository.Path, "src"));
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            [
+                "docs", "preview",
+                "--project", projectPath,
+                "--framework", "net10.0",
+                "--instance", "public-docs",
+                "--port", "5189"
+            ],
+            options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
+        Assert.Equal(
+            new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
+            projectHostArgs.ProjectLaunch);
+        Assert.Equal(TimeSpan.FromSeconds(180), projectHostArgs.StartupTimeout);
+        Assert.Contains("--urls", runner.Args!);
+        Assert.Contains("http://127.0.0.1:5189", runner.Args!);
+        Assert.DoesNotContain("--port", runner.Args!);
+        Assert.DoesNotContain("--all-hosts", runner.Args!);
+        Assert.DoesNotContain("--AppSurfaceDocs:Source:RepositoryRoot", runner.Args!);
+    }
+
+    [Theory]
+    [InlineData("exactly one absolute loopback", "http://127.0.0.1:5189;https://localhost:5190")]
+    [InlineData("Use http://127.0.0.1:0", "http://localhost:0")]
+    [InlineData("either --urls or --port", "http://127.0.0.1:5000", "--port", "5189")]
+    public async Task DocsPreview_Project_Should_Reject_Invalid_Bindings_Before_Launch(
+        string expectedMessage,
+        string urls,
+        params string[] extraArgs)
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-preview-invalid-bindings-");
+        var projectPath = await WriteDocsProjectAsync(repository.Path);
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            ["docs", "preview", "--project", projectPath, "--urls", urls, .. extraArgs],
+            options => RegisterRunner(options, runner));
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains(expectedMessage, result.AllText, StringComparison.Ordinal);
+        Assert.Null(runner.ProjectHostArgs);
+        Assert.Null(runner.Args);
+    }
+
+    [Fact]
+    public async Task DocsPreview_Should_Reject_Default_Section_Overrides_For_Named_Instance()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-preview-named-repo-");
+        var projectPath = await WriteDocsProjectAsync(repository.Path);
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            [
+                "docs", "preview",
+                "--repo", repository.Path,
+                "--project", projectPath,
+                "--instance", "public-docs",
+                "--route-root", "/reference"
+            ],
+            options => RegisterRunner(options, runner));
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("cannot be combined with --instance", result.AllText, StringComparison.Ordinal);
+        Assert.Null(runner.ProjectHostArgs);
+        Assert.Null(runner.Args);
+    }
+
+    [Fact]
+    public async Task DocsPreview_Should_Apply_Overrides_When_Instance_Is_Omitted()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-preview-default-repo-");
+        var projectPath = await WriteDocsProjectAsync(repository.Path);
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            [
+                "docs", "preview",
+                "--repo", repository.Path,
+                "--project", projectPath,
+                "--route-root", "/reference",
+                "--port", "5189"
+            ],
+            options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
+        Assert.Null(projectHostArgs.ProjectLaunch?.InstanceName);
+        Assert.Contains(repository.Path, runner.Args!);
+        Assert.Contains("--AppSurfaceDocs:Routing:RouteRootPath", runner.Args!);
+        Assert.Contains("/reference", runner.Args!);
+    }
+
+    [Fact]
+    public async Task DocsPreview_Project_Without_Repo_Should_Preserve_Host_Source_Configuration()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-project-repo-");
+        var projectPath = await WriteDocsProjectAsync(TestPathUtils.PathUnder(repository.Path, "src"));
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            ["docs", "preview", "--project", projectPath, "--port", "5189"],
+            options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
+        Assert.DoesNotContain("--AppSurfaceDocs:Source:RepositoryRoot", runner.Args!);
+        Assert.Equal(TimeSpan.FromSeconds(180), projectHostArgs.StartupTimeout);
+        Assert.Equal(Path.GetDirectoryName(projectPath), projectHostArgs.RepositoryRoot);
+    }
+
+    [Fact]
+    public async Task DocsPreview_Project_Should_Allow_Disabling_Startup_Timeout()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-project-repo-");
+        var projectPath = await WriteDocsProjectAsync(repository.Path);
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            ["docs", "preview", "--project", projectPath, "--startup-timeout-seconds", "0"],
+            options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        var projectHostArgs = Assert.IsType<AppSurfaceDocsHostArgs>(runner.ProjectHostArgs);
+        Assert.Null(projectHostArgs.StartupTimeout);
+    }
+
+    [Fact]
+    public async Task DocsVerifyHealth_Should_Reject_Project_Selection_Options()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-health-repo-");
+        var runner = new CapturingAppSurfaceDocsHealthVerifyRunner();
+
+        foreach (var option in new[]
+                 {
+                     new[] { "--project", "Site.csproj" },
+                     new[] { "--framework", "net10.0" },
+                     new[] { "--instance", "public-docs" }
+                 })
+        {
+            var args = new[] { "docs", "verify-health", "--repo", repository.Path }
+                .Concat(option)
+                .ToArray();
+            var result = await InvokeProgramEntryPointAsync(args, options => RegisterRunner(options, runner));
+
+            Assert.NotEqual(0, result.ExitCode);
+            Assert.Contains(option[0], result.AllText, StringComparison.Ordinal);
+            Assert.Null(runner.Args);
+        }
+    }
+
+    [Fact]
+    public async Task DocsExport_Should_Forward_Project_Framework_And_Instance()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-export-repo-");
+        var projectPath = await WriteDocsProjectAsync(TestPathUtils.PathUnder(repository.Path, "src"));
+        var runner = new CapturingAppSurfaceDocsExportRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            [
+                "docs", "export",
+                "--project", projectPath,
+                "--framework", "net10.0",
+                "--instance", "public-docs",
+                "--output", TestPathUtils.PathUnder(repository.Path, "export")
+            ],
+            options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        var exportArgs = Assert.IsType<AppSurfaceDocsExportArgs>(runner.Args);
+        Assert.Equal(
+            new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
+            exportArgs.HostArgs.ProjectLaunch);
+        Assert.DoesNotContain("--AppSurfaceDocs:Source:RepositoryRoot", exportArgs.HostArgs.Args);
+    }
+
+    [Fact]
+    public async Task DocsExport_Should_Reject_Default_Section_Overrides_For_Named_Instance()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-export-named-repo-");
+        var projectPath = await WriteDocsProjectAsync(repository.Path);
+        var outputPath = TestPathUtils.PathUnder(repository.Path, "export");
+        var runner = new CapturingAppSurfaceDocsExportRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            [
+                "docs", "export",
+                "--repo", repository.Path,
+                "--project", projectPath,
+                "--instance", "public-docs",
+                "--public-origin", "https://docs.example.com",
+                "--output", outputPath
+            ],
+            options => RegisterRunner(options, runner));
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("cannot be combined with --instance", result.AllText, StringComparison.Ordinal);
+        Assert.Null(runner.Args);
+    }
+
+    [Fact]
+    public async Task DocsExport_Should_Apply_Overrides_When_Instance_Is_Omitted()
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-export-default-repo-");
+        var projectPath = await WriteDocsProjectAsync(repository.Path);
+        var outputPath = TestPathUtils.PathUnder(repository.Path, "export");
+        var runner = new CapturingAppSurfaceDocsExportRunner();
+
+        var result = await InvokeProgramEntryPointAsync(
+            [
+                "docs", "export",
+                "--repo", repository.Path,
+                "--project", projectPath,
+                "--public-origin", "https://docs.example.com",
+                "--output", outputPath
+            ],
+            options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        var exportArgs = Assert.IsType<AppSurfaceDocsExportArgs>(runner.Args);
+        Assert.Null(exportArgs.HostArgs.ProjectLaunch?.InstanceName);
+        Assert.Contains(repository.Path, exportArgs.HostArgs.Args);
+        Assert.Contains("--AppSurfaceDocs:Routing:PublicOrigin", exportArgs.HostArgs.Args);
+        Assert.Contains("https://docs.example.com", exportArgs.HostArgs.Args);
+    }
+
+    [Fact]
+    public async Task DocsProjectSelection_Should_RequireProjectAndKeepPreviewOnLoopback()
+    {
+        var runner = new CapturingAppSurfaceDocsHostRunner();
+        var frameworkResult = await InvokeProgramEntryPointAsync(
+            ["docs", "--framework", "net10.0"],
+            options => RegisterRunner(options, runner));
+
+        Assert.NotEqual(0, frameworkResult.ExitCode);
+        Assert.Contains("--framework and --instance require --project.", frameworkResult.AllText, StringComparison.Ordinal);
+        Assert.Null(runner.Args);
+
+        using var repository = TempDirectory.Create("appsurface-docs-repo-");
+        var projectPath = await WriteDocsProjectAsync(repository.Path);
+        var allHostsResult = await InvokeProgramEntryPointAsync(
+            ["docs", "--project", projectPath, "--all-hosts", "--port", "5189"],
+            options => RegisterRunner(options, runner));
+
+        Assert.NotEqual(0, allHostsResult.ExitCode);
+        Assert.Contains("Project-backed Docs preview must bind to loopback.", allHostsResult.AllText, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1129,19 +1436,22 @@ public sealed class ProgramEntryPointTests
         }
     }
 
-    [Fact]
-    public async Task DocsCommand_Should_Allow_Disabling_Startup_Timeout()
+    [Theory]
+    [InlineData("0", true)]
+    [InlineData("-0", true)]
+    [InlineData("5e-324", false)]
+    public async Task DocsCommand_Should_Only_Disable_Startup_Timeout_For_Exact_Zero(string seconds, bool disabled)
     {
         using var repository = TempDirectory.Create("appsurface-docs-repo-");
         var runner = new CapturingAppSurfaceDocsHostRunner();
 
         var result = await InvokeProgramEntryPointAsync(
-            ["docs", "--repo", repository.Path, "--startup-timeout-seconds", "0"],
+            ["docs", "--repo", repository.Path, "--startup-timeout-seconds", seconds],
             options => RegisterRunner(options, runner));
 
         Assert.Equal(0, result.ExitCode);
         Assert.NotNull(runner.Args);
-        Assert.Null(runner.StartupTimeout);
+        Assert.Equal(disabled ? (TimeSpan?)null : TimeSpan.Zero, runner.StartupTimeout);
     }
 
     [Fact]
@@ -1278,6 +1588,9 @@ public sealed class ProgramEntryPointTests
         Assert.Contains("netlify", result.AllText, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("--seeds", result.AllText, StringComparison.Ordinal);
         Assert.Contains("--strict", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--project", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--framework", result.AllText, StringComparison.Ordinal);
+        Assert.Contains("--instance", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--publish-root-extras", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--port", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--urls", result.AllText, StringComparison.Ordinal);
@@ -1301,6 +1614,9 @@ public sealed class ProgramEntryPointTests
         Assert.DoesNotContain("--port", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--urls", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("--all-hosts", result.AllText, StringComparison.Ordinal);
+        Assert.DoesNotContain("--project", result.AllText, StringComparison.Ordinal);
+        Assert.DoesNotContain("--framework", result.AllText, StringComparison.Ordinal);
+        Assert.DoesNotContain("--instance", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("Application started", result.AllText, StringComparison.Ordinal);
         Assert.DoesNotContain("Run Exited - Shutting down", result.AllText, StringComparison.Ordinal);
     }
@@ -1848,6 +2164,44 @@ public sealed class ProgramEntryPointTests
         Assert.DoesNotContain("--port", args.HostArgs.Args);
         Assert.DoesNotContain("--all-hosts", args.HostArgs.Args);
         Assert.Equal(TimeSpan.FromSeconds(10), args.HostArgs.StartupTimeout);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DocsExportCommand_Project_Should_Use_Project_Startup_Default_And_Preserve_Source_Configuration(bool strictHarvest)
+    {
+        using var repository = TempDirectory.Create("appsurface-docs-project-export-repo-");
+        using var output = TempDirectory.Create("appsurface-docs-project-export-output-");
+        var projectPath = await WriteDocsProjectAsync(repository.Path);
+        var runner = new CapturingAppSurfaceDocsExportRunner();
+
+        List<string> commandArguments =
+        [
+            "docs", "export",
+            "--project", projectPath,
+            "--framework", "net10.0",
+            "--instance", "public-docs",
+            "--output", output.Path
+        ];
+        if (strictHarvest)
+        {
+            commandArguments.Add("--strict");
+        }
+
+        var result = await InvokeProgramEntryPointAsync(
+            commandArguments.ToArray(), options => RegisterRunner(options, runner));
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.NotNull(runner.Args);
+        var args = runner.Args.GetValueOrDefault();
+        Assert.Equal(
+            new AppSurfaceDocsProjectLaunch(projectPath, "net10.0", "public-docs"),
+            args.HostArgs.ProjectLaunch);
+        Assert.Equal(TimeSpan.FromSeconds(180), args.HostArgs.StartupTimeout);
+        Assert.Equal(strictHarvest, args.HostArgs.StrictHarvest);
+        Assert.DoesNotContain("--AppSurfaceDocs:Harvest:FailOnFailure", args.HostArgs.Args);
+        Assert.DoesNotContain("--AppSurfaceDocs:Source:RepositoryRoot", args.HostArgs.Args);
     }
 
     [Fact]
@@ -2741,6 +3095,55 @@ public sealed class ProgramEntryPointTests
         Assert.Contains(
             loggerProvider.GetMessages(),
             message => message.Contains("AppSurface Docs is ready at http://127.0.0.1:61236/reference/next", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AppSurfaceDocsStandaloneHostRunner_Should_Stop_ProjectPreview_On_Cancellation()
+    {
+        using var loggerFactory = LoggerFactory.Create(_ => { });
+        using var cancellation = new CancellationTokenSource();
+        using var handoffDirectory = TempDirectory.Create("appsurface-project-preview-");
+        const string runId = "preview-run";
+        const string instanceName = "architecture";
+        var handoffPath = TestPathUtils.PathUnder(handoffDirectory.Path, "handoff.json");
+        var handoff = AppSurfaceDocsProjectHandoffDocument.CreatePreview(
+            runId,
+            instanceName,
+            "/architecture/guide");
+        await File.WriteAllBytesAsync(handoffPath, handoff.SerializeForOrigin("http://127.0.0.1:61236"));
+        var browserLauncher = new CapturingBrowserLauncher();
+        var project = new FakeDocsProjectHostProcess(handoffPath, runId)
+        {
+            WaitForExit = token => Task.Delay(Timeout.Infinite, token)
+        };
+        var projectLauncher = new CapturingProjectHostLauncher(project);
+        var runner = new AppSurfaceDocsStandaloneHostRunner(
+            loggerFactory.CreateLogger<AppSurfaceDocsStandaloneHostRunner>(),
+            browserLauncher,
+            new ImmediatePreviewHostStarter(new TrackingHost("http://127.0.0.1:61236")),
+            new CapturingHarvestSummaryReader(null),
+            projectLauncher);
+        var args = new AppSurfaceDocsHostArgs(
+            Directory.GetCurrentDirectory(),
+            ["--AppSurfaceDocs:Routing:DocsRootPath", "/reference"],
+            TimeSpan.FromSeconds(10),
+            "Development")
+        {
+            ProjectLaunch = new AppSurfaceDocsProjectLaunch("/tmp/Site.csproj", "net10.0", instanceName)
+        };
+
+        var run = runner.RunProjectAsync(args, cancellation.Token);
+        // Surface a startup failure directly if the host exits before opening the browser.
+        await Task.WhenAny(browserLauncher.Opened, run).Unwrap().WaitAsync(TimeSpan.FromSeconds(1));
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.Equal("http://127.0.0.1:61236/architecture/guide", browserLauncher.Url?.AbsoluteUri);
+        Assert.True(project.Disposed);
+        Assert.Equal("Development", projectLauncher.EnvironmentName);
+        Assert.Equal(AppSurfaceDocsProjectHandoffService.PreviewMode, projectLauncher.HandoffMode);
+        Assert.Equal(instanceName, projectLauncher.InstanceName);
+        Assert.False(projectLauncher.StrictHarvest);
     }
 
     [Fact]
@@ -3855,6 +4258,14 @@ public sealed class ProgramEntryPointTests
         return new DelegateDisposable(() => Directory.SetCurrentDirectory(previous));
     }
 
+    private static async Task<string> WriteDocsProjectAsync(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        var projectPath = TestPathUtils.PathUnder(directory, "Site.csproj");
+        await File.WriteAllTextAsync(projectPath, "<Project />");
+        return projectPath;
+    }
+
     private static async Task<CapturedCliRun> InvokeEntryPointAsync(
         string[] args,
         Action<ConsoleOptions>? configureOptions = null)
@@ -4264,6 +4675,8 @@ public sealed class ProgramEntryPointTests
     {
         public string[]? Args { get; private set; }
 
+        public AppSurfaceDocsHostArgs? ProjectHostArgs { get; private set; }
+
         public TimeSpan? StartupTimeout { get; private set; }
 
         public string? WorkingDirectoryDuringRun { get; private set; }
@@ -4281,6 +4694,12 @@ public sealed class ProgramEntryPointTests
             }
 
             return Task.CompletedTask;
+        }
+
+        public Task RunProjectAsync(AppSurfaceDocsHostArgs args, CancellationToken cancellationToken)
+        {
+            ProjectHostArgs = args;
+            return RunAsync(args.Args, args.StartupTimeout, cancellationToken);
         }
     }
 
@@ -4627,6 +5046,28 @@ public sealed class ProgramEntryPointTests
             Url = url;
             _opened.TrySetResult(null);
             return Task.FromResult(_result);
+        }
+    }
+
+    private sealed class CapturingProjectHostLauncher(IAppSurfaceDocsProjectHostProcess process) : IAppSurfaceDocsProjectHostLauncher
+    {
+        public string? EnvironmentName { get; private set; }
+
+        public string? HandoffMode { get; private set; }
+
+        public string? InstanceName { get; private set; }
+
+        public bool StrictHarvest { get; private set; }
+
+        public Task<IAppSurfaceDocsProjectHostProcess> StartAsync(
+            AppSurfaceDocsProjectHandoffRequest request,
+            CancellationToken cancellationToken)
+        {
+            EnvironmentName = request.EnvironmentName;
+            HandoffMode = request.HandoffMode;
+            InstanceName = request.HostArgs.ProjectLaunch?.InstanceName;
+            StrictHarvest = request.HostArgs.StrictHarvest;
+            return Task.FromResult(process);
         }
     }
 

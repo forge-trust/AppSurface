@@ -58,4 +58,25 @@ public sealed record ExportSourceRequest(
     string SourceValue,
     string? Framework,
     IReadOnlyList<string> AppArgs,
-    bool NoBuild);
+    bool NoBuild)
+{
+    /// <summary>
+    /// Gets an optional private directory used to isolate a project publish and its build intermediates for this run.
+    /// </summary>
+    /// <remarks>
+    /// When set for a project source, the resolver writes publish output, intermediate output, and ordinary build output
+    /// beneath this directory. The caller creates a unique directory for each invocation and removes it only after the
+    /// resolved child process has stopped.
+    /// </remarks>
+    public string? PrivateRunDirectory { get; init; }
+
+    /// <summary>
+    /// Gets optional environment-variable overrides for a launched project or DLL process.
+    /// </summary>
+    /// <remarks>
+    /// Resolver defaults such as production hosting remain in place unless a caller supplies an override for the same
+    /// key. Values are applied to the child process and are never added to its command-line arguments.
+    /// </remarks>
+    public IReadOnlyDictionary<string, string> EnvironmentOverrides { get; init; } =
+        new Dictionary<string, string>();
+}

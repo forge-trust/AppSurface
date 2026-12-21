@@ -1,5 +1,6 @@
 using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
+using ForgeTrust.AppSurface.ReleaseContracts;
 
 namespace ForgeTrust.AppSurface.Docs.Services;
 
@@ -115,6 +116,43 @@ internal static class DocContentLinkRewriter
         }
 
         return document.Body?.InnerHtml ?? html;
+    }
+
+    /// <summary>Applies the current request path base to trusted module sources in sanitized Docs content.</summary>
+    /// <param name="html">The rendered fragment after the fence mounts and scripts have been added.</param>
+    /// <param name="docsRootPath">The current live Docs root that owns the generated module URLs.</param>
+    /// <param name="prefixPathBase">Rebases an application-relative route for the current request.</param>
+    /// <returns>The input fragment if no module was changed, or the fragment with rebased module sources.</returns>
+    internal static string PrefixPathBaseForFenceModules(
+        string html,
+        string docsRootPath,
+        Func<string, string> prefixPathBase)
+    {
+        if (!html.Contains(DocFenceModule.ProviderAttribute, StringComparison.OrdinalIgnoreCase))
+        {
+            return html;
+        }
+
+        var fragment = new HtmlParser().ParseDocument(string.Empty).CreateElement("div");
+        fragment.InnerHtml = html;
+        var changed = false;
+        foreach (var module in fragment.QuerySelectorAll(DocFenceModule.Selector + "[src]"))
+        {
+            var source = module.GetAttribute("src")!;
+            if (!DocFenceModule.MatchesRoute(
+                    source,
+                    docsRootPath,
+                    module.GetAttribute(DocFenceModule.ProviderAttribute),
+                    module.GetAttribute(DocFenceModule.AssetAttribute)))
+            {
+                continue;
+            }
+
+            module.SetAttribute("src", prefixPathBase(source));
+            changed = true;
+        }
+
+        return changed ? fragment.InnerHtml : html;
     }
 
     private static void RewriteAnchorElement(

@@ -14,6 +14,9 @@ internal enum PathPolicyFixturePackages
 
     /// <summary>The Docs package and its first-party dependencies built from the snapshot under analysis.</summary>
     DocsCandidate,
+
+    /// <summary>The LikeC4 consumer requires both source-built packages even when the Docs overlay is available.</summary>
+    DocsLikeC4Candidate,
 }
 
 /// <summary>Classifies fixture projects and prepares the source-built feed for Docs compiler captures.</summary>
@@ -23,6 +26,8 @@ internal sealed class PathPolicyFixtureFeed
     private const string CandidateVersion = "0.2.0-pathpolicy";
     private const string ConfigFixtureRoot = "tests/config-key-compatibility/";
     private const string RazorWireProject = "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj";
+    private const string LikeC4Consumer = "examples/appsurface-likec4-package-consumer/Consumer.csproj";
+    private const string LikeC4Project = "Web/ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj";
     // Source mapping causes restore to fail if this list omits a required first-party Docs package.
     private static readonly ImmutableArray<string> DocsProjects =
     [
@@ -47,9 +52,10 @@ internal sealed class PathPolicyFixtureFeed
     }
 
     /// <summary>Returns the package IDs and projects packed for the Docs fixtures.</summary>
+    /// <param name="includeLikeC4">Include the optional module for snapshots containing its package consumer.</param>
     /// <returns>Package IDs and repository-relative project paths in pack order.</returns>
-    internal static IEnumerable<(string Id, string ProjectPath)> GetDocsPackagesToPack() =>
-        DocsProjects.Select(project => (Path.GetFileNameWithoutExtension(project), project));
+    internal static IEnumerable<(string Id, string ProjectPath)> GetDocsPackagesToPack(bool includeLikeC4) =>
+        (includeLikeC4 ? DocsProjects.Add(LikeC4Project) : DocsProjects).Select(project => (Path.GetFileNameWithoutExtension(project), project));
 
     /// <summary>Returns the fixture's package family, or null for ordinary project builds.</summary>
     /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
@@ -62,6 +68,7 @@ internal sealed class PathPolicyFixtureFeed
         "tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj" or
         "tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj" or
         "tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj" => PathPolicyFixturePackages.DocsCandidate,
+        LikeC4Consumer => PathPolicyFixturePackages.DocsLikeC4Candidate,
         _ => null,
     };
 
@@ -77,7 +84,9 @@ internal sealed class PathPolicyFixtureFeed
     {
         var root = Directory.CreateDirectory(PathUtils.PathUnder(scratch, nameof(PathPolicyFixturePackages.DocsCandidate))).FullName;
         var feed = Directory.CreateDirectory(PathUtils.PathUnder(root, "feed")).FullName;
-        foreach (var (id, relativeProject) in GetDocsPackagesToPack())
+        // The workspace shares one feed across captures, including on snapshots predating LikeC4.
+        var includeLikeC4 = File.Exists(PathUtils.PathUnder(snapshotRoot, LikeC4Consumer.Split('/')));
+        foreach (var (id, relativeProject) in GetDocsPackagesToPack(includeLikeC4))
         {
             var project = PathUtils.PathUnder(snapshotRoot, relativeProject.Split('/'));
             var start = PackedProofProcess.CreateStartInfo(dotnet,
@@ -114,11 +123,15 @@ internal sealed class PathPolicyFixtureFeed
     {
         var lockRoot = Directory.CreateDirectory(PathUtils.PathUnder(_root, Path.GetFileNameWithoutExtension(project))).FullName;
         // The authored projects restore from outside the monorepo in the Docs artifact proofs.
-        return [
+        List<string> arguments = [
             .. PathPolicyRestoreConfig.CreateFixtureArguments(PathUtils.PathUnder(_root, "NuGet.Config"),
                 PathUtils.PathUnder(_root, "packages"), PathUtils.PathUnder(lockRoot, "packages.lock.json")),
             "-p:AppSurfacePackageVersion=" + CandidateVersion,
             "-p:ManagePackageVersionsCentrally=false",
         ];
+        // Only the packed-consumer proof stages the model and runs its generator.
+        if (project == LikeC4Consumer)
+            arguments.Add("-p:AppSurfaceDocsLikeC4Enabled=false");
+        return arguments;
     }
 }

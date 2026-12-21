@@ -298,8 +298,6 @@ public sealed class AppSurfaceDocsGraphiteThemePairPlaywrightTests
 /// </summary>
 public sealed class AppSurfaceDocsGraphitePlaywrightFixture : IAsyncLifetime
 {
-    private static readonly SemaphoreSlim PlaywrightInstallLock = new(1, 1);
-    private static bool _playwrightInstalled;
     private AppSurfaceDocsInProcessHost? _appHost;
     private IPlaywright? _playwright;
 
@@ -311,7 +309,7 @@ public sealed class AppSurfaceDocsGraphitePlaywrightFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await EnsurePlaywrightInstalledAsync();
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync(skipIfPreinstalled: true);
 
         try
         {
@@ -370,34 +368,6 @@ public sealed class AppSurfaceDocsGraphitePlaywrightFixture : IAsyncLifetime
         });
         services.AddAppSurfaceWebThemePreferences(
             options => options.StorageKey = AppSurfaceDocsGraphiteThemePairPlaywrightTests.GraphitePreferenceStorageKey);
-    }
-
-    private static async Task EnsurePlaywrightInstalledAsync()
-    {
-        await PlaywrightInstallLock.WaitAsync();
-        try
-        {
-            if (_playwrightInstalled)
-            {
-                return;
-            }
-
-            using var playwright = await Playwright.CreateAsync();
-            if (!File.Exists(playwright.Chromium.ExecutablePath))
-            {
-                var exitCode = Microsoft.Playwright.Program.Main(["install", "chromium"]);
-                if (exitCode != 0)
-                {
-                    throw new InvalidOperationException($"Playwright browser install failed with exit code {exitCode}.");
-                }
-            }
-
-            _playwrightInstalled = true;
-        }
-        finally
-        {
-            PlaywrightInstallLock.Release();
-        }
     }
 
     private async Task WaitForInitialHarvestAsync()

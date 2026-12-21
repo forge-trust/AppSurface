@@ -109,12 +109,16 @@ internal sealed class AppSurfaceDocsFrozenRouteManifest
     /// </exception>
     internal static string Serialize(AppSurfaceDocsRouteManifest routeManifest)
     {
-        ArgumentNullException.ThrowIfNull(routeManifest);
-
-        var document = CreateDocument(routeManifest);
-        ValidateDocument(document, strict: true, out _);
+        var document = CreateValidatedDocument(routeManifest);
         return JsonSerializer.Serialize(document, SerializerOptions) + Environment.NewLine;
     }
+
+    /// <summary>Checks canonical routes and aliases before an export begins its crawl.</summary>
+    /// <param name="routeManifest">The source-backed snapshot to validate.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="routeManifest" /> is <c>null</c>.</exception>
+    /// <exception cref="InvalidOperationException">The graph contains unsafe or ambiguous canonical routes or aliases.</exception>
+    internal static void ValidateForExport(AppSurfaceDocsRouteManifest routeManifest) =>
+        _ = CreateValidatedDocument(routeManifest);
 
     /// <summary>Stages live canonical URLs for exporter finalization before release-manifest hashing.</summary>
     /// <param name="routeManifest">The source-backed snapshot whose canonical pages the exporter seeds.</param>
@@ -127,9 +131,7 @@ internal sealed class AppSurfaceDocsFrozenRouteManifest
     /// </remarks>
     internal static string SerializeForExport(AppSurfaceDocsRouteManifest routeManifest)
     {
-        ArgumentNullException.ThrowIfNull(routeManifest);
-        var document = CreateDocument(routeManifest);
-        ValidateDocument(document, strict: true, out _);
+        var document = CreateValidatedDocument(routeManifest);
         document = document with
         {
             Entries = document.Entries.Select((entry, index) => entry with
@@ -323,6 +325,15 @@ internal sealed class AppSurfaceDocsFrozenRouteManifest
         return pathPart.Split('/')
             .All(segment => !string.IsNullOrWhiteSpace(segment)
                             && !segment.StartsWith(".", StringComparison.Ordinal));
+    }
+
+    private static FrozenRouteManifestDocument CreateValidatedDocument(AppSurfaceDocsRouteManifest routeManifest)
+    {
+        ArgumentNullException.ThrowIfNull(routeManifest);
+
+        var document = CreateDocument(routeManifest);
+        ValidateDocument(document, strict: true, out _);
+        return document;
     }
 
     private static FrozenRouteManifestDocument CreateDocument(AppSurfaceDocsRouteManifest routeManifest)
