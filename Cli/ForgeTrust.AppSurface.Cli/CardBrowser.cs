@@ -94,14 +94,11 @@ internal sealed partial class CardBrowser : IAsyncDisposable
         {
             names = ["chrome.exe", "chromium.exe", "msedge.exe"];
             var folders = new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.LocalApplicationData };
-            foreach (var root in folders.Select(Environment.GetFolderPath))
+            foreach (var root in folders.Select(Environment.GetFolderPath).Where(root => root.Length != 0))
             {
-                if (root.Length != 0)
-                {
-                    yield return PathUtils.PathUnder(root, "Google", "Chrome", "Application", "chrome.exe");
-                    yield return PathUtils.PathUnder(root, "Microsoft", "Edge", "Application", "msedge.exe");
-                    yield return PathUtils.PathUnder(root, "Chromium", "Application", "chrome.exe");
-                }
+                yield return PathUtils.PathUnder(root, "Google", "Chrome", "Application", "chrome.exe");
+                yield return PathUtils.PathUnder(root, "Microsoft", "Edge", "Application", "msedge.exe");
+                yield return PathUtils.PathUnder(root, "Chromium", "Application", "chrome.exe");
             }
         }
         else
@@ -126,6 +123,7 @@ internal sealed partial class CardBrowser : IAsyncDisposable
         var profile = Directory.CreateTempSubdirectory(ProfileDirectoryPrefix).FullName;
         var socket = new ClientWebSocket();
         Process? process = null;
+        CardBrowser? browser = null;
         try
         {
             var start = new ProcessStartInfo(executable)
@@ -156,20 +154,28 @@ internal sealed partial class CardBrowser : IAsyncDisposable
                 {
                     socket.Options.Proxy = null;
                     await socket.ConnectAsync(endpoint, timeout.Token);
-                    return new CardBrowser(socket, process, profile, logger);
+                    browser = new CardBrowser(socket, process, profile, logger);
+                    return browser;
                 }
             }
 
             throw new InvalidOperationException($"Browser exited with code {process.ExitCode}.");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ExceptionFilters.IsNonFatal(ex)
+            && !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
-            // Until the connection is handed off, every startup failure owns this process and profile.
-            socket.Dispose();
-            await CleanupAsync(process, profile, logger);
             cancellationToken.ThrowIfCancellationRequested();
             throw new InvalidOperationException($"{DiagnosticCode}: Could not start the configured browser. Check --browser-path and APPSURFACE_BROWSER. " +
                 $"For a confined browser, set TMPDIR to a location shared with Chrome. {ex.Message}", ex);
+        }
+        finally
+        {
+            // Startup owns the socket, child and profile until the browser takes them over.
+            if (browser is null)
+            {
+                socket.Dispose();
+                await CleanupAsync(process, profile, logger);
+            }
         }
     }
 
