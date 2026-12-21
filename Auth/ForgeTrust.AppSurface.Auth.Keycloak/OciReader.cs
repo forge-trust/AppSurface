@@ -13,7 +13,12 @@ internal sealed record OciReadSelection(IReadOnlySet<string> Paths, string Absen
 internal sealed record OciExpectedImage(string? IndexDigest, string ManifestDigest, string Platform, string ConfigDigest, IReadOnlyList<string> DiffIds, IReadOnlyDictionary<string, OciExpectedFile>? SelectedFiles = null, IReadOnlySet<string>? PayloadPaths = null, string? ConfigUser = null, IReadOnlyList<string>? ConfigEntrypoint = null, IReadOnlyDictionary<string, string>? ConfigEnvironment = null);
 internal sealed record OciReaderLimits(long MaxArchiveBytes = 1L * 1024 * 1024 * 1024, long MaxCompressedBlobBytes = 1L * 1024 * 1024 * 1024, long MaxExpandedLayerBytes = 2L * 1024 * 1024 * 1024, long MaxExpandedTotalBytes = 4L * 1024 * 1024 * 1024, int MaxJsonBytes = 1 * 1024 * 1024, int MaxLayers = 64, int MaxLayerMembers = 250_000, int MaxTotalMembers = 1_000_000, int MaxPaths = 1_000_000, int MaxPathLength = 4096, int MaxPayloadBytes = 1 * 1024 * 1024, int MaxPayloadAggregateBytes = 4 * 1024 * 1024, long MaxSelectedOutputBytes = 1L * 1024 * 1024 * 1024, long MaxLayerEntryBytes = 128L * 1024 * 1024);
 internal sealed record ObservedFile(string Path, string Type, string Sha256, long Length, int Mode, long Uid, long Gid, string? LinkTarget, int Layer, byte[]? TargetedPayload = null);
-internal sealed record ObservedOciImage(string IndexDigest, string ManifestDigest, string Platform, string ConfigDigest, string ConfigUser, ImmutableArray<string> ConfigEntrypoint, ImmutableDictionary<string, string> ConfigEnvironment, ImmutableArray<string> ConfigPorts, ImmutableArray<string> DiffIds, ImmutableArray<ObservedFile> Entries, ImmutableArray<string> InstalledDpkgStatus, OciReaderLimits Limits, long CompressedBytes, long ExpandedBytes);
+internal sealed record ObservedOciImage(string IndexDigest, string ManifestDigest, string Platform, string ConfigDigest, string ConfigUser, ImmutableArray<string> ConfigEntrypoint, ImmutableDictionary<string, string> ConfigEnvironment, ImmutableArray<string> ConfigPorts, ImmutableArray<string> DiffIds, ImmutableArray<ObservedFile> Entries, ImmutableArray<string> InstalledDpkgStatus, OciReaderLimits Limits, long CompressedBytes, long ExpandedBytes)
+{
+    /// <summary>Available only after a successful measurement of a qualified, pinned runtime.</summary>
+    internal CorrettoBase? Corretto { get; init; }
+}
+
 /// <summary>Private bounded reader for exact, offline inspection of Docker save OCI archives.</summary>
 internal sealed class OciReader
 {
@@ -37,7 +42,34 @@ internal sealed class OciReader
     /// <summary>Reads and verifies one exact OCI image without extraction or caller supplied security evidence.</summary>
     internal ObservedOciImage Read(string ownedArchive, OciExpectedImage expected, CancellationToken cancellationToken = default) => Read(ownedArchive, expected, cancellationToken, null);
     internal ObservedOciImage Read(string ownedArchive, OciExpectedImage expected, OciReadSelection selection, CancellationToken cancellationToken = default) => Read(ownedArchive, expected, cancellationToken, selection);
-    private ObservedOciImage Read(string ownedArchive, OciExpectedImage expected, CancellationToken cancellationToken, OciReadSelection? selection)
+    /// <summary>
+    /// Read the runtime from private fixed materials after host authorization. Derive the member
+    /// allowance only from the reviewed seed's runtime role, never the source, frontend or APK result.
+    /// </summary>
+    internal static ObservedOciImage ReadRuntime(string directory, KeycloakSecurityRecipe seed,
+        RuntimeUpdatePolicy update, IReadOnlySet<string> payloads, CancellationToken token)
+    {
+        var profile = seed.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
+        var runtime = profile.RuntimeOciIdentities.Single();
+        if (KeycloakSecurity.Hash(KeycloakCanonicalJson.Write(seed)) != update.SeedRecipeSha256)
+            throw new InvalidDataException("Runtime does not belong to the reviewed seed.");
+        OciLayout.VerifyUpstreamIndex(KeycloakSecurity.Material(directory, runtime.IndexMaterialId!),
+            runtime.Digest, runtime.PlatformManifestDigest!, runtime.Platform!);
+        var measure = seed is { Mode: KeycloakRecipeMode.Security, KeycloakVersion: "26.8.2" }
+            && profile is { TemplateName: RuntimeUpdatePolicy.Template, Version: "1" }
+            && update.Platform == "linux/arm64"
+            && runtime is { Platform: "linux/arm64", Reference: "docker.io/library/amazoncorretto" };
+        return new OciReader().Read(KeycloakSecurity.Material(directory, runtime.ArchiveMaterialId!),
+            new(null, runtime.PlatformManifestDigest!, runtime.Platform!, runtime.ConfigDigest!, runtime.DiffIds,
+                PayloadPaths: payloads), token, null, measure ? new CorrettoModuleCheck(null) : null);
+    }
+
+    /// <summary>Check an exported image or retained baseline against plan evidence, with default limits elsewhere.</summary>
+    internal ObservedOciImage ReadBound(string ownedArchive, OciExpectedImage expected, CorrettoBase? verifiedBase,
+        CancellationToken token) => Read(ownedArchive, expected, token, null, verifiedBase is null ? null : new CorrettoModuleCheck(verifiedBase));
+
+    private ObservedOciImage Read(string ownedArchive, OciExpectedImage expected, CancellationToken cancellationToken,
+        OciReadSelection? selection, CorrettoModuleCheck? modules = null)
     {
         if (string.IsNullOrWhiteSpace(ownedArchive) || expected is null)
             throw new ArgumentNullException(nameof(ownedArchive));
@@ -50,7 +82,7 @@ internal sealed class OciReader
         Directory.CreateDirectory(scratch);
         try
         {
-            return ReadArchive(ownedArchive, expected, scratch, deadline, selectedState);
+            return ReadArchive(ownedArchive, expected, scratch, deadline, selectedState, modules);
         }
         finally
         {
@@ -66,7 +98,8 @@ internal sealed class OciReader
         }
     }
 
-    private ObservedOciImage ReadArchive(string path, OciExpectedImage expected, string scratch, Deadline d, SelectionState? selectedState)
+    private ObservedOciImage ReadArchive(string path, OciExpectedImage expected, string scratch, Deadline d, SelectionState? selectedState,
+        CorrettoModuleCheck? modules)
     {
         var blobs = new Dictionary<string, Blob>(StringComparer.Ordinal);
         var metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -166,6 +199,7 @@ internal sealed class OciReader
         JsonElement layers = manifest.RootElement.GetProperty("layers");
         if (layers.GetArrayLength() != diffIds.Length || layers.GetArrayLength() > limits.MaxLayers)
             throw new InvalidDataException("Layer count mismatch or exceeds budget.");
+        modules?.CheckPrefix(platform, layers, diffIds);
         var merged = new SortedDictionary<string, ObservedFile>(StringComparer.Ordinal);
         long expandedTotal = 0;
         int totalMembers = 0;
@@ -182,7 +216,8 @@ internal sealed class OciReader
             using FileStream input = File.OpenRead(blob.Path);
             using GZipStream gzip = new(input, CompressionMode.Decompress);
             using var hashing = new HashingStream(gzip, limits.MaxExpandedLayerBytes, d);
-            using var preflight = new TarBudgetReadStream(hashing, limits.MaxExpandedLayerBytes, limits.MaxLayerEntryBytes, limits.MaxLayerMembers);
+            using var preflight = new TarBudgetReadStream(hashing, limits.MaxExpandedLayerBytes, limits.MaxLayerEntryBytes, limits.MaxLayerMembers,
+                allowCorrettoModules: modules?.AllowInLayer(i) == true);
             using var tr = new TarReader(preflight, true);
             int members = 0;
             TarEntry? member;
@@ -193,18 +228,18 @@ internal sealed class OciReader
                     throw new InvalidDataException("Layer member budget exceeded.");
                 string item = SafePath(member.Name.TrimEnd('/'));
                 d.AccountMetadata(item, member.LinkName);
+                modules?.CheckMember(member, item, i, preflight, merged);
+                if (member.Length > limits.MaxLayerEntryBytes && member.Length != preflight.ModuleLength)
+                    throw new InvalidDataException("Parsed tar member exceeds the bounded profile.");
                 string leaf = item[(item.LastIndexOf('/') + 1)..];
-                if (leaf == ".wh..wh..opq")
-                {
-                    RemoveLower(merged, Parent(item), i, selectedState);
-                    continue;
-                }
-
                 if (leaf.StartsWith(".wh.", StringComparison.Ordinal))
                 {
                     if (leaf.Length == 4)
                         throw new InvalidDataException("Malformed whiteout.");
-                    RemoveLower(merged, Join(Parent(item), leaf[4..]), i, selectedState);
+                    var victim = leaf == ".wh..wh..opq" ? Parent(item) : Join(Parent(item), leaf[4..]);
+                    if (modules is not null)
+                        CorrettoModuleCheck.CheckWhiteout(victim);
+                    RemoveLower(merged, victim, i, selectedState);
                     continue;
                 }
 
@@ -234,10 +269,11 @@ internal sealed class OciReader
                 throw new InvalidDataException("Expanded layer diffID mismatch.");
         }
 
+        var measured = modules?.Finish(layers, diffIds, env.GetValueOrDefault("JAVA_HOME"), merged);
         ValidateExpectedFiles(merged, expected.SelectedFiles);
         selectedState?.Publish(merged);
         var status = merged.Values.Where(x => x.Path is "var/lib/dpkg/status" or "var/lib/dpkg/status.d" && x.TargetedPayload is not null).Select(x => x.Path).ToImmutableArray();
-        return new ObservedOciImage(Sha256(indexBytes), manifestDigest, platform, configDigest, user, entrypoint, env.ToImmutableDictionary(StringComparer.Ordinal), ports, diffIds, merged.Values.ToImmutableArray(), status, limits, compressed, expandedTotal);
+        return new ObservedOciImage(Sha256(indexBytes), manifestDigest, platform, configDigest, user, entrypoint, env.ToImmutableDictionary(StringComparer.Ordinal), ports, diffIds, merged.Values.ToImmutableArray(), status, limits, compressed, expandedTotal) { Corretto = measured };
     }
 
     /// <summary>Validates selected paths, ancestors, type, raw hash, mode and ownership against the expected image.</summary>
@@ -261,7 +297,8 @@ internal sealed class OciReader
         }
     }
 
-    private static IEnumerable<string> Ancestors(string p)
+    /// <summary>Enumerate canonical image parents, from immediate parent to top-level directory.</summary>
+    internal static IEnumerable<string> Ancestors(string p)
     {
         int slash = p.LastIndexOf('/');
         while (slash > 0)

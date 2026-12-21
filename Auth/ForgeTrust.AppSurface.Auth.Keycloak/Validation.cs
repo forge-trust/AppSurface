@@ -8,7 +8,6 @@ public static class KeycloakRecipeValidation
     private static readonly Regex Digest = new("^sha256:[0-9a-f]{64}$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly Regex MavenPart = new("^[A-Za-z0-9_.-]+$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly string[] SupportedPlatforms = ["linux/amd64", "linux/arm64"];
-    private static readonly string[] RuntimeTemplates = ["temurin-ubuntu"];
     private static readonly string[] ArchiveTemplates = ["jackson"];
     private const long MaxMaterialBytes = 1L << 30;
     private const long MaxArchiveEntries = 65536;
@@ -23,8 +22,9 @@ public static class KeycloakRecipeValidation
             throw Error(KeycloakFailureCode.Unsupported, "schemaVersion", "Use schema version 1.");
         if (recipe.SourceProfiles.IsDefault || recipe.SourceProfiles.IsEmpty || recipe.EntrypointPath is null)
             throw Error(KeycloakFailureCode.Required, "recipeProfile", "Provide initialized source profiles and a reviewed entrypoint.");
-        if (!Enum.IsDefined(recipe.Mode) || recipe.KeycloakVersion != "26.7.2" || !recipe.SourceProfiles.SequenceEqual(["keycloak-26.7.2"], StringComparer.Ordinal) || (recipe.EntrypointPath != "/opt/keycloak/bin/kc.sh" && !recipe.EntrypointPath.StartsWith("/opt/keycloak/bin/", StringComparison.Ordinal)))
-            throw Error(KeycloakFailureCode.Invalid, "recipeProfile", "Use the supported Keycloak 26.7.2 profile and reviewed entrypoint path.");
+        var alpine = recipe.KeycloakVersion == "26.8.2" && recipe.Mode == KeycloakRecipeMode.Security;
+        if (!Enum.IsDefined(recipe.Mode) || (!alpine && recipe.KeycloakVersion != "26.7.2") || !recipe.SourceProfiles.SequenceEqual(["keycloak-" + recipe.KeycloakVersion], StringComparer.Ordinal) || (recipe.EntrypointPath != "/opt/keycloak/bin/kc.sh" && !recipe.EntrypointPath.StartsWith("/opt/keycloak/bin/", StringComparison.Ordinal)))
+            throw Error(KeycloakFailureCode.Invalid, "recipeProfile", "Use the matching Keycloak source profile and reviewed entrypoint path.");
         ValidateImagePath(recipe.EntrypointPath);
         if (!Digest.IsMatch(recipe.SourceImage.Index) || !Digest.IsMatch(recipe.SourceImage.PlatformManifest) || !SupportedPlatforms.Contains(recipe.SourceImage.Platform, StringComparer.Ordinal))
             throw Error(KeycloakFailureCode.Invalid, "sourceImage", "Use a supported lowercase digest and Linux amd64 or arm64 platform.");
@@ -60,12 +60,12 @@ public static class KeycloakRecipeValidation
                     ValidateGroup(x.Group, destinations);
                     familyOrder = 0;
                     break;
-                case KeycloakOperation.RuntimeProfileOperation x when x.Profile is null || string.IsNullOrWhiteSpace(x.Profile.Version) || string.IsNullOrWhiteSpace(x.Profile.TemplateName) || x.Profile.SupportedSourceProfiles.IsDefaultOrEmpty || x.Profile.RuntimeOciIdentities.IsDefaultOrEmpty || x.Profile.RepositorySnapshots.IsDefaultOrEmpty || x.Profile.RequiredPackages.IsDefaultOrEmpty || x.Profile.RemovedPackages.IsDefaultOrEmpty || x.Profile.ExpectedObservations.IsDefaultOrEmpty:
+                case KeycloakOperation.RuntimeProfileOperation x when x.Profile is null || string.IsNullOrWhiteSpace(x.Profile.Version) || string.IsNullOrWhiteSpace(x.Profile.TemplateName) || x.Profile.SupportedSourceProfiles.IsDefaultOrEmpty || x.Profile.RuntimeOciIdentities.IsDefaultOrEmpty || x.Profile.RepositorySnapshots.IsDefaultOrEmpty || x.Profile.RequiredPackages.IsDefaultOrEmpty || x.Profile.RemovedPackages.IsDefault || (!alpine && x.Profile.RemovedPackages.IsEmpty) || x.Profile.ExpectedObservations.IsDefaultOrEmpty:
                     throw Error(KeycloakFailureCode.Required, op.Id, "Provide complete versioned runtime profile metadata.");
                 case KeycloakOperation.RuntimeProfileOperation x:
-                    if (familyOrder > 1 || ++runtimeCount > 1 || x.Profile.Version != "1" || !RuntimeTemplates.Contains(x.Profile.TemplateName, StringComparer.Ordinal) || !x.Profile.SupportedSourceProfiles.SequenceEqual(["keycloak-26.7.2"], StringComparer.Ordinal))
+                    if (familyOrder > 1 || ++runtimeCount > 1 || x.Profile.Version != "1" || x.Profile.TemplateName != (alpine ? RuntimeUpdatePolicy.Template : "temurin-ubuntu") || !x.Profile.SupportedSourceProfiles.SequenceEqual(recipe.SourceProfiles, StringComparer.Ordinal))
                         throw Error(KeycloakFailureCode.Unsupported, op.Id, "Use one complete version 1 runtime profile in the supported operation order.");
-                    ValidateRuntimeProfile(x.Profile);
+                    ValidateRuntimeProfile(x.Profile, recipe.SourceImage.Platform);
                     familyOrder = 1;
                     break;
                 case KeycloakOperation.EmbeddedArchiveReplacementOperation x when x.Replacement is null || (x.Replacement.ClassPrefixes.IsDefaultOrEmpty && x.Replacement.VersionedClasses.IsDefaultOrEmpty && x.Replacement.ServicePaths.IsDefaultOrEmpty):
@@ -73,8 +73,8 @@ public static class KeycloakRecipeValidation
                 case KeycloakOperation.EmbeddedArchiveReplacementOperation x when x.Replacement is null || x.Replacement.ModuleSet is null:
                     throw Error(KeycloakFailureCode.Required, op.Id, "Declare complete source and replacement archive modules.");
                 case KeycloakOperation.EmbeddedArchiveReplacementOperation x:
-                    if (++archiveCount > 1 || x.Replacement.Version != "1" || !ArchiveTemplates.Contains(x.Replacement.TemplateName, StringComparer.Ordinal))
-                        throw Error(KeycloakFailureCode.Unsupported, op.Id, "Use at most one complete version 1 archive profile in the supported operation order.");
+                    if (alpine || ++archiveCount > 1 || x.Replacement.Version != "1" || !ArchiveTemplates.Contains(x.Replacement.TemplateName, StringComparer.Ordinal))
+                        throw Error(KeycloakFailureCode.Unsupported, op.Id, "Use the version 1 Jackson archive profile only with its 26.7.2 source.");
                     ValidateArchive(x.Replacement);
                     familyOrder = 2;
                     break;
@@ -169,8 +169,14 @@ public static class KeycloakRecipeValidation
             throw Error(KeycloakFailureCode.Conflict, group.Id, "Required alignment members must form a complete declared set.");
     }
 
-    private static void ValidateRuntimeProfile(RuntimeProfile profile)
+    private static void ValidateRuntimeProfile(RuntimeProfile profile, string platform)
     {
+        if (profile.TemplateName == RuntimeUpdatePolicy.Template)
+        {
+            ValidateAlpine(profile, platform);
+            return;
+        }
+
         if (!profile.RequiredPackages.Select(x => x.Name).Order(StringComparer.Ordinal).SequenceEqual(new[] { "libssl3t64", "openssl", "openssl-provider-legacy" }, StringComparer.Ordinal) || !profile.RemovedPackages.Select(x => x.Name).Order(StringComparer.Ordinal).SequenceEqual(new[] { "curl", "libcurl4t64" }, StringComparer.Ordinal))
             throw Error(KeycloakFailureCode.Unsupported, profile.Id, "Use the complete supported OpenSSL package closure and curl/libcurl removals.");
         if (profile.RuntimeOciIdentities.Length != 1)
@@ -193,6 +199,27 @@ public static class KeycloakRecipeValidation
         foreach (var package in profile.RemovedPackages)
             if (package is null || !AsciiNonEmpty(package.Name) || package.Architecture != architecture || !DebianVersion(package.ExpectedVersion))
                 throw Error(KeycloakFailureCode.Invalid, profile.Id, "Provide a real removed-package identity without captured-byte fields.");
+    }
+
+    // The experimental profile is deliberately closed. Only the resolver can authorize capture.
+    private static void ValidateAlpine(RuntimeProfile profile, string platform)
+    {
+        var architecture = RuntimeUpdatePolicy.Architecture(platform);
+        if (profile.RuntimeOciIdentities.Length != 1 || profile.RuntimeOciIdentities[0]?.Platform != platform
+            || !profile.RemovedPackages.IsEmpty || profile.RepositorySnapshots.Length != 1
+            || profile.RepositorySnapshots[0] is not { Suite: "v3.24", Components: ["main"] } snapshot
+            || snapshot.Architectures.IsDefault || !snapshot.Architectures.SequenceEqual([architecture])
+            || !RuntimeUpdatePolicy.Digest(snapshot.Sha256) || !RuntimeUpdatePolicy.Digest(snapshot.SigningFingerprint)
+            || snapshot.KeyringMaterialId != profile.RuntimeOciIdentities[0].ArchiveMaterialId
+            || snapshot.PackageIndexMaterialIds is not { Count: 1 }
+            || snapshot.PackageIndexMaterialIds.GetValueOrDefault("APKINDEX.tar.gz") != "apk-index"
+            || profile.RequiredPackages.Any(x => x is null || !RuntimeUpdatePolicy.Digest(x.Sha256)
+                || x.Architecture != architecture || !AlpinePackageSelection.ValidVersion(x.Version)
+                || x.MaterialId != "apk-" + x.Name)
+            || !profile.RequiredPackages.Select(x => x.Name).Order(StringComparer.Ordinal).SequenceEqual(RuntimeUpdatePolicy.Names))
+            throw Error(KeycloakFailureCode.Invalid, profile.Id, "Use the exact six-package Alpine v3.24 main closure and matching platform.");
+        ValidateOci(profile.RuntimeOciIdentities[0]);
+        RequireCanonicalUri(snapshot.ExactHttpsUri, profile.Id);
     }
 
     private static void ValidateArchive(EmbeddedArchiveReplacement archive)

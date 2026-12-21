@@ -27,6 +27,7 @@ Current production qualification passes all four retained recipe fixtures: neutr
 
 ## References
 
+- [Corretto and Alpine runtime experiment](docs/alpine-runtime.md) — signed synthetic snapshots, exact offline context and image handoff
 - [Auth adoption ladder](../../start-here/auth-adoption-ladder.md)
 - [Local identity declarations](../../docs/identity-configuration.md) — immutable, nonsecret client, mapper, origin and Google-provider configuration and validation
 - [Run-scoped client credential reference](../../docs/client-credential-reference.md) — identity-bound reads for the qualified macOS ARM64 custody profile

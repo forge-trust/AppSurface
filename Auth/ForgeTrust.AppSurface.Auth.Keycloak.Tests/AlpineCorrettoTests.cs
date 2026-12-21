@@ -1,0 +1,247 @@
+using System.Formats.Tar;
+using System.Text;
+using ForgeTrust.AppSurface.Auth.Keycloak.Tests.Tests;
+using ForgeTrust.AppSurface.Testing;
+using Layer = ForgeTrust.AppSurface.Auth.Keycloak.Tests.Tests.TinyImageFixture.Layer;
+
+namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
+
+public sealed partial class AlpineResolutionTests
+{
+    private const string Modules = "usr/lib/jvm/java-21-amazon-corretto/lib/modules";
+    private const long CurrentSize = 142_831_282;
+    private const long Ceiling = 167_772_160;
+
+    /// <summary>Only an independently bound new synthetic seed permits a five-byte increase.</summary>
+    [Fact]
+    public async Task CorrettoGrowthRequiresNewBaseAndPlanBoundResolution()
+    {
+        using var fixture = new Candidate("arm64", ModuleLayer(CurrentSize));
+        var current = await fixture.Resolve();
+        using var plan = await KeycloakSecurity.CaptureAsync(current, fixture.Trust, fixture.Path("base"));
+        var original = Assert.IsType<CorrettoBase>(plan.Corretto);
+        Assert.Equal(CurrentSize, original.Modules.Length);
+
+        var larger = ModuleLayer(CurrentSize + 5);
+        using var next = new Candidate("arm64", larger);
+        var stale = next.Trust with
+        {
+            MaterialSha256ByIdentity = next.Trust.MaterialSha256ByIdentity.SetItem("runtime-oci",
+                fixture.Trust.MaterialSha256ByIdentity["runtime-oci"])
+        };
+        var denial = await Assert.ThrowsAsync<KeycloakSecurityException>(() => next.Resolve(trust: stale));
+        Assert.Equal(KeycloakFailureCode.ProvenanceRejected, denial.Code);
+        var candidate = await next.Resolve();
+        using var accepted = await KeycloakSecurity.CaptureAsync(candidate, next.Trust, next.Path("updated"));
+        var proof = Assert.IsType<CorrettoBase>(accepted.Corretto);
+        Assert.Equal(CurrentSize + 5, proof.Modules.Length);
+        Assert.NotEqual(original.Modules.Sha256, proof.Modules.Sha256);
+        Assert.NotEqual(plan.Digest, accepted.Digest);
+        using var final = FinalImage(candidate, "arm64", "", next.RuntimeLayers);
+        var command = Command(final);
+        await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
+            KeycloakSecurity.ResolveLocalImageCoreAsync("local:unbound", default, command));
+        await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
+            KeycloakSecurity.ResolveLocalImageCoreAsync("local:other-base", default, command, plan));
+        var identity = await KeycloakSecurity.ResolveLocalImageCoreAsync("local:updated", default, command, accepted);
+        var observed = await KeycloakSecurity.InspectCoreAsync(accepted, identity, default, command);
+        var check = Assert.Single(observed.Checks, x => x.Id == "runtime:corretto-modules");
+        Assert.Equal(proof.Modules.Sha256, check.Expected);
+        Assert.Equal(check.Expected, check.Observed);
+        var upper = Layer.Create(w => ModuleFile(w, Modules, CurrentSize + 5, 0));
+        using var overlay = FinalImage(current, "arm64", "", [.. fixture.RuntimeLayers, upper]);
+        await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
+            KeycloakSecurity.InspectCoreAsync(plan, overlay.InspectionImage, default, Command(overlay)));
+        accepted.Dispose();
+        await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
+            KeycloakSecurity.ResolveLocalImageAsync(accepted, "local:disposed"));
+    }
+
+    /// <summary>Stream the complete 160 MiB file and check that other limits cannot be inherited or overridden.</summary>
+    [Fact]
+    public async Task CorrettoCeilingIsInclusiveForTheQualifiedRuntimeOnly()
+    {
+        var layer = ModuleLayer(Ceiling);
+        using var fixture = new Candidate("arm64", layer);
+        var resolved = await fixture.Resolve();
+        using var plan = await KeycloakSecurity.CaptureAsync(resolved, fixture.Trust, fixture.Path("snapshot"));
+        Assert.Equal(Ceiling, plan.Corretto!.Modules.Length);
+        Assert.Equal(128L << 20, OciReader.DefaultLimits.MaxLayerEntryBytes);
+        Assert.Equal(256L << 20, OciReader.SourceCaptureLimits.MaxLayerEntryBytes);
+        using var over = new Candidate("arm64", ModuleLayer(Ceiling + 1));
+        using var wrongPlatform = new Candidate("amd64", layer);
+        using var wrongReference = new Candidate("arm64", layer, "example.test/amazoncorretto");
+        using var wrongPath = new Candidate("arm64", ModuleLayer(CurrentSize, Modules + ".other"));
+        foreach (var rejected in new[] { over, wrongPlatform, wrongReference, wrongPath })
+            await Assert.ThrowsAsync<KeycloakSecurityException>(() => rejected.Resolve());
+        var image = OciReader.ReadRuntime(fixture.Image.Root, fixture.Seed, fixture.Update, new HashSet<string>(), default);
+        var expected = new OciExpectedImage(null, image.ManifestDigest, image.Platform, image.ConfigDigest, image.DiffIds);
+        var path = fixture.Path("runtime-oci");
+        foreach (var limits in new[]
+        {
+            OciReader.DefaultLimits with { MaxLayerEntryBytes = 32L << 20 },
+            OciReader.DefaultLimits with { MaxExpandedLayerBytes = Ceiling },
+            OciReader.DefaultLimits with { MaxExpandedTotalBytes = image.ExpandedBytes - 1 }
+        })
+            Assert.Throws<InvalidDataException>(() => new OciReader(limits).ReadBound(path, expected, plan.Corretto, default));
+        Assert.Throws<InvalidDataException>(() => OciReader.ReadRuntime(fixture.Image.Root, fixture.Seed,
+            fixture.Update with { SeedRecipeSha256 = new string('a', 64) }, new HashSet<string>(), default));
+    }
+
+    /// <summary>Hidden substitutions must fail even if a later entry could restore the original merged file.</summary>
+    [Fact]
+    public async Task CorrettoRejectsChangedPrefixLinksWhiteoutsAndRestoredOverlays()
+    {
+        var first = ModuleLayer(11);
+        using var fixture = new Candidate("arm64", first);
+        var candidate = await fixture.Resolve();
+        using var plan = await KeycloakSecurity.CaptureAsync(candidate, fixture.Trust, fixture.Path("baseline"));
+        var proof = plan.Corretto!;
+        var prefix = fixture.RuntimeLayers;
+        var changed = ModuleLayer(11, value: 42);
+        Reject([changed, prefix[1]]);
+        Reject([first]);
+        Reject([prefix[1], first]);
+        Reject([first, changed]);
+        var compressed = first.Compressed.ToArray();
+        compressed[9] ^= 1; // Different gzip OS byte, identical expanded layer.
+        Reject([new(compressed, first.DiffId), prefix[1]]);
+        var identicalCopy = Layer.Create(w => ModuleFile(w, Modules, 11, 0));
+        var sameSizeChange = Layer.Create(w => ModuleFile(w, Modules, 11, 42));
+        Reject([.. prefix, sameSizeChange, identicalCopy]);
+        Reject([.. prefix, identicalCopy]);
+        Reject([.. prefix, sameSizeChange]);
+        foreach (var path in new[] { "usr/lib/jvm/java-21-amazon-corretto/lib/.wh.modules", ".wh.usr",
+            "usr/lib/.wh..wh..opq", ".wh..wh..opq", Modules + "/child", Modules.ToUpperInvariant(),
+            "usr/lib/jvm/default-jvm/lib/modules", "usr/lib/jvm/java-21-amazon-corretto/jre/lib/modules" })
+            Reject([.. prefix, Layer.Create(w => FileMember(w, path))]);
+        foreach (var kind in new[] { TarEntryType.SymbolicLink, TarEntryType.HardLink })
+        {
+            Reject([.. prefix, Layer.Create(w => Link(w, kind, Modules, "other"))]);
+            Reject([.. prefix, Layer.Create(w => Link(w, kind, "usr/lib", "other"))]);
+            Reject([.. prefix, Layer.Create(w => Link(w, kind, "alternate", Modules))]);
+        }
+        foreach (var alias in new[] { "usr/lib/jvm/default-jvm", "usr/lib/jvm/java-21-amazon-corretto/jre" })
+        {
+            Reject([.. prefix, Layer.Create(w => Link(w, TarEntryType.SymbolicLink, alias, "alternate"))]);
+            Reject([.. prefix, Layer.Create(w => FileMember(w, alias.Insert(alias.LastIndexOf('/') + 1, ".wh.")))]);
+        }
+        Reject([.. prefix, Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "usr/lib/redirect",
+            "jvm/default-jvm/lib/modules"))]);
+        Reject([.. prefix, Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "usr/lib/redirect",
+            "../../" + Modules))]);
+        foreach (var directory in new[] { "/usr/lib/jvm/java-21-amazon-corretto/lib", "/usr/lib/jvm/default-jvm/lib" })
+            Reject([.. prefix, Layer.Create(w =>
+            {
+                Link(w, TarEntryType.SymbolicLink, "readback", "/via/modules");
+                Link(w, TarEntryType.SymbolicLink, "via", directory);
+            })]);
+        Reject([.. prefix, Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "alias",
+            "/usr/lib/jvm/java-21-amazon-corretto/jre/lib/modules"))]);
+        var unrelated = Layer.Create(w =>
+        {
+            FileMember(w, "etc/.wh.retired");
+            Link(w, TarEntryType.SymbolicLink, "opt/other-link", "/opt/other/modules");
+            Link(w, TarEntryType.SymbolicLink, "opt/tool", "/other/jre/bin/java");
+            Link(w, TarEntryType.SymbolicLink, "opt/alt", "/usr/lib/other/default-jvm");
+        });
+        using var final = FinalImage(candidate, "arm64", "", [.. prefix, unrelated]);
+        await KeycloakSecurity.ResolveLocalImageCoreAsync("local:unrelated", default, Command(final), plan);
+        var image = final.InspectionImage;
+        var expected = new OciExpectedImage(null, image.ManifestDigest, image.Platform, image.ConfigDigest, image.DiffIds);
+        Assert.Throws<InvalidDataException>(() =>
+            new OciReader().ReadBound(final.ArchivePath, expected, proof with { JavaHome = "/other" }, default));
+        foreach (var mismatch in new[] { proof.Modules with { Length = 16 }, proof.Modules with { Sha256 = "sha256:" + new string('a', 64) } })
+            Assert.Throws<InvalidDataException>(() =>
+                new OciReader().ReadBound(final.ArchivePath, expected, proof with { Modules = mismatch }, default));
+
+        void Reject(IReadOnlyList<Layer> layers)
+        {
+            using var bad = TinyImageFixture.Create(architecture: "arm64", prefix: layers);
+            var selected = bad.InspectionImage;
+            Assert.Throws<InvalidDataException>(() => new OciReader().ReadBound(bad.ArchivePath,
+                new(null, selected.ManifestDigest, selected.Platform, selected.ConfigDigest, selected.DiffIds), proof, default));
+        }
+    }
+
+    /// <summary>Even an owner-pinned graph cannot substitute an alternate representation or omit an ancestor.</summary>
+    [Fact]
+    public async Task CorrettoRequiresCompleteCanonicalBaseMember()
+    {
+        foreach (var layer in new[]
+        {
+            Layer.Create(w => FileMember(w, "unrelated")),
+            Layer.Create(w => FileMember(w, Modules)),
+            Layer.Create(w => { ModuleParents(w); FileMember(w, Modules + "/"); }),
+            Layer.Create(w => { ModuleParents(w); Link(w, TarEntryType.HardLink, Modules, "other"); }),
+            Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "usr/lib", "other")),
+            Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "usr/lib/jvm/default-jvm", "unrelated")),
+            Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "alias", "../../../" + Modules)),
+            Layer.Create(w => { ModuleParents(w); w.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, Modules)); })
+        })
+        {
+            using var fixture = new Candidate("arm64", layer);
+            await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
+        }
+    }
+
+    /// <summary>Never grant a large payload to a prefixed, non-regular, metadata-redirected or noncanonical header.</summary>
+    [Fact]
+    public void CorrettoPreflightRejectsAliasesBeforePayload()
+    {
+        var header = new byte[512];
+        Encoding.ASCII.GetBytes(Modules).CopyTo(header, 0);
+        Encoding.ASCII.GetBytes(Convert.ToString(Ceiling, 8).PadLeft(11, '0')).CopyTo(header, 124);
+        "ustar"u8.CopyTo(header.AsSpan(257));
+        header[156] = (byte)'0';
+        foreach (var offset in new[] { 0, Modules.Length, 99, 156, 157, 257, 345, 499 })
+        {
+            var bad = header.ToArray();
+            bad[offset] ^= 1;
+            Reject(bad);
+        }
+        foreach (var type in "xgLK")
+        {
+            var metadata = new byte[512];
+            metadata[156] = (byte)type;
+            Reject([.. metadata, .. header]);
+        }
+        static void Reject(byte[] bytes)
+        {
+            using var bounded = new TarBudgetReadStream(new MemoryStream(bytes), 1L << 30, 128L << 20, allowCorrettoModules: true);
+            Assert.Throws<InvalidDataException>(() => bounded.ReadExactly(new byte[bytes.Length]));
+        }
+    }
+
+    // A sparse temporary file streams real bytes through TarWriter, gzip and SHA-256 without allocating
+    // a 160 MiB managed buffer. DeleteOnClose applies only to this test's unique input.
+    private static Layer ModuleLayer(long length, string path = Modules, byte value = 0) => Layer.Create(writer =>
+    {
+        ModuleParents(writer);
+        Link(writer, TarEntryType.SymbolicLink, "usr/lib/jvm/default-jvm", "java-21-amazon-corretto");
+        Link(writer, TarEntryType.SymbolicLink, "usr/lib/jvm/java-21-amazon-corretto/jre", ".");
+        ModuleFile(writer, path, length, value);
+    });
+
+    private static void ModuleParents(TarWriter writer)
+    {
+        foreach (var directory in new[] { "usr", "usr/lib", "usr/lib/jvm", "usr/lib/jvm/java-21-amazon-corretto", "usr/lib/jvm/java-21-amazon-corretto/lib" })
+            writer.WriteEntry(new UstarTarEntry(TarEntryType.Directory, directory) { ModificationTime = DateTimeOffset.UnixEpoch });
+    }
+
+    private static void ModuleFile(TarWriter writer, string path, long length, byte value)
+    {
+        var owned = TestPathUtils.PathUnder(KeycloakSecurity.PrivateTemporaryRoot(), "modules-" + Guid.NewGuid().ToString("N"));
+        using var stream = new FileStream(owned, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 8192, FileOptions.DeleteOnClose);
+        stream.SetLength(length);
+        stream.WriteByte(value);
+        stream.Position = 0;
+        FileMember(writer, path, stream);
+    }
+
+    private static void FileMember(TarWriter writer, string path, Stream? data = null) =>
+        writer.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, path) { DataStream = data, ModificationTime = DateTimeOffset.UnixEpoch });
+
+    private static void Link(TarWriter writer, TarEntryType kind, string path, string target) =>
+        writer.WriteEntry(new UstarTarEntry(kind, path) { LinkName = target, ModificationTime = DateTimeOffset.UnixEpoch });
+}

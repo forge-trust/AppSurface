@@ -13,7 +13,7 @@ internal sealed record RuntimeProbeObservation(string Image, string Config, stri
 /// <summary>The supported Docker 29 immutable export and read-only runtime handoff.</summary>
 internal static class DockerInspection
 {
-    internal static async Task<ObservedOciImage> ExportAsync(KeycloakInspectionImage image, string absentArchive, IReadOnlySet<string> payloads, CancellationToken token, DockerInspectionCommand? command = null)
+    internal static async Task<ObservedOciImage> ExportAsync(KeycloakInspectionImage image, string absentArchive, IReadOnlySet<string> payloads, CancellationToken token, DockerInspectionCommand? command = null, CorrettoBase? verifiedBase = null)
     {
         var run = command ?? Run;
         Validate(image);
@@ -27,7 +27,7 @@ internal static class DockerInspection
         {
             await SaveImageAsync(image.ManifestDigest, absentArchive, token, command).ConfigureAwait(false);
             saved = true;
-            var observed = new OciReader().Read(absentArchive, new(null, image.ManifestDigest, image.Platform, image.ConfigDigest, image.DiffIds, PayloadPaths: payloads), token);
+            var observed = new OciReader().ReadBound(absentArchive, new(null, image.ManifestDigest, image.Platform, image.ConfigDigest, image.DiffIds, PayloadPaths: payloads), verifiedBase, token);
             var after = await ImageIdentity(image.ManifestDigest, token, run).ConfigureAwait(false);
             Verify(after, image);
             return observed;
@@ -48,7 +48,7 @@ internal static class DockerInspection
     {
         var run = command ?? Run;
         Validate(image);
-        KeycloakSecurity.Require(version == "26.7.2", "Unsupported runtime profile version.");
+        KeycloakSecurity.Require(version is "26.7.2" or "26.8.2", "Unsupported runtime profile version.");
         var before = await ImageIdentity(image.ManifestDigest, token, run).ConfigureAwait(false);
         Verify(before, image);
         var name = "appsurface-keycloak-probe-" + Guid.NewGuid().ToString("N");
@@ -56,7 +56,8 @@ internal static class DockerInspection
         try
         {
             // Fixed framework-owned probes only. No host paths, credentials, callback, or recipe shell.
-            const string script = "test \"$(id -u)\" = 1000 && test -s /etc/ssl/certs/ca-certificates.crt && test -s /opt/java/openjdk/lib/security/cacerts && test ! -e /usr/bin/pebble && ! command -v curl && java -version && /opt/keycloak/bin/kc.sh --version && /opt/keycloak/bin/kcadm.sh --help >/dev/null";
+            var certificates = version == "26.8.2" ? "/usr/lib/jvm/default-jvm/lib/security/cacerts" : "/opt/java/openjdk/lib/security/cacerts";
+            var script = $"test \"$(id -u)\" = 1000 && test -s /etc/ssl/certs/ca-certificates.crt && test -s {certificates} && test ! -e /usr/bin/pebble && ! command -v curl && java -version && /opt/keycloak/bin/kc.sh --version && /opt/keycloak/bin/kcadm.sh --help >/dev/null";
             _ = await run(["create", "--name", name, "--platform", image.Platform, "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "3g", "--cpus", "4", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m", "--entrypoint", "/bin/sh", image.ManifestDigest, "-ec", script], token).ConfigureAwait(false);
             var container = await run(["inspect", "--format", "{{.Image}}", name], token).ConfigureAwait(false);
             KeycloakSecurity.Require(container.Output.Trim() == before.EngineId, "Probe container image differs from inspected content.");
@@ -94,7 +95,7 @@ internal static class DockerInspection
         }
     }
 
-    internal static async Task<KeycloakInspectionImage> ResolveLocalAsync(string reference, CancellationToken token, DockerInspectionCommand? command = null)
+    internal static async Task<KeycloakInspectionImage> ResolveLocalAsync(string reference, CancellationToken token, DockerInspectionCommand? command = null, CorrettoBase? verifiedBase = null)
     {
         var run = command ?? Run;
         KeycloakSecurity.Require(reference is { Length: > 0 and <= 256 } && !reference!.StartsWith('-') && reference!.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '/' or ':' or '@'), "Invalid local image reference.");
@@ -139,7 +140,7 @@ internal static class DockerInspection
                 throw new NotSupportedException("The local reference must resolve to a supported OCI platform manifest. Build with the fixed context arguments, including disabled provenance, or select an immutable platform manifest.");
             var config = configDigest.GetString()!;
             var result = new KeycloakInspectionImage(selected.EngineId, config, selected.Platform, selected.DiffIds);
-            _ = new OciReader().Read(archive, new(null, result.ManifestDigest, result.Platform, result.ConfigDigest, result.DiffIds), token);
+            _ = new OciReader().ReadBound(archive, new(null, result.ManifestDigest, result.Platform, result.ConfigDigest, result.DiffIds), verifiedBase, token);
             Verify(await ImageIdentity(selected.EngineId, token, run).ConfigureAwait(false), result);
             return result;
         }
@@ -204,10 +205,18 @@ public static partial class KeycloakSecurity
     public static async Task<KeycloakInspectionImage> ResolveLocalImageAsync(string hostImageReference, CancellationToken cancellationToken = default)
         => await ResolveLocalImageCoreAsync(hostImageReference, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>
+    /// Resolve a local image for a captured experimental runtime. Only the live plan can supply
+    /// the verified ARM64 Corretto prefix. The caller must still inspect the resolved image.
+    /// </summary>
+    internal static Task<KeycloakInspectionImage> ResolveLocalImageAsync(CapturedKeycloakPlan plan,
+        string hostImageReference, CancellationToken cancellationToken = default) =>
+        ResolveLocalImageCoreAsync(hostImageReference, cancellationToken, plan: plan);
+
     // The same orchestration backs production and scripted protocol verification.
     // The public API always supplies the fixed Docker adapter; no callback escapes.
     internal static async Task<KeycloakInspectionImage> ResolveLocalImageCoreAsync(string hostImageReference,
-        CancellationToken cancellationToken = default, DockerInspectionCommand? command = null)
+        CancellationToken cancellationToken = default, DockerInspectionCommand? command = null, CapturedKeycloakPlan? plan = null)
     {
         using var disk = TemporaryDiskBudget.BeginInvocation();
         using var events = KeycloakStageEvents.Begin(KeycloakStagePhase.Inspection, profile: "local-image", operationId: "local-image");
@@ -217,7 +226,9 @@ public static partial class KeycloakSecurity
                 throw new PlatformNotSupportedException("This image adapter requires Unix file modes.");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(300));
-            var image = await DockerInspection.ResolveLocalAsync(hostImageReference, timeout.Token, command).ConfigureAwait(false);
+            using var accepted = plan?.Snapshot.Enter();
+            var image = await DockerInspection.ResolveLocalAsync(hostImageReference, timeout.Token, command, plan?.Corretto).ConfigureAwait(false);
+            Require(plan is null || plan.Platform == image.Platform, "Image platform differs from the captured plan.");
             events.SetIdentity(null, null, image.Platform);
             events.SetCounts(checkCount: image.DiffIds.Length);
             events.Complete(KeycloakEffectState.None);

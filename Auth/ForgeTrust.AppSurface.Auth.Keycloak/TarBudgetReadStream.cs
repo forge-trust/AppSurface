@@ -10,10 +10,15 @@ internal sealed class TarBudgetReadStream : Stream
     private readonly int maximumEntries;
     private int headerPosition = 512, entries, zeroBlocks;
     private long payloadRemaining, consumed, metadata;
-    private bool eof;
-    internal TarBudgetReadStream(Stream inner, long maximumBytes, long maximumEntryBytes, int maximumEntries = 1_000_000, long maximumMetadataBytes = 4 * 1024 * 1024, long maximumSpecialMetadataBytes = 64 * 1024)
+    private bool eof, extendedHeader;
+    private readonly bool allowCorrettoModules;
+    /// <summary>Size from the plain matching header, never an extended name or size override.</summary>
+    internal long? ModuleLength { get; private set; }
+
+    internal TarBudgetReadStream(Stream inner, long maximumBytes, long maximumEntryBytes, int maximumEntries = 1_000_000, long maximumMetadataBytes = 4 * 1024 * 1024, long maximumSpecialMetadataBytes = 64 * 1024, bool allowCorrettoModules = false)
     {
         this.inner = inner;
+        this.allowCorrettoModules = allowCorrettoModules && maximumEntryBytes == OciReader.DefaultLimits.MaxLayerEntryBytes;
         this.maximumBytes = maximumBytes;
         this.maximumEntryBytes = maximumEntryBytes;
         this.maximumEntries = maximumEntries;
@@ -57,7 +62,10 @@ internal sealed class TarBudgetReadStream : Stream
                     throw new InvalidDataException("Invalid tar terminator or entry count.");
                 long size = ParseOctal(header.AsSpan(124, 12));
                 bool special = header[156] is (byte)'x' or (byte)'g' or (byte)'L' or (byte)'K';
-                if (size > maximumEntryBytes || (special && size > maximumSpecialMetadataBytes))
+                ModuleLength = allowCorrettoModules && !extendedHeader && CorrettoBase.IsModuleHeader(header) ? size : null;
+                extendedHeader = special;
+                if (size > (ModuleLength.HasValue ? CorrettoBase.MaxBytes : maximumEntryBytes)
+                    || (special && size > maximumSpecialMetadataBytes))
                     throw new InvalidDataException("Tar member exceeds the bounded profile.");
                 if (special && (metadata = checked(metadata + size)) > maximumMetadataBytes)
                     throw new InvalidDataException("Tar metadata aggregate exceeds the bounded profile.");

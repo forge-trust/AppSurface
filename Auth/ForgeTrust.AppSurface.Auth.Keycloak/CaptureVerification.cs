@@ -6,18 +6,27 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
 public static partial class KeycloakSecurity
 {
-    internal static void VerifyCapturedInputs(KeycloakSecurityRecipe recipe, KeycloakMaterialTrustPolicy policy, string directory, CancellationToken token)
+    internal static ObservedOciImage? VerifyCapturedInputs(KeycloakSecurityRecipe recipe, KeycloakMaterialTrustPolicy policy,
+        string directory, CancellationToken token, RuntimeUpdatePolicy? update = null)
     {
+        ObservedOciImage? runtimeBaseline = null;
         var source = recipe.SourceImage;
         OciLayout.VerifyUpstreamIndex(Material(directory, source.IndexMaterialId!), source.Index, source.PlatformManifest, source.Platform);
         var observed = new OciReader(OciReader.SourceCaptureLimits).Read(Material(directory, source.ArchiveMaterialId!), new(null, source.PlatformManifest, source.Platform, source.ConfigDigest!, source.DiffIds), token);
         Require(observed.Entries.Any(x => x.Path == "opt/keycloak/bin/kc.sh" && x.Type == "file"), "Source profile is missing Keycloak.");
-        foreach (var image in recipe.RuntimeFrontendOciIdentities.Concat(recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().SelectMany(x => x.Profile.RuntimeOciIdentities)))
+        var images = recipe.RuntimeFrontendOciIdentities.AsEnumerable();
+        if (update is null)
+            images = images.Concat(recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>()
+                .SelectMany(x => x.Profile.RuntimeOciIdentities));
+        foreach (var image in images)
         {
             var platform = image.Platform ?? source.Platform;
             OciLayout.VerifyUpstreamIndex(Material(directory, image.IndexMaterialId!), image.Digest, image.PlatformManifestDigest!, platform);
-            _ = new OciReader().Read(Material(directory, image.ArchiveMaterialId!), new(null, image.PlatformManifestDigest!, platform, image.ConfigDigest!, image.DiffIds), token);
+            new OciReader().Read(Material(directory, image.ArchiveMaterialId!),
+                new(null, image.PlatformManifestDigest!, platform, image.ConfigDigest!, image.DiffIds), token);
         }
+        if (update is not null)
+            runtimeBaseline = OciReader.ReadRuntime(directory, recipe, update, AlpinePaths(update), token);
 
         var actual = observed.Entries.ToDictionary(x => x.Path, StringComparer.Ordinal);
         if (recipe.TemplateBaseline is { } baseline)
@@ -86,9 +95,10 @@ public static partial class KeycloakSecurity
                 }
             }
 
-            if (operation is KeycloakOperation.RuntimeProfileOperation runtime)
+            if (operation is KeycloakOperation.RuntimeProfileOperation runtime && update is null)
                 VerifyRepository(recipe, policy, runtime.Profile, directory, token);
         }
+        return runtimeBaseline;
     }
 
     internal static void VerifyRepository(KeycloakSecurityRecipe recipe, KeycloakMaterialTrustPolicy policy, RuntimeProfile profile, string directory, CancellationToken token = default)

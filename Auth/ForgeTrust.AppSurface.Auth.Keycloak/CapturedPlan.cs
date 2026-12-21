@@ -9,6 +9,11 @@ public sealed class CapturedKeycloakPlan : IDisposable
     internal SnapshotHandle Snapshot { get; }
     internal KeycloakSecurityRecipe Recipe { get; }
     internal KeycloakMaterialTrustPolicy Policy { get; }
+    /// <summary>Private signed Alpine inventory for independent inspection of the sealed APKs.</summary>
+    internal RuntimePackageResolution? Resolution { get; init; }
+
+    /// <summary>Original ARM64 Corretto layer and module evidence from verified private inputs only.</summary>
+    internal CorrettoBase? Corretto { get; init; }
 
     internal CapturedKeycloakPlan(SnapshotHandle snapshot, KeycloakSecurityRecipe recipe, KeycloakMaterialTrustPolicy policy)
     {
@@ -41,7 +46,12 @@ public static partial class KeycloakSecurity
     /// <param name = "cancellationToken">Cancels the complete invocation, including acquisition and verification.</param>
     /// <returns>A handle only after all bytes, graph identities and provenance checks pass.</returns>
     /// <exception cref = "KeycloakSecurityException">Capture failed without a passing plan.</exception>
-    public static async Task<CapturedKeycloakPlan> CaptureAsync(KeycloakSecurityRecipe recipe, KeycloakMaterialTrustPolicy trustPolicy, KeycloakCaptureInputs inputs, string ownedDirectory, CancellationToken cancellationToken = default)
+    public static Task<CapturedKeycloakPlan> CaptureAsync(KeycloakSecurityRecipe recipe, KeycloakMaterialTrustPolicy trustPolicy, KeycloakCaptureInputs inputs, string ownedDirectory, CancellationToken cancellationToken = default) =>
+        CaptureCoreAsync(recipe, trustPolicy, inputs, ownedDirectory, null, cancellationToken);
+
+    private static async Task<CapturedKeycloakPlan> CaptureCoreAsync(KeycloakSecurityRecipe recipe,
+        KeycloakMaterialTrustPolicy trustPolicy, KeycloakCaptureInputs inputs, string ownedDirectory,
+        RuntimePackageResolution? resolution, CancellationToken cancellationToken)
     {
         string? stage = null;
         using var disk = TemporaryDiskBudget.BeginInvocation();
@@ -52,6 +62,9 @@ public static partial class KeycloakSecurity
             if (OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException("This capture profile requires Unix file modes.");
             KeycloakRecipeValidation.Validate(recipe);
+            if ((recipe.KeycloakVersion == "26.8.2") != (resolution is not null))
+                throw KeycloakDiagnostics.Failure(KeycloakFailureCode.ProvenanceRejected, KeycloakSafePhase.Capture,
+                    RuntimeUpdatePolicy.Template, KeycloakEffectState.None, "Supply a verified runtime policy resolution.");
             KeycloakRecipeValidation.Validate(trustPolicy);
             KeycloakRecipeValidation.Validate(inputs);
             var recipeBytes = KeycloakCanonicalJson.Write(recipe);
@@ -106,10 +119,18 @@ public static partial class KeycloakSecurity
             // All verification runs on verified private copies, never on mutable workspace paths.
             var verified = Path.Combine(stage, "verified");
             using var copied = await SnapshotStore.CaptureAsync(files, recipeDigest, policyDigest, verified, stop.Token).ConfigureAwait(false);
-            VerifyCapturedInputs(recipe, trustPolicy, verified, stop.Token);
+            var baseline = VerifyCapturedInputs(resolution?.Seed ?? recipe, trustPolicy, verified, stop.Token, resolution?.Update);
+            if (resolution is not null)
+            {
+                var verifiedResolution = await ResolveAlpineAsync(resolution.Seed, resolution.Update, resolution.State,
+                    inputs, baseline!, id => Material(verified, id), stop.Token).ConfigureAwait(false);
+                Require(Hash(verifiedResolution.Write()) == trustPolicy.MaterialSha256ByIdentity["runtime-resolution"],
+                    "Verified inputs do not reproduce the authorized resolution.");
+                resolution = verifiedResolution;
+            }
             var sealedFiles = copied.Files.Select(x => new CaptureFile(x.Id, Path.Combine(verified, x.Id), x.Sha256, x.Length, x.Mode));
             var snapshot = await SnapshotStore.CaptureAsync(sealedFiles, recipeDigest, policyDigest, destination, stop.Token).ConfigureAwait(false);
-            var result = new CapturedKeycloakPlan(snapshot, recipe, trustPolicy);
+            var result = new CapturedKeycloakPlan(snapshot, recipe, trustPolicy) { Resolution = resolution, Corretto = baseline?.Corretto };
             events.SetContext(result.Digest, operationId: "capture");
             events.Complete(KeycloakEffectState.Committed);
             return result;
