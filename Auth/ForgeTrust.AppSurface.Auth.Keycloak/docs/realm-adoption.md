@@ -52,11 +52,15 @@ Never use ordinary startup as a dry run. It may reconcile realm or client settin
 ## Failure and recovery
 
 Invalid or incomplete bindings, mismatched IDs, unexpected configuration, duplicate targets and foreign
-markers fail closed. `InvalidAdoptionPlan` indicates an unsupported scope or target list. `AdoptionMismatch`
+markers fail closed. Realm names `.` and `..` cannot match the normalized issuer path, so declaration validation
+returns `InvalidConfiguration` before any request. `InvalidAdoptionPlan` rejects the `master` realm, broker aliases
+`.` and `..`, and other unsupported scopes or target lists. `AdoptionMismatch`
 means an expected identity or representation did not match. `AmbiguousIdentity` rejects duplicate lookups or IDs.
 The operation checks the managed realm and client fields, including the client secret.
 It requires exact mapper and provider representations apart from supported server defaults and the expected
-marker. A declaration cannot combine transfer with downgrade, creation or removal.
+marker. Google flags `addReadTokenRoleOnCreate`, `authenticateByDefault` and `hideOnLogin` may be omitted
+or explicitly false. Missing or whitespace-only secret readback blocks transfer. A declaration cannot combine
+transfer with downgrade, creation or removal.
 
 Omit a provider and its secret to leave it alone. Disabled or incomplete Google configurations cannot be
 adopted. A missing provider is never created during transfer. If the host explicitly intends removal, review

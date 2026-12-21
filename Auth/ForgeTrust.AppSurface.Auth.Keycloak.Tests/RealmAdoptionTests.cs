@@ -57,7 +57,9 @@ public sealed class RealmAdoptionTests
     [InlineData("broker-config")]
     [InlineData("broker-owner")]
     [InlineData("broker-disabled")]
+    [InlineData("broker-hidden")]
     [InlineData("broker-missing-secret")]
+    [InlineData("broker-blank-secret")]
     [InlineData("broker-secret-type")]
     [InlineData("broker-wrong-secret")]
     [InlineData("broker-absent")]
@@ -91,7 +93,9 @@ public sealed class RealmAdoptionTests
             case "broker-config": broker["config"]!["authorizationUrl"] = "https://example.invalid"; break;
             case "broker-owner": broker["config"]![OwnerKey] = "foreign"; break;
             case "broker-disabled": broker["enabled"] = false; break;
+            case "broker-hidden": broker["hideOnLogin"] = true; break;
             case "broker-missing-secret": broker["config"]!.AsObject().Remove("clientSecret"); break;
+            case "broker-blank-secret": broker["config"]!["clientSecret"] = " \t"; break;
             case "broker-secret-type": broker["config"]!["clientSecret"] = true; break;
             case "broker-wrong-secret": broker["config"]!["clientSecret"] = NewSecret(); break;
             case "broker-absent": server.Brokers.Clear(); break;
@@ -203,6 +207,43 @@ public sealed class RealmAdoptionTests
         var result = await RealmReconciler.AdoptAsync(http, plan, credentials, CancellationToken.None);
         Assert.Equal("InvalidAdoptionPlan", result.Code);
         Assert.Equal(0, server.Requests);
+    }
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task DotSegmentRealmFailsDeclarationValidationBeforeAnyRequest(string realm)
+    {
+        using var server = new LegacyRealm();
+        using var http = server.Connect();
+        var desired = Declaration with { Realm = realm, Authority = $"https://localhost:8443/realms/{realm}" };
+        var plan = Plan with { Reviewed = desired };
+
+        Assert.False(RealmReconcileDeclaration.TrySerializeDeclaration(desired, out _));
+        var preview = await RealmReconciler.PreflightAdoptionAsync(http, plan, Credentials, CancellationToken.None);
+        var apply = await RealmReconciler.AdoptAsync(http, plan, Credentials, CancellationToken.None);
+        Assert.Equal("InvalidConfiguration", preview.Code);
+        Assert.Equal("InvalidConfiguration", apply.Code);
+        Assert.Equal(0, server.Requests);
+    }
+
+    [Fact]
+    public async Task ReviewedBrokerIdAllowsUnderscoresAtTheLengthLimitWithoutTruncation()
+    {
+        using var server = new LegacyRealm();
+        using var http = server.Connect();
+        var id = new string('a', 127) + "_";
+        server.Brokers[0]!["internalId"] = id;
+        var oversized = Plan with { Brokers = [new("google", id + "x")] };
+        var rejected = await RealmReconciler.AdoptAsync(http, oversized, Credentials, CancellationToken.None);
+        Assert.Equal("InvalidAdoptionPlan", rejected.Code);
+        Assert.Equal(0, server.Requests);
+
+        var exact = Plan with { Brokers = [new("google", id)] };
+        var adopted = await RealmReconciler.AdoptAsync(http, exact, Credentials, CancellationToken.None);
+        Assert.True(adopted.Ready);
+        Assert.Equal(3, adopted.Writes);
+        Assert.Equal(id, server.Brokers[0]!["internalId"]!.GetValue<string>());
     }
 
     [Fact]

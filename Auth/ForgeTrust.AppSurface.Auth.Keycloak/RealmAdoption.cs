@@ -36,6 +36,9 @@ internal static partial class RealmReconciler
 
     private sealed partial class Session
     {
+        private static readonly string[] OptionalFalseGoogleFlags =
+            ["addReadTokenRoleOnCreate", "authenticateByDefault", "hideOnLogin"];
+
         private bool adopting;
 
         private sealed record Transfer(string Path, JsonObject Resource, RealmReconcileBroker? Broker)
@@ -91,7 +94,9 @@ internal static partial class RealmReconciler
         /// <summary>Limits transfer to one attribute, one session note and one enabled Google provider at most.</summary>
         private void ValidatePlan(RealmAdoptionPlan plan)
         {
-            if (!desired.Confidential || desired.AllowPublicDowngrade || desired.Realm is "master" or "." or ".."
+            // Declaration validation already requires the exact normalized /realms/{realm} issuer path.
+            // Broker aliases are separate path segments, so they still need the dot-segment check below.
+            if (!desired.Confidential || desired.AllowPublicDowngrade || desired.Realm == "master"
                 || !desired.RemoveMappers.IsEmpty || !desired.RemoveBrokers.IsEmpty
                 || desired.Mappers.IsEmpty && desired.Brokers.IsEmpty
                 || desired.Mappers.Any(m => m.UserAttribute is null && m.SessionNote is null)
@@ -189,8 +194,8 @@ internal static partial class RealmReconciler
             if (config.ContainsKey("issuer")) fields["issuer"] = GoogleIssuer;
             fields[BrokerSecretField] = value;
             if (item.ContainsKey("types")) expected["types"] = new JsonArray();
-            foreach (var key in new[] { "addReadTokenRoleOnCreate", "authenticateByDefault", "hideOnLogin" })
-                if (item.ContainsKey(key)) expected[key] = false;
+            foreach (var key in OptionalFalseGoogleFlags.Where(item.ContainsKey))
+                expected[key] = false;
             if (item.ContainsKey("firstBrokerLoginFlowAlias")) expected["firstBrokerLoginFlowAlias"] = "first broker login";
         }
     }

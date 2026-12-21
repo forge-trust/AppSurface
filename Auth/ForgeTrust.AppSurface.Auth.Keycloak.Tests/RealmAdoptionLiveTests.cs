@@ -120,10 +120,13 @@ public sealed class RealmAdoptionLiveTests
         {
             var config = provider["config"]!.AsObject();
             var keys = new[] { "issuer", "authorizationUrl", "tokenUrl", "userInfoUrl", "logoutUrl" };
-            return string.Join(",", keys.Select(key => !config.ContainsKey(key) ? "absent"
-                : config[key] is null ? "null"
-                : key == "issuer" && config[key]!.GetValue<string>() == "https://accounts.google.com"
-                    ? "canonical" : "override"));
+            return string.Join(",", keys.Select(key =>
+            {
+                if (!config.TryGetPropertyValue(key, out var value)) return "absent";
+                if (value is null) return "null";
+                return key == "issuer" && value.GetValue<string>() == "https://accounts.google.com"
+                    ? "canonical" : "override";
+            }));
         }
     }
 
