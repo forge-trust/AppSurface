@@ -9,6 +9,7 @@ using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Collection(AspireTestCollectionOrderer.RepositoryPathPolicyCollectionName)]
 public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 {
     [Theory]
@@ -2486,13 +2487,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             foreach (var (relativePath, content) in files)
                 await fixture.WriteAsync(relativePath, content);
 
-            await fixture.GitAsync("init", "--quiet");
-            await fixture.GitAsync("branch", "-M", "main");
-            await fixture.GitAsync("config", "user.name", "AppSurface path policy tests");
-            await fixture.GitAsync("config", "user.email", "appsurface-path-policy@example.invalid");
-            await fixture.GitAsync("config", "commit.gpgsign", "false");
+            await fixture.GitAsync("init", "--quiet", "--initial-branch=main");
             await fixture.GitAsync("add", "--all");
-            await fixture.GitAsync("commit", "--quiet", "-m", "base path-policy repository");
+            await fixture.GitCommitAsync("base path-policy repository");
             var baseCommit = await fixture.GitAsync("rev-parse", "HEAD");
 
             return new PathPolicyRepository(scratch, root, baseCommit);
@@ -2504,14 +2501,14 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             foreach (var (relativePath, content) in files)
                 await WriteAsync(relativePath, content, encoding);
             await GitAsync("add", "--all");
-            await GitAsync("commit", "--quiet", "-m", branch);
+            await GitCommitAsync(branch);
         }
 
         internal async Task RenameFileBranchAsync(string branch, string oldPath, string newPath)
         {
             await GitAsync("checkout", "--quiet", "-B", branch, "main");
             await GitAsync("mv", oldPath, newPath);
-            await GitAsync("commit", "--quiet", "-m", branch);
+            await GitCommitAsync(branch);
         }
 
         /// <summary>Branches from the fixture baseline and commits only the deletion of a tracked file.</summary>
@@ -2519,7 +2516,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         {
             await GitAsync("checkout", "--quiet", "-B", branch, "main");
             await GitAsync("rm", path);
-            await GitAsync("commit", "--quiet", "-m", branch);
+            await GitCommitAsync(branch);
         }
 
         internal Task<PathPolicyProcessResult> RunLocalAsync(string target) =>
@@ -2579,6 +2576,12 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             AssertExitCode(result, 0);
             return result.StandardOutput.Trim();
         }
+
+        private Task<string> GitCommitAsync(string message) => GitAsync(
+            "-c", "user.name=AppSurface path policy tests",
+            "-c", "user.email=appsurface-path-policy@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit", "--quiet", "-m", message);
 
         /// <summary>Creates a net10.0 SDK project with optional test classification and project-relative source links.</summary>
         internal static string ClassLibraryProject(bool isTestProject = false, params string[] linkedSources)

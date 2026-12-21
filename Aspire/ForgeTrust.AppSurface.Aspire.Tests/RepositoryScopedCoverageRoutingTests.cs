@@ -70,6 +70,17 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         Assert.Equal(plan.PlanDigest, new EvidencePlanner().Resolve(plan.PolicySnapshot!, plan.ChangedPaths).PlanDigest);
     }
 
+    [Theory]
+    [InlineData("Aspire/ForgeTrust.AppSurface.Aspire.Tests/X.cs", true)]
+    [InlineData("tools/ForgeTrust.AppSurface.PackageIndex.Tests/X.cs", true)]
+    [InlineData("Cli/ForgeTrust.AppSurface.Cli.Tests/X.cs", false)]
+    [InlineData("ForgeTrust.AppSurface.Core/X.cs", false)]
+    public async Task TransportCheck_IsOwnedByScopedCoverageOnlyWhenPackageIndexIsIncluded(string path, bool expected)
+    {
+        var (_, selection) = await PlanAsync([path], "coverage");
+        Assert.Equal(expected, selection.GetProperty("scopedCoverageIncludesTransport").GetBoolean());
+    }
+
     [Fact]
     public async Task ConsoleExampleRoute_RunsTheConfigTestsThatLaunchTheExample()
     {

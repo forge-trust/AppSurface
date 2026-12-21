@@ -31,27 +31,29 @@ internal static class NativeCoverageTestInventory
     }
 
     /// <summary>Builds a test filter from the embedded selector inventory.</summary>
-    /// <param name="lane">The native coverage, shared CLI, or native lifecycle CLI filter.</param>
+    /// <param name="lane">The native coverage, shared CLI, or project-specific native lifecycle filter.</param>
     /// <returns>The selected filter terms joined in checked-in policy order.</returns>
     /// <exception cref="ArgumentException">The filter name is unsupported.</exception>
     /// <exception cref="InvalidOperationException">The selector inventory resource is missing.</exception>
     /// <exception cref="InvalidDataException">The selection is empty or the inventory contains an invalid entry.</exception>
     internal static string ReadFilter(string lane = "native")
     {
-        if (lane is not ("native" or "shared-cli" or "lifecycle-cli"))
+        if (lane is not ("native" or "shared-cli" or "lifecycle-cli" or "lifecycle-aspire"))
             throw new ArgumentException("Unknown native test filter.", nameof(lane));
 
+        const string prefix = "FullyQualifiedName~";
         using var reader = OpenInventory("selectors");
         var selectors = new List<string>();
         string? line;
         while ((line = reader.ReadLine()) is not null)
         {
             var entry = line.Split('\t', 2);
-            if (entry.Length != 2 || entry[0] is not ("native" or "shared-cli" or "lifecycle-cli") ||
-                !entry[1].StartsWith("FullyQualifiedName~", StringComparison.Ordinal))
+            if (entry.Length != 2 || entry[0] is not ("native" or "shared-cli" or "lifecycle-cli" or "lifecycle-aspire") ||
+                !entry[1].StartsWith(prefix, StringComparison.Ordinal) || entry[1].Length == prefix.Length ||
+                entry[1][prefix.Length..].Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '_')))
                 throw new InvalidDataException("The native coverage selector inventory contains an invalid entry.");
 
-            if (entry[0] == lane || entry[0] == "shared-cli")
+            if (entry[0] == lane || (lane != "lifecycle-aspire" && entry[0] == "shared-cli"))
                 selectors.Add(entry[1]);
         }
 

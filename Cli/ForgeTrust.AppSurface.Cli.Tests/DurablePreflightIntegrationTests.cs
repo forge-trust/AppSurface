@@ -403,51 +403,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         await AssertCancellationWhileWriterFenceAsync(fixture);
     }
 
-    // Value: protects=cancelled readers exit while the preceding writer remains fenced;
-    // fails_when=server-exit observation is skipped or accepts a retained real backend;
-    // why_new=ordinary cancellation cannot force the client-close/backend-exit ordering;
-    // seam=server observation only; no_claim=the retained session models visibility, not a verifier leak.
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Cancelled_preflight_observes_backend_exit_while_writer_fence_remains_held(bool backendExits)
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        const string readerName = "issue845-cancelled-reader";
-        var settings = new NpgsqlConnectionStringBuilder(fixture.OwnerConnection)
-        {
-            Pooling = false,
-            ApplicationName = readerName,
-        };
-        await using var retainedSession = new NpgsqlConnection(settings.ConnectionString);
-        await retainedSession.OpenAsync();
-        var observedBackend = false;
-        var error = await Record.ExceptionAsync(async () =>
-            await AssertCancellationWhileWriterFenceAsync(fixture, sessionObserved: async () =>
-            {
-                observedBackend = true;
-                if (backendExits)
-                {
-                    // Release only after a real nonzero observation; no timer determines success.
-                    await retainedSession.CloseAsync();
-                }
-            }));
-
-        _output.WriteLine($"cancelled-session backend_exits={backendExits} observed={observedBackend} failure={error?.GetType().Name ?? "none"}");
-        Assert.True(observedBackend);
-        if (backendExits)
-        {
-            Assert.Null(error);
-            Assert.Equal(0, await fixture.CountSessionsAsync(readerName));
-        }
-        else
-        {
-            Assert.IsType<TimeoutException>(error);
-            Assert.Equal(1, await fixture.CountSessionsAsync(readerName));
-        }
-        await fixture.AssertNoFenceLocksAsync();
-    }
-
     /// <summary>Checks cancellation and server exit before releasing the test's preceding writer.</summary>
     /// <remarks>
     /// Keeps the 400 ms work cancellation and observes server exit in the existing ten-second window,
@@ -483,34 +438,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         Assert.Equal(0, await fixture.CountSessionsAsync(readerName));
         await transaction.CommitAsync();
         await fixture.AssertNoFenceLocksAsync();
-    }
-
-    [Fact]
-    public async Task Total_deadline_without_caller_cancellation_bounds_writer_wait_and_cleans_up_owned_resources()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        await using var writer = await fixture.OpenOwnerConnectionAsync();
-        await using var transaction = await writer.BeginTransactionAsync();
-        await using (var command = new NpgsqlCommand("SELECT pg_catalog.pg_advisory_xact_lock(@key)", writer, transaction))
-        {
-            command.Parameters.AddWithValue("key", fixture.AdvisoryLockKey);
-            await command.ExecuteNonQueryAsync();
-        }
-
-        const string readerName = "issue845-deadline-reader";
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        using var testSafety = new CancellationTokenSource(TimeSpan.FromSeconds(35));
-        var error = await Record.ExceptionAsync(async () =>
-            await fixture.RunAsync(RuntimeA, applicationName: readerName, cancellationToken: testSafety.Token));
-        stopwatch.Stop();
-
-        Assert.NotNull(error);
-        Assert.IsNotType<TimeoutException>(error);
-        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(30), $"Preflight exceeded its 30-second total deadline: {stopwatch.Elapsed}");
-        await transaction.CommitAsync();
-        await fixture.AssertNoFenceLocksAsync();
-        Assert.Equal(0, await fixture.CountSessionsAsync(readerName));
-        Assert.Equal(0, await fixture.CountPreflightSessionsAsync());
     }
 
     [Fact]
@@ -737,208 +664,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         Assert.Equal(0, await fixture.CountSessionsAsync(secondName));
     }
 
-    [Fact]
-    public async Task Refused_real_socket_open_fails_without_a_backend_or_success()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-
-        var elapsed = Stopwatch.StartNew();
-        var error = await Record.ExceptionAsync(async () =>
-            await DurableSchemaPreflightVerifier.VerifyAsync(
-                SocketProbeConnectionString(port, timeoutSeconds: 2), CreateRequest(), CancellationToken.None));
-        elapsed.Stop();
-
-        Assert.NotNull(error);
-        Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,
-            $"A refused loopback connect plus verifier cleanup took {elapsed.Elapsed}.");
-    }
-
-    [Fact]
-    public async Task Stalled_real_socket_open_is_inside_the_28_second_work_and_30_second_total_budget()
-    {
-        await using var peer = new SilentPostgresPeer();
-        using var testSafety = new CancellationTokenSource(TimeSpan.FromSeconds(35));
-        var elapsed = Stopwatch.StartNew();
-        var verify = DurableSchemaPreflightVerifier.VerifyAsync(
-            SocketProbeConnectionString(peer.Port, timeoutSeconds: 28), CreateRequest(), testSafety.Token).AsTask();
-        try
-        {
-            await peer.StartupBytesObserved.WaitAsync(TimeSpan.FromSeconds(5));
-            var error = await Record.ExceptionAsync(async () => await verify);
-            await peer.ClientClosed;
-            elapsed.Stop();
-            Assert.NotNull(error);
-            Assert.True(elapsed.Elapsed >= TimeSpan.FromSeconds(20),
-                $"The silent peer did not hold the real open path long enough: {elapsed.Elapsed}.");
-            Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,
-                $"Open plus verifier cleanup exceeded the total budget: {elapsed.Elapsed}.");
-        }
-        finally
-        {
-            testSafety.Cancel();
-            try { await peer.DisposeAsync(); }
-            finally
-            {
-                _ = await Record.ExceptionAsync(async () => await verify);
-            }
-        }
-    }
-
-    [Fact]
-    public async Task Caller_cancel_during_real_stalled_open_closes_the_socket_and_returns_promptly()
-    {
-        await using var peer = new SilentPostgresPeer();
-        using var cancellation = new CancellationTokenSource();
-        var verify = DurableSchemaPreflightVerifier.VerifyAsync(
-            SocketProbeConnectionString(peer.Port, timeoutSeconds: 10), CreateRequest(), cancellation.Token).AsTask();
-        try
-        {
-            await peer.StartupBytesObserved.WaitAsync(TimeSpan.FromSeconds(5));
-            var elapsed = Stopwatch.StartNew();
-            cancellation.Cancel();
-            var error = await Record.ExceptionAsync(async () => await verify);
-            await peer.ClientClosed;
-            elapsed.Stop();
-            Assert.NotNull(error);
-            Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,
-                $"Open cancellation, Npgsql close, and verifier cleanup took {elapsed.Elapsed}.");
-        }
-        finally
-        {
-            cancellation.Cancel();
-            try { await peer.DisposeAsync(); }
-            finally
-            {
-                _ = await Record.ExceptionAsync(async () => await verify);
-            }
-        }
-    }
-
-    [Fact]
-    public async Task Successful_preflight_elapsed_includes_nonpooled_physical_close_and_fence_release()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        const string applicationName = "issue845-successful-physical-close";
-        using var completionDeadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
-        var elapsed = Stopwatch.StartNew();
-        var result = await fixture.RunAsync(RuntimeA, applicationName: applicationName, cancellationToken: completionDeadline.Token);
-
-        Assert.Empty(result.FailedChecks);
-        await fixture.AssertNoFenceLocksAsync();
-        // Client close has no server acknowledgement; observe backend exit within the same total budget.
-        await fixture.WaitForSessionExitAsync(applicationName, completionDeadline.Token);
-        Assert.Equal(0, await fixture.CountPreflightSessionsAsync());
-        elapsed.Stop();
-        Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,
-            $"Successful preflight including nonpooled connection disposal took {elapsed.Elapsed}.");
-    }
-
-    // Value: protects=rejected preflight observes server exit before asserting no sessions;
-    // fails_when=the rejection helper bypasses its bounded server observation;
-    // why_new=ordinary error cases cannot force PostgreSQL close acknowledgement ordering;
-    // seam=none; no_claim=the retained connection models delayed backend visibility, not a production leak.
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Rejected_preflight_observes_delayed_backend_exit_before_asserting_no_sessions(bool backendExits)
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        await fixture.MutateAsync("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_a");
-        var retainedSettings = new NpgsqlConnectionStringBuilder(fixture.OwnerConnection)
-        {
-            Pooling = false,
-            ApplicationName = $"issue845-{Owner}",
-        };
-        await using var retainedSession = new NpgsqlConnection(retainedSettings.ConnectionString);
-        await retainedSession.OpenAsync();
-
-        var observationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseObservation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.BeforeSessionExitObservationAsync = async () =>
-        {
-            observationStarted.TrySetResult();
-            await releaseObservation.Task;
-        };
-        var assertion = AssertConnectionRejectedAsync(fixture, Owner, "42501");
-        try
-        {
-            await Task.WhenAny(observationStarted.Task, assertion).WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.True(observationStarted.Task.IsCompletedSuccessfully,
-                "The rejection assertion ran before observing PostgreSQL backend exit.");
-            Assert.False(assertion.IsCompleted);
-            Assert.True(await fixture.CountSessionsAsync($"issue845-{Owner}") > 0);
-            if (backendExits)
-            {
-                await retainedSession.CloseAsync();
-            }
-            releaseObservation.TrySetResult();
-            if (backendExits)
-            {
-                await assertion;
-            }
-            else
-            {
-                await Assert.ThrowsAsync<TimeoutException>(async () => await assertion);
-                Assert.True(await fixture.CountSessionsAsync($"issue845-{Owner}") > 0);
-                await retainedSession.CloseAsync();
-                using var completionDeadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
-                await fixture.WaitForSessionExitAsync($"issue845-{Owner}", completionDeadline.Token);
-            }
-            await fixture.AssertNoFenceLocksAsync();
-            Assert.Equal(0, await fixture.CountPreflightSessionsAsync());
-        }
-        finally
-        {
-            await retainedSession.CloseAsync();
-            releaseObservation.TrySetResult();
-            _ = await Record.ExceptionAsync(async () => await assertion);
-        }
-    }
-
-    /// <summary>Proves the rejection helper waits while a matching backend remains visible.</summary>
-    [Fact]
-    public async Task Rejected_connection_waits_for_visible_backend_exit_before_asserting_zero_sessions()
-    {
-        await using var fixture = await Fixture.CreateAsync(pairCount: 1);
-        await fixture.MutateAsync("REVOKE USAGE ON SCHEMA appsurface_durable FROM preflight_runtime_a");
-        var applicationName = $"issue845-{RuntimeA}";
-        using var deadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
-        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        // Hold a separate backend under the caller name to force the server-observation window; this tests the exit barrier without relying on natural teardown timing.
-        await using var held = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(fixture.OwnerConnection)
-        {
-            ApplicationName = applicationName,
-            Pooling = false,
-        }.ConnectionString);
-        await held.OpenAsync(deadline.Token);
-
-        var rejected = AssertConnectionRejectedAsync(fixture, RuntimeA, "42501", () =>
-        {
-            observed.TrySetResult();
-            return Task.CompletedTask;
-        }, deadline.Token);
-        try
-        {
-            await Task.WhenAny(observed.Task, rejected).WaitAsync(deadline.Token);
-            if (rejected.IsCompleted)
-            {
-                await rejected;
-            }
-            Assert.True(observed.Task.IsCompletedSuccessfully);
-            Assert.False(rejected.IsCompleted);
-        }
-        finally
-        {
-            await held.CloseAsync();
-        }
-
-        await rejected;
-        Assert.Equal(0, await fixture.CountSessionsAsync(applicationName));
-    }
-
     private static string SocketProbeConnectionString(int port, int timeoutSeconds) =>
         new NpgsqlConnectionStringBuilder
         {
@@ -1035,65 +760,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
     }
 
     [Theory]
-    [InlineData("ALTER ROLE preflight_runtime_b NOLOGIN", "runtime_role", true)]
-    [InlineData("ALTER ROLE preflight_runtime_b SUPERUSER", "runtime_role", true)]
-    [InlineData("ALTER ROLE preflight_runtime_b CREATEDB", "runtime_role", true)]
-    [InlineData("ALTER ROLE preflight_runtime_b CREATEROLE", "runtime_role", true)]
-    [InlineData("ALTER ROLE preflight_runtime_b REPLICATION", "runtime_role", true)]
-    [InlineData("ALTER ROLE preflight_runtime_b BYPASSRLS", "runtime_role", true)]
-    [InlineData("GRANT preflight_dispatcher_a TO preflight_runtime_b", "role_membership", true)]
-    [InlineData("GRANT preflight_runtime_b TO preflight_dispatcher_a", "role_membership", true)]
-    [InlineData("GRANT DELETE ON appsurface_durable.runtime_heartbeat TO preflight_runtime_b", "runtime_table_privileges", true)]
-    [InlineData("GRANT TRUNCATE ON appsurface_durable.runtime_heartbeat TO preflight_runtime_b", "runtime_table_privileges", true)]
-    [InlineData("GRANT DELETE ON appsurface_durable.runtime_heartbeat TO PUBLIC", "runtime_table_privileges", true)]
-    [InlineData("GRANT TRUNCATE ON appsurface_durable.runtime_heartbeat TO PUBLIC", "runtime_table_privileges", true)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO PUBLIC", "function_acl", false)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO preflight_dispatcher_b", "function_acl", false)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO durable_retention", "function_acl", false)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO preflight_unrelated", "function_acl", false)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO preflight_runtime_b WITH GRANT OPTION", "function_acl", true)]
-    [InlineData("REVOKE EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) FROM preflight_runtime_b", "function_acl", true)]
-    [InlineData("ALTER TABLE appsurface_durable.runtime_heartbeat OWNER TO preflight_runtime_b", "runtime_ownership", true)]
-    [InlineData("ALTER TABLE appsurface_durable.runtime_heartbeat DISABLE ROW LEVEL SECURITY", "forced_rls", false)]
-    [InlineData("DROP POLICY flow_dispatch_runtime_scope_select ON appsurface_durable.flow_dispatch", "runtime_policy_set", false)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) TO PUBLIC", "due_health_acl", false)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) TO preflight_dispatcher_b", "due_health_acl", false)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) TO durable_retention WITH GRANT OPTION", "due_health_acl", false)]
-    [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) TO preflight_runtime_b WITH GRANT OPTION", "due_health_acl", true)]
-    [InlineData("REVOKE EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) FROM preflight_runtime_b", "due_health_acl", true)]
-    [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat TO PUBLIC", "heartbeat_policies", false)]
-    [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat TO preflight_runtime_a, preflight_dispatcher_b", "heartbeat_policies", false)]
-    [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat TO preflight_runtime_a, durable_retention", "heartbeat_policies", false)]
-    [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat USING (false)", "heartbeat_policies", false)]
-    [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat WITH CHECK (false)", "heartbeat_policies", false)]
-    [InlineData("DROP POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat; CREATE POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat AS RESTRICTIVE FOR ALL TO preflight_runtime_a, preflight_runtime_b USING (true) WITH CHECK (true)", "heartbeat_policies", false)]
-    [InlineData("ALTER POLICY runtime_heartbeat_migration_owner ON appsurface_durable.runtime_heartbeat TO preflight_runtime_b", "heartbeat_policies", false)]
-    [InlineData("ALTER POLICY flow_dispatch_runtime_scope_select ON appsurface_durable.flow_dispatch TO preflight_runtime_a", "runtime_policy_set", false)]
-    [InlineData("ALTER POLICY schedule_dispatch_runtime_scope_select ON appsurface_durable.schedule_dispatch TO preflight_runtime_a", "runtime_policy_set", false)]
-    [InlineData("ALTER POLICY schedule_dispatch_scope_update ON appsurface_durable.schedule_dispatch TO preflight_runtime_a", "runtime_policy_set", false)]
-    [InlineData("ALTER POLICY flow_dispatch_runtime_scope_select ON appsurface_durable.flow_dispatch TO preflight_runtime_a, durable_retention", "runtime_policy_set", false)]
-    [InlineData("DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention", "retention_index", false)]
-    [InlineData("ALTER FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) OWNER TO appsurface", "function_owner", false)]
-    [InlineData("ALTER ROLE preflight_runtime_b RENAME TO preflight_runtime_b_missing", "role_resolution", false)]
-    [InlineData("ALTER ROLE preflight_migration_owner RENAME TO preflight_migration_owner_missing", "role_resolution", false)]
-    [InlineData("ALTER DATABASE appsurface_durable OWNER TO preflight_runtime_b", "runtime_ownership", true)]
-    [InlineData("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_b", "runtime_ownership", true)]
-    [InlineData("CREATE SEQUENCE appsurface_durable.issue845_runtime_owned_sequence; ALTER SEQUENCE appsurface_durable.issue845_runtime_owned_sequence OWNER TO preflight_runtime_b", "runtime_ownership", true)]
-    [InlineData("CREATE FUNCTION appsurface_durable.issue845_runtime_owned_function() RETURNS integer LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION appsurface_durable.issue845_runtime_owned_function() OWNER TO preflight_runtime_b", "runtime_ownership", true)]
-    public async Task Drift_on_second_pair_is_reported_with_stable_pair_and_role(string mutation, string category, bool pairQualified)
-    {
-        var result = await RunSecondPairMutationAsync(mutation, category);
-
-        Assert.Contains(category, result.FailedChecks.Select(CategoryOf), StringComparer.Ordinal);
-        if (pairQualified)
-        {
-            Assert.Contains(result.FailedChecks, failure =>
-                failure.StartsWith(category + "[pair=2,role=\"preflight_runtime_b\"]", StringComparison.Ordinal));
-        }
-    }
-
-
-    [Theory]
     [InlineData("ALTER DATABASE appsurface_durable OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
     [InlineData("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
     [InlineData("CREATE SEQUENCE appsurface_durable.issue845_first_runtime_owned_sequence; ALTER SEQUENCE appsurface_durable.issue845_first_runtime_owned_sequence OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
@@ -1105,31 +771,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         Assert.Contains(category, result.FailedChecks.Select(CategoryOf), StringComparer.Ordinal);
         Assert.Contains(result.FailedChecks, failure =>
             failure.StartsWith(expectedPrefix, StringComparison.Ordinal));
-    }
-
-    [Theory]
-    [InlineData("NOLOGIN")]
-    [InlineData("SUPERUSER")]
-    [InlineData("CREATEDB")]
-    [InlineData("CREATEROLE")]
-    [InlineData("REPLICATION")]
-    [InlineData("BYPASSRLS")]
-    public async Task Forbidden_flags_on_first_runtime_fail_for_every_connectable_caller(string flag)
-    {
-        const int pairIndex = 1;
-        await using var fixture = await Fixture.CreateAsync();
-        var target = Fixture.RuntimeRole(pairIndex);
-        await fixture.MutateAsync($"ALTER ROLE {target} {flag}");
-
-        IReadOnlyDictionary<string, string>? unavailableCallers = flag == "NOLOGIN"
-            ? new Dictionary<string, string>(StringComparer.Ordinal) { [target] = "28000" }
-            : null;
-        var expected = $"runtime_role[pair={pairIndex},role=\"{target}\"]";
-        await AssertFailureForEveryCallerAsync(
-            fixture,
-            "runtime_role",
-            expectedFailurePrefix: expected,
-            unavailableCallers: unavailableCallers);
     }
 
     [Theory]
@@ -1164,7 +805,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         var result = await RunSinglePairMutationAsync(mutation, category);
         Assert.Contains(category, result.FailedChecks.Select(CategoryOf), StringComparer.Ordinal);
     }
-
 
     [Theory]
     [InlineData("non-btree")]
@@ -1465,7 +1105,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         Assert.Equal(28, settings.CommandTimeout);
     }
 
-
     private async Task<DurablePreflightResult> RunTimedAsync(
         Fixture fixture,
         string role,
@@ -1481,7 +1120,7 @@ public sealed class DurableSchemaPreflightIntegrationTests
         return result;
     }
 
-    private async Task AssertFailureForEveryCallerAsync(
+    private static async Task AssertFailureForEveryCallerAsync(
         Fixture fixture,
         string category,
         string? expectedFailurePrefix = null,
@@ -1511,51 +1150,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
         Assert.Equal(catalogBefore, await fixture.ReadCatalogSignatureAsync());
         await fixture.AssertNoFenceLocksAsync();
         Assert.Equal(0, await fixture.CountPreflightSessionsAsync());
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Rejected_connection_observation_requires_the_backend_to_exit(bool retainBackend)
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        await fixture.MutateAsync("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_b");
-        var applicationName = $"issue845-{Owner}";
-        var settings = new NpgsqlConnectionStringBuilder(fixture.OwnerConnection)
-        {
-            ApplicationName = applicationName,
-            Pooling = false,
-        };
-        await using var heldBackend = new NpgsqlConnection(settings.ConnectionString);
-        await heldBackend.OpenAsync();
-        Assert.Equal(1, await fixture.CountSessionsAsync(applicationName));
-        var observedBackend = false;
-
-        var error = await Record.ExceptionAsync(async () =>
-            await AssertConnectionRejectedAsync(fixture, Owner, "42501", sessionObserved: async () =>
-            {
-                observedBackend = true;
-                if (!retainBackend)
-                {
-                    // Release only after the observer sees the backend; no sleep or scheduling assumption.
-                    await heldBackend.CloseAsync();
-                }
-            }));
-
-        _output.WriteLine(
-            $"session-exit retain_backend={retainBackend} observed_backend={observedBackend} " +
-            $"failure_type={error?.GetType().Name ?? "none"} remaining_sessions={await fixture.CountSessionsAsync(applicationName)}");
-        Assert.True(observedBackend);
-        if (retainBackend)
-        {
-            Assert.IsType<TimeoutException>(error);
-            Assert.Equal(1, await fixture.CountSessionsAsync(applicationName));
-        }
-        else
-        {
-            Assert.Null(error);
-            Assert.Equal(0, await fixture.CountSessionsAsync(applicationName));
-        }
     }
 
     /// <summary>Checks the expected rejection and observes backend exit within one original total deadline.</summary>
@@ -1732,10 +1326,13 @@ public sealed class DurableSchemaPreflightIntegrationTests
             Assert.InRange(unrelatedRoleCount, 0, 512);
             var repositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
             var recipe = TestPathUtils.PathUnder(repositoryRoot, "Durable", "configure-postgresql-roles.sql");
+            // Each test owns a disposable real cluster, so initdb can skip durable flushes.
             var container = new PostgreSqlBuilder(Image)
                 .WithDatabase("appsurface_durable")
                 .WithUsername("appsurface")
                 .WithPassword("appsurface-test-password")
+                .WithTmpfsMount("/var/lib/postgresql/data")
+                .WithEnvironment("POSTGRES_INITDB_ARGS", "--no-sync")
                 .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
                 .WithResourceMapping(recipe, "/tmp")
                 .Build();
@@ -1909,7 +1506,6 @@ public sealed class DurableSchemaPreflightIntegrationTests
             await using var command = _ownerDataSource.CreateCommand(sql);
             return await command.ExecuteScalarAsync() as string;
         }
-
 
         internal async Task<(bool Ready, bool Valid)> ReadIndexReadinessAsync(
             string indexName,
@@ -2165,6 +1761,424 @@ public sealed class DurableSchemaPreflightIntegrationTests
             await _ownerDataSource.DisposeAsync();
             await _container.DisposeAsync();
             _manifestDirectory.Dispose();
+        }
+    }
+
+    /// <summary>Groups the independent second-pair catalog drift cases into their own xUnit test class.</summary>
+    public sealed class SecondPairDriftTests
+    {
+        [Theory]
+        [InlineData("ALTER ROLE preflight_runtime_b NOLOGIN", "runtime_role", true)]
+        [InlineData("ALTER ROLE preflight_runtime_b SUPERUSER", "runtime_role", true)]
+        [InlineData("ALTER ROLE preflight_runtime_b CREATEDB", "runtime_role", true)]
+        [InlineData("ALTER ROLE preflight_runtime_b CREATEROLE", "runtime_role", true)]
+        [InlineData("ALTER ROLE preflight_runtime_b REPLICATION", "runtime_role", true)]
+        [InlineData("ALTER ROLE preflight_runtime_b BYPASSRLS", "runtime_role", true)]
+        [InlineData("GRANT preflight_dispatcher_a TO preflight_runtime_b", "role_membership", true)]
+        [InlineData("GRANT preflight_runtime_b TO preflight_dispatcher_a", "role_membership", true)]
+        [InlineData("GRANT DELETE ON appsurface_durable.runtime_heartbeat TO preflight_runtime_b", "runtime_table_privileges", true)]
+        [InlineData("GRANT TRUNCATE ON appsurface_durable.runtime_heartbeat TO preflight_runtime_b", "runtime_table_privileges", true)]
+        [InlineData("GRANT DELETE ON appsurface_durable.runtime_heartbeat TO PUBLIC", "runtime_table_privileges", true)]
+        [InlineData("GRANT TRUNCATE ON appsurface_durable.runtime_heartbeat TO PUBLIC", "runtime_table_privileges", true)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO PUBLIC", "function_acl", false)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO preflight_dispatcher_b", "function_acl", false)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO durable_retention", "function_acl", false)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO preflight_unrelated", "function_acl", false)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) TO preflight_runtime_b WITH GRANT OPTION", "function_acl", true)]
+        [InlineData("REVOKE EXECUTE ON FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) FROM preflight_runtime_b", "function_acl", true)]
+        [InlineData("ALTER TABLE appsurface_durable.runtime_heartbeat OWNER TO preflight_runtime_b", "runtime_ownership", true)]
+        [InlineData("ALTER TABLE appsurface_durable.runtime_heartbeat DISABLE ROW LEVEL SECURITY", "forced_rls", false)]
+        [InlineData("DROP POLICY flow_dispatch_runtime_scope_select ON appsurface_durable.flow_dispatch", "runtime_policy_set", false)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) TO PUBLIC", "due_health_acl", false)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) TO preflight_dispatcher_b", "due_health_acl", false)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) TO durable_retention WITH GRANT OPTION", "due_health_acl", false)]
+        [InlineData("GRANT EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) TO preflight_runtime_b WITH GRANT OPTION", "due_health_acl", true)]
+        [InlineData("REVOKE EXECUTE ON FUNCTION appsurface_durable.runtime_due_dispatch_health(integer) FROM preflight_runtime_b", "due_health_acl", true)]
+        [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat TO PUBLIC", "heartbeat_policies", false)]
+        [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat TO preflight_runtime_a, preflight_dispatcher_b", "heartbeat_policies", false)]
+        [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat TO preflight_runtime_a, durable_retention", "heartbeat_policies", false)]
+        [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat USING (false)", "heartbeat_policies", false)]
+        [InlineData("ALTER POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat WITH CHECK (false)", "heartbeat_policies", false)]
+        [InlineData("DROP POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat; CREATE POLICY runtime_heartbeat_runtime_role ON appsurface_durable.runtime_heartbeat AS RESTRICTIVE FOR ALL TO preflight_runtime_a, preflight_runtime_b USING (true) WITH CHECK (true)", "heartbeat_policies", false)]
+        [InlineData("ALTER POLICY runtime_heartbeat_migration_owner ON appsurface_durable.runtime_heartbeat TO preflight_runtime_b", "heartbeat_policies", false)]
+        [InlineData("ALTER POLICY flow_dispatch_runtime_scope_select ON appsurface_durable.flow_dispatch TO preflight_runtime_a", "runtime_policy_set", false)]
+        [InlineData("ALTER POLICY schedule_dispatch_runtime_scope_select ON appsurface_durable.schedule_dispatch TO preflight_runtime_a", "runtime_policy_set", false)]
+        [InlineData("ALTER POLICY schedule_dispatch_scope_update ON appsurface_durable.schedule_dispatch TO preflight_runtime_a", "runtime_policy_set", false)]
+        [InlineData("ALTER POLICY flow_dispatch_runtime_scope_select ON appsurface_durable.flow_dispatch TO preflight_runtime_a, durable_retention", "runtime_policy_set", false)]
+        [InlineData("DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention", "retention_index", false)]
+        [InlineData("ALTER FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) OWNER TO appsurface", "function_owner", false)]
+        [InlineData("ALTER ROLE preflight_runtime_b RENAME TO preflight_runtime_b_missing", "role_resolution", false)]
+        [InlineData("ALTER ROLE preflight_migration_owner RENAME TO preflight_migration_owner_missing", "role_resolution", false)]
+        [InlineData("ALTER DATABASE appsurface_durable OWNER TO preflight_runtime_b", "runtime_ownership", true)]
+        [InlineData("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_b", "runtime_ownership", true)]
+        [InlineData("CREATE SEQUENCE appsurface_durable.issue845_runtime_owned_sequence; ALTER SEQUENCE appsurface_durable.issue845_runtime_owned_sequence OWNER TO preflight_runtime_b", "runtime_ownership", true)]
+        [InlineData("CREATE FUNCTION appsurface_durable.issue845_runtime_owned_function() RETURNS integer LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION appsurface_durable.issue845_runtime_owned_function() OWNER TO preflight_runtime_b", "runtime_ownership", true)]
+        public async Task Drift_on_second_pair_is_reported_with_stable_pair_and_role(string mutation, string category, bool pairQualified)
+        {
+            var result = await RunSecondPairMutationAsync(mutation, category);
+
+            Assert.Contains(category, result.FailedChecks.Select(CategoryOf), StringComparer.Ordinal);
+            if (pairQualified)
+            {
+                Assert.Contains(result.FailedChecks, failure =>
+                    failure.StartsWith(category + "[pair=2,role=\"preflight_runtime_b\"]", StringComparison.Ordinal));
+            }
+        }
+    }
+
+    /// <summary>Groups deadline, connection, backend-exit, and expensive role-flag scenarios for parallel scheduling.</summary>
+    public sealed class LongRunningPreflightTests
+    {
+        private readonly ITestOutputHelper _output;
+
+        public LongRunningPreflightTests(ITestOutputHelper output)
+        {
+            _output = output;
+        }
+
+        // Value: protects=cancelled readers exit while the preceding writer remains fenced;
+        // fails_when=server-exit observation is skipped or accepts a retained real backend;
+        // why_new=ordinary cancellation cannot force the client-close/backend-exit ordering;
+        // seam=server observation only; no_claim=the retained session models visibility, not a verifier leak.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Cancelled_preflight_observes_backend_exit_while_writer_fence_remains_held(bool backendExits)
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            const string readerName = "issue845-cancelled-reader";
+            var settings = new NpgsqlConnectionStringBuilder(fixture.OwnerConnection)
+            {
+                Pooling = false,
+                ApplicationName = readerName,
+            };
+            await using var retainedSession = new NpgsqlConnection(settings.ConnectionString);
+            await retainedSession.OpenAsync();
+            var observedBackend = false;
+            var error = await Record.ExceptionAsync(async () =>
+                await AssertCancellationWhileWriterFenceAsync(fixture, sessionObserved: async () =>
+                {
+                    observedBackend = true;
+                    if (backendExits)
+                    {
+                        // Release only after a real nonzero observation; no timer determines success.
+                        await retainedSession.CloseAsync();
+                    }
+                }));
+
+            _output.WriteLine($"cancelled-session backend_exits={backendExits} observed={observedBackend} failure={error?.GetType().Name ?? "none"}");
+            Assert.True(observedBackend);
+            if (backendExits)
+            {
+                Assert.Null(error);
+                Assert.Equal(0, await fixture.CountSessionsAsync(readerName));
+            }
+            else
+            {
+                Assert.IsType<TimeoutException>(error);
+                Assert.Equal(1, await fixture.CountSessionsAsync(readerName));
+            }
+            await fixture.AssertNoFenceLocksAsync();
+        }
+
+        [Fact]
+        public async Task Total_deadline_without_caller_cancellation_bounds_writer_wait_and_cleans_up_owned_resources()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            await using var writer = await fixture.OpenOwnerConnectionAsync();
+            await using var transaction = await writer.BeginTransactionAsync();
+            await using (var command = new NpgsqlCommand("SELECT pg_catalog.pg_advisory_xact_lock(@key)", writer, transaction))
+            {
+                command.Parameters.AddWithValue("key", fixture.AdvisoryLockKey);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            const string readerName = "issue845-deadline-reader";
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            using var testSafety = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+            var error = await Record.ExceptionAsync(async () =>
+                await fixture.RunAsync(RuntimeA, applicationName: readerName, cancellationToken: testSafety.Token));
+            stopwatch.Stop();
+
+            Assert.NotNull(error);
+            Assert.IsNotType<TimeoutException>(error);
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(30), $"Preflight exceeded its 30-second total deadline: {stopwatch.Elapsed}");
+            await transaction.CommitAsync();
+            await fixture.AssertNoFenceLocksAsync();
+            Assert.Equal(0, await fixture.CountSessionsAsync(readerName));
+            Assert.Equal(0, await fixture.CountPreflightSessionsAsync());
+        }
+
+        [Fact]
+        public async Task Refused_real_socket_open_fails_without_a_backend_or_success()
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+
+            var elapsed = Stopwatch.StartNew();
+            var error = await Record.ExceptionAsync(async () =>
+                await DurableSchemaPreflightVerifier.VerifyAsync(
+                    SocketProbeConnectionString(port, timeoutSeconds: 2), CreateRequest(), CancellationToken.None));
+            elapsed.Stop();
+
+            Assert.NotNull(error);
+            Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,
+                $"A refused loopback connect plus verifier cleanup took {elapsed.Elapsed}.");
+        }
+
+        [Fact]
+        public async Task Stalled_real_socket_open_is_inside_the_28_second_work_and_30_second_total_budget()
+        {
+            await using var peer = new SilentPostgresPeer();
+            using var testSafety = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+            var elapsed = Stopwatch.StartNew();
+            var verify = DurableSchemaPreflightVerifier.VerifyAsync(
+                SocketProbeConnectionString(peer.Port, timeoutSeconds: 28), CreateRequest(), testSafety.Token).AsTask();
+            try
+            {
+                await peer.StartupBytesObserved.WaitAsync(TimeSpan.FromSeconds(5));
+                var error = await Record.ExceptionAsync(async () => await verify);
+                await peer.ClientClosed;
+                elapsed.Stop();
+                Assert.NotNull(error);
+                Assert.True(elapsed.Elapsed >= TimeSpan.FromSeconds(20),
+                    $"The silent peer did not hold the real open path long enough: {elapsed.Elapsed}.");
+                Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,
+                    $"Open plus verifier cleanup exceeded the total budget: {elapsed.Elapsed}.");
+            }
+            finally
+            {
+                testSafety.Cancel();
+                try { await peer.DisposeAsync(); }
+                finally
+                {
+                    _ = await Record.ExceptionAsync(async () => await verify);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task Caller_cancel_during_real_stalled_open_closes_the_socket_and_returns_promptly()
+        {
+            await using var peer = new SilentPostgresPeer();
+            using var cancellation = new CancellationTokenSource();
+            var verify = DurableSchemaPreflightVerifier.VerifyAsync(
+                SocketProbeConnectionString(peer.Port, timeoutSeconds: 10), CreateRequest(), cancellation.Token).AsTask();
+            try
+            {
+                await peer.StartupBytesObserved.WaitAsync(TimeSpan.FromSeconds(5));
+                var elapsed = Stopwatch.StartNew();
+                cancellation.Cancel();
+                var error = await Record.ExceptionAsync(async () => await verify);
+                await peer.ClientClosed;
+                elapsed.Stop();
+                Assert.NotNull(error);
+                Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,
+                    $"Open cancellation, Npgsql close, and verifier cleanup took {elapsed.Elapsed}.");
+            }
+            finally
+            {
+                cancellation.Cancel();
+                try { await peer.DisposeAsync(); }
+                finally
+                {
+                    _ = await Record.ExceptionAsync(async () => await verify);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task Successful_preflight_elapsed_includes_nonpooled_physical_close_and_fence_release()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            const string applicationName = "issue845-successful-physical-close";
+            using var completionDeadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
+            var elapsed = Stopwatch.StartNew();
+            var result = await fixture.RunAsync(RuntimeA, applicationName: applicationName, cancellationToken: completionDeadline.Token);
+
+            Assert.Empty(result.FailedChecks);
+            await fixture.AssertNoFenceLocksAsync();
+            // Client close has no server acknowledgement; observe backend exit within the same total budget.
+            await fixture.WaitForSessionExitAsync(applicationName, completionDeadline.Token);
+            Assert.Equal(0, await fixture.CountPreflightSessionsAsync());
+            elapsed.Stop();
+            Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,
+                $"Successful preflight including nonpooled connection disposal took {elapsed.Elapsed}.");
+        }
+
+        // Value: protects=rejected preflight observes server exit before asserting no sessions;
+        // fails_when=the rejection helper bypasses its bounded server observation;
+        // why_new=ordinary error cases cannot force PostgreSQL close acknowledgement ordering;
+        // seam=none; no_claim=the retained connection models delayed backend visibility, not a production leak.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Rejected_preflight_observes_delayed_backend_exit_before_asserting_no_sessions(bool backendExits)
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            await fixture.MutateAsync("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_a");
+            var retainedSettings = new NpgsqlConnectionStringBuilder(fixture.OwnerConnection)
+            {
+                Pooling = false,
+                ApplicationName = $"issue845-{Owner}",
+            };
+            await using var retainedSession = new NpgsqlConnection(retainedSettings.ConnectionString);
+            await retainedSession.OpenAsync();
+
+            var observationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseObservation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.BeforeSessionExitObservationAsync = async () =>
+            {
+                observationStarted.TrySetResult();
+                await releaseObservation.Task;
+            };
+            var assertion = AssertConnectionRejectedAsync(fixture, Owner, "42501");
+            try
+            {
+                await Task.WhenAny(observationStarted.Task, assertion).WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(observationStarted.Task.IsCompletedSuccessfully,
+                    "The rejection assertion ran before observing PostgreSQL backend exit.");
+                Assert.False(assertion.IsCompleted);
+                Assert.True(await fixture.CountSessionsAsync($"issue845-{Owner}") > 0);
+                if (backendExits)
+                {
+                    await retainedSession.CloseAsync();
+                }
+                releaseObservation.TrySetResult();
+                if (backendExits)
+                {
+                    await assertion;
+                }
+                else
+                {
+                    await Assert.ThrowsAsync<TimeoutException>(async () => await assertion);
+                    Assert.True(await fixture.CountSessionsAsync($"issue845-{Owner}") > 0);
+                    await retainedSession.CloseAsync();
+                    using var completionDeadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
+                    await fixture.WaitForSessionExitAsync($"issue845-{Owner}", completionDeadline.Token);
+                }
+                await fixture.AssertNoFenceLocksAsync();
+                Assert.Equal(0, await fixture.CountPreflightSessionsAsync());
+            }
+            finally
+            {
+                await retainedSession.CloseAsync();
+                releaseObservation.TrySetResult();
+                _ = await Record.ExceptionAsync(async () => await assertion);
+            }
+        }
+
+        /// <summary>Proves the rejection helper waits while a matching backend remains visible.</summary>
+        [Fact]
+        public async Task Rejected_connection_waits_for_visible_backend_exit_before_asserting_zero_sessions()
+        {
+            await using var fixture = await Fixture.CreateAsync(pairCount: 1);
+            await fixture.MutateAsync("REVOKE USAGE ON SCHEMA appsurface_durable FROM preflight_runtime_a");
+            var applicationName = $"issue845-{RuntimeA}";
+            using var deadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
+            var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Hold a separate backend under the caller name to force the server-observation window; this tests the exit barrier without relying on natural teardown timing.
+            await using var held = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(fixture.OwnerConnection)
+            {
+                ApplicationName = applicationName,
+                Pooling = false,
+            }.ConnectionString);
+            await held.OpenAsync(deadline.Token);
+
+            var rejected = AssertConnectionRejectedAsync(fixture, RuntimeA, "42501", () =>
+            {
+                observed.TrySetResult();
+                return Task.CompletedTask;
+            }, deadline.Token);
+            try
+            {
+                await Task.WhenAny(observed.Task, rejected).WaitAsync(deadline.Token);
+                if (rejected.IsCompleted)
+                {
+                    await rejected;
+                }
+                Assert.True(observed.Task.IsCompletedSuccessfully);
+                Assert.False(rejected.IsCompleted);
+            }
+            finally
+            {
+                await held.CloseAsync();
+            }
+
+            await rejected;
+            Assert.Equal(0, await fixture.CountSessionsAsync(applicationName));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Rejected_connection_observation_requires_the_backend_to_exit(bool retainBackend)
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            await fixture.MutateAsync("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_b");
+            var applicationName = $"issue845-{Owner}";
+            var settings = new NpgsqlConnectionStringBuilder(fixture.OwnerConnection)
+            {
+                ApplicationName = applicationName,
+                Pooling = false,
+            };
+            await using var heldBackend = new NpgsqlConnection(settings.ConnectionString);
+            await heldBackend.OpenAsync();
+            Assert.Equal(1, await fixture.CountSessionsAsync(applicationName));
+            var observedBackend = false;
+
+            var error = await Record.ExceptionAsync(async () =>
+                await AssertConnectionRejectedAsync(fixture, Owner, "42501", sessionObserved: async () =>
+                {
+                    observedBackend = true;
+                    if (!retainBackend)
+                    {
+                        // Release only after the observer sees the backend; no sleep or scheduling assumption.
+                        await heldBackend.CloseAsync();
+                    }
+                }));
+
+            _output.WriteLine(
+                $"session-exit retain_backend={retainBackend} observed_backend={observedBackend} " +
+                $"failure_type={error?.GetType().Name ?? "none"} remaining_sessions={await fixture.CountSessionsAsync(applicationName)}");
+            Assert.True(observedBackend);
+            if (retainBackend)
+            {
+                Assert.IsType<TimeoutException>(error);
+                Assert.Equal(1, await fixture.CountSessionsAsync(applicationName));
+            }
+            else
+            {
+                Assert.Null(error);
+                Assert.Equal(0, await fixture.CountSessionsAsync(applicationName));
+            }
+        }
+
+        [Theory]
+        [InlineData("NOLOGIN")]
+        [InlineData("SUPERUSER")]
+        [InlineData("CREATEDB")]
+        [InlineData("CREATEROLE")]
+        [InlineData("REPLICATION")]
+        [InlineData("BYPASSRLS")]
+        public async Task Forbidden_flags_on_first_runtime_fail_for_every_connectable_caller(string flag)
+        {
+            const int pairIndex = 1;
+            await using var fixture = await Fixture.CreateAsync();
+            var target = Fixture.RuntimeRole(pairIndex);
+            await fixture.MutateAsync($"ALTER ROLE {target} {flag}");
+
+            IReadOnlyDictionary<string, string>? unavailableCallers = flag == "NOLOGIN"
+                ? new Dictionary<string, string>(StringComparer.Ordinal) { [target] = "28000" }
+                : null;
+            var expected = $"runtime_role[pair={pairIndex},role=\"{target}\"]";
+            await AssertFailureForEveryCallerAsync(
+                fixture,
+                "runtime_role",
+                expectedFailurePrefix: expected,
+                unavailableCallers: unavailableCallers);
         }
     }
 }

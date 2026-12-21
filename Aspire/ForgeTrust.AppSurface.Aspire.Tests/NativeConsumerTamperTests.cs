@@ -9,8 +9,12 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 [Collection(CandidatePackagingCollection.Name)]
-public sealed class NativeConsumerTamperTests
+public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamperTests.CandidateFixture>
 {
+    private readonly CandidateFixture _candidateFixture;
+
+    public NativeConsumerTamperTests(CandidateFixture candidateFixture) => _candidateFixture = candidateFixture;
+
     // Value: protects=Consumer identity, artifact inventory and final source checks reject real journey tampering;
     // fails_when=The corresponding installed-byte, required-artifact or final-integrity guard is removed;
     // why_new=Positive installed journeys and pure input contracts do not force these post-command failures;
@@ -37,7 +41,7 @@ public sealed class NativeConsumerTamperTests
         try
         {
             var dotnet = TestDotnetHost.Resolve();
-            var candidate = await PrepareCandidateAsync(repository, parent, dotnet);
+            var candidate = _candidateFixture.Candidate;
             var candidateHash = Hash(candidate.Path);
             var source = TestPathUtils.PathUnder(parent, "original-consumer");
             CopyFixture(repository, source);
@@ -253,7 +257,7 @@ public sealed class NativeConsumerTamperTests
         try
         {
             var dotnet = TestDotnetHost.Resolve();
-            var candidate = await PrepareCandidateAsync(repository, parent, dotnet);
+            var candidate = _candidateFixture.Candidate;
             var scratch = TestPathUtils.PathUnder(parent, "scratch");
             Directory.CreateDirectory(scratch);
             var sentinel = TestPathUtils.PathUnder(parent, "caller.txt");
@@ -397,7 +401,7 @@ public sealed class NativeConsumerTamperTests
         try
         {
             var dotnet = TestDotnetHost.Resolve();
-            var candidate = await PrepareCandidateAsync(repository, parent, dotnet);
+            var candidate = _candidateFixture.Candidate;
             var scratch = TestPathUtils.PathUnder(parent, "scratch");
             Directory.CreateDirectory(scratch);
             var sentinel = TestPathUtils.PathUnder(parent, "caller.txt");
@@ -451,6 +455,37 @@ public sealed class NativeConsumerTamperTests
     private static void DeleteFixture(string parent)
     {
         NativeEvidenceTestDirectory.Delete(parent);
+    }
+
+    public sealed class CandidateFixture : IAsyncLifetime
+    {
+        private string? _root;
+
+        internal Candidate Candidate { get; private set; } = null!;
+
+        public async Task InitializeAsync()
+        {
+            var repository = Environment.GetEnvironmentVariable("APPSURFACE_TAMPER_TEST_REPOSITORY")
+                ?? TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+            var root = Directory.CreateTempSubdirectory("native-consumer-tamper-candidate-").FullName;
+            _root = root;
+            try
+            {
+                Candidate = await PrepareCandidateAsync(repository, root, TestDotnetHost.Resolve());
+            }
+            catch
+            {
+                DeleteFixture(root);
+                _root = null;
+                throw;
+            }
+        }
+
+        public Task DisposeAsync()
+        {
+            if (_root is not null) DeleteFixture(_root);
+            return Task.CompletedTask;
+        }
     }
 
     private static async Task<Candidate> PrepareCandidateAsync(string repository, string parent, string dotnet)
@@ -518,7 +553,7 @@ public sealed class NativeConsumerTamperTests
 
     private static string PackageId(string version) => "forgetrust.appsurface.cli." + version;
 
-    private sealed record Candidate(string Path, string Version, string Commit);
+    internal sealed record Candidate(string Path, string Version, string Commit);
 
     private sealed class EofBoundary(Action mutate)
     {

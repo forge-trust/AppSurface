@@ -18,6 +18,44 @@ public sealed class EvidenceChildProtocolTransportCollection
 public sealed class EvidenceChildProtocolCoverageTests
 {
     [Fact]
+    public async Task CancellingSettlementWaitDoesNotCancelAnEnrolledChild()
+    {
+        await using var session = EvidenceChildLifetimeSession.Start("wait-cancel-" + Guid.NewGuid().ToString("N"));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var child = EvidenceOwnedChild.RunAsync(async _ =>
+        {
+            started.SetResult();
+            await release.Task;
+        }, session.Environment, CancellationToken.None);
+        try
+        {
+            // The child already bounds both pipe handshakes. Surface an enrollment failure
+            // immediately instead of racing that protocol with a shorter test timer.
+            var enrollment = await Task.WhenAny(started.Task, child);
+            await enrollment;
+            session.CloseEnrollment();
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                session.WaitForSettlementAsync(TimeSpan.FromSeconds(2), cancellation.Token));
+
+            Assert.False(child.IsCompleted);
+            Assert.False(session.IsSettled);
+            release.SetResult();
+            await child;
+            Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(2), CancellationToken.None));
+            Assert.True(session.IsSettled);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await child;
+        }
+    }
+
+    [Fact]
     public void ChildWireMessagesKeepTheirLiteralRepresentationsAndParsingRules()
     {
         var childId = Guid.ParseExact("00112233445566778899aabbccddeeff", "N");

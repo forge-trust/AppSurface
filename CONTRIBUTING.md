@@ -168,6 +168,14 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local
 ```
 
+For full coverage the [evidence validator](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
+builds the solution once and runs exclusive projects first. It then starts Aspire and CLI together
+on the same runner, with at most two test projects active at a time. Project durations overlap.
+Use the total in `coverage/timings.json` for elapsed collection time.
+The [lifecycle selection](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#lifecycle-selection)
+assigns overlapping tests to the coverage jobs. Use the [focused build checks](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#focused-build-checks)
+to reproduce a Config, Keycloak or Durable transport check independently.
+
 The validator keeps the latest compact proof and latest failure diagnostics in `TestResults/repository-evidence/local/` for each worktree. Use its default for final validation. It reuses the verified pass when the current inputs and retained archive both match. Run `task evidence -- --fresh true` to execute the selected checks again with compact retention, or give `--output` a fresh path to keep the unpacked outputs of a new run. If cleanup is unconfirmed, execution pauses in that worktree and `local-plan` remains available after the prior validator releases its lock. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) for recovery, retained files and package-cache behavior.
 
 The separate [repository path-policy check](#git-aware-pull-request-check) compares committed `HEAD` with a target ref and does not include working-tree edits. Run it after committing the intended source changes when you need the same changed-source comparison used by PR CI.
@@ -237,7 +245,7 @@ the AppSurface-managed JUnit output. The CLI owns this report alongside its slow
 it names failed projects and test cases, includes safely truncated failure detail, and never exceeds
 the GitHub step-summary limit. This summary deliberately replaces the per-project GitHub Actions
 test logger in the broad coverage lane, which can exceed that limit as the suite grows. Download the
-`test-result-diagnostics` artifact for the complete JUnit XML and per-project `dotnet test` logs under `TestResults/coverage-evidence/coverage/`,
+`coverage-collection-diagnostics` artifact for the complete JUnit XML and per-project `dotnet test` logs under `coverage/`,
 especially for fork pull requests where [Codecov test-result reporting](https://docs.codecov.com/docs/test-analytics)
 is unavailable without a repository token.
 

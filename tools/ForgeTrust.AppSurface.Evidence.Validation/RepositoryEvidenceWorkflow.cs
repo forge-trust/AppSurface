@@ -36,6 +36,9 @@ internal sealed record RepositoryEvidenceRequest(RepositoryEvidenceOperation Ope
     /// <summary>Gets the execution lane: all, native, coverage or packages.</summary>
     internal string Scope { get; init; } = "all";
 
+    /// <summary>Optional native lifecycle ownership. Omit for journeys alone, or select all, remaining or solution.</summary>
+    internal string? Lifecycle { get; init; }
+
     /// <summary>Gets whether to force the repository-wide coverage gate. Requires the coverage lane; use one value for plan, run and verify.</summary>
     internal bool FullCoverage { get; init; }
 
@@ -102,6 +105,8 @@ internal sealed record RepositoryEvidenceRequest(RepositoryEvidenceOperation Ope
     internal void Validate()
     {
         ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
+        if (Lifecycle is not null && (Scope != "native" || Lifecycle is not ("all" or "remaining" or "solution")))
+            throw new ValidationUsageException("--lifecycle requires --scope native and all, remaining or solution.");
         if (ValidationInputs.OptionalPath(Output, "--output") is { } output) ValidationInputs.FreshOutput(output);
         if (Dotnet is not null) DotnetHost.Resolve(Dotnet);
         if (PackageVersion is not null) ValidationInputs.CandidateVersion(PackageVersion);
@@ -190,7 +195,7 @@ internal static class RepositoryEvidenceWorkflow
                 || path.PreviousPath == ".github/evidence.policy.json")
             || conservative.Producers.All(producer => rootPlan.Profile.Producers.Any(selected => selected.Id == producer.Id)), "policy changes require conservative evidence");
         var scope = request.Scope;
-        var plan = coverageRoute.ProjectScope(policy, scope, request.FullCoverage);
+        var plan = coverageRoute.ProjectScope(policy, scope, request.FullCoverage, request.Lifecycle);
         ValidationConsole.Out.WriteLine($"Evidence profile: {plan.Profile.Id}; rules: {string.Join(", ", plan.MatchedRuleIds)}");
         ValidationConsole.Out.WriteLine("Required producers: " + string.Join(", ", plan.Profile.Producers.Select(producer => producer.Id)));
 
@@ -256,6 +261,8 @@ internal static class RepositoryEvidenceWorkflow
             {
                 IEvidenceProducer producer = declaration.Id switch
                 {
+                    RepositoryTestProducer.AllId or RepositoryTestProducer.RemainingId =>
+                        new RepositoryTestProducer(declaration.Id, checks!, command, settings!),
                     EvidenceProducerCatalog.PackedStorageId => new PackedStorageProducer(settings!, command),
                     EvidenceProducerCatalog.InstalledConsumerId => new InstalledConsumerProducer(settings!, command),
                     EvidenceProducerCatalog.SolutionCoverageId => new SolutionCoverageProducer(checks!, command),
@@ -371,9 +378,11 @@ internal static class RepositoryEvidenceWorkflow
     internal static async Task VerifyAsync(EvidencePlan plan, EvidenceManifest manifest, string artifactRoot, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateProfile(plan.Profile);
+        ValidateProfile(plan.Profile, projected: true);
         ValidationProof.Require(plan.PolicySnapshot is not null
-            && new EvidencePlanner().Resolve(plan.PolicySnapshot, plan.ChangedPaths).PlanDigest == plan.PlanDigest,
+            && (plan.RequestedProfileId is { } profileId
+                ? new EvidencePlanner().ResolveProfile(plan.PolicySnapshot, profileId)
+                : new EvidencePlanner().Resolve(plan.PolicySnapshot, plan.ChangedPaths)).PlanDigest == plan.PlanDigest,
             "plan resolves from its policy snapshot");
         ValidationProof.Require(EvidenceManifestBuilder.Verify(plan, manifest), "canonical plan/manifest binding");
         ValidationProof.Require(manifest.ExecutionVerdict == EvidenceExecutionVerdict.Passed
@@ -395,12 +404,16 @@ internal static class RepositoryEvidenceWorkflow
         }
     }
 
-    private static void ValidateProfile(EvidenceProfile profile)
+    private static void ValidateProfile(EvidenceProfile profile, bool projected = false)
     {
         ValidationProof.Require(profile.Scope == EvidenceProfileScope.Targeted && profile.Resources.Count == 0, "native targeted profile without resources");
         foreach (var producer in profile.Producers)
         {
-            ValidationProof.Require(EvidenceDigest.CanonicalSha256(producer) == EvidenceDigest.CanonicalSha256(EvidenceProducerCatalog.ExpectedDeclaration(producer)),
+            var expected = projected && producer.Id is (RepositoryTestProducer.AllId or RepositoryTestProducer.RemainingId
+                or RepositoryTestProducer.ConfigId or RepositoryTestProducer.KeycloakId or RepositoryTestProducer.TransportId)
+                ? RepositoryTestProducer.Declaration(producer.Id)
+                : EvidenceProducerCatalog.ExpectedDeclaration(producer);
+            ValidationProof.Require(EvidenceDigest.CanonicalSha256(producer) == EvidenceDigest.CanonicalSha256(expected),
                 "repository producer contract matches implementation");
             foreach (var assertion in producer.AssertionIds)
                 ValidationProof.Require(profile.Obligations.Any(obligation => obligation.RequiredAssertionId == assertion
@@ -518,6 +531,8 @@ internal static class RepositoryEvidenceWorkflow
             requiresCoverage = RequiresCoverage(plan.Profile),
             requiresSolutionCoverage = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId),
             requiresScopedCoverage = plan.Profile.Producers.Any(ScopedCoverageProducer.IsScoped),
+            scopedCoverageIncludesTransport = plan.Profile.Producers.Any(producer => ScopedCoverageProducer.IsScoped(producer)
+                && producer.CoverageScope!.Projects.Contains(RepositoryTestProducer.TransportProject, StringComparer.Ordinal)),
             requiresKeycloakNativeCoverage = _requiresKeycloakNativeCoverage,
             requiresNativeCoverage = _requiresNativeCoverage,
             useV3FanIn = _useV3FanIn,
@@ -526,7 +541,7 @@ internal static class RepositoryEvidenceWorkflow
             producerIds = plan.Profile.Producers.Select(producer => producer.Id).ToArray(),
         }, Program.JsonOptions);
 
-        internal EvidencePlan ProjectScope(EvidencePolicy policy, string scope, bool fullCoverage)
+        internal EvidencePlan ProjectScope(EvidencePolicy policy, string scope, bool fullCoverage, string? lifecycle = null)
         {
             var root = _root;
             var hasSolutionCoverage = _hasSolutionCoverage;
@@ -556,11 +571,27 @@ internal static class RepositoryEvidenceWorkflow
                     Obligations = [.. selected.Obligations, .. solution.Obligations],
                 };
             }
+            // Lifecycle is projected only for CI's native package journeys. Local full coverage
+            // already executes the two projects, so adding the producer to the root would double-run them.
+            if (lifecycle is not null && RequiresPackage(selected))
+            {
+                if (lifecycle == "solution" && (!_hasSolutionCoverage || !OperatingSystem.IsLinux()))
+                    throw new ValidationUsageException("Solution lifecycle ownership requires Linux solution coverage.");
+                if (lifecycle == "remaining" && (!_requiresNativeCoverage || OperatingSystem.IsLinux()))
+                    throw new ValidationUsageException("Remaining lifecycle tests require a Windows or macOS native coverage selection.");
+                if (lifecycle != "solution")
+                {
+                    var id = lifecycle == "all" ? RepositoryTestProducer.AllId : RepositoryTestProducer.RemainingId;
+                    selected = RepositoryTestProducer.AddTo(selected, id);
+                    fallback = RepositoryTestProducer.AddTo(fallback, id);
+                }
+            }
             var profiles = selected.Id == fallback.Id ? new[] { fallback } : new[] { selected, fallback };
             // Every path has already participated in the shared decision. Bind the actual inventory
             // through the plan's diff digest without interpreting file names as bounded rule patterns.
             EvidencePolicyRule[] rules = [new("selected", "**", selected.Id)];
-            var derived = new EvidencePolicy("lane-" + EvidenceDigest.CanonicalSha256(policy)[..32] + "-" + scope + (fullCoverage ? "-full" : ""),
+            var derived = new EvidencePolicy("lane-" + EvidenceDigest.CanonicalSha256(policy)[..32] + "-" + scope + (fullCoverage ? "-full" : "")
+                + (lifecycle is null ? "" : "-" + lifecycle),
                 policy.Version, fallback.Id, profiles, rules);
             return new EvidencePlanner().Resolve(derived, root.ChangedPaths);
         }

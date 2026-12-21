@@ -166,9 +166,9 @@ public sealed class DurableTemplateWorkflowTransportTests
 
         var buildWorkflow = ReadWorkflow(WorkflowPath("build.yml"));
         var buildStep = FindStep(buildWorkflow, "coverage-collection", "Verify Durable template release artifact transport");
+        Assert.Equal("${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage != 'true' && needs.coverage-evidence-plan.outputs.scoped_coverage_includes_transport != 'true' }}", ReadScalar(buildStep, "if"));
         var buildCommand = ReadScalar(buildStep, "run");
-        Assert.Contains("dotnet test", buildCommand, StringComparison.Ordinal);
-        Assert.Contains("FullyQualifiedName~DurableTemplateWorkflowTransportTests", buildCommand, StringComparison.Ordinal);
+        Assert.Contains("validate-tests --suite durable-transport", buildCommand, StringComparison.Ordinal);
         Assert.DoesNotContain("python", buildCommand, StringComparison.OrdinalIgnoreCase);
     }
 

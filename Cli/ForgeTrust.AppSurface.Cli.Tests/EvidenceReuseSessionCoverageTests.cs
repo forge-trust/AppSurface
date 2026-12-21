@@ -1070,41 +1070,6 @@ public sealed class EvidenceReuseSessionCoverageTests
     }
 
     [Fact]
-    public async Task CancellingSettlementWaitDoesNotCancelAnEnrolledChild()
-    {
-        await using var session = EvidenceChildLifetimeSession.Start("wait-cancel-" + Guid.NewGuid().ToString("N"));
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var child = EvidenceOwnedChild.RunAsync(async _ =>
-        {
-            started.SetResult();
-            await release.Task;
-        }, session.Environment, CancellationToken.None);
-        try
-        {
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            session.CloseEnrollment();
-            using var cancellation = new CancellationTokenSource();
-            cancellation.Cancel();
-
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                session.WaitForSettlementAsync(TimeSpan.FromSeconds(2), cancellation.Token));
-
-            Assert.False(child.IsCompleted);
-            Assert.False(session.IsSettled);
-            release.SetResult();
-            await child.WaitAsync(TimeSpan.FromSeconds(3));
-            Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(2), CancellationToken.None));
-            Assert.True(session.IsSettled);
-        }
-        finally
-        {
-            release.TrySetResult();
-            await child.WaitAsync(TimeSpan.FromSeconds(3));
-        }
-    }
-
-    [Fact]
     public async Task SessionChildSettlementTimeoutPreservesExecutionAuthorityUntilActualJoin()
     {
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
