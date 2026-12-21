@@ -131,15 +131,15 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
     public void ProducerCatalog_OnlyKnownProducerShapesCanReuseALocalArchive()
     {
         var profile = new EvidenceProfile("coverage", EvidenceProfileScope.Targeted, [], [], []);
-        foreach (var id in new[]
-        {
+        string[] producerIds =
+        [
             EvidenceProducerCatalog.SolutionCoverageId,
             EvidenceProducerCatalog.PackageChecksId,
             EvidenceProducerCatalog.PackedStorageId,
             EvidenceProducerCatalog.InstalledConsumerId,
-        })
+        ];
+        foreach (var producer in producerIds.Select(EvidenceProducerCatalog.Declaration))
         {
-            var producer = EvidenceProducerCatalog.Declaration(id);
             Assert.True(EvidenceProducerCatalog.AllowsLocalArchiveReuse(profile with { Producers = [producer] }));
             Assert.False(EvidenceProducerCatalog.AllowsLocalArchiveReuse(profile with
             {

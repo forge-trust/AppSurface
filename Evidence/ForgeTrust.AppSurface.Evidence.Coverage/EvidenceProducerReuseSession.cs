@@ -560,9 +560,9 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
             {
                 var prepared = _identities[producer.Id];
                 var (probe, pending) = await ProbeIdentityAsync(producer, cancellationToken).ConfigureAwait(false);
-                if (!prepared.HasSameReceiptKey(probe.Identity) || IsUnavailable)
+                if (!prepared.HasSameReceiptKey(probe.Identity))
                 {
-                    if (_registrations[producer.Id].RecheckCoverageInputs && !pending && !IsUnavailable
+                    if (_registrations[producer.Id].RecheckCoverageInputs && !pending
                         && !IsCancelled && !_options.VerifyReuse
                         && (probe.Identity is null || probe.Identity.RepositoryNamespace == prepared.RepositoryNamespace))
                     {

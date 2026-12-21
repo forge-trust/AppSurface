@@ -55,12 +55,13 @@ public sealed class EvidenceCoverageChildLifetimeRunnerTests
     {
         var inner = new CaptureRunner();
         var wrapper = new EvidenceCoverageProcessRunner(inner, new Dictionary<string, string> { ["channel"] = "invocation" });
-        foreach (var operation in new[] { "restore", "build", "test" })
+        string[] operations = ["restore", "build", "test"];
+        var requests = operations.Select(operation => Request("dotnet", [operation, "project.csproj"]) with
         {
-            var request = Request("dotnet", [operation, "project.csproj"]) with
-            {
-                EnvironmentOverrides = operation == "test" ? CoverageReloadPlan.WithFallback() : null,
-            };
+            EnvironmentOverrides = operation == "test" ? CoverageReloadPlan.WithFallback() : null,
+        });
+        foreach (var request in requests)
+        {
             await wrapper.RunAsync(request, CancellationToken.None);
         }
 

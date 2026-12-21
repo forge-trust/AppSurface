@@ -313,9 +313,9 @@ public sealed class CoverageReloadArgumentEdgeTests
         Assert.True(CoverageArtifactSettings.TryResolveSettings(project, "net10.0", json, "Debug", arguments, out var path, out _));
         Assert.Equal(fullSettings, path);
 
-        foreach (var relative in new[] { "", "../Probe.csproj", "/Probe.csproj", "other/Probe.csproj" })
+        string[] invalidPaths = ["", "../Probe.csproj", "/Probe.csproj", "other/Probe.csproj"];
+        foreach (var invalidProject in invalidPaths.Select(relative => project with { RelativePath = relative }))
         {
-            var invalidProject = project with { RelativePath = relative };
             Assert.False(CoverageArtifactSettings.TryResolveSettings(invalidProject, "net10.0", json, "Debug",
                 ["--settings", "profile.runsettings"], out path, out var cause));
             Assert.Null(path);

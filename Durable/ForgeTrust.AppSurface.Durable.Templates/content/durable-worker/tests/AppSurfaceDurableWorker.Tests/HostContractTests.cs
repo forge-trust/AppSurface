@@ -224,20 +224,14 @@ public sealed class HostContractTests
 
     [Theory]
     [InlineData(null)]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Worker_test_builder_obeys_reload_precedence(bool? reload)
+    [InlineData(true, "--urls", "http://127.0.0.1:0", "--hostBuilder:reloadConfigOnChange", "true")]
+    [InlineData(false, "--hostBuilder:reloadConfigOnChange=false", "--urls", "http://127.0.0.1:0")]
+    public void Worker_test_builder_obeys_reload_precedence(bool? reload, params string[] args)
     {
         using var hostInputs = new ConfigurationManager();
         hostInputs.AddEnvironmentVariables(prefix: "ASPNETCORE_");
         hostInputs.AddEnvironmentVariables(prefix: "DOTNET_");
         var invocationChoice = hostInputs.GetValue<bool?>(ReloadKey);
-        var args = reload switch
-        {
-            true => new[] { "--urls", "http://127.0.0.1:0", "--hostBuilder:reloadConfigOnChange", "true" },
-            false => new[] { "--hostBuilder:reloadConfigOnChange=false", "--urls", "http://127.0.0.1:0" },
-            null => Array.Empty<string>(),
-        };
 
         AssertWorkerJsonReload(args, reload ?? invocationChoice ?? false, useTestDefault: true);
         AssertWorkerJsonReload([], invocationChoice ?? true, useTestDefault: false);
