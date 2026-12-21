@@ -12,7 +12,7 @@ public sealed class CoverageArtifactProvenanceTests
     [Fact]
     public async Task ReadAsync_RealGitMatchesIndependentObservationsOrReportsAnActualDeadline()
     {
-        using var temp = TestDirectory.Create();
+        await using var temp = TestDirectory.Create();
         await CreateRepository(temp.Path);
         var reader = new CoverageArtifactProvenanceReader();
 
@@ -145,7 +145,7 @@ public sealed class CoverageArtifactProvenanceTests
     public async Task ReadWithOutcomeAsync_RealGitRunnerReportsSharedDeadlineExpiryForEitherProbe(
         string expiringProbe, string expectedOutcome)
     {
-        using var temp = TestDirectory.Create();
+        await using var temp = TestDirectory.Create();
         await CreateRepository(temp.Path);
         var clock = new DeadlineTimeProvider();
         var reader = new CoverageArtifactProvenanceReader((repository, arguments, token) =>
@@ -169,7 +169,7 @@ public sealed class CoverageArtifactProvenanceTests
     [Fact]
     public async Task ReadWithOutcomeAsync_RealGitRunnerHasNoTimeLimitOtherThanTheSharedDeadline()
     {
-        using var temp = TestDirectory.Create();
+        await using var temp = TestDirectory.Create();
         await CreateRepository(temp.Path);
         var clock = new DeadlineTimeProvider();
         var tokens = new List<CancellationToken>();

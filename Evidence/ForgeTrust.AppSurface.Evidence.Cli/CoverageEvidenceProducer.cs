@@ -546,7 +546,7 @@ internal sealed class CoverageEvidenceProducer
         DryRun: false,
         NoDiscoverExclusive: false,
         ExclusiveTestProjects: [],
-        Loggers: [],
+        Loggers: [CoverageEvidenceRunSettings.ProgressLogger],
         TestArguments: [],
         TestResults: settings.TestResults switch
         {

@@ -34,6 +34,9 @@ none of the listed names. The console prints one result summary per host.
 
 The hosts therefore always cover the whole assembly exactly once. A test with no trait, or with a
 trait value that is not listed in `TestHosts`, runs in the `default` host.
+The [sharding target tests](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing.Tests/TestShardingTargetsTests.cs)
+check the started hosts and their filters in real MSBuild. Extend them when you change the targets,
+because a host whose filter matches no test still exits 0.
 
 ## When sharding steps aside
 
@@ -77,8 +80,8 @@ project's hosts share the parallel budget with the other projects. The hosts of 
 project, and of the only project in a run, are bound by `--test-host-parallelism` alone. Hosts are used with the collector driver, when at least
 two may run at once, and never when the caller passes a test filter. The
 [CLI reference](../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) has the full
-list of conditions, the files written per host, the `timings.json` fields and the four diagnostics
-(`ASCOV143` to `ASCOV146`). `--no-test-hosts` turns hosts off for a run.
+list of conditions, the files written per host, the `timings.json` fields and the five diagnostics
+(`ASCOV143` to `ASCOV147`). `--no-test-hosts` turns hosts off for a run.
 
 ## When to add or change a host
 

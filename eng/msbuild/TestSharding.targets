@@ -81,10 +81,14 @@
   <Target Name="_TestHostDispatch">
     <!-- Build once here; the test hosts below must not race to build the same outputs. -->
     <CallTarget Condition="'$(VSTestNoBuild)' != 'true'" Targets="BuildProject" />
+    <!--
+      Regex.Replace above returns the list with its semicolons escaped, and an item include does not split on an escaped
+      semicolon. Without Unescape all names become one host whose filter matches no test, and the run still exits 0.
+    -->
     <ItemGroup>
-      <_TestHostName Include="default;$(_TestHostNames)" />
-      <_TestHostHost Include="@(_TestHostName->'$(MSBuildProjectFullPath)')" AdditionalProperties="TestHost=%(Identity);VSTestNoBuild=true" />
+      <_TestHostName Include="default;$([MSBuild]::Unescape('$(_TestHostNames)'))" />
+      <_TestHostInvocation Include="@(_TestHostName->'$(MSBuildProjectFullPath)')" AdditionalProperties="TestHost=%(Identity);VSTestNoBuild=true" />
     </ItemGroup>
-    <MSBuild Projects="@(_TestHostHost)" Targets="VSTest" BuildInParallel="true" />
+    <MSBuild Projects="@(_TestHostInvocation)" Targets="VSTest" BuildInParallel="true" />
   </Target>
 </Project>

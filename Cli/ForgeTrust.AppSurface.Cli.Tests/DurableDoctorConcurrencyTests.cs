@@ -10,6 +10,13 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// <summary>Exercises both fence orders, stable snapshots and terminal cleanup using controlled barriers.</summary>
 public sealed class DurableDoctorConcurrencyTests
 {
+    /// <summary>The budget of tests that expire it with a fake clock.</summary>
+    /// <remarks>
+    /// The real PostgreSQL driver derives its timeouts from the same budget, so a short one fails on a busy machine
+    /// before the fake clock expires it. The service reserves a fifth of any budget up to ten seconds for cleanup.
+    /// </remarks>
+    private static readonly TimeSpan FakeClockTimeout = TimeSpan.FromSeconds(10);
+
     private static readonly TimeSpan TestLimit = TimeSpan.FromSeconds(20);
 
     [Theory]
@@ -58,12 +65,12 @@ public sealed class DurableDoctorConcurrencyTests
         var service = new DurableDoctorService(clock, (stage, _) =>
         {
             stages.Add(stage);
-            if (stage == (DurableDoctorStage)stageValue) clock.Advance(TimeSpan.FromMilliseconds(800));
+            if (stage == (DurableDoctorStage)stageValue) clock.Advance(FakeClockTimeout * 0.8);
             return ValueTask.CompletedTask;
         });
         var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(async () =>
             await service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, "doctor-fake-deadline"),
-                fixture.CreateRequest(timeout: TimeSpan.FromSeconds(1)), CancellationToken.None));
+                fixture.CreateRequest(timeout: FakeClockTimeout), CancellationToken.None));
         Assert.Equal(DurableDoctorFailureKind.Unavailable, failure.Kind);
         Assert.Equal(["deadline"], failure.Categories);
         Assert.DoesNotContain(DurableDoctorStage.Commit, stages);
@@ -83,14 +90,14 @@ public sealed class DurableDoctorConcurrencyTests
         {
             if (stage == DurableDoctorStage.Unlock)
             {
-                clock.Advance(TimeSpan.FromSeconds(1));
+                clock.Advance(FakeClockTimeout);
                 if (cancelCaller) caller.Cancel();
             }
             return ValueTask.CompletedTask;
         });
         var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(async () =>
             await service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, "doctor-fake-cleanup"),
-                fixture.CreateRequest(timeout: TimeSpan.FromSeconds(1)), caller.Token));
+                fixture.CreateRequest(timeout: FakeClockTimeout), caller.Token));
         Assert.Equal(cancelCaller ? DurableDoctorFailureKind.Canceled : DurableDoctorFailureKind.Unavailable, failure.Kind);
         Assert.Equal(cancelCaller ? new[] { "caller-canceled" } : new[] { "cleanup" }, failure.Categories);
         await AssertReleasedAsync(fixture, "doctor-fake-cleanup");

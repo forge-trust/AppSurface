@@ -301,7 +301,9 @@ internal static partial class CoverageRunTestHosts
     /// <summary>
     /// Takes one test-process slot, waiting until one is free.
     /// </summary>
-    /// <param name="slots">The run's slot budget, or <see langword="null"/> for an exclusive project, which takes none.</param>
+    /// <param name="slots">
+    /// The run's slot budget, or <see langword="null"/> for a project that takes none (see <see cref="SharesTestProcessSlots"/>).
+    /// </param>
     /// <param name="cancellationToken">Cancels the wait.</param>
     /// <returns>A handle that returns the slot when disposed, or <see langword="null"/> when no slot was taken.</returns>
     public static async Task<IDisposable?> AcquireSlotAsync(SemaphoreSlim? slots, CancellationToken cancellationToken)
