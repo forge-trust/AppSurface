@@ -708,6 +708,45 @@ public sealed class SocialCardExportTests
     }
 
     [Theory]
+    [InlineData(false, "og:image")]
+    [InlineData(true, "og:image")]
+    [InlineData(false, "og:image:url")]
+    [InlineData(true, "og:image:url")]
+    public async Task ImageUrlAliasStartsItsOwnPropertyGroupAndExportsItsLocalImage(bool skip, string generatedProperty)
+    {
+        using var output = new TemporaryDirectory();
+        var image = CreatePng(1, 1);
+        using var handler = new SocialCardHandler(path => path switch
+        {
+            "/" => HtmlResponse($"""
+                <html><head>
+                <meta property="{generatedProperty}" content="/og.png" data-appsurface-card-source="/card">
+                <meta property="og:image:width" content="2">
+                <meta property="og:image:height" content="3">
+                <meta property="og:image:url" content="/manual.png">
+                <meta property="og:image:width" content="1">
+                <meta property="og:image:alt" content="Manual">
+                </head></html>
+                """),
+            "/manual.png" => BinaryResponse(image, "image/png"),
+            _ => NotFoundResponse()
+        });
+        using var client = CreateClient(handler);
+        var renderer = new RecordingCardRenderer();
+        var context = CreateContext(output.Path, ["/"], ExportMode.Cdn, PublicOrigin, renderer, skip);
+
+        await CreateEngine(client).RunAsync(context);
+
+        var page = Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(output.Path, "index.html")));
+        var aliases = page.QuerySelectorAll("meta[property='og:image:url']");
+        Assert.Equal(PublicOrigin + "/manual.png", aliases.Last().GetAttribute("content"));
+        Assert.Equal(skip ? 1 : 2, page.QuerySelectorAll("meta[property='og:image'], meta[property='og:image:url']").Length);
+        Assert.Equal("Manual", MetaContent(page, "property", "og:image:alt"));
+        Assert.Equal(image, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output.Path, "manual.png")));
+        Assert.Equal(!skip, File.Exists(TestPathUtils.PathUnder(output.Path, "og.png")));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task StaticImagePropertiesAreIndependentOfTheMarkedImage(bool skip)
@@ -1566,6 +1605,7 @@ public sealed class SocialCardExportTests
     [Theory]
     [InlineData("property='og:image'", $"http://{DemoUserInfo}@localhost:5000/preview.svg?key=private-value#private-fragment", false)]
     [InlineData("property='og:image' data-appsurface-card-source='/card'", $"https://{DemoUserInfo}@outside.example/preview.png", false)]
+    [InlineData("property='og:image:url'", $"https://{DemoUserInfo}@outside.example/preview.png", true)]
     [InlineData("property='og:image:secure_url'", $"https://{DemoUserInfo}@outside.example/preview.svg", true)]
     [InlineData("name='twitter:image'", $"//{DemoUserInfo}@outside.example/preview.svg", false)]
     [InlineData("name='twitter:image'", "https://demo-user@outside.example/preview.svg", false)]

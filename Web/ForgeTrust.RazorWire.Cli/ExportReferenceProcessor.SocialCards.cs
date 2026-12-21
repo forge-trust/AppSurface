@@ -71,9 +71,9 @@ internal sealed partial class ExportReferenceProcessor
     /// <summary>Validates the declaration before changing the head and records one job per destination.</summary>
     private HashSet<IElement> RegisterCard(IElement marker, IEnumerable<IElement> tags, string route, ExportContext context)
     {
-        if (!IsProperty(marker, "og:image"))
+        if (!IsOpenGraphImage(marker))
         {
-            throw ExportEngine.CardFailure(route, "The source marker belongs on og:image.");
+            throw ExportEngine.CardFailure(route, "The source marker belongs on og:image or og:image:url.");
         }
 
         var source = marker.GetAttribute(SourceMarker)!;
@@ -111,10 +111,10 @@ internal sealed partial class ExportReferenceProcessor
     private static HashSet<IElement> CardProperties(IEnumerable<IElement> tags, IElement marker)
     {
         HashSet<IElement> properties = [];
-        var current = tags.First(t => IsProperty(t, "og:image")) == marker;
+        var current = tags.First(IsOpenGraphImage) == marker;
         foreach (var tag in tags)
         {
-            if (IsProperty(tag, "og:image"))
+            if (IsOpenGraphImage(tag))
             {
                 current = tag == marker;
             }
@@ -188,7 +188,7 @@ internal sealed partial class ExportReferenceProcessor
             }
 
             var reference = MetaImageReference(meta.GetAttribute("content")?.Trim(), route, pageUri, context);
-            if (IsProperty(meta, "og:image"))
+            if (IsOpenGraphImage(meta))
             {
                 removeProperties = reference is not null && context.SkippedCardImages.Contains(reference.Path);
             }
@@ -324,8 +324,12 @@ internal sealed partial class ExportReferenceProcessor
 
     private static bool IsUrlSeparator(char value) => value is '/' or '\\';
 
+    /// <summary>Both Open Graph URL forms start a new image and own the structured properties that follow.</summary>
+    private static bool IsOpenGraphImage(IElement tag)
+        => IsProperty(tag, "og:image") || IsProperty(tag, "og:image:url");
+
     private static bool IsSocialImage(IElement tag)
-        => IsProperty(tag, "og:image") || IsProperty(tag, "og:image:secure_url") || IsNamed(tag, "twitter:image");
+        => IsOpenGraphImage(tag) || IsProperty(tag, "og:image:secure_url") || IsNamed(tag, "twitter:image");
 
     /// <summary>Uses the default only when absent. Repeated values must agree.</summary>
     private static int Dimension(IEnumerable<IElement> tags, string route, string name, int fallback)

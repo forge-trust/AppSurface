@@ -200,6 +200,28 @@ public sealed class StaticSocialImageTests
     }
 
     [Fact]
+    public void MonochromeIconRequiresAnEntirePaddedMaskRow()
+    {
+        var dib = Dib(1, 1, 1, 0, true, out var pixels);
+        Assert.True(StaticSocialImage.Matches("image/x-icon", Icon(dib, 1, 1)));
+        Assert.False(StaticSocialImage.Matches("image/x-icon", Icon(dib[..(pixels + 4)], 1, 1)));
+        Assert.False(StaticSocialImage.Matches("image/x-icon", Icon(dib[..^1], 1, 1)));
+    }
+
+    [Theory]
+    [InlineData(4, 2, 0)]
+    [InlineData(8, 1, 4)]
+    [InlineData(32, 0, 0)]
+    public void DibIconReservesMaskBytesForEveryRow(int bits, int compression, int declaredSize)
+    {
+        var dib = Dib(33, 2, (ushort)bits, (uint)compression, true, out _);
+        BinaryPrimitives.WriteUInt32LittleEndian(dib.AsSpan(20), (uint)declaredSize);
+        Assert.True(StaticSocialImage.Matches("image/x-icon", Icon(dib, 33, 2)));
+        Assert.False(StaticSocialImage.Matches("image/x-icon", Icon(dib[..^1], 33, 2)));
+        Assert.False(StaticSocialImage.Matches("image/x-icon", Icon(dib[..^16], 33, 2)));
+    }
+
+    [Fact]
     public void BoundsCumulativeIconWorkEvenWhenEntriesOverlap()
     {
         var image = Convert.FromBase64String(LargePng);

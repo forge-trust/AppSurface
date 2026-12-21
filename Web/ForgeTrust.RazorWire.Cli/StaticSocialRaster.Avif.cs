@@ -533,14 +533,11 @@ internal static partial class StaticSocialRaster
             return false;
         }
         reduced = reducedFlag != 0;
-        if (!reduced)
+        // Timing, decoder model, multiple operating points and display delay are unsupported.
+        if (!reduced && (!bits.Read(1, out var timing) || timing != 0 || !bits.Read(1, out var delay) || delay != 0
+            || !bits.Read(5, out var count) || count != 0 || !bits.Read(12, out var id) || id != 0))
         {
-            // Timing, decoder model, multiple operating points and display delay are unsupported.
-            if (!bits.Read(1, out var timing) || timing != 0 || !bits.Read(1, out var delay) || delay != 0
-                || !bits.Read(5, out var count) || count != 0 || !bits.Read(12, out var id) || id != 0)
-            {
-                return false;
-            }
+            return false;
         }
         if (!bits.Read(5, out var level) || level != image.Level) return false;
         var tier = 0;

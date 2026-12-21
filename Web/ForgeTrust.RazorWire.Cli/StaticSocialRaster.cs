@@ -536,7 +536,14 @@ internal static partial class StaticSocialRaster
             return false;
         }
 
-        var pixels = data[(int)start..];
+        // A DIB icon ends with a 1-bit AND mask, with each row padded to four bytes.
+        // Reserve it before decoding so an RLE stream cannot consume the mask as pixel data.
+        var maskBytes = ((iconWidth + 31) / 32) * 4 * iconHeight;
+        if (maskBytes > data.Length - start)
+        {
+            return false;
+        }
+        var pixels = data[(int)start..^maskBytes];
         if (compression is 1 or 2)
         {
             var imageSize = ReadUInt32LittleEndian(data[20..]);

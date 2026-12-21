@@ -205,6 +205,12 @@ public sealed class SocialCardCacheBoundsTests : IDisposable
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(CreateResponse());
+        }
+
+        /// <summary>Transfers the response and its content to the HTTP caller for disposal.</summary>
+        private HttpResponseMessage CreateResponse()
+        {
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(Revision, Encoding.UTF8, "text/html")
@@ -214,7 +220,7 @@ public sealed class SocialCardCacheBoundsTests : IDisposable
                 response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
             }
 
-            return Task.FromResult(response);
+            return response;
         }
     }
 }

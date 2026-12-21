@@ -1416,7 +1416,7 @@ against a [site with a social card](../../Web/ForgeTrust.AppSurface.Web/README.m
 appsurface export --url http://localhost:5100 --public-origin https://example.org --output dist
 ```
 
-The exporter discovers `og:image`, `og:image:secure_url` and `twitter:image` in page heads, including
+The exporter discovers `og:image`, its alias `og:image:url`, `og:image:secure_url` and `twitter:image` in page heads, including
 `404.html`. It crawls and validates local images even when they appear only in metadata. Absolute URLs
 under the source app or public origin also resolve locally, including URLs starting with `//` that
 name either host. External images stay external. Without
@@ -1430,7 +1430,8 @@ The exporter decodes the URL path once when choosing the filename. It reserves e
 to avoid overwriting another asset. Keep image responses within 32 MiB, even for ordinary links
 and seeds that the crawler may visit before discovering a preview. The exporter checks
 PNG raster data and verifies the container structure and presence of image data in JPEG, GIF, WebP,
-AVIF, BMP and ICO files. These checks cannot detect every decoding error. Other binary formats fail validation.
+AVIF, BMP and ICO files. Bitmap entries in ICO files need a complete AND mask, including row padding.
+PNG entries do not need a separate mask. These checks cannot detect every decoding error. Other binary formats fail validation.
 The raster size limits are 33,554,432 pixels and 65,535 pixels per side. Static PNGs also have a
 65 MiB limit on decoded scanlines. Use a still PNG without animation or compressed text chunks.
 Embedded PNG color profiles must fit within 4 MiB both before and after decompression.

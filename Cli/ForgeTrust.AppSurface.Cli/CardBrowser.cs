@@ -93,9 +93,9 @@ internal sealed partial class CardBrowser : IAsyncDisposable
         else if (platform == OSPlatform.Windows)
         {
             names = ["chrome.exe", "chromium.exe", "msedge.exe"];
-            foreach (var folder in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.LocalApplicationData })
+            var folders = new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.LocalApplicationData };
+            foreach (var root in folders.Select(Environment.GetFolderPath))
             {
-                var root = Environment.GetFolderPath(folder);
                 if (root.Length != 0)
                 {
                     yield return PathUtils.PathUnder(root, "Google", "Chrome", "Application", "chrome.exe");
@@ -164,6 +164,7 @@ internal sealed partial class CardBrowser : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            // Until the connection is handed off, every startup failure owns this process and profile.
             socket.Dispose();
             await CleanupAsync(process, profile, logger);
             cancellationToken.ThrowIfCancellationRequested();
@@ -357,29 +358,28 @@ internal sealed partial class CardBrowser : IAsyncDisposable
     {
         int? processId = null;
         var exited = process is null;
-        try
+        using (process)
         {
-            if (process is not null)
+            try
             {
-                processId = process.Id;
-                if (!process.HasExited)
+                if (process is not null)
                 {
-                    process.Kill(entireProcessTree: true);
-                    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-                }
+                    processId = process.Id;
+                    if (!process.HasExited)
+                    {
+                        process.Kill(entireProcessTree: true);
+                        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    }
 
-                exited = true;
+                    exited = true;
+                }
             }
-        }
-        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception
-            or NotSupportedException or AggregateException)
-        {
-            logger?.LogWarning(ex, "Unable to confirm termination of the social card browser process tree for PID {ProcessId}. " +
-                "Retaining profile {Profile}. Inspect and stop the process tree before removing the profile.", processId, profile);
-        }
-        finally
-        {
-            process?.Dispose();
+            catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception
+                or NotSupportedException or AggregateException)
+            {
+                logger?.LogWarning(ex, "Unable to confirm termination of the social card browser process tree for PID {ProcessId}. " +
+                    "Retaining profile {Profile}. Inspect and stop the process tree before removing the profile.", processId, profile);
+            }
         }
 
         if (!exited)

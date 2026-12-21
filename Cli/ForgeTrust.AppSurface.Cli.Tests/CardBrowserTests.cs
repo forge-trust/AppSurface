@@ -445,11 +445,15 @@ public sealed class CardBrowserTests
             Assert.Equal("/asset.css", request.RequestUri!.AbsolutePath);
             Requests++;
             var css = changeContent && Requests > 1 ? "body { color: blue }" : "body { color: red }";
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            return Task.FromResult(CreateCssResponse(css));
+        }
+
+        /// <summary>Transfers the response and its content to the HTTP caller for disposal.</summary>
+        private static HttpResponseMessage CreateCssResponse(string css)
+            => new(System.Net.HttpStatusCode.OK)
             {
                 Content = new StringContent(css, Encoding.UTF8, "text/css")
-            });
-        }
+            };
     }
 
     [Fact]
