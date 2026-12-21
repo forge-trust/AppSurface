@@ -80,6 +80,14 @@ internal sealed partial class AppSurfaceExportCommand : ICommand
     [CommandOption("no-build", Description = "Project mode only: skip build before launch.")]
     public bool NoBuild { get; set; }
 
+    /// <summary>Optional Chrome, Chromium or Edge executable. Resolved only for declared cards.</summary>
+    [CommandOption("browser-path", Description = "Chrome-compatible executable for rendering social cards.")]
+    public string? BrowserPath { get; set; }
+
+    /// <summary>Removes generated image metadata without opening a browser or reading the render cache.</summary>
+    [CommandOption("skip-social-cards", Description = "Remove declared social cards and still validate static images.")]
+    public bool SkipSocialCards { get; set; }
+
     [CommandOption("public-origin", Description = "Public static origin for same-origin canonical metadata, such as https://www.example.com.")]
     public string? PublicOrigin { get; set; }
 
@@ -134,6 +142,7 @@ internal sealed partial class AppSurfaceExportCommand : ICommand
             await using var resolvedSource = await _sourceResolver.ResolveAsync(request, cancellationToken);
 
             _logger.LogInformation("Exporting AppSurface app to {OutputPath}.", OutputPath);
+            await using var renderer = new SocialCardRenderer(resolvedSource.BaseUrl, BrowserPath, OutputPath, _logger);
             var context = new ExportContext(
                 OutputPath,
                 SeedRoutesPath,
@@ -146,7 +155,11 @@ internal sealed partial class AppSurfaceExportCommand : ICommand
                     LiveOrigin = normalizedLiveOrigin,
                     CredentialsMode = HybridCredentials
                 },
-                publicOrigin: normalizedPublicOrigin);
+                publicOrigin: normalizedPublicOrigin)
+            {
+                CardRenderer = renderer,
+                SkipSocialCards = SkipSocialCards
+            };
             foreach (var extra in deploymentExtras)
             {
                 context.AddDeploymentExtra(extra);

@@ -1,0 +1,33 @@
+name: Social card export
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cli/ForgeTrust.AppSurface.Cli*/**'
+      - 'Web/ForgeTrust.AppSurface.Web/**'
+      - 'Web/ForgeTrust.RazorWire.Cli/**'
+      - 'examples/razorwire-brochure-starter*/**'
+      - '.github/workflows/social-card-export.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  social-cards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
+        with:
+          dotnet-version: 10.0.402
+      - name: Verify brochure exports with installed Chrome
+        run: bash examples/razorwire-brochure-starter.tests/verify-social-card.sh
+      - name: Verify static rendering, browser isolation and cache invalidation
+        run: dotnet test Cli/ForgeTrust.AppSurface.Cli.Tests --configuration Release --filter 'FullyQualifiedName~SocialCardRendererTests|FullyQualifiedName~CardBrowserTests'

@@ -423,6 +423,8 @@ The planner enforces the shape with `ASEVD150` to `ASEVD161`, listed in the [pla
 
 ### How a scoped run is scored
 
+Scoped runs use `console;verbosity=normal` so the [coverage watchdog](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-watchdog) can see completed tests during long runs. The per-project `dotnet-test.log` can contain test names. The 10-minute no-progress timeout and the producer deadline still apply.
+
 `run` requires `--solution` and `--diff-file`, runs the declared projects once into `coverage-scoped/<producer id>`, and reads the merged report by package. Each added line under a source pattern is scored only from rows of that entry's assembly:
 
 | Line | Result |
