@@ -307,19 +307,13 @@ public sealed partial class EvidenceHostBootstrapTests
     }
 
     [Fact]
-    public async Task RunAsync_ShouldProtectResourceOrderingAndRequiredArtifactIntegrity()
+    public async Task RunAsync_ShouldRejectCyclicResourceDependencies()
     {
-        var cyclicPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Resources =
-                [
-                    new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["redis"]),
-                    new EvidenceResourceDeclaration("redis", "aspire_health", 30, ["postgres"]),
-                ],
-            },
-        };
+        var cyclicPlan = CreatePlanWithResources(
+        [
+            new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["redis"]),
+            new EvidenceResourceDeclaration("redis", "aspire_health", 30, ["postgres"]),
+        ]);
         await using var cyclic = EvidenceHostBootstrap.Create(
             cyclicPlan,
             registration =>
@@ -330,28 +324,17 @@ public sealed partial class EvidenceHostBootstrapTests
             });
         var cycleException = await Assert.ThrowsAsync<EvidenceHostException>(() => cyclic.RunAsync());
         Assert.Contains("ASEVD304", cycleException.Message, StringComparison.Ordinal);
+    }
 
-        var artifactPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Producers =
-                [
-                    new EvidenceProducerDeclaration(
-                        "coverage",
-                        "coverage",
-                        "1.0.0",
-                        ["postgres"],
-                        ["coverage/assertion@1"],
-                        [new EvidenceArtifactSlot("report", "coverage", "text/plain", Required: true, MaximumBytes: 16)],
-                        30),
-                ],
-            },
-        };
-        await using var requiredArtifact = EvidenceHostBootstrap.Create(artifactPlan, RegisterPassingCoverage);
-        var requiredArtifactManifest = await requiredArtifact.RunAsync();
-        Assert.Equal(EvidenceProducerOutcome.Passed, Assert.Single(requiredArtifactManifest.ProducerResults).Outcome);
-        Assert.Equal(EvidenceExecutionVerdict.Invalid, requiredArtifactManifest.ExecutionVerdict);
+    [Fact]
+    public async Task RunAsync_ShouldInvalidateExecutionWhenPassingProducerOmitsRequiredReport()
+    {
+        await using var host = EvidenceHostBootstrap.Create(CreatePlanWithRequiredReport(), RegisterPassingCoverage);
+
+        var manifest = await host.RunAsync();
+
+        Assert.Equal(EvidenceProducerOutcome.Passed, Assert.Single(manifest.ProducerResults).Outcome);
+        Assert.Equal(EvidenceExecutionVerdict.Invalid, manifest.ExecutionVerdict);
     }
 
     [Fact]
@@ -359,27 +342,10 @@ public sealed partial class EvidenceHostBootstrapTests
     {
         var artifactDirectory = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-evidence-{Guid.NewGuid():N}");
         Directory.CreateDirectory(artifactDirectory);
-        var artifactPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Producers =
-                [
-                    new EvidenceProducerDeclaration(
-                        "coverage",
-                        "coverage",
-                        "1.0.0",
-                        ["postgres"],
-                        ["coverage/assertion@1"],
-                        [new EvidenceArtifactSlot("report", "coverage", "text/plain", Required: true, MaximumBytes: 16)],
-                        30),
-                ],
-            },
-        };
         try
         {
             await using var host = EvidenceHostBootstrap.Create(
-                artifactPlan,
+                CreatePlanWithRequiredReport(),
                 registration =>
                 {
                     registration.AddResource(new ReadyResource("postgres"));
@@ -400,31 +366,25 @@ public sealed partial class EvidenceHostBootstrapTests
     }
 
     [Fact]
-    public async Task RunAsync_ShouldProtectLifecycleBoundsSharedDependenciesAndCallerCancelledProducers()
+    public async Task RunAsync_ShouldRejectTooManyResources()
     {
-        var oversizedPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Resources = Enumerable.Range(0, 17).Select(index => new EvidenceResourceDeclaration($"resource-{index}", "aspire_health", 30, [])).ToArray(),
-            },
-        };
+        var oversizedPlan = CreatePlanWithResources(Enumerable.Range(0, 17)
+            .Select(index => new EvidenceResourceDeclaration($"resource-{index}", "aspire_health", 30, []))
+            .ToArray());
         await using var oversized = EvidenceHostBootstrap.Create(oversizedPlan, _ => { });
         var oversizedException = await Assert.ThrowsAsync<EvidenceHostException>(() => oversized.RunAsync());
         Assert.Contains("ASEVD301", oversizedException.Message, StringComparison.Ordinal);
+    }
 
-        var dependencyPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Resources =
-                [
-                    new EvidenceResourceDeclaration("postgres", "aspire_health", 30, []),
-                    new EvidenceResourceDeclaration("cache", "aspire_health", 30, ["postgres"]),
-                    new EvidenceResourceDeclaration("search", "aspire_health", 30, ["postgres"]),
-                ],
-            },
-        };
+    [Fact]
+    public async Task RunAsync_ShouldDisposeSharedResourceDependencyOnce()
+    {
+        var dependencyPlan = CreatePlanWithResources(
+        [
+            new EvidenceResourceDeclaration("postgres", "aspire_health", 30, []),
+            new EvidenceResourceDeclaration("cache", "aspire_health", 30, ["postgres"]),
+            new EvidenceResourceDeclaration("search", "aspire_health", 30, ["postgres"]),
+        ]);
         var postgres = new SyncDisposableReadyResource("postgres");
         await using var dependencyHost = EvidenceHostBootstrap.Create(
             dependencyPlan,
@@ -438,20 +398,23 @@ public sealed partial class EvidenceHostBootstrapTests
         var dependencyManifest = await dependencyHost.RunAsync();
         Assert.Equal(EvidenceClaimKind.TargetedComplete, dependencyManifest.ClaimKind);
         Assert.Equal(1, postgres.DisposeCount);
+    }
 
-        var missingDependencyPlan = CreatePlan() with
-        {
-            Profile = CreatePlan().Profile with
-            {
-                Resources = [new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["missing"])],
-            },
-        };
+    [Fact]
+    public async Task RunAsync_ShouldRejectUndeclaredResourceDependency()
+    {
+        var missingDependencyPlan = CreatePlanWithResources(
+            [new EvidenceResourceDeclaration("postgres", "aspire_health", 30, ["missing"])]);
         await using var missingDependency = EvidenceHostBootstrap.Create(missingDependencyPlan, RegisterPassingCoverage);
         var missingDependencyException = await Assert.ThrowsAsync<EvidenceHostException>(() => missingDependency.RunAsync());
         Assert.Equal("ASEVD305", missingDependencyException.Code);
         Assert.Equal("ASEVD305: Resource 'postgres' requires undeclared resource 'missing'. Fix: Declare every required resource in the selected profile.",
             missingDependencyException.Message);
+    }
 
+    [Fact]
+    public async Task RunAsync_ShouldReportCallerCancellationDuringProducerExecution()
+    {
         using var cancellation = new CancellationTokenSource();
         var producer = new CallerCancellableProducer("coverage");
         await using var cancelled = EvidenceHostBootstrap.Create(
@@ -592,6 +555,22 @@ public sealed partial class EvidenceHostBootstrapTests
     {
         registration.AddResource(new ReadyResource("postgres"));
         registration.AddProducer(new PassingProducer("coverage", "coverage/assertion@1"));
+    }
+
+    private static EvidencePlan CreatePlanWithResources(IReadOnlyList<EvidenceResourceDeclaration> resources)
+    {
+        var plan = CreatePlan();
+        return plan with { Profile = plan.Profile with { Resources = resources } };
+    }
+
+    private static EvidencePlan CreatePlanWithRequiredReport()
+    {
+        var plan = CreatePlan();
+        var producer = Assert.Single(plan.Profile.Producers) with
+        {
+            ArtifactSlots = [new EvidenceArtifactSlot("report", "coverage", "text/plain", Required: true, MaximumBytes: 16)],
+        };
+        return plan with { Profile = plan.Profile with { Producers = [producer] } };
     }
 
     private static EvidencePlan CreatePlan(
