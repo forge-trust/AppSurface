@@ -1925,9 +1925,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var collection = _buildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
         var jobLimit = TimeSpan.FromMinutes(int.Parse(collection["timeout-minutes"].AsScalar(), CultureInfo.InvariantCulture));
 
-        Assert.Equal(TimeSpan.FromMinutes(85), jobLimit);
-        Assert.True(jobLimit - SolutionCoverageProducer.CollectionCommandTimeout >= TimeSpan.FromMinutes(10));
-        Assert.True(SolutionCoverageProducer.CollectionCommandTimeout > TimeSpan.FromMinutes(60));
+        Assert.Equal(TimeSpan.FromMinutes(105), jobLimit);
+        Assert.Equal(TimeSpan.FromMinutes(90), SolutionCoverageProducer.CollectionCommandTimeout);
+        Assert.True(jobLimit - SolutionCoverageProducer.CollectionCommandTimeout >= TimeSpan.FromMinutes(15));
     }
 
     [Theory]

@@ -30,10 +30,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     internal static EvidenceCoverageGateRequirements GateRequirements { get; } = new(95, 85, 95, 85, "codecov", 0.5m);
 
     /// <summary>
-    /// Limit for the CI collection command. It must stay below the <c>coverage-collection</c> job limit in
-    /// <c>build.yml</c>, so an overrun fails here and the job can still upload diagnostics before it is cancelled.
+    /// CI collection and the Observation merge share 90 minutes. The <c>coverage-collection</c> job in
+    /// <c>build.yml</c> allows another 15 minutes for setup, Linux capture and diagnostic uploads.
     /// </summary>
-    internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(75);
+    internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(90);
 
     /// <summary>Time reserved within the collection budget for validating and promoting the merged report.</summary>
     internal static TimeSpan ObservationCompositionReserve { get; } = TimeSpan.FromMinutes(5);

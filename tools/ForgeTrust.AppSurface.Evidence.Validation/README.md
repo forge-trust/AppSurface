@@ -587,12 +587,16 @@ acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `G
 `GITHUB_RUN_ATTEMPT`; local patches continue through the normal local workflow.
 `--evidence-attempt <n>` selects the [attempt recorded in the receipt](#rerunning-failed-coverage-jobs).
 
-The collection command stops after 75 minutes. The `coverage-collection` job allows 85, because full
-collection already takes 53 to 60 minutes and a 60-minute limit cancelled healthy runs. The 10-minute
-difference covers setup and lets a timed-out collection fail normally and upload its diagnostics. GitHub
-gives a job cancelled at its own limit no such chance. When changing either number, keep the job limit at
-least 10 minutes above `SolutionCoverageProducer.CollectionCommandTimeout`; a workflow contract test checks
-this. Coverage commands inside a `run`, including local collection, keep their 90-minute limit and the
+The [collection job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
+allows 105 minutes. The [validator](SolutionCoverageProducer.cs) gives solution collection and the
+Observation merge a shared 90-minute budget. It reserves five minutes for validating and promoting
+the merged report. A collection that reaches the merge after 75 minutes leaves ten minutes for
+the merge. At 85 minutes or later the validator stops before starting the merge.
+
+Keep at least 15 minutes outside that budget for setup, Linux capture and diagnostic uploads.
+If GitHub cancels the job first, diagnostics can be lost. See the
+[timing evidence and retry guidance](../../eng/ci-critical-path.md#coverage-time-limits-and-failed-job-reruns).
+Coverage commands inside a `run`, including local collection, keep their 90-minute limit and the
 producer deadline in the [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
 
 Selected Keycloak pull-request lanes pass `--include-keycloak-native true` during collection. After the

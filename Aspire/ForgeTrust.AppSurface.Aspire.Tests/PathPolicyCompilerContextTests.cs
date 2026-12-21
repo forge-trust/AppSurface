@@ -15,6 +15,11 @@ public sealed class PathPolicyCompilerContextTests
           <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
         </Project>
         """;
+    private const string CentralPackageManagementProps = """
+        <Project>
+          <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+        </Project>
+        """;
     private const string ProjectWithLateSource = """
         <Project Sdk="Microsoft.NET.Sdk">
           <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
@@ -255,11 +260,7 @@ public sealed class PathPolicyCompilerContextTests
             """);
 
         WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs/DocsFixtureApi.cs", "public sealed class DocsFixtureApi { }");
-        WriteFile(snapshot, "Directory.Packages.props", """
-            <Project>
-              <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
-            </Project>
-            """);
+        WriteFile(snapshot, "Directory.Packages.props", CentralPackageManagementProps);
         const string fixture = "tests/fixtures/docs-native-consumer/";
         WriteFile(snapshot, fixture + "Bridge/DocsNativeBridge.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -281,9 +282,7 @@ public sealed class PathPolicyCompilerContextTests
         var context = Assert.Single(await scratch.LoadAsync([consumer]));
 
         Assert.Equal(fixture + "Transitive/DocsNativeTransitive.csproj", context.Owner.EntryPath);
-        var api = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
-            context.Model.Compilation.GetTypeByMetadataName("DocsFixtureApi"));
-        Assert.Equal("ForgeTrust.AppSurface.Docs", api.ContainingAssembly.Name);
+        AssertTypeFromAssembly(context, "DocsFixtureApi", "ForgeTrust.AppSurface.Docs");
     }
 
     [Fact]
@@ -291,11 +290,7 @@ public sealed class PathPolicyCompilerContextTests
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "Directory.Packages.props", """
-            <Project>
-              <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
-            </Project>
-            """);
+        WriteFile(snapshot, "Directory.Packages.props", CentralPackageManagementProps);
         const string source = "examples/file-based-console/Program.cs";
         WriteFile(snapshot, source, """
             #:property PublishAot=false
@@ -306,9 +301,7 @@ public sealed class PathPolicyCompilerContextTests
         var context = Assert.Single(await scratch.LoadAsync([source]));
 
         Assert.Equal(source, context.Owner.EntryPath);
-        var api = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
-            context.Model.Compilation.GetTypeByMetadataName("CliWrap.Cli"));
-        Assert.Equal("CliWrap", api.ContainingAssembly.Name);
+        AssertTypeFromAssembly(context, "CliWrap.Cli", "CliWrap");
     }
 
     [Fact]
@@ -319,8 +312,7 @@ public sealed class PathPolicyCompilerContextTests
         WriteDocsPackageProjects(snapshot, includeLikeC4: true);
         WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4FixtureApi.cs",
             "public sealed class LikeC4FixtureApi { }");
-        WriteFile(snapshot, "Directory.Packages.props",
-            "<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup></Project>");
+        WriteFile(snapshot, "Directory.Packages.props", CentralPackageManagementProps);
         const string fixture = "examples/appsurface-likec4-package-consumer/";
         WriteFile(snapshot, fixture + "Consumer.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -339,9 +331,7 @@ public sealed class PathPolicyCompilerContextTests
         var context = Assert.Single(await scratch.LoadAsync([consumer]));
 
         Assert.Equal(fixture + "Consumer.csproj", context.Owner.EntryPath);
-        var api = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
-            context.Model.Compilation.GetTypeByMetadataName("LikeC4FixtureApi"));
-        Assert.Equal("ForgeTrust.AppSurface.Docs.LikeC4", api.ContainingAssembly.Name);
+        AssertTypeFromAssembly(context, "LikeC4FixtureApi", "ForgeTrust.AppSurface.Docs.LikeC4");
     }
 
     private static void WriteDocsPackageProjects(string root, bool includeLikeC4 = false)
@@ -459,9 +449,7 @@ public sealed class PathPolicyCompilerContextTests
 
         Assert.Equal(source, context.Path);
         Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
-        Assert.Equal("ForgeTrust.AppSurface.Config",
-            Assert.IsAssignableFrom<Microsoft.CodeAnalysis.INamedTypeSymbol>(
-                context.Model.Compilation.GetTypeByMetadataName(typeName)).ContainingAssembly.Name);
+        AssertTypeFromAssembly(context, typeName, "ForgeTrust.AppSurface.Config");
         Assert.Equal(project, context.Owner.EntryPath);
         Assert.Equal(1, preparations);
         Assert.Contains("checking fixture and fallback source ownership", progress);
@@ -2302,7 +2290,7 @@ public sealed class PathPolicyCompilerContextTests
         var context = Assert.Single(await scratch.LoadAsync([source]));
 
         Assert.Equal(source, context.Path);
-        Assert.Equal("CliWrap", context.Model.Compilation.GetTypeByMetadataName("CliWrap.Command")?.ContainingAssembly.Name);
+        AssertTypeFromAssembly(context, "CliWrap.Command", "CliWrap");
     }
 
     [Fact]
@@ -2675,6 +2663,13 @@ public sealed class PathPolicyCompilerContextTests
           </ItemGroup>
         </Project>
         """;
+
+    private static void AssertTypeFromAssembly(PathPolicySourceContext context, string typeName, string expectedAssembly)
+    {
+        var type = context.Model.Compilation.GetTypeByMetadataName(typeName);
+        Assert.NotNull(type);
+        Assert.Equal(expectedAssembly, type.ContainingAssembly.Name);
+    }
 
     private static string GetDeclaredTypeName(PathPolicySourceContext context)
     {

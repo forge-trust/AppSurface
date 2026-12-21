@@ -1,0 +1,115 @@
+model {
+  entry = appCode 'Program.cs' {
+    technology 'WebApp<ExampleModule>'
+    summary 'Chooses the root and maps /.'
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/web-app/Program.cs 'Entry point'
+  }
+  root = appCode 'ExampleModule' {
+    technology 'IAppSurfaceWebModule'
+    summary 'Declares dependencies and maps /module.'
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/web-app/ExampleModule.cs 'Root module'
+  }
+  telemetry = component 'Observability' {
+    summary 'Configures telemetry for this host.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Observability/ForgeTrust.AppSurface.Observability/README.md 'Observability defaults'
+  }
+  scalar = component 'Scalar' {
+    summary 'Adds a browser UI for the API reference.'
+    description 'The UI route depends on both Scalar and OpenAPI exposure settings.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Web.Scalar/AppSurfaceWebScalarModule.cs 'Scalar registration'
+  }
+  openApi = component 'OpenAPI' {
+    summary 'Provides the API document that Scalar displays.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Web.OpenApi/README.md 'Document exposure'
+  }
+  entry -> root 'Selects the root'
+  root -> telemetry 'Adds telemetry'
+  root -> scalar 'Adds API reference'
+  scalar -> openApi 'Adds its own dependency'
+
+  startup = component 'Web startup' {
+    technology 'WebStartup<TModule>'
+    summary 'Builds and starts the host.'
+    description 'Prepares the module graph and WebOptions before building the host. AppSurfaceStartup handles the shared host lifecycle.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Web/WebStartup.cs 'Web hooks'
+    link https://github.com/forge-trust/AppSurface/blob/main/ForgeTrust.AppSurface.Core/AppSurfaceStartup.cs 'Shared host lifecycle'
+  }
+  dependencies = component 'Dependency modules' {
+    summary 'Supply services and web hooks.'
+    description 'AddModule<T> records each concrete type before discovering its children. Avoid relying on sibling enumeration order.'
+    link https://github.com/forge-trust/AppSurface/blob/main/ForgeTrust.AppSurface.Core/ModuleDependencyBuilder.cs 'Dependency discovery'
+  }
+
+  client = external 'HTTP client' {
+    summary 'Chooses a local proof persona for each request.'
+  }
+  api = appCode 'Minimal API' {
+    technology 'GET /api/auth-proof'
+    summary 'Maps the result to an HTTP status and JSON.'
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/auth-web-razorwire-proof/Program.cs 'API and policy registration'
+  }
+  projection = appCode 'RazorWire view' {
+    technology 'GET /'
+    summary 'Selects markup for the current request.'
+    description 'The controller builds the proof panels. The rw:auth-view Tag Helper also evaluates the named policy to choose a branch.'
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/auth-web-razorwire-proof/Views/AuthProof/Index.cshtml 'Conditional markup'
+  }
+  evaluator = component 'AppSurface auth adapter' {
+    technology 'AuthorizeAsync'
+    summary 'Maps the host decision to AppSurfaceAuthResult.'
+    description 'IAppSurfaceAspNetCorePolicyEvaluator reports a setup failure for a missing policy or an authenticated user without a mapped subject.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.AspNetCore/AppSurfaceAspNetCorePolicyEvaluator.cs 'Result mapping'
+  }
+  policy = appCode 'OperatorsOnly policy' {
+    technology 'ASP.NET Core authorization'
+    summary 'Requires an authenticated user with the operator role claim.'
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/auth-web-razorwire-proof/AuthProofPolicy.cs 'Policy constants'
+  }
+  client -> api 'Requests JSON'
+  client -> projection 'Requests HTML'
+  api -> evaluator 'Checks access'
+  projection -> evaluator 'Asks what to render'
+  evaluator -> policy 'Evaluates the current request'
+}
+
+views {
+  view modules {
+    title 'What does the web example load?'
+    description 'Each arrow names a declaration inside one process. Follow ExampleModule to see [[view:startup|when its hooks run]]. Framework defaults are omitted.'
+    include entry, telemetry, scalar, openApi
+    include root with { navigateTo startup }
+    autoLayout TopBottom 65 64
+  }
+
+  dynamic view startup {
+    variant sequence
+    title 'How do two routes reach the same host?'
+    description 'Selected callbacks in examples/web-app. The [[view:modules|module graph]] is built once per StartupContext.'
+    entry -> startup 'RunAsync with ExampleModule'
+    startup -> root 'RegisterDependentModules'
+    root -> dependencies 'Add Observability and Scalar' {
+      notes 'Scalar adds OpenAPI in its own callback. A second AddModule for the same concrete type reuses the existing registration.'
+    }
+    startup -> dependencies 'Configure web options' {
+      notes 'Only web modules contribute WebOptions. Startup calls the root web module last, then applies the callback from Program.cs.'
+    }
+    startup -> dependencies 'Register dependency services'
+    startup -> root 'Register root services'
+    startup -> root 'ConfigureEndpoints maps /module' {
+      notes 'Routing and endpoint-aware middleware are already in the pipeline. Web dependencies get their endpoint hooks before the root.'
+    }
+    startup -> entry 'MapEndpoints callback maps /' {
+      notes 'Both handlers live in the same ASP.NET Core app. Request either route without running module discovery again.'
+    }
+    include entry, startup, root, dependencies
+    autoLayout TopBottom 65 64
+  }
+
+  view authorization {
+    title 'Who decides whether the operator is allowed?'
+    description 'Two independent requests use the same policy. A hidden button cannot stop a direct API call.'
+    link https://github.com/forge-trust/AppSurface/tree/main/examples/auth-web-razorwire-proof 'Run all three personas'
+    include client, api, projection, evaluator, policy
+    autoLayout TopBottom 65 64
+  }
+}
