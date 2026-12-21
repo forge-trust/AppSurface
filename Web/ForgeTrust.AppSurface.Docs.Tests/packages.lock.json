@@ -438,6 +438,15 @@
           "YamlDotNet": "[18.1.0, )"
         }
       },
+      "forgetrust.appsurface.docs.likec4": {
+        "type": "Project",
+        "dependencies": {
+          "ForgeTrust.AppSurface.Docs": "[0.1.0, )"
+        }
+      },
+      "forgetrust.appsurface.docs.likec4.tasks": {
+        "type": "Project"
+      },
       "forgetrust.appsurface.docs.standalone": {
         "type": "Project",
         "dependencies": {

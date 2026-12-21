@@ -17,6 +17,10 @@ ForgeTrust.AppSurface.Web.Tailwind treats the Tailwind standalone executable as 
 MSBuild targets, the compiled task, tailwind.release.json, and notices. It does not
 carry a native Tailwind executable or depend on a Tailwind.Runtime companion package.
 
+When importing the targets from source, the task builds for the MSBuild host even
+when the application targets another runtime. The consumer's `RuntimeIdentifier`
+still separates staged task files for concurrent builds.
+
 On the first normal build, the task selects the machine running MSBuild, obtains the
 matching official Tailwind binary, verifies it against the package-pinned release
 manifest, and atomically stores it in a user or CI-owned cache. Later builds rehash and

@@ -3157,7 +3157,13 @@ public class AppSurfaceDocsViewsTests
             ],
             [],
             "Calculator Process Name",
-            IntroHtml: "<section class=\"doc-namespace-intro\"><p><a href=\"/docs/guides/intro\">Intro text.</a></p></section>",
+            IntroHtml: """
+                <section class="doc-namespace-intro">
+                    <p><a href="/docs/guides/intro">Intro text.</a></p>
+                    <div data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1" data-appsurfacedocs-fence-payload="{}"></div>
+                    <script type="module" src="/docs/_fence-assets/testviz/module-v1.js" data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1"></script>
+                </section>
+                """,
             EntryPoints:
             [
                 new DocNamespaceEntryPoint { Label = "Process", Target = groupAnchor },
@@ -3193,6 +3199,8 @@ public class AppSurfaceDocsViewsTests
             html.IndexOf("doc-namespace-groups", StringComparison.Ordinal)
             < html.IndexOf("doc-namespace-intro", StringComparison.Ordinal));
         Assert.Equal("/mounted/docs/guides/intro", document.QuerySelector(".doc-namespace-intro a")?.GetAttribute("href"));
+        var introModule = Assert.Single(document.QuerySelectorAll(".doc-namespace-intro script[type='module']"));
+        Assert.Equal("/mounted/docs/_fence-assets/testviz/module-v1.js", introModule.GetAttribute("src"));
         Assert.True(
             html.IndexOf("doc-namespace-intro", StringComparison.Ordinal)
             < html.IndexOf("doc-namespace-entry-points", StringComparison.Ordinal));
@@ -4334,6 +4342,34 @@ public class AppSurfaceDocsViewsTests
         Assert.NotNull(sourceLink);
         Assert.Equal("/tenant/repo/blob/src/Calculator.cs#L12", sourceLink!.GetAttribute("href"));
         Assert.Equal("View source", sourceLink.GetAttribute("aria-label"));
+    }
+
+    [Theory]
+    [InlineData("/docs/_fence-assets/testviz/module-v1.js", "/tenant/docs/_fence-assets/testviz/module-v1.js")]
+    [InlineData("/docs/_fence-assets/testviz/different.js", "/docs/_fence-assets/testviz/different.js")]
+    [InlineData("/other/_fence-assets/testviz/module-v1.js", "/other/_fence-assets/testviz/module-v1.js")]
+    [InlineData("//cdn.example.com/docs/_fence-assets/testviz/module-v1.js", "//cdn.example.com/docs/_fence-assets/testviz/module-v1.js")]
+    public async Task DetailsView_ShouldPrefixOnlyMatchingFenceModuleScripts(string source, string expected)
+    {
+        using var services = CreateServiceProvider(CreateDocs());
+        var doc = new DocNode(
+            "LikeC4 guide",
+            "guides/likec4.md",
+            $$"""
+            <div data-appsurfacedocs-fence-provider="testviz" data-appsurfacedocs-fence-asset="module-v1" data-appsurfacedocs-fence-payload="{}"></div>
+            <script data-appsurfacedocs-fence-asset="module-v1" src="{{source}}" data-appsurfacedocs-fence-provider="testviz" type="module"></script>
+            """);
+
+        var html = await RenderViewAsync(
+            services,
+            "/Views/Docs/Details.cshtml",
+            CreateDetailsViewModel(doc),
+            configureHttpContext: httpContext => httpContext.Request.PathBase = "/tenant");
+        var document = new AngleSharp.Html.Parser.HtmlParser().ParseDocument(html);
+
+        var module = document.QuerySelector("script[type='module'][data-appsurfacedocs-fence-provider='testviz']");
+        Assert.NotNull(module);
+        Assert.Equal(expected, module!.GetAttribute("src"));
     }
 
     [Fact]

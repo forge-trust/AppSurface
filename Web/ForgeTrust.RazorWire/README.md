@@ -489,6 +489,8 @@ Package-owned sensitive streams may impose stricter rules than the global RazorW
 
 ## Core Concepts
 
+Start with the [RazorWire architecture walkthrough](Docs/architecture.md) to follow a sidebar request, a counter submission, and a chat broadcast through the MVC example.
+
 ### Islands
 
 Islands are isolated regions of a page that can load, reload, or update independently. RazorWire renders them as Turbo Frames, so you can decompose a page into smaller Razor-backed units without introducing a separate frontend app.

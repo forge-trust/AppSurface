@@ -9,6 +9,36 @@ public sealed class PathPolicySemanticRuleTests
     private static readonly MetadataReference[] References = GetFrameworkReferences();
 
     [Fact]
+    public void Scan_IncludesOuterGraphsForNestedAndTopLevelFilesystemUses()
+    {
+        var findings = Scan("""
+            using Files = System.IO.File;
+            using static System.IO.Directory;
+
+            string root = args[0];
+            var name = $"{root}/top";
+            Files.Exists(name);
+
+            class Paths(string directory)
+            {
+                bool field = Exists($"{directory}/field");
+                bool Property => Files.Exists($"{directory}/property");
+                bool Accessor { get => Files.Exists($"{directory}/accessor"); }
+                void Check()
+                {
+                    void Local() => Files.Exists($"{directory}/local");
+                    System.Action callback = () => Exists($"{directory}/lambda");
+                    Local();
+                    callback();
+                }
+            }
+            """, OutputKind.ConsoleApplication);
+
+        Assert.Equal(["top", "field", "property", "accessor", "local", "lambda"],
+            findings.Select(finding => finding.Segments!.Last().Trim('"')));
+    }
+
+    [Fact]
     public void Scan_TransfersTupleElementsBeforeOverwritingTheTargetLocals()
     {
         var findings = Scan("""

@@ -5,6 +5,28 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
 {
     [Fact]
+    public void RewriteHtml_RebasesAnArchivedFenceModuleAndPreservesItsMountIdentity()
+    {
+        const string html =
+            """
+            <figure data-appsurfacedocs-fence-asset="razorwire-immutable"><div></div></figure>
+            <script type="module" src="/docs/_fence-assets/likec4/razorwire-immutable.js"></script>
+            """;
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs/releases/1.2.3",
+            requestPathBase: "/product",
+            htmlUsesExportRootUrls: true);
+
+        Assert.Contains(
+            """<script type="module" src="/product/docs/releases/1.2.3/docs/_fence-assets/likec4/razorwire-immutable.js">""",
+            rewritten,
+            StringComparison.Ordinal);
+        Assert.Contains("data-appsurfacedocs-fence-asset=\"razorwire-immutable\"", rewritten, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RewriteHtml_ShouldKeepFrozenCurrentPointerTargetWithinEachMountedDocsTree()
     {
         const string currentTreePointer = "<a href=\"/docs/releases/v1.2.4\">Current</a><a href=\"/docs/releases/current\">Pointer</a>";
@@ -636,6 +658,47 @@ public sealed class AppSurfaceDocsPublishedTreeContentRewriterTests
         Assert.Contains("\"path\":\"/foo/bar/versions\"", rewritten);
         Assert.Contains("\"path\":\"/foo/bar/v/9.9.9/guide.html\"", rewritten);
         Assert.Contains("\"path\":\"/foo/bar/next/search\"", rewritten);
+    }
+
+    [Theory]
+    [InlineData("/docs/guide.html?x=1#top", "/product/docs/v/1.2.3/docs/guide.html?x=1#top")]
+    [InlineData("'/docs/guide.html?x=1#top'", "'/product/docs/v/1.2.3/docs/guide.html?x=1#top'")]
+    [InlineData("\"/docs/guide.html?x=1#top\"", "\"/product/docs/v/1.2.3/docs/guide.html?x=1#top\"")]
+    [InlineData("'https://example.com/guide'", "'https://example.com/guide'")]
+    [InlineData("relative.html", "relative.html")]
+    public void RewriteHtml_ShouldRebaseQuotedAndUnquotedExportRootRefreshUrls(string target, string expected)
+    {
+        var encodedTarget = System.Net.WebUtility.HtmlEncode(target);
+        var html = $"""<html><head><meta http-equiv="refresh" content="0; URL={encodedTarget}"></head></html>""";
+
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            html,
+            "/docs/v/1.2.3",
+            requestPathBase: "/product",
+            htmlUsesExportRootUrls: true);
+
+        var document = new AngleSharp.Html.Parser.HtmlParser().ParseDocument(rewritten);
+        Assert.Equal("0;url=" + expected, document.QuerySelector("meta")?.GetAttribute("content"));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("0")]
+    public void RewriteHtml_ShouldPreserveRefreshWithoutTarget(string? content)
+    {
+        var refresh = content is null
+            ? "<meta http-equiv=\"refresh\">"
+            : $"""<meta http-equiv="refresh" content="{content}">""";
+        var rewritten = AppSurfaceDocsPublishedTreeContentRewriter.RewriteHtml(
+            $"<html><head>{refresh}</head></html>",
+            "/docs/v/1.2.3",
+            requestPathBase: "/product",
+            htmlUsesExportRootUrls: true);
+
+        var document = new AngleSharp.Html.Parser.HtmlParser().ParseDocument(rewritten);
+        var element = Assert.Single(document.QuerySelectorAll("meta[http-equiv=refresh]"));
+        Assert.Equal(content, element.GetAttribute("content"));
     }
 
     [Fact]
