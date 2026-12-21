@@ -17,7 +17,7 @@ using Microsoft.Extensions.Hosting;
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
 /// <summary>Runs the supervised graph through Aspire startup and shutdown using a loopback owner fixture and synthetic Docker.</summary>
-public sealed class AppSurfaceKeycloakSupervisedWorkflowTests
+public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
 {
     private const string DaemonId = "synthetic-workflow-daemon";
     private const string ImageId = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

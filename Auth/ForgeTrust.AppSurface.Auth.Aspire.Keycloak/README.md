@@ -78,6 +78,8 @@ The direct generator raises `ASKEYC001` for these declarations before producing 
 
 ## Supervised identity-readiness candidate
 
+The [mixed PostgreSQL fixture](../../tests/keycloak-identity-feasibility/mixed-resource/README.md) tests a private composition experiment. The public supervised graph still rejects extra host workloads.
+
 The local #888 candidate adds public PKCE and typed confidential-client modes with `SupervisedExecution` to the normal
 `AddAppSurfaceKeycloak` entry point. Its [registration and recovery guide](../../docs/supervised-keycloak-execution.md)
 explains copied container seed/web payloads, the explicit `SupervisedRun.RunAsync` lifetime, stable persistent ownership
