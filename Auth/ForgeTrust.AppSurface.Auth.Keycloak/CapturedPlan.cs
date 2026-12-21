@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Security.Cryptography;
+using ForgeTrust.AppSurface.Core.Embedded;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 /// <summary>A read-only captured plan whose accepted operations own their private verified input copies.</summary>
@@ -80,7 +81,7 @@ public static partial class KeycloakSecurity
             Require(!Path.Exists(destination), "Capture destination must be absent.");
             var parent = Path.GetDirectoryName(destination)!;
             Directory.CreateDirectory(parent);
-            stage = Path.Combine(parent, ".capture-inputs-" + Guid.NewGuid().ToString("N"));
+            stage = PathUtils.PathUnder(parent, ".capture-inputs-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stage);
             using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(recipe.ResourceLimits.MaxOperationSeconds, 300)));
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token);
@@ -102,7 +103,7 @@ public static partial class KeycloakSecurity
                 else
                 {
                     var uri = VerifyAuthorizedUri(material.ExactHttpsUri, trustPolicy);
-                    path = Path.Combine(stage, material.Id);
+                    path = PathUtils.PathUnder(stage, material.Id);
                     // Explicit declared size is a ceiling for local capture and exact length for downloaded material.
                     await MaterialAcquisition.DownloadAsync(new(material.Id, material.Sha256, material.MaxBytes, [uri], material.Id, ExactLength: false), path, TimeSpan.FromSeconds(Math.Min(recipe.ResourceLimits.MaxOperationSeconds, 300)), stop.Token).ConfigureAwait(false);
                 }
@@ -117,7 +118,7 @@ public static partial class KeycloakSecurity
             Require(files.Count is > 0 and <= 256, "Material count exceeds profile.");
             events.SetCounts(materialCount: files.Count, materialBytes: total);
             // All verification runs on verified private copies, never on mutable workspace paths.
-            var verified = Path.Combine(stage, "verified");
+            var verified = PathUtils.PathUnder(stage, "verified");
             using var copied = await SnapshotStore.CaptureAsync(files, recipeDigest, policyDigest, verified, stop.Token).ConfigureAwait(false);
             var baseline = VerifyCapturedInputs(resolution?.Seed ?? recipe, trustPolicy, verified, stop.Token, resolution?.Update);
             if (resolution is not null)

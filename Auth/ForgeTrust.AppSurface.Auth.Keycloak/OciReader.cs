@@ -5,6 +5,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core.Embedded;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
@@ -78,7 +79,7 @@ internal sealed class OciReader
         if (!archive.Exists || archive.Length > limits.MaxArchiveBytes)
             throw new InvalidDataException("Archive exceeds the bounded profile.");
         SelectionState? selectedState = selection is null ? null : SelectionState.Create(selection, limits);
-        string scratch = Path.Combine(Path.GetTempPath(), "forge-oci-" + Guid.NewGuid().ToString("N"));
+        string scratch = PathUtils.PathUnder(Path.GetTempPath(), "forge-oci-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(scratch);
         try
         {
@@ -128,7 +129,7 @@ internal sealed class OciReader
                         throw new InvalidDataException("Invalid blob name.");
                     if (e.Length > limits.MaxCompressedBlobBytes || checked(compressed + e.Length) > limits.MaxArchiveBytes)
                         throw new InvalidDataException("Compressed blob budget exceeded.");
-                    string target = Path.Combine(scratch, hex);
+                    string target = PathUtils.PathUnder(scratch, hex);
                     Spool(e.DataStream!, target, e.Length, "sha256:" + hex, d);
                     blobs["sha256:" + hex] = new Blob(target, e.Length);
                     compressed += e.Length;

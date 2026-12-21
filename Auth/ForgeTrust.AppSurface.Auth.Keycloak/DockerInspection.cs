@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core.Embedded;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 /// <summary>Exact final image identity selected by the host for inspection.</summary>
@@ -104,11 +105,11 @@ internal static class DockerInspection
         // stores cannot supply this mapping and must use an explicit supported immutable identity.
         var version = await run(["version", "--format", "{{.Server.Version}}"], token).ConfigureAwait(false);
         KeycloakSecurity.Require(version.Output.Trim().StartsWith("29.", StringComparison.Ordinal), "Unsupported Docker server version.");
-        var scratch = Path.Combine(KeycloakSecurity.PrivateTemporaryRoot(), "appsurface-image-identity-" + Guid.NewGuid().ToString("N"));
+        var scratch = PathUtils.PathUnder(KeycloakSecurity.PrivateTemporaryRoot(), "appsurface-image-identity-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(scratch);
         try
         {
-            var archive = Path.Combine(scratch, "image.tar");
+            var archive = PathUtils.PathUnder(scratch, "image.tar");
             await SaveImageAsync(selected.EngineId, archive, token, command).ConfigureAwait(false);
             using var file = File.OpenRead(archive);
             KeycloakSecurity.Require(file.Length <= 1024L * 1024 * 1024, "Image archive exceeds profile.");

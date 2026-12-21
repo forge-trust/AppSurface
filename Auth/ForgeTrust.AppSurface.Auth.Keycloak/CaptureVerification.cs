@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.IO.Compression;
 using System.Text;
+using ForgeTrust.AppSurface.Core.Embedded;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
@@ -34,11 +35,11 @@ public static partial class KeycloakSecurity
             Require(actual.TryGetValue(baseline.ArchivePath.TrimStart('/'), out var jar) && jar.Type == "file" && jar.Sha256 == "sha256:" + baseline.ArchiveSha256, "Template source archive differs.");
             var declared = recipe.MaterialReferences.Single(x => x.Id == baseline.MaterialId);
             Require(declared.Sha256 == baseline.Sha256, "Template baseline material differs.");
-            var selected = Path.Combine(PrivateTemporaryRoot(), "appsurface-template-" + Guid.NewGuid().ToString("N"));
+            var selected = PathUtils.PathUnder(PrivateTemporaryRoot(), "appsurface-template-" + Guid.NewGuid().ToString("N"));
             try
             {
                 new OciReader(OciReader.SourceCaptureLimits).Read(Material(directory, source.ArchiveMaterialId!), new(null, source.PlatformManifest, source.Platform, source.ConfigDigest!, source.DiffIds), new OciReadSelection(new HashSet<string>([baseline.ArchivePath.TrimStart('/')], StringComparer.Ordinal), selected), token);
-                var sourceJar = Path.Combine(selected, baseline.ArchivePath.TrimStart('/'));
+                var sourceJar = PathUtils.PathUnder(selected, baseline.ArchivePath.TrimStart('/'));
                 ArchiveTransformer.ValidateReadOnlyInput(sourceJar, token);
                 using var zip = ZipFile.OpenRead(sourceJar);
                 Require(zip.Entries.Count <= 65536, "Template archive count exceeds profile.");
