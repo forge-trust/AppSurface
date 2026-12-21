@@ -78,8 +78,7 @@ markers or substitute newly discovered IDs to get past a rejection.
 
 ## Local proof
 
-The [driver](../../../tests/keycloak-identity-feasibility/run-realm-adoption.py) exercises the internal
-reconciler directly on the [pinned stock image](../../../tests/keycloak-identity-feasibility/replay_environment.py).
+The [driver] exercises the internal reconciler directly on the [pinned stock image][pin].
 Use a macOS ARM64 host with Linux ARM64 Docker Desktop, the image already cached, Python 3, OpenSSL
 and the repository SDK. From the repository root, build once before running the desired controls.
 
@@ -90,8 +89,14 @@ APPSURFACE_FRESH_GOOGLE_ONLY=1 python3 -B tests/keycloak-identity-feasibility/ru
 python3 -B tests/keycloak-identity-feasibility/run-realm-adoption.py
 ```
 
-Each invocation creates fresh private inputs, a loopback TLS port and its own labeled volume. The driver accepts
-no existing volume, data or credential arguments. The [live test](../../ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmAdoptionLiveTests.cs)
+Each invocation creates fresh synthetic credentials, a loopback TLS port and its own labeled volume. The driver
+accepts no existing volume, data or credential arguments. It sends the bootstrap password only on first start
+and supplies the TLS key on every start through the verified container's standard input. The key stays on
+container tmpfs. Each test phase receives its credentials through a one-use Unix socket in the private run
+directory. The host retains only the public certificate and nonsecret fixture records if cleanup fails.
+Keycloak stores realm state in the disposable volume. Treat any retained volume as sensitive.
+
+The [live test](../../ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmAdoptionLiveTests.cs)
 primes a synthetic unmarked realm, reopens the volume and independently checks both mapper collisions and the
 broker collision. The full run first rejects a plan with the wrong broker client ID without writing. It then
 preflights the matching plan, adopts all three resources, verifies ordinary startup and checks a required seed
@@ -115,3 +120,6 @@ ownership record for inspection. Keep them private. Never use a blanket Docker c
 
 The packaged worker, supervisor lease, host authorization channel, supervised browser and hardened image still
 require [combined qualification under #888](https://github.com/forge-trust/AppSurface/issues/888).
+
+[driver]: https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/run-realm-adoption.py
+[pin]: https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/replay_environment.py

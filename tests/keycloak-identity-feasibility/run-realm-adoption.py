@@ -29,39 +29,51 @@ REPO = Path(__file__).resolve().parents[2]
 IMAGE = keycloak_fixture_image(tagged=False)
 OWNER_LABEL = 'appsurface.realm-adoption'
 DATA = '/opt/keycloak/data'
-SERVER = '/proof/server'
+TMPFS = 'rw,mode=0700,uid=1000,size=256m'
+# The shell reads three NUL-terminated fields. No generated value enters Docker's configuration.
+START = """umask 077
+IFS= read -r -d '' password
+IFS= read -r -d '' key
+IFS= read -r -d '' cert
+[[ -n "$key" && -n "$cert" ]]
+printf '%s' "$key" > /tmp/server.key
+printf '%s' "$cert" > /tmp/server.crt
+if [[ -n "$password" ]]; then
+    export KC_BOOTSTRAP_ADMIN_USERNAME=proof-admin
+    export KC_BOOTSTRAP_ADMIN_PASSWORD="$password"
+fi
+exec /opt/keycloak/bin/kc.sh "$@" </dev/null
+"""
 
 
 def prepare_inputs(root):
-    """Keep secrets behind a private host directory and expose only the server files to Docker."""
-    server = root / 'server'
-    server.mkdir(mode=0o700)
+    """Keep credentials and the private key in memory. Only the public TLS pin goes to the host directory."""
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
     inputs = dict(port=port, adminPassword=secrets.token_hex(32), clientSecret=secrets.token_hex(32),
                   brokerSecret=secrets.token_hex(32), userPassword=secrets.token_hex(32))
-    with (root / 'inputs.json').open('x') as output:
-        json.dump(inputs, output)
-    subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-                    '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-days', '1',
-                    '-keyout', str(server / 'server.key'), '-out', str(server / 'server.crt')],
-                   check=True, capture_output=True, timeout=15)
-    (server / 'bootstrap.conf').write_text('bootstrap-admin-username=proof-admin\n'
-                                         f"bootstrap-admin-password={inputs['adminPassword']}\n")
-    # The image's UID 1000 must read these files. The host root remains mode 0700.
-    for path in server.iterdir():
-        path.chmod(0o444)
-    server.chmod(0o555)
-    return server, port
+    # Supply our own configuration without default_keyfile so macOS LibreSSL emits the key on stdout.
+    key = subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                          '-config', '/dev/stdin', '-subj', '/CN=localhost', '-addext',
+                          'subjectAltName=DNS:localhost', '-days', '1', '-out', str(root / 'server.crt')],
+                         input=b'[req]\ndistinguished_name=req_dn\n[req_dn]\n',
+                         check=True, capture_output=True, timeout=15).stdout
+    if not key.startswith(b'-----BEGIN ') or b'PRIVATE KEY-----' not in key:
+        raise RuntimeError('OpenSSL did not supply the in-memory TLS key')
+    return inputs, key
 
 
 class DockerFixture:
     """Bind every operation to the local daemon and the exact resources created by this run."""
 
-    def __init__(self, server, port):
-        self.server = server
+    def __init__(self, root, port):
+        self.certificate = root / 'server.crt'
         self.port = port
+        self.command = ['-euc', START, 'realm-adoption', 'start-dev', '--http-enabled=false',
+                        f'--https-port={port}', f'--hostname=https://localhost:{port}',
+                        '--https-certificate-file=/tmp/server.crt', '--https-certificate-key-file=/tmp/server.key']
+        self.attachment = None
         self.owner = uuid.uuid4().hex
         self.volume = 'appsurface-realm-adoption-' + self.owner
         self.name = self.volume
@@ -70,7 +82,7 @@ class DockerFixture:
         self.container_attempted = False
         self.container = None
         self.stop_deadline = None
-        self.marker = server.parent / 'active.json'
+        self.marker = root / 'active.json'
         self.marker_bytes = None
         self.prefix = ['docker', '--host', docker_endpoint()]
         self.env = {key: value for key, value in os.environ.items() if not key.upper().startswith('DOCKER_')}
@@ -139,16 +151,16 @@ class DockerFixture:
         mounts = item.get('Mounts') or []
         volume = [m for m in mounts if m.get('Type') == 'volume' and m.get('Name') == self.volume
                   and m.get('Destination') == DATA and m.get('Source') == self.volume_identity[2] and m.get('RW') is True]
-        source = str(self.server)
-        bind = [m for m in mounts if m.get('Type') == 'bind' and m.get('Source') in (source, '/host_mnt' + source)
-                and m.get('Destination') == SERVER and m.get('RW') is False]
         if (item.get('Id') != self.container or item.get('Name') != '/' + self.name
                 or item.get('Image') != self.image_id or config.get('Image') != IMAGE
                 or (config.get('Labels') or {}).get(OWNER_LABEL) != self.owner
                 or host.get('Privileged') is not False or host.get('RestartPolicy', {}).get('Name') != 'no'
                 or 'ALL' not in (host.get('CapDrop') or [])
                 or host.get('PortBindings') != {f'{self.port}/tcp': [{'HostIp': '127.0.0.1', 'HostPort': str(self.port)}]}
-                or len(mounts) != 2 or len(volume) != 1 or len(bind) != 1):
+                or config.get('User') != '1000' or config.get('OpenStdin') is not True or config.get('Tty') is not False
+                or config.get('Entrypoint') != ['/bin/bash'] or config.get('Cmd') != self.command
+                or host.get('Tmpfs') != {'/tmp': TMPFS} or host.get('LogConfig', {}).get('Type') != 'none'
+                or len(mounts) != 1 or len(volume) != 1):
             raise RuntimeError('container ownership or profile changed')
         return item['State']
 
@@ -170,14 +182,10 @@ class DockerFixture:
         result = self.cli('create', '--pull=never', '--platform=linux/arm64', '--name', self.name,
                           '--label', f'{OWNER_LABEL}={self.owner}', '--restart=no', '--cap-drop=ALL',
                           '--security-opt=no-new-privileges', '--publish', f'127.0.0.1:{self.port}:{self.port}/tcp',
-                          '--tmpfs', '/tmp:rw,mode=1777,size=256m', '--env', 'JAVA_OPTS_KC_HEAP=-Xms128m -Xmx512m',
+                          '--interactive', '--log-driver=none', '--tmpfs', f'/tmp:{TMPFS}',
+                          '--env', 'JAVA_OPTS_KC_HEAP=-Xms128m -Xmx512m',
                           '--mount', f'type=volume,source={self.volume},target={DATA}',
-                          '--mount', f'type=bind,source={self.server},target={SERVER},readonly',
-                          '--entrypoint', '/opt/keycloak/bin/kc.sh', IMAGE,
-                          f'--config-file={SERVER}/bootstrap.conf', 'start-dev', '--http-enabled=false',
-                          f'--https-port={self.port}', f'--hostname=https://localhost:{self.port}',
-                          f'--https-certificate-file={SERVER}/server.crt',
-                          f'--https-certificate-key-file={SERVER}/server.key')
+                          '--entrypoint', '/bin/bash', IMAGE, *self.command)
         identifier = result.stdout.strip()
         if not is_full_container_id(identifier):
             raise RuntimeError('container creation outcome is unconfirmed')
@@ -185,28 +193,39 @@ class DockerFixture:
         self.save()
         self.inspect_container()
 
-    def start(self):
+    def start(self, key, bootstrap=''):
+        """Attach only to the verified container. Restarts reuse the existing administrator."""
+        self.require_marker()
         if not is_stopped_container_state(self.inspect_container()):
             raise RuntimeError('container is not definitely stopped before start')
         self.stop_deadline = None
-        self.cli('start', self.container)
-        if self.inspect_container().get('Running') is not True:
-            raise RuntimeError('container did not start')
+        self.attachment = subprocess.Popen([*self.prefix, 'start', '--attach', '--interactive', self.container],
+                                           env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+        with self.attachment.stdin as pipe:
+            pipe.write(b'\0'.join((bootstrap.encode(), key, self.certificate.read_bytes(), b'')))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_verify_locations(cafile=str(self.server / 'server.crt'))
+        context.load_verify_locations(cafile=str(self.certificate))
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
+            if self.attachment.poll() is not None:
+                raise RuntimeError('container attachment exited during startup')
             connection = http.client.HTTPSConnection('localhost', self.port, context=context, timeout=3)
             try:
                 connection.request('GET', '/realms/master/.well-known/openid-configuration')
                 with connection.getresponse() as response:
-                    if response.status == 200:
-                        self.require_volume()
-                        return
+                    ready = response.status == 200
+            except ssl.SSLCertVerificationError:
+                raise RuntimeError('Keycloak TLS certificate verification failed') from None
             except (OSError, http.client.HTTPException):
-                pass
+                # The listener may refuse or close connections while Keycloak initializes.
+                ready = False
             finally:
                 connection.close()
+            if ready:
+                if self.inspect_container().get('Running') is not True:
+                    raise RuntimeError('container did not start')
+                return
             time.sleep(0.5)
         raise TimeoutError('Keycloak did not become ready over pinned loopback TLS')
 
@@ -221,6 +240,9 @@ class DockerFixture:
             raise RuntimeError('container state is uncertain; retaining resources')
         if not is_stopped_container_state(self.inspect_container(deadline)):
             raise RuntimeError('container stop is unconfirmed; retaining resources')
+        if self.attachment is not None:
+            self.attachment.wait(timeout=stop_time_remaining(deadline, maximum=8))
+            self.attachment = None
         census = self.cli('top', self.container, deadline=deadline, expected=1)
         if not is_stopped_process_census(census):
             raise RuntimeError('stopped process census is unconfirmed; retaining resources')
@@ -251,17 +273,53 @@ class DockerFixture:
         self.volume_attempted = False
 
 
-def run_phase(root, phase):
+def send_inputs(listener, process, deadline, inputs):
+    """Admit a single reader and stop listening before sending any credentials."""
+    listener.settimeout(0.5)
+    while process.poll() is None and time.monotonic() < deadline:
+        try:
+            connection, _ = listener.accept()
+        except socket.timeout:
+            # Discovery may still be in progress. Check for an early testhost exit before retrying.
+            continue
+        with connection:
+            listener.close()
+            connection.settimeout(5)
+            connection.sendall(json.dumps(inputs).encode())
+        return
+    raise RuntimeError('testhost did not request its private inputs')
+
+
+def run_test(root, inputs, env):
+    """Serve one phase over a private Unix socket. VSTest does not forward the driver's stdin."""
+    command = ['dotnet', 'test', 'Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests', '--no-build',
+               '--filter', 'FullyQualifiedName~RealmAdoptionLiveTests']
+    deadline = time.monotonic() + 300
+    endpoint = root / 'in.sock'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        # The kernel limits socket addresses in bytes. Avoid including a long checkout prefix.
+        listener.bind(os.path.relpath(endpoint))
+        listener.listen(1)
+        with subprocess.Popen(command, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+            try:
+                send_inputs(listener, process, deadline, inputs)
+                endpoint.unlink()
+                return process.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+def run_phase(root, phase, inputs):
     marker = root / (phase + '.passed')
     if marker.exists():
         raise RuntimeError(f'{phase} marker already exists')
     env = dict(os.environ, APPSURFACE_ADOPTION_ROOT=str(root), APPSURFACE_ADOPTION_PHASE=phase,
                DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1',
                DOTNET_GENERATE_ASPNET_CERTIFICATE='false')
-    result = subprocess.run(['dotnet', 'test', 'Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests', '--no-build',
-                             '--filter', 'FullyQualifiedName~RealmAdoptionLiveTests'], cwd=REPO, env=env,
-                            capture_output=True, text=True, timeout=300)
-    # Test output may contain credentials or tokens on failure. Keep it out of the console.
+    exit_code = run_test(root, inputs, env)
+    # Only the allowlisted readback shape and completion marker cross the diagnostic boundary.
     if phase == 'fresh-google' and (root / 'google-shape.txt').is_file():
         fields = (root / 'google-shape.txt').read_text().splitlines()
         shape = r'(?:absent|null|canonical|override)(?:,(?:absent|null|canonical|override)){4}'
@@ -270,11 +328,8 @@ def run_phase(root, phase):
                 and all(re.fullmatch(shape, field) for field in fields[2:])):
             code, stage, listed, direct = fields
             print(f'ordinary Google {code} at {stage}. list={listed} direct={direct}', flush=True)
-    if result.returncode or not marker.is_file() or marker.is_symlink() or marker.read_text() != 'passed':
-        locations = re.findall(r'\bRealmAdoption(?:LiveTests|Login)\.cs:line [0-9]+', result.stdout + result.stderr)
-        locations.extend(re.findall(r'Adoption failure [A-Za-z]+ at [a-z-]+ after [0-9]+ writes', result.stdout))
-        raise RuntimeError(f'{phase} failed or did not publish its marker (exit {result.returncode}); '
-                           f'locations {locations[:5]}; output suppressed')
+    if exit_code or not marker.is_file() or marker.is_symlink() or marker.read_text() != 'passed':
+        raise RuntimeError(f'{phase} failed or did not publish its marker (exit {exit_code}); output suppressed')
     print(f'{phase} passed', flush=True)
 
 
@@ -287,35 +342,32 @@ def main():
     root = Path(tempfile.mkdtemp(prefix='realm-adoption-', dir=results)).resolve()
     removable = True
     try:
-        server, port = prepare_inputs(root)
-        fixture = DockerFixture(server, port)
+        inputs, key = prepare_inputs(root)
+        fixture = DockerFixture(root, inputs['port'])
         removable = False
         try:
             fixture.create()
-            fixture.start()
+            fixture.start(key, inputs['adminPassword'])
             if os.environ.get('APPSURFACE_FRESH_GOOGLE_ONLY') == '1':
-                run_phase(root, 'fresh-google')
+                run_phase(root, 'fresh-google', inputs)
                 return
-            run_phase(root, 'prime')
+            run_phase(root, 'prime', inputs)
             fixture.stop()
-            fixture.start()
-            run_phase(root, 'collisions')
+            fixture.start(key)
+            run_phase(root, 'collisions', inputs)
             if os.environ.get('APPSURFACE_COLLISION_ONLY') != '1':
-                run_phase(root, 'adopt')
+                run_phase(root, 'adopt', inputs)
                 fixture.stop()
-                fixture.start()
-                run_phase(root, 'restart')
+                fixture.start(key)
+                run_phase(root, 'restart', inputs)
         finally:
             fixture.cleanup()
             removable = True
     finally:
         if removable:
-            server = root / 'server'
-            if server.is_dir():
-                server.chmod(0o700)
             shutil.rmtree(root)
         else:
-            print(f'Resources and private inputs retained for inspection at {root}', file=sys.stderr)
+            print(f'Resources and ownership record retained for inspection at {root}', file=sys.stderr)
 
 
 if __name__ == '__main__':

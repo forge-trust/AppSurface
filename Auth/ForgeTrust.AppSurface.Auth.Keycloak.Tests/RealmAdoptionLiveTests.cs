@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Testing;
 using static ForgeTrust.AppSurface.Auth.Keycloak.Tests.RealmAdoptionFixture;
@@ -25,9 +26,9 @@ public sealed class RealmAdoptionLiveTests
     {
         var root = Environment.GetEnvironmentVariable("APPSURFACE_ADOPTION_ROOT")!;
         var phase = Environment.GetEnvironmentVariable("APPSURFACE_ADOPTION_PHASE");
-        var inputs = JsonNode.Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(root, "inputs.json")))!;
+        var inputs = await ReceiveInputsAsync(root);
         var origin = new Uri($"https://localhost:{inputs["port"]!.GetValue<int>()}/");
-        var certificate = TestPathUtils.PathUnder(root, "server", "server.crt");
+        var certificate = TestPathUtils.PathUnder(root, "server.crt");
         var credentials = Bind(inputs["adminPassword"]!.GetValue<string>(), inputs["clientSecret"]!.GetValue<string>(),
             inputs["brokerSecret"]!.GetValue<string>());
         var desired = Desired(origin);
@@ -70,6 +71,18 @@ public sealed class RealmAdoptionLiveTests
             }
         }
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(root, phase + ".passed"), "passed");
+    }
+
+    /// <summary>Receives credentials only from the driver's single-use private socket.</summary>
+    private static async Task<JsonObject> ReceiveInputsAsync(string root)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        var path = TestPathUtils.PathUnder(root, "in.sock");
+        var endpoint = new UnixDomainSocketEndPoint(Path.GetRelativePath(Environment.CurrentDirectory, path));
+        await socket.ConnectAsync(endpoint, deadline.Token);
+        await using var stream = new NetworkStream(socket);
+        return (await JsonNode.ParseAsync(stream, cancellationToken: deadline.Token))!.AsObject();
     }
 
     // Control for #956. A new realm has neither managed nor legacy resources and receives no adoption plan.
