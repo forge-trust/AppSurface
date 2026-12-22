@@ -6,6 +6,7 @@ using ForgeTrust.AppSurface.Evidence.Coverage;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageStoragePresentationTests
 {
     [Fact]

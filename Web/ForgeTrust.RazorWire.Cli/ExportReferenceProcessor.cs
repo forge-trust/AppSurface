@@ -1300,7 +1300,7 @@ internal sealed partial class ExportReferenceProcessor
             ExportReferenceKind.TurboFrameSrc => ExportReferenceRole.LiveRoute,
             ExportReferenceKind.ScriptSrc => ExportReferenceRole.StaticAsset,
             ExportReferenceKind.LinkHref => ExportReferenceRole.StaticAsset,
-            ExportReferenceKind.ImgSrc => ExportReferenceRole.StaticAsset,
+            ExportReferenceKind.MetaImage or ExportReferenceKind.ImgSrc => ExportReferenceRole.StaticAsset,
             ExportReferenceKind.ImgSrcSet => ExportReferenceRole.StaticAsset,
             ExportReferenceKind.CssUrl => ExportReferenceRole.StaticAsset,
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unhandled export reference kind.")

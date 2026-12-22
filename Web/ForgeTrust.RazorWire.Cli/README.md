@@ -4,6 +4,9 @@ The **RazorWire CLI** is a command-line tool for managing RazorWire projects. It
 
 The CLI uses AppSurface's command-first console mode. That means help and validation output are intentionally quiet, without Generic Host lifecycle banners, while real export runs still emit useful progress logs.
 
+Use [`appsurface export`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#social-card-images) for social cards.
+Legacy `razorwire export` ignores ordinary social image metadata and rejects a `data-appsurface-card-source` declaration.
+
 ## Start here: export the package-only starter
 
 For the smallest install-shaped proof, use the [RazorWire brochure starter](https://github.com/forge-trust/AppSurface/tree/main/examples/razorwire-brochure-starter). It restores `ForgeTrust.RazorWire` from an explicitly selected package source and uses a local proof-only `ForgeTrust.RazorWire.Cli` tool package to export its six-page field-notes site in CDN mode. The sample has no Tailwind or RazorWire source-project references, and its contact form deliberately has no delivery endpoint.
@@ -158,6 +161,8 @@ extras:
   - source: CNAME
     publishPath: /CNAME
 ```
+
+Use plain scalar keys and spell out each entry. YAML anchors and aliases fail validation with `RWEXPORT007`. The exporter loads the document before checking the schema, so keep [YamlDotNet 18.1.2 or later](https://github.com/YamlDotNet/YamlDotNet/releases/tag/v18.1.2) when overriding dependencies to prevent recursive keys from crashing the export.
 
 `source` resolves relative to the manifest directory and must stay under that directory without symlink or reparse traversal. `publishPath` is a publish-root file path, not a route: it must start with `/`, must not contain traversal, encoded slashes, query strings, fragments, protocols, control characters, or invalid filesystem segments, and is matched case-insensitively against exporter-owned paths.
 

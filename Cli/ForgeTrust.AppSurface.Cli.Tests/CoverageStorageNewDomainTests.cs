@@ -12,6 +12,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Verifies preview/apply separation and preservation when schema-v1 continuity cannot be proved.</summary>
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageStorageCommandNewDomainTests
 {
     /// <summary>Refuses an entrant between the attributes probe and retained-directory reopen without adopting its bytes.</summary>

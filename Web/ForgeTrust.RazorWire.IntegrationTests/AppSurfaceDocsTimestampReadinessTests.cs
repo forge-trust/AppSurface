@@ -3,6 +3,7 @@ using System.Text.Json;
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
 [Collection(AppSurfaceDocsIntegrationCollection.Name)]
+[Trait("TestHost", "docs")]
 public sealed class AppSurfaceDocsTimestampReadinessTests(AppSurfaceDocsPlaywrightFixture fixture)
 {
     [Theory]

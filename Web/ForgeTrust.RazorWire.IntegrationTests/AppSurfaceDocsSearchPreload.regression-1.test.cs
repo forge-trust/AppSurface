@@ -8,6 +8,7 @@ namespace ForgeTrust.RazorWire.IntegrationTests;
 // Report: .gstack/qa-reports/qa-report-localhost-5000-2026-04-18.md
 
 [Collection(AppSurfaceDocsIntegrationCollection.Name)]
+[Trait("TestHost", "docs")]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsSearchPreloadRegression1Tests
 {

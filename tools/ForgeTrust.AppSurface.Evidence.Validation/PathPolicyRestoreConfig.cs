@@ -15,9 +15,9 @@ internal static class PathPolicyRestoreConfig
     /// <returns>The settings shared by source-built and verified fixture restores.</returns>
     internal static string[] CreateFixtureArguments(string configPath, string packagesPath, string lockPath) =>
     [
-        "-p:RestoreConfigFile=" + configPath,
-        "-p:RestorePackagesPath=" + packagesPath,
-        "-p:NuGetLockFilePath=" + lockPath,
+        "-p:RestoreConfigFile=" + PathPolicyMsBuild.EscapePath(configPath),
+        "-p:RestorePackagesPath=" + PathPolicyMsBuild.EscapePath(packagesPath),
+        "-p:NuGetLockFilePath=" + PathPolicyMsBuild.EscapePath(lockPath),
         "-p:RestoreLockedMode=false",
     ];
 

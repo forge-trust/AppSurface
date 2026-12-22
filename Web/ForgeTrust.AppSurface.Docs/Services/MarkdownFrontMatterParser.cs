@@ -66,7 +66,7 @@ internal static class MarkdownFrontMatterParser
             return (markdown, new MarkdownMetadataParseResult(null, []));
         }
 
-        if (!TrySplitFrontMatter(markdown, out var frontMatter, out var body))
+        if (!TrySplitFrontMatter(markdown, out var frontMatter, out var body, out var sourceLineOffset))
         {
             return (markdown, new MarkdownMetadataParseResult(null, []));
         }
@@ -74,7 +74,13 @@ internal static class MarkdownFrontMatterParser
         var downloadEligibility = GetMarkdownDownloadEligibilityFromParsedFrontMatter(frontMatter);
         try
         {
-            return (body, ParseMetadataYamlWithDiagnostics(frontMatter) with { DownloadEligibility = downloadEligibility });
+            return (
+                body,
+                ParseMetadataYamlWithDiagnostics(frontMatter) with
+                {
+                    DownloadEligibility = downloadEligibility,
+                    MarkdownBodySourceLineOffset = sourceLineOffset
+                });
         }
         catch (YamlException ex)
         {
@@ -236,10 +242,15 @@ internal static class MarkdownFrontMatterParser
         return MarkdownDownloadEligibility.Eligible;
     }
 
-    private static bool TrySplitFrontMatter(string markdown, out string frontMatter, out string body)
+    private static bool TrySplitFrontMatter(
+        string markdown,
+        out string frontMatter,
+        out string body,
+        out int sourceLineOffset)
     {
         frontMatter = string.Empty;
         body = markdown;
+        sourceLineOffset = 0;
 
         if (!markdown.StartsWith("---", StringComparison.Ordinal))
         {
@@ -264,7 +275,9 @@ internal static class MarkdownFrontMatterParser
         }
 
         frontMatter = normalized[4..markerIndex];
-        body = normalized[(markerIndex + 5)..];
+        var bodyStartIndex = markerIndex + 5;
+        body = normalized[bodyStartIndex..];
+        sourceLineOffset = normalized[..bodyStartIndex].Count(character => character == '\n');
         return true;
     }
 

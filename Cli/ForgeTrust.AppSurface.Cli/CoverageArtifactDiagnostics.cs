@@ -220,6 +220,13 @@ internal static class CoverageArtifactStoreFailure
             ? CoverageArtifactStoreFailureKind.VolumeIdentityMismatch : CoverageArtifactStoreFailureKind.IdentityMismatch;
     }
 
+    /// <summary>Reports whether two well-formed schema-v1 identities name the same device or volume.</summary>
+    /// <param name="persisted">The recorded identity.</param>
+    /// <param name="observed">The identity read from the filesystem.</param>
+    /// <returns>False when either identity is malformed.</returns>
+    internal static bool IsSameVolume(string persisted, string observed)
+        => TryReadIdentity(persisted, out var oldVolume) && TryReadIdentity(observed, out var newVolume) && oldVolume == newVolume;
+
     /// <summary>Parses nonempty unsigned tuple fields in the complete schema-v1 record format; malformed fields fail closed without slicing outside their bounds.</summary>
     private static bool TryReadIdentity(string value, out ulong volume)
     {

@@ -4,7 +4,7 @@ permissions:
   contents: read
 
 env:
-  COVERAGE_SDK_VERSION: 10.0.402
+  COVERAGE_SDK_VERSION: 10.0.405
   COVERAGE_CLI_CANDIDATE_FEED_NAME: coverage-candidate-feed
   COVERAGE_COLLECTION_DIRECTORY_NAME: solution-coverage-collection
   COVERAGE_SOURCE_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -60,6 +60,12 @@ jobs:
       - name: Select exact coverage SDK
         shell: pwsh
         run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
+      # Compiler capture builds the Keycloak tests' AppHost reference, whose Aspire targets fail with ASPIRE009
+      # unless a DCP and dashboard layout is installed. Run 50678944275 failed there when the bundle was left to
+      # the targets' automatic setup.
+      - name: Prepare pinned Aspire CLI bundle
+        shell: bash
+        run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
       - name: Restore and build validator
         shell: pwsh
         run: ./.github/scripts/build-locked-validator.ps1
@@ -86,7 +92,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
       - name: Run source provider proof
         run: dotnet run --project examples/config-key-contract --configuration Release
       - name: Run framework-neutral conformance package tests
@@ -502,7 +508,12 @@ jobs:
               captureBinding = $proof.captureBinding
             } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $env:COVERAGE_DOGFOOD_OUTPUT 'darwin-rss.json') -Encoding utf8NoBOM
           } else {
-            dotnet @command
+            if ($keycloakLane -and $env:COVERAGE_NATIVE_PLATFORM -eq 'Linux') {
+              # VSTest requires owner-only session directories, including those created by child processes.
+              bash -c 'umask 077 && exec dotnet "$@"' coverage @command
+            } else {
+              dotnet @command
+            }
             if ($LASTEXITCODE -ne 0) { throw "Native coverage capture failed" }
           }
 
@@ -589,7 +600,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
           cache: true
           cache-dependency-path: |
             Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/packages.lock.json
@@ -842,7 +853,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
           cache: true
           cache-dependency-path: |
             Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/packages.lock.json
@@ -910,10 +921,9 @@ jobs:
       needs.observation-worker-qualification.result == 'skipped')) }}
     # Microsoft.Playwright 1.60.0 supports this image; ubuntu-latest may advance beyond its host table.
     runs-on: ubuntu-24.04
-    # Full collection takes 53 to 60 minutes, and 60-minute limits cancelled healthy runs. The validator stops
-    # the coverage command after 75 minutes, which leaves 10 for setup and for uploading failure diagnostics.
-    # Keep this limit above SolutionCoverageProducer.CollectionCommandTimeout.
-    timeout-minutes: 85
+    # Run 50683991798 spent over 10 minutes in setup and reached the Observation merge after 70 minutes.
+    # Allow 15 minutes beyond SolutionCoverageProducer.CollectionCommandTimeout for setup, Linux capture and uploads.
+    timeout-minutes: 105
     permissions:
       contents: read
       actions: read
@@ -1495,7 +1505,7 @@ jobs:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
           dotnet-version: |
-            10.0.402
+            10.0.405
           cache: true
           cache-dependency-path: |
             **/packages.lock.json
@@ -1537,8 +1547,14 @@ jobs:
             --environment Production \
             --startup-timeout-seconds 30
 
+      - name: Setup Node.js for LikeC4 diagrams
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
       - name: Export AppSurface Docs static site with CDN validation
         env:
+          AppSurfaceDocs__Source__RepositoryRoot: ${{ github.workspace }}
           AppSurfaceDocs__Contributor__DefaultBranch: ${{ github.head_ref || github.ref_name }}
           AppSurfaceDocs__Contributor__SourceRef: ${{ github.sha }}
           AppSurfaceDocs__Contributor__SourceUrlTemplate: https://github.com/${{ github.repository }}/blob/{branch}/{path}
@@ -1554,17 +1570,7 @@ jobs:
           AppSurfaceDocs__Identity__Favicon__SvgPath: /branding/appsurface-site-icon.svg
           AppSurfaceDocs__Harvest__JavaScript__IncludeGlobs__0: Web/ForgeTrust.RazorWire/assets/contracts/razorwire-public-contracts.js
         run: |
-          printf '%s\n' '/' '/docs' > "$RUNNER_TEMP/appsurface-docs-seeds.txt"
-          # CI docs export can spend just over 10s in cold host startup while generating the first harvest snapshot.
-          dotnet run --project Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj -c Release --no-build --no-restore -- \
-            docs export \
-            --repo . \
-            --mode cdn \
-            --seeds "$RUNNER_TEMP/appsurface-docs-seeds.txt" \
-            --output "$RUNNER_TEMP/appsurface-docs-pages" \
-            --public-origin https://forge-trust.com \
-            --startup-timeout-seconds 30 \
-            --strict
+          bash scripts/export-appsurface-docs.sh "$RUNNER_TEMP/appsurface-docs-pages"
 
       - name: Hydrate release-pinned docs archives
         if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}

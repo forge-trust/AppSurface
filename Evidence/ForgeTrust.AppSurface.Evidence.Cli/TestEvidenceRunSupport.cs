@@ -21,7 +21,8 @@ internal sealed record TestReceiptRow(string Project, int Discovered, int Execut
 /// </summary>
 /// <remarks>
 /// Nothing here prints a test name: the table is read back from the receipt, and the per-project lines come from
-/// reasons, phases and commands. Filter text is public plan data and may appear in <c>explain</c> and rerun hints.
+/// reasons, phases and commands. Filter text and group IDs are public plan data and may appear in <c>explain</c> and
+/// rerun hints.
 /// </remarks>
 internal static class TestEvidenceRunSupport
 {
@@ -119,7 +120,7 @@ internal static class TestEvidenceRunSupport
             {
                 lines.Add(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"  {project.Path} | filter: {project.Filter ?? "(none, every test)"} | minimumTests: {project.MinimumTests ?? 1}"));
+                    $"  {project.Path} | {FormatSelection(project)} | minimumTests: {project.MinimumTests ?? 1}"));
             }
         }
 
@@ -131,9 +132,17 @@ internal static class TestEvidenceRunSupport
         return lines;
     }
 
+    // A group is shown with the filter it runs as, so the line can be compared with a hand-run dotnet test.
+    private static string FormatSelection(EvidenceTestProject project) => project.Group is { } group
+        ? $"group: {group} (filter: {EvidenceTestProducerContract.GetGroupFilter(group)})"
+        : $"filter: {project.Filter ?? "(none, every test)"}";
+
     /// <summary>Describes the plan's <c>test</c> producers for <c>evidence-summary.json</c>.</summary>
     /// <param name="plan">The resolved plan.</param>
-    /// <returns>One object per <c>test</c> producer with its projects, filters and minimums.</returns>
+    /// <returns>
+    /// One object per <c>test</c> producer with its projects and their filters, groups and minimums. For a group
+    /// entry <c>filter</c> is the filter the group runs as and <c>group</c> is its ID; otherwise <c>group</c> is null.
+    /// </returns>
     public static object[] DescribePlan(EvidencePlan plan) =>
     [
         .. plan.Profile.Producers.Where(IsTestProducer).Select(static producer => new
@@ -143,7 +152,8 @@ internal static class TestEvidenceRunSupport
             projects = producer.Test!.Projects.Select(static project => new
             {
                 path = project.Path,
-                filter = project.Filter,
+                filter = EvidenceTestProducerContract.GetEffectiveFilter(project),
+                group = project.Group,
                 minimumTests = project.MinimumTests ?? 1,
             }).ToArray(),
         }),

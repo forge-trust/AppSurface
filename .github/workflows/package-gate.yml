@@ -18,7 +18,8 @@ concurrency:
 
 jobs:
   package-gate:
-    runs-on: ubuntu-latest
+    # The packed consumer browser proof requires an image supported by pinned Playwright.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -35,7 +36,7 @@ jobs:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
           dotnet-version: |
-            10.0.402
+            10.0.405
 
       - name: Build repository validation tool
         shell: pwsh
@@ -116,6 +117,7 @@ jobs:
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/coverage-cli-consumer-proof/consumer/TestResults/**
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/coverage-cli-consumer-proof/logs/**
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof.md
+            ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof.likec4.*
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/NuGet.config
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/Docs.ConsumerProof.csproj
             ${{ runner.temp }}/package-evidence-*/package-checks/artifacts/docs-package-consumer-proof/consumer/packages.lock.json

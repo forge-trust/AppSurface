@@ -53,3 +53,31 @@ CDN mode is the default export mode, so no `--mode cdn` flag is needed. Replace 
 The contact page is intentionally a browser-only demo. It shows visible required fields and a GET-only confirmation preview, and both the contact page and confirmation say, “No message was sent.” Actual contact delivery remains owned by the host application, which should supply request validation, spam protection, email delivery, a protected workflow, storage, notification policy, and a success page. The starter intentionally selects no provider for any of those responsibilities.
 
 The canonical preview link is `/thank-you`; `/thank-you.html` is the equivalent static-friendly alias. To make the form deliver a real message, adapt the host-owned workflow rather than treating this brochure as the delivery boundary.
+
+## Export a social card
+
+Set `NORTHSTAR_SOCIAL_CARD=1` only for an export run to opt into the
+[AppSurface exporter](../../Cli/ForgeTrust.AppSurface.Cli/README.md#social-card-images).
+The exporter creates `/og.png`. The running starter does not serve it.
+The starter writes the metadata directly so it can stay on its pinned package version.
+In a project using the current [Web package](../../Web/ForgeTrust.AppSurface.Web/README.md#social-card-tag-helper),
+the tag helper can write the same metadata.
+
+```bash
+NORTHSTAR_SOCIAL_CARD=1 appsurface export \
+  --project ./examples/razorwire-brochure-starter/NorthstarBrochureStarter.csproj \
+  --public-origin https://example.org --output dist
+```
+
+Preview `/social-card.html` at 1200 × 630 in the running app. The export writes `/og.png`
+and leaves out the unlinked HTML. The sample uses system fonts to match the brochure.
+Ship a web font if you need the same typography on different machines or want to reuse cached cards.
+
+To check both export modes, run this command from the repository root with a supported browser installed.
+
+```bash
+bash examples/razorwire-brochure-starter.tests/verify-social-card.sh
+```
+
+The check publishes the sample once to a temporary directory, exports that DLL in CDN and hybrid
+modes, and compares the two PNGs.
