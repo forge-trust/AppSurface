@@ -311,6 +311,37 @@ public class ProcessUtilsTests
     }
 
     [Fact]
+    public async Task ExecuteProcessAsync_PreservesBatchFileArgumentsWithSpaces_OnWindows()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var script = new FileInfo(Path.GetTempFileName());
+        try
+        {
+            script.MoveTo(Path.ChangeExtension(script.FullName, ".cmd"));
+            await File.WriteAllTextAsync(script.FullName, "@echo off\r\necho %~1\r\necho %~2\r\n");
+
+            var result = await ProcessUtils.ExecuteProcessAsync(
+                script.FullName,
+                ["first argument", "second argument"],
+                script.DirectoryName!,
+                new ListLogger(),
+                CancellationToken.None);
+
+            Assert.Equal(0, result.ExitCode);
+            Assert.Equal("first argument\r\nsecond argument\r\n", result.Stdout);
+            Assert.Empty(result.Stderr);
+        }
+        finally
+        {
+            script.Delete();
+        }
+    }
+
+    [Fact]
     public async Task ExecuteProcessAsync_UsesConfiguredWorkingDirectory()
     {
         var logger = new ListLogger();

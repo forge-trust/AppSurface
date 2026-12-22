@@ -168,7 +168,8 @@ public sealed class NorthstarBrochureStarterContractTests
         Assert.Contains("<PackageReference Include=\"ForgeTrust.RazorWire\" Version=\"$(RazorWirePackageVersion)\" />", project, StringComparison.Ordinal);
         Assert.DoesNotContain("<ProjectReference", project, StringComparison.Ordinal);
         Assert.DoesNotContain("Tailwind", project, StringComparison.OrdinalIgnoreCase);
-        Assert.Single(Regex.Matches(project, "<PackageReference\\b", RegexOptions.IgnoreCase));
+        Assert.Contains("<PackageReference Include=\"CliWrap\" Version=\"3.12.0\" />", project, StringComparison.Ordinal);
+        Assert.Equal(2, Regex.Matches(project, "<PackageReference\\b", RegexOptions.IgnoreCase).Count);
 
         var module = File.ReadAllText(RepositoryFileLocator.Find(
             "examples",

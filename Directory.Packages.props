@@ -8,8 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="BouncyCastle.Cryptography" Version="2.7.0" />
-    <!-- Repository coverage history file app: read Python-compatible BZIP2/LZMA ZIP entries. -->
-    <PackageVersion Include="SharpCompress" Version="[0.50.11]" />
+    <!-- Coverage history ZIP reader: https://github.com/adamhathcock/sharpcompress/security/advisories/GHSA-5rmx-wmjg-v3rg -->
+    <PackageVersion Include="SharpCompress" Version="[0.50.12]" />
     <PackageVersion Include="ZstdSharp.Port" Version="0.8.8" />
     <PackageVersion Include="Aspire.Hosting" Version="13.6.5" />
     <PackageVersion Include="Aspire.Hosting.AppHost" Version="13.6.5" />
@@ -18,12 +18,13 @@
     <!-- Acornima 1.6.2 is an intentional SemVer-stable NuGet pin for AppSurface Docs JavaScript API harvesting. -->
     <PackageVersion Include="Acornima" Version="1.6.2" />
     <!-- Stable Docs parser and sanitizer graph: exact pins enforced by StableDocsDependencyContract (ASPKG139). -->
-    <PackageVersion Include="AngleSharp" Version="[1.7.1]" />
-    <PackageVersion Include="AngleSharp.Css" Version="[1.0.1]" />
+    <PackageVersion Include="AngleSharp" Version="[1.11.3]" />
+    <PackageVersion Include="AngleSharp.Css" Version="[1.6.1]" />
     <PackageVersion Include="Autofac" Version="9.1.0" />
     <PackageVersion Include="Autofac.Extensions.DependencyInjection" Version="11.0.0" />
     <PackageVersion Include="CliFx" Version="3.0.0" />
-    <PackageVersion Include="CliWrap" Version="3.10.1" />
+    <!-- Windows batch argument escaping: GHSA-ghhx-wphh-55xq and GHSA-jv6r-pvrw-6pw4. -->
+    <PackageVersion Include="CliWrap" Version="3.12.0" />
     <PackageVersion Include="coverlet.collector" Version="10.0.1" />
     <PackageVersion Include="coverlet.msbuild" Version="10.0.1" />
     <PackageVersion Include="FakeItEasy" Version="9.0.1" />
@@ -31,14 +32,14 @@
     <PackageVersion Include="Google.Cloud.Tasks.V2" Version="3.7.0" />
     <PackageVersion Include="Grpc.Net.Client" Version="2.83.0" Condition="'$(MSBuildProjectName)' == 'ForgeTrust.AppSurface.Durable.GoogleCloudTasks' OR '$(MSBuildProjectName)' == 'ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests'" />
     <PackageVersion Include="Google.Cloud.SecretManager.V1" Version="2.7.0" />
-    <PackageVersion Include="HtmlSanitizer" Version="[9.2.995]" />
+    <PackageVersion Include="HtmlSanitizer" Version="[11.0.103]" />
     <PackageVersion Include="JunitXml.TestLogger" Version="8.0.0" />
     <PackageVersion Include="KubernetesClient" Version="19.0.2" />
     <PackageVersion Include="Lib.Net.Http.WebPush" Version="3.3.1" />
     <PackageVersion Include="Markdig" Version="1.2.0" />
-    <!-- Aspire 13.6.5 minimum for StreamJsonRpc; retains the earlier security floor:
-         https://github.com/MessagePack-CSharp/MessagePack-CSharp/security/advisories/GHSA-qhrr-8q5h-9q3h -->
-    <PackageVersion Include="MessagePack" Version="2.5.307" />
+    <!-- Security floor for Aspire's transitive StreamJsonRpc dependency:
+         https://github.com/Cysharp/MessagePack-CSharp/releases/tag/v2.5.315 -->
+    <PackageVersion Include="MessagePack" Version="2.5.315" />
     <PackageVersion Include="Microsoft.Extensions.Caching.Memory" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />

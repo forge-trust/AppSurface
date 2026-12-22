@@ -992,9 +992,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     {
         var dependencies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["AngleSharp"] = "[1.7.1]",
-            ["AngleSharp.Css"] = "[1.0.1]",
-            ["HtmlSanitizer"] = "[9.2.995]"
+            ["AngleSharp"] = "[1.11.3]",
+            ["AngleSharp.Css"] = "[1.6.1]",
+            ["HtmlSanitizer"] = "[11.0.103]"
         };
         dependencies.Remove(missingDependencyId);
         var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
@@ -1023,9 +1023,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             EmptyDependencies,
             dependencyXml: """
                 <dependencies>
-                  <dependency id="AngleSharp" version="[1.7.1]" />
+                  <dependency id="AngleSharp" version="[1.11.3]" />
                   <dependency id="AngleSharp.Css" />
-                  <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                  <dependency id="HtmlSanitizer" version="[11.0.103]" />
                 </dependencies>
                 """);
 
@@ -1092,8 +1092,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["AngleSharp"] = "[0.17.1]",
-                ["AngleSharp.Css"] = "[1.0.1]",
-                ["HtmlSanitizer"] = "[9.2.995]"
+                ["AngleSharp.Css"] = "[1.6.1]",
+                ["HtmlSanitizer"] = "[11.0.103]"
             });
 
         var error = Assert.Throws<PackageIndexException>(
@@ -1103,20 +1103,50 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 "1.0.0"));
 
         Assert.Contains("'AngleSharp' at '[0.17.1]'", error.Message, StringComparison.Ordinal);
-        Assert.Contains("expected '[1.7.1]'", error.Message, StringComparison.Ordinal);
+        Assert.Contains("expected '[1.11.3]'", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
-    [InlineData("1.7.1+")]
-    [InlineData("1.7.1,2.0.0)")]
-    [InlineData("[1.7.1,2.0.0")]
-    [InlineData("[1.7.1,2.0.0,3.0.0)")]
+    [InlineData("AngleSharp", "[1.7.1]", "[1.11.3]")]
+    [InlineData("AngleSharp.Css", "[1.0.1]", "[1.6.1]")]
+    [InlineData("HtmlSanitizer", "[9.2.995]", "[11.0.103]")]
+    public void PackageArtifactValidator_RejectsPreviousExactDocsDependencyVersions(
+        string dependencyId,
+        string previousVersion,
+        string expectedVersion)
+    {
+        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
+        Directory.CreateDirectory(artifactDirectory);
+        var dependencies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["AngleSharp"] = "[1.11.3]",
+            ["AngleSharp.Css"] = "[1.6.1]",
+            ["HtmlSanitizer"] = "[11.0.103]"
+        };
+        dependencies[dependencyId] = previousVersion;
+        WritePackage(artifactDirectory, "ForgeTrust.AppSurface.Docs", "1.0.0", dependencies);
+
+        var error = Assert.Throws<PackageIndexException>(
+            () => new PackageArtifactValidator().Validate(
+                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
+                artifactDirectory,
+                "1.0.0"));
+
+        Assert.Contains($"'{dependencyId}' at '{previousVersion}'", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"expected '{expectedVersion}'", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("1.11.3+")]
+    [InlineData("1.11.3,2.0.0)")]
+    [InlineData("[1.11.3,2.0.0")]
+    [InlineData("[1.11.3,2.0.0,3.0.0)")]
     [InlineData("[1.x,2.0.0)")]
     [InlineData("1..2")]
-    [InlineData("[1.7.1,nope)")]
-    [InlineData("[2.0.0,1.7.1)")]
-    [InlineData("[1.7.1)")]
-    [InlineData("(1.7.1)")]
+    [InlineData("[1.11.3,nope)")]
+    [InlineData("[2.0.0,1.11.3)")]
+    [InlineData("[1.11.3)")]
+    [InlineData("(1.11.3)")]
     [InlineData("1")]
     [InlineData("1.5.x")]
     [InlineData("1.7.1.3.4")]
@@ -1132,8 +1162,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["AngleSharp"] = angleSharpVersion,
-                ["AngleSharp.Css"] = "[1.0.1]",
-                ["HtmlSanitizer"] = "[9.2.995]"
+                ["AngleSharp.Css"] = "[1.6.1]",
+                ["HtmlSanitizer"] = "[11.0.103]"
             });
 
         var error = Assert.Throws<PackageIndexException>(
@@ -1146,12 +1176,12 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     }
 
     [Theory]
-    [InlineData("1.7.1")]
+    [InlineData("1.11.3")]
     [InlineData("1.7.1.3")]
-    [InlineData("[1.7.1,1.7.1]")]
-    [InlineData("[1.7.1,)")]
-    [InlineData("(1.7.1,2.0.0)")]
-    [InlineData(" [1.7.1]")]
+    [InlineData("[1.11.3,1.11.3]")]
+    [InlineData("[1.11.3,)")]
+    [InlineData("(1.11.3,2.0.0)")]
+    [InlineData(" [1.11.3]")]
     public void PackageArtifactValidator_RejectsNonExactAngleSharpVersionFromStablePackage(
         string angleSharpVersion)
     {
@@ -1164,8 +1194,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["AngleSharp"] = angleSharpVersion,
-                ["AngleSharp.Css"] = "[1.0.1]",
-                ["HtmlSanitizer"] = "[9.2.995]"
+                ["AngleSharp.Css"] = "[1.6.1]",
+                ["HtmlSanitizer"] = "[11.0.103]"
             });
 
         var error = Assert.Throws<PackageIndexException>(
@@ -1271,9 +1301,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             "1.0.0",
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                ["AngleSharp"] = "[1.7.1]",
-                ["HtmlSanitizer"] = "[9.2.995]",
-                ["AngleSharp.Css"] = "[1.0.1]"
+                ["AngleSharp"] = "[1.11.3]",
+                ["HtmlSanitizer"] = "[11.0.103]",
+                ["AngleSharp.Css"] = "[1.6.1]"
             });
 
         var report = new PackageArtifactValidator().Validate(
@@ -1321,14 +1351,14 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             dependencyXml: """
                 <dependencies>
                   <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.7.1]" />
-                    <dependency id="AngleSharp.Css" version="[1.0.1]" />
-                    <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                    <dependency id="AngleSharp" version="[1.11.3]" />
+                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
+                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
                   </group>
                   <group targetFramework="net9.0">
-                    <dependency id="AngleSharp" version="[1.7.1]" />
-                    <dependency id="AngleSharp.Css" version="[1.0.1]" />
-                    <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                    <dependency id="AngleSharp" version="[1.11.3]" />
+                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
+                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
                   </group>
                 </dependencies>
                 """);
@@ -1354,13 +1384,13 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             dependencyXml: """
                 <dependencies>
                   <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.7.1]" />
-                    <dependency id="AngleSharp.Css" version="[1.0.1]" />
-                    <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                    <dependency id="AngleSharp" version="[1.11.3]" />
+                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
+                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
                   </group>
                   <group targetFramework="net9.0">
-                    <dependency id="AngleSharp" version="[1.7.1]" />
-                    <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                    <dependency id="AngleSharp" version="[1.11.3]" />
+                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
                   </group>
                 </dependencies>
                 """);
@@ -1372,7 +1402,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 "1.0.0"));
 
         Assert.Contains("group[targetFramework=\"net9.0\"]", error.Message, StringComparison.Ordinal);
-        Assert.Contains("'AngleSharp.Css' at '<missing>' (expected '[1.0.1]')", error.Message, StringComparison.Ordinal);
+        Assert.Contains("'AngleSharp.Css' at '<missing>' (expected '[1.6.1]')", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1387,11 +1417,11 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             EmptyDependencies,
             dependencyXml: """
                 <dependencies>
-                  <dependency id="AngleSharp" version="[1.7.1]" />
+                  <dependency id="AngleSharp" version="[1.11.3]" />
                   <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.7.1]" />
-                    <dependency id="AngleSharp.Css" version="[1.0.1]" />
-                    <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                    <dependency id="AngleSharp" version="[1.11.3]" />
+                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
+                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
                   </group>
                 </dependencies>
                 """);
@@ -1417,10 +1447,10 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             EmptyDependencies,
             dependencyXml: """
                 <dependencies>
-                  <dependency id="AngleSharp" version="[1.7.1]" />
-                  <dependency id="AngleSharp" version="[1.7.1]" />
-                  <dependency id="AngleSharp.Css" version="[1.0.1]" />
-                  <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                  <dependency id="AngleSharp" version="[1.11.3]" />
+                  <dependency id="AngleSharp" version="[1.11.3]" />
+                  <dependency id="AngleSharp.Css" version="[1.6.1]" />
+                  <dependency id="HtmlSanitizer" version="[11.0.103]" />
                 </dependencies>
                 """);
 
@@ -1430,7 +1460,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 artifactDirectory,
                 "1.0.0"));
 
-        Assert.Contains("'AngleSharp' at '<duplicate:2>' (expected '[1.7.1]')", error.Message, StringComparison.Ordinal);
+        Assert.Contains("'AngleSharp' at '<duplicate:2>' (expected '[1.11.3]')", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1446,9 +1476,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             dependencyXml: """
                 <dependencies>
                   <group>
-                    <dependency id="AngleSharp" version="[1.7.1]" />
-                    <dependency id="AngleSharp.Css" version="[1.0.1]" />
-                    <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                    <dependency id="AngleSharp" version="[1.11.3]" />
+                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
+                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
                   </group>
                 </dependencies>
                 """);
@@ -1475,14 +1505,14 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             dependencyXml: """
                 <dependencies>
                   <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.7.1]" />
-                    <dependency id="AngleSharp.Css" version="[1.0.1]" />
-                    <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                    <dependency id="AngleSharp" version="[1.11.3]" />
+                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
+                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
                   </group>
                   <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.7.1]" />
-                    <dependency id="AngleSharp.Css" version="[1.0.1]" />
-                    <dependency id="HtmlSanitizer" version="[9.2.995]" />
+                    <dependency id="AngleSharp" version="[1.11.3]" />
+                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
+                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
                   </group>
                 </dependencies>
                 """);
@@ -4996,7 +5026,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             new DocsPackageConsumerGraphVerification(
                 "/tmp/docs-proof/consumer/obj/project.assets.json",
                 "/tmp/docs-proof/consumer/packages.lock.json",
-                [new DocsPackageConsumerProofResolvedPackage("HtmlSanitizer", "9.2.995")]),
+                [new DocsPackageConsumerProofResolvedPackage("HtmlSanitizer", "11.0.103")]),
             string.Empty,
             "dotnet run -- verify-packages");
 
@@ -5004,7 +5034,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
 
         Assert.Contains("## Docs package consumer proof", markdown, StringComparison.Ordinal);
         Assert.Contains("Selected artifact SHA-512: `sha512`", markdown, StringComparison.Ordinal);
-        Assert.Contains("| `HtmlSanitizer` | `9.2.995` |", markdown, StringComparison.Ordinal);
+        Assert.Contains("| `HtmlSanitizer` | `11.0.103` |", markdown, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -6710,18 +6740,18 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             {
               "libraries": {
                 "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": { "type": "package" },
-                "AngleSharp/1.7.1": { "type": "package" },
-                "AngleSharp.Css/1.0.1": { "type": "package" },
-                "HtmlSanitizer/9.2.995": { "type": "package" }
+                "AngleSharp/1.11.3": { "type": "package" },
+                "AngleSharp.Css/1.6.1": { "type": "package" },
+                "HtmlSanitizer/11.0.103": { "type": "package" }
               },
               "targets": {
                 "net10.0": {
                   "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": {
                     "type": "package",
                     "dependencies": {
-                      "AngleSharp": "[1.7.1]",
-                      "AngleSharp.Css": "[1.0.1]",
-                      "HtmlSanitizer": "[9.2.995]",
+                      "AngleSharp": "[1.11.3]",
+                      "AngleSharp.Css": "[1.6.1]",
+                      "HtmlSanitizer": "[11.0.103]",
                       "Markdig": "[1.2.0]"
                     }
                   }
@@ -6741,9 +6771,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                     "type": "Direct",
                     "resolved": "{{PackageVersion}}",
                     "dependencies": {
-                      "AngleSharp": "[1.7.1]",
-                      "AngleSharp.Css": "[1.0.1]",
-                      "HtmlSanitizer": "[9.2.995]",
+                      "AngleSharp": "[1.11.3]",
+                      "AngleSharp.Css": "[1.6.1]",
+                      "HtmlSanitizer": "[11.0.103]",
                       "Markdig": "[1.2.0]"
                     }
                   }
@@ -6756,9 +6786,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         var verification = DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion);
 
         Assert.Equal(4, verification.ResolvedPackages.Count);
-        Assert.Contains(verification.ResolvedPackages, package => package.Id == "AngleSharp" && package.Version == "1.7.1");
-        Assert.Contains(verification.ResolvedPackages, package => package.Id == "AngleSharp.Css" && package.Version == "1.0.1");
-        Assert.Contains(verification.ResolvedPackages, package => package.Id == "HtmlSanitizer" && package.Version == "9.2.995");
+        Assert.Contains(verification.ResolvedPackages, package => package.Id == "AngleSharp" && package.Version == "1.11.3");
+        Assert.Contains(verification.ResolvedPackages, package => package.Id == "AngleSharp.Css" && package.Version == "1.6.1");
+        Assert.Contains(verification.ResolvedPackages, package => package.Id == "HtmlSanitizer" && package.Version == "11.0.103");
     }
 
     [Fact]
@@ -6774,8 +6804,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             {
               "libraries": {
                 "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": { "type": "package" },
-                "AngleSharp/1.7.1": { "type": "package" },
-                "AngleSharp.Css/1.0.1": { "type": "package" },
+                "AngleSharp/1.11.3": { "type": "package" },
+                "AngleSharp.Css/1.6.1": { "type": "package" },
                 "HtmlSanitizer/9.1.949-beta": { "type": "package" }
               },
               "targets": {
@@ -6783,8 +6813,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                   "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": {
                     "type": "package",
                     "dependencies": {
-                      "AngleSharp": "[1.7.1]",
-                      "AngleSharp.Css": "[1.0.1]",
+                      "AngleSharp": "[1.11.3]",
+                      "AngleSharp.Css": "[1.6.1]",
                       "HtmlSanitizer": "[9.1.949-beta]"
                     }
                   }
@@ -6804,8 +6834,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                     "type": "Direct",
                     "resolved": "{{PackageVersion}}",
                     "dependencies": {
-                      "AngleSharp": "[1.7.1]",
-                      "AngleSharp.Css": "[1.0.1]",
+                      "AngleSharp": "[1.11.3]",
+                      "AngleSharp.Css": "[1.6.1]",
                       "HtmlSanitizer": "[9.1.949-beta]"
                     }
                   }
@@ -6862,8 +6892,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         File.WriteAllText(
             assetsPath,
             ValidDocsConsumerAssetsJson().Replace(
-                "\"AngleSharp/1.7.1\": { \"type\": \"package\" }",
-                "\"AngleSharp/1.7.1\": { \"type\": \"project\" }",
+                "\"AngleSharp/1.11.3\": { \"type\": \"package\" }",
+                "\"AngleSharp/1.11.3\": { \"type\": \"project\" }",
                 StringComparison.Ordinal),
             Encoding.UTF8);
         var wrongLibraryType = Assert.Throws<PackageIndexException>(
@@ -6872,8 +6902,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         File.WriteAllText(
             assetsPath,
             ValidDocsConsumerAssetsJson().Replace(
-                "\"AngleSharp/1.7.1\": { \"type\": \"package\" }",
-                "\"AngleSharp/1.7.1\": { \"type\": 1 }",
+                "\"AngleSharp/1.11.3\": { \"type\": \"package\" }",
+                "\"AngleSharp/1.11.3\": { \"type\": 1 }",
                 StringComparison.Ordinal),
             Encoding.UTF8);
         var nonStringLibraryType = Assert.Throws<PackageIndexException>(
@@ -6927,9 +6957,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             {
               "libraries": {
                 "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": { "type": "package" },
-                "AngleSharp/1.7.1": { "type": "package" },
-                "AngleSharp.Css/1.0.1": { "type": "package" },
-                "HtmlSanitizer/9.2.995": { "type": "package" }
+                "AngleSharp/1.11.3": { "type": "package" },
+                "AngleSharp.Css/1.6.1": { "type": "package" },
+                "HtmlSanitizer/11.0.103": { "type": "package" }
               },
               "targets": { "net10.0": [] }
             }
@@ -6965,8 +6995,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.Contains("could not parse assets file", malformedAssets.Message, StringComparison.Ordinal);
         Assert.Contains("has no libraries graph", missingLibraries.Message, StringComparison.Ordinal);
         Assert.Contains("exact stable parser and sanitizer dependency edges", missingTargets.Message, StringComparison.Ordinal);
-        Assert.Contains("does not resolve 'AngleSharp/1.7.1' as a package", wrongLibraryType.Message, StringComparison.Ordinal);
-        Assert.Contains("does not resolve 'AngleSharp/1.7.1' as a package", nonStringLibraryType.Message, StringComparison.Ordinal);
+        Assert.Contains("does not resolve 'AngleSharp/1.11.3' as a package", wrongLibraryType.Message, StringComparison.Ordinal);
+        Assert.Contains("does not resolve 'AngleSharp/1.11.3' as a package", nonStringLibraryType.Message, StringComparison.Ordinal);
         Assert.Contains("exact stable parser and sanitizer dependency edges", nonStringLockResolved.Message, StringComparison.Ordinal);
         Assert.Contains("exact stable parser and sanitizer dependency edges", nonStringLockType.Message, StringComparison.Ordinal);
         Assert.Contains("exact stable parser and sanitizer dependency edges", nonStringAssetsTargetType.Message, StringComparison.Ordinal);
@@ -7078,7 +7108,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             ["AngleSharp", "HtmlSanitizer"],
             "/tmp/logs",
             [new DocsPackageConsumerProofCommandResult("restore `consumer`", "dotnet", ["restore"], "/tmp", 1, false, "exit", TimeSpan.Zero, "/tmp/out", "/tmp/err", string.Empty, "failed")],
-            new DocsPackageConsumerGraphVerification("/tmp/project.assets.json", "/tmp/packages.lock.json", [new DocsPackageConsumerProofResolvedPackage("AngleSharp", "1.7.1")]),
+            new DocsPackageConsumerGraphVerification("/tmp/project.assets.json", "/tmp/packages.lock.json", [new DocsPackageConsumerProofResolvedPackage("AngleSharp", "1.11.3")]),
             "first `failure`",
             "dotnet run -- verify-packages");
 
@@ -7088,7 +7118,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.Contains("First failure: `first 'failure'`", markdown, StringComparison.Ordinal);
         Assert.Contains("Consumer NuGet config: `/tmp/NuGet.config`", markdown, StringComparison.Ordinal);
         Assert.Contains("Allowed public package ids: `AngleSharp, HtmlSanitizer`", markdown, StringComparison.Ordinal);
-        Assert.Contains("| `AngleSharp` | `1.7.1` |", markdown, StringComparison.Ordinal);
+        Assert.Contains("| `AngleSharp` | `1.11.3` |", markdown, StringComparison.Ordinal);
         Assert.Contains("| `restore 'consumer'` | 1 | `failed` |", markdown, StringComparison.Ordinal);
         Assert.Contains("Command logs: `/tmp/logs`", markdown, StringComparison.Ordinal);
         Assert.Contains("```bash", markdown, StringComparison.Ordinal);
@@ -10060,9 +10090,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 "type": "Direct",
                 "resolved": "{{PackageVersion}}",
                 "dependencies": {
-                  "AngleSharp": "[1.7.1]",
-                  "AngleSharp.Css": "[1.0.1]",
-                  "HtmlSanitizer": "[9.2.995]"
+                  "AngleSharp": "[1.11.3]",
+                  "AngleSharp.Css": "[1.6.1]",
+                  "HtmlSanitizer": "[11.0.103]"
                 }
               }
             }
@@ -10080,9 +10110,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                       "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": {
                         "type": "package",
                         "dependencies": {
-                          "AngleSharp": "[1.7.1]",
-                          "AngleSharp.Css": "[1.0.1]",
-                          "HtmlSanitizer": "[9.2.995]"
+                          "AngleSharp": "[1.11.3]",
+                          "AngleSharp.Css": "[1.6.1]",
+                          "HtmlSanitizer": "[11.0.103]"
                         }
                       }
                     }
@@ -10093,9 +10123,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             {
               "libraries": {
                 "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": { "type": "package" },
-                "AngleSharp/1.7.1": { "type": "package" },
-                "AngleSharp.Css/1.0.1": { "type": "package" },
-                "HtmlSanitizer/9.2.995": { "type": "package" }
+                "AngleSharp/1.11.3": { "type": "package" },
+                "AngleSharp.Css/1.6.1": { "type": "package" },
+                "HtmlSanitizer/11.0.103": { "type": "package" }
               }{{targets}}
             }
             """;
@@ -10115,9 +10145,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
               "version": 2,
               "dependencies": {
                 "net10.0": {
-                  "AngleSharp": { "type": "Direct", "resolved": "1.7.1" },
-                  "AngleSharp.Css": { "type": "Direct", "resolved": "1.0.1" },
-                  "HtmlSanitizer": { "type": "Direct", "resolved": "9.2.995" }
+                  "AngleSharp": { "type": "Direct", "resolved": "1.11.3" },
+                  "AngleSharp.Css": { "type": "Direct", "resolved": "1.6.1" },
+                  "HtmlSanitizer": { "type": "Direct", "resolved": "11.0.103" }
                 }
               }
             }
@@ -10636,9 +10666,9 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                             "type": "Direct",
                             "resolved": "{{_packageVersion}}",
                             "dependencies": {
-                              "AngleSharp": "[1.7.1]",
-                              "AngleSharp.Css": "[1.0.1]",
-                              "HtmlSanitizer": "[9.2.995]"
+                              "AngleSharp": "[1.11.3]",
+                              "AngleSharp.Css": "[1.6.1]",
+                              "HtmlSanitizer": "[11.0.103]"
                             }
                           }
                         }
@@ -10652,18 +10682,18 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                     {
                       "libraries": {
                         "ForgeTrust.AppSurface.Docs/{{_packageVersion}}": { "type": "package" },
-                        "AngleSharp/1.7.1": { "type": "package" },
-                        "AngleSharp.Css/1.0.1": { "type": "package" },
-                        "HtmlSanitizer/9.2.995": { "type": "package" }
+                        "AngleSharp/1.11.3": { "type": "package" },
+                        "AngleSharp.Css/1.6.1": { "type": "package" },
+                        "HtmlSanitizer/11.0.103": { "type": "package" }
                       },
                       "targets": {
                         "net10.0": {
                           "ForgeTrust.AppSurface.Docs/{{_packageVersion}}": {
                             "type": "package",
                             "dependencies": {
-                              "AngleSharp": "[1.7.1]",
-                              "AngleSharp.Css": "[1.0.1]",
-                              "HtmlSanitizer": "[9.2.995]"
+                              "AngleSharp": "[1.11.3]",
+                              "AngleSharp.Css": "[1.6.1]",
+                              "HtmlSanitizer": "[11.0.103]"
                             }
                           }
                         }
@@ -10685,8 +10715,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
 
                 LockedRestoreObservedGeneratedGraph = File.Exists(lockPath)
                     && File.Exists(assetsPath)
-                    && File.ReadAllText(lockPath).Contains("[1.7.1]", StringComparison.Ordinal)
-                    && File.ReadAllText(assetsPath).Contains("[9.2.995]", StringComparison.Ordinal);
+                    && File.ReadAllText(lockPath).Contains("[1.11.3]", StringComparison.Ordinal)
+                    && File.ReadAllText(assetsPath).Contains("[11.0.103]", StringComparison.Ordinal);
             }
 
             return new ExternalCommandResult(0, string.Empty, string.Empty);
