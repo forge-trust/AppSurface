@@ -12,7 +12,10 @@ public sealed class TailwindRepositorySeed : IDisposable
     private readonly Lazy<Task<(string Repository, string Commit)>> _checkout;
 
     /// <summary>Defers cloning until a case needs a producer source tree.</summary>
-    public TailwindRepositorySeed() => _checkout = new(CloneAsync);
+    public TailwindRepositorySeed()
+    {
+        _checkout = new(CloneAsync);
+    }
 
     /// <summary>Gets the class-private checkout and the commit captured before cloning.</summary>
     internal Task<(string Repository, string Commit)> CheckoutAsync() => _checkout.Value;
