@@ -3,13 +3,24 @@ using ForgeTrust.AppSurface.Core;
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>One invocation of the distributed check. Omit the distribution to run the complete comparison locally.</summary>
-/// <param name="Phase">Head capture, base capture or final verification.</param>
+/// <param name="Phase">Routing plan, head capture, base capture or final verification.</param>
 /// <param name="Shard">Compiler owner group for a capture. Verification always reads every group.</param>
 /// <param name="Reports">Absolute directory for this comparison's reports, separate from the compiler snapshots.</param>
 internal sealed record PathPolicyShard(string Phase, string? Shard, string Reports)
 {
-    /// <summary>Complete partition required at both revisions. The workflow matrices must match this list.</summary>
-    internal static IReadOnlyList<string> Names { get; } = ["core", "auth", "aspire", "data", "web", "docs", "likec4", "tools", "cli", "evidence", "samples", "fixtures", "compatibility"];
+    /// <summary>One job handles both configurations for smaller groups. Larger builds get a runner per configuration.</summary>
+    internal static IReadOnlyList<string> Names { get; } =
+    [
+        "core", "auth", "aspire-Release", "aspire-Debug", "data", "web-Release", "web-Debug", "docs", "likec4",
+        "tools-Release", "tools-Debug", "cli-Release", "cli-Debug", "samples-Release", "samples-Debug", "fixtures", "compatibility",
+    ];
+
+    /// <summary>Returns the compiler group for a validated worker name, without its optional configuration suffix.</summary>
+    internal static string Group(string name) => name.Split('-')[0];
+
+    /// <summary>Returns the ordered configurations required in one worker's report. Unqualified workers must supply both.</summary>
+    internal static string[] ConfigurationsFor(string name) =>
+        name.Split('-') is [_, var configuration] ? [configuration] : ["Release", "Debug"];
 
     /// <summary>Rejects partial or unknown selections. Only the unqualified command and verify can pass the policy.</summary>
     internal static PathPolicyShard? Parse(string? phase, string? shard, string? reports)
@@ -19,10 +30,10 @@ internal sealed record PathPolicyShard(string Phase, string? Shard, string Repor
         if (phase is null || string.IsNullOrWhiteSpace(reports) || !(phase switch
         {
             "head" or "base" => shard is not null && Names.Contains(shard, StringComparer.Ordinal),
-            "verify" => shard is null,
+            "plan" or "verify" => shard is null,
             _ => false,
         }))
-            throw new ValidationUsageException($"Use --phase head|base --shard <{string.Join('|', Names)}> --reports <directory> or --phase verify --reports <directory>.");
+            throw new ValidationUsageException($"Use --phase head|base --shard <{string.Join('|', Names)}> --reports <directory> or --phase plan|verify --reports <directory>.");
         return new(phase, shard, Path.GetFullPath(reports));
     }
 
@@ -57,7 +68,7 @@ internal sealed record PathPolicyShard(string Phase, string? Shard, string Repor
             "Web" => "web",
             "tools" => "tools",
             "Cli" => "cli",
-            "Evidence" or "Coverage" => "evidence",
+            "Evidence" or "Coverage" => "cli",
             "examples" => "samples",
             "tests" when entry.StartsWith("tests/keycloak-identity-feasibility/", StringComparison.Ordinal)
                 && entry.Count(c => c == '/') > 2 => "fixtures",

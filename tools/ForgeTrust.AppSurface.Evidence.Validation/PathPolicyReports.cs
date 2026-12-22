@@ -39,7 +39,7 @@ internal static partial class PathPolicyVerifier
     private static string Digest<T>(T value) =>
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value, ReportOptions)));
 
-    /// <summary>Publishes both completed configuration scans exactly once. Collection alone never makes a policy decision.</summary>
+    /// <summary>Publishes the assigned configuration scans exactly once. Collection alone never makes a policy decision.</summary>
     private static async Task WriteReportAsync(PathPolicyShard distribution, RepositoryChangeSet range,
         PathPolicyScanSnapshot snapshot, ConfigurationScan[] scans, CancellationToken cancellationToken)
     {
@@ -69,7 +69,7 @@ internal static partial class PathPolicyVerifier
             await using var stream = file.OpenRead();
             var report = await JsonSerializer.DeserializeAsync<ScanReport>(stream, ReportOptions, cancellationToken);
             if (report is null || report.Input != input || report.Phase != snapshot.Label || report.Shard != name
-                || !report.Scans.Select(scan => scan?.Configuration).SequenceEqual(Configurations)
+                || !report.Scans.Select(scan => scan?.Configuration).SequenceEqual(PathPolicyShard.ConfigurationsFor(name))
                 || report.Checksum != Digest((input, name, report.Scans)))
                 throw new InvalidDataException($"Path policy report '{file.Name}' does not match this comparison.");
 
@@ -78,7 +78,7 @@ internal static partial class PathPolicyVerifier
                 foreach (var source in scan.Sources)
                 {
                     if (source is null || source.Owner.Configuration != scan.Configuration
-                        || PathPolicyShard.ForOwner(source.Owner.EntryPath) != name || !covered.Add((source.Path, source.Owner))
+                        || PathPolicyShard.ForOwner(source.Owner.EntryPath) != PathPolicyShard.Group(name) || !covered.Add((source.Path, source.Owner))
                         || source.Findings.Any(finding => finding is null || finding.Path != source.Path || finding.Owner != source.Owner))
                         throw new InvalidDataException($"Invalid or duplicate compiler context in '{file.Name}'.");
                 }

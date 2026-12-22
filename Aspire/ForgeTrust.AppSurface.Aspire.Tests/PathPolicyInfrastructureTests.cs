@@ -44,7 +44,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     [InlineData("Auth/Project.csproj", "auth")]
     [InlineData("Aspire/Project.csproj", "aspire")]
     [InlineData("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/Project.csproj", "aspire")]
-    [InlineData("Evidence/Project.csproj", "evidence")]
+    [InlineData("Evidence/Project.csproj", "cli")]
     [InlineData("Web/ForgeTrust.AppSurface.Docs.Tests/Tests.csproj", "docs")]
     [InlineData("Web/ForgeTrust.AppSurface.Docs.RepositoryHost/Host.csproj", "likec4")]
     [InlineData("Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4.csproj", "likec4")]
@@ -67,7 +67,8 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     {
         var shard = PathPolicyShard.ForOwner(entry);
         Assert.Equal(expected, shard);
-        Assert.Single(PathPolicyShard.Names, name => name == shard);
+        var workers = PathPolicyShard.Names.Where(name => PathPolicyShard.Group(name) == shard);
+        Assert.Equal(["Release", "Debug"], workers.SelectMany(PathPolicyShard.ConfigurationsFor));
     }
 
     [Theory]

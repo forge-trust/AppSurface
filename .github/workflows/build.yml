@@ -29,60 +29,55 @@ jobs:
     name: Route pull request filesystem path policy
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
       route: ${{ steps.route.outputs.route }}
+      validator_hash: ${{ steps.route.outputs.validator_hash }}
+      validator_file: ${{ steps.route.outputs.validator_file }}
     steps:
-      - name: Checkout exact event head with full history
+      - &path-policy-checkout
+        name: Checkout exact event head with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - &path-policy-dotnet-sdk
+        name: Setup .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
+        with:
+          dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
+      - &path-policy-select-sdk
+        name: Select exact coverage SDK
+        shell: pwsh
+        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
+      - name: Restore and build validator
+        shell: pwsh
+        run: ./.github/scripts/build-locked-validator.ps1
       - name: Route broad path-policy inputs
         id: route
         shell: bash
-        env:
-          GITHUB_PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          GITHUB_PULL_REQUEST_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          base="$GITHUB_PULL_REQUEST_BASE_SHA"
-          head="$GITHUB_PULL_REQUEST_HEAD_SHA"
-          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Pull request base and head must be full lowercase SHA-1 commit IDs." >&2
-            exit 2
-          fi
-
-          if git diff --no-renames --quiet "$base...$head" -- \
-            ':(glob)**/*.props' \
-            ':(glob)**/*.targets' \
-            ':(glob)**/*.proj' \
-            ':(glob)**/*.projitems' \
-            ':(glob)**/*.razor' \
-            ':(glob)**/*.cshtml' \
-            ':(glob)**/*.globalconfig' \
-            ':(top).editorconfig' \
-            ':(top)global.json' \
-            ':(top)packages.lock.json' \
-            ':(top,icase)nuget.config' \
-            ':(top,glob)*.sln' \
-            ':(top,glob)*.slnx' \
-            ':(top,glob)*.rsp' \
-            ':(glob)**/*.Generators/**/*.cs' \
-            ':(top)tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicy*.cs'; then
-            route=ordinary
-          else
-            diff_status=$?
-            if [[ "$diff_status" -ne 1 ]]; then
-              echo "Could not classify pull request changes for path-policy routing (git diff exit $diff_status)." >&2
-              exit "$diff_status"
-            fi
-            route=distributed
-          fi
+          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --phase plan --reports "$RUNNER_TEMP/path-plan"
+          route=$(<"$RUNNER_TEMP/path-plan/route")
+          [[ "$route" == ordinary || "$route" == distributed ]]
           echo "route=$route" >> "$GITHUB_OUTPUT"
+          tar -C "$(dirname "$VALIDATOR_DLL")" -cf "$RUNNER_TEMP/validator.tar" .
+          digest=$(sha256sum "$RUNNER_TEMP/validator.tar" | cut -d ' ' -f 1)
+          echo "validator_hash=$digest" >> "$GITHUB_OUTPUT"
+          echo "validator_file=$(basename "$VALIDATOR_DLL")" >> "$GITHUB_OUTPUT"
+      - name: Upload locked path-policy validator
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: path-validator-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validator.tar
+          if-no-files-found: error
+          retention-days: 1
 
   path-policy-head:
     name: Path policy head (${{ matrix.shard }})
@@ -95,15 +90,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, auth, aspire, data, web, docs, likec4, tools, cli, evidence, samples, fixtures, compatibility]
+        shard: [core, auth, aspire-Release, aspire-Debug, data, web-Release, web-Debug, docs, likec4, tools-Release, tools-Debug, cli-Release, cli-Debug, samples-Release, samples-Debug, fixtures, compatibility]
     steps:
-      - &path-policy-checkout
-        name: Checkout exact event head with full history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+      - *path-policy-checkout
       - &path-policy-baseline
         name: Fetch the historical Config fixture baseline
         shell: bash
@@ -115,25 +104,32 @@ jobs:
             exit 2
           fi
           git fetch --no-tags origin "$baseline"
-      - &path-policy-dotnet-sdk
-        name: Setup .NET SDK
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-        env:
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
-        with:
-          dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
-      - &path-policy-select-sdk
-        name: Select exact coverage SDK
-        shell: pwsh
-        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
+      - *path-policy-dotnet-sdk
+      - *path-policy-select-sdk
       - &path-policy-aspire-bundle
         name: Prepare pinned Aspire CLI bundle
         shell: bash
         run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
-      - &path-policy-build-validator
-        name: Restore and build validator
-        shell: pwsh
-        run: ./.github/scripts/build-locked-validator.ps1
+      - &path-policy-download
+        name: Download locked path-policy validator
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: path-validator-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/path-validator
+      - &path-policy-verify
+        name: Verify locked path-policy validator
+        shell: bash
+        env:
+          VALIDATOR_HASH: ${{ needs.path-policy-route.outputs.validator_hash }}
+          VALIDATOR_FILE: ${{ needs.path-policy-route.outputs.validator_file }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/path-validator"
+          [[ "$VALIDATOR_HASH" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  validator.tar\n' "$VALIDATOR_HASH" | sha256sum --check -
+          tar -xf validator.tar
+          [[ "$VALIDATOR_FILE" =~ ^[[:alnum:]_.-]+\.dll$ && -f "$VALIDATOR_FILE" ]]
+          echo "VALIDATOR_DLL=$PWD/$VALIDATOR_FILE" >> "$GITHUB_ENV"
       - name: Check head path-policy shard
         shell: bash
         run: |
@@ -159,14 +155,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, auth, aspire, data, web, docs, likec4, tools, cli, evidence, samples, fixtures, compatibility]
+        shard: [core, auth, aspire-Release, aspire-Debug, data, web-Release, web-Debug, docs, likec4, tools-Release, tools-Debug, cli-Release, cli-Debug, samples-Release, samples-Debug, fixtures, compatibility]
     steps:
       - *path-policy-checkout
       - *path-policy-baseline
       - *path-policy-dotnet-sdk
       - *path-policy-select-sdk
       - *path-policy-aspire-bundle
-      - *path-policy-build-validator
+      - *path-policy-download
+      - *path-policy-verify
       - name: Download all same-attempt head path-policy reports
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -233,7 +230,8 @@ jobs:
       - *path-policy-dotnet-sdk
       - *path-policy-select-sdk
       - *path-policy-aspire-bundle
-      - *path-policy-build-validator
+      - *path-policy-download
+      - *path-policy-verify
       - name: Download all same-attempt path-policy reports
         if: ${{ needs.path-policy-route.outputs.route == 'distributed' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

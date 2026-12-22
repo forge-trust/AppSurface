@@ -324,6 +324,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             "path-policy",
             "path-policy-base",
             "path-policy-head",
+            "path-policy-route",
         };
         var selections = jobs.Children
             .Where(job => job.Value.AsMapping().Children.ContainsKey(new YamlScalarNode("steps")))
@@ -340,7 +341,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             Assert.Equal("pwsh", step["shell"].AsScalar());
             var diagnostic = job switch
             {
-                "path-policy" or "path-policy-base" or "path-policy-head" => " -FailureMessage \"Path-policy SDK selection failed\"",
+                "path-policy" or "path-policy-base" or "path-policy-head" or "path-policy-route" => " -FailureMessage \"Path-policy SDK selection failed\"",
                 "coverage-evidence-plan" => " -FailureMessage \"Coverage planning SDK selection failed\"",
                 _ => "",
             };
@@ -673,7 +674,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var coverageCollectionSteps = buildJobs["coverage-collection"].AsMapping()["steps"].AsSequence();
         var buildSites = new[]
         {
-            FindStep(buildJobs["path-policy"].AsMapping()["steps"].AsSequence(), "Restore and build validator"),
+            FindStep(buildJobs["path-policy-route"].AsMapping()["steps"].AsSequence(), "Restore and build validator"),
             FindStep(buildJobs["coverage-evidence-plan"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
             FindStep(coverageCollectionSteps, "Build validation tool"),
             FindStep(buildJobs["build"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
@@ -1297,7 +1298,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var jobs = _buildWorkflow["jobs"].AsMapping();
         var routeJob = jobs["path-policy-route"].AsMapping();
         Assert.Equal("${{ github.event_name == 'pull_request' }}", routeJob["if"].AsScalar());
-        Assert.Equal("5", routeJob["timeout-minutes"].AsScalar());
+        Assert.Equal("15", routeJob["timeout-minutes"].AsScalar());
         Assert.False(routeJob.Children.ContainsKey(new YamlScalarNode("needs")));
         Assert.Equal("${{ steps.route.outputs.route }}", routeJob["outputs"].AsMapping()["route"].AsScalar());
         Assert.Equal("read", routeJob["permissions"].AsMapping()["contents"].AsScalar());
@@ -1310,32 +1311,20 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var routeStep = FindStep(routeSteps, "Route broad path-policy inputs");
         Assert.Equal("route", routeStep["id"].AsScalar());
         Assert.Equal("bash", routeStep["shell"].AsScalar());
-        Assert.Equal("${{ github.event.pull_request.base.sha }}", routeStep["env"].AsMapping()["GITHUB_PULL_REQUEST_BASE_SHA"].AsScalar());
-        Assert.Equal("${{ github.event.pull_request.head.sha }}", routeStep["env"].AsMapping()["GITHUB_PULL_REQUEST_HEAD_SHA"].AsScalar());
+        var routeBuild = FindStep(routeSteps, "Restore and build validator");
+        Assert.Equal(BuildLockedValidatorInvocation, routeBuild["run"].AsScalar());
+        Assert.Equal("pwsh", routeBuild["shell"].AsScalar());
+        Assert.True(IndexOf(routeSteps, FindStep(routeSteps, "Select exact coverage SDK")) < IndexOf(routeSteps, routeBuild));
+        Assert.True(IndexOf(routeSteps, routeBuild) < IndexOf(routeSteps, routeStep));
         var routeScript = routeStep["run"].AsScalar();
-        Assert.Contains("git diff --no-renames --quiet \"$base...$head\" --", routeScript);
-        Assert.Contains("if [[ \"$diff_status\" -ne 1 ]]", routeScript);
-        Assert.Contains("route=ordinary", routeScript);
-        Assert.Contains("route=distributed", routeScript);
-        Assert.DoesNotContain("eval ", routeScript, StringComparison.Ordinal);
-        foreach (var pathspec in new[]
-        {
-            ":(glob)**/*.props", ":(glob)**/*.targets", ":(glob)**/*.proj", ":(glob)**/*.projitems",
-            ":(glob)**/*.razor", ":(glob)**/*.cshtml", ":(glob)**/*.globalconfig",
-            ":(top).editorconfig", ":(top)global.json", ":(top)packages.lock.json", ":(top,icase)nuget.config",
-            ":(top,glob)*.sln", ":(top,glob)*.slnx", ":(top,glob)*.rsp",
-            ":(glob)**/*.Generators/**/*.cs",
-            ":(top)tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicy*.cs",
-        })
-            Assert.Contains(pathspec, routeScript);
-        foreach (var omittedPathspec in new[]
-        {
-            ":(glob)**/*.csproj", ":(glob)**/*.fsproj", ":(glob)**/*.vbproj",
-            ":(glob)**/.editorconfig", ":(glob)**/global.json", ":(glob)**/packages.lock.json",
-            ":(glob,icase)**/nuget.config", ":(glob)**/*.sln", ":(glob)**/*.slnx",
-            ":(glob)**/Directory.Build.rsp", ":(glob)**/MSBuild.rsp", ":(glob)**/Generators/*.cs",
-        })
-            Assert.DoesNotContain(omittedPathspec, routeScript);
+        Assert.Contains("--event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request --phase plan --reports", routeScript);
+        Assert.Contains("sha256sum", routeScript);
+        Assert.Contains("validator_hash=$digest", routeScript);
+        Assert.Equal("${{ steps.route.outputs.validator_hash }}", routeJob["outputs"].AsMapping()["validator_hash"].AsScalar());
+        var validatorUpload = FindStep(routeSteps, "Upload locked path-policy validator");
+        Assert.True(IndexOf(routeSteps, routeStep) < IndexOf(routeSteps, validatorUpload));
+        Assert.Equal("error", validatorUpload["with"].AsMapping()["if-no-files-found"].AsScalar());
+        Assert.Equal("path-validator-${{ github.run_id }}-${{ github.run_attempt }}", validatorUpload["with"].AsMapping()["name"].AsScalar());
 
         var expectedShards = PathPolicyShard.Names;
         var headJob = jobs["path-policy-head"].AsMapping();
@@ -1393,15 +1382,21 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", sdk["with"].AsMapping()["dotnet-version"].AsScalar());
             var select = FindStep(workerSteps, "Select exact coverage SDK");
             var aspire = FindStep(workerSteps, "Prepare pinned Aspire CLI bundle");
-            var build = FindStep(workerSteps, "Restore and build validator");
+            var download = FindStep(workerSteps, "Download locked path-policy validator");
+            var verify = FindStep(workerSteps, "Verify locked path-policy validator");
             Assert.True(IndexOf(workerSteps, sdk) < IndexOf(workerSteps, select));
-            Assert.Equal("pwsh", build["shell"].AsScalar());
             Assert.Equal(AspireBundleInstallerCommand, aspire["run"].AsScalar());
-            Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
+            Assert.Equal(validatorUpload["with"].AsMapping()["name"].AsScalar(), download["with"].AsMapping()["name"].AsScalar());
+            Assert.Equal("${{ needs.path-policy-route.outputs.validator_hash }}", verify["env"].AsMapping()["VALIDATOR_HASH"].AsScalar());
+            Assert.Equal("${{ needs.path-policy-route.outputs.validator_file }}", verify["env"].AsMapping()["VALIDATOR_FILE"].AsScalar());
+            var verifyScript = verify["run"].AsScalar();
+            Assert.Contains("sha256sum --check -", verifyScript);
+            Assert.True(verifyScript.IndexOf("sha256sum --check -", StringComparison.Ordinal) < verifyScript.IndexOf("tar -xf", StringComparison.Ordinal));
             var workerCheck = FindStep(workerSteps, worker.Phase == "head" ? "Check head path-policy shard" : "Check base path-policy shard");
             Assert.True(IndexOf(workerSteps, select) < IndexOf(workerSteps, aspire));
-            Assert.True(IndexOf(workerSteps, aspire) < IndexOf(workerSteps, build));
-            Assert.True(IndexOf(workerSteps, build) < IndexOf(workerSteps, workerCheck));
+            Assert.True(IndexOf(workerSteps, aspire) < IndexOf(workerSteps, download));
+            Assert.True(IndexOf(workerSteps, download) < IndexOf(workerSteps, verify));
+            Assert.True(IndexOf(workerSteps, verify) < IndexOf(workerSteps, workerCheck));
             Assert.True(IndexOf(workerSteps, baseline) < IndexOf(workerSteps, workerCheck));
             Assert.Contains($"--phase {worker.Phase} --shard \"${{{{ matrix.shard }}}}\" --reports \"$RUNNER_TEMP/path-reports\"", workerCheck["run"].AsScalar());
             var upload = FindStep(workerSteps, $"Upload same-attempt {worker.Phase} path-policy report");
@@ -1416,7 +1411,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         foreach (var sharedStepName in new[]
         {
             "Checkout exact event head with full history", "Fetch the historical Config fixture baseline", "Setup .NET SDK",
-            "Select exact coverage SDK", "Prepare pinned Aspire CLI bundle", "Restore and build validator",
+            "Select exact coverage SDK", "Prepare pinned Aspire CLI bundle", "Download locked path-policy validator",
+            "Verify locked path-policy validator",
         })
         {
             Assert.Same(FindStep(headSteps, sharedStepName), FindStep(baseSteps, sharedStepName));
@@ -1435,7 +1431,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         var check = checkStep["run"].AsScalar();
         Assert.Contains("dotnet \"$VALIDATOR_DLL\" path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);
         Assert.Contains("--phase verify --reports \"$RUNNER_TEMP/path-reports\"", check);
-        Assert.True(IndexOf(steps, FindStep(steps, "Restore and build validator")) < IndexOf(steps, checkStep));
+        Assert.True(IndexOf(steps, FindStep(steps, "Verify locked path-policy validator")) < IndexOf(steps, checkStep));
 
         foreach (var name in new[] { "coverage-evidence-plan", "coverage-cli-candidate", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build" })
         {

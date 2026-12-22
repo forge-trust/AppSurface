@@ -375,6 +375,27 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains("Path policy check error:", invalidBase.StandardError, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("global using Paths = System.IO.Path;", "distributed")]
+    [InlineData("public class NewType { }", "ordinary")]
+    public async Task Operation_PlanUsesActualBindingScope(string change, string route)
+    {
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["src/Fixture.csproj"] = PathPolicyRepository.ClassLibraryProject(),
+                ["src/Other.cs"] = "public class Other { }",
+            });
+        await repository.CreateBranchAsync("route", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["src/New.cs"] = change,
+        });
+        var reports = repository.CreateReportsDirectory();
+        var plan = await repository.RunPathPolicyPhaseAsync("main", "plan", null, reports);
+        AssertExitCode(plan, 0);
+        Assert.Equal(route, await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "route")));
+    }
+
     [Fact]
     public async Task Operation_DistributedReportsMatchLocalComparisonAndRejectMissingOrMismatchedReports()
     {
@@ -406,6 +427,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         });
 
         var reports = repository.CreateReportsDirectory();
+        var plan = await repository.RunPathPolicyPhaseAsync("main", "plan", null, reports);
+        AssertExitCode(plan, 0);
+        Assert.Equal("distributed", await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "route")));
         foreach (var phase in new[] { "head", "base" })
         {
             foreach (var shard in PathPolicyShard.Names)
@@ -428,13 +452,13 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Equal(local.ExitCode, distributed.ExitCode);
         Assert.Equal(local.StandardError, distributed.StandardError);
 
-        var missingReport = TestPathUtils.PathUnder(reports, "base-tools.json");
+        var missingReport = TestPathUtils.PathUnder(reports, "base-tools-Debug.json");
         File.Delete(missingReport);
         var missing = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
         AssertExitCode(missing, 2);
-        Assert.Contains("Missing or invalid path policy report 'base-tools.json'", missing.StandardError, StringComparison.Ordinal);
+        Assert.Contains("Missing or invalid path policy report 'base-tools-Debug.json'", missing.StandardError, StringComparison.Ordinal);
 
-        var restoredWorker = await repository.RunPathPolicyPhaseAsync("main", "base", "tools", reports);
+        var restoredWorker = await repository.RunPathPolicyPhaseAsync("main", "base", "tools-Debug", reports);
         AssertExitCode(restoredWorker, 0);
 
         var mismatchedReport = TestPathUtils.PathUnder(reports, "head-core.json");
@@ -446,6 +470,10 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains("head-core.json' does not match this comparison", corrupt.StandardError, StringComparison.Ordinal);
 
         File.Delete(mismatchedReport);
+        var ordinaryReports = TestPathUtils.PathUnder(reports, "ordinary");
+        var ordinary = await repository.RunPathPolicyPhaseAsync("HEAD", "plan", null, ordinaryReports);
+        AssertExitCode(ordinary, 0);
+        Assert.Equal("ordinary", await File.ReadAllTextAsync(TestPathUtils.PathUnder(ordinaryReports, "route")));
         var differentComparisonWorker = await repository.RunPathPolicyPhaseAsync("HEAD", "head", "core", reports);
         AssertExitCode(differentComparisonWorker, 0);
         var mismatched = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
@@ -462,6 +490,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         [
             ["--phase", "other", "--reports", reports],
             ["--phase", "head", "--reports", reports],
+            ["--phase", "plan", "--shard", "core", "--reports", reports],
+            ["--phase", "head", "--shard", "web", "--reports", reports],
             ["--phase", "base", "--shard", "unknown", "--reports", reports],
             ["--phase", "verify", "--shard", "core", "--reports", reports],
             ["--phase", "verify"],

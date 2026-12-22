@@ -125,6 +125,18 @@ internal static partial class PathPolicyVerifier
                 await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
             var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
+            // Use the real expansion, including indirect response inputs and changed global bindings.
+            // A plan is only a scheduling decision. Every invocation recomputes the committed scope.
+            if (request.Distribution is { Phase: "plan" } plan)
+            {
+                var broad = pathsToCompare.Count > 0 && headFiles.Keys.Where(IsSource).All(pathsToCompare.Contains);
+                await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
+                Directory.CreateDirectory(plan.Reports);
+                await using var output = new FileStream(PathUtils.PathUnder(plan.Reports, "route"), FileMode.CreateNew, FileAccess.Write);
+                await output.WriteAsync(Encoding.UTF8.GetBytes(broad ? "distributed" : "ordinary"), cancellationToken);
+                return 0;
+            }
+
             var (head, expandedHeadPaths) = await ScanAsync(
                 snapshot: new PathPolicyScanSnapshot(
                     Repository: repository,
@@ -515,7 +527,9 @@ internal static partial class PathPolicyVerifier
         ConfigurationScan[] scans;
         if (distribution is null || distribution.Phase == snapshot.Label)
         {
-            scans = await ScanConfigurationsAsync(ScanConfigurationAsync, cancellationToken);
+            scans = distribution?.Shard is { } name && PathPolicyShard.ConfigurationsFor(name) is [var configuration]
+                ? [await ScanConfigurationAsync(configuration, cancellationToken)]
+                : await ScanConfigurationsAsync(ScanConfigurationAsync, cancellationToken);
             if (distribution is not null)
             {
                 await WriteReportAsync(distribution, range, snapshot, scans, cancellationToken);
@@ -564,7 +578,7 @@ internal static partial class PathPolicyVerifier
                     Configuration: configuration,
                     ProjectSettings: projectSettings,
                     ReportProgress: ReportConfiguration)
-                { Shard = distribution?.Shard });
+                { Shard = distribution?.Shard is { } worker ? PathPolicyShard.Group(worker) : null });
             ReportConfiguration($"scanning {contexts.Count} compiler contexts");
             foreach (var context in contexts)
             {
