@@ -12,6 +12,7 @@ public sealed class AppSurfaceDocsIntegrationCollection : ICollectionFixture<App
 }
 
 [Collection(AppSurfaceDocsIntegrationCollection.Name)]
+[Trait("TestHost", "docs")]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsSearchPlaywrightTests
 {

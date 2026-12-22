@@ -18,16 +18,16 @@ Avoid broad requests such as "improve the docs" without a concrete page, task, o
 
 ## Local setup
 
-Install **.NET SDK 10.0.402 or a newer .NET 10 SDK**, as selected by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), then restore and build from the repository root before opening a pull request. The `latestFeature` roll-forward policy picks the newest installed stable 10.0 SDK at or above the pin, so routine SDK updates need no repository change. It does not accept .NET 11: moving to a new major version is a deliberate change to CI, tests and docs. Prerelease SDKs are not selected. See Microsoft's [SDK selection reference](https://learn.microsoft.com/dotnet/core/tools/global-json) when diagnosing a missing SDK.
+Install **.NET SDK 10.0.405 or a newer .NET 10 SDK**, as selected by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), then restore and build from the repository root before opening a pull request. The `latestFeature` roll-forward policy picks the newest installed stable 10.0 SDK at or above the pin, so routine SDK updates need no repository change. It does not accept .NET 11: moving to a new major version is a deliberate change to CI, tests and docs. Prerelease SDKs are not selected. See Microsoft's [SDK selection reference](https://learn.microsoft.com/dotnet/core/tools/global-json) when diagnosing a missing SDK.
 
 ```bash
 dotnet restore
 dotnet build
 ```
 
-Every [CI workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) installs exactly the pinned version, 10.0.402, in a job-owned SDK directory under the runner's temporary directory. This also keeps isolated package consumers outside the checkout on the same SDK through `PATH` and `DOTNET_ROOT`, even when the hosted image contains a newer major SDK. Keep the setup inputs, coverage SDK constant and root pin coordinated when advancing the toolchain; workflow contracts check their agreement. Package caches retain their existing independent policy. The pin selects build tooling and does not change consumer target frameworks or coverage thresholds.
+[CI jobs](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) that build the current checkout install exactly 10.0.405 in a job-owned SDK directory under the runner's temporary directory. This keeps isolated package consumers outside the checkout on the same SDK through `PATH` and `DOTNET_ROOT`, even when the hosted image contains a newer major SDK. Keep the setup inputs, coverage SDK constant and root pin coordinated when advancing the toolchain. Workflow contracts check their agreement. The [frozen package selection study](https://github.com/forge-trust/AppSurface/blob/main/.github/studies/issue-780/README.md) and its replay retain the SDK recorded for the historical checkout. Package caches, consumer target frameworks and coverage thresholds are unchanged.
 
-A newer local SDK can report analyzer or formatting differences that CI does not. Reproduce CI with exactly 10.0.402. Some evidence scripts, such as [`verify-cloudtasks-activation.sh`](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify-cloudtasks-activation.sh), reject any other version. If a newer 10.0 SDK is installed beside it, run them with a .NET host directory whose only 10.0 SDK at or above the pin is 10.0.402, because roll-forward otherwise selects the newer one.
+A newer local SDK can report analyzer or formatting differences that CI does not. Reproduce CI with exactly 10.0.405. Some evidence scripts, such as [`verify-cloudtasks-activation.sh`](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify-cloudtasks-activation.sh), reject any other version. If a newer 10.0 SDK is installed beside it, run them with a .NET host directory whose only 10.0 SDK at or above the pin is 10.0.405, because roll-forward otherwise selects the newer one.
 
 Run the sample or package-specific command you changed, and include that command in your pull request notes. For broad changes, also run the full test suite and coverage command listed in [Local verification](#local-verification).
 
@@ -42,7 +42,7 @@ the repository root, even when invoked from a subdirectory. Use root-relative pr
 | --- | --- |
 | `task restore` | Check that the solution restores with the committed NuGet lock files. |
 | `task build` | Build the solution. |
-| `task test` | Build and run the solution's tests. After a matching build, use `task test -- --no-build`. |
+| `task test` | Build and run the solution's tests. After a matching build, use `task test -- --no-build`. Projects that opt in to [test sharding](./guides/test-sharding.md) run as several parallel test hosts and print one summary per host. |
 | `task format:check` | Check whether .NET formatting would change files. Use `task format` to apply the edits. |
 | `task evidence:plan` | Preview the checks selected for changes against `origin/main`. |
 | `task evidence` | Run the selected checks or reuse the verified pass for unchanged worktree inputs. See [local verification](#local-verification) for scope and prerequisites. |

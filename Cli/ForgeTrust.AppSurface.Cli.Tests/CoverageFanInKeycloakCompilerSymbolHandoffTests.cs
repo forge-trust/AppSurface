@@ -7,6 +7,8 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
+[Trait("TestGroup", "lifecycle-cli")]
 public sealed class CoverageFanInKeycloakCompilerSymbolHandoffTests
 {
     [Theory]

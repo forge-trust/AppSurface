@@ -656,10 +656,12 @@ packages:
     commercial_status: not_applicable
     release_notes_path: releases/unreleased.md
     order: 57
-    note: Private coverage execution, local receipt coordination and package-owned normalization runtime restored through the public Coverage facade, CLI and Evidence packages; it is not a direct-install integration surface.
+    note: Private coverage execution, local receipt coordination and package-owned normalization runtime restored through the public Coverage facade, CLI and Evidence packages; it is not a direct-install integration surface. It depends on Core for the shared path checks, so its consumers also restore Core's Microsoft.Extensions hosting and logging closure.
     depends_on:
+      - ForgeTrust.AppSurface.Core
       - ForgeTrust.AppSurface.Evidence.Contracts
     expected_dependency_package_ids:
+      - ForgeTrust.AppSurface.Core
       - ForgeTrust.AppSurface.Evidence.Contracts
   - project: Evidence/ForgeTrust.AppSurface.Evidence.Supervision/ForgeTrust.AppSurface.Evidence.Supervision.csproj
     classification: excluded

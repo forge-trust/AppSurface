@@ -44,7 +44,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
       - name: Bind the complete current source and fixed selector
         shell: bash
         run: |
@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          # The private 10.0.402 SDK remains the only compiler host. The
+          # The private 10.0.405 SDK remains the only compiler host. The
           # distribution SDK supplies the complete OS-matched runtime image;
           # none of its SDK/packs content is copied into the protected runtime.
           # Retain the known Azure/EC2 runner mirror configuration, then select canonical HTTPS.

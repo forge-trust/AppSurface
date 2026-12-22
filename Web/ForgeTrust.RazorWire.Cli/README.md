@@ -162,6 +162,8 @@ extras:
     publishPath: /CNAME
 ```
 
+Use plain scalar keys and spell out each entry. YAML anchors and aliases fail validation with `RWEXPORT007`. The exporter loads the document before checking the schema, so keep [YamlDotNet 18.1.2 or later](https://github.com/YamlDotNet/YamlDotNet/releases/tag/v18.1.2) when overriding dependencies to prevent recursive keys from crashing the export.
+
 `source` resolves relative to the manifest directory and must stay under that directory without symlink or reparse traversal. `publishPath` is a publish-root file path, not a route: it must start with `/`, must not contain traversal, encoded slashes, query strings, fragments, protocols, control characters, or invalid filesystem segments, and is matched case-insensitively against exporter-owned paths.
 
 For GitHub Pages branch or folder publishing with a custom domain:

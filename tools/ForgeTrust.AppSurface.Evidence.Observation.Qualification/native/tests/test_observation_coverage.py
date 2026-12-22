@@ -62,7 +62,7 @@ class ObservationCoverageTests(unittest.TestCase):
         self.artifact = self.root / "observation-coverage"
         self.commit = "a" * 40
         self.tree = "b" * 40
-        self.build = {"sdk_version": "10.0.402", "tool": {
+        self.build = {"sdk_version": "10.0.405", "tool": {
             "directories": {}, "files": {
                 coverage.MODULE + ".dll": {"sha256": "original"},
                 worker_hits.QUALIFICATION_MODULE + ".dll": {"sha256": "original-qualification"},
@@ -163,7 +163,7 @@ class ObservationCoverageTests(unittest.TestCase):
         self.assertEqual(verify.call_count, 3)
         self.assertEqual(binding.decode((self.artifact / "receipt.json").read_bytes()), {
             "schemaVersion": 2, "selector": "None", "commit": self.commit, "tree": self.tree,
-            "sdk": "10.0.402", "repository": "forge-trust/AppSurface",
+            "sdk": "10.0.405", "repository": "forge-trust/AppSurface",
             "runId": "101", "runAttempt": "2", "reportSha256": binding.digest(byte_content),
             "sourceCaptureSha256": binding.digest((self.evidence / "source.json").read_bytes()),
             "replayResultSha256": binding.digest(replay),
