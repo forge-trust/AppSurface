@@ -30,15 +30,15 @@ internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation inv
     public string? Dotnet { get; set; }
 
     /// <summary>Gets or sets a distributed phase. Omit all distributed options for the complete local check.</summary>
-    [CommandOption("phase", Description = "Distributed scan. Plan selects a route, head or base writes a report, and verify checks all reports.")]
+    [CommandOption("phase", Validators = [typeof(NonblankOptionValidator)], Description = "Distributed scan. Plan selects a route, head or base writes a report, and verify checks all reports.")]
     public string? Phase { get; set; }
 
     /// <summary>Gets or sets the compiler owner partition for a head or base capture.</summary>
-    [CommandOption("shard", Description = "Worker name for head or base. Use the exact group and optional configuration from the path-policy workflow matrix.")]
+    [CommandOption("shard", Validators = [typeof(NonblankOptionValidator)], Description = "Worker name for head or base. Use the exact group and optional configuration from the path-policy workflow matrix.")]
     public string? Shard { get; set; }
 
     /// <summary>Gets or sets the run-specific report directory. Each capture creates a new file.</summary>
-    [CommandOption("reports", Description = "Directory shared by the distributed phases of one comparison.")]
+    [CommandOption("reports", Validators = [typeof(NonblankOptionValidator)], Description = "Directory shared by the distributed phases of one comparison.")]
     public string? Reports { get; set; }
 
     /// <inheritdoc />
