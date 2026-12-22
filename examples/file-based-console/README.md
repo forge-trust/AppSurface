@@ -10,7 +10,7 @@ Install the pinned .NET SDK or a newer .NET 10 SDK. Copy `Program.cs` and `appse
 
 ```sh
 dotnet --version
-# 10.0.402 or a newer 10.0 SDK
+# 10.0.405 or a newer 10.0 SDK
 ```
 
 Set `sample_root`, `sample_dir`, and `caller_dir` to the absolute paths you created, then change to `caller_dir`:
@@ -57,4 +57,4 @@ To exercise the negative paths, run the app with `--not-a-switch` and with `insp
 
 The local `[OptionConfigKey]` marker names a Config key. CliFx's `[CommandOption]` owns switch parsing. `ReadSettings` reads `Demo:Port` only when `--port` is omitted, reads the other scalar settings individually, and loads the secret from the separate `Demo:Credentials` root. This keeps an invalid lower-priority port from failing the command when an explicit value is supplied. `Validator.ValidateObject(..., validateAllProperties: true)` validates the assembled settings instance. The JSON file declares the typed secret destination, and the local provider returns the same fixed synthetic marker on each run.
 
-Exact package pins are `ForgeTrust.AppSurface.Console` `0.2.0-preview.14`, `ForgeTrust.AppSurface.Config` `0.2.0-preview.14`, and `Microsoft.Extensions.Hosting` `10.0.14`. This file-based app disables Native AOT and trimming because Config's typed secret composition uses runtime JSON metadata. For the canonical checkout switch table, see the [PWA verifier guide](../../scripts/web-pwa/README.md#configure-a-run). For repository inventory, adoption guidance, and file-based tooling conventions, see the [repository tooling guide](../../guides/repository-tooling.md). The AppSurface Console package's command authoring contract is documented in the [Console README](../../Console/ForgeTrust.AppSurface.Console/README.md#command-authoring-with-clifx-3).
+Exact package pins are `ForgeTrust.AppSurface.Console` `0.2.0-preview.14`, `ForgeTrust.AppSurface.Config` `0.2.0-preview.14`, and `Microsoft.Extensions.Hosting` `10.0.16`. This file-based app disables Native AOT and trimming because Config's typed secret composition uses runtime JSON metadata. For the canonical checkout switch table, see the [PWA verifier guide](../../scripts/web-pwa/README.md#configure-a-run). For repository inventory, adoption guidance, and file-based tooling conventions, see the [repository tooling guide](../../guides/repository-tooling.md). The AppSurface Console package's command authoring contract is documented in the [Console README](../../Console/ForgeTrust.AppSurface.Console/README.md#command-authoring-with-clifx-3).
