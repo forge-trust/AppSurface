@@ -10385,24 +10385,26 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             if (request.OperationName == "dotnet pack")
             {
                 var (artifactsDirectory, packageVersion) = ReadPackArguments(request);
-                var projectPath = request.Arguments[1];
-                var packageId = WebPackage;
-                if (projectPath.EndsWith(LikeC4Project, StringComparison.Ordinal))
+                foreach (var projectPath in ReadPackProjects(request))
                 {
-                    packageId = LikeC4Package;
+                    var packageId = WebPackage;
+                    if (projectPath.EndsWith(LikeC4Project, StringComparison.Ordinal))
+                    {
+                        packageId = LikeC4Package;
+                    }
+                    else if (projectPath.Contains("Web.Tailwind", StringComparison.Ordinal))
+                    {
+                        packageId = "ForgeTrust.AppSurface.Web.Tailwind";
+                    }
+                    WritePackage(
+                        artifactsDirectory,
+                        packageId,
+                        packageVersion,
+                        EmptyDependencies,
+                        rawEntries: string.Equals(packageId, "ForgeTrust.AppSurface.Web.Tailwind", StringComparison.Ordinal)
+                            ? TailwindMainPackageEntries()
+                            : null);
                 }
-                else if (projectPath.Contains("Web.Tailwind", StringComparison.Ordinal))
-                {
-                    packageId = "ForgeTrust.AppSurface.Web.Tailwind";
-                }
-                WritePackage(
-                    artifactsDirectory,
-                    packageId,
-                    packageVersion,
-                    EmptyDependencies,
-                    rawEntries: string.Equals(packageId, "ForgeTrust.AppSurface.Web.Tailwind", StringComparison.Ordinal)
-                        ? TailwindMainPackageEntries()
-                        : null);
             }
 
             if (scenario == TailwindProofCase.LikeC4Failed && request.OperationName == "LikeC4 packed consumer proof")

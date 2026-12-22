@@ -50,7 +50,7 @@ public sealed partial class PackageArtifactValidationTests
         Assert.True(File.Exists(request.ArtifactManifestPath));
         Assert.Single(coverageProof.Requests);
         Assert.Single(docsProof.Requests);
-        Assert.Equal(["dotnet restore", "dotnet build", "dotnet pack", "dotnet pack"], runner.Requests.Select(item => item.OperationName));
+        Assert.Equal(["dotnet restore", "dotnet build", "dotnet pack"], runner.Requests.Select(item => item.OperationName));
 
         // Publication uses the default resolver policy. The artifact verification opt-in must not make the blocked
         // package publishable, and the gate must run before reading an artifact manifest or issuing commands.
@@ -108,7 +108,7 @@ public sealed partial class PackageArtifactValidationTests
         Assert.False(File.Exists(proofReportPath));
         Assert.Empty(coverageProof.Requests);
         Assert.Empty(docsProof.Requests);
-        Assert.Equal(["dotnet restore", "dotnet build", "dotnet pack", "dotnet pack"], runner.Requests.Select(item => item.OperationName));
+        Assert.Equal(["dotnet restore", "dotnet build", "dotnet pack"], runner.Requests.Select(item => item.OperationName));
     }
 
     // protects=pre-proof command failure invalidates evidence from an earlier run; fails_when=a failed restore leaves a passed Cloud Tasks report; no_claim=does not exercise a real NuGet restore.
@@ -213,13 +213,17 @@ public sealed partial class PackageArtifactValidationTests
             if (request.OperationName == "dotnet pack")
             {
                 var (output, version) = ReadPackArguments(request);
-                var project = request.Arguments[1];
-                var packageId = project.EndsWith(CloudTasksProject, StringComparison.Ordinal)
-                    ? CloudTasksPackage
-                    : project.EndsWith(WebProject, StringComparison.Ordinal)
-                        ? WebPackage
-                        : throw new InvalidOperationException($"Unexpected pack target '{project}'.");
-                WritePackage(output, packageId, version, EmptyDependencies);
+                var packed = ReadPackProjects(request);
+                Assert.Equal([WebProject, CloudTasksProject], packed);
+                foreach (var projectPath in packed)
+                {
+                    var packageId = projectPath.EndsWith(CloudTasksProject, StringComparison.Ordinal)
+                        ? CloudTasksPackage
+                        : projectPath.EndsWith(WebProject, StringComparison.Ordinal)
+                            ? WebPackage
+                            : throw new InvalidOperationException($"Unexpected pack target '{projectPath}'.");
+                    WritePackage(output, packageId, version, EmptyDependencies);
+                }
             }
 
             return Task.FromResult(new CommandRunResult(string.Empty, string.Empty));

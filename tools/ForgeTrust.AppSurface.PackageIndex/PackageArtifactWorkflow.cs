@@ -176,47 +176,10 @@ internal sealed class PackageArtifactWorkflow
             cancellationToken,
             includeStandardOutputOnFailure: true);
 
-        foreach (var entry in plan.Entries)
+        foreach (var group in PackageProjectBatch.Group(request.RepositoryRoot, plan.Entries,
+            entry => IsTemplate(entry) ? null : entry.ProjectPath, PackageProjectBatch.PackLimit))
         {
-            string? templateStageRoot = null;
-            var packArguments = new List<string>
-            {
-                "pack", entry.ProjectPath, "--configuration", "Release", "--no-restore", "--no-build",
-                "--output", request.ArtifactsOutputPath, $"/p:Version={request.PackageVersion}",
-                $"/p:PackageVersion={request.PackageVersion}", $"/p:RepositoryCommit={request.SourceCommit ?? string.Empty}",
-                "/p:ContinuousIntegrationBuild=true", $"/p:DeterministicTimestamp={CloudTasksPackageConsumerProof.DeterministicPackageTimestamp}"
-            };
-            try
-            {
-                if (string.Equals(entry.PackageId, DurableTemplateStaging.PackageId, StringComparison.OrdinalIgnoreCase))
-                {
-                    templateStageRoot = Path.Join(Path.GetTempPath(), "appsurface-template-stage-" + Guid.NewGuid().ToString("N"));
-                    if (OperatingSystem.IsMacOS() && templateStageRoot.StartsWith("/var/", StringComparison.Ordinal)) templateStageRoot = "/private" + templateStageRoot;
-                    if (OperatingSystem.IsMacOS() && templateStageRoot.StartsWith("/tmp/", StringComparison.Ordinal)) templateStageRoot = "/private" + templateStageRoot;
-                    Directory.CreateDirectory(templateStageRoot);
-                    var staged = DurableTemplateStaging.Stage(Path.Join(request.RepositoryRoot, DurableTemplateStaging.ContentPath),
-                        Path.Join(templateStageRoot, "content"), request.PackageVersion);
-                    packArguments.Add($"/p:TemplateContentRoot={staged}");
-                }
-                await RunRepositoryCommandAsync(
-                request,
-                packArguments,
-                "dotnet pack",
-                entry.ProjectPath,
-                "pack",
-                "packing",
-                PackTimeoutMilliseconds,
-                cancellationToken);
-            }
-            finally
-            {
-                if (templateStageRoot is not null)
-                {
-                    DurableTemplateStaging.RequireRegularPath(templateStageRoot);
-                    Directory.Delete(templateStageRoot, recursive: true);
-                }
-            }
-
+            await PackAsync(request, group, cancellationToken);
         }
 
         var report = _validator.Validate(
@@ -449,6 +412,70 @@ internal sealed class PackageArtifactWorkflow
         if (string.IsNullOrWhiteSpace(request.Source))
         {
             throw new PackageIndexException("Package source must be provided.");
+        }
+    }
+
+    private static bool IsTemplate(PackagePublishPlanEntry entry) =>
+        string.Equals(entry.PackageId, DurableTemplateStaging.PackageId, StringComparison.OrdinalIgnoreCase);
+
+    private async Task PackAsync(PackageArtifactRequest request, IReadOnlyList<PackagePublishPlanEntry> group,
+        CancellationToken cancellationToken)
+    {
+        var first = group[0];
+        DirectoryInfo? scratch = null;
+        try
+        {
+            var project = first.ProjectPath;
+            string? staged = null;
+            if (IsTemplate(first))
+            {
+                scratch = Directory.CreateTempSubdirectory("appsurface-template-stage-");
+                if (OperatingSystem.IsMacOS() && (scratch.FullName.StartsWith("/var/", StringComparison.Ordinal)
+                    || scratch.FullName.StartsWith("/tmp/", StringComparison.Ordinal)))
+                {
+                    scratch = new DirectoryInfo("/private" + scratch.FullName);
+                }
+
+                staged = DurableTemplateStaging.Stage(PathUtils.PathUnder(request.RepositoryRoot, DurableTemplateStaging.ContentPath),
+                    PathUtils.PathUnder(scratch.FullName, "content"), request.PackageVersion);
+            }
+            else if (group.Count > 1)
+            {
+                scratch = Directory.CreateTempSubdirectory("appsurface-pack-");
+                project = PathUtils.PathUnder(scratch.FullName, "packages.proj");
+                await File.WriteAllTextAsync(project,
+                    PackageProjectBatch.PackDriver(request.RepositoryRoot, group.Select(entry => entry.ProjectPath)),
+                    cancellationToken);
+            }
+
+            var arguments = new List<string>
+            {
+                "pack", project, "--configuration", "Release", "--no-restore", "--no-build",
+                "--output", request.ArtifactsOutputPath, $"/p:Version={request.PackageVersion}",
+                $"/p:PackageVersion={request.PackageVersion}", $"/p:RepositoryCommit={request.SourceCommit ?? string.Empty}",
+                "/p:ContinuousIntegrationBuild=true", $"/p:DeterministicTimestamp={CloudTasksPackageConsumerProof.DeterministicPackageTimestamp}"
+            };
+            if (staged is not null)
+            {
+                arguments.Add($"/p:TemplateContentRoot={staged}");
+            }
+
+            await RunRepositoryCommandAsync(request, arguments, "dotnet pack",
+                group.Count > 1 ? $"{group.Count} package projects" : project,
+                "pack", "packing", PackTimeoutMilliseconds, cancellationToken,
+                includeStandardOutputOnFailure: group.Count > 1);
+        }
+        finally
+        {
+            if (scratch is not null)
+            {
+                if (IsTemplate(first))
+                {
+                    DurableTemplateStaging.RequireRegularPath(scratch.FullName);
+                }
+
+                scratch.Delete(recursive: true);
+            }
         }
     }
 

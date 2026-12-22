@@ -9,6 +9,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- The SDK hosts the metadata task and supplies its matching evaluation engine. -->
+    <Reference Include="Microsoft.Build.Framework" HintPath="$(MSBuildToolsPath)/Microsoft.Build.Framework.dll" />
+    <Reference Include="Microsoft.Build" HintPath="$(MSBuildToolsPath)/Microsoft.Build.dll" Private="false" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.PackageIndex.Tests" />
     <Compile Include="../../ForgeTrust.AppSurface.Core/PathUtils.Lexical.cs" Link="PathUtils.Lexical.cs" />
     <Compile Include="../ForgeTrust.AppSurface.Evidence.Validation/PackageEvidenceFileNames.cs" Link="PackageEvidenceFileNames.cs" />

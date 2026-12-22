@@ -81,6 +81,26 @@ remains authored content; after that, retain the markers exactly.
    paths with Cobertura paths. A fixture nested inside this checkout must use that explicit root: the CLI's
    automatic Git-root detection otherwise selects the outer checkout and cannot match consumer-relative paths.
 
+## Package evaluation and packing
+
+Each `gate`, `verify` and `verify-packages` invocation discovers the manifest candidates afresh.
+[Package metadata evaluation](./DotNetProjectMetadataProvider.Batch.cs) loads adjacent ordinary projects
+in one [SDK task](./PackageMetadataTask.cs). It reads the same properties and project references as a
+single-project query, including multi-target frameworks and references with `ReferenceOutputAssembly=false`.
+The task never builds the candidates. A missing, partial or reordered response fails the command.
+The 120-second evaluation budget applies to each SDK invocation.
+
+After the solution restore and Release build, [artifact verification](./PackageArtifactWorkflow.cs) packs
+the selected projects in manifest order. A [temporary traversal](./PackageProjectBatch.cs) runs their
+`Pack` targets sequentially with the same version, commit, output directory and deterministic timestamp.
+It groups at most ten projects per 180-second invocation and stops on the first failure. The
+[Durable template](../../start-here/durable-worker.md) has a dedicated pack so its staged content
+cannot affect another package. Archive validation and isolated consumer installs still run separately.
+
+A project with a local `MSBuild.rsp` or an inherited `Directory.Build.rsp` runs directly for both operations.
+These files only apply to the SDK entry project. A traversal would otherwise silently lose the project's
+switches. Single projects also run directly. No process shares evaluation state across commands or commits.
+
 ## Chooser install commands
 
 Set `prerelease_install: true` in the [package manifest](https://github.com/forge-trust/AppSurface/blob/main/packages/package-index.yml) for a public, publishable
