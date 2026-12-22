@@ -105,6 +105,12 @@ writer cannot hide a reader cleanup failure. The tests retain the expected SQLST
 assertions, and immediate fence-release checks. A held real backend must still fail observation; the barrier neither retries
 the preflight, makes a rejected caller succeed, nor renews its deadline.
 
+The [second-pair drift tests](../ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.SecondPairDrift.cs)
+prepare the canonical role recipe once for database-local mutations. Each case creates a separate database
+from the prepared catalog, verifies its initial signature, runs the three callers and drops the database
+without forcing connections closed. Role flags, membership and renames affect the entire PostgreSQL cluster.
+Keep those cases on dedicated servers. New diagnostic categories use a dedicated server by default.
+
 The manifest authorizes the expected set; database policies and ACLs are evidence only. Checks require every expected
 role to resolve exactly once and be a restricted LOGIN leaf with no forbidden attributes, membership edges, or
 database/package-object ownership; exact raw runtime targets on all managed policies; exactly the heartbeat runtime

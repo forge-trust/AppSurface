@@ -494,6 +494,9 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
             Assert.True(await command.ExecuteScalarAsync() is true);
         }
 
+        /// <summary>Closes idle owner connections before a database rename or drop without touching caller sessions.</summary>
+        internal void ClearIdleOwnerConnections() => _ownerDataSource.Clear();
+
         internal async Task MutateAsync(string mutation)
         {
             await using var command = _ownerDataSource.CreateCommand(mutation);
