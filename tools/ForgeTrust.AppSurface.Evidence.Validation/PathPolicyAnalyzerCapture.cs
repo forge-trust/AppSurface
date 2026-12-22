@@ -65,10 +65,28 @@ internal static partial class PathPolicyCompilation
         await File.WriteAllTextAsync(import, targets.ToString(), cancellationToken);
 
         var shared = !PathComparer.Equals(root, workspace.SnapshotRoot);
+        var solution = RepositorySolution.PathIn(root);
+        if (!shared)
+        {
+            // The SDK follows ProjectReferences from the selected roots using the original solution's
+            // configuration. Owners outside the solution still go through supplemental capture below.
+            var entries = owners.Values.Select(key => workspace.OwnerFor(key).EntryPath).ToHashSet(PathComparer);
+            var projects = XDocument.Load(solution).Descendants("Project")
+                .Select(element => (string?)element.Attribute("Path")).OfType<string>()
+                .Where(path => entries.Contains(path.Replace('\\', '/'))).ToArray();
+            workspace.ReportProgress?.Invoke($"merge-base solution filter selected {projects.Length} project roots");
+            if (projects.Length == 0)
+                return;
+
+            var filter = PathUtils.PathUnder(directory, "merge-base.slnf");
+            var contents = JsonSerializer.Serialize(new { solution = new { path = solution, projects } });
+            await File.WriteAllTextAsync(filter, contents, cancellationToken);
+            solution = filter;
+        }
         var label = shared ? "shared solution build" : "merge-base solution build";
         var stage = new SdkStage(PathPolicyStageKind.Batch, "solution", TimeSpan.FromMinutes(10), label, RepositorySolution.FileName);
         var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet,
-            ["build", RepositorySolution.PathIn(root), "--configuration", workspace.Configuration, "-v:minimal",
+            ["build", solution, "--configuration", workspace.Configuration, "-v:minimal",
                 shared ? "--no-restore" : "-p:RestoreLockedMode=true",
                 "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
                 $"-p:{PathPolicyMsBuild.CaptureImportProperty}={PathPolicyMsBuild.EscapePath(import)}"], root);
