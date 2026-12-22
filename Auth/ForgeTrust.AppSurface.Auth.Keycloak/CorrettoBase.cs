@@ -101,10 +101,9 @@ internal sealed class CorrettoModuleCheck(CorrettoBase? expected)
         var parent = item.LastIndexOf('/');
         var parts = entry.EntryType == TarEntryType.SymbolicLink && !target.StartsWith('/') && parent > 0
             ? item[..parent].Split('/').ToList() : [];
-        foreach (var part in target.Split('/'))
+        var segments = target.Split('/').Where(static part => part is not ("" or "."));
+        foreach (var part in segments)
         {
-            if (part is "" or ".")
-                continue;
             if (part == "..")
             {
                 if (parts.Count > 0)

@@ -22,6 +22,8 @@ The [internal resolution API](../RuntimePackageResolution.cs) is a test seam. It
 4. Call `KeycloakSecurity.ResolveRuntimePackagesAsync(seed, trust, bindings, update, state)` with the reviewed seed digest and files for this snapshot. The host stages the selected candidates by stable ID. The resolver independently derives the permitted versions from the signed index, then verifies the supplied files. A missing or wrong selected file fails the attempt. `RuntimePackageResolution.Write()` returns a path-free preview receipt. Preview never advances acceptance.
 5. Pass that result and the current trust policy to the internal `CaptureAsync` overload. It repeats authorization and resolution against verified private copies. Supplying only a derived recipe and digests to the ordinary overload is rejected. Retain `Write(plan.Digest)` as `resolution.json` with the canonical policy, receipt chain, exact recipe and [retained objects](material-retention.md). Never overwrite earlier receipts. A captured plan can materialize again without resolving. Reopening old receipts under current revocations, separately authorized rollback and persistent store transactions remain pending. Never lower the automatic floor on rollback.
 
+Both operations report failures through [Keycloak diagnostics](diagnostics.md). If the token is already cancelled, preview reports `Cancelled` in the `Acquisition` phase and candidate capture reports it in the `Capture` phase. Both report `None` for effects and `NoRetry` for recovery. Capture creates no snapshot in this case. Handle the [typed exception](../Models.cs) without logging local paths or raw causes.
+
 ### Package choices
 
 | Name | Signed origin | Controlled mode | Floor |

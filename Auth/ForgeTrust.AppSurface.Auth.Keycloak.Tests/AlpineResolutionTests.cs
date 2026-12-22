@@ -265,16 +265,42 @@ public sealed partial class AlpineResolutionTests
     {
         using var fixture = new Candidate();
         var stopped = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve(token: new CancellationToken(true)));
-        Assert.Equal(KeycloakFailureCode.Cancelled, stopped.Code);
+        AssertCancelled(stopped, KeycloakSafePhase.Acquisition);
         File.Delete(fixture.Path("apk-zlib"));
         var missing = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
         Assert.Equal(KeycloakFailureCode.MaterialUnavailable, missing.Code);
+        Assert.DoesNotContain(fixture.Image.Root, missing.ToString(), StringComparison.Ordinal);
+        Assert.Null(missing.InnerException);
         var bytes = File.ReadAllBytes(fixture.Path("apk-index"));
         bytes[^12] ^= 1;
         File.WriteAllBytes(fixture.Path("apk-index"), bytes);
         var invalid = await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
             fixture.Resolve(state: fixture.State with { SnapshotDigest = KeycloakSecurity.Hash(bytes) }));
         Assert.Equal(KeycloakFailureCode.ProvenanceRejected, invalid.Code);
+    }
+
+    /// <summary>Cancellation at the candidate boundary reports a safe failure before creating any snapshot.</summary>
+    [Fact]
+    public async Task CancelledCandidateCaptureLeavesNoSnapshot()
+    {
+        using var fixture = new Candidate();
+        var candidate = await fixture.Resolve();
+        var destination = fixture.Path("cancelled-snapshot");
+        var stopped = await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
+            KeycloakSecurity.CaptureAsync(candidate, fixture.Trust, destination, new CancellationToken(true)));
+        AssertCancelled(stopped, KeycloakSafePhase.Capture);
+        Assert.DoesNotContain(destination, stopped.ToString(), StringComparison.Ordinal);
+        Assert.False(Path.Exists(destination));
+    }
+
+    private static void AssertCancelled(KeycloakSecurityException stopped, KeycloakSafePhase phase)
+    {
+        Assert.Equal(KeycloakFailureCode.Cancelled, stopped.Code);
+        Assert.Equal(phase, stopped.Phase);
+        Assert.Equal(RuntimeUpdatePolicy.Template, stopped.OperationId);
+        Assert.Equal(KeycloakEffectState.None, stopped.Effect);
+        Assert.Equal(KeycloakRecoveryClass.NoRetry, stopped.Recovery);
+        Assert.Null(stopped.InnerException);
     }
 
     /// <summary>Require a fresh policy for upstream changes and reject lower accepted revisions independently of the base.</summary>

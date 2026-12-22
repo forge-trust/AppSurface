@@ -220,10 +220,11 @@ public sealed partial class AlpineResolutionTests
         };
         var db = new StringBuilder();
         var world = new StringBuilder("apk-tools\n");
-        foreach (var p in candidate.Inventory)
+        var inventory = mutation == "inventory"
+            ? candidate.Inventory.Where(p => p.Name != "busybox")
+            : candidate.Inventory;
+        foreach (var p in inventory)
         {
-            if (mutation == "inventory" && p.Name == "busybox")
-                continue;
             if (p.Name == "apk-tools")
             {
                 db.Append(InstalledRecord(mutation == "unchanged-size" ? p with { Size = p.Size + 1 } : p));
@@ -234,7 +235,7 @@ public sealed partial class AlpineResolutionTests
             files["usr/share/fixture/" + p.Name] = Encoding.UTF8.GetBytes(mutation == "payload" && p.Name == "busybox" ? "wrong" : p.Version);
         }
         if (mutation == "duplicate-package")
-            db.Append(db.ToString());
+            db.Append(db);
         if (mutation == "checksum")
             db.Replace("C:Q1", "C:invalid");
         if (mutation == "unchanged-field")

@@ -130,6 +130,10 @@ public sealed partial class AlpineResolutionTests
             "jvm/default-jvm/lib/modules"))]);
         Reject([.. prefix, Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "usr/lib/redirect",
             "../../" + Modules))]);
+        Reject([.. prefix, Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "usr/lib/redirect",
+            "./jvm//other/../default-jvm/jre/./lib/modules"))]);
+        Reject([.. prefix, Layer.Create(w => Link(w, TarEntryType.HardLink, "opt/redirect",
+            "usr//lib/./jvm/default-jvm/lib/modules"))]);
         foreach (var directory in new[] { "/usr/lib/jvm/java-21-amazon-corretto/lib", "/usr/lib/jvm/default-jvm/lib" })
             Reject([.. prefix, Layer.Create(w =>
             {
@@ -142,6 +146,7 @@ public sealed partial class AlpineResolutionTests
         {
             FileMember(w, "etc/.wh.retired");
             Link(w, TarEntryType.SymbolicLink, "opt/other-link", "/opt/other/modules");
+            Link(w, TarEntryType.SymbolicLink, "usr/lib/unrelated", "./jvm//default-jvm/../other/lib/modules");
             Link(w, TarEntryType.SymbolicLink, "opt/tool", "/other/jre/bin/java");
             Link(w, TarEntryType.SymbolicLink, "opt/alt", "/usr/lib/other/default-jvm");
         });
