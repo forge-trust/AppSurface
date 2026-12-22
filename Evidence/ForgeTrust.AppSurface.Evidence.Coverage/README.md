@@ -20,8 +20,10 @@ The CLI workflow and [prepared EvidenceHost](../ForgeTrust.AppSurface.Evidence.A
 
 [Producer identity](./EvidenceProducerIdentity.cs) asks Git for the worktree root and absolute common
 directory together on each observation. A multiline path makes that response ambiguous, so the reader
-requests each path individually. It retains the separate index and working-tree inventories and checks
-the inventory again after hashing. A linked worktree needs its own root and the correct common directory.
+requests each path individually. The first inventory uses tagged, NUL-delimited Git records to distinguish
+untracked filenames from index entries, including submodules with no checkout. If the combined query
+exceeds the capture limit, the reader retries with separate bounded queries. It always rechecks the
+working-tree inventory after hashing. A linked worktree needs its own root and the correct common directory.
 
 The [receipt payload reader and writer](EvidenceReceiptPayload.cs) verify, restore, and stage immutable files. The key lease retains authority and quota decisions and closes all validation and restore handles before invalidating an owned payload. This ordering lets Windows retire the directory after the reader releases its handles. Invalidation clears only matching settled authority. If deletion cannot be confirmed, the retired payload and its quota charge remain.
 
@@ -192,8 +194,11 @@ separate two-minute setup deadline.
 The [workflow fault cases](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInWorkflowTests.cs)
 share a read-only checkout and healthy payloads for each gate mode. Each case republishes only the
 stages it needs to a private store with new registrations and completion markers. Positive controls
-verify both modes before mutation. Tests that change source, exercise setup or check publication
-itself must create their own checkout and run the affected stages directly.
+verify both modes before mutation. Read-only workflow cases can use the original checkout with
+private producer inputs, run IDs and stores. A test that changes source, Git configuration or
+history must clone the template first. The [visual baseline cases](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselineGitFixtureTests.cs)
+clone their committed screenshot baseline for every patch. Publication tests run the stages under
+test directly, and setup tests create the fixture from scratch.
 
 `CoverageFanInEngineRequest.RawCoveragePaths` is the frozen native project-to-original-report transport for indexed inventories of one or more projects; supervised collection always uses this form, including for one project. The [native collection implementation](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageFanInNativeCollection.cs) binds attachments to successful timings invocations, preserves byte-exact originals with an explicit ordered index and independently verifies their canonical projection. The [capture reader](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageFanInCapture.cs) requires exact manifest/index/timings/file inventories during import and every subsequent operation. The legacy single-project `RawCoveragePath` form keeps its established filenames and is checked against the same raw-derived projection. `CoverageFanInBundle.AuxiliaryFiles` retains all validated auxiliary payloads so import preserves every original without granting transport-tree custody. Publication reserves the existing storage inventory limit, including its completion marker; native project inventories leave room for four metadata/coverage payloads. See the [public contract](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md#request-and-result-reference) for defaults, file names and API selectors.
 

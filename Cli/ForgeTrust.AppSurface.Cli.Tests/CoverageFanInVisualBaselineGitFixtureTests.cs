@@ -9,10 +9,13 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Exercises the public v3 workflow against pinned Git objects for screenshot baseline replacements.</summary>
 [Collection("CoverageGate process state")]
-public sealed class CoverageFanInVisualBaselineGitFixtureTests
+public sealed class CoverageFanInVisualBaselineGitFixtureTests(
+    CoverageFanInVisualBaselineGitFixtureTests.SharedGitRepository template)
+    : IClassFixture<CoverageFanInVisualBaselineGitFixtureTests.SharedGitRepository>
 {
     private const string VisualBaselineDiffPolicy = "appsurface-visual-baseline-png-v1";
     private const string StrictDiffPolicy = "appsurface-git-patch-v1";
+    private const string InitialSource = "public class Example {\n}\n";
     private const string ScreenshotPath =
         "Web/ForgeTrust.RazorWire.IntegrationTests/VisualBaselines/AppSurfaceDocsLight/home-desktop-1440x1000.png";
 
@@ -21,10 +24,52 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
     private static readonly byte[] ReplacementPng = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC");
 
+    /// <summary>Provides one committed read-only source image for private visual-baseline checkouts.</summary>
+    public sealed class SharedGitRepository : IDisposable
+    {
+        private readonly TestDirectory _temp = TestDirectory.Create();
+        private readonly Lazy<Task<CoverageSourceIdentity>> _source;
+
+        /// <summary>Creates the fixture holder without touching process-wide environment variables.</summary>
+        public SharedGitRepository() => _source = new(InitializeAsync);
+
+        internal string Repository => TestPathUtils.PathUnder(_temp.Path, "repo");
+
+        internal Task<CoverageSourceIdentity> SourceAsync() => _source.Value;
+
+        private async Task<CoverageSourceIdentity> InitializeAsync()
+        {
+            _temp.WriteFile(TestPathUtils.RelativePath("repo", "checks/Verification.csproj"),
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+            _temp.WriteFile(TestPathUtils.RelativePath("repo", "src/Example.cs"), InitialSource);
+            _temp.WriteFile("repo/.gitattributes", "*.png -diff\n");
+            var screenshot = TestPathUtils.PathUnder(Repository, ScreenshotPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(screenshot)!);
+            File.WriteAllBytes(screenshot, OriginalPng);
+
+            await GitAsync("init");
+            await GitAsync("config", "user.email", "coverage-tests@example.invalid");
+            await GitAsync("config", "user.name", "AppSurface coverage tests");
+            await GitAsync("add", "-A");
+            await GitAsync("commit", "-m", "fixture baseline");
+            return await CoverageFanInFixtureSource.ReadAsync(Repository);
+        }
+
+        private async Task GitAsync(params string[] arguments)
+        {
+            var result = await TestGitCommandRunner.RunAsync(Repository, arguments,
+                TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(5), isolateSystemAndGlobalConfig: true);
+            Assert.True(result.ExitCode == 0, result.StandardError);
+        }
+
+        /// <inheritdoc />
+        public void Dispose() => _temp.Dispose();
+    }
+
     [Fact]
     public async Task Visual_baseline_and_measured_source_patch_are_accepted_and_verified()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(template);
         await fixture.CommitPatchAsync(replaceScreenshot: true, changeSource: true);
         fixture.UseVisualBaselinePolicy();
         await fixture.CaptureAsync(Report(sourceLine: 2, hits: 1));
@@ -52,7 +97,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
     [Fact]
     public async Task Screenshot_only_patch_verifies_zero_measured_changes()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(template);
         await fixture.CommitPatchAsync(replaceScreenshot: true, changeSource: false);
         fixture.UseVisualBaselinePolicy();
         await fixture.CaptureAsync(Report(sourceLine: 1, hits: 1));
@@ -82,7 +127,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
     [Fact]
     public async Task Visual_baseline_opt_in_keeps_uncovered_text_below_threshold()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(template);
         await fixture.CommitPatchAsync(replaceScreenshot: true, changeSource: true);
         fixture.UseVisualBaselinePolicy(minPatchLine: 95, minPatchBranch: 85);
         await fixture.CaptureAsync(Report(sourceLine: 2, hits: 0, aggregateLineCovered: 0, aggregateBranchCovered: 0));
@@ -106,7 +151,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
     [Fact]
     public async Task Omitted_visual_baseline_selector_keeps_the_strict_v3_diff_default()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(template);
         await fixture.CommitPatchAsync(replaceScreenshot: true, changeSource: false);
         fixture.UseStrictV3Policy();
         await fixture.CaptureAsync(Report(sourceLine: 1, hits: 1));
@@ -131,7 +176,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
     [InlineData("rename-within")]
     public async Task VisualBaselinePolicyRefusesStructuralScreenshotChanges(string operation)
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(template);
         var existing = TestPathUtils.PathUnder(fixture.Repository, ScreenshotPath);
         var sibling = Path.Join(Path.GetDirectoryName(existing), "another-home.png");
         switch (operation)
@@ -158,7 +203,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
     [InlineData("diff=custom")]
     public async Task PinnedAttributesForcingTextDiffRejectAcceptance(string attribute)
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(template);
         fixture.Temp.WriteFile("repo/.gitattributes", $"*.cs {attribute}\n");
         await fixture.CommitPatchAsync(replaceScreenshot: true, changeSource: true);
         fixture.UseVisualBaselinePolicy();
@@ -175,7 +220,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
     [Fact]
     public async Task ScreenshotListedAsInstrumentedSourceRejectsAcceptance()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(template);
         await fixture.CommitPatchAsync(replaceScreenshot: true, changeSource: false);
         fixture.UseVisualBaselinePolicy();
         var report = Report(sourceLine: 1, hits: 1).Replace("src/Example.cs", ScreenshotPath, StringComparison.Ordinal);
@@ -238,7 +283,6 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
     {
         private const string SourcePath = "src/Example.cs";
         private const string ProjectPath = "checks/Verification.csproj";
-        private const string InitialSource = "public class Example {\n}\n";
         private const string ChangedSource = "public class Example {\n    public int Added => 1;\n}\n";
         private const string TimingsJson = """{"configuration":"Release","coverageDriver":"collector","merge":{"exitCode":0},"artifacts":{"coverageFiles":1},"projects":[{"project":"checks/Verification.csproj","exitCode":0,"executionStatus":"completed","coverageArtifactStatus":"produced"}]}""";
 
@@ -246,7 +290,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
         private readonly string? _previousStore = Environment.GetEnvironmentVariable(PolicyStoreEnvironment);
 
         internal TestDirectory Temp { get; } = TestDirectory.Create();
-        internal string Repository => Path.Join(Temp.Path, "repo");
+        internal string Repository => TestPathUtils.PathUnder(Temp.Path, "repo");
         internal string Captured => Path.Join(Temp.Path, "captured");
         internal string Composed => Path.Join(Temp.Path, "composed");
         internal string Accepted => Path.Join(Temp.Path, "accepted");
@@ -255,29 +299,29 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
         internal string BaseCommit { get; private set; } = null!;
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
 
-        internal static async Task<Fixture> CreateAsync()
+        internal static async Task<Fixture> CreateAsync(SharedGitRepository template)
         {
             var fixture = new Fixture();
-            Environment.SetEnvironmentVariable(PolicyStoreEnvironment, Path.Join(fixture.Temp.Path, "store"));
-            fixture.Temp.WriteFile("producer/coverage.xml", string.Empty);
-            fixture.Temp.WriteFile("producer/timings.json", TimingsJson);
-            fixture.Temp.WriteFile(TestPathUtils.RelativePath("repo", ProjectPath),
-                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
-            fixture.Temp.WriteFile(TestPathUtils.RelativePath("repo", SourcePath), InitialSource);
-            fixture.Temp.WriteFile("repo/.gitattributes", "*.png -diff\n");
-            fixture.WritePng(OriginalPng);
-            await fixture.GitAsync("init");
-            await fixture.GitAsync("config", "user.email", "coverage-tests@example.invalid");
-            await fixture.GitAsync("config", "user.name", "AppSurface coverage tests");
-            await fixture.GitAsync("add", "-A");
-            await fixture.GitAsync("commit", "-m", "fixture baseline");
-            fixture.BaseCommit = await fixture.GitOutputAsync("rev-parse", "HEAD");
-            var tree = await fixture.GitOutputAsync("rev-parse", "HEAD^{tree}");
-            var sdkVersion = await fixture.DotnetVersionAsync();
-            fixture.Policy = new(new(fixture.BaseCommit, tree, sdkVersion, "Release"),
-                new("local", "visual-baseline-tests", Guid.NewGuid().ToString("N"), 1),
-                [ProjectPath], [], new(CoverageGateMode.AggregateOnly));
-            return fixture;
+            try
+            {
+                var source = await template.SourceAsync();
+                Environment.SetEnvironmentVariable(PolicyStoreEnvironment,
+                    TestPathUtils.PathUnder(fixture.Temp.Path, "store"));
+                fixture.Temp.WriteFile("producer/coverage.xml", string.Empty);
+                fixture.Temp.WriteFile("producer/timings.json", TimingsJson);
+                await RunProcessAsync("git", fixture.Temp.Path,
+                    ["clone", "--local", template.Repository, fixture.Repository], isolateGitEnvironment: true);
+                fixture.BaseCommit = source.Commit;
+                fixture.Policy = new(source,
+                    new("local", "visual-baseline-tests", Guid.NewGuid().ToString("N"), 1),
+                    [ProjectPath], [], new(CoverageGateMode.AggregateOnly));
+                return fixture;
+            }
+            catch
+            {
+                fixture.Dispose();
+                throw;
+            }
         }
 
         internal void UseVisualBaselinePolicy(decimal minPatchLine = 95, decimal minPatchBranch = 85) =>
@@ -302,14 +346,12 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
             if (replaceScreenshot) WritePng(ReplacementPng);
             if (changeSource) Temp.WriteFile(TestPathUtils.RelativePath("repo", SourcePath), ChangedSource);
             await GitAsync("add", "-A");
-            await GitAsync("commit", "-m", "visual baseline and optional source change");
+            await GitAsync("-c", "user.email=coverage-tests@example.invalid", "-c",
+                "user.name=AppSurface coverage tests", "commit", "-m", "visual baseline and optional source change");
+            var source = await CoverageFanInFixtureSource.ReadAsync(Repository);
             Policy = Policy with
             {
-                Source = Policy.Source with
-                {
-                    Commit = await GitOutputAsync("rev-parse", "HEAD"),
-                    Tree = await GitOutputAsync("rev-parse", "HEAD^{tree}")
-                }
+                Source = source
             };
         }
 
@@ -357,9 +399,6 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllBytes(path, bytes);
         }
-
-        private async Task<string> DotnetVersionAsync() =>
-            (await RunProcessAsync("dotnet", Temp.Path, ["--version"])).Trim();
 
         private Task GitAsync(params string[] args) =>
             RunProcessAsync("git", Repository, args, isolateGitEnvironment: true);
