@@ -183,7 +183,7 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
     public void BelowLimit_AllowsFreshExecutionWithoutDeletingAnything()
     {
         var state = new LocalEvidenceOutput.ManagedRun(PathUnder(Scratch, "package-restore"))
-            { RetainedBytes = LocalEvidenceDiskBudget.EstimatedRunBytes - 1 };
+        { RetainedBytes = LocalEvidenceDiskBudget.EstimatedRunBytes - 1 };
         state.RequireProducerCapacity(true, _ => LocalEvidenceDiskBudget.RequiredFreeBytes);
         state.RequireProducerCapacity(false, _ => throw new Xunit.Sdk.XunitException("Unexpected disk read"));
         Assert.False(state.Deferred);
