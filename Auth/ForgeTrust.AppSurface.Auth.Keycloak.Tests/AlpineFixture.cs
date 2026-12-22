@@ -35,13 +35,15 @@ internal sealed class AlpineFixture : IDisposable
 
     /// <summary>
     /// Builds a signed index and packages keyed by their APK filenames. An alternate BusyBox version
-    /// adds its three origin-related packages to the index for candidate-selection tests.
+    /// adds its three origin-related packages to the index for candidate-selection tests. The
+    /// noarch index override changes only the binsh record, leaving its portable control intact.
     /// </summary>
     internal (byte[] Index, Dictionary<string, byte[]> Packages) Snapshot(
         string architecture = "x86_64",
         string busyboxVersion = "1.37.0-r34",
         string? alternateBusybox = null,
-        bool busyboxUpgrade = false)
+        bool busyboxUpgrade = false,
+        bool noarchBinshIndex = false)
     {
         var definitions = new List<PackageDefinition>
         {
@@ -68,7 +70,8 @@ internal sealed class AlpineFixture : IDisposable
                 busyboxUpgrade && definition.Name == "busybox");
             var package = Sign(control).Concat(data).ToArray();
             packages.Add($"{definition.Name}-{definition.Version}.apk", package);
-            AppendIndex(index, definition, architecture, control, package.Length);
+            var indexArch = noarchBinshIndex && definition.Name == "busybox-binsh" ? "noarch" : architecture;
+            AppendIndex(index, definition, indexArch, control, package.Length);
         }
 
         var indexMember = Archive(writer => WriteFile(writer, "APKINDEX", Encoding.UTF8.GetBytes(index.ToString())));

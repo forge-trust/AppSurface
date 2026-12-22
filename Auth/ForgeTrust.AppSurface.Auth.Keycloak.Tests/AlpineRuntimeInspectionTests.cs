@@ -47,6 +47,53 @@ public sealed partial class AlpineResolutionTests
         }
     }
 
+    /// <summary>Retained BusyBox triggers depend on the modified directories, including removed files.</summary>
+    [Theory]
+    [InlineData("openssl", "usr/lib/libcrypto.so.3", null, false)]
+    [InlineData("zlib", "usr/lib/libz.so.1", null, false)]
+    [InlineData("zlib", "usr/bin/tool", null, true)]
+    [InlineData("zlib", "usr/bin/sub/tool", null, false)]
+    [InlineData("zlib", "usr/lib/modules/release/module", null, true)]
+    [InlineData("zlib", "usr/lib/modules/release/sub/module", null, false)]
+    [InlineData("zlib", "usr/lib/libz.so.1", "sbin/old", true)]
+    public void PartialUpgradeChecksExactBusyboxTrigger(string origin, string payload, string? removed, bool trigger)
+    {
+        const string patterns = "/bin /usr/bin /sbin /usr/sbin /lib/modules/* /usr/lib/modules/*";
+        var prior = RuntimeUpdatePolicy.Names.Append("apk-tools").Select(name => BasePackage(name, "aarch64")).ToDictionary(p => p.Name);
+        var installed = prior.Values.ToDictionary(p => p.Name, p => p with
+        {
+            Version = p.Origin switch { "busybox" => "1.37.0-r35", "openssl" => "3.5.10-r0", "zlib" => "1.4-r0", _ => p.Version }
+        });
+        foreach (var p in installed.Values.Where(p => p.Origin != origin))
+            prior[p.Name] = p;
+        var controls = RuntimeUpdatePolicy.Names.ToDictionary(name => name, _ =>
+            new AlpineRepository.VerifiedPackage("aarch64", [], "", new Dictionary<string, AlpineRepository.Script>(), null, ""));
+        controls["busybox"] = controls["busybox"] with
+        {
+            Scripts = new Dictionary<string, AlpineRepository.Script> { [".trigger"] = new([1], (UnixFileMode)493, 0, 0) },
+            Triggers = patterns,
+            Files = [new("bin/busybox", "", null, 493, 0, 0, "")]
+        };
+        string[] upgrades = origin == "openssl" ? ["libcrypto3", "libssl3"] : ["zlib"];
+        var log = InstallHeader("aarch64");
+        for (int i = 0; i < upgrades.Length; i++)
+        {
+            var name = upgrades[i];
+            var path = name == "libssl3" ? "usr/lib/libssl.so.3" : payload;
+            controls[name] = controls[name] with { Files = [new(path, "", null, 420, 0, 0, "")] };
+            log.Append($"({i + 1}/{upgrades.Length}) Upgrading {name} ({prior[name].Version} -> {installed[name].Version})\n");
+        }
+
+        Assert.Equal("20808", Check(trigger));
+        Assert.Throws<InvalidDataException>(() => Check(!trigger));
+        controls["busybox"] = controls["busybox"] with { Triggers = "/bin /usr/*" };
+        Assert.Equal("Unsupported BusyBox trigger patterns.", Assert.Throws<InvalidDataException>(() => Check(trigger)).Message);
+
+        string Check(bool include) => AlpineInstallMetadata.VerifyLog([], Encoding.UTF8.GetBytes(log.ToString()
+            + (include ? "Executing busybox-1.37.0-r35.trigger\n" : "") + "OK: 1.0 MiB in 7 packages\n"),
+            prior, installed, controls, removed is null ? [] : [removed], 1 << 20);
+    }
+
     /// <summary>Even a pinned base cannot authorize a conflicting account, invalid ownership or unsupported runtime facts.</summary>
     [Theory]
     [InlineData("root-group", "Unsupported base account layout.")]
@@ -179,18 +226,25 @@ public sealed partial class AlpineResolutionTests
         var db = new StringBuilder();
         foreach (var name in RuntimeUpdatePolicy.Names.Append("apk-tools").Order(StringComparer.Ordinal))
         {
-            var (origin, version) = name switch
-            {
-                "apk-tools" => ("apk-tools", "3.0.9-r0"),
-                "libcrypto3" or "libssl3" => ("openssl", "3.5.9-r0"),
-                "zlib" => ("zlib", "1.3.2-r1"),
-                _ => ("busybox", "1.37.0-r31")
-            };
-            db.Append(InstalledRecord(new(name, version, origin, arch, "Q1" + Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(name))[..20]), 123, [], [])));
-            files["usr/share/fixture/" + name] = Encoding.UTF8.GetBytes(version);
+            var package = BasePackage(name, arch);
+            db.Append(InstalledRecord(package));
+            files["usr/share/fixture/" + name] = Encoding.UTF8.GetBytes(package.Version);
         }
         files[RuntimeUpdatePolicy.Installed] = Encoding.UTF8.GetBytes(db.ToString());
         return files;
+    }
+
+    private static AlpinePackage BasePackage(string name, string arch)
+    {
+        var (origin, version) = name switch
+        {
+            "apk-tools" => ("apk-tools", "3.0.9-r0"),
+            "libcrypto3" or "libssl3" => ("openssl", "3.5.9-r0"),
+            "zlib" => ("zlib", "1.3.2-r1"),
+            _ => ("busybox", "1.37.0-r31")
+        };
+        var identity = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(name))[..20];
+        return new(name, version, origin, arch, "Q1" + Convert.ToBase64String(identity), 123, [], []);
     }
 
     private static string InstalledRecord(AlpinePackage p)
@@ -308,17 +362,23 @@ public sealed partial class AlpineResolutionTests
         return TinyImageFixture.Create(runtimeFiles: files, architecture: architecture, prefix: [.. prefix, changes]);
     }
 
-    private static string InstallLog(RuntimePackageResolution candidate, string architecture)
+    private static StringBuilder InstallHeader(string arch)
     {
-        var log = new StringBuilder("initial\n\nRunning `apk --no-network --no-cache --repositories-file /dev/null add");
+        var log = new StringBuilder("\nRunning `apk --no-network --no-cache --repositories-file /dev/null add");
         foreach (var file in RuntimeUpdatePolicy.Names.Select(x => x + ".apk").Order(StringComparer.Ordinal))
             log.Append(" /tmp/appsurface-apks/").Append(file);
         log.Append("` at 2026-12-21 03:42:20\n");
-        log.Append($"apk-tools 3.0.9-r0, compiled for {RuntimeUpdatePolicy.Architecture("linux/" + architecture)}.\n");
+        return log.Append($"apk-tools 3.0.9-r0, compiled for {arch}.\n");
+    }
+
+    private static string InstallLog(RuntimePackageResolution candidate, string architecture)
+    {
+        var arch = RuntimeUpdatePolicy.Architecture("linux/" + architecture);
+        var log = InstallHeader(arch).Insert(0, "initial\n");
         var number = 0;
         foreach (var name in new[] { "busybox", "busybox-binsh", "zlib", "libcrypto3", "libssl3", "ssl_client" })
         {
-            var old = name switch { "zlib" => "1.3.2-r1", "libcrypto3" or "libssl3" => "3.5.9-r0", _ => "1.37.0-r31" };
+            var old = BasePackage(name, arch).Version;
             var version = candidate.Inventory.Single(x => x.Name == name).Version;
             log.Append($"({++number}/6) Upgrading {name} ({old} -> {version})\n");
         }

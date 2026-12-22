@@ -54,6 +54,8 @@ internal sealed class CorrettoModuleCheck(CorrettoBase? expected)
     internal CorrettoBase? Finish(JsonElement layers, ImmutableArray<string> diffIds, string? javaHome,
         IReadOnlyDictionary<string, ObservedFile> merged)
     {
+        if (unresolved.Count != 0)
+            throw new InvalidDataException("Unresolved Corretto module alias.");
         if (!merged.TryGetValue(CorrettoBase.ModulePath, out var modules)
             || OciReader.Ancestors(modules.Path).Any(p => !merged.TryGetValue(p, out var parent) || parent.Type != "directory")
             || (expected is not null && (modules != expected.Modules || javaHome != expected.JavaHome)))
@@ -82,8 +84,7 @@ internal sealed class CorrettoModuleCheck(CorrettoBase? expected)
         else if (preflight.ModuleLength is not null || item.StartsWith(CorrettoBase.ModulePath + "/", StringComparison.Ordinal)
             || (entry.EntryType != TarEntryType.Directory && CorrettoBase.ModulePath.StartsWith(item + "/", StringComparison.Ordinal))
             || (IsRuntimeAlias(item) && (merged.ContainsKey(item) || layer >= expected?.Layers.Length
-                || entry.EntryType != TarEntryType.SymbolicLink))
-            || IsModuleLink(entry, item))
+                || entry.EntryType != TarEntryType.SymbolicLink)))
             throw new InvalidDataException("Corretto module alias or substitution.");
     }
 
@@ -91,41 +92,105 @@ internal sealed class CorrettoModuleCheck(CorrettoBase? expected)
     private const string Jre = CorrettoBase.Home + "/jre";
     private static bool IsRuntimeAlias(string path) => path is DefaultJvm or Jre;
 
-    // Tar hard links are root-relative. Symlink targets are relative to the containing directory
-    // unless absolute. Never resolve image paths against the host filesystem.
-    private static bool IsModuleLink(TarEntry entry, string item)
+    private readonly Dictionary<string, HashSet<string>> dependents = new(StringComparer.Ordinal);
+    private readonly HashSet<string> pending = new(StringComparer.Ordinal);
+    private readonly HashSet<string> unresolved = new(StringComparer.Ordinal);
+
+    /// <summary>Invalidate links that traversed a removed link, including descendants removed by a whiteout.</summary>
+    internal void Removing(ObservedFile file)
     {
-        if (entry.EntryType is not (TarEntryType.SymbolicLink or TarEntryType.HardLink))
-            return false;
-        var target = entry.LinkName.TrimEnd('/');
-        var parent = item.LastIndexOf('/');
-        var parts = entry.EntryType == TarEntryType.SymbolicLink && !target.StartsWith('/') && parent > 0
-            ? item[..parent].Split('/').ToList() : [];
-        var segments = target.Split('/').Where(static part => part is not ("" or "."));
-        foreach (var part in segments)
-        {
-            if (part == "..")
-            {
-                if (parts.Count > 0)
-                    parts.RemoveAt(parts.Count - 1);
-            }
-            else if (part == "default-jvm" && parts is ["usr", "lib", "jvm"])
-                parts.Add("java-21-amazon-corretto");
-            else if (part != "jre" || parts is not ["usr", "lib", "jvm", "java-21-amazon-corretto"])
-                parts.Add(part);
-        }
-        // A link to a parent creates another route to the file even when the child was
-        // declared first. Only the stock JVM aliases may point at the canonical Java home.
-        var resolved = string.Join('/', parts);
-        if (IsRuntimeAlias(item))
-            return resolved != CorrettoBase.Home;
-        return resolved == CorrettoBase.ModulePath || CorrettoBase.ModulePath.StartsWith(resolved + "/", StringComparison.Ordinal);
+        if (unresolved.Contains(file.Path))
+            throw new InvalidDataException("Unresolved Corretto module alias.");
+        if (file.LinkTarget is not null && dependents.TryGetValue(file.Path, out var affected))
+            pending.UnionWith(affected);
     }
+
+    /// <summary>
+    /// Check each completed operation before the next one can hide it. Track even missing components
+    /// so a later link definition rechecks forward references without scanning the whole archive.
+    /// </summary>
+    internal void CheckLinks(IReadOnlyDictionary<string, ObservedFile> merged, OciReader.Deadline deadline, ObservedFile? added = null)
+    {
+        if (added?.LinkTarget is not null)
+            pending.Add(added.Path);
+        if (added is not null && (added.LinkTarget is not null || unresolved.Count != 0)
+            && dependents.TryGetValue(added.Path, out var affected))
+            pending.UnionWith(affected);
+        foreach (var path in pending)
+        {
+            deadline.Check();
+            if (!merged.TryGetValue(path, out var link) || link.LinkTarget is null)
+                continue;
+            var (resolved, missingParent) = ResolveLink(link, merged, deadline);
+            if (IsRuntimeAlias(path) ? resolved == CorrettoBase.Home : !ProtectsModules(resolved))
+                unresolved.Remove(path);
+            // A forward reference such as tool-bin/.. may denote an unrelated directory.
+            // Never defer a previously resolved link exposed by removing its intermediary.
+            else if (missingParent && (path == added?.Path || unresolved.Contains(path)))
+                unresolved.Add(path);
+            else
+                throw new InvalidDataException("Corretto module alias or substitution.");
+        }
+        pending.Clear();
+    }
+
+    // Resolve solely within the image. Consume a linked component before the following "..".
+    // Count total expansions, including repeated visits, to bound cycles and nested targets.
+    private (string Path, bool MissingParent) ResolveLink(ObservedFile origin,
+        IReadOnlyDictionary<string, ObservedFile> merged, OciReader.Deadline deadline)
+    {
+        int remaining = 40;
+        bool missingParent = false;
+        var result = Follow(origin);
+        return (result, missingParent);
+
+        string Follow(ObservedFile link)
+        {
+            var target = link.LinkTarget!;
+            if (--remaining < 0 || target.Length == 0 || target.Length > OciReader.DefaultLimits.MaxPathLength)
+                throw new InvalidDataException("Corretto link resolution exceeds the bounded profile.");
+            var current = link.Type == "hardlink" || target.StartsWith('/') ? "" : OciReader.Parent(link.Path);
+            var parts = target.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            for (var i = 0; i < parts.Length; i++)
+            {
+                var part = parts[i];
+                if (part == ".")
+                    continue;
+                if (part == "..")
+                {
+                    if (current.Length > 0 && !merged.ContainsKey(current))
+                        missingParent = true;
+                    current = OciReader.Parent(current);
+                    continue;
+                }
+                current = OciReader.Join(current, part);
+                if (current.Length > OciReader.DefaultLimits.MaxPathLength)
+                    throw new InvalidDataException("Corretto link path exceeds the bounded profile.");
+                deadline.AccountMetadata(current, origin.Path);
+                if (!dependents.TryGetValue(current, out var users))
+                    dependents.Add(current, users = new(StringComparer.Ordinal));
+                users.Add(origin.Path);
+                if (merged.TryGetValue(current, out var next) && next.LinkTarget is not null)
+                {
+                    // A hard link to a symlink can re-anchor its relative text at another parent.
+                    if (link.Type == "hardlink" && i == parts.Length - 1 && next.Type == "symlink")
+                        throw new InvalidDataException("Ambiguous Corretto hard link to a symbolic link.");
+                    current = Follow(next);
+                }
+                else if (IsRuntimeAlias(current))
+                    current = CorrettoBase.Home;
+            }
+            return current;
+        }
+    }
+
+    private static bool ProtectsModules(string path) => path.Length == 0 || path == CorrettoBase.ModulePath
+        || CorrettoBase.ModulePath.StartsWith(path + "/", StringComparison.Ordinal);
 
     /// <summary>Whiteout victims include the enclosing directory for opaque markers, including image root.</summary>
     internal static void CheckWhiteout(string victim)
     {
-        if (victim.Length == 0 || IsRuntimeAlias(victim) || victim == CorrettoBase.ModulePath || CorrettoBase.ModulePath.StartsWith(victim + "/", StringComparison.Ordinal))
+        if (IsRuntimeAlias(victim) || ProtectsModules(victim))
             throw new InvalidDataException("Corretto modules cannot be hidden by a whiteout.");
     }
 }

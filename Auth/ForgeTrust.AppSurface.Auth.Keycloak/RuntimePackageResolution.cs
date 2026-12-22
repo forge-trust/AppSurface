@@ -291,8 +291,12 @@ public static partial class KeycloakSecurity
         var index = await ReadAsync("apk-index", AlpineRepository.IndexLimit).ConfigureAwait(false);
         Require(Hash(index) == state.SnapshotDigest, "Acquired snapshot differs.");
         var candidates = AlpineRepository.Index(index, key, update, limits, token);
-        var selected = AlpinePackageSelection.Select(update.Packages, candidates, installed, state.HighWater,
-            RuntimeUpdatePolicy.Architecture(update.Platform), token);
+        var architecture = RuntimeUpdatePolicy.Architecture(update.Platform);
+        var selected = AlpinePackageSelection.Select(update.Packages, candidates, installed, state.HighWater, architecture, token);
+        // The signed busybox-binsh control may say noarch, but the recipe binds the target-specific index.
+        if (selected.Any(item => item.Architecture != architecture))
+            throw KeycloakDiagnostics.Failure(KeycloakFailureCode.Unsupported, KeycloakSafePhase.Acquisition,
+                RuntimeUpdatePolicy.Template, KeycloakEffectState.None, "Use target-specific Alpine index records for all six packages.");
         var hashes = new Dictionary<string, string>(StringComparer.Ordinal) { ["apk-index"] = state.SnapshotDigest };
         var installedSelection = new List<AlpinePackage>();
         var packages = ImmutableArray.CreateBuilder<RuntimePackageSpec>();

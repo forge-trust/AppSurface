@@ -136,6 +136,41 @@ public sealed partial class AlpineResolutionTests
         Assert.Equal(KeycloakFailureCode.DigestMismatch, mismatch.Code);
     }
 
+    /// <summary>The signed binsh control can be portable, but the selected index entry must name the target.</summary>
+    [Fact]
+    public async Task PreviewRejectsNoarchIndexBeforeOpeningAnyApk()
+    {
+        using var fixture = new Candidate();
+        var candidate = await fixture.Resolve();
+        var runtime = candidate.Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
+        Assert.Equal("x86_64", runtime.RequiredPackages.Single(p => p.Name == "busybox-binsh").Architecture);
+        Assert.Equal("noarch", candidate.Inventory.Single(p => p.Name == "busybox-binsh").Architecture);
+        KeycloakRecipeValidation.Validate(candidate.Recipe);
+
+        fixture.Replace("1.37.0-r34", noarchBinshIndex: true);
+        File.Delete(fixture.Path("apk-busybox"));
+        var error = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
+        Assert.Equal(KeycloakFailureCode.Unsupported, error.Code);
+    }
+
+    /// <summary>Default and empty immutable arrays must both produce a typed Alpine validation error.</summary>
+    [Fact]
+    public void AlpineComponentsRequireInitializedMain()
+    {
+        using var fixture = new Candidate();
+        var seed = fixture.Seed;
+        KeycloakRecipeValidation.Validate(seed);
+        var profile = seed.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
+        var snapshot = profile.RepositorySnapshots.Single();
+        foreach (var components in new ImmutableArray<string>[] { default, [], ["main", "main"] })
+        {
+            var invalid = profile with { RepositorySnapshots = [snapshot with { Components = components }] };
+            var recipe = seed with { Operations = [new KeycloakOperation.RuntimeProfileOperation(invalid)] };
+            Assert.Equal(KeycloakFailureCode.Invalid,
+                Assert.Throws<KeycloakSecurityException>(() => KeycloakRecipeValidation.Validate(recipe)).Code);
+        }
+    }
+
     /// <summary>Reject the Jackson operation whose embedded CLI source is fixed to the prior Keycloak release.</summary>
     [Fact]
     public void AlpineRequiresMatchingSourceAndClosedPackageSet()
@@ -547,9 +582,9 @@ public sealed partial class AlpineResolutionTests
                 .Add(RuntimeUpdatePolicy.MaterialId, KeycloakSecurity.Hash(update.Write()))
         };
 
-        internal void Replace(string version, bool busyboxUpgrade = false)
+        internal void Replace(string version, bool busyboxUpgrade = false, bool noarchBinshIndex = false)
         {
-            var (index, apks) = signer.Snapshot(arch, version, busyboxUpgrade: busyboxUpgrade);
+            var (index, apks) = signer.Snapshot(arch, version, busyboxUpgrade: busyboxUpgrade, noarchBinshIndex: noarchBinshIndex);
             File.WriteAllBytes(Path("apk-index"), index);
             foreach (var name in RuntimeUpdatePolicy.Names)
             {

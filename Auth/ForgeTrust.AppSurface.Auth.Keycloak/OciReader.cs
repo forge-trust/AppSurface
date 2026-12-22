@@ -240,7 +240,8 @@ internal sealed class OciReader
                     var victim = leaf == ".wh..wh..opq" ? Parent(item) : Join(Parent(item), leaf[4..]);
                     if (modules is not null)
                         CorrettoModuleCheck.CheckWhiteout(victim);
-                    RemoveLower(merged, victim, i, selectedState);
+                    RemoveLower(merged, victim, i, selectedState, modules);
+                    modules?.CheckLinks(merged, d);
                     continue;
                 }
 
@@ -252,13 +253,12 @@ internal sealed class OciReader
                     TarEntryType.HardLink => "hardlink",
                     _ => throw new InvalidDataException("Unsupported special node.")
                 };
-                if (kind != "directory")
-                    RemovePath(merged, item, selectedState);
-                else if (merged.TryGetValue(item, out var old) && old.Type != "directory")
-                    RemovePath(merged, item, selectedState);
+                if (kind != "directory" || merged.TryGetValue(item, out var old) && old.Type != "directory")
+                    RemovePath(merged, item, selectedState, modules);
                 byte[]? payload = null;
                 string hash = kind == "file" ? Hash(member.DataStream ?? Stream.Null, d, expected.PayloadPaths?.Contains(item) == true, limits.MaxPayloadBytes, out payload, selectedState?.CapturePath(item), new Action<int>(d.ConsumePayload), selectedState is null ? null : new Action<int>(selectedState.ConsumeSelected)) : "";
                 merged[item] = new ObservedFile(item, kind, hash, member.Length, (int)(member.Mode & (UnixFileMode)0xFFF), member.Uid, member.Gid, kind is "symlink" or "hardlink" ? member.LinkName : null, i, payload);
+                modules?.CheckLinks(merged, d, merged[item]);
                 if (merged.Count > limits.MaxPaths)
                     throw new InvalidDataException("Merged path count exceeds budget.");
             }
@@ -374,32 +374,39 @@ internal sealed class OciReader
     }
 
     /// <summary>Removes a lower-layer path subtree for a named or opaque whiteout.</summary>
-    internal static void RemoveLower(SortedDictionary<string, ObservedFile> m, string victim, int layer, SelectionState? selectedState = null)
+    internal static void RemoveLower(SortedDictionary<string, ObservedFile> m, string victim, int layer,
+        SelectionState? selectedState = null, CorrettoModuleCheck? modules = null)
     {
         foreach (string k in m.Keys.Where(k => (victim.Length == 0 ? m[k].Layer < layer : (k == victim || k.StartsWith(victim + "/", StringComparison.Ordinal)) && m[k].Layer < layer)).ToArray())
         {
+            modules?.Removing(m[k]);
             selectedState?.Remove(k);
             m.Remove(k);
         }
     }
 
     /// <summary>Removes a path and all descendants from the merged image view.</summary>
-    internal static void RemovePath(SortedDictionary<string, ObservedFile> m, string p, SelectionState? selectedState = null)
+    internal static void RemovePath(SortedDictionary<string, ObservedFile> m, string p, SelectionState? selectedState = null,
+        CorrettoModuleCheck? modules = null)
     {
         foreach (string k in m.Keys.Where(k => k == p || k.StartsWith(p + "/", StringComparison.Ordinal)).ToArray())
         {
+            modules?.Removing(m[k]);
             selectedState?.Remove(k);
             m.Remove(k);
         }
     }
 
-    private static string Parent(string p)
+    /// <summary>Return the image-relative parent, with an empty string denoting the image root.</summary>
+    internal static string Parent(string p)
     {
         int i = p.LastIndexOf('/');
         return i < 0 ? "" : p[..i];
     }
 
-    private static string Join(string a, string b) => a.Length == 0 ? b : a + "/" + b;
+    /// <summary>Append one component to an image-relative directory without consulting host path rules.</summary>
+    internal static string Join(string a, string b) => a.Length == 0 ? b : a + "/" + b;
+
     /// <summary>Validates and canonicalizes one OCI archive path without aliasing.</summary>
     internal static string SafePath(string p)
     {

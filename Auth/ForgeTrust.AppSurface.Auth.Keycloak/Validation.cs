@@ -207,7 +207,8 @@ public static class KeycloakRecipeValidation
         var architecture = RuntimeUpdatePolicy.Architecture(platform);
         if (profile.RuntimeOciIdentities.Length != 1 || profile.RuntimeOciIdentities[0]?.Platform != platform
             || !profile.RemovedPackages.IsEmpty || profile.RepositorySnapshots.Length != 1
-            || profile.RepositorySnapshots[0] is not { Suite: "v3.24", Components: ["main"] } snapshot
+            || profile.RepositorySnapshots[0] is not { Suite: "v3.24" } snapshot
+            || snapshot.Components.IsDefault || snapshot.Components is not ["main"]
             || snapshot.Architectures.IsDefault || !snapshot.Architectures.SequenceEqual([architecture])
             || !RuntimeUpdatePolicy.Digest(snapshot.Sha256) || !RuntimeUpdatePolicy.Digest(snapshot.SigningFingerprint)
             || snapshot.KeyringMaterialId != profile.RuntimeOciIdentities[0].ArchiveMaterialId

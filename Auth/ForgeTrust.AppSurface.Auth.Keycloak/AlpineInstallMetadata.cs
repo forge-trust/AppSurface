@@ -54,7 +54,7 @@ internal static class AlpineInstallMetadata
         var installedBytes = database.Split('\n').Where(line => line.StartsWith("I:", StringComparison.Ordinal))
             .Sum(line => long.TryParse(line.AsSpan(2), NumberStyles.None, CultureInfo.InvariantCulture, out var bytes)
                 ? bytes : throw new InvalidDataException("Invalid installed Alpine size."));
-        var day = VerifyLog(Before(Log), After(Log), prior, installed, packages, installedBytes);
+        var day = VerifyLog(Before(Log), After(Log), prior, installed, packages, retired, installedBytes);
         VerifyAccounts(original, packages["busybox"], prior["busybox"].Version != installed["busybox"].Version, day, Expect);
         return retired;
 
@@ -135,11 +135,13 @@ internal static class AlpineInstallMetadata
         }
     }
 
-    // The APK log is append-only. Match the pinned command, transaction and script sequence.
-    // Its UTC date constrains shadow day fields, never the trusted acquisition or receipt clock.
-    private static string VerifyLog(byte[] before, byte[] after, IReadOnlyDictionary<string, AlpinePackage> prior,
+    /// <summary>
+    /// Check the append-only APK log against the pinned command, upgrades, retired paths and script sequence.
+    /// Return the UTC day for shadow fields only. Acquisition and receipt clocks are independent.
+    /// </summary>
+    internal static string VerifyLog(byte[] before, byte[] after, IReadOnlyDictionary<string, AlpinePackage> prior,
         IReadOnlyDictionary<string, AlpinePackage> installed, IReadOnlyDictionary<string, AlpineRepository.VerifiedPackage> packages,
-        long installedBytes)
+        IEnumerable<string> retired, long installedBytes)
     {
         Require(after.AsSpan().StartsWith(before) && prior.ContainsKey("apk-tools") && packages.Keys.All(prior.ContainsKey),
             "Unsupported Alpine upgrade baseline.");
@@ -163,12 +165,34 @@ internal static class AlpineInstallMetadata
             if (packages[name].Scripts.ContainsKey(".post-upgrade"))
                 Match($"  Executing {name}-{version}.post-upgrade");
         }
-        if (upgrades.Length > 0 && packages["busybox"].Scripts.ContainsKey(".trigger"))
+        var changed = upgrades.SelectMany(name => packages[name].Files).Select(file => file.Path).Concat(retired);
+        if (BusyboxTriggered(packages["busybox"], upgrades.Contains("busybox"), changed))
             Match($"Executing busybox-{installed["busybox"].Version}.trigger");
         Match(FormattableString.Invariant($"OK: {installedBytes / 1048576d:F1} MiB in {installed.Count} packages"));
         Require(position == lines.Length - 1 && lines[^1] == "", "Unexpected Alpine transaction result.");
         return (stamp.ToUnixTimeSeconds() / 86400).ToString(CultureInfo.InvariantCulture);
 
         void Match(string line) => Require(position < lines.Length && lines[position++] == line, "Unexpected Alpine transaction.");
+    }
+
+    // apk-tools 3.0.9 checks all directories for a newly installed trigger owner and only
+    // modified directories for a retained owner. In this profile BusyBox always owns /bin.
+    private static bool BusyboxTriggered(AlpineRepository.VerifiedPackage busybox, bool upgraded, IEnumerable<string> changed)
+    {
+        if (!busybox.Scripts.ContainsKey(".trigger"))
+            return false;
+        var patterns = (busybox.Triggers ?? "").Split(' ').ToHashSet(StringComparer.Ordinal);
+        Require(patterns.All(p => p is "/bin" or "/usr/bin" or "/sbin" or "/usr/sbin" or "/lib/modules/*" or "/usr/lib/modules/*"),
+            "Unsupported BusyBox trigger patterns.");
+        if (upgraded)
+            return true;
+        foreach (var path in changed)
+        {
+            var directory = "/" + OciReader.Parent(path);
+            // FNM_PATHNAME lets the final '*' match exactly one directory component.
+            if (patterns.Contains(directory) || patterns.Contains(OciReader.Parent(directory) + "/*"))
+                return true;
+        }
+        return false;
     }
 }

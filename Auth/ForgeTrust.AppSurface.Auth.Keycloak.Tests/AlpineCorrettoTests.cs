@@ -142,10 +142,38 @@ public sealed partial class AlpineResolutionTests
             })]);
         Reject([.. prefix, Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "alias",
             "/usr/lib/jvm/java-21-amazon-corretto/jre/lib/modules"))]);
+        var indirect = Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "alias", "via/../lib/modules"));
+        var redirect = Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "via", "/usr/lib/jvm/default-jvm/jre/bin"));
+        Reject([.. prefix, indirect, redirect]);
+        Reject([.. prefix, redirect, indirect]);
+        var ambiguous = Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "root-view", "missing/.."));
+        Reject([.. prefix, ambiguous]);
+        Reject([.. prefix, ambiguous, Layer.Create(w => FileMember(w, "root-view"))]);
+        Reject([.. prefix, ambiguous, Layer.Create(w => w.WriteEntry(new UstarTarEntry(TarEntryType.Directory, "missing")))]);
+        var alternate = Layer.Create(w =>
+        {
+            Link(w, TarEntryType.SymbolicLink, CorrettoBase.Home + "/via", "/other/bin");
+            Link(w, TarEntryType.SymbolicLink, "alias", "/" + CorrettoBase.Home + "/via/../lib/modules");
+        });
+        Reject([.. prefix, alternate, Layer.Create(w => FileMember(w, CorrettoBase.Home + "/.wh.via"))]);
+        Reject([.. prefix, alternate, Layer.Create(w => FileMember(w, CorrettoBase.Home + "/via"))]);
+        Reject([.. prefix, Layer.Create(w =>
+        {
+            Link(w, TarEntryType.SymbolicLink, "other/source", "modules");
+            Link(w, TarEntryType.HardLink, CorrettoBase.Home + "/lib/copy", "other/source");
+        })]);
         var unrelated = Layer.Create(w =>
         {
             FileMember(w, "etc/.wh.retired");
             Link(w, TarEntryType.SymbolicLink, "opt/other-link", "/opt/other/modules");
+            Link(w, TarEntryType.SymbolicLink, "parent-view", "tool-bin/..");
+            Link(w, TarEntryType.SymbolicLink, "tool-bin", "/other/bin");
+            Link(w, TarEntryType.SymbolicLink, "other-view", "tool-bin/..");
+            Link(w, TarEntryType.SymbolicLink, "opt/forward", "via/../lib/modules");
+            Link(w, TarEntryType.SymbolicLink, "opt/via", "/other/bin");
+            Link(w, TarEntryType.SymbolicLink, "opt/reverse", "via/../lib/modules");
+            FileMember(w, "opt/ordinary");
+            Link(w, TarEntryType.HardLink, "opt/copy", "opt/ordinary");
             Link(w, TarEntryType.SymbolicLink, "usr/lib/unrelated", "./jvm//default-jvm/../other/lib/modules");
             Link(w, TarEntryType.SymbolicLink, "opt/tool", "/other/jre/bin/java");
             Link(w, TarEntryType.SymbolicLink, "opt/alt", "/usr/lib/other/default-jvm");
@@ -169,6 +197,97 @@ public sealed partial class AlpineResolutionTests
         }
     }
 
+    /// <summary>Image root, including a relative walk back to root, gives another route to the modules.</summary>
+    [Theory]
+    [InlineData("root-view", "/")]
+    [InlineData("opt/root-view", "///")]
+    [InlineData("root-view", ".")]
+    [InlineData("opt/root-view", "../..")]
+    [InlineData("root-view", "opt/..")]
+    public async Task CorrettoRejectsImageRootLinks(string path, string target)
+    {
+        var layer = Layer.Create(writer =>
+        {
+            ModuleParents(writer);
+            Link(writer, TarEntryType.SymbolicLink, path, target);
+            ModuleFile(writer, Modules, 11, 0);
+        });
+        using var fixture = new Candidate("arm64", layer);
+        var error = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
+        Assert.Equal(KeycloakFailureCode.DigestMismatch, error.Code);
+    }
+
+    /// <summary>Follow a linked directory before "..", including forward references and later hidden links.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task CorrettoChecksLinkedComponentsInEitherOrder(bool forward, bool hide)
+    {
+        var layer = Layer.Create(writer =>
+        {
+            ModuleParents(writer);
+            writer.WriteEntry(new UstarTarEntry(TarEntryType.Directory, CorrettoBase.Home + "/bin"));
+            if (forward)
+                Alias();
+            Link(writer, TarEntryType.SymbolicLink, "via", "/" + CorrettoBase.Home + "/bin");
+            if (!forward)
+                Alias();
+            if (hide)
+                FileMember(writer, "via");
+            ModuleFile(writer, Modules, 11, 0);
+            void Alias() => Link(writer, TarEntryType.SymbolicLink, "alias", "via/../lib/modules");
+        });
+        using var fixture = new Candidate("arm64", layer);
+        var error = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
+        Assert.Equal(KeycloakFailureCode.DigestMismatch, error.Code);
+    }
+
+    /// <summary>Cap total link expansion even when a cycle would never produce a complete path.</summary>
+    [Theory]
+    [InlineData(40, false, true)]
+    [InlineData(41, false, false)]
+    [InlineData(2, true, false)]
+    public async Task CorrettoBoundsArchiveLinkTraversal(int length, bool cycle, bool accepted)
+    {
+        var layer = Layer.Create(writer =>
+        {
+            ModuleParents(writer);
+            ModuleFile(writer, Modules, 11, 0);
+            for (int i = length; i > 0; i--)
+            {
+                var target = i < length ? $"link-{i + 1}" : cycle ? "link-1" : "unrelated";
+                Link(writer, TarEntryType.SymbolicLink, $"link-{i}", target);
+            }
+        });
+        using var fixture = new Candidate("arm64", layer);
+        if (accepted)
+            await fixture.Resolve();
+        else
+            Assert.Equal(KeycloakFailureCode.DigestMismatch,
+                (await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve())).Code);
+    }
+
+    /// <summary>Bound the expanded path as well as the individual link targets.</summary>
+    [Fact]
+    public void CorrettoBoundsExpandedTarget()
+    {
+        var check = new CorrettoModuleCheck(null);
+        var deadline = new OciReader.Deadline(default, 1024);
+        var links = new Dictionary<string, ObservedFile>();
+        Add("via", new string('a', 4094));
+        Add("at-limit", "via/b");
+        Assert.Throws<InvalidDataException>(() => Add("over-limit", "via/bb"));
+
+        void Add(string name, string target)
+        {
+            var link = new ObservedFile(name, "symlink", "", 0, 511, 0, 0, target, 0);
+            links.Add(name, link);
+            check.CheckLinks(links, deadline, link);
+        }
+    }
+
     /// <summary>Even an owner-pinned graph cannot substitute an alternate representation or omit an ancestor.</summary>
     [Fact]
     public async Task CorrettoRequiresCompleteCanonicalBaseMember()
@@ -181,6 +300,12 @@ public sealed partial class AlpineResolutionTests
             Layer.Create(w => { ModuleParents(w); Link(w, TarEntryType.HardLink, Modules, "other"); }),
             Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "usr/lib", "other")),
             Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "usr/lib/jvm/default-jvm", "unrelated")),
+            Layer.Create(w =>
+            {
+                ModuleParents(w);
+                Link(w, TarEntryType.SymbolicLink, "early", "/usr/lib/jvm/default-jvm/lib/modules");
+                ModuleFile(w, Modules, 11, 0);
+            }),
             Layer.Create(w => Link(w, TarEntryType.SymbolicLink, "alias", "../../../" + Modules)),
             Layer.Create(w => { ModuleParents(w); w.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, Modules)); })
         })
