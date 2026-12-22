@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 
 namespace ForgeTrust.AppSurface.PackageIndex.Tests;
@@ -10,6 +11,16 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
 {
     private const string PackageVersion = "0.0.0-ci.42";
     private const string RequiredPackageProjectUrl = "https://appsurface.dev";
+
+    // Keep fixture expectations independent of the production StableDocsDependencyContract.
+    private const string AngleSharpVersion = "1.11.3";
+    private const string AngleSharpCssVersion = "1.6.1";
+    private const string HtmlSanitizerVersion = "11.0.103";
+    private const string StableDocsDependencyElements = $"""
+        <dependency id="AngleSharp" version="[{AngleSharpVersion}]" />
+        <dependency id="AngleSharp.Css" version="[{AngleSharpCssVersion}]" />
+        <dependency id="HtmlSanitizer" version="[{HtmlSanitizerVersion}]" />
+        """;
 
     private readonly string _repositoryRoot;
 
@@ -956,22 +967,12 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         string dependencyId,
         string dependencyVersion)
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                [dependencyId] = dependencyVersion
-            });
+        var dependencies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [dependencyId] = dependencyVersion
+        };
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencies));
 
         Assert.Contains("ASPKG139", error.Message, StringComparison.Ordinal);
         Assert.Contains(dependencyId, error.Message, StringComparison.Ordinal);
@@ -990,22 +991,10 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [InlineData("HtmlSanitizer")]
     public void PackageArtifactValidator_RejectsMissingRequiredDocsDependencyFromStablePackage(string missingDependencyId)
     {
-        var dependencies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["AngleSharp"] = "[1.11.3]",
-            ["AngleSharp.Css"] = "[1.6.1]",
-            ["HtmlSanitizer"] = "[11.0.103]"
-        };
+        var dependencies = StableDocsDependencies();
         dependencies.Remove(missingDependencyId);
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(artifactDirectory, "ForgeTrust.AppSurface.Docs", "1.0.0", dependencies);
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencies));
 
         Assert.Contains("ASPKG139", error.Message, StringComparison.Ordinal);
         Assert.Contains($"'{missingDependencyId}' at '<missing>'", error.Message, StringComparison.Ordinal);
@@ -1014,26 +1003,15 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_RejectsVersionlessRequiredDocsDependencyFromStablePackage()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: """
-                <dependencies>
-                  <dependency id="AngleSharp" version="[1.11.3]" />
-                  <dependency id="AngleSharp.Css" />
-                  <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                </dependencies>
-                """);
+        var dependencyXml = $"""
+            <dependencies>
+              <dependency id="AngleSharp" version="[{AngleSharpVersion}]" />
+              <dependency id="AngleSharp.Css" />
+              <dependency id="HtmlSanitizer" version="[{HtmlSanitizerVersion}]" />
+            </dependencies>
+            """;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml));
 
         Assert.Contains("'AngleSharp.Css' at '<versionless>'", error.Message, StringComparison.Ordinal);
     }
@@ -1041,20 +1019,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_RejectsStableDocsPackageWithoutDependencyContainer()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: string.Empty);
-
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml: string.Empty));
 
         Assert.Contains("container 'root/default' declares 'AngleSharp' at '<missing>'", error.Message, StringComparison.Ordinal);
     }
@@ -1062,147 +1027,71 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_RejectsStableDocsDependencyWithoutIdentityOrVersion()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: "<dependencies><dependency /></dependencies>");
+        var dependencyXml = "<dependencies><dependency /></dependencies>";
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml));
 
         Assert.Contains("container 'root/default' declares 'HtmlSanitizer' at '<missing>'", error.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void PackageArtifactValidator_RejectsWrongExactAngleSharpVersionFromStablePackage()
-    {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["AngleSharp"] = "[0.17.1]",
-                ["AngleSharp.Css"] = "[1.6.1]",
-                ["HtmlSanitizer"] = "[11.0.103]"
-            });
-
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
-
-        Assert.Contains("'AngleSharp' at '[0.17.1]'", error.Message, StringComparison.Ordinal);
-        Assert.Contains("expected '[1.11.3]'", error.Message, StringComparison.Ordinal);
-    }
-
     [Theory]
-    [InlineData("AngleSharp", "[1.7.1]", "[1.11.3]")]
-    [InlineData("AngleSharp.Css", "[1.0.1]", "[1.6.1]")]
-    [InlineData("HtmlSanitizer", "[9.2.995]", "[11.0.103]")]
-    public void PackageArtifactValidator_RejectsPreviousExactDocsDependencyVersions(
+    [InlineData("AngleSharp", "[0.17.1]")]
+    [InlineData("AngleSharp", "[1.7.1]")]
+    [InlineData("AngleSharp.Css", "[1.0.1]")]
+    [InlineData("HtmlSanitizer", "[9.2.995]")]
+    public void PackageArtifactValidator_RejectsWrongExactDocsDependencyVersion(
         string dependencyId,
-        string previousVersion,
-        string expectedVersion)
+        string wrongVersion)
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        var dependencies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["AngleSharp"] = "[1.11.3]",
-            ["AngleSharp.Css"] = "[1.6.1]",
-            ["HtmlSanitizer"] = "[11.0.103]"
-        };
-        dependencies[dependencyId] = previousVersion;
-        WritePackage(artifactDirectory, "ForgeTrust.AppSurface.Docs", "1.0.0", dependencies);
+        var dependencies = StableDocsDependencies();
+        var expectedVersion = dependencies[dependencyId];
+        dependencies[dependencyId] = wrongVersion;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencies));
 
-        Assert.Contains($"'{dependencyId}' at '{previousVersion}'", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"'{dependencyId}' at '{wrongVersion}'", error.Message, StringComparison.Ordinal);
         Assert.Contains($"expected '{expectedVersion}'", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
-    [InlineData("1.11.3+")]
-    [InlineData("1.11.3,2.0.0)")]
-    [InlineData("[1.11.3,2.0.0")]
-    [InlineData("[1.11.3,2.0.0,3.0.0)")]
+    [InlineData($"{AngleSharpVersion}+")]
+    [InlineData($"{AngleSharpVersion},2.0.0)")]
+    [InlineData($"[{AngleSharpVersion},2.0.0")]
+    [InlineData($"[{AngleSharpVersion},2.0.0,3.0.0)")]
     [InlineData("[1.x,2.0.0)")]
     [InlineData("1..2")]
-    [InlineData("[1.11.3,nope)")]
-    [InlineData("[2.0.0,1.11.3)")]
-    [InlineData("[1.11.3)")]
-    [InlineData("(1.11.3)")]
+    [InlineData($"[{AngleSharpVersion},nope)")]
+    [InlineData($"[2.0.0,{AngleSharpVersion})")]
+    [InlineData($"[{AngleSharpVersion})")]
+    [InlineData($"({AngleSharpVersion})")]
     [InlineData("1")]
     [InlineData("1.5.x")]
     [InlineData("1.7.1.3.4")]
     public void PackageArtifactValidator_RejectsMalformedAngleSharpRangeFromStablePackage(
         string angleSharpVersion)
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["AngleSharp"] = angleSharpVersion,
-                ["AngleSharp.Css"] = "[1.6.1]",
-                ["HtmlSanitizer"] = "[11.0.103]"
-            });
+        var dependencies = StableDocsDependencies();
+        dependencies["AngleSharp"] = angleSharpVersion;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencies));
 
         Assert.Contains($"'AngleSharp' at '{angleSharpVersion}'", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
-    [InlineData("1.11.3")]
+    [InlineData(AngleSharpVersion)]
     [InlineData("1.7.1.3")]
-    [InlineData("[1.11.3,1.11.3]")]
-    [InlineData("[1.11.3,)")]
-    [InlineData("(1.11.3,2.0.0)")]
-    [InlineData(" [1.11.3]")]
+    [InlineData($"[{AngleSharpVersion},{AngleSharpVersion}]")]
+    [InlineData($"[{AngleSharpVersion},)")]
+    [InlineData($"({AngleSharpVersion},2.0.0)")]
+    [InlineData($" [{AngleSharpVersion}]")]
     public void PackageArtifactValidator_RejectsNonExactAngleSharpVersionFromStablePackage(
         string angleSharpVersion)
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["AngleSharp"] = angleSharpVersion,
-                ["AngleSharp.Css"] = "[1.6.1]",
-                ["HtmlSanitizer"] = "[11.0.103]"
-            });
+        var dependencies = StableDocsDependencies();
+        dependencies["AngleSharp"] = angleSharpVersion;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencies));
 
         Assert.Contains($"'AngleSharp' at '{angleSharpVersion}'", error.Message, StringComparison.Ordinal);
     }
@@ -1210,29 +1099,18 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_RejectsPrereleaseDocsDependencyFromAnyDependencyGroup()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: """
-                <dependencies>
-                  <group targetFramework="net10.0">
-                    <dependency id="HtmlSanitizer" version="[9.2.0]" />
-                  </group>
-                  <group targetFramework="net9.0">
-                    <dependency id="HtmlSanitizer" version="[9.1.949-beta]" />
-                  </group>
-                </dependencies>
-                """);
+        var dependencyXml = """
+            <dependencies>
+              <group targetFramework="net10.0">
+                <dependency id="HtmlSanitizer" version="[9.2.0]" />
+              </group>
+              <group targetFramework="net9.0">
+                <dependency id="HtmlSanitizer" version="[9.1.949-beta]" />
+              </group>
+            </dependencies>
+            """;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml));
 
         Assert.Contains("HtmlSanitizer", error.Message, StringComparison.Ordinal);
         Assert.Contains("[9.1.949-beta]", error.Message, StringComparison.Ordinal);
@@ -1241,23 +1119,13 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_ReportsEveryNonStableDocsDependencyDeterministically()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["HtmlSanitizer"] = "not-a-version",
-                ["AngleSharp.Css"] = "[1.0.0-beta.216]"
-            });
+        var dependencies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["HtmlSanitizer"] = "not-a-version",
+            ["AngleSharp.Css"] = "[1.0.0-beta.216]"
+        };
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencies));
 
         var cssIndex = error.Message.IndexOf("'AngleSharp.Css'", StringComparison.Ordinal);
         var sanitizerIndex = error.Message.IndexOf("'HtmlSanitizer'", StringComparison.Ordinal);
@@ -1270,22 +1138,13 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_AllowsPrereleaseDocsDependenciesForPreviewPackage()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0-preview.1",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["HtmlSanitizer"] = "[9.1.949-beta]",
-                ["AngleSharp.Css"] = "[1.0.0-beta.216]"
-            });
+        var dependencies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["HtmlSanitizer"] = "[9.1.949-beta]",
+            ["AngleSharp.Css"] = "[1.0.0-beta.216]"
+        };
 
-        var report = new PackageArtifactValidator().Validate(
-            CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-            artifactDirectory,
-            "1.0.0-preview.1");
+        var report = ValidateDocsPackage(dependencies, version: "1.0.0-preview.1");
 
         Assert.Single(report.Entries);
     }
@@ -1293,23 +1152,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_AllowsStableDocsDependencyGraphForStablePackage()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["AngleSharp"] = "[1.11.3]",
-                ["HtmlSanitizer"] = "[11.0.103]",
-                ["AngleSharp.Css"] = "[1.6.1]"
-            });
-
-        var report = new PackageArtifactValidator().Validate(
-            CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-            artifactDirectory,
-            "1.0.0");
+        var report = ValidateDocsPackage(StableDocsDependencies());
 
         Assert.Single(report.Entries);
     }
@@ -1317,23 +1160,14 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_DoesNotApplyStableGraphRulesToPreviewDocsPackage()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0-preview.1",
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["AngleSharp"] = "[1.5.2]",
-                ["HtmlSanitizer"] = "[9.1.949-beta]",
-                ["AngleSharp.Css"] = "[1.0.0-beta.216]"
-            });
+        var dependencies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["AngleSharp"] = "[1.5.2]",
+            ["HtmlSanitizer"] = "[9.1.949-beta]",
+            ["AngleSharp.Css"] = "[1.0.0-beta.216]"
+        };
 
-        var report = new PackageArtifactValidator().Validate(
-            CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-            artifactDirectory,
-            "1.0.0-preview.1");
+        var report = ValidateDocsPackage(dependencies, version: "1.0.0-preview.1");
 
         Assert.Single(report.Entries);
     }
@@ -1341,32 +1175,18 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_AllowsExactStableDocsDependencyGraphInEveryTargetFrameworkGroup()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: """
-                <dependencies>
-                  <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.11.3]" />
-                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
-                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                  </group>
-                  <group targetFramework="net9.0">
-                    <dependency id="AngleSharp" version="[1.11.3]" />
-                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
-                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                  </group>
-                </dependencies>
-                """);
+        var dependencyXml = $"""
+            <dependencies>
+              <group targetFramework="net10.0">
+                {StableDocsDependencyElements}
+              </group>
+              <group targetFramework="net9.0">
+                {StableDocsDependencyElements}
+              </group>
+            </dependencies>
+            """;
 
-        var report = new PackageArtifactValidator().Validate(
-            CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-            artifactDirectory,
-            "1.0.0");
+        var report = ValidateDocsPackage(dependencyXml);
 
         Assert.Single(report.Entries);
     }
@@ -1374,63 +1194,37 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_RejectsStableDocsDependencyMissingFromOneTargetFrameworkGroup()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: """
-                <dependencies>
-                  <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.11.3]" />
-                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
-                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                  </group>
-                  <group targetFramework="net9.0">
-                    <dependency id="AngleSharp" version="[1.11.3]" />
-                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                  </group>
-                </dependencies>
-                """);
+        var dependencyXml = $"""
+            <dependencies>
+              <group targetFramework="net10.0">
+                {StableDocsDependencyElements}
+              </group>
+              <group targetFramework="net9.0">
+                <dependency id="AngleSharp" version="[{AngleSharpVersion}]" />
+                <dependency id="HtmlSanitizer" version="[{HtmlSanitizerVersion}]" />
+              </group>
+            </dependencies>
+            """;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml));
 
         Assert.Contains("group[targetFramework=\"net9.0\"]", error.Message, StringComparison.Ordinal);
-        Assert.Contains("'AngleSharp.Css' at '<missing>' (expected '[1.6.1]')", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"'AngleSharp.Css' at '<missing>' (expected '[{AngleSharpCssVersion}]')", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
     public void PackageArtifactValidator_RejectsMixedRootAndGroupedStableDocsDependencies()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: """
-                <dependencies>
-                  <dependency id="AngleSharp" version="[1.11.3]" />
-                  <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.11.3]" />
-                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
-                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                  </group>
-                </dependencies>
-                """);
+        var dependencyXml = $"""
+            <dependencies>
+              <dependency id="AngleSharp" version="[{AngleSharpVersion}]" />
+              <group targetFramework="net10.0">
+                {StableDocsDependencyElements}
+              </group>
+            </dependencies>
+            """;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml));
 
         Assert.Contains("'<container-shape>' at '<mixed-root-and-group>'", error.Message, StringComparison.Ordinal);
     }
@@ -1438,56 +1232,30 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_RejectsDuplicateExactStableDocsDependency()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: """
-                <dependencies>
-                  <dependency id="AngleSharp" version="[1.11.3]" />
-                  <dependency id="AngleSharp" version="[1.11.3]" />
-                  <dependency id="AngleSharp.Css" version="[1.6.1]" />
-                  <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                </dependencies>
-                """);
+        var dependencyXml = $"""
+            <dependencies>
+              <dependency id="AngleSharp" version="[{AngleSharpVersion}]" />
+              {StableDocsDependencyElements}
+            </dependencies>
+            """;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml));
 
-        Assert.Contains("'AngleSharp' at '<duplicate:2>' (expected '[1.11.3]')", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"'AngleSharp' at '<duplicate:2>' (expected '[{AngleSharpVersion}]')", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
     public void PackageArtifactValidator_RejectsStableDocsDependencyGroupWithoutTargetFramework()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: """
-                <dependencies>
-                  <group>
-                    <dependency id="AngleSharp" version="[1.11.3]" />
-                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
-                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                  </group>
-                </dependencies>
-                """);
+        var dependencyXml = $"""
+            <dependencies>
+              <group>
+                {StableDocsDependencyElements}
+              </group>
+            </dependencies>
+            """;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml));
 
         Assert.Contains("'<targetFramework>' at '<missing>'", error.Message, StringComparison.Ordinal);
     }
@@ -1495,33 +1263,18 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void PackageArtifactValidator_RejectsDuplicateStableDocsTargetFrameworkGroups()
     {
-        var artifactDirectory = CombineSafeChildPath(_repositoryRoot, "artifacts");
-        Directory.CreateDirectory(artifactDirectory);
-        WritePackage(
-            artifactDirectory,
-            "ForgeTrust.AppSurface.Docs",
-            "1.0.0",
-            EmptyDependencies,
-            dependencyXml: """
-                <dependencies>
-                  <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.11.3]" />
-                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
-                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                  </group>
-                  <group targetFramework="net10.0">
-                    <dependency id="AngleSharp" version="[1.11.3]" />
-                    <dependency id="AngleSharp.Css" version="[1.6.1]" />
-                    <dependency id="HtmlSanitizer" version="[11.0.103]" />
-                  </group>
-                </dependencies>
-                """);
+        var dependencyXml = $"""
+            <dependencies>
+              <group targetFramework="net10.0">
+                {StableDocsDependencyElements}
+              </group>
+              <group targetFramework="net10.0">
+                {StableDocsDependencyElements}
+              </group>
+            </dependencies>
+            """;
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => new PackageArtifactValidator().Validate(
-                CreateSinglePackagePlan("ForgeTrust.AppSurface.Docs"),
-                artifactDirectory,
-                "1.0.0"));
+        var error = Assert.Throws<PackageIndexException>(() => ValidateDocsPackage(dependencyXml));
 
         Assert.Contains("'<targetFramework>' at 'net10.0' (expected 'a unique target framework')", error.Message, StringComparison.Ordinal);
     }
@@ -5026,7 +4779,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             new DocsPackageConsumerGraphVerification(
                 "/tmp/docs-proof/consumer/obj/project.assets.json",
                 "/tmp/docs-proof/consumer/packages.lock.json",
-                [new DocsPackageConsumerProofResolvedPackage("HtmlSanitizer", "11.0.103")]),
+                [new DocsPackageConsumerProofResolvedPackage("HtmlSanitizer", HtmlSanitizerVersion)]),
             string.Empty,
             "dotnet run -- verify-packages");
 
@@ -5034,7 +4787,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
 
         Assert.Contains("## Docs package consumer proof", markdown, StringComparison.Ordinal);
         Assert.Contains("Selected artifact SHA-512: `sha512`", markdown, StringComparison.Ordinal);
-        Assert.Contains("| `HtmlSanitizer` | `11.0.103` |", markdown, StringComparison.Ordinal);
+        Assert.Contains($"| `HtmlSanitizer` | `{HtmlSanitizerVersion}` |", markdown, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -6573,7 +6326,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     public async Task DocsPackageConsumerProofWorkflow_ReportsFailuresBeforeConsumerRestore()
     {
         var (request, validationReport) = await CreateDocsProofFixtureAsync("docs-proof-early-failure");
-        var workflow = new DocsPackageConsumerProofWorkflow(new DocsProofRecordingCommandRunner(PackageVersion));
+        var workflow = new DocsPackageConsumerProofWorkflow(new DocsProofRecordingCommandRunner());
 
         var missingArtifact = await workflow.RunAsync(
             request,
@@ -6602,7 +6355,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     public async Task DocsPackageConsumerProofWorkflow_RejectsMissingRepositoryAndArtifactDirectories()
     {
         var (request, validationReport) = await CreateDocsProofFixtureAsync("docs-proof-missing-input-directory");
-        var workflow = new DocsPackageConsumerProofWorkflow(new DocsProofRecordingCommandRunner(PackageVersion));
+        var workflow = new DocsPackageConsumerProofWorkflow(new DocsProofRecordingCommandRunner());
         var missingRepository = CombineSafeChildPath(_repositoryRoot, "missing-repository");
         var missingArtifacts = CombineSafeChildPath(_repositoryRoot, "missing-artifacts");
 
@@ -6730,286 +6483,111 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     [Fact]
     public void DocsPackageConsumerProofWorkflow_VerifiesExactResolvedStableGraph()
     {
-        var proofDirectory = CombineSafeChildPath(_repositoryRoot, "docs-proof-graph");
-        Directory.CreateDirectory(proofDirectory);
-        var assetsPath = CombineSafeChildPath(proofDirectory, "project.assets.json");
-        var lockPath = CombineSafeChildPath(proofDirectory, "packages.lock.json");
-        File.WriteAllText(
-            assetsPath,
-            $$"""
-            {
-              "libraries": {
-                "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": { "type": "package" },
-                "AngleSharp/1.11.3": { "type": "package" },
-                "AngleSharp.Css/1.6.1": { "type": "package" },
-                "HtmlSanitizer/11.0.103": { "type": "package" }
-              },
-              "targets": {
-                "net10.0": {
-                  "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": {
-                    "type": "package",
-                    "dependencies": {
-                      "AngleSharp": "[1.11.3]",
-                      "AngleSharp.Css": "[1.6.1]",
-                      "HtmlSanitizer": "[11.0.103]",
-                      "Markdig": "[1.2.0]"
-                    }
-                  }
-                }
-              }
-            }
-            """,
-            Encoding.UTF8);
-        File.WriteAllText(
-            lockPath,
-            $$"""
-            {
-              "version": 2,
-              "dependencies": {
-                "net10.0": {
-                  "ForgeTrust.AppSurface.Docs": {
-                    "type": "Direct",
-                    "resolved": "{{PackageVersion}}",
-                    "dependencies": {
-                      "AngleSharp": "[1.11.3]",
-                      "AngleSharp.Css": "[1.6.1]",
-                      "HtmlSanitizer": "[11.0.103]",
-                      "Markdig": "[1.2.0]"
-                    }
-                  }
-                }
-              }
-            }
-            """,
-            Encoding.UTF8);
-
-        var verification = DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion);
+        var (assets, lockFile) = CreateDocsConsumerGraph();
+        var verification = VerifyDocsConsumerGraph(assets.ToJsonString(), lockFile.ToJsonString());
 
         Assert.Equal(4, verification.ResolvedPackages.Count);
-        Assert.Contains(verification.ResolvedPackages, package => package.Id == "AngleSharp" && package.Version == "1.11.3");
-        Assert.Contains(verification.ResolvedPackages, package => package.Id == "AngleSharp.Css" && package.Version == "1.6.1");
-        Assert.Contains(verification.ResolvedPackages, package => package.Id == "HtmlSanitizer" && package.Version == "11.0.103");
+        Assert.Contains(verification.ResolvedPackages, package => package.Id == "AngleSharp" && package.Version == AngleSharpVersion);
+        Assert.Contains(verification.ResolvedPackages, package => package.Id == "AngleSharp.Css" && package.Version == AngleSharpCssVersion);
+        Assert.Contains(verification.ResolvedPackages, package => package.Id == "HtmlSanitizer" && package.Version == HtmlSanitizerVersion);
     }
 
     [Fact]
     public void DocsPackageConsumerProofWorkflow_RejectsWrongResolvedStableGraph()
     {
-        var proofDirectory = CombineSafeChildPath(_repositoryRoot, "docs-proof-invalid-graph");
-        Directory.CreateDirectory(proofDirectory);
-        var assetsPath = CombineSafeChildPath(proofDirectory, "project.assets.json");
-        var lockPath = CombineSafeChildPath(proofDirectory, "packages.lock.json");
-        File.WriteAllText(
-            assetsPath,
-            $$"""
-            {
-              "libraries": {
-                "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": { "type": "package" },
-                "AngleSharp/1.11.3": { "type": "package" },
-                "AngleSharp.Css/1.6.1": { "type": "package" },
-                "HtmlSanitizer/9.1.949-beta": { "type": "package" }
-              },
-              "targets": {
-                "net10.0": {
-                  "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": {
-                    "type": "package",
-                    "dependencies": {
-                      "AngleSharp": "[1.11.3]",
-                      "AngleSharp.Css": "[1.6.1]",
-                      "HtmlSanitizer": "[9.1.949-beta]"
-                    }
-                  }
-                }
-              }
-            }
-            """,
-            Encoding.UTF8);
-        File.WriteAllText(
-            lockPath,
-            $$"""
-            {
-              "version": 2,
-              "dependencies": {
-                "net10.0": {
-                  "ForgeTrust.AppSurface.Docs": {
-                    "type": "Direct",
-                    "resolved": "{{PackageVersion}}",
-                    "dependencies": {
-                      "AngleSharp": "[1.11.3]",
-                      "AngleSharp.Css": "[1.6.1]",
-                      "HtmlSanitizer": "[9.1.949-beta]"
-                    }
-                  }
-                }
-              }
-            }
-            """,
-            Encoding.UTF8);
+        var graph = CreateDocsConsumerGraph(htmlSanitizerVersion: "9.1.949-beta");
 
-        var error = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
+        AssertInvalidDocsConsumerGraph(graph);
+    }
 
-        Assert.Contains("exact stable parser and sanitizer dependency edges", error.Message, StringComparison.Ordinal);
+    [Theory]
+    [InlineData(null, "{}", "expected assets file")]
+    [InlineData("{}", null, "expected lock file")]
+    [InlineData("{}", "{ not-json", "could not parse lock file")]
+    [InlineData("{}", "{}", "does not resolve")]
+    public void DocsPackageConsumerProofWorkflow_RejectsMissingFilesAndInvalidLocks(
+        string? assetsJson,
+        string? lockJson,
+        string expectedMessage)
+    {
+        AssertInvalidDocsConsumerGraph(assetsJson, lockJson, expectedMessage);
+    }
+
+    [Theory]
+    [InlineData("{ not-json", "could not parse assets file")]
+    [InlineData("{}", "has no libraries graph")]
+    public void DocsPackageConsumerProofWorkflow_RejectsInvalidAssets(string assetsJson, string expectedMessage)
+    {
+        var (_, lockFile) = CreateDocsConsumerGraph();
+
+        AssertInvalidDocsConsumerGraph(assetsJson, lockFile.ToJsonString(), expectedMessage);
+    }
+
+    [Theory]
+    [InlineData("\"project\"")]
+    [InlineData("1")]
+    public void DocsPackageConsumerProofWorkflow_RejectsInvalidLibraryType(string typeJson)
+    {
+        var graph = CreateDocsConsumerGraph();
+        var library = $"AngleSharp/{AngleSharpVersion}";
+        graph.Assets["libraries"]![library]!["type"] = JsonNode.Parse(typeJson);
+
+        AssertInvalidDocsConsumerGraph(graph, $"does not resolve '{library}' as a package");
+    }
+
+    [Theory]
+    [InlineData("resolved", "1")]
+    [InlineData("type", "1")]
+    [InlineData("dependencies", "[]")]
+    public void DocsPackageConsumerProofWorkflow_RejectsMalformedLockEntry(string field, string valueJson)
+    {
+        var graph = CreateDocsConsumerGraph();
+        graph.LockFile["dependencies"]!["net10.0"]!["ForgeTrust.AppSurface.Docs"]![field] = JsonNode.Parse(valueJson);
+
+        AssertInvalidDocsConsumerGraph(graph);
     }
 
     [Fact]
-    public void DocsPackageConsumerProofWorkflow_RejectsMissingAndMalformedConsumerGraphEvidence()
+    public void DocsPackageConsumerProofWorkflow_RejectsNonObjectLockFramework()
     {
-        var proofDirectory = CombineSafeChildPath(_repositoryRoot, "docs-proof-malformed-graph");
-        Directory.CreateDirectory(proofDirectory);
-        var assetsPath = CombineSafeChildPath(proofDirectory, "project.assets.json");
-        var lockPath = CombineSafeChildPath(proofDirectory, "packages.lock.json");
-        File.WriteAllText(lockPath, "{}", Encoding.UTF8);
+        var graph = CreateDocsConsumerGraph();
+        graph.LockFile["dependencies"]!["net10.0"] = new JsonArray();
 
-        var missingAssets = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
+        AssertInvalidDocsConsumerGraph(graph);
+    }
 
-        File.WriteAllText(assetsPath, "{}", Encoding.UTF8);
-        File.Delete(lockPath);
-        var missingLock = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
+    [Fact]
+    public void DocsPackageConsumerProofWorkflow_RejectsMissingAssetsTargets()
+    {
+        var graph = CreateDocsConsumerGraph();
+        graph.Assets.Remove("targets");
 
-        File.WriteAllText(lockPath, "{ not-json", Encoding.UTF8);
-        var malformedLock = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
+        AssertInvalidDocsConsumerGraph(graph);
+    }
 
-        File.WriteAllText(lockPath, "{}", Encoding.UTF8);
-        var missingLockGraph = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
+    [Fact]
+    public void DocsPackageConsumerProofWorkflow_RejectsNonObjectAssetsTarget()
+    {
+        var graph = CreateDocsConsumerGraph();
+        graph.Assets["targets"]!["net10.0"] = new JsonArray();
 
-        File.WriteAllText(lockPath, ValidDocsConsumerLockJson(), Encoding.UTF8);
-        File.WriteAllText(assetsPath, "{ not-json", Encoding.UTF8);
-        var malformedAssets = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
+        AssertInvalidDocsConsumerGraph(graph);
+    }
 
-        File.WriteAllText(assetsPath, "{}", Encoding.UTF8);
-        var missingLibraries = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
+    [Fact]
+    public void DocsPackageConsumerProofWorkflow_RejectsNonStringAssetsTargetType()
+    {
+        var graph = CreateDocsConsumerGraph();
+        graph.Assets["targets"]!["net10.0"]![$"ForgeTrust.AppSurface.Docs/{PackageVersion}"]!["type"] = 1;
 
-        File.WriteAllText(assetsPath, ValidDocsConsumerAssetsJson(includeTargets: false), Encoding.UTF8);
-        var missingTargets = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        File.WriteAllText(
-            assetsPath,
-            ValidDocsConsumerAssetsJson().Replace(
-                "\"AngleSharp/1.11.3\": { \"type\": \"package\" }",
-                "\"AngleSharp/1.11.3\": { \"type\": \"project\" }",
-                StringComparison.Ordinal),
-            Encoding.UTF8);
-        var wrongLibraryType = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        File.WriteAllText(
-            assetsPath,
-            ValidDocsConsumerAssetsJson().Replace(
-                "\"AngleSharp/1.11.3\": { \"type\": \"package\" }",
-                "\"AngleSharp/1.11.3\": { \"type\": 1 }",
-                StringComparison.Ordinal),
-            Encoding.UTF8);
-        var nonStringLibraryType = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        File.WriteAllText(
-            lockPath,
-            ValidDocsConsumerLockJson().Replace(
-                $"\"resolved\": \"{PackageVersion}\"",
-                "\"resolved\": 1",
-                StringComparison.Ordinal),
-            Encoding.UTF8);
-        File.WriteAllText(assetsPath, ValidDocsConsumerAssetsJson(), Encoding.UTF8);
-        var nonStringLockResolved = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        File.WriteAllText(
-            lockPath,
-            ValidDocsConsumerLockJson().Replace(
-                "\"type\": \"Direct\"",
-                "\"type\": 1",
-                StringComparison.Ordinal),
-            Encoding.UTF8);
-        var nonStringLockType = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        File.WriteAllText(lockPath, ValidDocsConsumerLockJson(), Encoding.UTF8);
-        File.WriteAllText(
-            assetsPath,
-            ValidDocsConsumerAssetsJson().Replace(
-                "\"type\": \"package\",",
-                "\"type\": 1,",
-                StringComparison.Ordinal),
-            Encoding.UTF8);
-        var nonStringAssetsTargetType = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        File.WriteAllText(
-            lockPath,
-            """
-            { "dependencies": { "net10.0": [] } }
-            """,
-            Encoding.UTF8);
-        var nonObjectLockFramework = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        File.WriteAllText(lockPath, ValidDocsConsumerLockJson(), Encoding.UTF8);
-        File.WriteAllText(
-            assetsPath,
-            $$"""
-            {
-              "libraries": {
-                "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": { "type": "package" },
-                "AngleSharp/1.11.3": { "type": "package" },
-                "AngleSharp.Css/1.6.1": { "type": "package" },
-                "HtmlSanitizer/11.0.103": { "type": "package" }
-              },
-              "targets": { "net10.0": [] }
-            }
-            """,
-            Encoding.UTF8);
-        var nonObjectAssetsTarget = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        File.WriteAllText(
-            lockPath,
-            $$"""
-            {
-              "dependencies": {
-                "net10.0": {
-                  "ForgeTrust.AppSurface.Docs": {
-                    "type": "Direct",
-                    "resolved": "{{PackageVersion}}",
-                    "dependencies": []
-                  }
-                }
-              }
-            }
-            """,
-            Encoding.UTF8);
-        File.WriteAllText(assetsPath, ValidDocsConsumerAssetsJson(), Encoding.UTF8);
-        var nonObjectLockDependencies = Assert.Throws<PackageIndexException>(
-            () => DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion));
-
-        Assert.Contains("expected assets file", missingAssets.Message, StringComparison.Ordinal);
-        Assert.Contains("expected lock file", missingLock.Message, StringComparison.Ordinal);
-        Assert.Contains("could not parse lock file", malformedLock.Message, StringComparison.Ordinal);
-        Assert.Contains("does not resolve", missingLockGraph.Message, StringComparison.Ordinal);
-        Assert.Contains("could not parse assets file", malformedAssets.Message, StringComparison.Ordinal);
-        Assert.Contains("has no libraries graph", missingLibraries.Message, StringComparison.Ordinal);
-        Assert.Contains("exact stable parser and sanitizer dependency edges", missingTargets.Message, StringComparison.Ordinal);
-        Assert.Contains("does not resolve 'AngleSharp/1.11.3' as a package", wrongLibraryType.Message, StringComparison.Ordinal);
-        Assert.Contains("does not resolve 'AngleSharp/1.11.3' as a package", nonStringLibraryType.Message, StringComparison.Ordinal);
-        Assert.Contains("exact stable parser and sanitizer dependency edges", nonStringLockResolved.Message, StringComparison.Ordinal);
-        Assert.Contains("exact stable parser and sanitizer dependency edges", nonStringLockType.Message, StringComparison.Ordinal);
-        Assert.Contains("exact stable parser and sanitizer dependency edges", nonStringAssetsTargetType.Message, StringComparison.Ordinal);
-        Assert.Contains("exact stable parser and sanitizer dependency edges", nonObjectLockFramework.Message, StringComparison.Ordinal);
-        Assert.Contains("exact stable parser and sanitizer dependency edges", nonObjectAssetsTarget.Message, StringComparison.Ordinal);
-        Assert.Contains("exact stable parser and sanitizer dependency edges", nonObjectLockDependencies.Message, StringComparison.Ordinal);
+        AssertInvalidDocsConsumerGraph(graph);
     }
 
     [Fact]
     public async Task DocsPackageConsumerProofWorkflow_ReportsRestoreAndGraphEvidence()
     {
         var (request, validationReport) = await CreateDocsProofFixtureAsync("docs-proof");
-        var commandRunner = new DocsProofRecordingCommandRunner(PackageVersion);
+        var commandRunner = new DocsProofRecordingCommandRunner();
         var workflow = new DocsPackageConsumerProofWorkflow(commandRunner);
 
         var report = await workflow.RunAsync(
@@ -7060,7 +6638,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         int expectedCommandCount)
     {
         var (request, validationReport) = await CreateDocsProofFixtureAsync("docs-proof-failure");
-        var commandRunner = new DocsProofRecordingCommandRunner(PackageVersion, failingOperationName);
+        var commandRunner = new DocsProofRecordingCommandRunner(failingOperationName);
         var workflow = new DocsPackageConsumerProofWorkflow(commandRunner);
 
         var report = await workflow.RunAsync(request, validationReport, CancellationToken.None);
@@ -7082,7 +6660,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     public async Task DocsPackageConsumerProofWorkflow_ReportsGeneratedGraphFailureAfterLockedRestore()
     {
         var (request, validationReport) = await CreateDocsProofFixtureAsync("docs-proof-graph-failure");
-        var commandRunner = new DocsProofRecordingCommandRunner(PackageVersion, corruptAssetsBeforeLockedRestore: true);
+        var commandRunner = new DocsProofRecordingCommandRunner(corruptAssetsBeforeLockedRestore: true);
         var workflow = new DocsPackageConsumerProofWorkflow(commandRunner);
 
         var report = await workflow.RunAsync(request, validationReport, CancellationToken.None);
@@ -7108,7 +6686,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             ["AngleSharp", "HtmlSanitizer"],
             "/tmp/logs",
             [new DocsPackageConsumerProofCommandResult("restore `consumer`", "dotnet", ["restore"], "/tmp", 1, false, "exit", TimeSpan.Zero, "/tmp/out", "/tmp/err", string.Empty, "failed")],
-            new DocsPackageConsumerGraphVerification("/tmp/project.assets.json", "/tmp/packages.lock.json", [new DocsPackageConsumerProofResolvedPackage("AngleSharp", "1.11.3")]),
+            new DocsPackageConsumerGraphVerification("/tmp/project.assets.json", "/tmp/packages.lock.json", [new DocsPackageConsumerProofResolvedPackage("AngleSharp", AngleSharpVersion)]),
             "first `failure`",
             "dotnet run -- verify-packages");
 
@@ -7118,7 +6696,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         Assert.Contains("First failure: `first 'failure'`", markdown, StringComparison.Ordinal);
         Assert.Contains("Consumer NuGet config: `/tmp/NuGet.config`", markdown, StringComparison.Ordinal);
         Assert.Contains("Allowed public package ids: `AngleSharp, HtmlSanitizer`", markdown, StringComparison.Ordinal);
-        Assert.Contains("| `AngleSharp` | `1.11.3` |", markdown, StringComparison.Ordinal);
+        Assert.Contains($"| `AngleSharp` | `{AngleSharpVersion}` |", markdown, StringComparison.Ordinal);
         Assert.Contains("| `restore 'consumer'` | 1 | `failed` |", markdown, StringComparison.Ordinal);
         Assert.Contains("Command logs: `/tmp/logs`", markdown, StringComparison.Ordinal);
         Assert.Contains("```bash", markdown, StringComparison.Ordinal);
@@ -9878,6 +9456,30 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         ]);
     }
 
+    private static Dictionary<string, string> StableDocsDependencies() =>
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["AngleSharp"] = $"[{AngleSharpVersion}]",
+            ["AngleSharp.Css"] = $"[{AngleSharpCssVersion}]",
+            ["HtmlSanitizer"] = $"[{HtmlSanitizerVersion}]"
+        };
+
+    private PackageArtifactValidationReport ValidateDocsPackage(string dependencyXml) =>
+        ValidateDocsPackage(EmptyDependencies, dependencyXml: dependencyXml);
+
+    private PackageArtifactValidationReport ValidateDocsPackage(
+        IReadOnlyDictionary<string, string> dependencies,
+        string version = "1.0.0",
+        string? dependencyXml = null)
+    {
+        const string packageId = "ForgeTrust.AppSurface.Docs";
+        var artifactDirectory = TestPathUtils.PathUnder(_repositoryRoot, "artifacts");
+        Directory.CreateDirectory(artifactDirectory);
+        WritePackage(artifactDirectory, packageId, version, dependencies, dependencyXml: dependencyXml);
+
+        return new PackageArtifactValidator().Validate(CreateSinglePackagePlan(packageId), artifactDirectory, version);
+    }
+
     private static void WritePackage(
         string artifactDirectory,
         string packageId,
@@ -10081,54 +9683,74 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             [],
             artifactPath);
 
-    private static string ValidDocsConsumerLockJson() =>
-        $$"""
-        {
-          "dependencies": {
-            "net10.0": {
-              "ForgeTrust.AppSurface.Docs": {
-                "type": "Direct",
-                "resolved": "{{PackageVersion}}",
-                "dependencies": {
-                  "AngleSharp": "[1.11.3]",
-                  "AngleSharp.Css": "[1.6.1]",
-                  "HtmlSanitizer": "[11.0.103]"
-                }
-              }
-            }
-          }
-        }
-        """;
-
-    private static string ValidDocsConsumerAssetsJson(bool includeTargets = true)
+    private static (JsonObject Assets, JsonObject LockFile) CreateDocsConsumerGraph(
+        string htmlSanitizerVersion = HtmlSanitizerVersion)
     {
-        var targets = includeTargets
-            ? $$"""
-                ,
-                  "targets": {
-                    "net10.0": {
-                      "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": {
-                        "type": "package",
-                        "dependencies": {
-                          "AngleSharp": "[1.11.3]",
-                          "AngleSharp.Css": "[1.6.1]",
-                          "HtmlSanitizer": "[11.0.103]"
-                        }
-                      }
-                    }
-                  }
-                """
-            : string.Empty;
-        return $$"""
+        const string docsId = "ForgeTrust.AppSurface.Docs";
+        var docsLibrary = $"{docsId}/{PackageVersion}";
+        var dependencies = StableDocsDependencies();
+        dependencies["HtmlSanitizer"] = $"[{htmlSanitizerVersion}]";
+        // The consumer may also resolve dependencies outside the reviewed parser and sanitizer set.
+        dependencies["Markdig"] = "[1.2.0]";
+
+        var lockEntry = new JsonObject
+        {
+            ["type"] = "Direct",
+            ["resolved"] = PackageVersion,
+            ["dependencies"] = JsonSerializer.SerializeToNode(dependencies)
+        };
+        var lockFile = new JsonObject
+        {
+            ["version"] = 2,
+            ["dependencies"] = new JsonObject { ["net10.0"] = new JsonObject { [docsId] = lockEntry } }
+        };
+
+        var target = new JsonObject
+        {
+            ["type"] = "package",
+            ["dependencies"] = JsonSerializer.SerializeToNode(dependencies)
+        };
+        var assets = new JsonObject
+        {
+            ["libraries"] = new JsonObject
             {
-              "libraries": {
-                "ForgeTrust.AppSurface.Docs/{{PackageVersion}}": { "type": "package" },
-                "AngleSharp/1.11.3": { "type": "package" },
-                "AngleSharp.Css/1.6.1": { "type": "package" },
-                "HtmlSanitizer/11.0.103": { "type": "package" }
-              }{{targets}}
-            }
-            """;
+                [docsLibrary] = new JsonObject { ["type"] = "package" },
+                [$"AngleSharp/{AngleSharpVersion}"] = new JsonObject { ["type"] = "package" },
+                [$"AngleSharp.Css/{AngleSharpCssVersion}"] = new JsonObject { ["type"] = "package" },
+                [$"HtmlSanitizer/{htmlSanitizerVersion}"] = new JsonObject { ["type"] = "package" }
+            },
+            ["targets"] = new JsonObject { ["net10.0"] = new JsonObject { [docsLibrary] = target } }
+        };
+        return (assets, lockFile);
+    }
+
+    private DocsPackageConsumerGraphVerification VerifyDocsConsumerGraph(string? assetsJson, string? lockJson)
+    {
+        var assetsPath = TestPathUtils.PathUnder(_repositoryRoot, "project.assets.json");
+        var lockPath = TestPathUtils.PathUnder(_repositoryRoot, "packages.lock.json");
+        if (assetsJson is not null)
+        {
+            File.WriteAllText(assetsPath, assetsJson, Encoding.UTF8);
+        }
+
+        if (lockJson is not null)
+        {
+            File.WriteAllText(lockPath, lockJson, Encoding.UTF8);
+        }
+
+        return DocsPackageConsumerProofWorkflow.VerifyConsumerGraph(assetsPath, lockPath, PackageVersion);
+    }
+
+    private void AssertInvalidDocsConsumerGraph(
+        (JsonObject Assets, JsonObject LockFile) graph,
+        string expectedMessage = "exact stable parser and sanitizer dependency edges") =>
+        AssertInvalidDocsConsumerGraph(graph.Assets.ToJsonString(), graph.LockFile.ToJsonString(), expectedMessage);
+
+    private void AssertInvalidDocsConsumerGraph(string? assetsJson, string? lockJson, string expectedMessage)
+    {
+        var error = Assert.Throws<PackageIndexException>(() => VerifyDocsConsumerGraph(assetsJson, lockJson));
+
+        Assert.Contains(expectedMessage, error.Message, StringComparison.Ordinal);
     }
 
     private async Task<(DocsPackageConsumerProofRequest Request, PackageArtifactValidationReport ValidationReport)> CreateDocsProofFixtureAsync(
@@ -10140,14 +9762,14 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         await File.WriteAllTextAsync(artifactPath, "docs package", Encoding.UTF8);
         await WriteFileAsync(
             "Web/ForgeTrust.AppSurface.Docs/packages.lock.json",
-            """
+            $$"""
             {
               "version": 2,
               "dependencies": {
                 "net10.0": {
-                  "AngleSharp": { "type": "Direct", "resolved": "1.11.3" },
-                  "AngleSharp.Css": { "type": "Direct", "resolved": "1.6.1" },
-                  "HtmlSanitizer": { "type": "Direct", "resolved": "11.0.103" }
+                  "AngleSharp": { "type": "Direct", "resolved": "{{AngleSharpVersion}}" },
+                  "AngleSharp.Css": { "type": "Direct", "resolved": "{{AngleSharpCssVersion}}" },
+                  "HtmlSanitizer": { "type": "Direct", "resolved": "{{HtmlSanitizerVersion}}" }
                 }
               }
             }
@@ -10619,22 +10241,10 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
         }
     }
 
-    private sealed class DocsProofRecordingCommandRunner : IExternalCommandRunner
+    private sealed class DocsProofRecordingCommandRunner(
+        string? failingOperationName = null,
+        bool corruptAssetsBeforeLockedRestore = false) : IExternalCommandRunner
     {
-        private readonly string _packageVersion;
-        private readonly bool _corruptAssetsBeforeLockedRestore;
-        private readonly string? _failingOperationName;
-
-        public DocsProofRecordingCommandRunner(
-            string packageVersion,
-            string? failingOperationName = null,
-            bool corruptAssetsBeforeLockedRestore = false)
-        {
-            _packageVersion = packageVersion;
-            _failingOperationName = failingOperationName;
-            _corruptAssetsBeforeLockedRestore = corruptAssetsBeforeLockedRestore;
-        }
-
         public List<ExternalCommandRequest> Requests { get; } = [];
 
         public bool LockedRestoreObservedGeneratedGraph { get; private set; }
@@ -10644,79 +10254,32 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             CancellationToken cancellationToken)
         {
             Requests.Add(request);
-            if (string.Equals(request.OperationName, _failingOperationName, StringComparison.Ordinal))
+            if (string.Equals(request.OperationName, failingOperationName, StringComparison.Ordinal))
             {
                 return new ExternalCommandResult(1, string.Empty, "restore failed");
             }
 
+            var lockPath = TestPathUtils.PathUnder(request.WorkingDirectory, "packages.lock.json");
+            var assetsDirectory = TestPathUtils.PathUnder(request.WorkingDirectory, "obj");
+            var assetsPath = TestPathUtils.PathUnder(assetsDirectory, "project.assets.json");
             if (request.OperationName == "dotnet restore consumer")
             {
-                var projectPath = request.Arguments[1];
-                var consumerDirectory = Path.GetDirectoryName(projectPath)!;
-                var assetsDirectory = CombineSafeChildPath(consumerDirectory, "obj");
+                var (assets, lockFile) = CreateDocsConsumerGraph();
                 Directory.CreateDirectory(assetsDirectory);
-                await File.WriteAllTextAsync(
-                    CombineSafeChildPath(consumerDirectory, "packages.lock.json"),
-                    $$"""
-                    {
-                      "version": 2,
-                      "dependencies": {
-                        "net10.0": {
-                          "ForgeTrust.AppSurface.Docs": {
-                            "type": "Direct",
-                            "resolved": "{{_packageVersion}}",
-                            "dependencies": {
-                              "AngleSharp": "[1.11.3]",
-                              "AngleSharp.Css": "[1.6.1]",
-                              "HtmlSanitizer": "[11.0.103]"
-                            }
-                          }
-                        }
-                      }
-                    }
-                    """,
-                    cancellationToken);
-                await File.WriteAllTextAsync(
-                    CombineSafeChildPath(assetsDirectory, "project.assets.json"),
-                    $$"""
-                    {
-                      "libraries": {
-                        "ForgeTrust.AppSurface.Docs/{{_packageVersion}}": { "type": "package" },
-                        "AngleSharp/1.11.3": { "type": "package" },
-                        "AngleSharp.Css/1.6.1": { "type": "package" },
-                        "HtmlSanitizer/11.0.103": { "type": "package" }
-                      },
-                      "targets": {
-                        "net10.0": {
-                          "ForgeTrust.AppSurface.Docs/{{_packageVersion}}": {
-                            "type": "package",
-                            "dependencies": {
-                              "AngleSharp": "[1.11.3]",
-                              "AngleSharp.Css": "[1.6.1]",
-                              "HtmlSanitizer": "[11.0.103]"
-                            }
-                          }
-                        }
-                      }
-                    }
-                    """,
-                    cancellationToken);
+                await File.WriteAllTextAsync(lockPath, lockFile.ToJsonString(), cancellationToken);
+                await File.WriteAllTextAsync(assetsPath, assets.ToJsonString(), cancellationToken);
             }
             else if (request.OperationName == "dotnet restore consumer --locked-mode")
             {
-                var projectPath = request.Arguments[1];
-                var consumerDirectory = Path.GetDirectoryName(projectPath)!;
-                var lockPath = CombineSafeChildPath(consumerDirectory, "packages.lock.json");
-                var assetsPath = CombineSafeChildPath(consumerDirectory, "obj/project.assets.json");
-                if (_corruptAssetsBeforeLockedRestore)
+                if (corruptAssetsBeforeLockedRestore)
                 {
                     await File.WriteAllTextAsync(assetsPath, "{}", cancellationToken);
                 }
 
                 LockedRestoreObservedGeneratedGraph = File.Exists(lockPath)
                     && File.Exists(assetsPath)
-                    && File.ReadAllText(lockPath).Contains("[1.11.3]", StringComparison.Ordinal)
-                    && File.ReadAllText(assetsPath).Contains("[11.0.103]", StringComparison.Ordinal);
+                    && File.ReadAllText(lockPath).Contains($"[{AngleSharpVersion}]", StringComparison.Ordinal)
+                    && File.ReadAllText(assetsPath).Contains($"[{HtmlSanitizerVersion}]", StringComparison.Ordinal);
             }
 
             return new ExternalCommandResult(0, string.Empty, string.Empty);

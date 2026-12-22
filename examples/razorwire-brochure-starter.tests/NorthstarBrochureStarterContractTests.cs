@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Microsoft.AspNetCore.Mvc.Testing;
 
 namespace NorthstarBrochureStarter.Tests;
@@ -158,18 +159,24 @@ public sealed class NorthstarBrochureStarterContractTests
     [Fact]
     public void ApplicationProject_IsPackageOnlyAndUsesTheDefaultRazorWireVersion()
     {
-        var project = File.ReadAllText(RepositoryFileLocator.Find(
+        var project = XDocument.Load(RepositoryFileLocator.Find(
             "examples",
             "razorwire-brochure-starter",
             "NorthstarBrochureStarter.csproj"));
 
-        Assert.Contains("<TargetFramework>net10.0</TargetFramework>", project, StringComparison.Ordinal);
-        Assert.Contains("<RazorWirePackageVersion Condition=\"'$(RazorWirePackageVersion)' == ''\">0.1.0</RazorWirePackageVersion>", project, StringComparison.Ordinal);
-        Assert.Contains("<PackageReference Include=\"ForgeTrust.RazorWire\" Version=\"$(RazorWirePackageVersion)\" />", project, StringComparison.Ordinal);
-        Assert.DoesNotContain("<ProjectReference", project, StringComparison.Ordinal);
-        Assert.DoesNotContain("Tailwind", project, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("<PackageReference Include=\"CliWrap\" Version=\"3.12.0\" />", project, StringComparison.Ordinal);
-        Assert.Equal(2, Regex.Matches(project, "<PackageReference\\b", RegexOptions.IgnoreCase).Count);
+        Assert.Equal("net10.0", Assert.Single(project.Descendants("TargetFramework")).Value);
+        var defaultVersion = Assert.Single(project.Descendants("RazorWirePackageVersion"));
+        Assert.Equal("'$(RazorWirePackageVersion)' == ''", defaultVersion.Attribute("Condition")?.Value);
+        Assert.Equal("0.1.0", defaultVersion.Value);
+        Assert.Empty(project.Descendants("ProjectReference"));
+        Assert.DoesNotContain("Tailwind", project.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        var references = project.Descendants("PackageReference")
+            .Select(element => (Id: element.Attribute("Include")?.Value, Version: element.Attribute("Version")?.Value))
+            .OrderBy(reference => reference.Id, StringComparer.Ordinal);
+        Assert.Equal(
+            [("CliWrap", "3.12.0"), ("ForgeTrust.RazorWire", "$(RazorWirePackageVersion)")],
+            references);
 
         var module = File.ReadAllText(RepositoryFileLocator.Find(
             "examples",

@@ -310,14 +310,9 @@ public class ProcessUtilsTests
             "Expected dotnet without arguments to produce console output.");
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task ExecuteProcessAsync_PreservesBatchFileArgumentsWithSpaces_OnWindows()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         var script = new FileInfo(Path.GetTempFileName());
         try
         {
@@ -478,6 +473,17 @@ public class ProcessUtilsTests
     {
         var newline = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "\r\n" : "\n";
         return string.Join(newline, lines) + newline;
+    }
+
+    private sealed class WindowsFactAttribute : FactAttribute
+    {
+        public WindowsFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Skip = "Running a .cmd script requires Windows.";
+            }
+        }
     }
 
     private sealed class ListLogger : ILogger
