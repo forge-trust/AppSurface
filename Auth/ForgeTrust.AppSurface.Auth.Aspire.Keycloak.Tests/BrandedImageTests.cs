@@ -242,39 +242,54 @@ public sealed class BrandedImageTests
     [InlineData("malformed")]
     [InlineData("null")]
     [InlineData("image")]
+    [InlineData("observed-image")]
     [InlineData("missing-proof")]
     [InlineData("valid")]
     public void RecoveryUsesTheSameWrapperSettingsAndImageProof(string change)
     {
         var image = Orchard.Bind();
         var intent = BrandedServer(image);
-        var marker = JsonSerializer.Serialize(intent);
-        Assert.DoesNotContain("https://", marker);
-        var restored = JsonSerializer.Deserialize<OwnedContainer>(marker)!;
-        var owner = StagedOwner(restored);
-        Assert.False(owner.IsEligibleForRecovery());
-        Assert.True((owner with { Schema = ActiveRecord.BrandedSchemaVersion }).IsEligibleForRecovery());
-        if (change == "image") restored = restored with { ImageId = "different" };
-        if (change == "missing-proof") restored = restored with { BrandedLaunchDigest = null };
-        var profile = new SupervisedKeycloakContainerProfile(restored);
-        var json = InspectServer(intent, image);
-        var actual = SupervisedDockerInspectDecoder.ContainerInventory(json, "orchard", "id", "owner");
-        actual.State.RequireStoppedState();
-        var environment = image.Environment.Select(pair => (string?)(pair.Key + "=" + pair.Value)).ToList();
-        string[] entrypoint = [SupervisedKeycloakBrandedImage.Entrypoint];
+        var marker = JsonSerializer.SerializeToNode(intent)!.AsObject();
+        Assert.DoesNotContain("https://", marker.ToJsonString());
+        var snapshot = JsonNode.Parse(InspectServer(intent, image))!;
+        var config = snapshot[0]!["Config"]!;
+        var entrypoint = config["Entrypoint"]!.AsArray();
+        var environment = config["Env"]!.AsArray();
+        const string terms = "APPSURFACE_TERMS_URL=https://orchard.example/terms/";
+        var termsEntry = Assert.Single(environment, item => item?.GetValue<string>() == terms)!;
         switch (change)
         {
-            case "wrapper": entrypoint = ["/opt/keycloak/bin/kc.sh"]; break;
-            case "extra-argument": entrypoint = [entrypoint[0], "start-dev"]; break;
-            case "missing": environment.RemoveAt(0); break;
-            case "duplicate": environment.Add(environment[0]); break;
-            case "changed": environment[0] += "?unexpected"; break;
+            case "wrapper": entrypoint[0] = "/opt/keycloak/bin/kc.sh"; break;
+            case "extra-argument": entrypoint.Add("start-dev"); break;
+            case "missing": environment.Remove(termsEntry); break;
+            case "duplicate": environment.Add(terms); break;
+            case "changed": termsEntry.ReplaceWith(terms + "?unexpected"); break;
             case "malformed": environment.Add("APPSURFACE_TERMS_URL"); break;
             case "null": environment.Add(null); break;
+            case "image": marker[nameof(OwnedContainer.ImageId)] = "different"; break;
+            case "observed-image": snapshot[0]!["Image"] = "different"; break;
+            case "missing-proof": Assert.True(marker.Remove(nameof(OwnedContainer.BrandedLaunchDigest))); break;
         }
-        var digest = SupervisedKeycloakBrandedImage.LaunchDigest(entrypoint, environment);
-        Assert.Equal(change == "valid", profile.Matches(actual.Profile with { BrandedLaunchDigest = digest }));
-        if (change == "valid") Assert.True(profile.Matches(actual.Profile));
+
+        var restored = marker.Deserialize<OwnedContainer>()!;
+        var owner = StagedOwner(restored);
+        Assert.False(owner.IsEligibleForRecovery());
+        Assert.Equal(change is not ("image" or "missing-proof"),
+            (owner with { Schema = ActiveRecord.BrandedSchemaVersion }).IsEligibleForRecovery());
+
+        // Malformed launch settings must fail inventory decoding even when the server has stopped.
+        var json = snapshot.ToJsonString();
+        if (change is "wrapper" or "extra-argument" or "missing" or "duplicate" or "malformed" or "null")
+        {
+            SupervisedDockerInspectDecoder.ContainerState(json, "orchard", "id", "owner").RequireStoppedState();
+            Assert.Throws<JsonException>(() => SupervisedDockerInspectDecoder.ContainerInventory(json, "orchard", "id", "owner"));
+            return;
+        }
+
+        var actual = SupervisedDockerInspectDecoder.ContainerInventory(json, "orchard", "id", "owner");
+        actual.State.RequireStoppedState();
+        var profile = new SupervisedKeycloakContainerProfile(restored);
+        Assert.Equal(change == "valid", profile.Matches(actual.Profile));
     }
 
     private static ActiveRecord StagedOwner(OwnedContainer container) =>
