@@ -52,7 +52,7 @@ internal interface ITestRunSource
     /// <summary>Restores the project.</summary>
     Task<TestRunStep> RestoreAsync(TestRunProject project, CancellationToken cancellationToken);
 
-    /// <summary>Builds the project without restoring.</summary>
+    /// <summary>Builds without restoring and checks that the resulting project remains eligible for discovery.</summary>
     Task<TestRunStep> BuildAsync(TestRunProject project, CancellationToken cancellationToken);
 
     /// <summary>Lists the tests the project and filter select.</summary>
@@ -89,7 +89,8 @@ internal interface ITestRunSource
 /// source is created, then checks them before discovery and execution. With neither prefix set, both commands
 /// append the same test-host default after the VSTest separator. Explicit .NET and web choices are inherited
 /// unchanged. Project inline settings are unsupported because the appended default would replace them.
-/// A changed or conflicting inherited choice stops the launch.
+/// A changed or conflicting inherited choice stops the launch. Recheck project settings after a successful
+/// build because restore or build can introduce imports that were absent at initial evaluation.
 /// </para>
 /// </remarks>
 internal sealed class DotnetCliTestRunSource : ITestRunSource
@@ -208,13 +209,19 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     }
 
     /// <inheritdoc />
-    public Task<TestRunStep> BuildAsync(TestRunProject project, CancellationToken cancellationToken) =>
-        RunStepAsync(
+    public async Task<TestRunStep> BuildAsync(TestRunProject project, CancellationToken cancellationToken)
+    {
+        var build = await RunStepAsync(
             project,
             "build",
             ["build", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-restore", .. BuildServerFlags],
             TestRunReason.BuildFailed,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        if (build.Failure is not null) return build;
+
+        var recheck = await EvaluateAsync(project, cancellationToken).ConfigureAwait(false);
+        return recheck.Failure is null ? build : recheck;
+    }
 
     /// <inheritdoc />
     public async Task<TestRunInventory> DiscoverAsync(TestRunProject project, CancellationToken cancellationToken)

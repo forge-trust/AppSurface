@@ -252,7 +252,8 @@ public sealed class DotnetCliTestRunSourceTests
     {
         using var directory = TestDirectory.Create();
         var project = Project(directory.Path);
-        var runner = new ScriptedRunner(Ok(""), new ChildProcessResult(true, 1, "", ""), Ok(""), new ChildProcessResult(false, -1, "", ""));
+        var runner = new ScriptedRunner(Ok(""), new ChildProcessResult(true, 1, "", ""), Ok(""),
+            Ok("""{ "Properties": { "TargetFramework": "net10.0" } }"""), new ChildProcessResult(false, -1, "", ""));
         var source = new DotnetCliTestRunSource(runner, "dotnet-x", "Release", lockedMode);
 
         Assert.Null((await source.RestoreAsync(project, CancellationToken.None)).Failure);
@@ -260,12 +261,37 @@ public sealed class DotnetCliTestRunSourceTests
         var build = await source.BuildAsync(project, CancellationToken.None);
         Assert.Null(build.Failure);
         Assert.Equal(TestRunReason.BuildFailed, (await source.BuildAsync(project, CancellationToken.None)).Failure);
+        Assert.Equal(["restore", "restore", "build", "msbuild", "build"], runner.Requests.Select(request => request.Arguments[0]));
 
         string[] lockArguments = lockedMode ? ["--locked-mode"] : [];
         Assert.Equal(["restore", "A.Tests.csproj", "-property:Configuration=Release", .. lockArguments, "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo"], runner.Requests[0].Arguments);
         Assert.Equal(["dotnet-x", "build", "A.Tests.csproj", "-c", "Release", "--no-restore", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo"], build.Command);
         Assert.All(runner.Requests, request => Assert.Equal(project.Directory, request.WorkingDirectory));
         Assert.All(runner.Requests, static request => Assert.Equal("dotnet-x", request.FileName));
+    }
+
+    [Theory]
+    [InlineData("VSTestSetting")]
+    [InlineData("RunSettingsFilePath")]
+    [InlineData("VSTestCLIRunSettings")]
+    public async Task BuildAsync_RefusesSettingsIntroducedAfterPreflight(string property)
+    {
+        using var directory = TestDirectory.Create();
+        var project = Project(directory.Path) with { Filter = "TestGroup=integration" };
+        var runner = new ScriptedRunner(
+            Ok("""{ "Properties": { "TargetFramework": "net10.0" } }"""), Ok(""), Ok(""),
+            Ok($$"""{ "Properties": { "TargetFramework": "net10.0", "{{property}}": "private-sentinel" } }"""));
+        var source = new DotnetCliTestRunSource(runner, "dotnet-x", "Release");
+
+        Assert.Null((await source.EvaluateAsync(project, CancellationToken.None)).Failure);
+        Assert.Null((await source.RestoreAsync(project, CancellationToken.None)).Failure);
+        var result = await source.BuildAsync(project, CancellationToken.None);
+
+        Assert.Equal(TestRunReason.RunSettingsUnsupported, result.Failure);
+        Assert.Equal("evaluate", result.Phase);
+        Assert.Equal($"{property} is set", result.Detail);
+        Assert.Equal(["msbuild", "restore", "build", "msbuild"], runner.Requests.Select(request => request.Arguments[0]));
+        Assert.Equal(runner.Requests[0].Arguments, runner.Requests[^1].Arguments);
     }
 
     [Fact]

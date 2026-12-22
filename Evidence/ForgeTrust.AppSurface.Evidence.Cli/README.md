@@ -268,7 +268,7 @@ For every declared project, in declaration order:
 
 1. **File check, no process.** The project file must exist and stay inside the repository after links are resolved.
 2. **Evaluate** with `dotnet msbuild -getProperty` to check the toolchain, one target framework, no run-settings file or inline property, and the VSTest runner.
-3. **Restore**, then **build** with `--no-restore`.
+3. **Restore**, then **build** with `--no-restore`. Repeat the evaluation before discovery because restored imports and generated files can change the project settings.
 4. **Discover** with `dotnet test --no-build --list-tests`. A listing with no test skips the run.
 5. **Run** with a TRX logger into a private scratch directory, then **reconcile** the listing with the results by test name.
 
@@ -279,7 +279,7 @@ Set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` before starting Evidence to 
 A web-only setting remains intact. Conflicting environment aliases or a change between phases stop the launch.
 For that diagnostic, remove conflicting spellings of each reload variable, keep the environment stable and
 restart the evidence run. Retrying an individual command cannot repair the captured choice.
-The producer refuses nonblank `VSTestSetting`, `RunSettingsFilePath`, and `VSTestCLIRunSettings` values before restore.
+The producer refuses nonblank `VSTestSetting`, `RunSettingsFilePath`, and `VSTestCLIRunSettings` values before restore and after a successful build.
 An inline project value would be replaced when the producer appends its default after the VSTest separator,
 which could discard the project's reload choice and other settings. Diagnostics identify the property without
 including its value. Remove the setting or use another evidence approach that supports it.
