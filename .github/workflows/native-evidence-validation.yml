@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  COVERAGE_SDK_VERSION: 10.0.402
+  COVERAGE_SDK_VERSION: 10.0.405
 
 concurrency:
   group: native-evidence-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.label || github.run_id }}

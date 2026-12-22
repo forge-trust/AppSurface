@@ -49,7 +49,7 @@ The plan decides which registrations are required. `EvidenceHostBootstrap` rejec
 
 The host API has no separate profile selector. A consumer can call the public [`EvidencePlanner.ResolveProfile`](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection) with its trusted `EvidencePolicy` and exact profile ID, then pass that plan to `EvidenceHostBootstrap.PrepareAsync` or `Create`. This keeps policy selection in the shared planner while the consumer retains ownership of explicit producer and resource registrations.
 
-Before configuring or starting resources, prepared admission checks plan integrity, then uses the planner's internal `MatchesRecordedSelection(EvidencePlan)` check to replay the recorded selection against its policy snapshot and compare plan digests. A 1.2 plan's `RequestedProfileId` must match its selected declaration. A named plan carries no changed paths or patch digest. Preparation reports `reuse.plan_invalid` for a legacy plan carrying a named selector and `reuse.patch_named_profile` when a 1.2 named plan is supplied with `EvidenceHostOptions.CapturedPatch`. Register every selected producer and resource as usual, including identities needed for reuse decisions. Named selection changes plan identity and claim scope. Consumer-owned browsers and services still require explicit registrations.
+Before configuring or starting resources, prepared admission checks plan integrity, then uses the planner's internal `MatchesRecordedSelection(EvidencePlan)` check to replay the recorded selection against its policy snapshot and compare plan digests. A named 1.2 plan's `RequestedProfileId` must match its selected declaration. A named plan carries no changed paths or patch digest. A changed-path plan is also 1.2 when its policy selects a [test group](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#test-groups-in-contract-12); it has no `RequestedProfileId` and is replayed from its changed paths like a 1.0 or 1.1 plan. Preparation reports `reuse.plan_invalid` for a legacy plan carrying a named selector and `reuse.patch_named_profile` when a 1.2 named plan is supplied with `EvidenceHostOptions.CapturedPatch`. Register every selected producer and resource as usual, including identities needed for reuse decisions. Named selection changes plan identity and claim scope. Consumer-owned browsers and services still require explicit registrations.
 
 `EvidencePreparedRun.Plan` exposes the frozen plan used for execution and digest binding. Its selected profile and policy snapshot include read-only copies of the test projects and scoped coverage projects and sources. To change a declaration, resolve the updated policy and prepare a new run.
 
@@ -101,7 +101,18 @@ The canonical [EvidenceHost guide](https://github.com/forge-trust/AppSurface/blo
 | `EvidenceHostRegistration` | Register each resource, producer, and verifier directly in code. Duplicate and ambient registration are rejected. |
 | `EvidenceHostOptions` | Require an envelope for a targeted run when the consumer's policy needs it. |
 
-For release scope, an accepted v1 envelope is represented as `ValidatedNotAttested`; that is intentionally weaker than independent artifact attestation and must be described honestly downstream.
+## Execution envelopes and observations
+
+Release profiles always require an explicit verifier. For a targeted profile, set `EvidenceHostOptions.RequireTrustedEnvelope` to `true` to require one. It defaults to `false`. In v1, `Accepted` controls whether execution can proceed. An accepted envelope records `ValidatedNotAttested` even when the verifier returns `Attested: true`.
+
+| Required envelope | Direct host `RunAsync` | `EvidenceHostBootstrap.PrepareAsync` |
+| --- | --- | --- |
+| No verifier registered | Returns a manifest with envelope status `Unavailable` | Throws `EvidenceHostException` with code `ASEVD302` |
+| Verifier rejects the plan | Returns a manifest with envelope status `Invalid` | Throws `EvidenceHostException` with code `reuse.envelope_invalid` |
+
+In either failure case the host skips readiness and producer execution. Direct registration code has already run. To defer resource startup until verification succeeds, create resources inside the prepared run's factory. The prepared host carries the verification result into execution without calling the verifier again.
+
+Both execution APIs default `observationOnly` to `false`. Setting it to `true` limits the claim to informational use. Required envelope checks still apply and accepted runs can still start resources and execute producers. See the [release evidence recipe](https://github.com/forge-trust/AppSurface/blob/main/guides/evidencehost-cookbook.md#release-evidence) for gate checks and isolation requirements.
 
 ## Pitfalls
 

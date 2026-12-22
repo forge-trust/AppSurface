@@ -717,7 +717,7 @@ public sealed class ReleaseWorkflowPolicyTests
         Assert.Contains("AppSurfaceDocs__Contributor__LastUpdatedMode: Git", publish, StringComparison.Ordinal);
         Assert.Contains("AppSurfaceDocs__Identity__BrandingAssets__DirectoryPath: branding", publish, StringComparison.Ordinal);
         Assert.Contains("AppSurfaceDocs__Harvest__JavaScript__IncludeGlobs__0: Web/ForgeTrust.RazorWire/assets/contracts/razorwire-public-contracts.js", publish, StringComparison.Ordinal);
-        Assert.Contains("--output \"${EXISTING_PAGES_ROOT}\"", publish, StringComparison.Ordinal);
+        Assert.Contains("bash scripts/export-appsurface-docs.sh \"${EXISTING_PAGES_ROOT}\"", publish, StringComparison.Ordinal);
         Assert.Contains("cp -R \"${EXISTING_PAGES_ROOT}/.\" \"${exact_tree}/\"", publish, StringComparison.Ordinal);
         Assert.Contains("Hydrate existing release docs archives", publish, StringComparison.Ordinal);
         Assert.Contains("mapfile -t release_rows", publish, StringComparison.Ordinal);

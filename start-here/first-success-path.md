@@ -26,6 +26,15 @@ Hello World from the root!
 
 That proves the base `ForgeTrust.AppSurface.Web` path: a root module, the AppSurface startup pipeline, and one mapped endpoint.
 
+Now request <http://127.0.0.1:5055/module>. The same app answers `Hello from the example module!`.
+Look in [ExampleModule.cs](https://github.com/forge-trust/AppSurface/blob/main/examples/web-app/ExampleModule.cs)
+for that handler and in [Program.cs](https://github.com/forge-trust/AppSurface/blob/main/examples/web-app/Program.cs)
+for the first one. The [module graph](../concepts/glossary.md#dependent-module) explains which packages join startup.
+
+:::likec4 appsurface startup
+Web startup discovers dependencies, applies options and registers services. It calls the module endpoint hooks before the MapEndpoints callback in Program.cs. Both routes are ready before the first request.
+:::
+
 ## Package-First Path
 
 From any working folder outside the AppSurface repository, create a small ASP.NET Core app:

@@ -216,7 +216,7 @@ public sealed class DocsNativeReleaseEvidenceTests
             sourceCommit = sourceCommit ?? Commit,
             packageVersion,
             docsPackageSha512 = docsPackageHash ?? PackageHash,
-            sdkVersion = "10.0.402",
+            sdkVersion = "10.0.405",
             hosts = hosts.Select((host, index) => new
             {
                 rid = host.Rid,

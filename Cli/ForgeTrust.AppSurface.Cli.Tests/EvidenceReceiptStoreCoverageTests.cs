@@ -10,6 +10,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 // The large native-tree refusal deliberately reaches this process's descriptor limit; isolate its peers.
 [Collection(EvidenceReuseSyntheticLocalContextCollection.Name)]
+[Trait("TestHost", "evidence-reuse")]
 public sealed class EvidenceReceiptStoreCoverageTests
 {
     [Fact]

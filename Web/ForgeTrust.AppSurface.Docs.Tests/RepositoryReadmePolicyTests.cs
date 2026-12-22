@@ -237,7 +237,8 @@ public sealed partial class RepositoryReadmePolicyTests
             .ToArray();
 
         // Public source-only rows remain harvested even when publication is held.
-        Assert.Equal(47, requiredReadmes.Length);
+        Assert.Equal(48, requiredReadmes.Length);
+        Assert.Contains("Web/ForgeTrust.AppSurface.Docs.LikeC4/README.md", requiredReadmes);
         Assert.Contains("PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/README.md", requiredReadmes);
         Assert.Contains("Coverage/ForgeTrust.AppSurface.Coverage/README.md", requiredReadmes);
         Assert.Contains("Config/ForgeTrust.AppSurface.Config.Testing/README.md", requiredReadmes);

@@ -9,6 +9,7 @@ using ValidationProgram = ForgeTrust.AppSurface.Evidence.Validation.Program;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Trait("TestHost", "candidate-packaging")]
 [Collection(CandidatePackagingCollection.Name)]
 public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
 {

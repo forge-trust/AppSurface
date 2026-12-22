@@ -12,6 +12,7 @@ public sealed class AppSurfaceDocsIntegrationCollection : ICollectionFixture<App
 }
 
 [Collection(AppSurfaceDocsIntegrationCollection.Name)]
+[Trait("TestHost", "docs")]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsSearchPlaywrightTests
 {
@@ -1297,8 +1298,6 @@ public sealed class AppSurfaceDocsSearchPlaywrightTests
 
 public sealed class AppSurfaceDocsPlaywrightFixture : IAsyncLifetime
 {
-    private static readonly SemaphoreSlim PlaywrightInstallLock = new(1, 1);
-    private static bool _playwrightInstalled;
     private static readonly Regex SearchTokenRegex = new(
         "[A-Za-z0-9]{4,}",
         RegexOptions.Compiled);
@@ -1313,7 +1312,7 @@ public sealed class AppSurfaceDocsPlaywrightFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await EnsurePlaywrightInstalledAsync();
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
 
         try
         {
@@ -1362,35 +1361,6 @@ public sealed class AppSurfaceDocsPlaywrightFixture : IAsyncLifetime
             {
                 await appHost.DisposeAsync();
             }
-        }
-    }
-
-    private static async Task EnsurePlaywrightInstalledAsync()
-    {
-        if (_playwrightInstalled)
-        {
-            return;
-        }
-
-        await PlaywrightInstallLock.WaitAsync();
-        try
-        {
-            if (_playwrightInstalled)
-            {
-                return;
-            }
-
-            var exitCode = Microsoft.Playwright.Program.Main(new[] { "install", "chromium" });
-            if (exitCode != 0)
-            {
-                throw new InvalidOperationException($"Playwright browser install failed with exit code {exitCode}.");
-            }
-
-            _playwrightInstalled = true;
-        }
-        finally
-        {
-            PlaywrightInstallLock.Release();
         }
     }
 

@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using AngleSharp;
 using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
+using ForgeTrust.AppSurface.Docs.Services;
 using ForgeTrust.AppSurface.ReleaseContracts;
 
 namespace ForgeTrust.AppSurface.Release;
@@ -218,7 +219,7 @@ internal static class ReleaseDocsStaticConceptPublication
                         {
                             var bytes = await ReadBoundedAsync(file, limit, cancellationToken);
                             var document = new HtmlParser().ParseDocument(new UTF8Encoding(false, true).GetString(bytes));
-                            RebaseDocument(document, mount, release.UsesExportRoot);
+                            RebaseAndBindDocument(document, mount, release);
                             var rendered = document.ToHtml();
                             await File.WriteAllTextAsync(file, rendered, cancellationToken);
                             var relative = Path.GetRelativePath(stagingRoot, file).Replace(Path.DirectorySeparatorChar, '/');
@@ -568,7 +569,8 @@ internal static class ReleaseDocsStaticConceptPublication
         var h1 = document.QuerySelector("h1");
         if (h1?.ParentElement is null) throw Invalid("A canonical guide shell has no insertable heading.");
         var release = releases.Single(item => item.Version == sourceIdentity.Version && string.Equals(item.ManifestSha256, sourceIdentity.ReleaseManifestSha256, StringComparison.OrdinalIgnoreCase));
-        RebaseDocument(document, Join(root, "v/" + Uri.EscapeDataString(release.Version)), release.UsesExportRoot);
+        var mount = Join(root, "v/" + Uri.EscapeDataString(release.Version));
+        var viewerScripts = RebaseAndBindDocument(document, mount, release);
         var sourceKey = DocConceptIdentityIndex.CreateSourceKey(config.InstanceId, sourceIdentity);
         var choiceLinks = new List<DocConceptChoiceLink>();
         foreach (var target in releases.Where(item => item.IsPublic && item.Version != sourceIdentity.Version))
@@ -609,7 +611,7 @@ internal static class ReleaseDocsStaticConceptPublication
                 && origin.Scheme is "http" or "https") target = origin.GetLeftPart(UriPartial.Authority) + target;
             canonical.SetAttribute("href", target);
         }
-        var policy = StaticPolicy(document);
+        var policy = StaticPolicy(document, viewerScripts);
         var completeAddedBytes = Encoding.UTF8.GetByteCount(policy) + (long)markup.Utf8Bytes;
         if (completeAddedBytes > limit) throw new DocConceptArtifactOverflowException(completeAddedBytes, limit);
         var policyElement = parser.ParseFragment(policy, document.Head).OfType<IElement>().Single();
@@ -644,8 +646,10 @@ internal static class ReleaseDocsStaticConceptPublication
             foreach (var child in array) RewriteSearchPaths(child, mount);
     }
 
-    private static void RebaseDocument(IDocument document, string mount, bool usesExportRoot)
+    private static IReadOnlyCollection<string> RebaseAndBindDocument(
+        IDocument document, string mount, StaticRelease release)
     {
+        var usesExportRoot = release.UsesExportRoot;
         string Rebase(string value, string prefix)
         {
             if (!value.StartsWith('/') || value.StartsWith("//", StringComparison.Ordinal)) return value;
@@ -664,30 +668,35 @@ internal static class ReleaseDocsStaticConceptPublication
         {
             var content = refresh.GetAttribute("content") ?? string.Empty;
             var position = content.IndexOf("url=", StringComparison.OrdinalIgnoreCase);
-            if (position >= 0) refresh.SetAttribute("content", content[..(position + 4)] + Rebase(content[(position + 4)..].Trim(), mount));
+            if (position >= 0)
+                refresh.SetAttribute("content", content[..(position + 4)] + DocHtmlRefreshUrl.Rewrite(content[(position + 4)..], url => Rebase(url, mount)));
         }
+
+        var filePins = release.FilePins!;
+        return DocFenceArchiveModuleBinder.Bind(
+            document,
+            mount,
+            member => filePins.TryGetValue(member, out var pin) ? pin.Sha256 : null);
     }
 
     /// <summary>The build-owned existing theme bootstrap hash; the Docs parity test binds it to the theme package.</summary>
     internal const string ThemeBootstrapHash = "sha256-+j2Lg3GeG7Bz0atNRFfABL82+IWJ7cDIZxWaD7ngdio=";
 
-    private static string StaticPolicy(IDocument? document = null)
+    private static string StaticPolicy(IDocument? document = null, IReadOnlyCollection<string>? viewerScripts = null)
     {
-        var sources = new List<string> { "'" + DocConceptSwitchRuntime.RuntimeCspHashSource + "'" };
+        var sources = new List<string> { DocArchivedCspHashes.QuoteSource(DocConceptSwitchRuntime.RuntimeCspHashSource) };
         if (document?.QuerySelectorAll("script[data-as-theme-preference-bootstrap]")
-                .Any(script => Hash(script.TextContent) == ThemeBootstrapHash) == true)
-            sources.Add("'" + ThemeBootstrapHash + "'");
-        var styles = document is null ? [] : document.QuerySelectorAll("style").Select(style => Hash(style.TextContent))
-            .Concat(document.QuerySelectorAll("[style]").Select(element => Hash(element.GetAttribute("style")!)))
-            .Distinct(StringComparer.Ordinal).ToArray();
-        var policy = "default-src 'self'; script-src " + string.Join(' ', sources)
-            + "; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; style-src 'self'"
-            + (styles.Length == 0 ? string.Empty : " 'unsafe-hashes' " + string.Join(' ', styles.Select(hash => "'" + hash + "'")))
-            + "; img-src 'self' data:; font-src 'self'";
+                .Any(script => DocArchivedCspHashes.Hash(script.TextContent) == ThemeBootstrapHash) == true)
+            sources.Add(DocArchivedCspHashes.QuoteSource(ThemeBootstrapHash));
+        if (viewerScripts is not null)
+            sources.AddRange(viewerScripts.Select(DocArchivedCspHashes.QuoteSource));
+        var styles = document is null ? [] : DocArchivedCspHashes.CollectInlineStyles(document);
+        var policy = DocArchivedCspHashes.DefaultAndScriptDirectives + " " + string.Join(' ', sources)
+            + DocArchivedCspHashes.CommonRestrictions
+            + "; " + DocArchivedCspHashes.FormatStyleDirective(styles)
+            + DocArchivedCspHashes.ImageAndFontDirectives;
         return "<meta http-equiv=\"Content-Security-Policy\" content=\"" + System.Net.WebUtility.HtmlEncode(policy) + "\">";
     }
-
-    private static string Hash(string value) => "sha256-" + Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 
     private static bool MatchesDigest(byte[] bytes, string sha256) =>
         string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), sha256, StringComparison.OrdinalIgnoreCase);

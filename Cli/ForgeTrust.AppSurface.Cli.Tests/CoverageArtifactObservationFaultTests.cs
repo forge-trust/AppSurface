@@ -236,5 +236,9 @@ public sealed class CoverageArtifactObservationFaultTests
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+
+        // Observation spends from a one-second inspection budget measured with timestamps. Freezing them keeps a slow
+        // machine from using the budget up before the terminal pass.
+        public override long GetTimestamp() => 0;
     }
 }
