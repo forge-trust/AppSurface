@@ -459,7 +459,10 @@ public sealed partial class AlpineResolutionTests
                 RuntimeLayers = runtime.Layers;
                 image = runtime.Recipe.RuntimeFrontendOciIdentities.Single() with
                 {
-                    Id = "runtime", Reference = reference, IndexMaterialId = "corretto-index", ArchiveMaterialId = "runtime-oci"
+                    Id = "runtime",
+                    Reference = reference,
+                    IndexMaterialId = "corretto-index",
+                    ArchiveMaterialId = "runtime-oci"
                 };
                 foreach (var (id, path) in new[] { ("corretto-index", runtime.MaterialPaths["index"]), ("runtime-oci", runtime.ArchivePath) })
                 {

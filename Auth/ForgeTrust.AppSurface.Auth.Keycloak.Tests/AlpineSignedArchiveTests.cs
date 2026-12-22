@@ -87,7 +87,8 @@ public sealed class AlpineSignedArchiveTests : IDisposable
             WriteFile(writer, "usr/bin/group", [3], gid: 42);
             writer.WriteEntry(new UstarTarEntry(TarEntryType.SymbolicLink, "usr/bin/sh")
             {
-                LinkName = "busybox", Mode = (UnixFileMode)511
+                LinkName = "busybox",
+                Mode = (UnixFileMode)511
             });
         }, "triggers = /bin /sbin\n");
         Assert.Equal("/bin /sbin", package.Triggers);
@@ -127,7 +128,7 @@ public sealed class AlpineSignedArchiveTests : IDisposable
             WriteFile(writer, "bin/sh", [2]);
         }, "Unsafe APK path.");
         Reject(writer => writer.WriteEntry(new UstarTarEntry(TarEntryType.SymbolicLink, "bin/sh")
-            { LinkName = "../usr/bin/busybox" }), "Unsafe APK link.");
+        { LinkName = "../usr/bin/busybox" }), "Unsafe APK link.");
         Reject(writer => writer.WriteEntry(new UstarTarEntry(TarEntryType.Directory, "usr/bin/")),
             "Missing APK payload or unexpected trailing data.");
 

@@ -186,7 +186,8 @@ internal sealed class TinyImageFixture : IDisposable
                 foreach (var directory in runtimeFiles.Keys.SelectMany(OciReader.Ancestors).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
                     writer.WriteEntry(new PaxTarEntry(TarEntryType.Directory, directory)
                     {
-                        Mode = (UnixFileMode)493, ModificationTime = DateTimeOffset.UnixEpoch
+                        Mode = (UnixFileMode)493,
+                        ModificationTime = DateTimeOffset.UnixEpoch
                     });
             foreach (var file in runtimeFiles ?? new Dictionary<string, byte[]>())
                 writer.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, file.Key)

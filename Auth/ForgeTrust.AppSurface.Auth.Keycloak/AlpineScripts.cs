@@ -1,6 +1,6 @@
 using System.Text;
-using static ForgeTrust.AppSurface.Auth.Keycloak.KeycloakSecurity;
 using static ForgeTrust.AppSurface.Auth.Keycloak.AlpineRepository;
+using static ForgeTrust.AppSurface.Auth.Keycloak.KeycloakSecurity;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 

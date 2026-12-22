@@ -297,7 +297,8 @@ public sealed partial class AlpineResolutionTests
                     writer.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, path)
                     {
                         Mode = (UnixFileMode)(mutation is "mode" or "metadata-mode" ? 493 : 420),
-                        Uid = mutation == "uid" ? 1 : 0, Gid = mutation == "gid" ? 1 : 0,
+                        Uid = mutation == "uid" ? 1 : 0,
+                        Gid = mutation == "gid" ? 1 : 0,
                         DataStream = new MemoryStream(files.Remove(path, out var data) ? data : [3])
                     });
                     break;

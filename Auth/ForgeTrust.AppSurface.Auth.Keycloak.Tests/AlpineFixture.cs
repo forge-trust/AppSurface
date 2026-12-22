@@ -170,8 +170,11 @@ internal sealed class AlpineFixture : IDisposable
         using var data = new MemoryStream(bytes, writable: false);
         writer.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, name)
         {
-            DataStream = data, ModificationTime = DateTimeOffset.UnixEpoch,
-            Mode = (UnixFileMode)mode, Uid = uid, Gid = gid
+            DataStream = data,
+            ModificationTime = DateTimeOffset.UnixEpoch,
+            Mode = (UnixFileMode)mode,
+            Uid = uid,
+            Gid = gid
         });
     }
 
