@@ -40,7 +40,11 @@ internal sealed record PathPolicyCompilationOptions(
     string Configuration = "Release",
     PathPolicyProjectSettings? ProjectSettings = null,
     Action<string>? ReportProgress = null,
-    Action<PathPolicyStageKind>? RecordStage = null);
+    Action<PathPolicyStageKind>? RecordStage = null)
+{
+    /// <summary>Limits captures to one owner partition after global discovery. Null captures all owners.</summary>
+    internal string? Shard { get; init; }
+}
 
 /// <summary>Loads semantic models from the SDK-evaluated compiler inputs for one isolated repository snapshot.</summary>
 internal static partial class PathPolicyCompilation
@@ -141,8 +145,12 @@ internal static partial class PathPolicyCompilation
         var stagedOwners = graph.Projects.Values.SelectMany(project => project.Contexts
             .Where(context => context.StagedSources.Any(source => requestedByFullPath.ContainsKey(source.Path)))
             .Select(context => new ProjectCaptureKey(project.ProjectPath, context.TargetFramework)));
+        // Selection and consumer expansion need the complete graph, including linked sources in other partitions.
+        projectSelections = projectSelections.Where(item => workspace.Includes(item.Key.ProjectPath)).ToArray();
+        scriptSelections.RemoveAll(path => !workspace.Includes(path));
         var selectedKeys = projectSelections.Select(item => item.Key).ToArray();
-        var fallbackKeys = FallbackCaptureKeys(graph, fixtures, requestedByFullPath, unclaimed).Concat(stagedOwners);
+        var fallbackKeys = FallbackCaptureKeys(graph, fixtures, requestedByFullPath, unclaimed).Concat(stagedOwners)
+            .Where(key => workspace.Includes(key.ProjectPath));
         options.ReportProgress?.Invoke($"capturing {selectedKeys.Length} selected project contexts and {scriptSelections.Count} file-based entries");
         await CaptureProjectsAsync(workspace, selectedKeys, fallbackKeys, graph, cancellationToken).ConfigureAwait(false);
 
@@ -422,14 +430,16 @@ internal static partial class PathPolicyCompilation
     }
 
     private static void AddOwnedContexts(IEnumerable<(string FullPath, string RelativePath)> selectedSources, LoadedProjectContext loaded,
-        IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, bool expandedOwner = false)
+        IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, bool expandedOwner = false,
+        bool fallback = false)
     {
         foreach (var (fullPath, relativePath) in selectedSources.OrderBy(source => source.FullPath, PathComparer))
         {
             if (!loaded.SyntaxTrees.TryGetValue(fullPath, out var tree))
                 throw new InvalidOperationException($"The SDK compiler inputs for '{loaded.Owner}' omitted selected source '{fullPath}'.");
             result[(relativePath, loaded.Owner)] = new(relativePath, loaded.Owner, loaded.IsTest,
-                loaded.Compilation.GetSemanticModel(tree), expandedOwner);
+                loaded.Compilation.GetSemanticModel(tree), expandedOwner)
+            { Fallback = fallback };
         }
     }
 
@@ -469,6 +479,8 @@ internal static partial class PathPolicyCompilation
 
             foreach (var inventory in NearestProjects(inventories.Values, fullPath))
             {
+                if (!workspace.Includes(inventory.ProjectPath))
+                    continue;
                 if (!fallbackProjects.TryGetValue(inventory.ProjectPath, out var fallback))
                 {
                     fallback = (inventory, new HashSet<string>(PathComparer));
@@ -486,7 +498,7 @@ internal static partial class PathPolicyCompilation
                     .ConfigureAwait(false);
                 var selected = fallback.Paths.Where(loaded.CompilerSourcePaths.Contains)
                     .Select(path => (path, RelativePath(workspace.SnapshotRoot, path)));
-                AddOwnedContexts(selected, loaded, result);
+                AddOwnedContexts(selected, loaded, result, fallback: true);
             }
         }
     }
@@ -558,6 +570,8 @@ internal static partial class PathPolicyCompilation
                     .OrderBy(path => path, PathComparer)
                     .ToArray();
                 var project = fixtureGroup.Key.Project;
+                if (!workspace.Includes(project))
+                    continue;
                 var expanded = expandedProjects.Contains(project);
                 if (fixtures.Length == 0 || (!expanded && !fixtures.Any(requestedByFullPath.ContainsKey)))
                     continue;
@@ -575,6 +589,8 @@ internal static partial class PathPolicyCompilation
         {
             foreach (var inventory in inventories.Values.OrderBy(item => item.ProjectPath, PathComparer))
             {
+                if (!workspace.Includes(inventory.ProjectPath))
+                    continue;
                 var expanded = expandedProjects.Contains(inventory.ProjectPath);
                 foreach (var context in inventory.Contexts.OrderBy(item => item.TargetFramework, StringComparer.Ordinal))
                 {
@@ -834,6 +850,10 @@ internal static partial class PathPolicyCompilation
         internal Action<PathPolicyStageKind>? RecordStage => options.RecordStage;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
 
+        /// <summary>Applies the same owner assignment to direct, staged, script and nearest-project captures.</summary>
+        internal bool Includes(string path) => options.Shard is null
+            || PathPolicyShard.ForOwner(RelativePath(SnapshotRoot, path)) == options.Shard;
+
         /// <summary>Identifies a capture in repository-relative diagnostics and source results.</summary>
         internal PathPolicyOwner OwnerFor(ProjectCaptureKey key) =>
             CreateOwner(RelativePath(SnapshotRoot, key.ProjectPath), key.TargetFramework, Configuration);
@@ -971,7 +991,11 @@ internal sealed class PathPolicyProjectSettings(
 /// <param name="Model">The source's semantic model in this compiler context.</param>
 /// <param name="ExpandedOwner">Whether the whole owner was selected for comparison.</param>
 internal readonly record struct PathPolicySourceContext(string Path, PathPolicyOwner Owner, bool IsTest, SemanticModel Model,
-    bool ExpandedOwner = false);
+    bool ExpandedOwner = false)
+{
+    /// <summary>Nearest-project binding, used only if no partition found a primary owner in this configuration.</summary>
+    internal bool Fallback { get; init; }
+}
 
 /// <summary>Identifies one compiler context independently of its diagnostic display.</summary>
 /// <param name="EntryPath">Repository-relative project or file-based entry point.</param>

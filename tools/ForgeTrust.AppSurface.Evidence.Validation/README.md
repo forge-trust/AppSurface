@@ -127,7 +127,23 @@ The compiler tests count SDK process exits through [`PathPolicyCompilationOption
 
 The [direct scan](./PathPolicyRules.cs) binds calls once per syntax tree, reports direct path constructions and returns the set of bodies that need [control-flow analysis](./PathPolicyFlowScanner.cs). Calls inside a lambda or local function select the enclosing body so the scanner can reach their nested graphs. Top-level statements share one graph. When the set is empty, the verifier keeps the direct findings and skips flow analysis.
 
-To measure a change to the validator, build both versions in Release and run the two DLLs against the same committed checkout and base. Time the complete `path-policy` command with the same SDK and cache settings. The [pull request job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) also includes checkout, SDK setup and the validator build. Compare the whole job separately from its **Check pull request path policy** step.
+### Distributed path checks
+
+The [build workflow](../../.github/workflows/build.yml) runs the ordinary command for narrow changes. For shared compiler inputs and changes to the validator's `PathPolicy*.cs` files it distributes the work. The latter changes also select every source and owner locally so a change to the verifier exercises the full check. Workflow routing only chooses how to run the check. The [verifier](./PathPolicyVerifier.cs) computes the affected paths from the pinned Git range in every invocation.
+
+Each [worker](./PathPolicyShard.cs) evaluates the complete project inventory in both configurations. It builds its assigned compiler entries with their real dependencies and scans the sources those entries compile. This keeps linked files with each of their owners. New directories default to the core group. Nested projects can build independently of their enclosing projects on different runners. Within a worker the [capture plan](./PathPolicyCapturePlan.cs) still orders overlapping outputs. Compatible batches with identical settings share a preliminary ordering restore, while compiler capture still separates callers from dependencies.
+
+Use the following options only to reproduce a distributed run. Keep the same checkout, comparison arguments, SDK and validator for every invocation. Start with a fresh `--reports` directory and run each capture once for each of `core`, `auth`, `data`, `web`, `tools`, `cli`, `samples` and `fixtures`.
+
+| Options added to `path-policy` | Required inputs and result |
+| --- | --- |
+| `--phase head --shard NAME --reports DIR` | Write `head-NAME.json` after both configuration scans succeed. |
+| `--phase base --shard NAME --reports DIR` | Read all head reports, derive the base paths from the combined findings and write `base-NAME.json`. |
+| `--phase verify --reports DIR` | Read both complete report sets, validate required ownership and exceptions, and compare occurrences across revisions. |
+
+A worker exit of 0 confirms only that its report was produced. Only verification gives a distributed policy verdict. The [report reader](./PathPolicyReports.cs) requires both configurations, matching revisions, scope, worker assignment and intact contents. Clean sources count toward ownership. A nearest-project fallback applies only when no worker found a primary owner in that configuration. Missing or mismatched reports fail the check. The workflow uses artifacts from the same run attempt. Rerun the whole workflow if reports are unavailable. Never substitute artifacts from another run or an untrusted directory.
+
+For local timing, build both versions in Release and run both DLLs against the same committed checkout and base, with the same SDK and cache settings. Measure the complete command. For distributed CI, measure wall time from the routing job through the final verdict, including worker setup, queueing, artifact transfer and cleanup. Record the slowest head and base workers separately. Summing concurrent job durations measures runner usage.
 
 The macOS and Windows coverage jobs run the validator's focused path-policy tests as part of the native coverage selection; full-solution collection runs them on Linux. Their branch measurements contribute to the existing aggregate coverage evidence. The dedicated path-policy job checks the PR independently.
 

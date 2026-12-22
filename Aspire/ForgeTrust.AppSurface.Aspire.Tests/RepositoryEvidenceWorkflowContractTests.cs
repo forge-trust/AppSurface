@@ -322,6 +322,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             "coverage-security-platform",
             "packed-durable-consumers",
             "path-policy",
+            "path-policy-base",
+            "path-policy-head",
         };
         var selections = jobs.Children
             .Where(job => job.Value.AsMapping().Children.ContainsKey(new YamlScalarNode("steps")))
@@ -338,7 +340,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             Assert.Equal("pwsh", step["shell"].AsScalar());
             var diagnostic = job switch
             {
-                "path-policy" => " -FailureMessage \"Path-policy SDK selection failed\"",
+                "path-policy" or "path-policy-base" or "path-policy-head" => " -FailureMessage \"Path-policy SDK selection failed\"",
                 "coverage-evidence-plan" => " -FailureMessage \"Coverage planning SDK selection failed\"",
                 _ => "",
             };
@@ -1293,10 +1295,64 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     public void PathPolicyRunsOnTheExactPullRequestHeadIndependentlyOfCoverage()
     {
         var jobs = _buildWorkflow["jobs"].AsMapping();
+        var routeJob = jobs["path-policy-route"].AsMapping();
+        Assert.Equal("${{ github.event_name == 'pull_request' }}", routeJob["if"].AsScalar());
+        Assert.Equal("5", routeJob["timeout-minutes"].AsScalar());
+        Assert.False(routeJob.Children.ContainsKey(new YamlScalarNode("needs")));
+        Assert.Equal("${{ steps.route.outputs.route }}", routeJob["outputs"].AsMapping()["route"].AsScalar());
+        Assert.Equal("read", routeJob["permissions"].AsMapping()["contents"].AsScalar());
+        var routeSteps = routeJob["steps"].AsSequence();
+        var routeCheckout = FindStep(routeSteps, "Checkout exact event head with full history");
+        Assert.Equal("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", routeCheckout["uses"].AsScalar());
+        Assert.Equal("${{ github.event.pull_request.head.sha }}", routeCheckout["with"].AsMapping()["ref"].AsScalar());
+        Assert.Equal("0", routeCheckout["with"].AsMapping()["fetch-depth"].AsScalar());
+        Assert.Equal("false", routeCheckout["with"].AsMapping()["persist-credentials"].AsScalar());
+        var routeStep = FindStep(routeSteps, "Route broad path-policy inputs");
+        Assert.Equal("route", routeStep["id"].AsScalar());
+        Assert.Equal("bash", routeStep["shell"].AsScalar());
+        Assert.Equal("${{ github.event.pull_request.base.sha }}", routeStep["env"].AsMapping()["GITHUB_PULL_REQUEST_BASE_SHA"].AsScalar());
+        Assert.Equal("${{ github.event.pull_request.head.sha }}", routeStep["env"].AsMapping()["GITHUB_PULL_REQUEST_HEAD_SHA"].AsScalar());
+        var routeScript = routeStep["run"].AsScalar();
+        Assert.Contains("git diff --no-renames --quiet \"$base...$head\" --", routeScript);
+        Assert.Contains("if [[ \"$diff_status\" -ne 1 ]]", routeScript);
+        Assert.Contains("route=ordinary", routeScript);
+        Assert.Contains("route=distributed", routeScript);
+        Assert.DoesNotContain("eval ", routeScript, StringComparison.Ordinal);
+        foreach (var pathspec in new[]
+        {
+            ":(glob)**/*.props", ":(glob)**/*.targets", ":(glob)**/*.proj", ":(glob)**/*.projitems",
+            ":(glob)**/*.razor", ":(glob)**/*.cshtml", ":(glob)**/*.globalconfig",
+            ":(top).editorconfig", ":(top)global.json", ":(top)packages.lock.json", ":(top,icase)nuget.config",
+            ":(top,glob)*.sln", ":(top,glob)*.slnx", ":(top,glob)*.rsp",
+            ":(glob)**/*.Generators/**/*.cs",
+            ":(top)tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicy*.cs",
+        })
+            Assert.Contains(pathspec, routeScript);
+        foreach (var omittedPathspec in new[]
+        {
+            ":(glob)**/*.csproj", ":(glob)**/*.fsproj", ":(glob)**/*.vbproj",
+            ":(glob)**/.editorconfig", ":(glob)**/global.json", ":(glob)**/packages.lock.json",
+            ":(glob,icase)**/nuget.config", ":(glob)**/*.sln", ":(glob)**/*.slnx",
+            ":(glob)**/Directory.Build.rsp", ":(glob)**/MSBuild.rsp", ":(glob)**/Generators/*.cs",
+        })
+            Assert.DoesNotContain(omittedPathspec, routeScript);
+
+        var expectedShards = PathPolicyShard.Names;
+        var headJob = jobs["path-policy-head"].AsMapping();
+        Assert.Equal(["path-policy-route"], headJob["needs"].AsSequence().Select(node => node.AsScalar()));
+        Assert.Equal("${{ needs.path-policy-route.outputs.route == 'distributed' }}", headJob["if"].AsScalar());
+        Assert.Equal(expectedShards, headJob["strategy"].AsMapping()["matrix"].AsMapping()["shard"].AsSequence().Select(node => node.AsScalar()));
+        var baseJob = jobs["path-policy-base"].AsMapping();
+        Assert.Equal(["path-policy-route", "path-policy-head"], baseJob["needs"].AsSequence().Select(node => node.AsScalar()));
+        Assert.Equal("${{ needs.path-policy-route.outputs.route == 'distributed' && needs.path-policy-head.result == 'success' }}", baseJob["if"].AsScalar());
+        Assert.DoesNotContain("always()", baseJob["if"].AsScalar(), StringComparison.Ordinal);
+        Assert.Equal(expectedShards, baseJob["strategy"].AsMapping()["matrix"].AsMapping()["shard"].AsSequence().Select(node => node.AsScalar()));
+
         var job = jobs["path-policy"].AsMapping();
-        Assert.Equal("${{ github.event_name == 'pull_request' }}", job["if"].AsScalar());
+        Assert.Equal("Pull request filesystem path policy", job["name"].AsScalar());
+        Assert.Equal("${{ always() && github.event_name == 'pull_request' }}", job["if"].AsScalar());
         Assert.Equal("90", job["timeout-minutes"].AsScalar());
-        Assert.False(job.Children.ContainsKey(new YamlScalarNode("needs")));
+        Assert.Equal(["path-policy-route", "path-policy-head", "path-policy-base"], job["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
         var permissions = job["permissions"].AsMapping();
         Assert.Single(permissions.Children);
@@ -1304,35 +1360,82 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.DoesNotContain("secrets.", job.ToString(), StringComparison.Ordinal);
 
         var steps = job["steps"].AsSequence();
-        var checkout = FindStep(steps, "Checkout exact event head with full history");
-        Assert.Equal("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", checkout["uses"].AsScalar());
-        var checkoutOptions = checkout["with"].AsMapping();
-        Assert.Equal("${{ github.event.pull_request.head.sha }}", checkoutOptions["ref"].AsScalar());
-        Assert.Equal("0", checkoutOptions["fetch-depth"].AsScalar());
-        Assert.Equal("false", checkoutOptions["persist-credentials"].AsScalar());
+        var routeGate = FindStep(steps, "Verify path-policy route and required workers");
+        Assert.Equal("${{ always() }}", routeGate["if"].AsScalar());
+        Assert.Contains("PATH_POLICY_ROUTE_RESULT", routeGate["env"].AsMapping().Children.Keys.Select(node => node.AsScalar()));
+        Assert.Contains("PATH_POLICY_HEAD_RESULT", routeGate["env"].AsMapping().Children.Keys.Select(node => node.AsScalar()));
+        Assert.Contains("PATH_POLICY_BASE_RESULT", routeGate["env"].AsMapping().Children.Keys.Select(node => node.AsScalar()));
+        Assert.Contains("$PATH_POLICY_ROUTE_RESULT\" != success", routeGate["run"].AsScalar());
+        Assert.Contains("$PATH_POLICY_HEAD_RESULT\" != success", routeGate["run"].AsScalar());
+        Assert.Contains("$PATH_POLICY_BASE_RESULT\" != success", routeGate["run"].AsScalar());
 
-        var sdk = FindStep(steps, "Setup .NET SDK");
-        Assert.Equal("actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68", sdk["uses"].AsScalar());
-        Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", sdk["with"].AsMapping()["dotnet-version"].AsScalar());
-        Assert.True(IndexOf(steps, sdk) < IndexOf(steps, FindStep(steps, "Select exact coverage SDK")));
+        foreach (var worker in new[] { (Name: "path-policy-head", Phase: "head"), (Name: "path-policy-base", Phase: "base") })
+        {
+            var workerJob = jobs[worker.Name].AsMapping();
+            Assert.Single(workerJob["permissions"].AsMapping().Children);
+            Assert.Equal("read", workerJob["permissions"].AsMapping()["contents"].AsScalar());
+            Assert.False(workerJob.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
+            var workerSteps = workerJob["steps"].AsSequence();
+            var checkout = FindStep(workerSteps, "Checkout exact event head with full history");
+            Assert.Equal("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", checkout["uses"].AsScalar());
+            Assert.Equal("${{ github.event.pull_request.head.sha }}", checkout["with"].AsMapping()["ref"].AsScalar());
+            Assert.Equal("0", checkout["with"].AsMapping()["fetch-depth"].AsScalar());
+            Assert.Equal("false", checkout["with"].AsMapping()["persist-credentials"].AsScalar());
+            var baseline = FindStep(workerSteps, "Fetch the historical Config fixture baseline");
+            Assert.Equal("bash", baseline["shell"].AsScalar());
+            Assert.False(baseline.Children.ContainsKey(new YamlScalarNode("if")));
+            Assert.True(IndexOf(workerSteps, checkout) < IndexOf(workerSteps, baseline));
+            Assert.Contains("baseline=$(<tests/config-key-compatibility/baseline-commit.txt)", baseline["run"].AsScalar());
+            Assert.Contains("git fetch --no-tags origin \"$baseline\"", baseline["run"].AsScalar());
+            Assert.False(baseline.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
+            var sdk = FindStep(workerSteps, "Setup .NET SDK");
+            Assert.Equal("actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68", sdk["uses"].AsScalar());
+            Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", sdk["with"].AsMapping()["dotnet-version"].AsScalar());
+            var select = FindStep(workerSteps, "Select exact coverage SDK");
+            var aspire = FindStep(workerSteps, "Prepare pinned Aspire CLI bundle");
+            var build = FindStep(workerSteps, "Restore and build validator");
+            Assert.True(IndexOf(workerSteps, sdk) < IndexOf(workerSteps, select));
+            Assert.Equal("pwsh", build["shell"].AsScalar());
+            Assert.Equal(AspireBundleInstallerCommand, aspire["run"].AsScalar());
+            Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
+            var workerCheck = FindStep(workerSteps, worker.Phase == "head" ? "Check head path-policy shard" : "Check base path-policy shard");
+            Assert.True(IndexOf(workerSteps, select) < IndexOf(workerSteps, aspire));
+            Assert.True(IndexOf(workerSteps, aspire) < IndexOf(workerSteps, build));
+            Assert.True(IndexOf(workerSteps, build) < IndexOf(workerSteps, workerCheck));
+            Assert.True(IndexOf(workerSteps, baseline) < IndexOf(workerSteps, workerCheck));
+            Assert.Contains($"--phase {worker.Phase} --shard \"${{{{ matrix.shard }}}}\" --reports \"$RUNNER_TEMP/path-reports\"", workerCheck["run"].AsScalar());
+            var upload = FindStep(workerSteps, $"Upload same-attempt {worker.Phase} path-policy report");
+            Assert.Equal("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", upload["uses"].AsScalar());
+            Assert.Contains("${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}", upload["with"].AsMapping()["name"].AsScalar());
+            Assert.Equal("error", upload["with"].AsMapping()["if-no-files-found"].AsScalar());
+            Assert.False(upload["with"].AsMapping().Children.ContainsKey(new YamlScalarNode("overwrite")));
+        }
 
-        var build = FindStep(steps, "Restore and build validator");
-        Assert.Equal("pwsh", build["shell"].AsScalar());
-        Assert.Equal(BuildLockedValidatorInvocation, build["run"].AsScalar());
-        var fetchBaseline = FindStep(steps, "Fetch the historical Config fixture baseline");
-        Assert.Equal("bash", fetchBaseline["shell"].AsScalar());
-        Assert.Contains("baseline=$(<tests/config-key-compatibility/baseline-commit.txt)", fetchBaseline["run"].AsScalar());
-        Assert.Contains("git fetch --no-tags origin \"$baseline\"", fetchBaseline["run"].AsScalar());
-        Assert.False(fetchBaseline.Children.ContainsKey(new YamlScalarNode("if")));
-        Assert.False(fetchBaseline.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
-        Assert.True(IndexOf(steps, checkout) < IndexOf(steps, fetchBaseline));
+        var headSteps = jobs["path-policy-head"].AsMapping()["steps"].AsSequence();
+        var baseSteps = jobs["path-policy-base"].AsMapping()["steps"].AsSequence();
+        foreach (var sharedStepName in new[]
+        {
+            "Checkout exact event head with full history", "Fetch the historical Config fixture baseline", "Setup .NET SDK",
+            "Select exact coverage SDK", "Prepare pinned Aspire CLI bundle", "Restore and build validator",
+        })
+        {
+            Assert.Same(FindStep(headSteps, sharedStepName), FindStep(baseSteps, sharedStepName));
+            Assert.Same(FindStep(headSteps, sharedStepName), FindStep(steps, sharedStepName));
+        }
+
+        var baseDownload = FindStep(baseSteps, "Download all same-attempt head path-policy reports");
+        Assert.Equal("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", baseDownload["uses"].AsScalar());
+        Assert.Equal("path-policy-head-${{ github.run_id }}-${{ github.run_attempt }}-*", baseDownload["with"].AsMapping()["pattern"].AsScalar());
+        Assert.Equal("true", baseDownload["with"].AsMapping()["merge-multiple"].AsScalar());
+        var finalDownload = FindStep(steps, "Download all same-attempt path-policy reports");
+        Assert.Equal("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", finalDownload["uses"].AsScalar());
+        Assert.Equal("path-policy-*-${{ github.run_id }}-${{ github.run_attempt }}-*", finalDownload["with"].AsMapping()["pattern"].AsScalar());
 
         var checkStep = FindStep(steps, "Check pull request path policy");
-        Assert.True(IndexOf(steps, fetchBaseline) < IndexOf(steps, checkStep));
         var check = checkStep["run"].AsScalar();
-        Assert.True(IndexOf(steps, FindStep(steps, "Select exact coverage SDK")) < IndexOf(steps, build));
-        Assert.True(IndexOf(steps, build) < IndexOf(steps, FindStep(steps, "Check pull request path policy")));
         Assert.Contains("dotnet \"$VALIDATOR_DLL\" path-policy --repository \"$GITHUB_WORKSPACE\" --event-file \"$GITHUB_EVENT_PATH\" --event-name pull_request", check);
+        Assert.Contains("--phase verify --reports \"$RUNNER_TEMP/path-reports\"", check);
+        Assert.True(IndexOf(steps, FindStep(steps, "Restore and build validator")) < IndexOf(steps, checkStep));
 
         foreach (var name in new[] { "coverage-evidence-plan", "coverage-cli-candidate", "coverage-security-platform", "packed-durable-consumers", "coverage-collection", "build" })
         {

@@ -1585,11 +1585,15 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(1, stages.Individual);
     }
 
-    [Fact]
-    public async Task LoadAsync_SeparatesTransitiveOwnersAndCapturesEachBatchWithoutIndividualRetries()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoadAsync_SeparatesTransitiveOwnersAndCapturesEachBatchWithoutIndividualRetries(bool orderingRestore)
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
+        if (orderingRestore)
+            WriteNestedProjects(snapshot);
         WriteFile(snapshot, "Bridge/Bridge.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
@@ -1619,8 +1623,8 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(["First", "FirstClient", "Second", "SecondClient"], contexts.Select(GetDeclaredTypeName));
         Assert.All(contexts, context => Assert.DoesNotContain(context.Model.Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 2, Individual: 0, ForcedCaptures: 0),
-            scratch.Stages);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: orderingRestore ? 2 : 1, Batches: 2, Individual: 0,
+            ForcedCaptures: 0, Restores: orderingRestore ? 1 : 0), scratch.Stages);
     }
 
     [Theory]

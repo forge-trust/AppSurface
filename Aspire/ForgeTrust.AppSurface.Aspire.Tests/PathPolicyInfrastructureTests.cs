@@ -19,6 +19,31 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     private const int LockViolation = unchecked((int)0x80070021);
 
     [Theory]
+    [InlineData("New/Library.csproj", "core")]
+    [InlineData("Auth/Project.csproj", "auth")]
+    [InlineData("Auth/Project/realm-ready/Worker.csproj", "fixtures")]
+    [InlineData("Durable/Project.csproj", "data")]
+    [InlineData("Durable/Project/content/durable-worker/src/Worker.csproj", "fixtures")]
+    [InlineData("Web/Project.csproj", "web")]
+    [InlineData("Web/Tailwind/runtimes/Runtime.csproj", "fixtures")]
+    [InlineData("Web/ForgeTrust.AppSurface.Docs.LikeC4/Tasks/Tasks.csproj", "fixtures")]
+    [InlineData("tools/Validator.csproj", "tools")]
+    [InlineData("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/Consumer.csproj", "fixtures")]
+    [InlineData("tools/Qualification/native/procedures/helpers/peer/Broker.csproj", "fixtures")]
+    [InlineData("Cli/Project.csproj", "cli")]
+    [InlineData("examples/file-based-console/Program.cs", "samples")]
+    [InlineData("examples/appsurface-likec4-package-consumer/Consumer.csproj", "tools")]
+    [InlineData("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", "fixtures")]
+    [InlineData("tests/keycloak-identity-feasibility/Replay.csproj", "core")]
+    [InlineData("tests/keycloak-identity-feasibility/acceptance-apphost/Host.csproj", "fixtures")]
+    public void Shard_AssignsNewAndNestedCompilerEntriesToOneKnownWorker(string entry, string expected)
+    {
+        var shard = PathPolicyShard.ForOwner(entry);
+        Assert.Equal(expected, shard);
+        Assert.Single(PathPolicyShard.Names, name => name == shard);
+    }
+
+    [Theory]
     [InlineData(SharingViolation)]
     [InlineData(LockViolation)]
     public async Task Scratch_RetriesOnlyDeletionWhenWindowsReleasesAnSdkFile(int hresult)

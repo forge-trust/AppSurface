@@ -29,12 +29,27 @@ internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation inv
     [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host. Defaults to DOTNET_HOST_PATH, then PATH.")]
     public string? Dotnet { get; set; }
 
+    /// <summary>Gets or sets a distributed phase. Omit all distributed options for the complete local check.</summary>
+    [CommandOption("phase", Description = "Distributed scan: head or base writes one report, verify checks all reports.")]
+    public string? Phase { get; set; }
+
+    /// <summary>Gets or sets the compiler owner partition for a head or base capture.</summary>
+    [CommandOption("shard", Description = "Owner group for head or base: core, auth, data, web, tools, cli, samples or fixtures.")]
+    public string? Shard { get; set; }
+
+    /// <summary>Gets or sets the run-specific report directory. Each capture creates a new file.</summary>
+    [CommandOption("reports", Description = "Directory shared by the distributed phases of one comparison.")]
+    public string? Reports { get; set; }
+
     /// <inheritdoc />
     protected override int FailureExitCode => 2;
 
     /// <inheritdoc />
     protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
-        PathPolicyVerifier.RunAsync(new PathPolicyRequest(Repository, Base, EventFile, EventName, Dotnet), cancellationToken);
+        PathPolicyVerifier.RunAsync(new PathPolicyRequest(Repository, Base, EventFile, EventName, Dotnet)
+        {
+            Distribution = PathPolicyShard.Parse(Phase, Shard, Reports),
+        }, cancellationToken);
 
     /// <inheritdoc />
     protected override int ReportFailure(IConsole console, Exception exception, bool cancellationRequested)

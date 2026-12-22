@@ -27,6 +27,8 @@ internal static partial class PathPolicyCompilation
             var pending = owners.Where(key => !workspace.IsCaptured(key)).ToArray();
             var plan = PathPolicyCapturePlan.Create(workspace.SnapshotRoot, workspace.Configuration,
                 graph, pending, eligible, cancellationToken);
+            workspace.ReportProgress?.Invoke($"scheduling {pending.Length} project contexts: " +
+                $"{plan.IndividualFirst.Count} ordered individually, {plan.Batches.Length} batches");
             if (firstPass)
             {
                 firstPass = false;
@@ -64,11 +66,14 @@ internal static partial class PathPolicyCompilation
     private static async Task RestoreForOrderingAsync(CompilerWorkspace workspace, ProjectCaptureKey[] pending,
         (PathPolicyBuildSettings Settings, ProjectCaptureKey[] Projects)[] batches, CancellationToken cancellationToken)
     {
-        foreach (var (settings, group) in batches)
+        // Capture layers separate callers from explicit framework builds of their dependencies.
+        // Ordering restore has no explicit framework, so compatible layers can share one traversal.
+        foreach (var layer in batches.GroupBy(batch => batch.Settings))
         {
             var driver = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N") + ".proj");
-            await File.WriteAllTextAsync(driver, CreateRestoreTraversal(group).ToString(), cancellationToken);
-            await RestoreAsync(settings.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
+            var traversal = CreateRestoreTraversal(layer.SelectMany(batch => batch.Projects));
+            await File.WriteAllTextAsync(driver, traversal.ToString(), cancellationToken);
+            await RestoreAsync(layer.Key.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
         }
 
         // One restore covers all frameworks of an individual entry and preserves its response files and feed.
@@ -122,6 +127,7 @@ internal static partial class PathPolicyCompilation
             await File.ReadAllTextAsync(PathPolicyBatchRequest.DecisionFile(directory), cancellationToken))!;
         if (decision.BatchOwners.Length > 0)
         {
+            workspace.ReportProgress?.Invoke($"batch admitted {decision.BatchOwners.Length} of {group.Length} owners");
             var admitted = decision.BatchOwners.ToHashSet(PathComparer);
             await ReadBatchCapturesAsync(workspace, directory, group.Where(key => admitted.Contains(key.ProjectPath)),
                 cancellationToken).ConfigureAwait(false);

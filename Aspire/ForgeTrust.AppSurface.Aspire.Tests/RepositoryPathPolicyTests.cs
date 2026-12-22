@@ -376,6 +376,110 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Operation_DistributedReportsMatchLocalComparisonAndRejectMissingOrMismatchedReports()
+    {
+        const string webPath = "Web/NewWebPaths.cs";
+        const string verifier = "tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyExample.cs";
+        var coreProject = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + verifier]);
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["src/ForgeTrust.CoreFixture.csproj"] = coreProject,
+                [verifier] = "// Prior verifier",
+                ["src/ExistingPaths.cs"] = PathPolicyRepository.LegacyProductionSource,
+                ["Web/ForgeTrust.WebFixture.csproj"] = PathPolicyRepository.ClassLibraryProject(),
+                ["Web/ExistingWebPaths.cs"] = "namespace Fixture.Web; public static class ExistingWebPaths { public static string Existing(string root) => root; }\n",
+            });
+        await repository.CreateBranchAsync("distributed-path-policy", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [verifier] = "public class PathPolicyExample { }",
+            [webPath] = """
+                using System.IO;
+
+                namespace Fixture.Web;
+
+                public static class NewWebPaths
+                {
+                    public static string Combine(string root, string child) => Path.Combine(root, child);
+                }
+                """,
+        });
+
+        var reports = repository.CreateReportsDirectory();
+        foreach (var phase in new[] { "head", "base" })
+        {
+            foreach (var shard in PathPolicyShard.Names)
+            {
+                var worker = await repository.RunPathPolicyPhaseAsync("main", phase, shard, reports);
+                AssertExitCode(worker, 0);
+                Assert.True(File.Exists(TestPathUtils.PathUnder(reports, $"{phase}-{shard}.json")),
+                    $"The {phase}/{shard} worker did not publish its report.");
+            }
+        }
+
+        var distributed = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
+        AssertExitCode(distributed, 1);
+        Assert.Contains(webPath + ":", distributed.StandardError, StringComparison.Ordinal);
+        Assert.Contains("|Debug", distributed.StandardError, StringComparison.Ordinal);
+        Assert.Contains("|Release", distributed.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("src/ExistingPaths.cs", distributed.StandardError, StringComparison.Ordinal);
+
+        var local = await repository.RunLocalAsync("main");
+        Assert.Equal(local.ExitCode, distributed.ExitCode);
+        Assert.Equal(local.StandardError, distributed.StandardError);
+
+        var missingReport = TestPathUtils.PathUnder(reports, "base-tools.json");
+        File.Delete(missingReport);
+        var missing = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
+        AssertExitCode(missing, 2);
+        Assert.Contains("Missing or invalid path policy report 'base-tools.json'", missing.StandardError, StringComparison.Ordinal);
+
+        var restoredWorker = await repository.RunPathPolicyPhaseAsync("main", "base", "tools", reports);
+        AssertExitCode(restoredWorker, 0);
+
+        var mismatchedReport = TestPathUtils.PathUnder(reports, "head-core.json");
+        var contents = await File.ReadAllTextAsync(mismatchedReport);
+        Assert.Contains("src/ExistingPaths.cs", contents, StringComparison.Ordinal);
+        await File.WriteAllTextAsync(mismatchedReport, contents.Replace("src/ExistingPaths.cs", "src/Other.cs", StringComparison.Ordinal));
+        var corrupt = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
+        AssertExitCode(corrupt, 2);
+        Assert.Contains("head-core.json' does not match this comparison", corrupt.StandardError, StringComparison.Ordinal);
+
+        File.Delete(mismatchedReport);
+        var differentComparisonWorker = await repository.RunPathPolicyPhaseAsync("HEAD", "head", "core", reports);
+        AssertExitCode(differentComparisonWorker, 0);
+        var mismatched = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
+        AssertExitCode(mismatched, 2);
+        Assert.Contains("head-core.json' does not match this comparison", mismatched.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_RejectsMalformedDistributedPathPolicyArguments()
+    {
+        await using var repository = await PathPolicyRepository.CreateAsync();
+        var reports = repository.CreateReportsDirectory();
+        string[][] invalidOptions =
+        [
+            ["--phase", "other", "--reports", reports],
+            ["--phase", "head", "--reports", reports],
+            ["--phase", "base", "--shard", "unknown", "--reports", reports],
+            ["--phase", "verify", "--shard", "core", "--reports", reports],
+            ["--phase", "verify"],
+            ["--phase", "verify", "--reports", " "],
+            ["--phase", "head", "--shard", "core"],
+            ["--shard", "core", "--reports", reports],
+            ["--reports", reports],
+        ];
+
+        foreach (var options in invalidOptions)
+        {
+            var result = await repository.RunExecutableAsync(repository.OperationArguments(["--base", "main", .. options]));
+            Assert.True(result.ExitCode == 2,
+                $"Expected malformed path-policy options to return 2, got {result.ExitCode}.{Environment.NewLine}{result.Output}");
+        }
+    }
+
+    [Fact]
     public async Task Operation_ReturnsTheCancellationExitCodeWhenAlreadyCancelled()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
@@ -2524,6 +2628,21 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         internal Task<PathPolicyProcessResult> RunLocalAsync(string target) =>
             RunExecutableAsync(OperationArguments("--base", target));
+
+        internal Task<PathPolicyProcessResult> RunPathPolicyPhaseAsync(string target, string phase, string? shard, string reports)
+        {
+            var distributionArguments = shard is null
+                ? new[] { "--phase", phase, "--reports", reports }
+                : new[] { "--phase", phase, "--shard", shard, "--reports", reports };
+            return RunExecutableAsync(OperationArguments(["--base", target, .. distributionArguments]));
+        }
+
+        internal string CreateReportsDirectory()
+        {
+            var reports = TestPathUtils.PathUnder(_scratch, "reports-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(reports);
+            return reports;
+        }
 
         internal async Task<PathPolicyProcessResult> RunPullRequestAsync()
         {
