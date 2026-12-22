@@ -39,13 +39,30 @@ An `EvidencePolicy` resolves into an immutable `EvidencePlan`. A run records dec
 
 ### Named profile plans in contract 1.2
 
-`EvidencePlan.RequestedProfileId` is an init-only nullable property. It records the exact, case-sensitive profile ID supplied to `EvidencePlanner.ResolveProfile(EvidencePolicy, string)`. Named plans and their manifests use contract version `1.2`. Path-selected plans continue to use the existing `1.0` or `1.1` version rules.
+`EvidencePlan.RequestedProfileId` is an init-only nullable property. It records the exact, case-sensitive profile ID supplied to `EvidencePlanner.ResolveProfile(EvidencePolicy, string)`. Named plans and their manifests use contract version `1.2`. Path-selected plans continue to use the existing `1.0` or `1.1` version rules, unless the policy selects a [test group](#test-groups-in-contract-12).
 
 The plan records the request. The manifest refers to it through `PlanDigest`. Named plans have empty `ChangedPaths` and `MatchedRuleIds`, `DiffDigest` equal to the canonical SHA-256 of the empty JSON path list, and no `PatchSha256` property. The reader and manifest APIs require the policy ID and selected profile to match the recorded policy snapshot. The [planner](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection) validates the complete policy during selection and replay.
 
 The 1.2 schema keeps `CoverageExecution.TestResults` within its known string enum and `CooperativeChildLifetime` true-only for every producer kind. It applies the `Parallelism` range and retention enum only when `Kind` matches the built-in `coverage` dispatch case-insensitively. Artifact-result SHA-256 values allow either hexadecimal case, while plan, manifest, and reuse-binding digests remain lowercase. The requested profile ID is case-sensitive and must contain a non-whitespace character under .NET's whitespace rules. JSON Schema counts Unicode code points for `maxLength`, so the planner remains authoritative for its 128 UTF-16 code-unit limit.
 
 The positional `EvidencePlan` constructor and deconstruction shape stay intact. The new init-only member is absent from legacy plans, so existing `1.0` and `1.1` canonical bytes remain unchanged. A 1.2 manifest inherits the 1.1 completion, artifact, resource, and reuse rules. Upgrade every reader, verifier, and prepared host before enabling a 1.2 writer. A reader limited to 1.0/1.1 cannot consume a named 1.2 bundle.
+
+### Test groups in contract 1.2
+
+`EvidenceTestProject.Group` is an init-only nullable property that selects the tests of a project carrying the trait `TestGroup=<id>`. A plan whose policy snapshot or resolved profile declares a group in any `test` producer uses contract version `1.2`, including a changed-path plan, which then has no `RequestedProfileId` and keeps its changed paths, matched rules and optional `PatchSha256`.
+
+So a 1.2 plan is one of two things, and the reader rejects anything else:
+
+| Plan | `RequestedProfileId` | Changed paths | Policy selects a group |
+| --- | --- | --- | --- |
+| Named | required | none | optional |
+| Changed-path | absent | at least one | required |
+
+A plan that selects a group and is labelled `1.0` or `1.1` is rejected too. The 1.2 schema expresses the first two columns with `if`, `then` and `else` on `RequestedProfileId`; that a changed-path 1.2 plan selects a group is a runtime check.
+
+**Why a group is written inside `Filter`.** In canonical JSON a filter entry is `"Filter": "<expression>"` and a group entry is `"Filter": { "Group": "<id>" }`. Readers ignore unknown properties, so a new `Group` property beside `Path` would be dropped by an older reader, which would then run every test in the project and record that as the declared selection. An object where a string is expected fails to load instead. An entry without a group keeps its existing canonical bytes. The object is strict: exactly one property, `Group`, with a string value.
+
+Upgrade every reader, verifier and prepared host before adding a group to a shared policy. See the CLI's [rollout notes](../ForgeTrust.AppSurface.Evidence.Cli/README.md#test-groups-and-mixed-versions).
 
 | Type family | Purpose |
 | --- | --- |
@@ -133,19 +150,20 @@ A producer of kind `test` declares the test projects it lists, runs and reconcil
 | `EvidenceTestDeclaration.Projects` | list of `EvidenceTestProject` | 1 to 32 entries, unique paths. |
 | `EvidenceTestProject.Path` | string | Repository-relative, forward slashes, at most 512 characters, ends in `.csproj`, `.fsproj` or `.vbproj`. |
 | `EvidenceTestProject.Filter` | `string?`, `null` | VSTest filter, at most 1024 characters, one line. Omitted when `null`. |
+| `EvidenceTestProject.Group` | `string?`, `null` | Test group ID, 1 to 64 characters from `A-Z a-z 0-9 . _ -`. Not with `Filter`. Written as `"Filter": { "Group": "<id>" }`; see [test groups](#test-groups-in-contract-12). |
 | `EvidenceTestProject.MinimumTests` | `int?`, `null` meaning 1 | 1 or greater. Omitted when `null`. |
-| `EvidenceTestProducerContract` | constants | The kind, the single assertion id, the receipt slot name, media type and required `relativeRoot` (`test`), the limits above, the 30-second minimum timeout, and `GetMinimumReceiptBytes(projects)`: 4096 bytes plus, per project, 512 bytes and six bytes per character of its path. |
+| `EvidenceTestProducerContract` | constants | The kind, the single assertion id, the receipt slot name, media type and required `relativeRoot` (`test`), the limits above, the 30-second minimum timeout, and `GetMinimumReceiptBytes(projects)`: 4096 bytes plus, per project, 512 bytes and six bytes per character of its path, plus 256 bytes per group entry. Also the group rules: `GroupTraitName` (`TestGroup`), `MaximumGroupLength`, `IsValidGroup`, `GetGroupFilter(group)` (`TestGroup=<id>`) and `GetEffectiveFilter(project)`, the filter text the test platform receives. |
 
-The [planner](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md#test-producer-rules-preview) enforces every constraint with its own diagnostic, `ASEVD137` through `ASEVD149`.
+The [planner](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md#test-producer-rules-preview) enforces every constraint with its own diagnostic, `ASEVD137` through `ASEVD149`, `ASEVD166` and `ASEVD167`.
 
 **When to use it.** Use kind `test` for paths with no production code to cover, such as workflows, scripts and release tooling, where the truthful evidence is that the tests exercising them ran. Use kind `coverage` when a coverage threshold is the evidence; a `test` producer cannot carry a coverage gate or close a coverage assertion.
 
-**Digests.** The whole declaration is hashed, so changing a project, a filter or a minimum changes `PolicyDigest` and `PlanDigest`. A policy with no `test` block keeps its existing canonical bytes.
+**Digests.** The whole declaration is hashed, so changing a project, a filter, a group or a minimum changes `PolicyDigest` and `PlanDigest`. A group and the filter string `TestGroup=<id>` select the same tests but hash differently. A policy with no `test` block keeps its existing canonical bytes.
 
 **Pitfalls.**
 
 - Preview: the kind, the assertion id and this shape may change without a compatibility step until a real route has closed with them.
-- The filter is public plan data. Do not put anything confidential in it.
+- The filter and the group ID are public plan data. Do not put anything confidential in them.
 - A filter that starts matching fewer tests can still pass if it matches at least `minimumTests` tests, or one when no minimum is set, and every selected test runs and passes. A filter that matches no test always fails.
 - A reader that does not know the `test` property drops it and computes a different `PolicyDigest`. Upgrade every CLI that runs or verifies evidence before adding a `test` block to a shared policy, and remove the block before downgrading.
 

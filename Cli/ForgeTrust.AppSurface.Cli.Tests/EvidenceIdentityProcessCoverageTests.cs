@@ -8,6 +8,7 @@ using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection(EvidenceReuseSyntheticLocalContextCollection.Name)]
+[Trait("TestHost", "evidence-reuse")]
 public sealed class EvidenceIdentityProcessCoverageTests
 {
     [Theory]

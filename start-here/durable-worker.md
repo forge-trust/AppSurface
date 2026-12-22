@@ -29,9 +29,26 @@ Four checkpoint lines are expected, and each is emitted only after its assertion
 
 These lines describe the required output, not a run captured from this documentation change. The test must first accept typed Work, authorize an empty wake, inspect the persisted terminal Work result, observe a real readiness transition, flush the SDK, and find the exported activity. A successful HTTP response, an accepted `Ready` record, a `Completed` pump aggregate, or an `ActivityListener` callback alone does not satisfy the proof.
 
+## Follow one Work item
+
+The [generated test](https://github.com/forge-trust/AppSurface/blob/main/Durable/ForgeTrust.AppSurface.Durable.Templates/content/durable-worker/tests/AppSurfaceDurableWorker.Tests/FirstDurableWorkTests.cs)
+plays three roles. It submits typed Work through `SampleWorkProducer`, wakes the host over HTTP, then
+reads the result through `IDurableWorkControlClient`. Keep the request's scope and the `WorkId` returned at acceptance for that lookup.
+
+:::likec4 appsurface activation
+The authorized POST carries an empty body. The provider discovers eligible Work. HTTP 200 with Completed describes the pass. The test separately checks for Succeeded and decodes the saved result for its WorkId.
+:::
+
+If you need a caller to supply a decision to a waiting step, compare this with
+[resuming a Flow approval](../examples/flow-approval-local/README.md#resume-the-review).
+
 ## What the generated host owns
 
 The generated solution is application-owned source. It has no reference to AppSurface source projects or repository test projects, and it can be restored and built outside this checkout using the pinned published package graph. Creating a project copies the current template shape; installing or updating the template never edits an already generated application.
+
+:::likec4 appsurface worker
+The producer writes a request through the Durable client. The wake endpoint asks the same provider to attempt one pass. PostgreSQL holds the Work records across host restarts.
+:::
 
 The template keeps these responsibilities visible:
 

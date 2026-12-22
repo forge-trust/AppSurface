@@ -4,7 +4,6 @@ using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
 using ForgeTrust.AppSurface.Testing;
 using Npgsql;
-using Testcontainers.PostgreSql;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -875,14 +874,8 @@ public sealed class DurableSchemaCommandTests
     [Fact]
     public async Task Durable_schema_command_service_reads_missing_applies_schema_and_reads_compatible_status()
     {
-        await using var container = new PostgreSqlBuilder(
-                "postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877")
-            .WithDatabase("appsurface_durable")
-            .WithUsername("appsurface")
-            .WithPassword("appsurface-test-password")
-            .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
-            .Build();
-        await container.StartAsync();
+        await using var container = DurableTestContainer.Build("appsurface_durable");
+        await DurableTestContainer.StartAsync(container);
 
         var service = new DurableSchemaCommandService();
         var connectionString = container.GetConnectionString();

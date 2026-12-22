@@ -8,6 +8,7 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-workflow")]
 public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultInputs inputs)
     : IClassFixture<CoverageFanInWorkflowTests.FaultInputs>
 {

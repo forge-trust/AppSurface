@@ -1,0 +1,120 @@
+model {
+  proof = external 'Generated test' {
+    technology 'FirstDurableWork'
+    summary 'Submits, wakes and verifies.'
+    description 'Plays the producer, wake caller and result reader in one test. A deployment can separate those roles.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Durable/ForgeTrust.AppSurface.Durable.Templates/content/durable-worker/tests/AppSurfaceDurableWorker.Tests/FirstDurableWorkTests.cs 'Check the persisted result'
+  }
+  workerHost = application 'Generated ASP.NET Core host' {
+    producer = appCode 'Typed producer' {
+      technology 'SampleWorkProducer'
+      summary 'Builds the request and calls EnqueueAsync.'
+      link https://github.com/forge-trust/AppSurface/blob/main/Durable/ForgeTrust.AppSurface.Durable.Templates/content/durable-worker/src/AppSurfaceDurableWorker/Work/SampleWorkProducer.cs 'Typed producer'
+    }
+    wake = appCode 'Wake endpoint' {
+      technology 'ActivationAuthorization'
+      summary 'Authorizes an empty wake for one Work-only pass.'
+      link https://github.com/forge-trust/AppSurface/blob/main/Durable/ForgeTrust.AppSurface.Durable.Templates/content/durable-worker/src/AppSurfaceDurableWorker/Hosting/ActivationEndpoints.cs 'Wake endpoint'
+    }
+    provider = component 'Durable provider' {
+      technology 'Work-only runtime'
+      summary 'Persists requests, claims eligible Work and records outcomes.'
+      link https://github.com/forge-trust/AppSurface/blob/main/Durable/ForgeTrust.AppSurface.Durable.PostgreSql/README.md 'Provider and role boundaries'
+    }
+    executor = appCode 'Sample executor' {
+      technology 'SampleWorkExecutor'
+      summary 'Returns a typed result without external side effects.'
+      link https://github.com/forge-trust/AppSurface/blob/main/Durable/ForgeTrust.AppSurface.Durable.Templates/content/durable-worker/src/AppSurfaceDurableWorker/Work/SampleWorkExecutor.cs 'Sample effect'
+    }
+  }
+  database = store 'PostgreSQL' {
+    summary 'Holds accepted Work, leases and terminal results.'
+  }
+  proof -> producer 'Submits a payload'
+  proof -> wake 'Sends an empty POST'
+  producer -> provider 'Enqueues typed Work'
+  wake -> provider 'Requests a pass'
+  provider -> database 'Stores and claims Work'
+  provider -> executor 'Dispatches after a permit'
+
+  caller = application 'Approval example' {
+    summary 'Saves the waiting state.'
+    description 'Builds the graph and retains the waiting node ID and context in process.'
+    link https://github.com/forge-trust/AppSurface/blob/main/examples/flow-approval-local/Program.cs 'Graph and resume call'
+  }
+  runner = component 'In-memory runner' {
+    technology 'InMemoryFlowRunner'
+    summary 'Runs until a wait, completion or fault.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Flow/ForgeTrust.AppSurface.Flow/README.md 'Flow API'
+  }
+  review = appCode 'Review node' {
+    technology 'ApprovalReviewNode'
+    summary 'Interprets the Boolean payload and chooses the outcome.'
+  }
+}
+
+views {
+  view worker {
+    title 'Two inputs to a passive worker'
+    description 'The producer and the wake endpoint share a provider. Use Navigate to view on the provider to follow [[view:activation|one successful pass]].'
+    include proof, database, producer, wake, executor
+    include provider with { navigateTo activation }
+    autoLayout TopBottom 65 64
+  }
+
+  dynamic view activation {
+    variant sequence
+    title 'What did the wake actually complete?'
+    description 'One successful run of the [[view:worker|generated worker]] test. The provider lane includes its PostgreSQL store. Compare an empty wake with a [[view:approval|Flow resume event]].'
+    proof -> provider 'Enqueue typed Work' {
+      notes 'The caller gives SampleWorkProducer a command ID and idempotency key. The client persists the request before any HTTP wake.'
+    }
+    proof <- provider 'Return the accepted WorkId'
+    proof -> wake 'POST /private/durable/activate' {
+      notes 'The caller authenticates and sends an empty body. The host checks ActivationAuthorization. The wake carries neither the WorkId nor a payload.'
+    }
+    wake -> provider 'Request one Work-only pass'
+    provider -> executor 'Dispatch claimed Work' {
+      notes 'The pump claims an eligible record and acquires an effect permit before execution. A pass may find no Work or process a different item.'
+    }
+    provider <- executor 'Return the typed result'
+    wake <- provider 'Report the pass outcome' {
+      notes 'In this run the provider saved the typed result and marked the item Succeeded. The response reports aggregate counts for the pass.'
+    }
+    proof <- wake 'HTTP 200 with Completed'
+    proof -> provider 'Read by scope and WorkId'
+    proof <- provider 'Succeeded with stored result' {
+      notes 'The test waits for terminal state, asserts Succeeded and decodes the stored result. A completed pass alone cannot prove any of those facts.'
+    }
+    include proof, wake, provider, executor
+    autoLayout TopBottom 65 64
+  }
+
+  dynamic view approval {
+    variant sequence
+    title 'How does a decision reach a waiting node?'
+    description 'The local example supplies true. The other branch shows the same node handling false. All three participants run in one process.'
+    caller -> runner 'RunAsync with a new request'
+    runner -> review 'Execute review without an event'
+    runner <- review 'Wait for approval-submitted'
+    caller <- runner 'Return Waiting, node ID and context' {
+      notes 'The call has returned. The example keeps the waiting state in memory. No background worker is polling for a reply.'
+    }
+    caller -> runner 'ResumeAsync with state and event' {
+      notes 'FlowResumeEvent carries the decision. A [[view:activation|Durable wake]] instead asks the provider to look for work already in its store.'
+    }
+    runner -> review 'Re-enter review with the event'
+    alt {
+      when 'Payload is true' {
+        runner <- review 'Complete with approved state'
+        caller <- runner 'Return Completed'
+      }
+      else 'Payload is false' {
+        runner <- review 'Fault with approval.denied'
+        caller <- runner 'Return the fault'
+      }
+    }
+    include caller, runner, review
+    autoLayout TopBottom 65 64
+  }
+}

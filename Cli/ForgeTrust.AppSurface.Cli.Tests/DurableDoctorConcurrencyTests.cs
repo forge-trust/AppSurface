@@ -243,16 +243,22 @@ public sealed class DurableDoctorConcurrencyTests
         var stages = new List<DurableDoctorStage>();
         var entered = Signal();
         var never = Signal();
-        var service = new DurableDoctorService(TimeProvider.System, async (stage, token) =>
+
+        // The one-second budget runs on real timers, but only from the moment the blocked stage is entered. Reaching
+        // that stage on a busy machine cannot use the budget up first.
+        var clock = new StageGatedClock();
+        var timer = new Stopwatch();
+        var service = new DurableDoctorService(clock, async (stage, token) =>
         {
             stages.Add(stage);
             if (stage == blockedStage)
             {
+                timer.Start();
+                clock.Release();
                 entered.TrySetResult();
                 await never.Task.WaitAsync(token);
             }
         });
-        var timer = Stopwatch.StartNew();
         var call = service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, "doctor-budget"),
             fixture.CreateRequest(timeout: TimeSpan.FromSeconds(1)), CancellationToken.None).AsTask();
         await entered.Task.WaitAsync(TestLimit);
@@ -535,6 +541,88 @@ public sealed class DurableDoctorConcurrencyTests
         command.Parameters.AddWithValue("name", applicationName);
         command.Parameters.AddWithValue("key", key);
         return command;
+    }
+
+    /// <summary>
+    /// Holds the clock at zero until <see cref="Release"/>, then runs on the system clock and real timers.
+    /// </summary>
+    /// <remarks>
+    /// Tests that exercise a real deadline use this so the deadline measures the stage under test and not the time
+    /// the fixture and earlier stages took to get there. Timers created before release start counting at release.
+    /// </remarks>
+    private sealed class StageGatedClock : TimeProvider
+    {
+        private readonly object _gate = new();
+        private readonly List<GatedTimer> _pending = [];
+        private long _releasedAt = -1;
+
+        public override long GetTimestamp()
+        {
+            lock (_gate)
+            {
+                return _releasedAt < 0 ? 0 : System.GetTimestamp() - _releasedAt;
+            }
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            lock (_gate)
+            {
+                if (_releasedAt >= 0) return System.CreateTimer(callback, state, dueTime, period);
+                var timer = new GatedTimer(_gate, callback, state, dueTime, period);
+                _pending.Add(timer);
+                return timer;
+            }
+        }
+
+        internal void Release()
+        {
+            lock (_gate)
+            {
+                if (_releasedAt >= 0) return;
+                _releasedAt = System.GetTimestamp();
+                foreach (var timer in _pending) timer.Start();
+                _pending.Clear();
+            }
+        }
+
+        private sealed class GatedTimer(object gate, TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) : ITimer
+        {
+            private ITimer? _inner;
+            private bool _disposed;
+
+            public bool Change(TimeSpan newDueTime, TimeSpan newPeriod)
+            {
+                lock (gate)
+                {
+                    if (_disposed) return false;
+                    if (_inner is not null) return _inner.Change(newDueTime, newPeriod);
+                    dueTime = newDueTime;
+                    period = newPeriod;
+                    return true;
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (gate)
+                {
+                    _disposed = true;
+                    _inner?.Dispose();
+                }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+
+            internal void Start()
+            {
+                if (!_disposed) _inner = System.CreateTimer(callback, state, dueTime, period);
+            }
+        }
     }
 
     /// <summary>Uses the repository's manual-timer pattern to expire owned deadlines deterministically.</summary>

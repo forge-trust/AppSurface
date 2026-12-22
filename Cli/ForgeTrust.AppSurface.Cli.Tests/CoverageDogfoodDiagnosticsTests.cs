@@ -585,6 +585,29 @@ public sealed class CoverageDogfoodDiagnosticsTests
         Assert.Equal(expected, NativeCoverageTestInventory.ReadNativeProjects());
     }
 
+    [Fact]
+    public void LifecycleCliSelectorsAndTestGroupTraitsNameTheSameClasses()
+    {
+        // CI selects the lifecycle-cli lane from the selector file; the TestGroup trait names the same set for evidence
+        // policies. Nothing else ties the two together, so a class added to one and not the other fails here.
+        var repositoryRoot = GitRepositoryRootResolver.FindRepositoryRoot(AppContext.BaseDirectory);
+        var selectorPath = TestPathUtils.PathUnder(repositoryRoot,
+            ".github", "workflows", "native-coverage-test-selectors.txt");
+        var selected = File.ReadAllLines(selectorPath)
+            .Select(line => line.Split('\t', 2))
+            .Where(entry => entry[0] == "lifecycle-cli")
+            .Select(entry => entry[1]["FullyQualifiedName~".Length..])
+            .Order(StringComparer.Ordinal);
+        var grouped = typeof(CoverageDogfoodDiagnosticsTests).Assembly.GetTypes()
+            .Where(type => type.GetCustomAttributesData().Any(attribute =>
+                attribute.AttributeType.FullName == "Xunit.TraitAttribute"
+                && attribute.ConstructorArguments is [{ Value: "TestGroup" }, { Value: "lifecycle-cli" }]))
+            .Select(type => type.Name)
+            .Order(StringComparer.Ordinal);
+
+        Assert.Equal(selected, grouped);
+    }
+
     [Theory]
     [InlineData("native")]
     [InlineData("shared-cli")]

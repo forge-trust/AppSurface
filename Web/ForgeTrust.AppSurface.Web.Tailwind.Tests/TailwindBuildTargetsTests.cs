@@ -2,8 +2,11 @@ extern alias TailwindTasks;
 
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Xml.Linq;
 using CliWrap;
 using CliWrap.Buffered;
@@ -224,6 +227,158 @@ public sealed class TailwindBuildTargetsTests : IDisposable
                 process.Kill(entireProcessTree: true);
                 await process.WaitForExitAsync();
             }
+        }
+    }
+
+    /// <summary>
+    /// The path policy check builds Debug and Release at once. When both downloaded straight to the cached path, the
+    /// build that lost the race deleted the other's file or read it half written.
+    /// </summary>
+    [Fact]
+    public async Task RuntimePackaging_ConcurrentBuildsCanFillTheSameEmptyCache()
+    {
+        const string rid = "linux-x64";
+        var manifest = TailwindReleaseManifest.LoadFromFile(GetReleaseManifestPath());
+        var binaryName = manifest.GetAsset(rid).BinaryName;
+        var cacheRoot = TestPathUtils.PathUnder(_tempRoot, "shared-root");
+        var payload = new byte[4 * 1024 * 1024];
+        new Random(1).NextBytes(payload);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        await using var server = new RuntimeReleaseServer(binaryName, payload, expectedDownloads: 2, timeout.Token);
+
+        var builds = await Task.WhenAll(
+            ResolveRuntimeBinaryAsync(rid, cacheRoot, "Debug", server.BaseUrl, timeout.Token),
+            ResolveRuntimeBinaryAsync(rid, cacheRoot, "Release", server.BaseUrl, timeout.Token));
+
+        Assert.All(builds, build => Assert.True(build.ExitCode == 0, build.StandardOutput + build.StandardError));
+        Assert.Equal(2, server.BinaryDownloads);
+        var packageBinary = TailwindDownloadCache.GetRuntimeBinaryPath(
+            TestPathUtils.PathUnder(cacheRoot, "runtime-packages"), manifest.Version, rid, binaryName);
+        Assert.Equal(payload, await File.ReadAllBytesAsync(packageBinary));
+        Assert.Empty(Directory.GetDirectories(Path.GetDirectoryName(packageBinary)!));
+    }
+
+    [Fact]
+    public async Task RuntimePackaging_FailedDownloadLeavesNoStagedFiles()
+    {
+        const string rid = "linux-x64";
+        var manifest = TailwindReleaseManifest.LoadFromFile(GetReleaseManifestPath());
+        var cacheRoot = TestPathUtils.PathUnder(_tempRoot, "shared-root");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        // The server publishes a checksum for the binary but answers 404 for the binary itself.
+        await using var server = new RuntimeReleaseServer(manifest.GetAsset(rid).BinaryName, payload: null, expectedDownloads: 1, timeout.Token);
+
+        var build = await ResolveRuntimeBinaryAsync(rid, cacheRoot, "Release", server.BaseUrl, timeout.Token);
+
+        Assert.NotEqual(0, build.ExitCode);
+        Assert.Contains("MSB3923", build.StandardOutput, StringComparison.Ordinal);
+        var cacheDirectory = Path.GetDirectoryName(TailwindDownloadCache.GetRuntimeBinaryPath(
+            TestPathUtils.PathUnder(cacheRoot, "runtime-packages"), manifest.Version, rid, manifest.GetAsset(rid).BinaryName))!;
+        Assert.Equal([TestPathUtils.PathUnder(cacheDirectory, "sha256sums.txt")], Directory.GetFileSystemEntries(cacheDirectory));
+    }
+
+    private static async Task<BufferedCommandResult> ResolveRuntimeBinaryAsync(
+        string rid, string cacheRoot, string configuration, string baseUrl, CancellationToken cancellationToken) =>
+        await Cli.Wrap("dotnet")
+            .WithArguments([
+                "msbuild",
+                TestPathUtils.PathUnder(Path.GetDirectoryName(GetTailwindProjectPath())!, "runtimes",
+                    $"ForgeTrust.AppSurface.Web.Tailwind.Runtime.{rid}.csproj"),
+                "-nologo", "-target:ResolveTailwindBinary", $"-property:Configuration={configuration}",
+                $"-property:TailwindDownloadCacheRoot={cacheRoot}", $"-property:TailwindBaseUrl={baseUrl}",
+                "-property:TailwindDownloadRetries=0",
+            ])
+            .WithEnvironmentVariables(environment => environment.Set("MSBUILDDISABLENODEREUSE", "1"))
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(cancellationToken);
+
+    /// <summary>Serves a Tailwind release from a loopback port and holds every binary response until all builds have asked.</summary>
+    private sealed class RuntimeReleaseServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly TaskCompletionSource _allRequested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationTokenSource _lifetime;
+        private readonly string _binaryName;
+        private readonly byte[]? _payload;
+        private readonly int _expectedDownloads;
+        private readonly Task _accepting;
+        private int _binaryDownloads;
+
+        /// <param name="binaryName">Release asset name listed in the checksum file.</param>
+        /// <param name="payload">Asset contents, or null to answer the asset request with 404.</param>
+        /// <param name="expectedDownloads">Asset requests to wait for before answering any of them.</param>
+        /// <param name="cancellationToken">Bounds the wait for those requests.</param>
+        public RuntimeReleaseServer(string binaryName, byte[]? payload, int expectedDownloads, CancellationToken cancellationToken)
+        {
+            _binaryName = binaryName;
+            _payload = payload;
+            _expectedDownloads = expectedDownloads;
+            _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _listener.Start();
+            BaseUrl = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
+            _accepting = AcceptAsync();
+        }
+
+        public string BaseUrl { get; }
+
+        public int BinaryDownloads => Volatile.Read(ref _binaryDownloads);
+
+        public async ValueTask DisposeAsync()
+        {
+            await _lifetime.CancelAsync();
+            _listener.Stop();
+            await _accepting;
+            _lifetime.Dispose();
+        }
+
+        private async Task AcceptAsync()
+        {
+            var responses = new List<Task>();
+            try
+            {
+                while (true)
+                    responses.Add(RespondAsync(await _listener.AcceptTcpClientAsync(_lifetime.Token)));
+            }
+            catch (OperationCanceledException)
+            {
+                await Task.WhenAll(responses);
+            }
+        }
+
+        private async Task RespondAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    await using var stream = client.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+                    var request = await reader.ReadLineAsync(_lifetime.Token) ?? "";
+                    while (!string.IsNullOrEmpty(await reader.ReadLineAsync(_lifetime.Token)))
+                    {
+                    }
+
+                    var body = request.Contains("sha256sums.txt", StringComparison.Ordinal)
+                        ? Encoding.ASCII.GetBytes($"{Convert.ToHexString(SHA256.HashData(_payload ?? []))}  {_binaryName}\n")
+                        : await ReadBinaryAsync();
+                    var status = body is null ? "404 Not Found" : "200 OK";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 {status}\r\nContent-Length: {body?.Length ?? 0}\r\nConnection: close\r\n\r\n"), _lifetime.Token);
+                    await stream.WriteAsync(body ?? [], _lifetime.Token);
+                }
+                catch (Exception exception) when (exception is IOException or OperationCanceledException)
+                {
+                    // The build that made this request has ended; its exit code reports the outcome.
+                }
+            }
+        }
+
+        private async Task<byte[]?> ReadBinaryAsync()
+        {
+            if (Interlocked.Increment(ref _binaryDownloads) >= _expectedDownloads)
+                _allRequested.TrySetResult();
+            await _allRequested.Task.WaitAsync(_lifetime.Token);
+            return _payload;
         }
     }
 

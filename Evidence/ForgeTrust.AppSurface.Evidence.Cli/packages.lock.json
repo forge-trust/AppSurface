@@ -226,6 +226,7 @@
         "type": "Project",
         "dependencies": {
           "CliWrap": "[3.10.1, )",
+          "ForgeTrust.AppSurface.Core": "[0.1.0, )",
           "ForgeTrust.AppSurface.Evidence.Contracts": "[0.1.0, )"
         }
       },

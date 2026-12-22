@@ -3,6 +3,7 @@ using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
+using ForgeTrust.AppSurface.PostgreSql.Testing;
 using ForgeTrust.AppSurface.Testing;
 using Npgsql;
 using Testcontainers.PostgreSql;
@@ -11,18 +12,56 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed partial class DurableSchemaPreflightIntegrationTests
 {
-    /// <summary>Owns one disposable PostgreSQL cluster and its role manifest for a preflight case.</summary>
+    /// <summary>One preflight store: a private database and a fresh set of the fixed-name roles.</summary>
+    /// <remarks>
+    /// <para>
+    /// Fixtures share one PostgreSQL server per test process. Each gets a clone of a migrated template through
+    /// <see cref="DurableTemplateDatabase"/>, so neither the server start nor the migrations repeat per test.
+    /// The roles have fixed names and are cluster-wide, and the tests count sessions by application name, so
+    /// <see cref="ServerGate"/> lets one fixture use the server at a time; it is held from
+    /// <see cref="CreateAsync"/> until <see cref="DisposeAsync"/>.
+    /// </para>
+    /// <para>
+    /// Disposal drops the clone and then every role that did not exist when the fixture began, which also covers
+    /// roles a test renamed or added. If that cleanup fails, the server is discarded and the next fixture starts
+    /// a new one, so a test never sees another test's roles. Each discard is written to standard error, because a
+    /// test that keeps forcing it makes
+    /// the suite as slow as one container per test without failing anything.
+    /// </para>
+    /// <para>
+    /// Pitfalls: the database name is generated, so statements that name the database use the
+    /// <c>{database}</c> token, which <see cref="MutateAsync"/> replaces. Creating a second fixture while one is
+    /// alive in the same test waits for the gate and then fails. Changes outside the clone and the roles, such
+    /// as <c>ALTER SYSTEM</c>, would leak to later tests; none exist today.
+    /// </para>
+    /// </remarks>
     private sealed class Fixture : IAsyncDisposable
     {
+        private static readonly SemaphoreSlim ServerGate = new(1, 1);
+        private static readonly TimeSpan ServerGateTimeout = TimeSpan.FromMinutes(10);
+        private static readonly PostgreSqlFixture TemplateDatabases = new();
+        private static PostgreSqlContainer? _sharedContainer;
         private readonly PostgreSqlContainer _container;
+        private readonly DurableTemplateDatabase _database;
+        private readonly long[] _rolesBefore;
         private readonly NpgsqlDataSource _ownerDataSource;
         private readonly TestDirectory _manifestDirectory;
         private readonly string _manifestPath;
         private readonly DurablePreflightRequest _request;
 
-        private Fixture(PostgreSqlContainer container, NpgsqlDataSource ownerDataSource, TestDirectory manifestDirectory, string manifestPath, DurablePreflightRequest request)
+        private Fixture(
+            PostgreSqlContainer container,
+            DurableTemplateDatabase database,
+            long[] rolesBefore,
+            NpgsqlDataSource ownerDataSource,
+            TestDirectory manifestDirectory,
+            string manifestPath,
+            DurablePreflightRequest request)
         {
             _container = container;
+            _database = database;
+            _rolesBefore = rolesBefore;
+            OwnerConnection = DatabaseConnection(container, database.Name);
             _ownerDataSource = ownerDataSource;
             _manifestDirectory = manifestDirectory;
             _manifestPath = manifestPath;
@@ -31,7 +70,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
 
         internal long AdvisoryLockKey => 4_707_181_168_775_217_740;
 
-        internal string OwnerConnection => _container.GetConnectionString();
+        internal string OwnerConnection { get; }
 
         internal DurablePreflightRequest Request => _request;
 
@@ -68,23 +107,32 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
         {
             Assert.InRange(pairCount, 1, 32);
             Assert.InRange(unrelatedRoleCount, 0, 512);
-            var repositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-            var recipe = TestPathUtils.PathUnder(repositoryRoot, "Durable", "configure-postgresql-roles.sql");
-            // Each test owns a disposable real cluster, so initdb can skip durable flushes.
-            var container = new PostgreSqlBuilder(Image)
-                .WithDatabase("appsurface_durable")
-                .WithUsername("appsurface")
-                .WithPassword("appsurface-test-password")
-                .WithTmpfsMount("/var/lib/postgresql/data")
-                .WithEnvironment("POSTGRES_INITDB_ARGS", "--no-sync")
-                .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
-                .WithResourceMapping(recipe, "/tmp")
-                .Build();
-            await container.StartAsync();
+            if (!await ServerGate.WaitAsync(ServerGateTimeout))
+            {
+                throw new TimeoutException("Another preflight fixture held the shared PostgreSQL server for too long.");
+            }
+
+            PostgreSqlContainer? container = null;
+            DurableTemplateDatabase? database = null;
+            NpgsqlDataSource? dataSource = null;
+            long[]? rolesBefore = null;
             try
             {
-                var dataSource = NpgsqlDataSource.Create(container.GetConnectionString());
-                await new PostgreSqlDurableRuntimeSchemaManager(dataSource).ApplyAsync();
+                container = _sharedContainer;
+                if (container is null)
+                {
+                    container = DurableTestContainer.Build("postgres");
+                    await DurableTestContainer.StartAsync(container);
+                    _sharedContainer = container;
+                }
+
+                rolesBefore = await ReadRoleIdsAsync(container);
+                database = await DurableTemplateDatabase.CloneAsync(
+                    TemplateDatabases,
+                    container.GetConnectionString(),
+                    databaseNamePrefix: "preflight",
+                    templateNamePrefix: "preflight_schema");
+                dataSource = NpgsqlDataSource.Create(DatabaseConnection(container, database.Name));
                 var roles = new[] { Owner, "durable_retention" }
                     .Concat(Enumerable.Range(1, pairCount).SelectMany(index => new[] { DispatcherRole(index), RuntimeRole(index) }))
                     .Select(role => $"CREATE ROLE {role} LOGIN PASSWORD '{RolePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS");
@@ -104,7 +152,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
                     await noise.ExecuteNonQueryAsync();
                 }
                 var result = await container.ExecAsync([
-                    "psql", "-U", "appsurface", "-d", "appsurface_durable",
+                    "psql", "-U", "appsurface", "-d", database.Name,
                     "-v", $"migration_owner_role={Owner}",
                     "-v", "retention_operator_role=durable_retention",
                     "-v", $"role_pairs_json={json}",
@@ -122,13 +170,114 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
                 var manifestPath = TestPathUtils.PathUnder(temp.Path, "role-pairs.json");
                 await File.WriteAllTextAsync(manifestPath, json, new UTF8Encoding(false));
                 var manifest = await DurableRoleManifest.ReadAsync(manifestPath, CancellationToken.None);
-                return new Fixture(container, dataSource, temp, manifestPath, new DurablePreflightRequest(manifest, Owner));
+                return new Fixture(container, database, rolesBefore, dataSource, temp, manifestPath, new DurablePreflightRequest(manifest, Owner));
             }
             catch
             {
-                await container.DisposeAsync();
+                try
+                {
+                    if (dataSource is not null)
+                    {
+                        await dataSource.DisposeAsync();
+                    }
+
+                    if (container is not null && rolesBefore is not null && database is null)
+                    {
+                        // The clone failed. CREATE DATABASE may have committed without the lease learning its name,
+                        // so nothing can drop it; the server is not reused.
+                        await DiscardServerAsync(container, "the clone failed, and a database it created may be left");
+                    }
+                    else if (container is not null)
+                    {
+                        await ResetServerAsync(container, database, rolesBefore);
+                    }
+                }
+                finally
+                {
+                    ServerGate.Release();
+                }
+
                 throw;
             }
+        }
+
+        private static string DatabaseConnection(PostgreSqlContainer container, string databaseName) =>
+            new NpgsqlConnectionStringBuilder(container.GetConnectionString()) { Database = databaseName }.ConnectionString;
+
+        private static async Task<long[]> ReadRoleIdsAsync(PostgreSqlContainer container)
+        {
+            await using var connection = new NpgsqlConnection(container.GetConnectionString());
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("SELECT oid::bigint FROM pg_catalog.pg_roles", connection);
+            await using var reader = await command.ExecuteReaderAsync();
+            var ids = new List<long>();
+            while (await reader.ReadAsync())
+            {
+                ids.Add(reader.GetInt64(0));
+            }
+
+            return [.. ids];
+        }
+
+        /// <summary>Drops the clone and the roles added since <paramref name="rolesBefore"/> was read.</summary>
+        /// <remarks>When the server cannot be returned to that state it is discarded, so the next fixture starts clean.</remarks>
+        private static async Task ResetServerAsync(
+            PostgreSqlContainer container,
+            DurableTemplateDatabase? database,
+            long[]? rolesBefore)
+        {
+            if (rolesBefore is null)
+            {
+                await DiscardServerAsync(container, "the fixture failed before it recorded the roles already present");
+                return;
+            }
+
+            try
+            {
+                if (database is not null)
+                {
+                    await database.DropAsync();
+                }
+
+                await using var connection = new NpgsqlConnection(container.GetConnectionString());
+                await connection.OpenAsync();
+                var added = new List<string>();
+                await using (var read = new NpgsqlCommand(
+                    "SELECT pg_catalog.quote_ident(rolname) FROM pg_catalog.pg_roles WHERE NOT (oid::bigint = ANY(@before))",
+                    connection))
+                {
+                    read.Parameters.AddWithValue("before", rolesBefore);
+                    await using var reader = await read.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
+                    {
+                        added.Add(reader.GetString(0));
+                    }
+                }
+
+                if (added.Count > 0)
+                {
+                    await using var drop = new NpgsqlCommand($"DROP ROLE {string.Join(", ", added)}", connection);
+                    await drop.ExecuteNonQueryAsync();
+                }
+            }
+            catch (Exception error) when (error is NpgsqlException or PostgreSqlDatabaseCleanupException or InvalidOperationException or TimeoutException)
+            {
+                await DiscardServerAsync(container, $"{error.GetType().Name}: {error.Message}");
+            }
+        }
+
+        /// <summary>Stops sharing <paramref name="container"/> and disposes it, saying why on standard error.</summary>
+        /// <remarks>A test that keeps forcing this turns the suite back into one container per test.</remarks>
+        private static async Task DiscardServerAsync(PostgreSqlContainer container, string cause)
+        {
+            await System.Console.Error.WriteLineAsync(
+                $"Durable preflight fixture discarded its shared PostgreSQL server; the next fixture starts a new one. Cause: {cause}");
+            if (ReferenceEquals(_sharedContainer, container))
+            {
+                _sharedContainer = null;
+            }
+
+            await container.DisposeAsync();
         }
 
         internal async Task<DurablePreflightResult> RunAsync(
@@ -250,6 +399,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
             await using var command = _ownerDataSource.CreateCommand(sql);
             return await command.ExecuteScalarAsync() as string;
         }
+
 
         internal async Task<(bool Ready, bool Valid)> ReadIndexReadinessAsync(
             string indexName,
@@ -494,17 +644,56 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
             Assert.True(await command.ExecuteScalarAsync() is true);
         }
 
+        /// <summary>Reads one count as the server administrator; <paramref name="name"/> binds <c>@name</c> when given.</summary>
+        internal async Task<long> CountAsync(string sql, string? name = null)
+        {
+            await using var command = _ownerDataSource.CreateCommand(sql);
+            if (name is not null)
+            {
+                command.Parameters.AddWithValue("name", name);
+            }
+
+            return (long)(await command.ExecuteScalarAsync())!;
+        }
+
+        /// <summary>Runs a statement as the server administrator in this fixture's database.</summary>
+        /// <param name="mutation">The SQL to run; <c>{database}</c> stands for the fixture's database name.</param>
         internal async Task MutateAsync(string mutation)
         {
-            await using var command = _ownerDataSource.CreateCommand(mutation);
+            await using var command = _ownerDataSource.CreateCommand(
+                mutation.Replace("{database}", _database.Name, StringComparison.Ordinal));
             await command.ExecuteNonQueryAsync();
         }
 
+        /// <summary>
+        /// Drops this fixture's database and roles, then lets the next fixture use the server. Each step runs even when
+        /// an earlier one throws: a skipped reset would leave the fixed-name roles behind, and every later fixture in
+        /// the process would then fail to create them.
+        /// </summary>
         public async ValueTask DisposeAsync()
         {
-            await _ownerDataSource.DisposeAsync();
-            await _container.DisposeAsync();
-            _manifestDirectory.Dispose();
+            try
+            {
+                try
+                {
+                    await _ownerDataSource.DisposeAsync();
+                }
+                finally
+                {
+                    try
+                    {
+                        await ResetServerAsync(_container, _database, _rolesBefore);
+                    }
+                    finally
+                    {
+                        _manifestDirectory.Dispose();
+                    }
+                }
+            }
+            finally
+            {
+                ServerGate.Release();
+            }
         }
     }
 }

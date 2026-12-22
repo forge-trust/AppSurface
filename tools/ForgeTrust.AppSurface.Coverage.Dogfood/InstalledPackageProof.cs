@@ -79,7 +79,7 @@ internal static class InstalledPackageProof
                 Path.Join(app, "CoverageFanInApiExample.cs"));
             var config = new XDocument(new XElement("configuration",
                 new XElement("packageSources", new XElement("clear"), new XElement("add", new XAttribute("key", "candidate"), new XAttribute("value", feed)), new XElement("add", new XAttribute("key", "nuget"), new XAttribute("value", "https://api.nuget.org/v3/index.json"))),
-                new XElement("packageSourceMapping", new XElement("clear"), new XElement("packageSource", new XAttribute("key", "candidate"), new XElement("package", new XAttribute("pattern", "ForgeTrust.*"))), new XElement("packageSource", new XAttribute("key", "nuget"), new XElement("package", new XAttribute("pattern", "CliWrap")))),
+                new XElement("packageSourceMapping", new XElement("clear"), new XElement("packageSource", new XAttribute("key", "candidate"), new XElement("package", new XAttribute("pattern", "ForgeTrust.*"))), new XElement("packageSource", new XAttribute("key", "nuget"), new XElement("package", new XAttribute("pattern", "CliWrap")), new XElement("package", new XAttribute("pattern", "Microsoft.Extensions.*")), new XElement("package", new XAttribute("pattern", "System.Diagnostics.EventLog")))),
                 new XElement("fallbackPackageFolders", new XElement("clear"))));
             config.Save(Path.Join(output, "nuget.config"));
             var stages = new List<object>();

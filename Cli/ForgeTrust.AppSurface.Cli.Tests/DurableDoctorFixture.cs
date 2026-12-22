@@ -7,6 +7,7 @@ using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
 using ForgeTrust.AppSurface.Durable.Provider;
+using ForgeTrust.AppSurface.PostgreSql.Testing;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
@@ -25,6 +26,11 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// reference stale threshold is the provider's existing 15-second default, with no override. Its CLI gate serializes
 /// AppSurfaceCliApp entrypoint calls because test hosts share environment variables, exit code, console streams, and
 /// CliFx's primary service-provider slot process-wide.
+/// <para>
+/// Each fixture gets its own database, cloned from one migrated template per server by
+/// <see cref="DurableTemplateDatabase"/>. The migrations run once per test process, not once per fixture. Roles are cluster-wide and are still created, configured and dropped per fixture. Every clone carries
+/// the template's store ID, so fixtures in one process share that value; no doctor test compares it across fixtures.
+/// </para>
 /// </remarks>
 internal sealed class DurableDoctorFixture : IAsyncDisposable
 {
@@ -35,14 +41,13 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
     internal static readonly TimeSpan ReferenceStaleAfter = TimeSpan.FromSeconds(15);
     internal const int MinimumSupportedServerVersion = 160000;
 
-    private const string PostgreSqlImage = "postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877";
     private const int ContainerStartupProbeMaximumAttempts = 3;
     private static readonly TimeSpan ContainerStartupProbeRetryDelay = TimeSpan.FromMilliseconds(250);
-    private static readonly TimeSpan ContainerStartupTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan SetupCommandTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan ExternalProcessShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly SemaphoreSlim SharedServerGate = new(1, 1);
     private static readonly SemaphoreSlim CliEnvironmentGate = new(1, 1);
+    private static readonly PostgreSqlFixture TemplateDatabases = new();
     private static Task<PostgreSqlTestServer>? _sharedServer;
     private readonly string _databaseName;
     private readonly string _ownerRole;
@@ -52,10 +57,11 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
     private readonly PostgreSqlTestServer _server;
     private readonly string _administrativeConnectionString;
     private readonly NpgsqlDataSource _administrativeDataSource;
+    private readonly DurableTemplateDatabase _database;
     private bool _disposed;
 
     private DurableDoctorFixture(
-        string databaseName,
+        DurableTemplateDatabase database,
         string ownerRole,
         string dispatcherRole,
         string runtimeRole,
@@ -64,7 +70,8 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
         string administrativeConnectionString,
         NpgsqlDataSource administrativeDataSource)
     {
-        _databaseName = databaseName;
+        _database = database;
+        _databaseName = database.Name;
         _ownerRole = ownerRole;
         _dispatcherRole = dispatcherRole;
         _runtimeRole = runtimeRole;
@@ -100,8 +107,7 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
             ? await GetSharedServerAsync()
             : await CreateConfiguredServerAsync(configured);
         NpgsqlDataSource? administrativeDataSource = null;
-        var databaseName = $"doctor_{Guid.NewGuid():N}";
-        ValidateGeneratedIdentifier(databaseName);
+        DurableTemplateDatabase? database = null;
         var suffix = Guid.NewGuid().ToString("N")[..10];
         var ownerRole = $"doctor_owner_{suffix}";
         var dispatcherRole = $"doctor_dispatcher_{suffix}";
@@ -114,10 +120,10 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
 
         try
         {
-            await CreateDatabaseAsync(server, databaseName);
+            database = await CreateDatabaseAsync(server);
             var databaseBuilder = new NpgsqlConnectionStringBuilder(server.ConnectionString)
             {
-                Database = databaseName,
+                Database = database.Name,
                 Pooling = false,
                 Multiplexing = false,
                 Enlist = false,
@@ -127,7 +133,7 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
             var administrativeConnectionString = databaseBuilder.ConnectionString;
             administrativeDataSource = NpgsqlDataSource.Create(databaseBuilder.ConnectionString);
             var fixture = new DurableDoctorFixture(
-                databaseName,
+                database,
                 ownerRole,
                 dispatcherRole,
                 runtimeRole,
@@ -147,10 +153,10 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
             try
             {
                 await DropDatabaseAndRolesAsync(server,
-                    databaseName,
+                    database,
                     ownerRole, dispatcherRole, runtimeRole, retentionRole);
             }
-            catch (NpgsqlException cleanupFailure)
+            catch (Exception cleanupFailure) when (cleanupFailure is NpgsqlException or PostgreSqlDatabaseCleanupException)
             {
                 throw new InvalidOperationException(
                     $"Durable doctor fixture setup failed and isolated database cleanup also failed ({cleanupFailure.GetType().Name}).",
@@ -459,7 +465,7 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
         await _administrativeDataSource.DisposeAsync();
         await DropDatabaseAndRolesAsync(
             _server,
-            _databaseName,
+            _database,
             _ownerRole,
             _dispatcherRole,
             _runtimeRole,
@@ -582,21 +588,11 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
 
     private static async Task<PostgreSqlTestServer> CreateSharedServerAsync()
     {
-        var repositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var recipePath = TestPathUtils.PathUnder(repositoryRoot, "Durable", "configure-postgresql-roles.sql");
-        var container = new PostgreSqlBuilder(PostgreSqlImage)
-            .WithDatabase("appsurface_durable")
-            .WithUsername("appsurface")
-            .WithPassword("appsurface-test-password")
-            .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
-            .WithResourceMapping(recipePath, "/tmp")
-            .WithCleanUp(true)
-            .Build();
+        var container = DurableTestContainer.Build("appsurface_durable");
 
         try
         {
-            using var startup = new CancellationTokenSource(ContainerStartupTimeout);
-            await container.StartAsync(startup.Token);
+            await DurableTestContainer.StartAsync(container);
             var connectionString = container.GetConnectionString();
             var server = BuildTestServer(connectionString, container);
             await ExecuteContainerStartupProbeAsync(
@@ -648,6 +644,12 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
             Timeout = 5,
             CommandTimeout = 10,
         };
+        if (connectionBuilder.Host is not { } host || !host.Contains(',', StringComparison.Ordinal))
+        {
+            // Load balancing means nothing with one host, but the template lease refuses the flag; a host list is
+            // still refused there.
+            connectionBuilder.LoadBalanceHosts = false;
+        }
         var maintenanceBuilder = new NpgsqlConnectionStringBuilder(connectionBuilder.ConnectionString)
         {
             Database = "postgres",
@@ -655,19 +657,21 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
         return new PostgreSqlTestServer(connectionBuilder.ConnectionString, maintenanceBuilder.ConnectionString, container);
     }
 
-    private static async Task CreateDatabaseAsync(PostgreSqlTestServer server, string databaseName)
+    /// <summary>Clones the migrated template into a database that only this fixture uses.</summary>
+    private static async Task<DurableTemplateDatabase> CreateDatabaseAsync(PostgreSqlTestServer server)
     {
-        ValidateGeneratedIdentifier(databaseName);
         try
         {
-            await using var maintenance = new NpgsqlConnection(server.MaintenanceConnectionString);
-            await maintenance.OpenAsync();
-            await using var command = new NpgsqlCommand(
-                $"CREATE DATABASE {QuoteIdentifier(databaseName)}",
-                maintenance);
-            await command.ExecuteNonQueryAsync();
+            var database = await DurableTemplateDatabase.CloneAsync(
+                TemplateDatabases,
+                server.MaintenanceConnectionString,
+                databaseNamePrefix: "doctor",
+                templateNamePrefix: "doctor_schema");
+            ValidateGeneratedIdentifier(database.Name);
+            return database;
         }
-        catch (NpgsqlException) when (server.Container is not null)
+        catch (Exception error) when (error is NpgsqlException or PostgreSqlDatabaseCleanupException or PostgreSqlDatabaseOwnershipException
+            && server.Container is not null)
         {
             await InvalidateSharedServerAsync(server);
             throw;
@@ -868,28 +872,61 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
 
     private static async Task DropDatabaseAndRolesAsync(
         PostgreSqlTestServer server,
-        string databaseName,
+        DurableTemplateDatabase? database,
         string ownerRole,
         string dispatcherRole,
         string runtimeRole,
         string retentionRole)
     {
-        ValidateGeneratedIdentifier(databaseName);
         var roleNames = new[] { ownerRole, dispatcherRole, runtimeRole, retentionRole };
         foreach (var role in roleNames)
         {
             ValidateGeneratedIdentifier(role);
         }
 
+        // The roles own objects in the clone, so the clone goes first.
+        if (database is not null)
+        {
+            try
+            {
+                await database.DropAsync();
+            }
+            catch (PostgreSqlDatabaseCleanupException)
+            {
+                // The lease can fail after the clone is gone, for example while releasing its catalog lock. The roles
+                // then own nothing and can still be dropped; the original failure is reported either way.
+                await TryDropRolesOfAbsentDatabaseAsync(server, database.Name, roleNames);
+                throw;
+            }
+        }
+
+        await DropRolesAsync(server, roleNames);
+    }
+
+    private static async Task TryDropRolesOfAbsentDatabaseAsync(PostgreSqlTestServer server, string databaseName, string[] roleNames)
+    {
+        try
+        {
+            await using var maintenance = new NpgsqlConnection(server.MaintenanceConnectionString);
+            await maintenance.OpenAsync();
+            await using var exists = new NpgsqlCommand("SELECT count(*) FROM pg_catalog.pg_database WHERE datname = @name", maintenance);
+            exists.Parameters.AddWithValue("name", databaseName);
+            if ((long)(await exists.ExecuteScalarAsync())! == 0)
+            {
+                await DropRolesAsync(server, roleNames);
+            }
+        }
+        catch (NpgsqlException)
+        {
+            // The server cannot say whether the clone is gone; leave the roles rather than guess.
+        }
+    }
+
+    private static async Task DropRolesAsync(PostgreSqlTestServer server, string[] roleNames)
+    {
         await using var maintenance = new NpgsqlConnection(server.MaintenanceConnectionString);
         await maintenance.OpenAsync();
-        var database = QuoteIdentifier(databaseName);
-        await using (var dropDatabase = new NpgsqlCommand($"DROP DATABASE IF EXISTS {database} WITH (FORCE)", maintenance))
-        {
-            await dropDatabase.ExecuteNonQueryAsync();
-        }
-        var roles = string.Join(", ", roleNames
-            .Select(QuoteIdentifier));
+        var roles = string.Join(", ", roleNames.Select(QuoteIdentifier));
         await using var dropRoles = new NpgsqlCommand($"DROP ROLE IF EXISTS {roles}", maintenance);
         await dropRoles.ExecuteNonQueryAsync();
     }

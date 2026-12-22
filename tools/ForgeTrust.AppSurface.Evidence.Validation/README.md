@@ -637,12 +637,16 @@ acceptance manifest or close any obligation. It requires `GITHUB_REPOSITORY`, `G
 `GITHUB_RUN_ATTEMPT`; local patches continue through the normal local workflow.
 `--evidence-attempt <n>` selects the [attempt recorded in the receipt](#rerunning-failed-coverage-jobs).
 
-The collection command stops after 75 minutes and reserves the last five for Observation composition. The `coverage-collection` job allows 85, because full
-collection already takes 53 to 60 minutes and a 60-minute limit cancelled healthy runs. The 10-minute
-difference covers setup and lets a timed-out collection fail normally and upload its diagnostics. GitHub
-gives a job cancelled at its own limit no such chance. When changing either number, keep the job limit at
-least 10 minutes above `SolutionCoverageProducer.CollectionCommandTimeout`; a workflow contract test checks
-this. Coverage commands inside a `run`, including local collection, keep their 90-minute limit and the
+The [collection job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
+allows 105 minutes. The [validator](SolutionCoverageProducer.cs) gives solution collection and the
+Observation merge a shared 90-minute budget. It reserves five minutes for validating and promoting
+the merged report. A collection that reaches the merge after 75 minutes leaves ten minutes for
+the merge. At 85 minutes or later the validator stops before starting the merge.
+
+Keep at least 15 minutes outside that budget for setup, Linux capture and diagnostic uploads.
+If GitHub cancels the job first, diagnostics can be lost. See the
+[timing evidence and retry guidance](../../eng/ci-critical-path.md#coverage-time-limits-and-failed-job-reruns).
+Coverage commands inside a `run`, including local collection, keep their 90-minute limit and the
 producer deadline in the [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
 
 Selected Keycloak pull-request lanes pass `--include-keycloak-native true` during collection. After the
@@ -1099,7 +1103,7 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 
 Pass `--no-restore true` after restoring every candidate project with the locked graph. The build workflow uses this option to prepare the entire packed-journey feed on each native runner before starting coverage collection.
 
-The native acceptance workflow uses `neutral` to prepare the CLI and three coverage libraries, then `extend-neutral` to add five reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
+The native acceptance workflow uses `neutral` to prepare the CLI and four coverage libraries (Core, Evidence.Contracts, Evidence.Coverage and Coverage), then `extend-neutral` to add four reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
 
 Feed preparation checks the complete mode-specific archive inventory before writing. A missing neutral prerequisite or an existing reuse archive reports the affected package ID. Newly built packages are stamped with the supplied full commit. A pack command failure reports the stage and exit code and includes the redacted output retained under `pack-logs`.
 
@@ -1117,12 +1121,12 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 
 This command requires `--feed`, `--version`, `--source-commit`, `--dotnet`, and `--output`. Each option
 requires an explicit value. The feed must contain same-version packages for `ForgeTrust.AppSurface.Cli`,
-`ForgeTrust.AppSurface.Evidence.Contracts`, `ForgeTrust.AppSurface.Evidence.Planner`,
+`ForgeTrust.AppSurface.Core`, `ForgeTrust.AppSurface.Evidence.Contracts`, `ForgeTrust.AppSurface.Evidence.Planner`,
 `ForgeTrust.AppSurface.Evidence.Readiness`, `ForgeTrust.AppSurface.Evidence.Coverage`,
-`ForgeTrust.AppSurface.Coverage`, and `ForgeTrust.AppSurface.Evidence.Aspire`. Admission also checks
-`ForgeTrust.AppSurface.Evidence.Cli` and `ForgeTrust.AppSurface.Core` when their separate archives are
-present. If the Evidence.Cli archive declares Core, the feed must include the matching Core archive.
-The proof compares that archive's assembly bytes with the bundled and installed copies. The candidate
+`ForgeTrust.AppSurface.Coverage`, and `ForgeTrust.AppSurface.Evidence.Aspire`. Core is required because
+`ForgeTrust.AppSurface.Evidence.Coverage` depends on it. Admission also checks
+`ForgeTrust.AppSurface.Evidence.Cli` when its separate archive is present.
+The proof compares the Core archive's assembly bytes with the bundled and installed copies. The candidate
 version and private dependency edges must match exactly, and every package's repository commit metadata
 must match the supplied 40- or 64-character source commit.
 

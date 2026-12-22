@@ -1,6 +1,15 @@
 # AppSurface repository Docs host
 
-This is the consuming project used for the AppSurface public docs site. It adds the optional [LikeC4 integration](../ForgeTrust.AppSurface.Docs.LikeC4/README.md) to the normal [AppSurface Docs host](../ForgeTrust.AppSurface.Docs/README.md). Its first model is the [RazorWire architecture guide](../ForgeTrust.RazorWire/Docs/architecture.md).
+This is the consuming project used for the AppSurface public docs site. It adds the optional [LikeC4 integration](../ForgeTrust.AppSurface.Docs.LikeC4/README.md) to the normal [AppSurface Docs host](../ForgeTrust.AppSurface.Docs/README.md).
+
+The [host project](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs.RepositoryHost/ForgeTrust.AppSurface.Docs.RepositoryHost.csproj) registers two independent models.
+
+| Markdown project key | Model directory | Start here |
+| --- | --- | --- |
+| `appsurface` | `concepts/architecture` | [AppSurface architecture](../../concepts/architecture.md) |
+| `razorwire` | `Web/ForgeTrust.RazorWire/Docs` | [RazorWire architecture](../ForgeTrust.RazorWire/Docs/architecture.md) |
+
+To extend a guide, edit the relevant `.c4` file, then [embed its named view](../ForgeTrust.AppSurface.Docs.LikeC4/README.md#embed-a-named-view) beside the decision it explains. Keep view IDs stable across edits and check the captions with JavaScript disabled.
 
 From the repository root, run the consuming project through the [AppSurface Docs CLI](../../Cli/ForgeTrust.AppSurface.Cli/README.md). A supported Node.js and npm are required to build the LikeC4 assets.
 

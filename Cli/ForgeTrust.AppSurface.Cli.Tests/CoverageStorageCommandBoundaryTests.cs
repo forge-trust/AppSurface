@@ -8,6 +8,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Exercises storage command results and failures at the CliFx command boundary.</summary>
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageStorageCommandTestsBoundary
 {
     private const string ArchivedRunId = "11111111111141118111111111111111";
