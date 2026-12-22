@@ -95,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, auth, data, web, tools, cli, samples, fixtures]
+        shard: [core, auth, aspire, data, web, docs, likec4, tools, cli, evidence, samples, fixtures, compatibility]
     steps:
       - &path-policy-checkout
         name: Checkout exact event head with full history
@@ -159,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, auth, data, web, tools, cli, samples, fixtures]
+        shard: [core, auth, aspire, data, web, docs, likec4, tools, cli, evidence, samples, fixtures, compatibility]
     steps:
       - *path-policy-checkout
       - *path-policy-baseline

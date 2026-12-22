@@ -9,7 +9,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed record PathPolicyShard(string Phase, string? Shard, string Reports)
 {
     /// <summary>Complete partition required at both revisions. The workflow matrices must match this list.</summary>
-    internal static IReadOnlyList<string> Names { get; } = ["core", "auth", "data", "web", "tools", "cli", "samples", "fixtures"];
+    internal static IReadOnlyList<string> Names { get; } = ["core", "auth", "aspire", "data", "web", "docs", "likec4", "tools", "cli", "evidence", "samples", "fixtures", "compatibility"];
 
     /// <summary>Rejects partial or unknown selections. Only the unqualified command and verify can pass the policy.</summary>
     internal static PathPolicyShard? Parse(string? phase, string? shard, string? reports)
@@ -35,7 +35,7 @@ internal sealed record PathPolicyShard(string Phase, string? Shard, string Repor
     internal static string ForOwner(string entry)
     {
         if (entry.StartsWith("tests/config-key-compatibility/", StringComparison.Ordinal))
-            return "fixtures";
+            return "compatibility";
         if (entry.StartsWith("examples/appsurface-likec4-package-consumer/", StringComparison.Ordinal))
             return "tools";
         if (entry.Contains("/runtimes/", StringComparison.Ordinal) || entry.Contains("/realm-ready/", StringComparison.Ordinal)
@@ -47,11 +47,17 @@ internal sealed record PathPolicyShard(string Phase, string? Shard, string Repor
 
         return entry.Split('/')[0] switch
         {
-            "Auth" or "Aspire" => "auth",
+            "Auth" when entry.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Aspire.", StringComparison.Ordinal) => "aspire",
+            "Aspire" => "aspire",
+            "Auth" => "auth",
             "Durable" or "Config" or "PostgreSql" or "Flow" => "data",
+            "Web" when entry.StartsWith("Web/ForgeTrust.AppSurface.Docs.LikeC4/", StringComparison.Ordinal)
+                || entry.StartsWith("Web/ForgeTrust.AppSurface.Docs.RepositoryHost/", StringComparison.Ordinal) => "likec4",
+            "Web" when entry.StartsWith("Web/ForgeTrust.AppSurface.Docs", StringComparison.Ordinal) => "docs",
             "Web" => "web",
             "tools" => "tools",
-            "Cli" or "Evidence" or "Coverage" => "cli",
+            "Cli" => "cli",
+            "Evidence" or "Coverage" => "evidence",
             "examples" => "samples",
             "tests" when entry.StartsWith("tests/keycloak-identity-feasibility/", StringComparison.Ordinal)
                 && entry.Count(c => c == '/') > 2 => "fixtures",

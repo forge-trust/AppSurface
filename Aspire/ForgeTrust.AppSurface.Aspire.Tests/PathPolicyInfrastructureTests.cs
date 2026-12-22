@@ -18,9 +18,36 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int LockViolation = unchecked((int)0x80070021);
 
+    [Fact]
+    public void DistributedSdkDownloads_IsolateConcurrentTailwindChecksAndRespectExplicitCaches()
+    {
+        const string key = "TailwindDownloadCacheRoot";
+        var options = new PathPolicyCompilationOptions();
+        var debug = new Dictionary<string, string?>();
+        var release = new Dictionary<string, string?>();
+        options.ConfigureDownloads(debug, _root);
+        Assert.Empty(debug);
+
+        options = options with { Shard = "fixtures" };
+        options.ConfigureDownloads(debug, TestPathUtils.PathUnder(_root, "Debug"));
+        options.ConfigureDownloads(release, TestPathUtils.PathUnder(_root, "Release"));
+        Assert.Equal(TestPathUtils.PathUnder(_root, "Debug", "tailwind"), debug[key]);
+        Assert.Equal(TestPathUtils.PathUnder(_root, "Release", "tailwind"), release[key]);
+
+        var pinned = new Dictionary<string, string?> { [key] = _root };
+        options.ConfigureDownloads(pinned, _root);
+        Assert.Equal(_root, pinned[key]);
+    }
+
     [Theory]
     [InlineData("New/Library.csproj", "core")]
     [InlineData("Auth/Project.csproj", "auth")]
+    [InlineData("Aspire/Project.csproj", "aspire")]
+    [InlineData("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/Project.csproj", "aspire")]
+    [InlineData("Evidence/Project.csproj", "evidence")]
+    [InlineData("Web/ForgeTrust.AppSurface.Docs.Tests/Tests.csproj", "docs")]
+    [InlineData("Web/ForgeTrust.AppSurface.Docs.RepositoryHost/Host.csproj", "likec4")]
+    [InlineData("Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4.csproj", "likec4")]
     [InlineData("Auth/Project/realm-ready/Worker.csproj", "fixtures")]
     [InlineData("Durable/Project.csproj", "data")]
     [InlineData("Durable/Project/content/durable-worker/src/Worker.csproj", "fixtures")]
@@ -33,7 +60,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     [InlineData("Cli/Project.csproj", "cli")]
     [InlineData("examples/file-based-console/Program.cs", "samples")]
     [InlineData("examples/appsurface-likec4-package-consumer/Consumer.csproj", "tools")]
-    [InlineData("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", "fixtures")]
+    [InlineData("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", "compatibility")]
     [InlineData("tests/keycloak-identity-feasibility/Replay.csproj", "core")]
     [InlineData("tests/keycloak-identity-feasibility/acceptance-apphost/Host.csproj", "fixtures")]
     public void Shard_AssignsNewAndNestedCompilerEntriesToOneKnownWorker(string entry, string expected)

@@ -34,7 +34,7 @@ internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation inv
     public string? Phase { get; set; }
 
     /// <summary>Gets or sets the compiler owner partition for a head or base capture.</summary>
-    [CommandOption("shard", Description = "Owner group for head or base: core, auth, data, web, tools, cli, samples or fixtures.")]
+    [CommandOption("shard", Description = "Owner group for head or base: core, auth, aspire, data, web, docs, likec4, tools, cli, evidence, samples, fixtures or compatibility.")]
     public string? Shard { get; set; }
 
     /// <summary>Gets or sets the run-specific report directory. Each capture creates a new file.</summary>

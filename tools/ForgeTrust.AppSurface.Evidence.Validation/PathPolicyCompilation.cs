@@ -44,6 +44,15 @@ internal sealed record PathPolicyCompilationOptions(
 {
     /// <summary>Limits captures to one owner partition after global discovery. Null captures all owners.</summary>
     internal string? Shard { get; init; }
+
+    /// <summary>Isolates cold Tailwind runtime downloads per distributed snapshot without overriding explicit caches.</summary>
+    /// <param name="environment">Child environment for one SDK invocation.</param>
+    /// <param name="scratch">Absolute scratch directory scoped to one revision and configuration.</param>
+    internal void ConfigureDownloads(IDictionary<string, string?> environment, string scratch)
+    {
+        if (Shard is not null)
+            environment.TryAdd("TailwindDownloadCacheRoot", PathUtils.PathUnder(scratch, "tailwind"));
+    }
 }
 
 /// <summary>Loads semantic models from the SDK-evaluated compiler inputs for one isolated repository snapshot.</summary>
@@ -804,6 +813,9 @@ internal static partial class PathPolicyCompilation
     private static async Task<string> RunSdkAsync(CompilerWorkspace workspace, SdkStage stage,
         System.Diagnostics.ProcessStartInfo start, CancellationToken cancellationToken)
     {
+        // A cold runtime download can race checksum verification in the other configuration.
+        // Give each distributed build its own cache, including when scanning an older base.
+        workspace.Options.ConfigureDownloads(start.Environment, workspace.ScratchRoot);
         var logPath = PathUtils.PathUnder(workspace.LogDirectory, stage.Name + ".log");
         PackedProofProcess.Result process;
         try
@@ -846,6 +858,7 @@ internal static partial class PathPolicyCompilation
         internal PathPolicyModelBuilder Models { get; } = new(snapshotRoot, scratchRoot);
 
         internal string Configuration => options.Configuration;
+        internal PathPolicyCompilationOptions Options => options;
         internal Action<string>? ReportProgress => options.ReportProgress;
         internal Action<PathPolicyStageKind>? RecordStage => options.RecordStage;
         internal string LogDirectory { get; } = PathUtils.PathUnder(scratchRoot, "path-policy-logs");
