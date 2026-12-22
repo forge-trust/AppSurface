@@ -209,7 +209,8 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests : IClassFixture<AppS
         var baseUrl = await _lightHost.GetBaseUrlAsync();
         var docsUrl = $"{baseUrl}/docs";
         await WaitForAppSurfaceLightDocsReadyAsync(baseUrl);
-        await using var release = await AppSurfaceDocsReleaseBaselineFixture.StartAsync(ConfigureAppSurfaceLightServices);
+        await using var release = await AppSurfaceDocsReleaseBaselineFixture.StartAsync(
+            AppSurfaceDocsLightHostFixture.ConfigureAppSurfaceLightServices);
 
         foreach (var viewport in GetAppSurfaceLightBaselineViewports())
         {
@@ -856,30 +857,6 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests : IClassFixture<AppS
             new PageWaitForFunctionOptions { Timeout = 60_000 });
     }
 
-    /// <summary>Starts a host with the fixed AppSurface Light theme for class-scoped style tests.</summary>
-    internal static Task<AppSurfaceDocsInProcessHost> StartAppSurfaceLightHostAsync()
-    {
-        return AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0", ConfigureAppSurfaceLightServices);
-    }
-
-    private static void ConfigureAppSurfaceLightServices(IServiceCollection services)
-    {
-        services.PostConfigure<AppSurfaceDocsOptions>(options =>
-        {
-            options.Theme = new AppSurfaceDocsThemeOptions
-            {
-                Preset = AppSurfaceDocsThemePreset.AppSurfaceLight,
-                Colors = new AppSurfaceDocsThemeColorOptions
-                {
-                    AccentColor = "#1e3a8a",
-                    AccentStrongColor = "#1e40af",
-                    LinkColor = "#1e3a8a",
-                    VisitedLinkColor = "#5b21b6"
-                }
-            };
-        });
-    }
-
     private static async Task WaitForAppSurfaceLightDocsReadyAsync(string baseUrl)
     {
         using var client = new HttpClient();
@@ -951,7 +928,31 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests : IClassFixture<AppS
 public sealed class AppSurfaceDocsLightHostFixture : IAsyncLifetime
 {
     private readonly Lazy<Task<AppSurfaceDocsInProcessHost>> _host = new(
-        AppSurfaceDocsStyleTokenPlaywrightTests.StartAppSurfaceLightHostAsync);
+        StartAppSurfaceLightHostAsync);
+
+    /// <summary>Applies the fixed AppSurface Light theme used by the class-scoped style host and release baseline host.</summary>
+    internal static void ConfigureAppSurfaceLightServices(IServiceCollection services)
+    {
+        services.PostConfigure<AppSurfaceDocsOptions>(options =>
+        {
+            options.Theme = new AppSurfaceDocsThemeOptions
+            {
+                Preset = AppSurfaceDocsThemePreset.AppSurfaceLight,
+                Colors = new AppSurfaceDocsThemeColorOptions
+                {
+                    AccentColor = "#1e3a8a",
+                    AccentStrongColor = "#1e40af",
+                    LinkColor = "#1e3a8a",
+                    VisitedLinkColor = "#5b21b6"
+                }
+            };
+        });
+    }
+
+    private static Task<AppSurfaceDocsInProcessHost> StartAppSurfaceLightHostAsync()
+    {
+        return AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0", ConfigureAppSurfaceLightServices);
+    }
 
     /// <inheritdoc />
     public Task InitializeAsync() => Task.CompletedTask;

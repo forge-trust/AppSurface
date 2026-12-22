@@ -435,9 +435,12 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     /// <summary>Exercise the actual probe timer after process readiness, independently of the real-time watchdog.</summary>
     private static void ExpireSdkDeadline(FakeTimeProvider clock, Task pending)
     {
-        clock.Advance(TimeSpan.FromSeconds(29));
+        var timeout = EvidenceReuseExecutionResolver.SdkQueryTimeout;
+        Assert.Equal(TimeSpan.FromSeconds(30), timeout);
+        var lastSecond = TimeSpan.FromSeconds(1);
+        clock.Advance(timeout - lastSecond);
         Assert.False(pending.IsCompleted);
-        clock.Advance(TimeSpan.FromSeconds(1));
+        clock.Advance(lastSecond);
     }
 
     private static EvidenceReuseExecutionResolver Resolver(out EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner runner,

@@ -1069,23 +1069,20 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
                 Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(baseline.Capture())).Outcome);
                 Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.ComposeAsync(baseline.Compose())).Outcome);
                 Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.AcceptAsync(baseline.Accept())).Outcome);
+                baseline.ReleaseArtifactHome();
                 return baseline;
             }
             catch
             {
-                baseline.Temp.Dispose();
+                baseline.Dispose();
                 throw;
-            }
-            finally
-            {
-                baseline.RestoreHome();
             }
         }
 
         /// <inheritdoc />
         public void Dispose()
         {
-            foreach (var baseline in _baselines.Values) baseline.Temp.Dispose();
+            foreach (var baseline in _baselines.Values) baseline.Dispose();
         }
     }
 
@@ -1101,6 +1098,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
 
         internal TestDirectory Temp { get; } = TestDirectory.Create();
         private readonly string? _priorHome = Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME");
+        private bool _ownsArtifactHome = true;
         internal string Repository { get; }
         internal string Report => TestPathUtils.PathUnder(Temp.Path, "producer", "coverage.xml");
         internal string Timings => TestPathUtils.PathUnder(Temp.Path, "producer", "timings.json");
@@ -1206,11 +1204,20 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
             Assert.True(process.ExitCode == 0, await error);
             return (await output).Trim();
         }
-        internal void RestoreHome() => Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _priorHome);
+        /// <summary>
+        /// Restores the caller's home once. A read-only baseline keeps its files after setup
+        /// and must leave the current process environment alone at class teardown.
+        /// </summary>
+        internal void ReleaseArtifactHome()
+        {
+            if (!_ownsArtifactHome) return;
+            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _priorHome);
+            _ownsArtifactHome = false;
+        }
 
         public void Dispose()
         {
-            RestoreHome();
+            ReleaseArtifactHome();
             Temp.Dispose();
         }
     }

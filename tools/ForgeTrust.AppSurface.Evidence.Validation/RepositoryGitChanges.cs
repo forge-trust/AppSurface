@@ -56,12 +56,9 @@ internal sealed class RepositoryGitChanges
         var merge = baseSha == head ? head : await GitText(root, ct, "merge-base", baseSha, head);
         var paths = new List<NormalizedDiffPath>();
         if (merge != head)
-        {
-            paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z",
-                "--find-renames", "--find-copies", "--find-copies-harder", merge, head, "--")));
-        }
-        paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", "--cached", head, "--")));
-        paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", "--")));
+            paths.AddRange(await ReadNameStatusAsync(root, ct, [merge, head]));
+        paths.AddRange(await ReadNameStatusAsync(root, ct, ["--cached", head]));
+        paths.AddRange(await ReadNameStatusAsync(root, ct, []));
         var untracked = await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z");
         foreach (var path in ParsePathList(untracked)) paths.Add(new NormalizedDiffPath(path, "added"));
         var normalized = Canonicalize(paths);
@@ -544,8 +541,15 @@ internal sealed class RepositoryGitChanges
         var actual = await GitText(root, ct, [.. gitOptions, "rev-parse", "--verify", head + "^{commit}"]);
         if (!actual.Equals(head, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Event head cannot be resolved to the requested commit.");
         await GitText(root, ct, [.. gitOptions, "cat-file", "-e", @base + "^{commit}"]);
-        return ParseNameStatus(await GitBytes(root, ct, [.. gitOptions, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", @base, head, "--"]));
+        return await ReadNameStatusAsync(root, ct, [@base, head], gitOptions: gitOptions);
     }
+
+    // Use the same rename and copy detection for committed, staged and unstaged files.
+    // Global Git options precede the subcommand, while comparison arguments belong after it.
+    private static async Task<IReadOnlyList<NormalizedDiffPath>> ReadNameStatusAsync(
+        string root, CancellationToken ct, string[] comparison, params string[] gitOptions) =>
+        ParseNameStatus(await GitBytes(root, ct, [.. gitOptions, "diff", "--no-ext-diff", "--no-textconv",
+            "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", .. comparison, "--"]));
 
     private static async Task<IReadOnlyList<NormalizedDiffPath>> Inventory(string root, string head, CancellationToken ct)
     {

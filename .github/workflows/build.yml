@@ -103,15 +103,10 @@ jobs:
 
       - name: Retain config-contract test proof
         if: ${{ always() && steps.config-contract-check.outcome != 'skipped' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/retain-test-proof
         with:
           name: config-contract-evidence-${{ matrix.os }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/config-contract-evidence/evidence-plan.json
-            ${{ runner.temp }}/config-contract-evidence/evidence-manifest.json
-            ${{ runner.temp }}/config-contract-evidence/artifacts/**
-          if-no-files-found: warn
-          retention-days: 7
+          directory: ${{ runner.temp }}/config-contract-evidence
 
       - name: Test packed consumer work-directory guards
         run: python -m unittest discover -s tests/config-package-consumer -p "test_*.py"
@@ -667,15 +662,10 @@ jobs:
 
       - name: Retain keycloak-theme test proof
         if: ${{ always() && steps.keycloak-theme-check.outcome != 'skipped' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/retain-test-proof
         with:
           name: keycloak-theme-test-evidence-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/keycloak-theme-test-evidence/evidence-plan.json
-            ${{ runner.temp }}/keycloak-theme-test-evidence/evidence-manifest.json
-            ${{ runner.temp }}/keycloak-theme-test-evidence/artifacts/**
-          if-no-files-found: warn
-          retention-days: 7
+          directory: ${{ runner.temp }}/keycloak-theme-test-evidence
 
       - name: Verify packed single-file worker resolution and offline upgrade
         shell: bash
@@ -1090,15 +1080,10 @@ jobs:
 
       - name: Retain durable-transport test proof
         if: ${{ always() && steps.durable-transport-check.outcome != 'skipped' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/retain-test-proof
         with:
           name: durable-transport-evidence-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/durable-transport-evidence/evidence-plan.json
-            ${{ runner.temp }}/durable-transport-evidence/evidence-manifest.json
-            ${{ runner.temp }}/durable-transport-evidence/artifacts/**
-          if-no-files-found: warn
-          retention-days: 7
+          directory: ${{ runner.temp }}/durable-transport-evidence
 
       - name: Verify generated Markdown snippets
         run: |

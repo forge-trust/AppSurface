@@ -11,6 +11,7 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class RepositoryEvidenceWorkflowContractTests
 {
+    private const string TestProofAction = "./.github/actions/retain-test-proof";
     private const string AspireBundleInstallerCommand = "bash ./.github/scripts/setup-pinned-aspire-bundle.sh";
     private const string ExactSdkSelectorInvocation = "./.github/scripts/select-exact-coverage-sdk.ps1 "
         + "-ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE";
@@ -668,16 +669,66 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("$sourceState.headCommit", command);
     }
 
+    [Theory]
+    [InlineData("config-package-contract", "Run framework-neutral conformance package tests", "config-contract")]
+    [InlineData("keycloak-theme-evidence", "Verify theme lifecycle contracts", "keycloak-theme")]
+    public void FocusedTestJobs_UseMatchingBuildConditions(string job, string step, string suite)
+    {
+        var steps = _buildWorkflow["jobs"].AsMapping()[job].AsMapping()["steps"].AsSequence();
+        var check = FindStep(steps, step);
+        var condition = check["if"].AsScalar();
+        Assert.Equal(condition, FindStep(steps, "Build validation tool")["if"].AsScalar());
+        Assert.Contains("github.event_name == 'pull_request'", condition);
+        Assert.Contains("requires_solution_coverage != 'true'", condition);
+        if (suite == "config-contract") Assert.Contains("matrix.os == 'windows-latest'", condition);
+        Assert.Contains("validate-tests --suite " + suite, check["run"].AsScalar());
+    }
+
+    [Theory]
+    [InlineData("config-package-contract", "config-contract", "config-contract-evidence", "config-contract-evidence-${{ matrix.os }}")]
+    [InlineData("keycloak-theme-evidence", "keycloak-theme", "keycloak-theme-test-evidence", "keycloak-theme-test-evidence")]
+    [InlineData("coverage-collection", "durable-transport", "durable-transport-evidence", "durable-transport-evidence")]
+    public void FocusedTestJobs_RetainTheirOwnProofOnEachAttempt(string job, string suite, string directory, string artifact)
+    {
+        var steps = _buildWorkflow["jobs"].AsMapping()[job].AsMapping()["steps"].AsSequence();
+        var upload = FindStep(steps, "Retain " + suite + " test proof");
+        Assert.Equal("${{ always() && steps." + suite + "-check.outcome != 'skipped' }}", upload["if"].AsScalar());
+        Assert.Equal(TestProofAction, upload["uses"].AsScalar());
+        var inputs = upload["with"].AsMapping();
+        Assert.Equal("${{ runner.temp }}/" + directory, inputs["directory"].AsScalar());
+        Assert.Equal(artifact + "-${{ github.run_attempt }}", inputs["name"].AsScalar());
+    }
+
+    [Fact]
+    public void FocusedTestProofAction_UploadIncludesOnlyPlanManifestAndArtifacts()
+    {
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var action = LoadYaml(TestPathUtils.PathUnder(repository, ".github", "actions", "retain-test-proof", "action.yml"));
+        var runs = action["runs"].AsMapping();
+        Assert.Equal("composite", runs["using"].AsScalar());
+        var upload = Assert.Single(runs["steps"].AsSequence()).AsMapping();
+        Assert.Equal("${{ always() }}", upload["if"].AsScalar());
+        Assert.Equal("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", upload["uses"].AsScalar());
+        var inputs = upload["with"].AsMapping();
+        Assert.Equal("${{ inputs.name }}", inputs["name"].AsScalar());
+        Assert.Equal("warn", inputs["if-no-files-found"].AsScalar());
+        Assert.Equal("7", inputs["retention-days"].AsScalar());
+        Assert.Equal(
+            ["${{ inputs.directory }}/evidence-plan.json", "${{ inputs.directory }}/evidence-manifest.json", "${{ inputs.directory }}/artifacts/**"],
+            inputs["path"].AsScalar().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+    }
+
     [Fact]
     public void LockedValidatorBuildIsSharedAcrossWorkflowSites()
     {
         var buildJobs = _buildWorkflow["jobs"].AsMapping();
         var coverageCollectionSteps = buildJobs["coverage-collection"].AsMapping()["steps"].AsSequence();
+        var coverageBuild = FindStep(coverageCollectionSteps, "Build validation tool");
         var buildSites = new[]
         {
             FindStep(buildJobs["path-policy"].AsMapping()["steps"].AsSequence(), "Restore and build validator"),
             FindStep(buildJobs["coverage-evidence-plan"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
-            FindStep(coverageCollectionSteps, "Build validation tool"),
+            coverageBuild,
             FindStep(buildJobs["config-package-contract"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
             FindStep(buildJobs["keycloak-theme-evidence"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
             FindStep(buildJobs["build"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
@@ -690,35 +741,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             Assert.Equal("pwsh", step["shell"].AsScalar());
             Assert.Equal(BuildLockedValidatorInvocation, step["run"].AsScalar());
         });
-        static void AssertTestProofUpload(YamlSequenceNode steps, string suite)
-        {
-            var upload = FindStep(steps, "Retain " + suite + " test proof");
-            Assert.Contains("steps." + suite + "-check.outcome", upload["if"].AsScalar());
-            var paths = upload["with"].AsMapping()["path"].AsScalar();
-            Assert.Contains("/evidence-plan.json", paths);
-            Assert.Contains("/evidence-manifest.json", paths);
-            Assert.Contains("/artifacts/**", paths);
-            Assert.DoesNotContain("junit", paths);
-        }
-
-        AssertTestProofUpload(coverageCollectionSteps, "durable-transport");
-        Assert.DoesNotContain(new YamlScalarNode("if"), buildSites[2].Children.Keys);
-        foreach (var (job, step, suite) in new[]
-                 {
-                     ("config-package-contract", "Run framework-neutral conformance package tests", "config-contract"),
-                     ("keycloak-theme-evidence", "Verify theme lifecycle contracts", "keycloak-theme"),
-                 })
-        {
-            var steps = buildJobs[job].AsMapping()["steps"].AsSequence();
-            var check = FindStep(steps, step);
-            var condition = check["if"].AsScalar();
-            Assert.Equal(condition, FindStep(steps, "Build validation tool")["if"].AsScalar());
-            Assert.Contains("github.event_name == 'pull_request'", condition);
-            Assert.Contains("requires_solution_coverage != 'true'", condition);
-            if (suite == "config-contract") Assert.Contains("matrix.os == 'windows-latest'", condition);
-            Assert.Contains("validate-tests --suite " + suite, check["run"].AsScalar());
-            AssertTestProofUpload(steps, suite);
-        }
+        Assert.DoesNotContain(new YamlScalarNode("if"), coverageBuild.Children.Keys);
 
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         var script = File.ReadAllText(TestPathUtils.PathUnder(repository, ".github", "scripts", "build-locked-validator.ps1"));
@@ -1932,7 +1955,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
                     Assert.EndsWith("-" + planned, selector.AsScalar(), StringComparison.Ordinal);
                     Assert.DoesNotContain(new YamlScalarNode("run-id"), inputs.Children.Keys);
                 }
-                else if (action.StartsWith("actions/upload-artifact@", StringComparison.Ordinal))
+                else if (action == TestProofAction || action.StartsWith("actions/upload-artifact@", StringComparison.Ordinal))
                 {
                     // A rerun job publishes the same name again unless the name carries its own attempt.
                     var inputs = step["with"].AsMapping();
@@ -2083,9 +2106,12 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(expected, runners.Select(row => (row["os"].AsScalar(), row["timeout"].AsScalar())));
     }
 
-    private static YamlMappingNode LoadWorkflow(string repository, string name)
+    private static YamlMappingNode LoadWorkflow(string repository, string name) =>
+        LoadYaml(TestPathUtils.PathUnder(repository, ".github", "workflows", name));
+
+    private static YamlMappingNode LoadYaml(string path)
     {
-        using var reader = File.OpenText(Path.Join(repository, ".github", "workflows", name));
+        using var reader = File.OpenText(path);
         var yaml = new YamlStream();
         yaml.Load(reader);
         return (YamlMappingNode)yaml.Documents.Single().RootNode;

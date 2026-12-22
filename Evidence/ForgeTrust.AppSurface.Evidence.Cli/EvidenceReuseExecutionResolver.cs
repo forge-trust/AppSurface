@@ -18,6 +18,9 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer coverageProducer,
     string? sdkExecutableForTests = null, TimeProvider? sdkTimeProvider = null)
 {
+    /// <summary>Maximum elapsed time for a single SDK identity query, including draining both output pipes.</summary>
+    internal static readonly TimeSpan SdkQueryTimeout = TimeSpan.FromSeconds(30);
+
     private const string CoverageImplementationIdentity = "appsurface-coverage-evidence-adapter-v1";
     private const string ConsumerHostRequired = "reuse.consumer_host_required";
     private readonly string _sdkExecutable = sdkExecutableForTests is null ? "dotnet"
@@ -345,7 +348,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
 
     private async Task<string> ReadDotnetSdkVersionAsync(string? solutionPath, CancellationToken cancellationToken)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), sdkTimeProvider ?? TimeProvider.System);
+        using var timeout = new CancellationTokenSource(SdkQueryTimeout, sdkTimeProvider ?? TimeProvider.System);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         var workingDirectory = string.IsNullOrWhiteSpace(solutionPath)
             ? Directory.GetCurrentDirectory()

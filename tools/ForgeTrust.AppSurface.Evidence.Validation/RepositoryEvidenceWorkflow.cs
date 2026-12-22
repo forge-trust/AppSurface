@@ -409,8 +409,7 @@ internal static class RepositoryEvidenceWorkflow
         ValidationProof.Require(profile.Scope == EvidenceProfileScope.Targeted && profile.Resources.Count == 0, "native targeted profile without resources");
         foreach (var producer in profile.Producers)
         {
-            var expected = projected && producer.Id is (RepositoryTestProducer.AllId or RepositoryTestProducer.RemainingId
-                or RepositoryTestProducer.ConfigId or RepositoryTestProducer.KeycloakId or RepositoryTestProducer.TransportId)
+            var expected = projected && RepositoryTestProducer.IsProjectedTest(producer.Id)
                 ? RepositoryTestProducer.Declaration(producer.Id)
                 : EvidenceProducerCatalog.ExpectedDeclaration(producer);
             ValidationProof.Require(EvidenceDigest.CanonicalSha256(producer) == EvidenceDigest.CanonicalSha256(expected),

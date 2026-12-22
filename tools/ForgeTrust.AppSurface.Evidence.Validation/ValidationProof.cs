@@ -186,7 +186,7 @@ internal static class ValidationProof
             if (document.Root?.Name.LocalName is not ("testsuite" or "testsuites")) throw new InvalidDataException("Invalid JUnit report root.");
             var reportCases = document.Descendants().Where(node => node.Name.LocalName == "testcase").Take(maximumTestCases - cases.Count + 1).ToArray();
             if (reportCases.Length > maximumTestCases - cases.Count) throw new InvalidDataException("JUnit evidence exceeds the testcase limit.");
-            ValidateJUnitCounts(document.Root, reportCases);
+            ValidateJUnitCounts(document.Root);
             foreach (var testCase in reportCases)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -200,7 +200,8 @@ internal static class ValidationProof
     }
 
     /// <summary>Rejects an inconsistency between declared JUnit counters and case outcomes.</summary>
-    internal static void ValidateJUnitCounts(XElement root, IReadOnlyList<XElement> testCases)
+    /// <param name="root">A testsuite, or a testsuites container. Each suite owns its counters and descendant cases.</param>
+    internal static void ValidateJUnitCounts(XElement root)
     {
         IReadOnlyList<XElement> suites = root.Name.LocalName == "testsuite" ? [root] : root.Descendants().Where(node => node.Name.LocalName == "testsuite").ToArray();
         foreach (var suite in suites)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Coverage.NativeInventory;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
@@ -32,13 +33,24 @@ internal sealed class RepositoryTestProducer(string id, RepositoryCheckSettings 
     /// <summary>Project covered in full by both solution and some scoped routes.</summary>
     internal const string TransportProject = "tools/ForgeTrust.AppSurface.PackageIndex.Tests/ForgeTrust.AppSurface.PackageIndex.Tests.csproj";
 
-    private const string FilterPrefix = "FullyQualifiedName~";
-
     /// <inheritdoc />
     public string Id { get; } = id;
 
     /// <summary>One project and its exact VSTest filter, included in the plan digest and retained result.</summary>
     internal sealed record Suite(string Project, string Filter);
+
+    private static readonly Dictionary<string, Suite> StandaloneSuites = new(StringComparer.Ordinal)
+    {
+        [ConfigId] = new("Config/ForgeTrust.AppSurface.Config.Testing.Tests/ForgeTrust.AppSurface.Config.Testing.Tests.csproj", ""),
+        [KeycloakId] = new(NativeCoverageProducerInventory.KeycloakAdapterTestProject, ""),
+        [TransportId] = new(TransportProject, "FullyQualifiedName~DurableTemplateWorkflowTransportTests"),
+    };
+
+    /// <summary>Only standalone suites can run through validate-tests without a native package plan.</summary>
+    internal static bool IsStandalone(string id) => StandaloneSuites.ContainsKey(id);
+
+    /// <summary>Identifies declarations added by the validator after it validates the checked-in policy.</summary>
+    internal static bool IsProjectedTest(string id) => id is AllId or RemainingId || IsStandalone(id);
 
     /// <summary>Projects the selected test obligation into a profile.</summary>
     internal static EvidenceProfile AddTo(EvidenceProfile profile, string id)
@@ -57,36 +69,24 @@ internal sealed class RepositoryTestProducer(string id, RepositoryCheckSettings 
         new(id, "native-validation", "1.0.0+" + EvidenceDigest.CanonicalSha256(Suites(id)), [],
             [$"lifecycle/{id}@1"], [new("result", "proof", "application/json", true, 1024 * 1024)], 2400);
 
-    /// <summary>
-    /// Subtracts native coverage at the case level. An OR term containing a shorter native term
-    /// is entirely covered. Partial intersections require negating every native term in VSTest.
-    /// </summary>
+    /// <summary>Resolves the exact ordered project and filter pairs used for both planning and execution.</summary>
+    /// <param name="id">A standalone suite, all lifecycle tests, or those remaining after native coverage.</param>
+    /// <exception cref="ArgumentException">The requested selection is unknown.</exception>
     internal static Suite[] Suites(string id)
     {
-        if (id == ConfigId)
-            return [new("Config/ForgeTrust.AppSurface.Config.Testing.Tests/ForgeTrust.AppSurface.Config.Testing.Tests.csproj", "")];
-        if (id == KeycloakId)
-            return [new(ForgeTrust.AppSurface.Coverage.NativeInventory.NativeCoverageProducerInventory.KeycloakAdapterTestProject, "")];
-        if (id == TransportId)
-            return [new(TransportProject,
-                "FullyQualifiedName~DurableTemplateWorkflowTransportTests")];
+        if (StandaloneSuites.TryGetValue(id, out var standalone)) return [standalone];
         if (id is not (AllId or RemainingId)) throw new ArgumentException("Unknown lifecycle selection.", nameof(id));
+
         var projects = NativeCoverageTestInventory.ReadNativeProjects();
-        var native = NativeCoverageTestInventory.ReadFilter().Split('|');
         var result = new List<Suite>();
         foreach (var name in new[] { "Aspire", "Cli" })
         {
             var project = projects.Single(path => Path.GetFileName(path) == $"ForgeTrust.AppSurface.{name}.Tests.csproj");
-            var filter = NativeCoverageTestInventory.ReadFilter("lifecycle-" + name.ToLowerInvariant());
-            if (id == RemainingId)
-            {
-                var remaining = filter.Split('|').Where(term => !native.Any(covered =>
-                    term[FilterPrefix.Length..].Contains(covered[FilterPrefix.Length..], StringComparison.OrdinalIgnoreCase))).ToArray();
-                if (remaining.Length == 0) continue;
-                filter = "(" + string.Join('|', remaining) + ")&" +
-                    string.Join('&', native.Select(term => "FullyQualifiedName!~" + term[FilterPrefix.Length..]));
-            }
-            result.Add(new(project, filter));
+            var lane = "lifecycle-" + name.ToLowerInvariant();
+            var filter = id == RemainingId
+                ? NativeCoverageTestInventory.ReadRemainingFilter(lane)
+                : NativeCoverageTestInventory.ReadFilter(lane);
+            if (filter is not null) result.Add(new(project, filter));
         }
         ValidationProof.Require(result.Count is > 0 and <= RepositoryCheckSettings.CoverageParallelism, "lifecycle project inventory");
         return result.ToArray();

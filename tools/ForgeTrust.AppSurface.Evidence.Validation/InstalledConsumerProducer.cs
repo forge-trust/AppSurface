@@ -428,13 +428,6 @@ internal sealed class InstalledConsumerProducer : IEvidenceProducer, IAsyncDispo
     /// <summary>Checks whether a project is classified as an executable test project.</summary>
     internal static bool IsTestProjectForTests(string path) => IsTestProject(path);
 
-    /// <summary>Validates independent JUnit suite counters against testcase elements.</summary>
-    internal static void ValidateJUnitCountsForTests(XElement root, IReadOnlyList<XElement> testCases) => ValidationProof.ValidateJUnitCounts(root, testCases);
-
-    /// <summary>Reads only the declared JUnit inventory with report, aggregate and testcase bounds.</summary>
-    internal static IReadOnlyList<XElement> ReadJUnitReportsForTests(string output, int expectedProjectCount, CancellationToken cancellationToken = default) =>
-        ValidationProof.ReadJUnitReports(output, expectedProjectCount, cancellationToken);
-
     /// <summary>Checks whether a skipped testcase is explicitly permitted with a rationale.</summary>
     internal static bool IsPermittedSkipForTests(XElement testCase, IReadOnlyDictionary<string, string>? permittedPatterns) => IsPermittedSkip(testCase, permittedPatterns);
 

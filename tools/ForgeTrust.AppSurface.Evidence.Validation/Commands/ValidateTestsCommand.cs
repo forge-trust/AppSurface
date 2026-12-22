@@ -38,7 +38,7 @@ internal sealed partial class ValidateTestsCommand(EvidenceValidationInvocation 
     internal static async Task RunAsync(string suite, RepositoryCheckSettings settings,
         Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> command, CancellationToken token)
     {
-        if (suite is not (RepositoryTestProducer.ConfigId or RepositoryTestProducer.KeycloakId or RepositoryTestProducer.TransportId))
+        if (!RepositoryTestProducer.IsStandalone(suite))
             throw new ValidationUsageException("--suite must be config-contract, keycloak-theme or durable-transport.");
         var profile = RepositoryTestProducer.AddTo(new(suite, EvidenceProfileScope.Targeted, [], [], []), suite);
         var policy = new EvidencePolicy("appsurface-build-tests", "1", suite, [profile], []);

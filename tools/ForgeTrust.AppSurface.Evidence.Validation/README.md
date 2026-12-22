@@ -364,12 +364,21 @@ The build retains merge-checkout checks on pull requests and the Windows Config 
 solution coverage owns the same checks on identical push source. Scoped coverage also owns Durable
 transport whenever its selected projects include PackageIndex.Tests. If that inclusion is absent,
 the focused check runs. Separate package, consumer and image checks still run independently.
-CI retains the plan, manifest and producer receipt for seven days for each focused check it runs.
-These artifacts exclude raw test output.
+The [proof retention action](https://github.com/forge-trust/AppSurface/blob/main/.github/actions/retain-test-proof/action.yml)
+accepts the absolute output `directory` and an artifact `name` unique to the job and run attempt.
+Call it after checkout when the focused check ran, including on failure. It keeps only the plan,
+manifest and producer artifacts for seven days. Missing proof files produce a warning. Raw test
+output remains on the runner.
+
+The standalone suite map in [RepositoryTestProducer](./RepositoryTestProducer.cs) defines which checks
+`validate-tests` accepts. Lifecycle IDs require a [native plan](#lifecycle-selection). Verification
+recognizes both sets only after projection. Neither set extends the checked-in policy catalog.
 
 For both commands, EvidenceHost restores locked inputs, builds each selected project once and starts
 at most two test hosts together. Its SDK child uses `dotnet test --no-build` to run the xUnit adapter.
-A nonzero exit, missing or empty JUnit report, inconsistent counts, failure or error prevents a pass.
+[ValidationProof](./ValidationProof.cs) reads one bounded JUnit report per declared project and
+compares each suite’s counters to its descendant cases. A nonzero exit, missing or empty JUnit
+report, inconsistent counts, failure or error prevents a pass.
 Keycloak has architecture-specific facts. Other suites allow only the two named Windows-only CLI skips
 on other systems. Output includes the JUnit files and an artifact receipt with project, filter, counts,
 elapsed test milliseconds and the report digest. Each invocation requires fresh output.
@@ -747,9 +756,12 @@ concurrent collections. Its private `APPSURFACE_ARTIFACT_HOME` keeps synthetic r
 developer's [coverage history](../../guides/coverage-storage.md) and is removed at normal process exit.
 Tests overriding this variable must use an exclusive collection and restore the prior setting.
 The [PostgreSQL preflight tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.cs)
-start a fresh container for every database scenario with disposable in-memory data and
-`initdb --no-sync`. These settings apply only to fixture initialization. Crash recovery tests
-would require durable storage. The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
+keep [second-pair drift](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.SecondPairDrift.cs)
+and [long-running scenarios](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.LongRunning.cs)
+in separate nested test classes. Partial files preserve their xUnit names and access to the private
+[fixture](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.Fixture.cs).
+Each database scenario starts a fresh container with disposable in-memory data and `initdb --no-sync`.
+These settings apply only to fixture initialization. Crash recovery tests would require durable storage. The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
 uses private build outputs, package cache and feed. The [child protocol tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceChildProtocolCoverageTests.cs)
 serialize real process and pipe checks.
 

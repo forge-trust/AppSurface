@@ -11,7 +11,7 @@ public sealed class NativeJUnitReaderTests
         WithReports(root =>
         {
             File.WriteAllText(Path.Join(root, "junit-one.xml"), "<testsuite tests='3' failures='1' errors='0' skipped='1'><testcase name='good'><system-out>large output</system-out></testcase><testcase name='failed'><failure>details</failure></testcase><testcase name='skipped'><skipped /></testcase></testsuite>");
-            var cases = InstalledConsumerProducer.ReadJUnitReportsForTests(root, 1);
+            var cases = ValidationProof.ReadJUnitReports(root, 1, CancellationToken.None);
 
             Assert.Equal(3, cases.Count);
             Assert.All(cases, test => { Assert.Null(test.Parent); Assert.Null(test.Document); Assert.Empty(test.Value); });
@@ -27,7 +27,7 @@ public sealed class NativeJUnitReaderTests
     [InlineData(100001)]
     [InlineData(2)]
     public void Read_RejectsInvalidOrMissingDeclaredReportInventory(int projects) => WithReports(root =>
-        Assert.Throws<InvalidDataException>(() => InstalledConsumerProducer.ReadJUnitReportsForTests(root, projects)));
+        Assert.Throws<InvalidDataException>(() => ValidationProof.ReadJUnitReports(root, projects, CancellationToken.None)));
 
     [Theory]
     [InlineData(0L)]
@@ -35,7 +35,7 @@ public sealed class NativeJUnitReaderTests
     public void Read_RejectsEmptyOrOversizedReportsBeforeParsing(long length) => WithReports(root =>
     {
         using (var stream = File.Create(Path.Join(root, "junit-one.xml"))) stream.SetLength(length);
-        var exception = Assert.Throws<InvalidDataException>(() => InstalledConsumerProducer.ReadJUnitReportsForTests(root, 1));
+        var exception = Assert.Throws<InvalidDataException>(() => ValidationProof.ReadJUnitReports(root, 1, CancellationToken.None));
         Assert.Contains("byte limit", exception.Message, StringComparison.Ordinal);
     });
 
@@ -50,7 +50,7 @@ public sealed class NativeJUnitReaderTests
             for (var megabyte = 0; megabyte < 13; megabyte++) writer.Write(padding);
             writer.Write("</testsuite>");
         }
-        var exception = Assert.Throws<InvalidDataException>(() => InstalledConsumerProducer.ReadJUnitReportsForTests(root, 5));
+        var exception = Assert.Throws<InvalidDataException>(() => ValidationProof.ReadJUnitReports(root, 5, CancellationToken.None));
         Assert.Contains("aggregate byte limit", exception.Message, StringComparison.Ordinal);
     });
 
@@ -63,7 +63,7 @@ public sealed class NativeJUnitReaderTests
             for (var index = 0; index < 100001; index++) writer.Write("<testcase name='case' />");
             writer.Write("</testsuite>");
         }
-        var exception = Assert.Throws<InvalidDataException>(() => InstalledConsumerProducer.ReadJUnitReportsForTests(root, 1));
+        var exception = Assert.Throws<InvalidDataException>(() => ValidationProof.ReadJUnitReports(root, 1, CancellationToken.None));
         Assert.Contains("testcase limit", exception.Message, StringComparison.Ordinal);
     });
 
@@ -72,9 +72,9 @@ public sealed class NativeJUnitReaderTests
     {
         var report = Path.Join(root, "junit-one.xml");
         File.WriteAllText(report, "<coverage />");
-        Assert.Throws<InvalidDataException>(() => InstalledConsumerProducer.ReadJUnitReportsForTests(root, 1));
+        Assert.Throws<InvalidDataException>(() => ValidationProof.ReadJUnitReports(root, 1, CancellationToken.None));
         File.WriteAllText(report, "<!DOCTYPE testsuite><testsuite tests='0' failures='0' errors='0' skipped='0' />");
-        Assert.Throws<System.Xml.XmlException>(() => InstalledConsumerProducer.ReadJUnitReportsForTests(root, 1));
+        Assert.Throws<System.Xml.XmlException>(() => ValidationProof.ReadJUnitReports(root, 1, CancellationToken.None));
     });
 
     [Fact]
@@ -83,7 +83,7 @@ public sealed class NativeJUnitReaderTests
         File.WriteAllText(Path.Join(root, "junit-one.xml"), "not parsed");
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
-        Assert.ThrowsAny<OperationCanceledException>(() => InstalledConsumerProducer.ReadJUnitReportsForTests(root, 1, cancellation.Token));
+        Assert.ThrowsAny<OperationCanceledException>(() => ValidationProof.ReadJUnitReports(root, 1, cancellation.Token));
     });
 
     private static void WithReports(Action<string> assertion)

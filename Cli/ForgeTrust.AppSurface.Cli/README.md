@@ -97,6 +97,7 @@ is a nonzero result with no success output. A one-slot runtime pool must not cau
 
 Client disposal does not acknowledge PostgreSQL backend exit; the [termination protocol](https://www.postgresql.org/docs/16/protocol-flow.html#PROTOCOL-FLOW-TERMINATION)
 closes the client without waiting for backend acknowledgement. The [preflight integration tests](../ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.cs)
+and [backend-exit tests](../ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.LongRunning.cs)
 therefore observe the exact application-name session exiting after success, expected connection rejection, and caller cancellation,
 using the existing ten-second polling window within the same 30-second deadline as the preflight call. Cancellation remains configured
 for 400 ms in the writer-fence regression; its preceding writer stays locked until backend exit is observed, so releasing the

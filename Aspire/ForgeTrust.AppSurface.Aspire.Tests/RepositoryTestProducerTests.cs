@@ -55,12 +55,15 @@ public sealed class RepositoryTestProducerTests : IDisposable
         Assert.True(EvidenceManifestBuilder.Verify(plan, manifest));
     }
 
-    [Fact]
-    public async Task FocusedChecks_RejectAnArbitraryProjectBeforeStartingTheHost()
+    [Theory]
+    [InlineData("unknown.csproj")]
+    [InlineData(RepositoryTestProducer.AllId)]
+    [InlineData(RepositoryTestProducer.RemainingId)]
+    public async Task FocusedChecks_RejectNonStandaloneSelectionsBeforeStartingTheHost(string selection)
     {
         var settings = new RepositoryCheckSettings(_root, "dotnet", _root);
         await Assert.ThrowsAsync<ValidationUsageException>(() =>
-            ValidateTestsCommand.RunAsync("unknown.csproj", settings, (_, _) => throw new InvalidOperationException(), CancellationToken.None));
+            ValidateTestsCommand.RunAsync(selection, settings, (_, _) => throw new InvalidOperationException(), CancellationToken.None));
     }
 
     [Fact]
