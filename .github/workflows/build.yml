@@ -91,7 +91,7 @@ jobs:
       fail-fast: false
       matrix:
         phase: [head]
-        shard: &path-policy-shards [projects-Release, projects-Debug, consumers-Release, consumers-Debug]
+        shard: &path-policy-shards [projects-Release, projects-Debug, consumers-Release, consumers-Debug, packages]
     steps: &path-policy-worker-steps
       - *path-policy-checkout
       - &path-policy-baseline

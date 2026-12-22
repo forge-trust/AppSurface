@@ -109,8 +109,8 @@ internal static partial class PathPolicyCompilation
         var request = new PathPolicyBatchRequest(settings, dependencies, includesNested);
         var (directory, driver, targets) = await WriteBatchBuildFilesAsync(workspace, group, request, cancellationToken)
             .ConfigureAwait(false);
-        // Local comparisons run both configurations concurrently. A worker owns just one.
-        var parallelConfigurations = workspace.Options.Shard is null ? 2 : 1;
+        // Local checks and the package worker run both configurations concurrently.
+        var parallelConfigurations = workspace.Options.Shard is null or "packages" ? 2 : 1;
         var nodes = Math.Clamp(Environment.ProcessorCount / parallelConfigurations, 1, 4);
         var arguments = settings.CaptureArguments(driver);
         arguments.AddRange(["-nologo", "-v:q", $"-m:{nodes}",

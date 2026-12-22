@@ -13,10 +13,11 @@ internal static partial class PathPolicyCompilation
     {
         foreach (var key in group)
         {
-            if (workspace.FixtureOwners.Contains(key.ProjectPath))
+            if (!workspace.AnalyzerPaths.TryGetValue(key, out var paths) || paths.Length == 0)
                 continue;
             var request = new PathPolicyAnalyzerRequest(workspace.SnapshotRoot, workspace.OwnerFor(key), directory);
-            var encoded = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(request, PathPolicyVerifier.ReportOptions));
+            var inputs = new PathPolicyAnalyzerInputs(request, paths);
+            var encoded = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs, PathPolicyVerifier.ReportOptions));
             var project = PathPolicyMsBuild.EscapePath(key.ProjectPath);
             var log = PathPolicyMsBuild.EscapePath(AnalysisLog(directory, key));
             targets.Add(new XElement("PropertyGroup",
@@ -29,7 +30,7 @@ internal static partial class PathPolicyCompilation
             new XAttribute("Condition", $"'$({PathPolicyAnalyzer.RequestProperty})' != ''"),
             new XElement("CompilerVisibleProperty", new XAttribute("Include", PathPolicyAnalyzer.RequestProperty)),
             new XElement("CompilerVisibleProperty", new XAttribute("Include", "IsTestProject")),
-            new XElement("Analyzer", new XAttribute("Include", PathPolicyMsBuild.ValidatorReference))));
+            new XElement("Analyzer", new XAttribute("Include", PathPolicyMsBuild.EscapePath(typeof(PathPolicyAnalyzer).Assembly.Location)))));
     }
 
     private static string AnalysisLog(string directory, ProjectCaptureKey key) =>

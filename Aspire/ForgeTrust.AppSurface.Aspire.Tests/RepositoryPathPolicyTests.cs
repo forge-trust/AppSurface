@@ -418,6 +418,16 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         const string linkedSource = "namespace Fixture.Batch; public static class BatchLinked { public static string Read(string root) => root; }";
         const string disabledSource = "namespace Fixture.Disabled; public static class DisabledPaths { public static string Read(string root) => root; }";
         var coreProject = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + verifier]);
+        // A build can generate a source outside obj after inventory. It contributes symbols
+        // to the compiler but is not a selected repository input.
+        var batchProject = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + linkedPath])
+            .Replace("</Project>", """
+                <Target Name="GenerateBuildOnly" BeforeTargets="CoreCompile">
+                  <WriteLinesToFile File="BuildOnly.cs" Lines="internal class GeneratedForBuild { }" Overwrite="true" />
+                  <ItemGroup><Compile Include="BuildOnly.cs" /></ItemGroup>
+                </Target>
+                </Project>
+                """, StringComparison.Ordinal);
         // Only a clean source selects the web project at evaluation. A late input outside the
         // project must not acquire a base match just because distributed capture saw that source.
         var webProject = PathPolicyRepository.ClassLibraryProject().Replace("</Project>", """
@@ -436,7 +446,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 [verifier] = "// Prior verifier",
                 ["src/ExistingPaths.cs"] = PathPolicyRepository.LegacyProductionSource,
                 [cleanPath] = cleanSource,
-                ["lib/BatchFixture.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + linkedPath]),
+                ["lib/BatchFixture.csproj"] = batchProject,
                 [batchPath] = batchSource,
                 [linkedPath] = linkedSource,
                 ["disabled/DisabledFixture.csproj"] = PathPolicyRepository.ClassLibraryProject().Replace(
@@ -480,7 +490,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         });
 
         var reports = repository.CreateReportsDirectory();
-        Assert.Equal(new[] { "projects-Release", "projects-Debug", "consumers-Release", "consumers-Debug" }, PathPolicyShard.Names);
+        Assert.Equal(new[] { "projects-Release", "projects-Debug", "consumers-Release", "consumers-Debug", "packages" }, PathPolicyShard.Names);
         var plan = await repository.RunPathPolicyPhaseAsync("main", "plan", null, reports);
         AssertExitCode(plan, 0);
         Assert.Equal("distributed", await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "route")));
@@ -495,16 +505,10 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 if (phase == "head" && shard.StartsWith("projects-", StringComparison.Ordinal))
                 {
                     var configuration = shard["projects-".Length..];
-                    var accepted = Regex.Matches(worker.StandardOutput,
-                        $@"head {configuration}: compiler-hosted analyzer accepted [1-9][0-9]* sources");
-                    Assert.True(accepted.Count >= 2,
-                        $"Expected analyzer results for at least two nonempty {shard} projects.{Environment.NewLine}{worker.Output}");
-                    foreach (var owner in new[] { "src/ForgeTrust.CoreFixture.csproj", "lib/BatchFixture.csproj" })
-                    {
-                        Assert.True(Regex.IsMatch(worker.StandardOutput,
-                                $@"head {configuration}: compiler-hosted analyzer accepted [1-9][0-9]* sources for {Regex.Escape(owner + "|net10.0|" + configuration)}(?:\r?\n|$)"),
-                            $"Expected hosted analysis for {owner} in {configuration}.{Environment.NewLine}{worker.Output}");
-                    }
+                    Assert.Contains($"head {configuration}: compiler-hosted analyzer accepted 3 sources for src/ForgeTrust.CoreFixture.csproj|net10.0|{configuration}",
+                        worker.StandardOutput, StringComparison.Ordinal);
+                    Assert.Contains($"head {configuration}: compiler-hosted analyzer accepted 2 sources for lib/BatchFixture.csproj|net10.0|{configuration}",
+                        worker.StandardOutput, StringComparison.Ordinal);
                     Assert.DoesNotContain("sources for disabled/DisabledFixture.csproj|", worker.StandardOutput, StringComparison.Ordinal);
                     Assert.True(Regex.IsMatch(worker.StandardOutput,
                             $@"head {configuration}: batch admitted (?:[2-9]|[1-9][0-9]+) of [0-9]+ owners"),
@@ -589,7 +593,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             "docs", "likec4", "tools-Release", "tools-Debug", "cli-Release", "cli-Debug",
             "samples-Release", "samples-Debug", "fixtures", "compatibility",
             "projects", "consumers", "projects-debug", "Projects-Release", "consumers-Debug ",
-            "projects-Release-extra", "consumers-Unknown", "",
+            "projects-Release-extra", "consumers-Unknown", "packages-Debug", "packages-Release", "",
         ];
         foreach (var phase in new[] { "head", "base" })
         {

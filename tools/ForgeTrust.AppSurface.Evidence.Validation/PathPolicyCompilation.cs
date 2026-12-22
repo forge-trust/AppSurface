@@ -152,15 +152,6 @@ internal static partial class PathPolicyCompilation
         }
 
         var fixtures = ExplicitFixtureMappings(snapshotRoot);
-        if (options.Shard is not null)
-        {
-            // Staged programs add trees to an existing compilation, so keep their real owner models.
-            workspace.Candidates.UnionWith(requestedByFullPath.Keys);
-            workspace.Candidates.UnionWith(snapshotSources);
-            workspace.FixtureOwners.UnionWith(fixtures.Values);
-            workspace.FixtureOwners.UnionWith(graph.Projects.Values.Where(project =>
-                project.Contexts.Any(context => context.StagedSources.Length > 0)).Select(project => project.ProjectPath));
-        }
         // The declared owner supplies references for staged programs, even when a different
         // project is closer to the file. Order its capture before nested builds too.
         var stagedOwners = graph.Projects.Values.SelectMany(project => project.Contexts
@@ -168,6 +159,23 @@ internal static partial class PathPolicyCompilation
             .Select(context => new ProjectCaptureKey(project.ProjectPath, context.TargetFramework)));
         // Selection and consumer expansion need the complete graph, including linked sources in other partitions.
         projectSelections = projectSelections.Where(item => workspace.Includes(item.Key.ProjectPath)).ToArray();
+        if (options.Shard is not null)
+        {
+            // Staged programs add trees to an existing compilation, so keep their real owner models.
+            var fixtureOwners = fixtures.Values.ToHashSet(PathComparer);
+            fixtureOwners.UnionWith(graph.Projects.Values.Where(project =>
+                project.Contexts.Any(context => context.StagedSources.Length > 0)).Select(project => project.ProjectPath));
+            workspace.Candidates.UnionWith(requestedByFullPath.Keys);
+            workspace.Candidates.UnionWith(snapshotSources);
+            foreach (var selection in projectSelections.Where(item => !fixtureOwners.Contains(item.Key.ProjectPath)))
+            {
+                // Use the same selection as the final scan. A new compiler input after evaluation or
+                // a spelling different from Git requires reconstruction with the actual compiler inputs.
+                var selected = SelectCompilerSources(selection.CompilePaths, requestedByFullPath, snapshotRoot,
+                    snapshotSources, selection.IsExpanded);
+                workspace.AnalyzerPaths.Add(selection.Key, selected.Select(input => input.RelativePath).ToArray());
+            }
+        }
         var selectedScripts = scriptSelections.Keys.Where(workspace.Includes).OrderBy(path => path, PathComparer).ToArray();
         var selectedKeys = projectSelections.Select(item => item.Key).ToArray();
         var fallbackKeys = FallbackCaptureKeys(graph, fixtures, requestedByFullPath, unclaimed).Concat(stagedOwners)
@@ -179,7 +187,7 @@ internal static partial class PathPolicyCompilation
         foreach (var selection in projectSelections.OrderBy(item => workspace.OwnerFor(item.Key).ToString(), StringComparer.Ordinal))
         {
             var loaded = await workspace.GetOrLoadAsync(selection.Key, cancellationToken).ConfigureAwait(false);
-            var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, selection.IsExpanded);
+            var selected = SelectCompilerSources(loaded.CompilerSourcePaths, requestedByFullPath, snapshotRoot, snapshotSources, selection.IsExpanded);
             AddOwnedContexts(selected, loaded, result, selection.IsExpanded,
                 lateBinding: LateBinding(selection.CompilePaths, selection.Key.ProjectPath));
         }
@@ -190,7 +198,7 @@ internal static partial class PathPolicyCompilation
             var isExpanded = expandedScriptPaths.Contains(scriptPath);
             var loaded = await LoadScriptContextAsync(workspace, scriptPath, cancellationToken)
                 .ConfigureAwait(false);
-            var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
+            var selected = SelectCompilerSources(loaded.CompilerSourcePaths, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
             AddOwnedContexts(selected, loaded, result, isExpanded, lateBinding: LateBinding(scriptSelections[scriptPath], null));
         }
 
@@ -563,10 +571,10 @@ internal static partial class PathPolicyCompilation
 
     // Both SDK entry kinds use the captured compiler inputs. A requested path
     // retains its repository spelling, and expansion adds authored sources only.
-    private static IEnumerable<(string FullPath, string RelativePath)> SelectCompilerSources(CapturedProject loaded,
+    private static IEnumerable<(string FullPath, string RelativePath)> SelectCompilerSources(IEnumerable<string> compilerSourcePaths,
         IReadOnlyDictionary<string, string> requestedByFullPath, string snapshotRoot, IReadOnlySet<string> snapshotSources, bool isExpanded)
     {
-        foreach (var path in loaded.CompilerSourcePaths)
+        foreach (var path in compilerSourcePaths)
         {
             if (requestedByFullPath.TryGetValue(path, out var relativePath))
                 yield return (path, relativePath);
@@ -928,8 +936,8 @@ internal static partial class PathPolicyCompilation
         /// <summary>Shares fixture inputs across inventory, ordering restores and captures in this configuration only.</summary>
         internal PathPolicyProjectSettings ProjectSettings { get; } = options.ProjectSettings ?? new();
         private readonly Dictionary<ProjectCaptureKey, CapturedProject> _captures = [];
-        /// <summary>Projects whose staged sources need the full compilation after the build.</summary>
-        internal HashSet<string> FixtureOwners { get; } = new(PathComparer);
+        /// <summary>Repository paths selected for each eligible owner at evaluation, before target execution.</summary>
+        internal Dictionary<ProjectCaptureKey, string[]> AnalyzerPaths { get; } = [];
         /// <summary>All potentially selected compiler sources before the first build writes outputs.</summary>
         internal HashSet<string> Candidates { get; } = new(PathComparer);
         internal string SnapshotRoot { get; } = snapshotRoot;

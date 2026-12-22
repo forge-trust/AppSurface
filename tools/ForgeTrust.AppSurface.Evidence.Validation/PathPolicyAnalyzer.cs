@@ -43,8 +43,10 @@ public sealed class PathPolicyAnalyzer : DiagnosticAnalyzer
         if (!properties.TryGetValue("build_property." + RequestProperty, out var encoded) || string.IsNullOrEmpty(encoded))
             return;
 
-        var request = JsonSerializer.Deserialize<PathPolicyAnalyzerRequest>(Convert.FromBase64String(encoded),
+        var inputs = JsonSerializer.Deserialize<PathPolicyAnalyzerInputs>(Convert.FromBase64String(encoded),
             PathPolicyVerifier.ReportOptions) ?? throw new InvalidOperationException("Missing path analysis request.");
+        var request = inputs.Request;
+        var selected = inputs.Paths.ToHashSet(StringComparer.Ordinal);
         var isTest = properties.TryGetValue("build_property.IsTestProject", out var test) && CompilerCapture.ParseTestFlag(test);
         var sources = new ConcurrentDictionary<string, List<PathPolicyVerifier.Occurrence>>(StringComparer.Ordinal);
         context.RegisterSemanticModelAction(model =>
@@ -54,7 +56,7 @@ public sealed class PathPolicyAnalyzer : DiagnosticAnalyzer
                 return;
 
             var relative = RelativePath(request.Root, path);
-            if (!PathPolicyCompilation.IsAuthoredSource(relative))
+            if (!selected.Contains(relative))
                 return;
 
             var input = new PathPolicySourceContext(relative, request.Owner, isTest, model.SemanticModel);
@@ -73,6 +75,9 @@ public sealed class PathPolicyAnalyzer : DiagnosticAnalyzer
 
 /// <summary>Unique compilation identity passed through the SDK-generated editorconfig for one explicit owner.</summary>
 internal sealed record PathPolicyAnalyzerRequest(string Root, PathPolicyOwner Owner, string Attempt);
+
+/// <summary>Restricts callbacks to evaluated candidates, retaining the Git spelling used in exception keys.</summary>
+internal sealed record PathPolicyAnalyzerInputs(PathPolicyAnalyzerRequest Request, string[] Paths);
 
 /// <summary>Compiler result keyed by repository-relative path. An empty findings list proves the file was scanned.</summary>
 internal sealed record PathPolicyAnalyzerReport(PathPolicyAnalyzerRequest Request, bool IsTest,

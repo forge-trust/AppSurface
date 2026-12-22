@@ -54,38 +54,44 @@ internal abstract record PathPolicyDistribution(string Reports)
     internal string FileFor(string phase, PathPolicyShard worker) => PathUtils.PathUnder(Reports, $"{phase}-{worker.Name}.json");
 }
 
-/// <summary>A compiler owner group assigned to one runner for one configuration.</summary>
+/// <summary>A compiler owner group assigned to one runner for one or both configurations.</summary>
 /// <param name="Group">Owner group returned by <see cref="ForOwner"/>.</param>
-/// <param name="Configuration">Single configuration to capture.</param>
-internal sealed record PathPolicyShard(string Group, string Configuration)
+/// <param name="Configuration">Single configuration to capture, or null for both in parallel.</param>
+internal sealed record PathPolicyShard(string Group, string? Configuration)
 {
-    /// <summary>Two project groups in each isolated configuration, with the same assignments on both revisions.</summary>
+    /// <summary>Split the large graphs by configuration and run both package builds on a separate worker per revision.</summary>
     internal static IReadOnlyList<PathPolicyShard> All { get; } =
-        [.. Split("projects"), .. Split("consumers")];
+        [.. Split("projects"), .. Split("consumers"), new("packages", null)];
 
     /// <summary>Exact command-line identifiers in matrix order.</summary>
     internal static IEnumerable<string> Names => All.Select(worker => worker.Name);
 
     /// <summary>Worker identifier used on the command line and in report filenames.</summary>
-    internal string Name => $"{Group}-{Configuration}";
+    internal string Name => Configuration is null ? Group : $"{Group}-{Configuration}";
 
     /// <summary>Configurations required in the report, in capture order.</summary>
-    internal IReadOnlyList<string> Configurations => [Configuration];
+    internal IReadOnlyList<string> Configurations => Configuration is null ? PathPolicyVerifier.Configurations : [Configuration];
 
     private static IEnumerable<PathPolicyShard> Split(string group) =>
         PathPolicyVerifier.Configurations.Select(configuration => new PathPolicyShard(group, configuration));
 
-    /// <summary>Schedules web builds, examples and isolated consumer fixtures alongside the main project graph.</summary>
-    /// <remarks>Only scheduling depends on the directory. Unrecognized entries always join the main group.
-    /// Both groups evaluate the complete graph before selecting owners.</remarks>
-    internal static string ForOwner(string entry) =>
-        entry.StartsWith("Web/", StringComparison.Ordinal)
-        || entry.StartsWith("examples/", StringComparison.Ordinal)
-        || entry.StartsWith("tests/config-key-compatibility/", StringComparison.Ordinal)
-        || entry.Contains("/content/durable-worker/", StringComparison.Ordinal)
-        || entry.Contains("/ForgeTrust.AppSurface.Evidence.Validation/fixtures/", StringComparison.Ordinal)
-        || entry.Contains("/realm-ready/", StringComparison.Ordinal)
-        || entry.Contains("/native/procedures/", StringComparison.Ordinal)
-        || entry.StartsWith("tests/keycloak-identity-feasibility/", StringComparison.Ordinal) && entry.Count(c => c == '/') > 2
-            ? "consumers" : "projects";
+    /// <summary>Assigns package fixtures, web and example consumers, and ordinary projects to distinct builds.</summary>
+    /// <remarks>Keep the source-built package feeds off the main graphs and separate nested tools from
+    /// enclosing project globs. All groups evaluate the complete inventory. Unknown roots join projects.</remarks>
+    internal static string ForOwner(string entry)
+    {
+        if (PathPolicyFixtureFeed.GetPackageFamily(entry) is not null
+            || entry.StartsWith("Web/ForgeTrust.AppSurface.Web.Tailwind/runtimes/", StringComparison.Ordinal)
+            || entry.StartsWith("Web/ForgeTrust.AppSurface.Docs.LikeC4/Tasks/", StringComparison.Ordinal))
+            return "packages";
+
+        return entry.StartsWith("Web/", StringComparison.Ordinal)
+            || entry.StartsWith("examples/", StringComparison.Ordinal)
+            || entry.Contains("/content/durable-worker/", StringComparison.Ordinal)
+            || entry.Contains("/ForgeTrust.AppSurface.Evidence.Validation/fixtures/", StringComparison.Ordinal)
+            || entry.Contains("/realm-ready/", StringComparison.Ordinal)
+            || entry.Contains("/native/procedures/", StringComparison.Ordinal)
+            || entry.StartsWith("tests/keycloak-identity-feasibility/", StringComparison.Ordinal) && entry.Count(c => c == '/') > 2
+                ? "consumers" : "projects";
+    }
 }
