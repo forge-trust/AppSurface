@@ -732,6 +732,32 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public async Task LoadAsync_SeparatesCompilerJsonFromBuildNoticesOnStandardOutput()
+    {
+        using var scratch = new ScratchDirectory();
+        WriteFile(scratch.Snapshot, "App/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <UsingTask TaskName="WriteNotice" TaskFactory="RoslynCodeTaskFactory"
+                         AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+                <Task>
+                  <Code Type="Fragment" Language="cs">System.Console.WriteLine("/build: prerequisite notice");</Code>
+                </Task>
+              </UsingTask>
+              <Target Name="Notice" BeforeTargets="CoreCompile"><WriteNotice /></Target>
+            </Project>
+            """);
+        WriteFile(scratch.Snapshot, "App/A.cs", "public class A { }");
+
+        var contexts = await scratch.LoadAsync(["App/A.cs"]);
+
+        Assert.Equal("A", GetDeclaredTypeName(Assert.Single(contexts)));
+        Assert.Equal(1, scratch.Stages.Individual);
+        var logs = TestPathUtils.PathUnder(scratch.CompilerScratch, "path-policy-logs");
+        Assert.Contains(Directory.EnumerateFiles(logs), path => File.ReadAllText(path).Contains("/build: prerequisite notice", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task LoadAsync_RejectsBuildTargetsThatDoNotProduceCSharpCompilerArguments()
     {
         using var scratch = new ScratchDirectory();

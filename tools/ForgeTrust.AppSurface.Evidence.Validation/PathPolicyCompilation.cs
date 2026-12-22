@@ -419,8 +419,7 @@ internal static partial class PathPolicyCompilation
 
         async Task<CompilerCapture> BuildAsync(SdkStage attempt)
         {
-            var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-            var json = await RunSdkAsync(workspace, attempt, start, cancellationToken).ConfigureAwait(false);
+            var json = await RunSdkQueryAsync(workspace, attempt, arguments, cancellationToken).ConfigureAwait(false);
             return ParseCompilerCapture(json);
         }
     }
@@ -436,8 +435,7 @@ internal static partial class PathPolicyCompilation
         var arguments = settings.EvaluationArguments(scriptPath);
         arguments.AddRange(["--artifacts-path", artifacts, "-getItem:Compile,ProjectReference", "-getProperty:TargetFramework"]);
 
-        var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-        var json = await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
+        var json = await RunSdkQueryAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
         return ReadEvaluationContext(document.RootElement);
     }
@@ -829,6 +827,34 @@ internal static partial class PathPolicyCompilation
         /// <summary>Reports the most specific available owner before the command truncates a long diagnostic.</summary>
         internal InvalidOperationException Failure(int exitCode, string detail) =>
             new($"{Operation} failed for '{ResolveOwner?.Invoke(detail) ?? Subject}' with exit code {exitCode}. {detail}");
+    }
+
+    /// <summary>Reads an individual build or script query independently of its console diagnostics.</summary>
+    /// <remarks>Each attempt needs a fresh file, including forced recompilation. Unlike direct MSBuild,
+    /// dotnet build strips quotes before splitting the result switch on commas and semicolons.
+    /// Never let it truncate a path and overwrite an unrelated file.</remarks>
+    private static Task<string> RunSdkQueryAsync(CompilerWorkspace workspace, SdkStage stage, List<string> arguments,
+        CancellationToken cancellationToken)
+    {
+        return HasSeparator(workspace.ScratchRoot)
+            ? PathPolicyScratch.RunAsync("appsurface-query-", directory => QueryAsync(directory.FullName))
+            : QueryAsync(workspace.ScratchRoot);
+
+        static bool HasSeparator(string path) => path.AsSpan().ContainsAny(',', ';', '"');
+
+        async Task<string> QueryAsync(string root)
+        {
+            var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
+            // A system temporary path can also contain separators. In that case keep strict stdout
+            // parsing instead of passing an ambiguous output switch or accepting a partial response.
+            if (HasSeparator(root))
+                return await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
+
+            var output = PathUtils.PathUnder(root, Guid.NewGuid().ToString("N") + ".json");
+            start.ArgumentList.Add("-getResultOutputFile:" + output);
+            await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
+            return await File.ReadAllTextAsync(output, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private static async Task<string> RunSdkAsync(CompilerWorkspace workspace, SdkStage stage,
