@@ -500,7 +500,7 @@ jobs:
             $arguments += @('--test-project', $project)
           }
           # Build the selected projects before two test hosts can touch shared outputs.
-          $arguments += @('--configuration', 'Release', '--no-restore', '--build', '--parallelism', '2',
+          $arguments += @('--configuration', 'Release', '--no-restore', '--build', '--parallelism', '2', '--test-host-parallelism', '2',
             '--output', $env:COVERAGE_NATIVE_COLLECTION_ROOT, '--test-results', 'junit', '--artifact-retention', 'full',
             '--logger', 'console;verbosity=detailed', '--test-argument', '/p:TailwindEnabled=false',
             '--test-argument', '--filter', '--test-argument', $filter,

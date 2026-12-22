@@ -601,7 +601,7 @@ use `local` to collect and verify a dirty working tree.
 The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
 uses a single Ubuntu runner for solution collection once planning, CLI packaging and Observation
 qualification succeed. Windows and macOS start their native coverage as soon as the candidate is ready.
-Each native collector uses [`coverage run --build --parallelism 2`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run).
+Each native collector uses [`coverage run --build --parallelism 2 --test-host-parallelism 2`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run).
 Building the selected projects before starting their test hosts prevents concurrent builds from writing
 shared outputs. The native step disables Tailwind during both build and test and keeps the same test filter.
 The [native inventory](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-coverage-test-projects.txt)
@@ -737,8 +737,10 @@ for external callers.
 The validator builds once, then runs exclusive suites in solution order. It uses two slots on the
 same runner for the remaining projects, starting Aspire and CLI first and Docs as soon as a slot
 opens. These priorities apply only to discovered projects, including runs without timing history.
-Each test host uses `--no-build` with its own results directory. The two-project limit is separate
-from the number of xUnit collections inside each process.
+Each test host uses `--no-build` with its own results directory. Both solution and native runs use
+`--parallelism 2 --test-host-parallelism 2`. Regular projects share the two slots. A sole or exclusive
+project uses the second option to limit its own [test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run).
+The number of xUnit collections inside a process is independent of those limits.
 
 The [Aspire collection orderer](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AspireTestCollectionOrderer.cs)
 queues the independent path-policy collections and candidate packaging first. The

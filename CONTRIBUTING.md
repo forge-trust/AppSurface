@@ -170,7 +170,8 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 
 For full coverage the [evidence validator](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
 builds the solution once and runs exclusive projects first. It then starts Aspire and CLI together
-on the same runner, with at most two test projects active at a time. Project durations overlap.
+on the same runner. The runner has two slots for test hosts, including hosts of exclusive projects.
+Project durations can overlap.
 Use the total in `coverage/timings.json` for elapsed collection time.
 The [lifecycle selection](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#lifecycle-selection)
 assigns overlapping tests to the coverage jobs. Use the [focused build checks](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#focused-build-checks)

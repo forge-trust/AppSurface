@@ -324,7 +324,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             ]
             : ["coverage", "run", "--solution", RepositorySolution.PathIn(root),
                 "--output", coverage, "--configuration", "Release"];
-        runArgs.AddRange(["--parallelism", RepositoryCheckSettings.CoverageParallelism.ToString(CultureInfo.InvariantCulture)]);
+        // An exclusive or sole project uses its own host budget instead of the shared project budget.
+        var slots = RepositoryCheckSettings.CoverageParallelism.ToString(CultureInfo.InvariantCulture);
+        runArgs.AddRange(["--parallelism", slots, "--test-host-parallelism", slots]);
         runArgs.AddRange(["--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);

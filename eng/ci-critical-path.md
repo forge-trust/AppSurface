@@ -19,7 +19,7 @@ GitHub returned `Branch not protected` for `main` on 2026-06-02, so there is no 
 ### Coverage time limits and failed-job reruns
 
 The [collection schedule](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
-allows two independent test projects per runner. Linux builds the full solution once, runs exclusive
+allows two concurrent test hosts per runner, including for an exclusive project. Linux builds the full solution once, runs exclusive
 projects, then starts Aspire and CLI together. Windows and macOS each build their native projects
 before running the filtered tests in pairs. Measure from workflow creation through the final gate
 to include prerequisites and the wait for the slowest required platform.

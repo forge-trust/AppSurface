@@ -998,7 +998,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("foreach ($project in $projects)", command);
         Assert.Contains("$arguments += @('--test-project', $project)", command);
         Assert.Equal("false", collector["env"].AsMapping()["TailwindEnabled"].AsScalar());
-        Assert.Contains("'--no-restore', '--build', '--parallelism', '2'", command);
+        Assert.Contains("'--no-restore', '--build', '--parallelism', '2', '--test-host-parallelism', '2'", command);
         Assert.Matches(
             "(?s)'--configuration', 'Release', '--no-restore'.*'--test-argument', '/p:TailwindEnabled=false'.*'--test-argument', '--filter', '--test-argument', \\$filter",
             command);
