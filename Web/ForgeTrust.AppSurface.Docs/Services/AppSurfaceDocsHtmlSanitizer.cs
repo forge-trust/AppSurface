@@ -54,7 +54,8 @@ internal sealed class AppSurfaceDocsHtmlSanitizer : IAppSurfaceDocsHtmlSanitizer
                      "data-appsurfacedocs-rich-tabs-baseline",
                      "data-appsurfacedocs-rich-tab-panel",
                      "data-appsurfacedocs-rich-tab-label",
-                     "data-appsurfacedocs-rich-tabs-token"
+                     "data-appsurfacedocs-rich-tabs-token",
+                     AppSurfaceDocsMarkdownFenceProtocol.PlaceholderAttribute
                  })
         {
             sanitizer.AllowedAttributes.Add(attribute);

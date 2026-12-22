@@ -20,10 +20,56 @@ Use `ResolveExisting()` when the subprocess needs a host that exists on disk. It
 three sources in order, skips missing candidates, and returns a fully qualified path. Relative
 host hints, roots, and `PATH` entries resolve against the current directory. The host name under
 `DOTNET_ROOT` and `PATH` is `dotnet.exe` on Windows and `dotnet` on other platforms.
+Use `ResolveExisting()` for ordinary [coverage lease probe](../ForgeTrust.AppSurface.CoverageLeaseProbe/ProbeProcess.cs)
+launches, including self-relaunches. Preserve an explicitly selected host or renamed apphost in tests
+that exercise its identity. Pass the managed probe DLL to the host even when a native executable
+started the parent.
 
 The tests exercise both internal explicit-input overloads with temporary files and supplied
 environment values. Keep these helpers limited to test subprocess host selection. Production
 command validation follows its own rules. [Resolver tests](../ForgeTrust.AppSurface.Testing.Tests/TestDotnetHostTests.cs)
+
+## Run the coverage lease probe
+
+For tests that run the [probe](../ForgeTrust.AppSurface.CoverageLeaseProbe/Program.cs) with `dotnet`,
+use [`CoverageLeaseProbeStager.ResolveAssemblyPath()`](CoverageLeaseProbeStager.cs). It uses the test
+output's configuration and defaults to `net10.0`. Pass a target framework explicitly when the test
+must match its own framework. The resolver only computes the path. Build the probe through a project
+reference and check that the DLL exists before launch when the test needs a specific diagnostic.
+
+Use [`Stage()`](CoverageLeaseProbeStager.cs) when the fixture needs a renamed executable. It copies
+the build output into the fixture directory. Windows always appends `.exe`, so pass the name without
+that suffix. Unix keeps the supplied name, which lets the settlement test exercise a Windows-style
+name on Unix. Wait for the process to exit before calling `DeleteAfterExit()` on the staged executable.
+
+For [SDK and Git identity tests](../ForgeTrust.AppSurface.CoverageLeaseProbe/ProbeImpersonation.cs),
+stage the probe as `dotnet` or `git`. Use the matching root and mode variables from
+[`IdentityProbeProtocol`](IdentityProbeProtocol.cs) to select a scenario. The renamed probe requires
+a nonempty root. Use `TestPathUtils.PathUnder` with that root and the protocol's file names to read
+process IDs or create the stop marker. Keep the directory until the probe and its children have exited.
+
+## Exchange receipt settlement records
+
+The [receipt settlement protocol](ReceiptSettlementProtocol.cs) defines the test-only JSON records and
+file names used by the [probe](../ForgeTrust.AppSurface.CoverageLeaseProbe/SettlementProbe.cs) and its
+[settlement tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReceiptSettlementProcessTests.cs).
+Use its constants with `TestPathUtils.PathUnder` when locating records beneath the fixture's record root.
+The [owned-child tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceOwnedChildFailureCoverageTests.cs)
+also use the heartbeat and root markers.
+
+The [holder](../ForgeTrust.AppSurface.CoverageLeaseProbe/SettlementProbe.cs) starts the client with a
+private input pipe. It publishes the execution ID, nonce and client PID together before sending the
+execution ID through that pipe. If the holder exits first, the client sees EOF and exits with code 5
+without starting a heartbeat. During cleanup, use the PID in the holder's record to join the client.
+Its independent launch record is required for successful admission and may be absent after a failure.
+
+The probe publishes complete JSON records by moving a temporary sibling into place. Heartbeats are
+appended as newline-delimited JSON, so readers should ignore an unfinished final line. A stop request
+contains the execution ID and nonce separated by `|`. The child continues until both match, including
+when the controller has only partially written the marker. Tests should independently assert identities,
+process exits, and receipt state after reading the shared record types.
+Use `ReceiptSettlementProtocol.FormatStopMarker(executionId, nonce)` to write or compare the exact
+marker. The formatter preserves whitespace and the reader uses ordinal comparison.
 
 ## Carry the SDK selection into fixtures
 
@@ -104,3 +150,40 @@ Preserve the root and every child segment when replacing a flagged expression. P
 Use direct `Path` operations for primitives such as temp-root lookup and filename extraction, or when a test specifically needs platform path semantics. A helper implementation may use the primitive it wraps. For authored relative links that must resolve `..` segments before a separate containment assertion, document that requirement and use a reviewed occurrence-specific exception. The [allowlist](./path-policy-allowlist.yml) requires an exact unique occurrence, category, and reason. Its current entries cover the [PathUnder implementation](./TestPathUtils.cs), which joins a validated relative value before checking containment, and the [RazorWire README link test](../../Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs), which resolves authored links using platform semantics before asserting containment. An unchanged occurrence may survive line movement. An edited expression, duplicate, copied call, or new filesystem use needs a fresh review and cannot inherit another occurrence’s exception.
 
 Repository scans ignore generated build output, Git metadata, gstack artifacts, and local dependency cache copies such as `.pnpm-store` so restored tooling snapshots do not create unrelated policy failures.
+
+## Keep test hosts and traits in step
+
+Projects that opt in to [test sharding](../../guides/test-sharding.md) list host names in a `TestHosts`
+property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContract.FindProblems(declaredHosts, TestHostContract.ReadTestHosts(assembly))`
+compares the two and returns one message per problem: a listed name no test uses, a trait value that is not
+listed, a trait value that matches a listed name except for case (the test still runs in that host, but both
+should use the same case), a duplicate or reserved (`default`) listed name, and a test that carries two host names
+and would run in two hosts. It also reports a listed name `appsurface coverage run` would refuse: one that does not start with a
+letter or digit, is not 1 to 64 letters, digits, dots, underscores or hyphens, or repeats another name or `default`
+in a different case.
+
+`TestHostContract.FindCollectionProblems(assembly, processLocalCollections)` is a second check for xUnit test
+collections. A collection stops its tests from running at the same time, but hosts are separate processes that run
+at once. Splitting a collection across hosts is safe only when it guards state inside one process, such as static
+fields, environment variables or the current directory. The check reports every split collection the project has
+not named as process-local, and every named collection that is no longer split. Untagged classes count as the
+`default` host.
+
+```csharp
+Assert.Empty(TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, ["CoverageGate process state"]));
+```
+
+Do not name a collection that guards files, ports or other machine-wide resources. Keep all of its classes in one
+host instead.
+
+The checks read xUnit attributes by type name, so this helper project still has no package references. They do
+not decide how tests should be grouped; the guide covers when a host is worth adding.
+
+Each sharded project runs both checks from one test with `TestHostContract.FindAllProblems`, which also reports a
+project that declares no host. Use it instead of calling the two checks separately, so a check added later reaches
+every project.
+
+```csharp
+Assert.Empty(TestHostContract.FindAllProblems(typeof(TestHostContractTests).Assembly, projectFile, ["CoverageGate process state"]));
+```
+[Contract implementation](TestHostContract.cs)

@@ -12,6 +12,7 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-native")]
 public sealed class CoverageFanInApplicabilityTests
 {
     [Fact]

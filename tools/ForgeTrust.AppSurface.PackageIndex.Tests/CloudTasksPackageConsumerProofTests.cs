@@ -1130,7 +1130,7 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
                     target[cloudTasksKey] = new { type = "package", dependencies = directPackageDependencies };
                     libraries[cloudTasksKey] = new { type = "package", sha512 = Convert.ToBase64String(SHA512.HashData(File.ReadAllBytes(candidatePackages["ForgeTrust.AppSurface.Durable.GoogleCloudTasks"]))) };
                 }
-                var consumerDiKey = "Microsoft.Extensions.DependencyInjection/10.0.14";
+                var consumerDiKey = "Microsoft.Extensions.DependencyInjection/10.0.16";
                 target[consumerDiKey] = new { type = "package", dependencies = new Dictionary<string, string>() };
                 libraries[consumerDiKey] = new { type = "package", sha512 = "consumer-di-hash" };
                 if (invalidCloudTasksGraph == "extra")
@@ -1142,7 +1142,7 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests
                 var directDependencies = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["ForgeTrust.AppSurface.Durable.GoogleCloudTasks"] = new { version = $"[{candidateVersion}, )" },
-                    ["Microsoft.Extensions.DependencyInjection"] = new { version = "[10.0.14, )" },
+                    ["Microsoft.Extensions.DependencyInjection"] = new { version = "[10.0.16, )" },
                 };
                 return new
                 {

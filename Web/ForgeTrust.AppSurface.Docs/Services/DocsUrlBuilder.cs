@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Docs.Models;
+using ForgeTrust.AppSurface.ReleaseContracts;
 
 namespace ForgeTrust.AppSurface.Docs.Services;
 
@@ -311,6 +312,30 @@ public sealed class DocsUrlBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(assetName);
         return JoinPath(_currentDocsRootPath, assetName);
+    }
+
+    /// <summary>
+    /// Builds the authorized module route for one registered Markdown fence provider asset.
+    /// </summary>
+    /// <param name="providerId">The provider's stable route-safe identifier.</param>
+    /// <param name="assetId">The provider's stable route-safe module identifier.</param>
+    /// <returns>The live Docs route path ending in <c>.js</c>.</returns>
+    /// <exception cref="ArgumentException">An identifier is empty or contains characters outside ASCII letters, digits, hyphens, and underscores.</exception>
+    public string BuildMarkdownFenceAssetUrl(string providerId, string assetId)
+    {
+        if (!DocFenceModule.IsProviderId(providerId))
+        {
+            throw new ArgumentException("Markdown fence provider IDs must be 1-64 route-safe ASCII characters.", nameof(providerId));
+        }
+
+        if (!DocFenceModule.IsAssetId(assetId))
+        {
+            throw new ArgumentException("Markdown fence asset IDs must be 1-128 route-safe ASCII characters.", nameof(assetId));
+        }
+
+        return JoinPath(
+            _currentDocsRootPath,
+            DocFenceModule.RelativePath(providerId, assetId));
     }
 
     /// <summary>

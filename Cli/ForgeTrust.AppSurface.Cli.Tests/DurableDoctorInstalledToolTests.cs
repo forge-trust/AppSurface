@@ -19,6 +19,7 @@ public sealed class InstalledCliToolCollection
 
 /// <summary>Proves the exact candidate CLI tool package against the real PostgreSQL doctor fixture.</summary>
 [Collection(InstalledCliToolCollection.Name)]
+[Trait("TestHost", "evidence-reuse")]
 public sealed class DurableDoctorInstalledToolTests
 {
     private const string CliPackageId = "ForgeTrust.AppSurface.Cli";

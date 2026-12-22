@@ -1,9 +1,15 @@
 extern alias TailwindTasks;
 
 using System.Diagnostics;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Xml.Linq;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Web.Tailwind.Internal;
 using TailwindBuildTask = TailwindTasks::ForgeTrust.AppSurface.Web.Tailwind.Tasks.RunTailwindBuildTask;
 
@@ -50,6 +56,116 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         Assert.Contains("TailwindReleaseManifestPath=\"$(_TailwindReleaseManifest)\"", targets, StringComparison.Ordinal);
         Assert.Contains("$(_TailwindVersionFile);$(_TailwindReleaseManifest)", targets, StringComparison.Ordinal);
         Assert.DoesNotContain("TailwindRuntimeBinaryResolutionEnabled", targets, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SourceTargets_AndPackage_UseEvaluatedTaskOutputs()
+    {
+        SkipWhenWindows();
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var tailwindProject = GetTailwindProjectPath();
+        var sourceProject = TestPathUtils.PathUnder(_tempRoot, "TailwindConsumer.csproj");
+        var input = TestPathUtils.PathUnder(_tempRoot, "wwwroot", "css", "app.css");
+        var marker = TestPathUtils.PathUnder(_tempRoot, "tailwind-invoked.txt");
+        var cli = await CreateExecutableStubAsync(_tempRoot, marker, exitCode: 0);
+        Directory.CreateDirectory(Path.GetDirectoryName(input)!);
+        await File.WriteAllTextAsync(input, "@import \"tailwindcss\";");
+        new XDocument(new XElement("Project",
+            new XAttribute("Sdk", "Microsoft.NET.Sdk"),
+            new XElement("PropertyGroup",
+                new XElement("TargetFramework", "net10.0"),
+                new XElement("TailwindCliPath", cli)),
+            new XElement("Import", new XAttribute("Project", GetTailwindTargetsPath()))))
+            .Save(sourceProject);
+
+        var artifactsPath = TestPathUtils.PathUnder(_tempRoot, "isolated-artifacts");
+        var layout = $"-property:ArtifactsPath={artifactsPath}";
+        const string pivot = "-property:ArtifactsPivots=tailwind-source-proof";
+        await RunSourceTaskCommandAsync(repository, ["restore", tailwindProject, "--locked-mode", layout, pivot]);
+
+        var taskOutputDirectory = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Web.Tailwind.Tasks",
+            "tailwind-source-proof");
+        Directory.CreateDirectory(taskOutputDirectory);
+        var unrelatedAssembly = TestPathUtils.PathUnder(taskOutputDirectory, "Unrelated.dll");
+        await File.WriteAllTextAsync(unrelatedAssembly, "stale output");
+
+        await RunSourceTaskCommandAsync(repository, [
+            "msbuild", sourceProject, "-nologo", "-nodeReuse:false", "-target:RunTailwindBuild",
+            "-property:Configuration=Release", layout, pivot]);
+
+        Assert.True(File.Exists(marker), "The source-built MSBuild task did not run the supplied Tailwind CLI.");
+        var taskOutput = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Web.Tailwind.Tasks",
+            "tailwind-source-proof", "ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll");
+        Assert.True(File.Exists(taskOutput), $"The source task did not build to {taskOutput}.");
+        Assert.True(File.Exists(unrelatedAssembly), "The unrelated DLL must remain in the source output to exercise staging.");
+
+        var stageRoot = TestPathUtils.PathUnder(artifactsPath, "obj", "TailwindConsumer",
+            "appsurface-tailwind-tasks", "TailwindConsumer", "Release", "net10.0");
+        Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "CliWrap.dll")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "ForgeTrust.AppSurface.Web.Tailwind.Tasks.deps.json")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(stageRoot, "Unrelated.dll")));
+
+        // The task runs on the build host. Only its staging path should follow the consumer RID.
+        await RunSourceTaskCommandAsync(repository, [
+            "msbuild", sourceProject, "-nologo", "-nodeReuse:false", "-target:BuildTailwindSourceTaskAssembly",
+            "-property:Configuration=Release", "-property:RuntimeIdentifier=linux-x64", layout, pivot]);
+        Assert.True(File.Exists(TestPathUtils.PathUnder(stageRoot, "linux-x64", "ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll")));
+
+        var packageDirectory = TestPathUtils.PathUnder(_tempRoot, "packages");
+        await RunSourceTaskCommandAsync(repository, [
+            "pack", tailwindProject, "--no-restore", "-c", "Release", "--output", packageDirectory, layout, pivot]);
+        AssertPackageTaskFiles(packageDirectory, stageRoot);
+
+        var noBuildPackageDirectory = TestPathUtils.PathUnder(_tempRoot, "no-build-packages");
+        await RunSourceTaskCommandAsync(repository, [
+            "pack", tailwindProject, "--no-build", "-c", "Release", "--output", noBuildPackageDirectory, layout, pivot]);
+        AssertPackageTaskFiles(noBuildPackageDirectory, stageRoot);
+        Assert.True(File.Exists(unrelatedAssembly), "Packing must leave the unrelated output in place to verify its exclusion.");
+
+        File.Delete(marker);
+        await RunSourceTaskCommandAsync(repository, [
+            "msbuild", sourceProject, "-nologo", "-nodeReuse:false", "-target:RunTailwindBuild",
+            "-property:Configuration=Release", "-property:NoBuild=true", layout, pivot]);
+
+        Assert.False(File.Exists(marker), "No-build packaging must reuse Tailwind output without running the task.");
+    }
+
+    private static void AssertPackageTaskFiles(string packageDirectory, string stageRoot)
+    {
+        var package = Assert.Single(Directory.GetFiles(packageDirectory, "*.nupkg"));
+        using var archive = ZipFile.OpenRead(package);
+        var taskEntries = archive.Entries
+            .Where(entry => entry.FullName.StartsWith("build/tasks/", StringComparison.Ordinal) && entry.Name.Length > 0)
+            .ToDictionary(entry => entry.FullName["build/tasks/".Length..], StringComparer.Ordinal);
+        var stagedFiles = Directory.GetFiles(stageRoot);
+        var stagedNames = stagedFiles.Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray();
+
+        Assert.Contains("ForgeTrust.AppSurface.Web.Tailwind.Tasks.dll", stagedNames);
+        Assert.Contains("ForgeTrust.AppSurface.Web.Tailwind.Tasks.deps.json", stagedNames);
+        Assert.Contains("CliWrap.dll", stagedNames);
+        Assert.DoesNotContain("Unrelated.dll", taskEntries.Keys);
+        Assert.Equal(stagedNames, taskEntries.Keys.Order(StringComparer.Ordinal).ToArray());
+        foreach (var stagedFile in stagedFiles)
+        {
+            using var entry = taskEntries[Path.GetFileName(stagedFile)].Open();
+            using var contents = new MemoryStream();
+            entry.CopyTo(contents);
+            Assert.Equal(File.ReadAllBytes(stagedFile), contents.ToArray());
+        }
+    }
+
+    private static async Task RunSourceTaskCommandAsync(string repository, string[] arguments)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var result = await Cli.Wrap("dotnet")
+            .WithWorkingDirectory(repository)
+            .WithArguments(arguments)
+            // Reused MSBuild nodes can keep the redirected pipes open after dotnet exits.
+            .WithEnvironmentVariables(environment => environment.Set("MSBUILDDISABLENODEREUSE", "1"))
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(timeout.Token);
+        Assert.True(result.ExitCode == 0, $"dotnet exited with {result.ExitCode}.{Environment.NewLine}{result.StandardOutput}{Environment.NewLine}{result.StandardError}");
     }
 
     [Theory]
@@ -111,6 +227,158 @@ public sealed class TailwindBuildTargetsTests : IDisposable
                 process.Kill(entireProcessTree: true);
                 await process.WaitForExitAsync();
             }
+        }
+    }
+
+    /// <summary>
+    /// The path policy check builds Debug and Release at once. When both downloaded straight to the cached path, the
+    /// build that lost the race deleted the other's file or read it half written.
+    /// </summary>
+    [Fact]
+    public async Task RuntimePackaging_ConcurrentBuildsCanFillTheSameEmptyCache()
+    {
+        const string rid = "linux-x64";
+        var manifest = TailwindReleaseManifest.LoadFromFile(GetReleaseManifestPath());
+        var binaryName = manifest.GetAsset(rid).BinaryName;
+        var cacheRoot = TestPathUtils.PathUnder(_tempRoot, "shared-root");
+        var payload = new byte[4 * 1024 * 1024];
+        new Random(1).NextBytes(payload);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        await using var server = new RuntimeReleaseServer(binaryName, payload, expectedDownloads: 2, timeout.Token);
+
+        var builds = await Task.WhenAll(
+            ResolveRuntimeBinaryAsync(rid, cacheRoot, "Debug", server.BaseUrl, timeout.Token),
+            ResolveRuntimeBinaryAsync(rid, cacheRoot, "Release", server.BaseUrl, timeout.Token));
+
+        Assert.All(builds, build => Assert.True(build.ExitCode == 0, build.StandardOutput + build.StandardError));
+        Assert.Equal(2, server.BinaryDownloads);
+        var packageBinary = TailwindDownloadCache.GetRuntimeBinaryPath(
+            TestPathUtils.PathUnder(cacheRoot, "runtime-packages"), manifest.Version, rid, binaryName);
+        Assert.Equal(payload, await File.ReadAllBytesAsync(packageBinary));
+        Assert.Empty(Directory.GetDirectories(Path.GetDirectoryName(packageBinary)!));
+    }
+
+    [Fact]
+    public async Task RuntimePackaging_FailedDownloadLeavesNoStagedFiles()
+    {
+        const string rid = "linux-x64";
+        var manifest = TailwindReleaseManifest.LoadFromFile(GetReleaseManifestPath());
+        var cacheRoot = TestPathUtils.PathUnder(_tempRoot, "shared-root");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        // The server publishes a checksum for the binary but answers 404 for the binary itself.
+        await using var server = new RuntimeReleaseServer(manifest.GetAsset(rid).BinaryName, payload: null, expectedDownloads: 1, timeout.Token);
+
+        var build = await ResolveRuntimeBinaryAsync(rid, cacheRoot, "Release", server.BaseUrl, timeout.Token);
+
+        Assert.NotEqual(0, build.ExitCode);
+        Assert.Contains("MSB3923", build.StandardOutput, StringComparison.Ordinal);
+        var cacheDirectory = Path.GetDirectoryName(TailwindDownloadCache.GetRuntimeBinaryPath(
+            TestPathUtils.PathUnder(cacheRoot, "runtime-packages"), manifest.Version, rid, manifest.GetAsset(rid).BinaryName))!;
+        Assert.Equal([TestPathUtils.PathUnder(cacheDirectory, "sha256sums.txt")], Directory.GetFileSystemEntries(cacheDirectory));
+    }
+
+    private static async Task<BufferedCommandResult> ResolveRuntimeBinaryAsync(
+        string rid, string cacheRoot, string configuration, string baseUrl, CancellationToken cancellationToken) =>
+        await Cli.Wrap("dotnet")
+            .WithArguments([
+                "msbuild",
+                TestPathUtils.PathUnder(Path.GetDirectoryName(GetTailwindProjectPath())!, "runtimes",
+                    $"ForgeTrust.AppSurface.Web.Tailwind.Runtime.{rid}.csproj"),
+                "-nologo", "-target:ResolveTailwindBinary", $"-property:Configuration={configuration}",
+                $"-property:TailwindDownloadCacheRoot={cacheRoot}", $"-property:TailwindBaseUrl={baseUrl}",
+                "-property:TailwindDownloadRetries=0",
+            ])
+            .WithEnvironmentVariables(environment => environment.Set("MSBUILDDISABLENODEREUSE", "1"))
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(cancellationToken);
+
+    /// <summary>Serves a Tailwind release from a loopback port and holds every binary response until all builds have asked.</summary>
+    private sealed class RuntimeReleaseServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly TaskCompletionSource _allRequested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationTokenSource _lifetime;
+        private readonly string _binaryName;
+        private readonly byte[]? _payload;
+        private readonly int _expectedDownloads;
+        private readonly Task _accepting;
+        private int _binaryDownloads;
+
+        /// <param name="binaryName">Release asset name listed in the checksum file.</param>
+        /// <param name="payload">Asset contents, or null to answer the asset request with 404.</param>
+        /// <param name="expectedDownloads">Asset requests to wait for before answering any of them.</param>
+        /// <param name="cancellationToken">Bounds the wait for those requests.</param>
+        public RuntimeReleaseServer(string binaryName, byte[]? payload, int expectedDownloads, CancellationToken cancellationToken)
+        {
+            _binaryName = binaryName;
+            _payload = payload;
+            _expectedDownloads = expectedDownloads;
+            _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _listener.Start();
+            BaseUrl = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
+            _accepting = AcceptAsync();
+        }
+
+        public string BaseUrl { get; }
+
+        public int BinaryDownloads => Volatile.Read(ref _binaryDownloads);
+
+        public async ValueTask DisposeAsync()
+        {
+            await _lifetime.CancelAsync();
+            _listener.Stop();
+            await _accepting;
+            _lifetime.Dispose();
+        }
+
+        private async Task AcceptAsync()
+        {
+            var responses = new List<Task>();
+            try
+            {
+                while (true)
+                    responses.Add(RespondAsync(await _listener.AcceptTcpClientAsync(_lifetime.Token)));
+            }
+            catch (OperationCanceledException)
+            {
+                await Task.WhenAll(responses);
+            }
+        }
+
+        private async Task RespondAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    await using var stream = client.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+                    var request = await reader.ReadLineAsync(_lifetime.Token) ?? "";
+                    while (!string.IsNullOrEmpty(await reader.ReadLineAsync(_lifetime.Token)))
+                    {
+                    }
+
+                    var body = request.Contains("sha256sums.txt", StringComparison.Ordinal)
+                        ? Encoding.ASCII.GetBytes($"{Convert.ToHexString(SHA256.HashData(_payload ?? []))}  {_binaryName}\n")
+                        : await ReadBinaryAsync();
+                    var status = body is null ? "404 Not Found" : "200 OK";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 {status}\r\nContent-Length: {body?.Length ?? 0}\r\nConnection: close\r\n\r\n"), _lifetime.Token);
+                    await stream.WriteAsync(body ?? [], _lifetime.Token);
+                }
+                catch (Exception exception) when (exception is IOException or OperationCanceledException)
+                {
+                    // The build that made this request has ended; its exit code reports the outcome.
+                }
+            }
+        }
+
+        private async Task<byte[]?> ReadBinaryAsync()
+        {
+            if (Interlocked.Increment(ref _binaryDownloads) >= _expectedDownloads)
+                _allRequested.TrySetResult();
+            await _allRequested.Task.WaitAsync(_lifetime.Token);
+            return _payload;
         }
     }
 

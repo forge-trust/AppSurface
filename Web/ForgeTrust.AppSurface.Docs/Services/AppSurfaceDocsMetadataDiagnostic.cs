@@ -36,4 +36,7 @@ internal sealed record MarkdownMetadataParseResult(
     /// cannot grant download access.
     /// </remarks>
     public MarkdownDownloadEligibility DownloadEligibility { get; init; } = MarkdownDownloadEligibility.NotDeclared;
+
+    /// <summary>Gets the number of physical source lines removed before the returned Markdown body.</summary>
+    public int MarkdownBodySourceLineOffset { get; init; }
 }

@@ -71,3 +71,7 @@ entries:
     category: Path.Join
     path: tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs
     reason: Package discovery appends filesystem names, Git-reported relative paths, and parsed link components without rebasing or rejecting valid native names such as whitespace-only Unix names.
+  - key: path-policy-v1:c8778fcf36462d430ec4888a7df83a7a405ab8a2a68025c5de017b1d8f0d75ef
+    category: Path.Join
+    path: Cli/ForgeTrust.AppSurface.Cli/CoverageRunTestHosts.cs
+    reason: CopyOutput recreates a build output directory entry by entry, and must accept every native file name the build wrote, including names PathUnder refuses such as whitespace-only Unix names.

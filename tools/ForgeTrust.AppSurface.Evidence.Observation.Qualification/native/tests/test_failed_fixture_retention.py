@@ -1,4 +1,5 @@
 """Exercise the fixture runner's failure handling with stub commands and real private files."""
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -33,7 +34,9 @@ class FailedFixtureRetentionTests(unittest.TestCase):
         self.assertEqual(b"archive", result)
         self.assertEqual([964.0, 995.0], calls)
 
-    def exercise(self, *, save_failure=None, nonzero=False, budget=700):
+    def exercise(self, *, save_failure=None, nonzero=False, now=1024.0, deadline=None, expect_dispatch=True):
+        if deadline is None:
+            deadline = now + 700
         with tempfile.TemporaryDirectory(prefix="c1-failed-retention-") as temporary:
             root = Path(temporary).resolve()
             output, control, reviewed = (root / name for name in ("output", "control", "reviewed"))
@@ -49,9 +52,6 @@ class FailedFixtureRetentionTests(unittest.TestCase):
             if save_failure == "occupied":
                 target.write_bytes(sentinel)
             original = RuntimeError("original fixture failure")
-            # Keep the exact 665-second reserve representable across hosts.
-            now = 1024.0
-            deadline = now + budget
             calls, saves, write_fds = [], [], []
             primary = []
 
@@ -97,7 +97,7 @@ class FailedFixtureRetentionTests(unittest.TestCase):
                                         ["--execute", "--reviewed-script-sha256", "b" * 64],
                                         reviewed, control, output, deadline=deadline)
 
-            if budget <= 665:
+            if not expect_dispatch:
                 with self.assertRaisesRegex(ValueError, "original-fixture-retention-reserve"):
                     invoke()
                 self.assertEqual([], calls)
@@ -126,7 +126,17 @@ class FailedFixtureRetentionTests(unittest.TestCase):
                     os.fstat(write_fds[0])
 
     def test_insufficient_reserve_never_dispatches_or_collects(self):
-        self.exercise(budget=665)
+        # At 359.11, subtracting the start from the cutoff rounds up past 665.
+        for start in (1024.0, 359.11):
+            cutoff = start + 665
+            for deadline in (math.nextafter(cutoff, -math.inf), cutoff):
+                with self.subTest(start=start, deadline=deadline):
+                    self.exercise(now=start, deadline=deadline, expect_dispatch=False)
+
+    def test_first_deadline_above_reserve_dispatches_and_retains(self):
+        for start in (1024.0, 359.11):
+            with self.subTest(start=start):
+                self.exercise(now=start, deadline=math.nextafter(start + 665, math.inf))
 
     def test_original_exception_is_rethrown_after_unchanged_bytes_are_saved(self):
         self.exercise()
