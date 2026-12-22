@@ -37,12 +37,11 @@ internal static class CoverageReloadProbe
         var listing = await QueryAsync(["sln", selected, "list"], token).ConfigureAwait(false);
         if (listing is null || CoverageReloadIdentity.ReadSolutionTestProjects(listing) is not { } selectedProjects)
             return null;
-        var projects = new List<string>(selectedProjects.Length);
-        foreach (var path in selectedProjects)
+        var projects = selectedProjects.Select(path =>
         {
             var full = PathUtils.PathUnder(directory, path.Split('/'));
-            projects.Add(Path.GetRelativePath(root, full).Replace(Path.DirectorySeparatorChar, '/'));
-        }
+            return Path.GetRelativePath(root, full).Replace(Path.DirectorySeparatorChar, '/');
+        }).ToArray();
         return await CoverageReloadIdentity.CaptureAsync(root, directory, projects, configuration, Declared,
             (project, framework, cancellation) => QueryAsync(
                 CoverageReloadIdentity.QueryArguments(project, framework, configuration), cancellation), token).ConfigureAwait(false);

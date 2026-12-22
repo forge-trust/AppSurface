@@ -29,12 +29,9 @@ public static class TestHostDefaults
     internal static Dictionary<string, string?> ChildEnvironment(string? dotNet, string? web, IEnumerable<string> inheritedNames)
     {
         var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (var name in inheritedNames)
+        foreach (var name in inheritedNames.Where(name => TestConfigurationReload.EnvironmentSource(name) is not null))
         {
-            if (TestConfigurationReload.EnvironmentSource(name) is not null)
-            {
-                environment[name] = null;
-            }
+            environment[name] = null;
         }
 
         environment[TestConfigurationReload.DotNetKey] = dotNet;

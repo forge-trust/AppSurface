@@ -188,9 +188,9 @@ internal static class CoverageReloadSettings
     private static bool TryGetChild(XElement parent, string name, out XElement? child)
     {
         child = null;
-        foreach (var element in parent.Elements())
+        var matches = parent.Elements().Where(element => element.Name.LocalName.Equals(name, StringComparison.OrdinalIgnoreCase));
+        foreach (var element in matches)
         {
-            if (!element.Name.LocalName.Equals(name, StringComparison.OrdinalIgnoreCase)) continue;
             // VSTest uses these exact element names. Case variants or duplicate sections are ambiguous.
             if (element.Name.Namespace != XNamespace.None || element.Name.LocalName != name || child is not null)
                 return false;
