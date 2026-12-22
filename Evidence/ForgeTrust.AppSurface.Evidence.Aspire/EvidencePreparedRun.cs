@@ -414,7 +414,7 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
         catch (JsonException) when (plan.ContractVersion == EvidenceContractVersions.V12 || plan.RequestedProfileId is not null)
         {
             throw new EvidenceHostException("reuse.plan_invalid", "The supplied named plan or recorded selection is invalid.",
-                "Resolve the named profile from a complete policy before preparation.");
+                "Resolve the named profile or the changed paths again from a complete policy before preparation.");
         }
 
         if (!EvidenceManifestBuilder.VerifyPlanIntegrity(frozen))

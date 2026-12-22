@@ -1002,7 +1002,7 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 
 Pass `--no-restore true` after restoring every candidate project with the locked graph. The build workflow uses this option to prepare the entire packed-journey feed on each native runner before starting coverage collection.
 
-The native acceptance workflow uses `neutral` to prepare the CLI and three coverage libraries, then `extend-neutral` to add five reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
+The native acceptance workflow uses `neutral` to prepare the CLI and four coverage libraries (Core, Evidence.Contracts, Evidence.Coverage and Coverage), then `extend-neutral` to add four reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
 
 Feed preparation checks the complete mode-specific archive inventory before writing. A missing neutral prerequisite or an existing reuse archive reports the affected package ID. Newly built packages are stamped with the supplied full commit. A pack command failure reports the stage and exit code and includes the redacted output retained under `pack-logs`.
 
@@ -1020,12 +1020,12 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 
 This command requires `--feed`, `--version`, `--source-commit`, `--dotnet`, and `--output`. Each option
 requires an explicit value. The feed must contain same-version packages for `ForgeTrust.AppSurface.Cli`,
-`ForgeTrust.AppSurface.Evidence.Contracts`, `ForgeTrust.AppSurface.Evidence.Planner`,
+`ForgeTrust.AppSurface.Core`, `ForgeTrust.AppSurface.Evidence.Contracts`, `ForgeTrust.AppSurface.Evidence.Planner`,
 `ForgeTrust.AppSurface.Evidence.Readiness`, `ForgeTrust.AppSurface.Evidence.Coverage`,
-`ForgeTrust.AppSurface.Coverage`, and `ForgeTrust.AppSurface.Evidence.Aspire`. Admission also checks
-`ForgeTrust.AppSurface.Evidence.Cli` and `ForgeTrust.AppSurface.Core` when their separate archives are
-present. If the Evidence.Cli archive declares Core, the feed must include the matching Core archive.
-The proof compares that archive's assembly bytes with the bundled and installed copies. The candidate
+`ForgeTrust.AppSurface.Coverage`, and `ForgeTrust.AppSurface.Evidence.Aspire`. Core is required because
+`ForgeTrust.AppSurface.Evidence.Coverage` depends on it. Admission also checks
+`ForgeTrust.AppSurface.Evidence.Cli` when its separate archive is present.
+The proof compares the Core archive's assembly bytes with the bundled and installed copies. The candidate
 version and private dependency edges must match exactly, and every package's repository commit metadata
 must match the supplied 40- or 64-character source commit.
 

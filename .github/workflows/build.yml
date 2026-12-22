@@ -106,6 +106,9 @@ jobs:
           git fetch --no-tags origin "$baseline"
       - *path-policy-dotnet-sdk
       - *path-policy-select-sdk
+      # Compiler capture builds the Keycloak tests' AppHost reference, whose Aspire targets fail with ASPIRE009
+      # unless a DCP and dashboard layout is installed. Run 50678944275 failed there when the bundle was left to
+      # the targets' automatic setup.
       - &path-policy-aspire-bundle
         name: Prepare pinned Aspire CLI bundle
         shell: bash
