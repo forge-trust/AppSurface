@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.SupervisedKeycloakOwnership;
 
@@ -29,6 +30,9 @@ public sealed class BrandedImageTests
     [InlineData("missing-path")]
     [InlineData("missing-group")]
     [InlineData("missing-common")]
+    [InlineData("split-common")]
+    [InlineData("split-context")]
+    [InlineData("extra-otel-member")]
     [InlineData("old-context")]
     [InlineData("missing-guava")]
     [InlineData("changed-mariadb-path")]
@@ -126,6 +130,39 @@ public sealed class BrandedImageTests
         Assert.True(SupervisedKeycloakCredentialGuard.ContainsResolvedSecret(["orchard"], namedValues: image.Environment));
     }
 
+    [Fact]
+    public void RecoveryRequiresTheSchemaForTheWholeContainerRoster()
+    {
+        var anchor = new OwnedContainer(AnchorRole, "owner-anchor", "anchor", "runtime", "runtime-id",
+            null, true, false, [], []);
+        var staged = StagedOwner(anchor) with { OwnerFenceEstablished = true };
+        Assert.True(staged.IsEligibleForRecovery());
+        Assert.False((staged with { Schema = ActiveRecord.BrandedSchemaVersion }).IsEligibleForRecovery());
+
+        var server = BrandedServer(Orchard.Bind());
+        var launched = staged with { Containers = [anchor, server] };
+        Assert.False(launched.IsEligibleForRecovery());
+        var branded = launched with { Schema = ActiveRecord.BrandedSchemaVersion };
+        Assert.True(branded.IsEligibleForRecovery());
+        Assert.False((branded with { OwnerFenceEstablished = false }).IsEligibleForRecovery());
+        // A deserialized null entry must neither hide the branded intent nor allow the marker to be cleared.
+        Assert.False((branded with { Containers = [null!, server] }).IsEligibleForRecovery());
+    }
+
+    [Theory]
+    [InlineData("Entrypoint")]
+    [InlineData("Env")]
+    public void BrandedInventoryRejectsEmptyLaunchFieldsEvenWhenTheServerStopped(string field)
+    {
+        var image = Orchard.Bind();
+        var snapshot = JsonNode.Parse(InspectServer(BrandedServer(image), image))!;
+        snapshot[0]!["Config"]![field] = new JsonArray();
+        var json = snapshot.ToJsonString();
+
+        SupervisedDockerInspectDecoder.ContainerState(json, "orchard", "id", "owner").RequireStoppedState();
+        Assert.Throws<JsonException>(() => SupervisedDockerInspectDecoder.ContainerInventory(json, "orchard", "id", "owner"));
+    }
+
     [Theory]
     [InlineData("wrapper")]
     [InlineData("extra-argument")]
@@ -140,26 +177,17 @@ public sealed class BrandedImageTests
     public void RecoveryUsesTheSameWrapperSettingsAndImageProof(string change)
     {
         var image = Orchard.Bind();
-        var intent = new OwnedContainer(ServerRole, "orchard", "id", Orchard.Manifest, Orchard.Manifest,
-            "anchor", false, true, [], [])
-        { HistoricalServerUser = true, BrandedLaunchDigest = image.ExpectedLaunchDigest };
+        var intent = BrandedServer(image);
         var marker = JsonSerializer.Serialize(intent);
         Assert.DoesNotContain("https://", marker);
         var restored = JsonSerializer.Deserialize<OwnedContainer>(marker)!;
-        var owner = ActiveRecord.CreateReservation("owner", "daemon", "volume", "/fixture", 2, 1) with
-        {
-            Volume = new("volume", "created", "/fixture", new(1, 2, 3, 4, 5)),
-            Containers = [restored],
-            StagingComplete = true
-        };
+        var owner = StagedOwner(restored);
         Assert.False(owner.IsEligibleForRecovery());
         Assert.True((owner with { Schema = ActiveRecord.BrandedSchemaVersion }).IsEligibleForRecovery());
         if (change == "image") restored = restored with { ImageId = "different" };
         if (change == "missing-proof") restored = restored with { BrandedLaunchDigest = null };
         var profile = new SupervisedKeycloakContainerProfile(restored);
-        var args = new SupervisedKeycloakContainerProfile(intent).CreateArguments("owner", false, ["start-dev"], image.Environment);
-        var projection = SyntheticDockerCreateProjection.FromArguments("id", Orchard.Manifest, args);
-        var json = projection.InspectJson("exited", 0, 0);
+        var json = InspectServer(intent, image);
         var actual = SupervisedDockerInspectDecoder.ContainerInventory(json, "orchard", "id", "owner");
         actual.State.RequireStoppedState();
         var environment = image.Environment.Select(pair => (string?)(pair.Key + "=" + pair.Value)).ToList();
@@ -177,6 +205,24 @@ public sealed class BrandedImageTests
         var digest = SupervisedKeycloakBrandedImage.LaunchDigest(entrypoint, environment);
         Assert.Equal(change == "valid", profile.Matches(actual.Profile with { BrandedLaunchDigest = digest }));
         if (change == "valid") Assert.True(profile.Matches(actual.Profile));
+    }
+
+    private static ActiveRecord StagedOwner(OwnedContainer container) =>
+        ActiveRecord.CreateReservation("owner", "daemon", "volume", "/fixture", 2, 1) with
+        {
+            Volume = new("volume", "created", "/fixture", new(1, 2, 3, 4, 5)),
+            Containers = [container],
+            StagingComplete = true
+        };
+
+    private static OwnedContainer BrandedServer(SupervisedKeycloakBrandedImage image) =>
+        new(ServerRole, "orchard", "id", Orchard.Manifest, Orchard.Manifest, "anchor", false, true, [], [])
+        { HistoricalServerUser = true, BrandedLaunchDigest = image.ExpectedLaunchDigest };
+
+    private static string InspectServer(OwnedContainer intent, SupervisedKeycloakBrandedImage image)
+    {
+        var args = new SupervisedKeycloakContainerProfile(intent).CreateArguments("owner", false, ["start-dev"], image.Environment);
+        return SyntheticDockerCreateProjection.FromArguments("id", Orchard.Manifest, args).InspectJson("exited", 0, 0);
     }
 }
 
@@ -286,14 +332,20 @@ internal static class Orchard
         static KeycloakOperation Group(string name, params ArtifactReplacement[] jars) =>
             new KeycloakOperation.ArtifactReplacementGroupOperation(
                 ArtifactReplacementGroup.Create(name, jars, jars.Select(jar => jar.Replacement.Coordinate)));
-        if (fault != "missing-guava")
-            yield return Group("guava", Jar("com.google.guava", "guava", "33.6.0-jre", "33.7.2-jre", '4'));
+        var guava = Jar("com.google.guava", "guava", "33.6.0-jre", "33.7.2-jre", '4');
+        var api = Jar("io.opentelemetry", "opentelemetry-api", "1.62.0", "1.67.0", '6');
+        var common = Jar("io.opentelemetry", fault == "missing-common" ? "other" : "opentelemetry-common", "1.62.0", "1.67.0", '7');
+        var context = Jar("io.opentelemetry", "opentelemetry-context", "1.62.0", fault == "old-context" ? "1.63.0" : "1.67.0", '8');
+        // Keep every coordinate and observation valid while breaking only the reviewed replacement group.
+        if (fault == "split-common") (common, guava) = (guava, common);
+        if (fault == "split-context") (context, guava) = (guava, context);
+        if (fault is not ("missing-guava" or "extra-otel-member"))
+            yield return Group("guava", guava);
         yield return Group("mariadb", Jar("org.mariadb.jdbc", "mariadb-java-client", "3.5.10", "3.5.11", '5'));
         if (fault != "missing-group")
-            yield return Group("otel",
-                Jar("io.opentelemetry", "opentelemetry-api", "1.62.0", "1.67.0", '6'),
-                Jar("io.opentelemetry", fault == "missing-common" ? "other" : "opentelemetry-common", "1.62.0", "1.67.0", '7'),
-                Jar("io.opentelemetry", "opentelemetry-context", "1.62.0", fault == "old-context" ? "1.63.0" : "1.67.0", '8'));
+            yield return fault == "extra-otel-member"
+                ? Group("otel", api, common, context, guava)
+                : Group("otel", api, common, context);
     }
 
     private static string Hash(string path) =>

@@ -35,7 +35,7 @@ For [capture](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/CapturedPlan.cs)
 
 ## Reproduction and outstanding proof
 
-Run from the repository root on macOS ARM64. Other hosts skip the native supervised workflow cases.
+Run the [synthetic handoff tests](../../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/BrandedImageTests.cs) on any host. They check the OpenTelemetry group even when all five JARs are present, require the recovery schema to match the whole container roster, and reject incomplete launch settings even for a stopped server. Run the commands below from the repository root on macOS ARM64 for the native supervised workflow cases. Other hosts skip those cases.
 
 ```sh
 python3 -B -m unittest discover -s tests/keycloak-identity-feasibility/branded-image
