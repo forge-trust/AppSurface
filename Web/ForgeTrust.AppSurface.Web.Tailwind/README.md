@@ -118,6 +118,11 @@ and native package contents are unchanged; existing app caches still work, while
 package build populates its own directory. When no user cache root is available, runtime packages
 continue to use their project-specific intermediate output directory.
 
+Concurrent builds can share an empty runtime package cache. Each build downloads into its own
+`.staging-<id>` directory beside the payload and publishes the finished file without replacing one
+that is already there; every build then checks the published file's SHA-256 digest. A build that is
+killed mid-download can leave its staging directory behind, which is safe to delete once no build is running.
+
 ## Build and watch policy
 
 | Mode | Ordered resolution | Failure behavior |

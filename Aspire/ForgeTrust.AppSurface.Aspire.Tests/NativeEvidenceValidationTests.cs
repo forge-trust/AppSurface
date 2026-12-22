@@ -15,6 +15,7 @@ public sealed class CandidatePackagingCollection
     internal const string Name = "Candidate packaging";
 }
 
+[Trait("TestHost", "candidate-packaging")]
 [Collection(CandidatePackagingCollection.Name)]
 public sealed class NativeEvidenceValidationTests
 {

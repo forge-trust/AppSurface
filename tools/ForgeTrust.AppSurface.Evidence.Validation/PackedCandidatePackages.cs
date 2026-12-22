@@ -8,7 +8,10 @@ internal static class PackedCandidatePackages
 
     /// <summary>The candidate tool package.</summary>
     internal const string ToolId = Prefix + "Cli";
-    /// <summary>The shared Core runtime used by the evidence CLI integration and bundled tool.</summary>
+    /// <summary>
+    /// The shared Core runtime. Evidence coverage support depends on it for its path utilities, so every neutral and
+    /// reuse consumer restores it.
+    /// </summary>
     internal const string CoreId = Prefix + "Core";
     /// <summary>The evidence contracts package.</summary>
     internal const string ContractsId = Prefix + "Evidence.Contracts";
@@ -30,13 +33,13 @@ internal static class PackedCandidatePackages
 
     private static readonly Package[] Libraries =
     [
+        new(CoreId, "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj", IsNeutralLibrary: true),
         new(ContractsId, "Evidence/ForgeTrust.AppSurface.Evidence.Contracts/ForgeTrust.AppSurface.Evidence.Contracts.csproj", IsNeutralLibrary: true),
         new(PlannerId, "Evidence/ForgeTrust.AppSurface.Evidence.Planner/ForgeTrust.AppSurface.Evidence.Planner.csproj"),
         new(ReadinessId, "Evidence/ForgeTrust.AppSurface.Evidence.Readiness/ForgeTrust.AppSurface.Evidence.Readiness.csproj"),
         new(SupportId, "Evidence/ForgeTrust.AppSurface.Evidence.Coverage/ForgeTrust.AppSurface.Evidence.Coverage.csproj", IsNeutralLibrary: true),
         new(CoverageId, "Coverage/ForgeTrust.AppSurface.Coverage/ForgeTrust.AppSurface.Coverage.csproj", IsNeutralLibrary: true),
         new(EvidenceCliId, "Evidence/ForgeTrust.AppSurface.Evidence.Cli/ForgeTrust.AppSurface.Evidence.Cli.csproj", RequiredForAdmission: false),
-        new(CoreId, "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj", RequiredForAdmission: false),
         new(AspireId, "Evidence/ForgeTrust.AppSurface.Evidence.Aspire/ForgeTrust.AppSurface.Evidence.Aspire.csproj"),
     ];
 

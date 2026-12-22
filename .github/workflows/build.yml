@@ -4,7 +4,7 @@ permissions:
   contents: read
 
 env:
-  COVERAGE_SDK_VERSION: 10.0.402
+  COVERAGE_SDK_VERSION: 10.0.405
   COVERAGE_CLI_CANDIDATE_FEED_NAME: coverage-candidate-feed
   COVERAGE_COLLECTION_DIRECTORY_NAME: solution-coverage-collection
   COVERAGE_SOURCE_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -60,6 +60,12 @@ jobs:
       - name: Select exact coverage SDK
         shell: pwsh
         run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
+      # Compiler capture builds the Keycloak tests' AppHost reference, whose Aspire targets fail with ASPIRE009
+      # unless a DCP and dashboard layout is installed. Run 50678944275 failed there when the bundle was left to
+      # the targets' automatic setup.
+      - name: Prepare pinned Aspire CLI bundle
+        shell: bash
+        run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
       - name: Restore and build validator
         shell: pwsh
         run: ./.github/scripts/build-locked-validator.ps1
@@ -88,7 +94,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
       - name: Run source provider proof
         run: dotnet run --project examples/config-key-contract --configuration Release
       - name: Run framework-neutral conformance package tests
@@ -504,7 +510,12 @@ jobs:
               captureBinding = $proof.captureBinding
             } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $env:COVERAGE_DOGFOOD_OUTPUT 'darwin-rss.json') -Encoding utf8NoBOM
           } else {
-            dotnet @command
+            if ($keycloakLane -and $env:COVERAGE_NATIVE_PLATFORM -eq 'Linux') {
+              # VSTest requires owner-only session directories, including those created by child processes.
+              bash -c 'umask 077 && exec dotnet "$@"' coverage @command
+            } else {
+              dotnet @command
+            }
             if ($LASTEXITCODE -ne 0) { throw "Native coverage capture failed" }
           }
 
@@ -591,7 +602,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
           cache: true
           cache-dependency-path: |
             Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/packages.lock.json
@@ -844,7 +855,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
           cache: true
           cache-dependency-path: |
             Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/packages.lock.json
@@ -1496,7 +1507,7 @@ jobs:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
           dotnet-version: |
-            10.0.402
+            10.0.405
           cache: true
           cache-dependency-path: |
             **/packages.lock.json

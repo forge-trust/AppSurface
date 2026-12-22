@@ -8,6 +8,7 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Trait("TestHost", "candidate-packaging")]
 [Collection(CandidatePackagingCollection.Name)]
 public sealed class NativeConsumerTamperTests
 {

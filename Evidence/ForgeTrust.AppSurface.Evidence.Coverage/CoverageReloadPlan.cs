@@ -130,6 +130,10 @@ internal sealed class CoverageReloadArguments
     /// <summary>Build-compatible options in caller order. Test filters, loggers and runsettings stay on the test.</summary>
     internal ImmutableArray<string> BuildArguments { get; }
 
+    /// <summary>Original SDK and environment tokens needed to list tests under the same settings as each parallel host.</summary>
+    /// <remarks>The partition check supplies its own filter and logging. Keep caller verbosity and test-only outputs out of discovery.</remarks>
+    internal ImmutableArray<string> ListingArguments { get; }
+
     /// <summary>Caller environment visible to SDK evaluation and implicit build. Never includes an injected default.</summary>
     internal IReadOnlyDictionary<string, string?>? EnvironmentOverrides { get; }
 
@@ -153,6 +157,7 @@ internal sealed class CoverageReloadArguments
         var properties = ImmutableArray.CreateBuilder<string>();
         var callerProperties = ImmutableArray.CreateBuilder<string>();
         var build = ImmutableArray.CreateBuilder<string>();
+        var listing = ImmutableArray.CreateBuilder<string>();
         var environment = new Dictionary<string, string?>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         string? arch = null, os = null, runtime = null, selectedFramework = null;
         for (var index = 0; index < arguments.Count; index++)
@@ -179,6 +184,7 @@ internal sealed class CoverageReloadArguments
             {
                 if (name is null) throw Invalid(project);
                 environment[name] = value;
+                for (var i = first; i <= index; i++) listing.Add(arguments[i]);
                 continue;
             }
 
@@ -218,7 +224,11 @@ internal sealed class CoverageReloadArguments
                     continue;
             }
 
-            for (var i = first; i <= index; i++) build.Add(arguments[i]);
+            for (var i = first; i <= index; i++)
+            {
+                build.Add(arguments[i]);
+                if (option is not ("-v" or "--verbosity")) listing.Add(arguments[i]);
+            }
         }
 
         AddRuntimeProperties(properties, project, runtime, arch, os);
@@ -227,6 +237,7 @@ internal sealed class CoverageReloadArguments
         Framework = selectedFramework;
         Properties = properties.ToImmutable();
         BuildArguments = build.ToImmutable();
+        ListingArguments = listing.ToImmutable();
         EnvironmentOverrides = environment.Count == 0 ? null : environment.ToImmutableDictionary(environment.Comparer);
 
         void AddCallerProperties(string payload)

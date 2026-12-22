@@ -26,7 +26,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
       - name: Verify brochure exports with installed Chrome
         run: bash examples/razorwire-brochure-starter.tests/verify-social-card.sh
       - name: Verify static rendering, browser isolation and cache invalidation

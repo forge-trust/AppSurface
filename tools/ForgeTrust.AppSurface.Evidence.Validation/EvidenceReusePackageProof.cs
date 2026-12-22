@@ -57,7 +57,7 @@ internal static class EvidenceReusePackageProof
     /// <summary>Gets the exact package identities restored by the independent prepared host.</summary>
     private static IReadOnlyList<string> PreparedHostPackageIds { get; } = Array.AsReadOnly(new[]
     {
-        AspireId, ContractsId, PlannerId, ReadinessId, SupportId, CoverageId
+        AspireId, CoreId, ContractsId, PlannerId, ReadinessId, SupportId, CoverageId
     });
 
     /// <summary>Runs the bounded packed CLI/host journey, returning zero only after every recorded assertion passes.</summary>
@@ -478,7 +478,7 @@ internal static class EvidenceReusePackageProof
         var folders = document.RootElement.GetProperty("packageFolders").EnumerateObject().Select(item => Path.TrimEndingDirectorySeparator(Path.GetFullPath(item.Name))).ToArray();
         Require(folders.Length == 1 && folders[0] == Path.TrimEndingDirectorySeparator(cache), "isolated-package-cache-no-fallback");
         var verifiedPackages = VerifyPackageClosure(document.RootElement.GetProperty("libraries"), packages,
-            "host-six-package-closure", "exact-package-assets-no-project-fallback");
+            "host-package-closure", "exact-package-assets-no-project-fallback");
         foreach (var package in verifiedPackages)
         {
             var archive = Path.Join(cache, package.Id.ToLowerInvariant(), package.Version.ToLowerInvariant(),

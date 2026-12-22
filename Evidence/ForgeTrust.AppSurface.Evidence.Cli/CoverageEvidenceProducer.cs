@@ -415,7 +415,7 @@ internal sealed class CoverageEvidenceProducer
             {
                 TestProjects = [.. scope.Projects.Select(project => Path.GetFullPath(Path.Join(root, project)))],
                 // Report completed tests to the watchdog even when the project outlasts the no-progress window.
-                Loggers = ["console;verbosity=normal"],
+                Loggers = [CoverageEvidenceRunSettings.ProgressLogger],
                 OutputDirectory = coverageDirectory,
                 ProducerDeadline = producerDeadline,
                 ArtifactRetention = producer.CoverageArtifactRetention,
@@ -553,7 +553,7 @@ internal sealed class CoverageEvidenceProducer
         DryRun: false,
         NoDiscoverExclusive: false,
         ExclusiveTestProjects: [],
-        Loggers: [],
+        Loggers: [CoverageEvidenceRunSettings.ProgressLogger],
         TestArguments: [],
         TestResults: settings.TestResults switch
         {

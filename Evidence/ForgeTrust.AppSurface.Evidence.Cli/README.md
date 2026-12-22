@@ -95,7 +95,7 @@ The CLI reuse resolver has an internal per-instance `sdkExecutableForTests` seam
 
 Coverage declarations may also set `coverageExecution` with a simple `configuration` identifier, `parallelism` from 1 through 32, and `testResults` of `none` or `junit`. The defaults preserve the legacy Debug, serial, no-managed-results run. These options select the build and test envelope only; the built-in producer keeps its collector, AppSurface test exclusions, coverage gates, and source scope unchanged. See the [`EvidenceCoverageExecutionOptions` contract](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceCoverageExecutionOptions.cs) for the public shape and validation limits.
 
-Coverage execution uses the same fail-mode [watchdog and no-dump VSTest hang policy](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-hang-diagnostics) as `coverage run`. Its `TimeoutSeconds` producer deadline includes discovery and build time and can further limit the automatic VSTest timer at each test launch. Evidence also fixes the no-progress watchdog at 10 minutes, which caps the automatic VSTest timeout at 9 minutes even when `TimeoutSeconds` is increased. Evidence has no watchdog or test-argument opt-out for disabling automatic blame; use `coverage run` when those controls are needed. An expired producer deadline maps to `TimedOut` without assertions. After a timeout, the Evidence result may point to `coverage/timings.json` when that owned artifact was written; it never copies test names or sequence XML into the result. The [#815 migration guide](../../releases/issue-815-vstest-hang.md#migration-choices) explains the timing limits and actor-specific outcomes.
+Coverage execution uses the same fail-mode [watchdog and no-dump VSTest hang policy](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-hang-diagnostics) as `coverage run`. Its `TimeoutSeconds` producer deadline includes discovery and build time and can further limit the automatic VSTest timer at each test launch. Evidence also fixes the no-progress watchdog at 10 minutes, which caps the automatic VSTest timeout at 9 minutes even when `TimeoutSeconds` is increased. Solution and scoped runs pass `--logger "console;verbosity=normal"`, so each finished test counts as progress and a long project is stopped only when no test finishes for that long. Evidence has no watchdog or test-argument opt-out for disabling automatic blame; use `coverage run` when those controls are needed. An expired producer deadline maps to `TimedOut` without assertions. After a timeout, the Evidence result may point to `coverage/timings.json` when that owned artifact was written; it never copies test names or sequence XML into the result. The [#815 migration guide](../../releases/issue-815-vstest-hang.md#migration-choices) explains the timing limits and actor-specific outcomes.
 
 ## Test producer (preview)
 
@@ -237,6 +237,31 @@ Compiler and test output are not shown and not kept, because they can contain te
 
 The filter is public plan data: it appears in the policy, the plan, `explain` and rerun hints. Changing a project, a filter or a minimum changes `PlanDigest`.
 
+### Selecting a test group
+
+A project entry can select a named set of tests instead of a filter. Mark the tests with a `TestGroup` trait and name the group in the policy:
+
+```csharp
+[Trait("TestGroup", "lifecycle-cli")]
+public sealed class CoverageArtifactMetadataDurabilityTests
+```
+
+```json
+"test": {
+  "projects": [
+    { "path": "tests/Tooling.Tests/Tooling.Tests.csproj", "filter": { "group": "lifecycle-cli" }, "minimumTests": 171 }
+  ]
+}
+```
+
+- **What runs.** The group runs as the filter `TestGroup=<id>`, in one test host, exactly as a filtered entry does. `explain` prints both: `group: lifecycle-cli (filter: TestGroup=lifecycle-cli)`. The same listing is `dotnet test <project> --list-tests --filter "TestGroup=lifecycle-cli"`.
+- **Group ID.** 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` (`ASEVD167`). The same ID may be used in several projects; each entry is checked on its own.
+- **One selection per entry.** `filter` is either a string or the group object. An object with any other property, or with both, does not load (`ASEVD205`). A policy built in code with both `Filter` and `Group` set is rejected with `ASEVD166`. To combine a group with other terms, write the whole selection as a filter string, for example `TestGroup=lifecycle-cli|FullyQualifiedName~Shared`.
+- **Membership.** A test joins a group only by carrying the trait. `explain` starts no process and does not check membership; the run does, with the same `EmptyDiscovery` and `BelowMinimum` reasons as a filter. Set `minimumTests` so that a trait removed by mistake fails the run.
+- **Contract version.** A policy that selects a group in any profile plans as Evidence contract 1.2, whether the plan is selected by changed paths or by `--profile`. See [mixed versions](#test-groups-and-mixed-versions).
+
+**When to use a group, and when a filter.** Use a group when the set is a list of classes that someone chose, so the choice lives beside the tests and a rename does not break it. Keep a filter when new tests should join by name, such as `FullyQualifiedName~CoverageFanIn`, because a new class in that family would not carry the trait. In this repository the [test hosts guide](../../guides/test-sharding.md#test-groups-are-a-separate-label) explains how groups sit beside test hosts.
+
 ### What the producer does
 
 For every declared project, in declaration order:
@@ -299,7 +324,9 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | `schemaVersion` | `1`. Preview: a reader must reject a version it does not know. A change to field meaning increments it. |
 | `projects[]` | One entry per declared project, in declaration order. |
 | `projects[].path` | The declared project path. |
-| `projects[].filterSha256` | Lower-case SHA-256 of the UTF-8 filter text, or `null` without a filter. It binds the receipt to the plan; it is not confidentiality. |
+| `projects[].filterSha256` | Lower-case SHA-256 of the UTF-8 filter text, or `null` without a filter. For a [group entry](#selecting-a-test-group) the text is `TestGroup=<id>`. It binds the receipt to the plan; it is not confidentiality. |
+| `projects[].group` | The declared group ID. Present only for a group entry. |
+| `projects[].selectionSha256` | Present only for a group entry. Lower-case SHA-256 of the discovered test names: sorted by ordinal comparison, duplicates kept, each written as UTF-8 followed by one line feed. `null` when the listing did not finish. No test name is kept, so two receipts can be compared for a change in group membership but `verify` cannot recompute the value. |
 | `projects[].minimumTests` | The effective minimum. |
 | `projects[].discovered` | Tests the listing selected. Kept when the deadline passes after the listing finished. |
 | `projects[].executed` | Results that passed or failed. |
@@ -312,6 +339,14 @@ A passing receipt:
 ```json
 {"schemaVersion":1,"projects":[{"path":"tests/Tooling.Tests/Tooling.Tests.csproj","filterSha256":null,"minimumTests":41,"discovered":41,"executed":41,"passed":41,"failed":0,"skipped":0,"reason":"Complete","subReason":null}]}
 ```
+
+A passing receipt for a group entry:
+
+```json
+{"schemaVersion":1,"projects":[{"path":"tests/Tooling.Tests/Tooling.Tests.csproj","filterSha256":"3e198367aebb67557548bba44b57ca86c9a66d84d71bc28b73a170f642a4633c","group":"lifecycle-cli","selectionSha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","minimumTests":171,"discovered":171,"executed":171,"passed":171,"failed":0,"skipped":0,"reason":"Complete","subReason":null}]}
+```
+
+The `selectionSha256` value in this example is illustrative. `group` and `selectionSha256` are additions to schema version 1: a receipt without a group entry has the same bytes as before, and no existing field changed meaning.
 
 An incomplete receipt:
 
@@ -370,17 +405,28 @@ Tested on 2026-11-22 with released CLI 0.2.0-preview.14 against a CLI that knows
 
 **Rollout order:** upgrade every CLI that runs `run` or `verify`, then add a `test` block to a shared policy. **Rollback:** remove the `test` block from the policy first, then downgrade.
 
+#### Test groups and mixed versions
+
+A [group entry](#selecting-a-test-group) is written as an object under `filter` so that a reader released before groups stops instead of running the whole project. A reader that only ignored the group would run every test and report the result as the declared selection.
+
+- Tested on 2026-12-15 with released CLI 0.2.0-preview.15 against a run made by a CLI that knows groups: `explain` on the group policy fails with `ASEVD205`, and `verify` on the run's manifest fails with `ASEVD209` because it cannot read the plan. Both exit nonzero.
+- An earlier test on 2026-12-12 showed that the same release ignores a plain `"group"` property beside `path`, which is why that shape is not used.
+- A plan that selects a group but is labelled 1.0 or 1.1, and a changed-path plan labelled 1.2 whose policy selects no group, are both rejected when read.
+
+**Rollout order:** upgrade every CLI that runs `explain`, `run` or `verify`, and every prepared host, then add a group entry to a shared policy. **Rollback:** replace the group object with the filter string `TestGroup=<id>` first, then downgrade. The filter string selects the same tests but gives a different `PlanDigest` and no `group` or `selectionSha256` in the receipt.
+
 ### Test producer pitfalls
 
 - The claim is "ran and passed", not "exercised the change". A test that returns early passes. Prefer an explicit skip, which leaves the assertion open.
 - A route that replaces broader evidence needs a replayed known regression that the selected tests catch. Selection completeness does not show the tests are the right ones.
 - A filter that matches fewer tests can still pass if it matches at least `minimumTests` tests, or one when no minimum is set, and every selected test runs and passes. A filter that matches nothing always fails.
+- A group proves that the tests carrying the trait ran, not that the right tests carry it. A class left without the trait is silently outside the group; `minimumTests` and a changed `selectionSha256` are the only signals.
 - Identity is the printed name, so two different tests that swap one name between the listing and the run are not detected.
 - A property supplied only by a restored package's build files is not seen by the evaluation step. A package that switches the runner still fails closed at the listing; a package that supplies a run-settings file would not be detected.
 - `run` builds and executes repository code with the caller's environment, and writes build output into the working tree. Do not run it beside another build of the same project. Producers run one at a time.
 - See [reusing a run output directory](#reusing-a-run-output-directory) for artifact cleanup before reruns.
 - A resource-backed profile that selects a `test` producer is rejected with `ASEVD214`. Two artifact-writing producers whose ids differ only by case are rejected with `ASEVD215`.
-- The receipt slot must use `relativeRoot` `test`, and its `maximumBytes` must be at least 4096 plus, per project, 512 plus six bytes per character of the project path. The planner checks both (`ASEVD146`, `ASEVD147`) so a run never finishes its tests and then fails to write the receipt.
+- The receipt slot must use `relativeRoot` `test`, and its `maximumBytes` must be at least 4096 plus, per project, 512 plus six bytes per character of the project path, plus 256 for each group entry. The planner checks both (`ASEVD146`, `ASEVD147`) so a run never finishes its tests and then fails to write the receipt.
 
 Profiles that select the preview test producer require a fresh CLI run (`ASEVD219`). Omit `--reuse` for these profiles.
 

@@ -4,6 +4,8 @@
 
 ## Test reload snapshots
 
+[Parallel test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) use the same snapshot for partition checks and collection. A solution or explicit project build can replace settings or change the host declarations. Both are evaluated again before discovery. Projects that declare multiple target frameworks continue to use one invocation.
+
 The [shared decision](../../tests/Shared/TestConfigurationReload.cs) and
 [TestReloadSnapshot](TestReloadSnapshot.cs) are internal inputs to the test adapters. Neither starts a process
 or inspects the environment. Capture the invocation once. For each selected framework, resolve overrides

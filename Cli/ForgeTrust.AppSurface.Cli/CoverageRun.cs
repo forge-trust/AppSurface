@@ -19,6 +19,7 @@ using CliFx.Infrastructure;
 using CliWrap;
 using CliWrap.Exceptions;
 using CliCommand = CliWrap.Cli;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 
 #if EVIDENCE_COVERAGE_CORE
@@ -88,10 +89,22 @@ internal sealed partial class CoverageRunCommand : ICommand
     public string Configuration { get; set; } = "Debug";
 
     /// <summary>
-    /// Gets or sets the maximum number of non-exclusive projects that may run at once.
+    /// Gets or sets the maximum number of non-exclusive test processes that may run at once. A test host counts as one.
     /// </summary>
-    [CommandOption("parallelism", Description = "Positive integer for non-exclusive test project concurrency. Defaults to 1.")]
-    public int Parallelism { get; set; } = 1;
+    [CommandOption("parallelism", Description = "Positive integer for how many non-exclusive test processes run at once; a test host counts as one. Defaults to 2.")]
+    public int Parallelism { get; set; } = 2;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a project that declares <c>TestHosts</c> still runs in one test host.
+    /// </summary>
+    [CommandOption("no-test-hosts", Description = "Run every project in one test host, even when it declares TestHosts.")]
+    public bool NoTestHosts { get; set; }
+
+    /// <summary>
+    /// Gets or sets the most test hosts of one project that may run at once.
+    /// </summary>
+    [CommandOption("test-host-parallelism", Description = "Most test hosts of one project that run at once. 0 (default) uses half the logical processors. A non-exclusive project is also bound by --parallelism.")]
+    public int TestHostParallelism { get; set; }
 
     /// <summary>
     /// Gets or sets the project scheduling mode.
@@ -299,6 +312,16 @@ internal sealed partial class CoverageRunCommand : ICommand
                 "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
         }
 
+        if (TestHostParallelism < 0)
+        {
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV101",
+                "--test-host-parallelism must be zero or a positive integer.",
+                $"Received {TestHostParallelism.ToString(CultureInfo.InvariantCulture)}.",
+                "Pass --test-host-parallelism 0 for the default or a positive integer.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts");
+        }
+
         if (Build && NoBuild)
         {
             throw CoverageRunDiagnostics.Create(
@@ -399,6 +422,8 @@ internal sealed partial class CoverageRunCommand : ICommand
         {
             ArtifactRetention = ArtifactRetention,
             ExclusiveTestProjectFilePath = ExclusiveTestProjectFilePath,
+            TestHosts = !NoTestHosts,
+            TestHostParallelism = TestHostParallelism,
         };
     }
 
@@ -508,7 +533,11 @@ internal sealed partial class CoverageRunCommand : ICommand
 /// <param name="ExcludeTestProjects">Normalized solution-discovered test project glob patterns that should not run.</param>
 /// <param name="OutputDirectory">Coverage artifact directory. Existing content must be AppSurface-owned unless cleaning is disabled.</param>
 /// <param name="Configuration">Build and test configuration forwarded to <c>dotnet build</c> and <c>dotnet test</c>.</param>
-/// <param name="Parallelism">Maximum concurrent non-exclusive test projects.</param>
+/// <param name="Parallelism">
+/// Budget for non-exclusive work: at most this many non-exclusive projects are active at once, and their test processes
+/// share this many slots (one for a project run in one host, one per test host otherwise). Exclusive projects and the
+/// only project of a run take no slot; see <see cref="CoverageRunTestHosts.SharesTestProcessSlots"/>.
+/// </param>
 /// <param name="ScheduleMode">Project scheduling mode used before process execution.</param>
 /// <param name="ScheduleTimingsPath">Optional explicit timings file for duration-aware scheduling.</param>
 /// <param name="PriorityTestProjects">Non-exclusive project path or file-name matches scheduled ahead of duration-sorted projects.</param>
@@ -569,6 +598,13 @@ internal sealed record CoverageRunRequest(
     /// <summary>Gets current-invocation duplicate retention; no-clean preservation takes precedence.</summary>
     internal string ArtifactRetention { get; init; } = "managed";
 
+    /// <summary>
+    /// Gets whether verified intermediate Cobertura files may be removed once the report they feed is published: a clean
+    /// run with managed retention. It covers a collector's raw duplicate, the test hosts' reports and the merged staging
+    /// copy; <c>--no-clean</c> or <c>--artifact-retention full</c> keeps them all.
+    /// </summary>
+    internal bool RemovesRedundantArtifacts => Clean && ArtifactRetention == "managed";
+
     /// <summary>Gets the optional file of exclusive solution test project basenames.</summary>
     internal string? ExclusiveTestProjectFilePath { get; init; }
 
@@ -591,6 +627,16 @@ internal sealed record CoverageRunRequest(
 
     /// <summary>Gets an Evidence-owned session factory invoked only after project and collector preflight succeeds.</summary>
     internal Func<CancellationToken, Task<CoverageArtifactSession>>? ArtifactSessionFactory { get; init; }
+
+    /// <summary>
+    /// Gets whether a project that declares <c>TestHosts</c> may run split across test hosts. Defaults to true;
+    /// false runs every project in one host. See <see cref="CoverageRunTestHosts"/>.
+    /// </summary>
+    internal bool TestHosts { get; init; } = true;
+
+    /// <summary>Gets the most hosts of one project that run at once; zero selects half the logical processors.</summary>
+    internal int TestHostParallelism { get; init; }
+
 }
 
 /// <summary>Checks the exact collector package version from source-bound MSBuild capability output.</summary>
@@ -946,7 +992,7 @@ internal sealed record CoverageRunResult(bool Success, string OutputDirectory, s
 /// <summary>
 /// Coordinates public coverage run discovery, scheduling, test execution, merge, and artifacts.
 /// </summary>
-internal sealed class CoverageRunWorkflow
+internal sealed partial class CoverageRunWorkflow
 {
     private static readonly IReadOnlyDictionary<string, (string Cause, string Next)> HangInspectionAdviceByStatus =
         new Dictionary<string, (string Cause, string Next)>(StringComparer.Ordinal)
@@ -973,6 +1019,37 @@ internal sealed class CoverageRunWorkflow
 
     private readonly WorkflowDependencies _dependencies;
 
+    /// <summary>
+    /// What every project of one run is run with, built once by the scheduler after project preflight.
+    /// </summary>
+    /// <param name="Request">The validated run request.</param>
+    /// <param name="Resolution">The resolved solution and test projects.</param>
+    /// <param name="OutputDirectory">The run's output directory.</param>
+    /// <param name="SkipBuildDuringTests">Whether tests run with <c>--no-build</c>.</param>
+    /// <param name="TestHosts">What project preflight decided about test hosts.</param>
+    /// <param name="TestProcessSlots">The run's <c>--parallelism</c> budget of test processes.</param>
+    /// <param name="Supervisor">The run's watchdog supervisor.</param>
+    /// <param name="Console">The run's console sink.</param>
+    /// <param name="CancellationToken">Cancels the run.</param>
+    private sealed record ProjectRunContext(
+        CoverageRunRequest Request,
+        CoverageProjectResolution Resolution,
+        string OutputDirectory,
+        bool SkipBuildDuringTests,
+        CoverageRunTestHostState TestHosts,
+        SemaphoreSlim TestProcessSlots,
+        CoverageRunWatchdogSupervisor Supervisor,
+        CoverageRunConsoleSink Console,
+        CancellationToken CancellationToken)
+    {
+        /// <summary>
+        /// Gets the slots <paramref name="project"/>'s test processes take, or <see langword="null"/> for a project
+        /// that has the machine to itself (see <see cref="CoverageRunTestHosts.SharesTestProcessSlots"/>).
+        /// </summary>
+        public SemaphoreSlim? SlotsFor(CoverageRunProject project) =>
+            CoverageRunTestHosts.SharesTestProcessSlots(TestHosts, project) ? TestProcessSlots : null;
+    }
+
     private sealed record WorkflowDependencies(
         ICoverageRunProcessRunner ProcessRunner,
         ICoverageRunReportGenerator ReportGenerator,
@@ -986,7 +1063,8 @@ internal sealed class CoverageRunWorkflow
         Action<string>? BeforeSlowTestDiagnosticsPromotion,
         Func<string, string, CoverageRunProject, CancellationToken, Task>? WriteProjectManifest,
         Func<string, string?> GetEnvironmentVariable,
-        Func<string, string, TimeProvider, CoverageRunHangDiagnosticsReader.InspectionResult> InspectHangDiagnostics);
+        Func<string, string, TimeProvider, CoverageRunHangDiagnosticsReader.InspectionResult> InspectHangDiagnostics,
+        Func<int> ProcessorCount);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CoverageRunWorkflow"/> class.
@@ -1004,6 +1082,10 @@ internal sealed class CoverageRunWorkflow
     /// <param name="writeProjectManifest">Optional test seam that replaces the per-project manifest writer.</param>
     /// <param name="getEnvironmentVariable">Optional environment lookup used by the sandbox and test reload preflights.</param>
     /// <param name="inspectHangDiagnostics">Optional test seam for an inspection failure; production uses the bounded VSTest sequence reader.</param>
+    /// <param name="processorCount">
+    /// Optional logical processor count that an automatic <c>--test-host-parallelism</c> is resolved from; production
+    /// reads <see cref="Environment.ProcessorCount"/>.
+    /// </param>
     public CoverageRunWorkflow(
         ICoverageRunProcessRunner processRunner,
         ICoverageRunReportGenerator reportGenerator,
@@ -1017,7 +1099,8 @@ internal sealed class CoverageRunWorkflow
         Action<string>? beforeSlowTestDiagnosticsPromotion = null,
         Func<string, string, CoverageRunProject, CancellationToken, Task>? writeProjectManifest = null,
         Func<string, string?>? getEnvironmentVariable = null,
-        Func<string, string, TimeProvider, CoverageRunHangDiagnosticsReader.InspectionResult>? inspectHangDiagnostics = null)
+        Func<string, string, TimeProvider, CoverageRunHangDiagnosticsReader.InspectionResult>? inspectHangDiagnostics = null,
+        Func<int>? processorCount = null)
     {
         _dependencies = new WorkflowDependencies(
             ProcessRunner: processRunner ?? throw new ArgumentNullException(nameof(processRunner)),
@@ -1033,7 +1116,8 @@ internal sealed class CoverageRunWorkflow
             WriteProjectManifest: writeProjectManifest,
             GetEnvironmentVariable: getEnvironmentVariable ?? Environment.GetEnvironmentVariable,
             InspectHangDiagnostics: inspectHangDiagnostics ?? ((owned, output, clock) =>
-                CoverageRunHangDiagnosticsReader.Inspect(owned, output, clock)));
+                CoverageRunHangDiagnosticsReader.Inspect(owned, output, clock)),
+            ProcessorCount: processorCount ?? (() => Environment.ProcessorCount));
     }
 
     private CoverageRunWorkflow(WorkflowDependencies dependencies)
@@ -1111,11 +1195,22 @@ internal sealed class CoverageRunWorkflow
             terminalSchedulePlan = schedulePlan;
             CoverageRunOutputGuard.Validate(outputDirectory, resolution.SolutionDirectory, resolution.Projects);
             var collectorObservations = new List<CoverageArtifactSettingsResult>();
+            var testHostPlans = new Dictionary<string, CoverageRunTestHostPlan>(StringComparer.Ordinal);
+            void ObserveTestHosts(CoverageRunProject project, string? framework, string json)
+            {
+                if (framework is null && ReadTestHostPlan(project, json, rejectInvalid: request.TestHosts) is { } plan)
+                    testHostPlans[project.FullPath] = plan;
+            }
+
             var reloadPlans = await CoverageRunDriverPreflight.ValidateAsync(
                 new(request, implicitBuild: !request.NoBuild && !ShouldBuild(request, resolution)),
                 resolution, _dependencies.ProcessRunner, supervisor, supervisedCancellationToken,
-                observeCapabilities: (project, framework, json) => collectorObservations.Add(
-                    CoverageArtifactSettings.Observe(project, framework, json, request.Configuration, request.TestArguments)),
+                observeCapabilities: (project, framework, json) =>
+                {
+                    ObserveTestHosts(project, framework, json);
+                    collectorObservations.Add(
+                        CoverageArtifactSettings.Observe(project, framework, json, request.Configuration, request.TestArguments));
+                },
                 getEnvironmentVariable: _dependencies.GetEnvironmentVariable);
             CoverageRunProjectExecutionState[] CreateExecutionStates(IReadOnlyDictionary<string, CoverageReloadPlan> plans)
             {
@@ -1163,10 +1258,16 @@ internal sealed class CoverageRunWorkflow
             {
                 // Restore or build can change an evaluated property or replace a settings file. Re-evaluate
                 // before tests, without running restore again. An incompatible launch remains a hard refusal.
-                var current = await RevalidateReloadAsync(request, resolution, supervisor, supervisedCancellationToken);
+                testHostPlans.Clear();
+                var current = await RevalidateReloadAsync(request, resolution, supervisor, supervisedCancellationToken, ObserveTestHosts);
                 executionStates = CreateExecutionStates(current);
             }
-            var projectResults = await RunScheduledProjectsAsync(request, resolution, schedulePlan, executionStates, outputDirectory, build.TestsShouldSkipBuild, supervisor, runConsole, supervisedCancellationToken);
+            var testHostState = new CoverageRunTestHostState(
+                testHostPlans,
+                CoverageRunTestHosts.ResolveParallelism(request.TestHostParallelism, _dependencies.ProcessorCount()),
+                Automatic: request.TestHostParallelism == 0,
+                RunsOneProject: resolution.Projects.Count == 1);
+            var projectResults = await RunScheduledProjectsAsync(request, resolution, schedulePlan, executionStates, outputDirectory, build.TestsShouldSkipBuild, testHostState, supervisor, runConsole, supervisedCancellationToken);
             await ReplayLogsAsync(projectResults, runConsole, supervisedCancellationToken);
 
             CoverageRunSlowTestDiagnosticsRun? diagnostics;
@@ -1223,7 +1324,7 @@ internal sealed class CoverageRunWorkflow
                     () => timingsStageCancelled = true);
                 var failure = artifactFailures[0];
                 var rawDirectory = failure.InvocationDirectory is null
-                    ? Path.Join(outputDirectory, "projects", failure.Project.Slug)
+                    ? ProjectOutputDirectory(outputDirectory, failure.Project)
                     : Path.Join(outputDirectory, failure.InvocationDirectory);
                 throw CoverageRunDriverStrategy.CreateArtifactFailure(
                     failure.LogFile,
@@ -1338,7 +1439,7 @@ internal sealed class CoverageRunWorkflow
                 File.Delete(stagedSummaryPath);
             }
 
-            if (request.Clean && request.ArtifactRetention == "managed")
+            if (request.RemovesRedundantArtifacts)
             {
                 await RemoveRedundantMergedCoverageAsync(merge.CoberturaPath, outputDirectory, console.Error, supervisedCancellationToken);
             }
@@ -2352,12 +2453,20 @@ internal sealed class CoverageRunWorkflow
         CoverageRunProjectExecutionState[] executionStates,
         string outputDirectory,
         bool skipBuildDuringTests,
+        CoverageRunTestHostState testHosts,
         CoverageRunWatchdogSupervisor supervisor,
         CoverageRunConsoleSink console,
         CancellationToken cancellationToken)
     {
         var active = new List<(CoverageRunProjectExecutionState State, Task<CoverageProjectRunResult> Task)>();
         ExceptionDispatchInfo? terminalFailure = null;
+
+        // --parallelism is a budget of test processes: a non-exclusive project's test run takes one slot and so
+        // does each of its test hosts. Exclusive projects and a run of one project have the machine to themselves and
+        // take none.
+        using var testProcessSlots = new SemaphoreSlim(request.Parallelism);
+        var context = new ProjectRunContext(
+            request, resolution, outputDirectory, skipBuildDuringTests, testHosts, testProcessSlots, supervisor, console, cancellationToken);
 
         foreach (var entry in schedulePlan.Entries.OrderBy(entry => entry.ExecutionIndex))
         {
@@ -2378,7 +2487,7 @@ internal sealed class CoverageRunWorkflow
                 state.Status = CoverageRunProjectExecutionStatus.Running;
                 terminalFailure = await CompleteProjectAsync(
                     state,
-                    RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, supervisor, console, cancellationToken),
+                    RunProjectAsync(context, entry, state),
                     terminalFailure);
                 continue;
             }
@@ -2394,7 +2503,7 @@ internal sealed class CoverageRunWorkflow
             }
 
             state.Status = CoverageRunProjectExecutionStatus.Running;
-            active.Add((state, RunProjectAsync(request, resolution, outputDirectory, entry, state, skipBuildDuringTests, supervisor, console, cancellationToken)));
+            active.Add((state, RunProjectAsync(context, entry, state)));
         }
 
         terminalFailure = await DrainActiveAsync(active, terminalFailure);
@@ -2457,10 +2566,11 @@ internal sealed class CoverageRunWorkflow
     // Reload choices can depend on build outputs. Recheck the affected projects without another restore.
     private Task<IReadOnlyDictionary<string, CoverageReloadPlan>> RevalidateReloadAsync(
         CoverageRunRequest request, CoverageProjectResolution resolution,
-        CoverageRunWatchdogSupervisor supervisor, CancellationToken cancellationToken) =>
+        CoverageRunWatchdogSupervisor supervisor, CancellationToken cancellationToken,
+        Action<CoverageRunProject, string?, string>? observeTestHosts = null) =>
         CoverageRunDriverPreflight.ValidateAsync(
             new(request, implicitBuild: false) { NoRestore = true },
-            resolution, _dependencies.ProcessRunner, supervisor, cancellationToken,
+            resolution, _dependencies.ProcessRunner, supervisor, cancellationToken, observeTestHosts,
             getEnvironmentVariable: _dependencies.GetEnvironmentVariable);
 
     // The project slot and producer deadline span both children. Build without the fallback,
@@ -2487,19 +2597,15 @@ internal sealed class CoverageRunWorkflow
     }
 
     private async Task<CoverageProjectRunResult> RunProjectAsync(
-        CoverageRunRequest request,
-        CoverageProjectResolution resolution,
-        string outputDirectory,
+        ProjectRunContext context,
         CoverageRunScheduleEntry entry,
-        CoverageRunProjectExecutionState state,
-        bool skipBuildDuringTests,
-        CoverageRunWatchdogSupervisor supervisor,
-        CoverageRunConsoleSink console,
-        CancellationToken cancellationToken)
+        CoverageRunProjectExecutionState state)
     {
+        var (request, resolution, outputDirectory, skipBuildDuringTests, _, _, supervisor, console, cancellationToken) = context;
+        var testProcessSlots = context.SlotsFor(entry.Project);
         var project = entry.Project;
         var index = entry.OriginalIndex;
-        var projectOutputDirectory = Path.Join(outputDirectory, "projects", project.Slug);
+        var projectOutputDirectory = ProjectOutputDirectory(outputDirectory, project);
         try
         {
             Directory.CreateDirectory(projectOutputDirectory);
@@ -2508,7 +2614,7 @@ internal sealed class CoverageRunWorkflow
                 resolution.SolutionDirectory,
                 project,
                 cancellationToken);
-            request.ArtifactSession?.Inventory.RecordFile(Path.Join(projectOutputDirectory, CoverageProjectManifest.FileName));
+            request.ArtifactSession?.Inventory.RecordFile(PathUtils.PathUnder(projectOutputDirectory, CoverageProjectManifest.FileName));
         }
         catch (OperationCanceledException)
         {
@@ -2523,8 +2629,8 @@ internal sealed class CoverageRunWorkflow
                 "Use a writable dedicated output directory and rerun coverage run.",
                 "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
         }
-        var logFile = Path.Join(projectOutputDirectory, "dotnet-test.log");
-        var cleanupLogFile = Path.Join(projectOutputDirectory, "coverage-normalization.log");
+        var logFile = ProjectLogFile(projectOutputDirectory);
+        var cleanupLogFile = PathUtils.PathUnder(projectOutputDirectory, "coverage-normalization.log");
         var started = _dependencies.TimeProvider.GetTimestamp();
 
         await console.WriteOutputAsync(
@@ -2534,49 +2640,90 @@ internal sealed class CoverageRunWorkflow
         var testResults = CreateTestResultArtifacts(request, outputDirectory, project, index);
         var producerPaths = new[] { logFile, cleanupLogFile }.Concat(testResults.Select(artifact => artifact.Path)).ToArray();
         var beforeProducer = producerPaths.ToDictionary(path => path, path => request.ArtifactSession?.Inventory.ObserveBeforeWrite(path));
-        CoverageRunProcessResult processResult;
+        string? invocationDirectory = null;
+        var selectedTestHostPlan = await SelectTestHostPlanAsync(context, project);
+
+        // A project in one host holds one slot for its whole test run; a project in several hosts takes one per host.
+        using var testProcessSlot = selectedTestHostPlan is null
+            ? await CoverageRunTestHosts.AcquireSlotAsync(testProcessSlots, cancellationToken)
+            : null;
+        int exitCode;
         CoverageRunDriverNormalization normalization;
-        string? cleanupLogPath = null;
-        using (var operation = supervisor.Start(
-                   "project",
-                   project.RelativePath,
-                   entry.ExecutionIndex,
-                   log: Path.GetRelativePath(outputDirectory, logFile).Replace('\\', '/'),
-                   commandOptions: ["test", "--configuration", "-v"]))
+        string? cleanupLogPath;
+        IReadOnlyList<CoverageRunTestHostResult>? testHostResults;
+        if (selectedTestHostPlan is { } testHostPlan)
         {
-            try
+            (exitCode, normalization, cleanupLogPath, testHostResults) = await ObserveProducerAsync(async () =>
+            {
+                var (hangPlan, driverInvocation) = BeginTestInvocation();
+                var hosted = await new TestHostProjectRun(
+                    workflow: this,
+                    context: context,
+                    state: state,
+                    plan: testHostPlan,
+                    driverInvocation: driverInvocation,
+                    testResults: testResults,
+                    hangPlan: hangPlan,
+                    logFile: logFile).RunAsync();
+                if (hosted.HangResultsDirectory is { } hangResultsDirectory)
+                {
+                    state.OwnedResultsDirectory = hangResultsDirectory;
+                }
+
+                InspectHangDiagnostics(state, outputDirectory);
+                return (hosted.ExitCode, hosted.Normalization, hosted.Hosts);
+            });
+        }
+        else
+        {
+            using var operation = supervisor.Start(
+                "project",
+                project.RelativePath,
+                entry.ExecutionIndex,
+                log: ToArtifactPath(outputDirectory, logFile),
+                commandOptions: ["test", "--configuration", "-v"]);
+            (exitCode, normalization, cleanupLogPath, testHostResults) = await ObserveProducerAsync(async () =>
             {
                 var build = state.Reload.RequiresSeparateBuild && !skipBuildDuringTests && !state.Reload.Inputs.NoBuild
                     ? await BuildBeforeReloadCheckAsync(request, resolution, state, operation, logFile, cancellationToken)
                     : null;
                 if (build is { ExitCode: not 0 })
                 {
-                    // An implicit build failure belongs to this project. Other slots can still produce coverage.
-                    processResult = build;
+                    // A failed implicit build has no test invocation or results. Other projects can still run.
                     testResults = [];
-                    normalization = new("missing", null, "Project build failed before test execution.");
+                    return (build.ExitCode, new CoverageRunDriverNormalization("missing", null, "Project build failed before test execution."), null);
                 }
-                else
+
+                cancellationToken.ThrowIfCancellationRequested();
+                var reload = state.Reload;
+                if (build is not null)
                 {
-                    (processResult, normalization, cleanupLogPath) = await RunTestsAsync(operation, builtSeparately: build is not null);
+                    var current = await RevalidateReloadAsync(request, resolution with { Projects = [project] }, supervisor, cancellationToken);
+                    reload = current[project.FullPath];
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                supervisor.ThrowIfFailed();
-                throw;
-            }
-            finally
-            {
-                foreach (var path in producerPaths) request.ArtifactSession?.Inventory.RecordAfterWrite(path, beforeProducer[path]);
-            }
+
+                var (hangPlan, driverInvocation) = BeginTestInvocation();
+                var args = CreateTestArguments(build is null ? request : request with { NoRestore = true },
+                    project, driverInvocation, testResults, skipBuildDuringTests || build is not null, hangPlan, reload);
+                var processResult = await _dependencies.ProcessRunner.RunAsync(
+                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
+                    {
+                        AppendOutput = build is not null,
+                        EnvironmentOverrides = reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
+                    },
+                    cancellationToken);
+                InspectHangDiagnostics(state, outputDirectory);
+                operation.Transition("finalizing");
+                return (processResult.ExitCode, await NormalizeProjectAsync(request, driverInvocation, supervisor, cancellationToken), null);
+            });
         }
+
         var seconds = ElapsedSeconds(started);
 
         await console.WriteOutputAsync(
-            $"[{entry.ExecutionIndex + 1}/{resolution.Projects.Count}] finished {project.RelativePath} in {seconds}s (exit {processResult.ExitCode})",
+            $"[{entry.ExecutionIndex + 1}/{resolution.Projects.Count}] finished {project.RelativePath} in {seconds}s (exit {exitCode})",
             cancellationToken);
-        if (processResult.ExitCode != 0)
+        if (exitCode != 0)
         {
             await console.WriteErrorAsync($"Test run failed for {project.RelativePath}; log: {logFile}", cancellationToken);
             await WriteHangSummaryAsync(state, console, CancellationToken.None);
@@ -2590,64 +2737,96 @@ internal sealed class CoverageRunWorkflow
             entry.DurationSource,
             entry.ScheduleReason,
             seconds,
-            processResult.ExitCode,
+            exitCode,
             logFile,
             testResults,
             normalization.CoverageFile,
             CoverageRunDriverPreflight.DriverName(request.CoverageDriver),
-            state.OwnedResultsDirectory is null
+            invocationDirectory is null
                 ? null
-                : Path.GetRelativePath(outputDirectory, state.OwnedResultsDirectory).Replace('\\', '/'),
+                : ToArtifactPath(outputDirectory, invocationDirectory),
             normalization.Status,
             normalization.Cause,
             cleanupLogPath,
-            normalization.CleanupDiagnostic);
-
-        async Task<(CoverageRunProcessResult Result, CoverageRunDriverNormalization Normalization, string? CleanupLog)>
-            RunTestsAsync(CoverageRunOperation operation, bool builtSeparately)
+            normalization.CleanupDiagnostic)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var reload = state.Reload;
-            if (builtSeparately)
-            {
-                var current = await RevalidateReloadAsync(request, resolution with { Projects = [project] }, supervisor, cancellationToken);
-                reload = current[project.FullPath];
-            }
+            TestHosts = testHostResults,
+        };
+
+        // Charge any separate build against the deadline before computing the test's blame timeout.
+        (CoverageRunHangPlan HangPlan, CoverageRunDriverInvocation Invocation) BeginTestInvocation()
+        {
             var hangPlan = CoverageRunHangPolicy.Plan(request);
-            var driverInvocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
-            if (driverInvocation.RawResultsDirectory is not null)
-                request.ArtifactSession?.Inventory.RecordFreshTree(driverInvocation.RawResultsDirectory);
-            var args = CreateTestArguments(builtSeparately ? request with { NoRestore = true } : request,
-                project, driverInvocation, testResults, skipBuildDuringTests || builtSeparately, hangPlan, reload);
+            var invocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
+            invocationDirectory = invocation.RawResultsDirectory;
+            if (invocationDirectory is not null)
+                request.ArtifactSession?.Inventory.RecordFreshTree(invocationDirectory);
             state.InvocationId = Guid.NewGuid().ToString("N");
-            state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
+            state.OwnedResultsDirectory = invocationDirectory;
             state.HangPlan = hangPlan;
-            var result = await _dependencies.ProcessRunner.RunAsync(
-                new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
+            return (hangPlan, invocation);
+        }
+
+        // Both ways of running a project end the same way: the canonical report and any cleanup diagnostic are
+        // recorded, a cancellation reports the watchdog's failure first, and every producer path is observed.
+        async Task<(int ExitCode, CoverageRunDriverNormalization Normalization, string? CleanupLogPath, IReadOnlyList<CoverageRunTestHostResult>? Hosts)> ObserveProducerAsync(
+            Func<Task<(int ExitCode, CoverageRunDriverNormalization Normalization, IReadOnlyList<CoverageRunTestHostResult>? Hosts)>> run)
+        {
+            try
+            {
+                var (ranExitCode, produced, hosts) = await run();
+                if (produced.Status == "produced")
+                    request.ArtifactSession?.Inventory.RecordFile(PathUtils.PathUnder(projectOutputDirectory, "coverage.cobertura.xml"));
+                if (produced.CleanupDiagnostic is null)
                 {
-                    AppendOutput = builtSeparately,
-                    EnvironmentOverrides = reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
-                },
-                cancellationToken);
-            InspectHangDiagnostics(state, outputDirectory);
-            operation.Transition("finalizing");
-            var normalized = await CoverageRunDriverStrategy.NormalizeDetailedAsync(
-                driverInvocation,
-                cancellationToken,
-                supervisor.Commit,
-                deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
-                removeRedundantRaw: request.Clean && request.ArtifactRetention == "managed");
-            if (normalized.CoverageFile is { } coverageFile)
-                request.ArtifactSession?.Inventory.RecordFile(coverageFile);
+                    return (ranExitCode, produced, null, hosts);
+                }
 
-            if (normalized.CleanupDiagnostic is null)
-                return (result, normalized, null);
-
-            var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
-                cleanupLogFile, normalized.CleanupDiagnostic, cancellationToken);
-            return (result, normalized with { CleanupDiagnostic = cleanupLog.Diagnostic }, cleanupLog.Written ? cleanupLogFile : null);
+                var cleanupLog = await (_dependencies.AppendCleanupDiagnostic ?? CoverageRunProjectLog.AppendCleanupDiagnosticAsync)(
+                    cleanupLogFile,
+                    produced.CleanupDiagnostic,
+                    cancellationToken);
+                return (
+                    ranExitCode,
+                    produced with { CleanupDiagnostic = cleanupLog.Diagnostic },
+                    cleanupLog.Written ? cleanupLogFile : null,
+                    hosts);
+            }
+            catch (OperationCanceledException)
+            {
+                supervisor.ThrowIfFailed();
+                throw;
+            }
+            finally
+            {
+                foreach (var path in producerPaths) request.ArtifactSession?.Inventory.RecordAfterWrite(path, beforeProducer[path]);
+            }
         }
     }
+
+    /// <summary>
+    /// Publishes a project's canonical coverage report from its raw results. A project run in one host and a project
+    /// merged from several hosts both end here, so they keep and remove the same files.
+    /// </summary>
+    private Task<CoverageRunDriverNormalization> NormalizeProjectAsync(
+        CoverageRunRequest request,
+        CoverageRunDriverInvocation driverInvocation,
+        CoverageRunWatchdogSupervisor supervisor,
+        CancellationToken cancellationToken) =>
+        CoverageRunDriverStrategy.NormalizeDetailedAsync(
+            driverInvocation,
+            cancellationToken,
+            supervisor.Commit,
+            deleteStagedFile: _dependencies.DeleteStagedCoverageFile,
+            removeRedundantRaw: request.RemovesRedundantArtifacts);
+
+    /// <summary>Gets a project's artifact directory, <c>projects/&lt;slug&gt;</c> under the run's output.</summary>
+    private static string ProjectOutputDirectory(string outputDirectory, CoverageRunProject project) =>
+        PathUtils.PathUnder(outputDirectory, "projects", project.Slug);
+
+    /// <summary>Gets the <c>dotnet test</c> log in a project's artifact directory.</summary>
+    private static string ProjectLogFile(string projectOutputDirectory) =>
+        PathUtils.PathUnder(projectOutputDirectory, "dotnet-test.log");
 
     private static IReadOnlyList<string> CreateTestArguments(
         CoverageRunRequest request,
@@ -2656,7 +2835,8 @@ internal sealed class CoverageRunWorkflow
         IReadOnlyList<CoverageRunTestResultArtifact> testResults,
         bool skipBuildDuringTests,
         CoverageRunHangPlan hangPlan,
-        CoverageReloadPlan reload)
+        CoverageReloadPlan reload,
+        CoverageRunTestHostArguments? host = null)
     {
         var args = new List<string>
         {
@@ -2678,6 +2858,12 @@ internal sealed class CoverageRunWorkflow
         }
 
         args.AddRange(driverInvocation.OwnedArguments);
+        if (host is not null)
+        {
+            args.Add("--filter");
+            args.Add(host.Filter);
+            args.Add($"-p:OutDir={host.OutputCopyDirectory}{Path.DirectorySeparatorChar}");
+        }
 
         if ((request.NoRestore || reload.IsMixed) && !reload.Inputs.NoRestore)
         {
@@ -2691,7 +2877,7 @@ internal sealed class CoverageRunWorkflow
 
         AppendHangArguments(args, request.TestArguments, hangPlan);
 
-        CoverageRunDriverStrategy.AppendCollectorRunSettings(request, args);
+        CoverageRunDriverStrategy.AppendCollectorRunSettings(request, args, includeJson: host is not null);
         reload.Complete(args);
         return args;
     }
@@ -3122,8 +3308,16 @@ internal sealed class CoverageRunWorkflow
                         exclusive = entry.Project.IsExclusive,
                         log = ToArtifactPath(
                             outputDirectory,
-                            result?.LogFile ?? Path.Join(outputDirectory, "projects", entry.Project.Slug, "dotnet-test.log")),
+                            result?.LogFile ?? ProjectLogFile(ProjectOutputDirectory(outputDirectory, entry.Project))),
                         coverageDriver = result?.CoverageDriver ?? CoverageRunDriverPreflight.DriverName(request.CoverageDriver),
+                        hosts = result?.TestHosts?.Select(host => new
+                        {
+                            host = host.Host,
+                            seconds = host.Seconds,
+                            exitCode = host.ExitCode,
+                            log = ToArtifactPath(outputDirectory, host.LogFile),
+                            listedTests = host.ListedTests,
+                        }),
                         invocationDirectory = result?.InvocationDirectory
                             ?? (state.OwnedResultsDirectory is null ? null : ToArtifactPath(outputDirectory, state.OwnedResultsDirectory)),
                         hangDiagnostics = state.HangPlan is null
@@ -3915,7 +4109,11 @@ internal sealed record CoverageProjectRunResult(
     string? CoverageArtifactStatus = null,
     string? CoverageArtifactCause = null,
     string? CoverageCleanupLogFile = null,
-    string? CoverageCleanupDiagnostic = null);
+    string? CoverageCleanupDiagnostic = null)
+{
+    /// <summary>Gets each test host's outcome when the project ran split across hosts; otherwise <see langword="null"/>.</summary>
+    public IReadOnlyList<CoverageRunTestHostResult>? TestHosts { get; init; }
+}
 
 /// <summary>
 /// Appends secondary coverage-run diagnostics to a non-replayed project-local log without changing the primary outcome.

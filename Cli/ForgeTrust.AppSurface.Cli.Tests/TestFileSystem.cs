@@ -1,10 +1,13 @@
+using System.Diagnostics;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Creates bounded temporary filesystem fixtures for cleanup-command tests.</summary>
-internal sealed class TestDirectory(string path) : IDisposable
+internal sealed class TestDirectory(string path) : IDisposable, IAsyncDisposable
 {
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
+
     /// <summary>Gets the physical temporary-directory path.</summary>
     public string Path { get; } = path;
 
@@ -47,6 +50,38 @@ internal sealed class TestDirectory(string path) : IDisposable
                     File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
             }
             Directory.Delete(Path, recursive: true);
+        }
+    }
+
+    /// <summary>Removes the temporary root, allowing time for a process that used it to finish exiting.</summary>
+    /// <remarks>
+    /// Use <c>await using</c> when the test, or the code it calls, can kill a child process that works in this directory,
+    /// such as a Git probe that hits its deadline or output limit. Otherwise <see cref="Dispose"/> is enough.
+    /// </remarks>
+    public ValueTask DisposeAsync() => DisposeAsync(waitForRetry: null);
+
+    /// <summary>Removes the temporary root, retrying Windows sharing violations for up to five seconds.</summary>
+    /// <param name="waitForRetry">Replaces the 100 ms wait before each retry.</param>
+    /// <remarks>
+    /// A process can hold its working directory or an open file briefly after its command ends or is killed. Any other
+    /// failure, or a violation that outlasts the limit, fails the test.
+    /// </remarks>
+    internal async ValueTask DisposeAsync(Func<Task>? waitForRetry)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                Dispose();
+                return;
+            }
+            catch (IOException exception) when (OperatingSystem.IsWindows()
+                && exception.HResult == WindowsSharingViolation
+                && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5))
+            {
+                await (waitForRetry?.Invoke() ?? Task.Delay(TimeSpan.FromMilliseconds(100)));
+            }
         }
     }
 }

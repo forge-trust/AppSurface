@@ -888,7 +888,9 @@ Options:
 - `--exclude-test-project`: Repeatable normalized segment glob that excludes matching solution-discovered test projects from coverage execution. It cannot be combined with `--test-project`, and every pattern must match at least one discovered test project.
 - `--output`: Coverage output directory. Defaults to `TestResults/coverage-merged`.
 - `--configuration`: Build/test configuration. Defaults to `Debug`.
-- `--parallelism`: Positive integer for non-exclusive test project concurrency. Defaults to `1`.
+- `--parallelism`: Positive integer for how many non-exclusive test processes run at once. A project that runs in one host is one process; each [test host](#coverage-run-test-hosts) of a project is one process. Defaults to `2`. Exclusive projects and a run of exactly one project are not bound by it.
+- `--no-test-hosts`: Runs every project in one test host, even when it declares `TestHosts`. See [test hosts](#coverage-run-test-hosts).
+- `--test-host-parallelism`: Most test hosts of one project that run at once. `0` (the default) uses half the logical processors, and never more than the project has hosts. On a machine with 3 or fewer logical processors that is 1, so projects run in one host and the run log says so; set the option explicitly on small CI runners that should still split. A non-exclusive project in a run of several projects is also bound by `--parallelism`.
 - `--schedule`: Project scheduling mode. Use `input-order` for stable input order or `longest-first` to start longer non-exclusive projects first. Defaults to `input-order`.
 - `--schedule-timings`: Explicit `timings.json` file for `--schedule longest-first`. When omitted, longest-first reads the previous `timings.json` from the current output directory before cleanup.
 - `--priority-test-project`: Repeatable non-exclusive project path or file name to schedule before duration-sorted projects when `--schedule longest-first` is used.
@@ -976,7 +978,9 @@ Artifacts are local and private by default:
 - `projects/<project-name-hash>/coverage-project.json`: Schema-versioned project identity manifest consumed by PackageIndex proof; it contains the normalized solution-relative project path and CLI-owned slug.
 - `projects/<project-name-hash>/collector-results/<run-id>/`: Unique raw collector attachment tree retained for diagnosis.
 - Invocation-owned VSTest sequence files (`Sequence.xml`, `Sequence_<id>.xml`, or `<id>_Sequence.xml`): Preserved under the current invocation's results directory when available; inspect locally alongside the safe last-started-test summary.
-- `projects/<project-name-hash>/dotnet-test.log` contains the project's full `dotnet test` output, preceded by any [separate implicit build](#test-configuration-reload) output. The console shows a [bounded replay](#project-log-replay).
+- `projects/<project-name-hash>/dotnet-test.log` contains the project's full `dotnet test` output, preceded by any [separate implicit build](#test-configuration-reload) output. The console shows a [bounded replay](#project-log-replay). For a project that ran in [test hosts](#coverage-run-test-hosts), it holds every host's log in host order, each under a `--- test host <name> (exit <code>, <seconds>s, <count> tests listed) ---` line.
+- `projects/<project-name-hash>/hosts/_all/list-tests.log` and `projects/<project-name-hash>/hosts/<host>/list-tests.log`: The unfiltered and per-host test listings used for the partition check, when the project ran in test hosts.
+- `projects/<project-name-hash>/hosts/<host>/`: One host's `dotnet-test.log`, its raw `collector-results/<run-id>/` tree (Coverlet JSON, and Cobertura when the run keeps it), its own `coverage.cobertura.xml` until the project report is published, and `junit.xml` when managed test results are on. After a clean run with `--artifact-retention managed` (the defaults) publishes the project report, the hosts' Cobertura files are removed, so the project directory holds exactly one `coverage.cobertura.xml`, as a project without hosts does. `--no-clean` or `--artifact-retention full` keeps them. The project's `collector-results/<run-id>/test-hosts/coverage.cobertura.xml` is the combined report before normalization.
 - `projects/<project-name-hash>/coverage-normalization.log`: Secondary collector-artifact cleanup diagnostics that are intentionally not replayed to the console.
 - `coverage-watchdog.json`: Latest classified watchdog warning or termination, when one occurs.
 - `.appsurface-coverage-output`: Ownership marker containing `AppSurface coverage output directory`; it allows future runs to clean only known AppSurface-owned artifacts.
@@ -1029,6 +1033,63 @@ Use this GitHub Actions shape for a private pull request workflow that already h
 ```
 
 GitHub's default `pull_request` checkout is the synthetic merge commit. `fetch-depth: 2` brings in the merge commit and its base parent, so `--diff-base HEAD^1` reports the pull request changes as tested by the job without fetching the full repository. If `fetch-depth: 2` is omitted, `actions/checkout` fetches only `HEAD`, `HEAD^1` is unavailable, and the gate fails closed with `ASCOV010`. If a workflow checks out the pull request head instead, use a head-vs-base source for that same tree; do not reuse merge-ref coverage artifacts with a head diff.
+
+#### Coverage run test hosts
+
+The unfiltered listing, each host listing and the collecting hosts share the [test configuration reload decision](#test-configuration-reload). Discovery forwards the caller's framework, property and environment choices while keeping its own filter and logging. When coverage builds first, it checks both the host declarations and reload settings again before listing tests.
+
+A test project can run its tests in several test host processes at once. This helps a project whose slow test collections must stay serial inside one process (they change environment variables, the working directory or the console) and so queue behind each other. The [test sharding guide](../../guides/test-sharding.md) explains how to choose hosts and how the same declaration works for plain `dotnet test`.
+
+A project opts in with one MSBuild property and a trait on its tests:
+
+```xml
+<PropertyGroup>
+  <TestHosts>coverage-workflow;coverage-native</TestHosts>
+</PropertyGroup>
+```
+
+```csharp
+[Trait("TestHost", "coverage-workflow")]
+public sealed class CoverageWorkflowTests { }
+```
+
+`coverage run` then starts one `dotnet test` per named host, with `--filter TestHost=<name>`, and one `default` host with `--filter "TestHost!=<a>&TestHost!=<b>"` for every other test. Together the hosts run exactly the tests of a one-host run.
+
+What `coverage run` does for a project with hosts:
+
+1. **Checks the partition.** It lists the project's tests once without a filter and once per host, against the uninstrumented build output. Every listed test must be listed by exactly one host. Otherwise the project fails with `ASCOV144` before any test runs.
+2. **Gives each host its own copy of the build output.** Coverlet rewrites assemblies in place, so two collecting hosts must never share a directory. The copy renames the first directory of the output path under the project (`bin.host-<name>-<id>/Debug/net10.0/`), so it keeps its depth and its configuration and framework directory names. Tests that walk up from their base directory, or read those names to find a sibling project's output, behave as before. Add `*.host-*/` to `.gitignore`, and add `<DefaultItemExcludes>$(DefaultItemExcludes);*.host-*/**</DefaultItemExcludes>` to the project (or a `Directory.Build.props`) so a copy a killed run left behind is never picked up by the SDK's default `Compile`, `None` or `Content` globs. It is deleted when the host ends. On file systems with copy-on-write clones (APFS, Btrfs, XFS with reflink) a copy uses almost no extra disk; elsewhere it costs the size of the output per running host.
+3. **Runs the hosts side by side.** Each host collects Coverlet JSON and Cobertura. How many run at once depends on the project:
+   - A **non-exclusive** project draws from the `--parallelism` budget. That option bounds test processes, and a host counts as one, the same as a project that runs in one host. With `--parallelism 4`, a project with six hosts and two one-host projects never have more than four test processes between them. This is what lets a project with serialized test collections use the parallel slots without being marked exclusive.
+   - An **exclusive** project, or the **only project** of a run (for example `--test-project X`), runs with nothing else, so only `--test-host-parallelism` bounds its hosts.
+4. **Combines the hosts' coverage into one project report.** Line hits are summed. Branch coverage is combined per branch arm from the JSON reports, because Cobertura records only a covered count per line and cannot say which arms two hosts took. Rates are recomputed with Coverlet's rounding. The result is the report a one-host run would write, apart from hit counts that differ from run to run anyway. If two hosts report different methods, lines or arms the project fails with `ASCOV145`; nothing is guessed.
+5. **Publishes the same per-project files as before**: one `coverage.cobertura.xml`, one `coverage-project.json`, one `dotnet-test.log`, one JUnit file and one row in `timings.json`. The row gains a `hosts` array with each host's `host`, `seconds`, `exitCode`, `log` and `listedTests`; it is `null` for a project that ran in one host. The project's exit code is the first failing host's.
+
+Hosts are used only when all of the following hold. Otherwise the project runs in one host exactly as it always has, and the run log says why (`Test hosts: <project> runs in one host (<reason>).`):
+
+- **At least two of its hosts may run at once.** A non-exclusive project is bound by `--parallelism` and `--test-host-parallelism`; an [exclusive](#exclusive-project-policy-file) project, and the only project of a run, by `--test-host-parallelism` alone. With a limit of one, hosts would only run one after another, so the project stays in one host.
+- **The collector driver is selected.** The `msbuild` driver stays single-host.
+- **Tests run with `--no-build`**: a solution run, `--build`, or `--no-build`. A host needs finished output to copy.
+- **No test argument selects or lists tests** (`--filter`, `--list-tests`, a `TestCaseFilter` setting) or moves the output (`OutDir`, `--output`, `-o`). A caller's filter is honored as given and is not combined with host filters. The partition check lists the default build output, so a run whose tests read another output would check the wrong build.
+- **No logger writes one fixed file.** A `--logger` value, or a `--test-argument` logger, with `LogFilePath=` would be written by every host, and the file would end up holding one host's results. Loggers that write per run, such as `trx;LogFileName=`, go to each host's own results directory and keep hosts on.
+- **`--no-test-hosts` is not passed.** Under `--no-test-hosts` the `TestHosts` list is not checked either, so an invalid list does not stop the run.
+
+A project that sets `TargetFrameworks` always runs in one host under `coverage run`, and the run log has no line for it, because `coverage run` reads one build output per project. Plain `dotnet test` still splits each framework's run into its hosts; see [test sharding](../../guides/test-sharding.md#when-sharding-steps-aside).
+
+The host names are checked before the run: each is 1 to 64 letters, digits, `.`, `_` or `-`, starts with a letter or digit, is not `default` in any case, and is listed once. An invalid list fails with `ASCOV143`. The partition check runs its listings with `DOTNET_CLI_UI_LANGUAGE=en`, because it reads the English header that `dotnet test --list-tests` prints, so a machine set to another language still uses hosts.
+
+Pitfalls:
+
+- **A test with two listed `TestHost` traits fails the partition check.** It would run twice.
+- **An unlisted or mistyped trait value is not an error.** The test runs in `default`. Only names in `TestHosts` get a host.
+- **A host with no tests is an error**, not an empty success. It usually means a renamed host.
+- **Each host's JUnit file is removed before the host starts**, even under `--no-clean`. The files under `hosts/<name>/` are inputs to the project's JUnit file, so a host that exits without writing one contributes nothing rather than an earlier run's results.
+- **The project's JUnit file is removed when the hosts' files cannot be combined**, for example when one is not JUnit XML. The run prints `Test hosts: Junit results for <project> could not be combined` and publishes no JUnit file for that project, so `--no-clean` cannot leave an earlier run's file in its place.
+- **Automatic hang diagnostics read one results directory.** When a host fails, the last-started-test summary comes from the first failing host whose tests started. A host that stopped with `ASCOV146` before its tests started is skipped, unless every failing host did.
+- **A crash can leave a `bin.host-<name>-<id>` directory in the project directory.** It is safe to delete when no coverage run is active.
+- **A project's `seconds` in `timings.json` includes time its hosts waited for a slot.** In a parallel run that is longer than the same project would take alone, and `--schedule longest-first` reads that value on the next run.
+- **A test that depends on the literal directory name `bin` in its own base path sees `bin.host-<name>-<id>` instead.** Read the name from the path, or keep that test out of hosted projects.
+- **More hosts is not always faster.** Each host is a full test process with its own children. Measure before raising `--test-host-parallelism` above the default.
 
 #### Project log replay
 
@@ -1208,6 +1269,11 @@ Every `ASCOV###` diagnostic includes the problem, likely cause, exact fix, docs 
 | `ASCOV121` | Fail-mode watchdog termination claimed the run. | Inspect the reported watchdog artifact path and project logs; if the path is unavailable, use the ASCOV122 detail, then fix the stall or tune the timeout and rerun. |
 | `ASCOV122` | A bounded watchdog artifact write or promotion failed. | Use a writable dedicated output directory; the process cancellation outcome remains authoritative. |
 | `ASCOV123` | A failed collector-artifact normalization also left its staged temporary file behind. | Inspect the project's `coverageCleanupLog` in `timings.json`, then remove the `.coverage.*.tmp` file after confirming no coverage run is active. |
+| `ASCOV143` | A project's `TestHosts` property names an invalid host, lists `default`, or lists a host twice. No artifact is created. | List each host once, separated by semicolons, using letters, digits, `.`, `_` and `-`, starting with a letter or digit (at most 64 characters). See [test hosts](#coverage-run-test-hosts). |
+| `ASCOV144` | The [test hosts](#coverage-run-test-hosts) of a project do not partition it: a listing failed, a host lists no test, a test is listed by two hosts, or no host lists it. No test of that project ran. | Read the listings under `projects/<project-name-hash>/hosts/`. Remove the second `TestHost` trait from the named test, fix or remove the empty host, or pass `--no-test-hosts`. |
+| `ASCOV145` | The coverage reports of a project's test hosts could not be combined, because two hosts report different methods, lines or branch arms, or a report is unreadable. The project publishes no report. | Rebuild so every host copies the same output, inspect `projects/<project-name-hash>/hosts/<host>/collector-results/`, or pass `--no-test-hosts`. |
+| `ASCOV146` | A [test host](#coverage-run-test-hosts) could not prepare its files: it could not copy the project's build output, or could not remove an earlier `--no-clean` run's test results from `hosts/<host>/`. The usual causes are a full disk, a locked file or a read-only directory. That host's tests did not run, so the project fails like one whose tests fail (`ASCOV120`); other projects still run. | Free disk space, close the program holding the file or make the directory writable, then rerun; or pass `--no-test-hosts`. |
+| `ASCOV147` | Warning. After a [hosted project](#coverage-run-test-hosts) published its report, a host's own `coverage.cobertura.xml` could not be removed. The project still succeeds, but its directory holds more than one Cobertura report, which the evidence validator refuses. | Remove the named file, or rerun once the program holding it has closed it. |
 
 ### `appsurface coverage gate`
 

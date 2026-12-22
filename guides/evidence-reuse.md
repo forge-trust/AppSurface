@@ -95,7 +95,7 @@ The Contracts package ships canonical emitted-shape references: [contract 1.0](h
 
 ### Small real fixture
 
-Use Bash, Git, .NET SDK 10.0.402, and a clean AppSurface checkout containing the [two-project consumer fixture](../tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/Consumer.slnx). The fixture exercises real coverage and JUnit reporting; its tests create no detached work. Its cooperative promise applies to this fixture, not automatically to your application. Set `APPSURFACE_VERSION` to one exact coordinated candidate version and `CANDIDATE_FEED` to the reviewed feed containing that version. This feature is not supplied by an older released tool. The [package acceptance tool](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md) verifies candidate archive and assembly provenance independently.
+Use Bash, Git, .NET SDK 10.0.405, and a clean AppSurface checkout containing the [two-project consumer fixture](../tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer/Consumer.slnx). The fixture exercises real coverage and JUnit reporting; its tests create no detached work. Its cooperative promise applies to this fixture, not automatically to your application. Set `APPSURFACE_VERSION` to one exact coordinated candidate version and `CANDIDATE_FEED` to the reviewed feed containing that version. This feature is not supplied by an older released tool. The [package acceptance tool](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md) verifies candidate archive and assembly provenance independently.
 
 From that checkout, create a separate fixture repository and keep all reports and stores beside it:
 

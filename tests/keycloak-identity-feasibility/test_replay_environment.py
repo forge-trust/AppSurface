@@ -105,6 +105,9 @@ class ReplayEnvironmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             dotnet_host(self.root, str(sdk))
 
+    def test_replay_host_sdk_matches_the_checkout_pin(self):
+        self.assertEqual(SDK_VERSION, sdk_pin_version(SDK_PIN_PATH.read_bytes()))
+
     def test_qualified_replay_rejects_a_different_checkout_pin_before_sdk_selection(self):
         pin = json.dumps({"sdk": {"version": "10.0.999", "rollForward": "disable"}}).encode()
         with patch("replay_environment.subprocess.run") as run:

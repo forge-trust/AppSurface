@@ -41,7 +41,7 @@ Use the .NET 10 SDK and a `net10.0` test project. Add a project reference from t
 
 In the actual consumer call, pass the AppHost's generated marker in place of the fixture's local `ConsumerAppHost` stand-in. The marker, module, and profile must be public, closed types in the same AppHost assembly. See the [AppHost project-reference guidance](../ForgeTrust.AppSurface.Aspire/README.md#apphost-project-references) for the AppHost-side library/resource distinction.
 
-The portable template targets `net10.0` with Aspire.Hosting, Aspire.Hosting.AppHost, and Aspire.Hosting.Testing **13.6.5**, Microsoft.Extensions.Hosting and Microsoft.Extensions.DependencyInjection **10.0.14**, and transitive MessagePack **2.5.307**. This is the fixture baseline, not an instruction to upgrade an existing consumer. The earlier recorded 13.4.4/10.0.8 output is historical and does not prove the 13.6.5 runtime. Select an exact published AppSurface package version through the chooser and release hub linked in [Release Guidance](#release-guidance); replace `{{PACKAGE_VERSION}}` rather than using a floating version.
+The portable template targets `net10.0` with Aspire.Hosting, Aspire.Hosting.AppHost, and Aspire.Hosting.Testing **13.6.5**, Microsoft.Extensions.Hosting and Microsoft.Extensions.DependencyInjection **10.0.16**, and transitive MessagePack **2.5.307**. This is the fixture baseline, not an instruction to upgrade an existing consumer. The earlier recorded 13.4.4/10.0.8 output is historical and does not prove the 13.6.5 runtime. Select an exact published AppSurface package version through the chooser and release hub linked in [Release Guidance](#release-guidance); replace `{{PACKAGE_VERSION}}` rather than using a floating version.
 
 ### What the portable fixture proves
 
@@ -58,7 +58,7 @@ The test evaluates the resource's environment annotations through [`ExecutionCon
 The fixture also verifies that the scenario selection does not change any of the four `SKOOLIT_QA_*` process variables. The passing 13.6.5 minimum-consumer run compiles and runs the complete fixture with warnings treated as errors. Its output marker is:
 
 ```text
-PORTABLE_GRAPH_PROOF SkoolitSourceCommit=a589f164ef3346d4ecf8bf39b8a73ec71ea1cb1e ProviderAssembly=Microsoft.Extensions.DependencyInjection Aspire=13.6.5 Hosting=10.0.14 receiptsOn=true/SeededInternal/household_dev_billing receiptsOff=false/Disabled/
+PORTABLE_GRAPH_PROOF SkoolitSourceCommit=a589f164ef3346d4ecf8bf39b8a73ec71ea1cb1e ProviderAssembly=Microsoft.Extensions.DependencyInjection Aspire=13.6.5 Hosting=10.0.16 receiptsOn=true/SeededInternal/household_dev_billing receiptsOff=false/Disabled/
 ```
 
 For future Skoolit implementation tracked in [case #1259](https://github.com/forge-trust/skoolit/issues/1259), keep all four selectors in one consumer-owned immutable per-call value and inject it through `ConfigureActivationServices`. This is implementation guidance, not evidence of adoption. Preserve the existing parsing contract:

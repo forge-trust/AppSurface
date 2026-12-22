@@ -6,6 +6,9 @@
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
     <DefineConstants>$(DefineConstants);ASPIRE_RELOAD_CONTRACT</DefineConstants>
+
+    <!-- One test host per name; see guides/test-sharding.md. Names match [Trait("TestHost", ...)]. -->
+    <TestHosts>path-policy-a;path-policy-b;native-consumer;packed-reuse;candidate-packaging</TestHosts>
   </PropertyGroup>
 
   <ItemGroup>

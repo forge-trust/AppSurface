@@ -107,6 +107,8 @@ The [MSBuild driver](./PathPolicyCompilerBatch.cs) uses [escaped paths](./PathPo
 
 For [response-file inventory](./PathPolicyBuildSettings.cs), quote the filename inside `-getResultOutputFile:"…"`. MSBuild treats percent escapes literally in this switch. An unquoted comma or semicolon can redirect the JSON to a shorter filename outside the scratch directory even when MSBuild reports success.
 
+[Individual compiler captures](./PathPolicyCompilation.cs) keep NuGet restore warnings in the SDK log. Each build, including a forced retry, writes compiler JSON to a fresh file inside the isolated snapshot. The validator reads it only after a successful build and removes it after the attempt. Use a simple filename because `dotnet build` can strip quotes from an absolute path. Project builds resolve it from the snapshot root and file-based builds resolve it beside the entry file.
+
 Before admitting an owner the filter verifies that its effective `CustomAfterMicrosoftCommonTargets` points to the injected file and that the file defines the active `PathPolicyCapture` target. The [SDK drivers and filter](./PathPolicyBuildSettings.cs) share these names. A project using `TreatAsLocalProperty` can replace the hook with an optional import that never loads. The validator captures such owners individually. A compiler error in an admitted batch fails the check immediately.
 
 The [project graph](./PathPolicyProjectGraph.cs) checks for projects that write to the same evaluated `ProjectAssetsFile`, `MSBuildProjectExtensionsPath` or `IntermediateOutputPath`. This can happen when two projects share a directory or redirect their intermediate outputs. The validator keeps those projects and their transitive callers out of shared restore and compilation. The [filter](./PathPolicyInventoryTask.cs) repeats the check before compilation because restored imports can change these paths.
@@ -620,7 +622,7 @@ and Cobertura report hash. On a [rerun](#rerunning-failed-coverage-jobs), the co
 The replay must match that attempt even when `--evidence-attempt` selects an earlier attempt for the collection
 receipt. The receipt, replay result and each case reject duplicate, missing or unexpected fields.
 The result must list N01, N02, and N03 exactly once, in order, with successful case records. The SDK is
-`10.0.402`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
+`10.0.405`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
 Replay input, collection output and temporary merge staging must be disjoint. A trailing directory
 separator does not change that check. Directories with a shared name prefix may be siblings.
 The bounded XML reader rejects DTDs, processing instructions, external references, source paths outside the
@@ -765,7 +767,7 @@ size. The helper checks the decoded bytes against the directory entry's CRC befo
 
 Run the offline [contracts](https://github.com/forge-trust/AppSurface/blob/main/tests/coverage-schedule-history/contracts.cs)
 from the repository root with the SDK pinned by
-[`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), currently `10.0.402` or a newer .NET 10 SDK.
+[`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), currently `10.0.405` or a newer .NET 10 SDK.
 
 ```sh
 dotnet run --file tests/coverage-schedule-history/contracts.cs
@@ -1001,7 +1003,7 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 
 Pass `--no-restore true` after restoring every candidate project with the locked graph. The build workflow uses this option to prepare the entire packed-journey feed on each native runner before starting coverage collection.
 
-The native acceptance workflow uses `neutral` to prepare the CLI and three coverage libraries, then `extend-neutral` to add five reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
+The native acceptance workflow uses `neutral` to prepare the CLI and four coverage libraries (Core, Evidence.Contracts, Evidence.Coverage and Coverage), then `extend-neutral` to add four reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
 
 Feed preparation checks the complete mode-specific archive inventory before writing. A missing neutral prerequisite or an existing reuse archive reports the affected package ID. Newly built packages are stamped with the supplied full commit. A pack command failure reports the stage and exit code and includes the redacted output retained under `pack-logs`.
 
@@ -1019,12 +1021,12 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 
 This command requires `--feed`, `--version`, `--source-commit`, `--dotnet`, and `--output`. Each option
 requires an explicit value. The feed must contain same-version packages for `ForgeTrust.AppSurface.Cli`,
-`ForgeTrust.AppSurface.Evidence.Contracts`, `ForgeTrust.AppSurface.Evidence.Planner`,
+`ForgeTrust.AppSurface.Core`, `ForgeTrust.AppSurface.Evidence.Contracts`, `ForgeTrust.AppSurface.Evidence.Planner`,
 `ForgeTrust.AppSurface.Evidence.Readiness`, `ForgeTrust.AppSurface.Evidence.Coverage`,
-`ForgeTrust.AppSurface.Coverage`, and `ForgeTrust.AppSurface.Evidence.Aspire`. Admission also checks
-`ForgeTrust.AppSurface.Evidence.Cli` and `ForgeTrust.AppSurface.Core` when their separate archives are
-present. If the Evidence.Cli archive declares Core, the feed must include the matching Core archive.
-The proof compares that archive's assembly bytes with the bundled and installed copies. The candidate
+`ForgeTrust.AppSurface.Coverage`, and `ForgeTrust.AppSurface.Evidence.Aspire`. Core is required because
+`ForgeTrust.AppSurface.Evidence.Coverage` depends on it. Admission also checks
+`ForgeTrust.AppSurface.Evidence.Cli` when its separate archive is present.
+The proof compares the Core archive's assembly bytes with the bundled and installed copies. The candidate
 version and private dependency edges must match exactly, and every package's repository commit metadata
 must match the supplied 40- or 64-character source commit.
 

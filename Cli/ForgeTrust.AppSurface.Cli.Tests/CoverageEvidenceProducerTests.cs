@@ -442,6 +442,7 @@ public sealed partial class CoverageEvidenceProducerTests
     {
         private const string Cobertura = "<coverage lines-covered=\"10\" lines-valid=\"10\" branches-covered=\"10\" branches-valid=\"10\" line-rate=\"1\" branch-rate=\"1\"><packages /></coverage>";
 
+        private readonly TaskCompletionSource _allTestsActive = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _activeTests;
         private int _maxConcurrentTests;
 
@@ -474,6 +475,7 @@ public sealed partial class CoverageEvidenceProducerTests
                 }
                 var activeTests = Interlocked.Increment(ref _activeTests);
                 InterlockedExtensions.Max(ref _maxConcurrentTests, activeTests);
+                if (activeTests == projectCount) _allTestsActive.TrySetResult();
                 var resultsIndex = request.Arguments.ToList().FindIndex(argument => string.Equals(argument, "--results-directory", StringComparison.Ordinal));
                 Assert.True(resultsIndex >= 0);
                 var collectorDirectory = Path.Join(request.Arguments[resultsIndex + 1], "collector");
@@ -482,7 +484,9 @@ public sealed partial class CoverageEvidenceProducerTests
                 {
                     if (projectCount > 1)
                     {
-                        await Task.Delay(100, cancellationToken);
+                        // Hold every project until all are active, so a slow machine cannot hide the overlap. A producer
+                        // that runs them one at a time still finishes after the limit and reports the lower maximum.
+                        await Task.WhenAny(_allTestsActive.Task, Task.Delay(TimeSpan.FromSeconds(10), cancellationToken));
                     }
 
                     await File.WriteAllTextAsync(Path.Join(collectorDirectory, "coverage.cobertura.xml"), Cobertura, cancellationToken);

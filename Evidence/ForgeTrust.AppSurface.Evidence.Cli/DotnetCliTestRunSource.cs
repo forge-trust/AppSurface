@@ -7,7 +7,7 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// <summary>One declared test project resolved for execution.</summary>
 /// <param name="DeclaredPath">The repository-relative path from the policy.</param>
 /// <param name="FullPath">The absolute project file path.</param>
-/// <param name="Filter">The declared VSTest filter, or <see langword="null"/>.</param>
+/// <param name="Filter">The VSTest filter to run: the declared filter, the filter of the declared group, or <see langword="null"/>.</param>
 internal sealed record TestRunProject(string DeclaredPath, string FullPath, string? Filter)
 {
     /// <summary>Gets the directory every child process for this project runs in.</summary>
@@ -71,9 +71,10 @@ internal interface ITestRunSource
 /// </summary>
 /// <remarks>
 /// <para>
-/// Listing rule (strict): split standard output on LF and strip one trailing CR; exactly one line must equal
-/// <see cref="ListingMarker"/>; after it every non-empty line must be four spaces followed by a non-space character,
-/// or the zero-match notice. Anything else fails closed as <c>DiscoveryFailed/ListingShapeUnrecognized</c>.
+/// Listing rule (strict): the output is read by <see cref="DotnetTestListing" />, the reader shared with
+/// <c>appsurface coverage run</c> test hosts, which owns the line format. Discovery requires exactly one marker line and
+/// no line the reader does not recognize as a test name, except the zero-match notice (<see cref="ZeroMatchNoticePrefix"/>).
+/// Anything else fails closed as <c>DiscoveryFailed/ListingShapeUnrecognized</c>.
 /// </para>
 /// <para>
 /// Results rule: only <c>UnitTestResult</c> elements directly under <c>Results</c> count, and the
@@ -94,7 +95,7 @@ internal interface ITestRunSource
 internal sealed class DotnetCliTestRunSource : ITestRunSource
 {
     /// <summary>The line that precedes the test names in <c>dotnet test --list-tests</c> output.</summary>
-    public const string ListingMarker = "The following Tests are available:";
+    public const string ListingMarker = DotnetTestListing.Marker;
 
     /// <summary>The start of the notice printed when a filter matches no test.</summary>
     public const string ZeroMatchNoticePrefix = "No test matches the given testcase filter";
@@ -282,39 +283,15 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     /// <returns>False when the output does not have exactly the recognized shape.</returns>
     internal static bool TryParseListing(string standardOutput, out IReadOnlyList<string> identities)
     {
-        var names = new List<string>();
-        identities = names;
-        var markers = 0;
-        foreach (var line in standardOutput.Split('\n').Select(static rawLine => rawLine.EndsWith('\r') ? rawLine[..^1] : rawLine))
-        {
-            if (string.Equals(line, ListingMarker, StringComparison.Ordinal))
-            {
-                markers++;
-                continue;
-            }
-
-            if (markers == 0 || line.Length == 0)
-            {
-                continue;
-            }
-
-            if (line.Length > 4 && line.StartsWith("    ", StringComparison.Ordinal) && line[4] != ' ')
-            {
-                names.Add(line[4..]);
-            }
-            else if (!line.StartsWith(ZeroMatchNoticePrefix, StringComparison.Ordinal))
-            {
-                identities = [];
-                return false;
-            }
-        }
-
-        if (markers != 1)
+        var listing = DotnetTestListing.Read(standardOutput);
+        if (listing.Markers != 1
+            || listing.Unrecognized.Any(static line => !line.StartsWith(ZeroMatchNoticePrefix, StringComparison.Ordinal)))
         {
             identities = [];
             return false;
         }
 
+        identities = listing.Names;
         return true;
     }
 
