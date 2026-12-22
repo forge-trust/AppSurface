@@ -126,14 +126,16 @@ internal sealed class SupervisedKeycloakBrandedImage
             string group, string artifact, string original, string replacement)
         {
             var path = $"/opt/keycloak/lib/lib/main/{group}.{artifact}-{original}.jar";
+            var coordinate = new ArtifactCoordinate(group, artifact, original, null, "jar");
             foreach (var operation in groups)
-                foreach (var jar in operation.Group.Replacements)
-                {
-                    if (jar.Original.Coordinate != new ArtifactCoordinate(group, artifact, original, null, "jar")
-                        || jar.Replacement.Coordinate.Version != replacement || jar.Replacement.Destination != path) continue;
-                    VerifyFile(evidence, operation.Id, path, jar.Replacement.Sha256);
-                    return (operation.Group, jar);
-                }
+            {
+                var jar = operation.Group.Replacements.FirstOrDefault(item =>
+                    item.Original.Coordinate == coordinate && item.Replacement.Coordinate.Version == replacement
+                    && item.Replacement.Destination == path);
+                if (jar is null) continue;
+                VerifyFile(evidence, operation.Id, path, jar.Replacement.Sha256);
+                return (operation.Group, jar);
+            }
             throw Invalid();
         }
     }
@@ -179,19 +181,26 @@ internal sealed class SupervisedKeycloakBrandedImage
     }
 
     /// <summary>Refuses any unapproved existing volume or missing approved volume before creation or reservation.</summary>
+    /// <remarks>Only a fresh or disposable run may omit both the review and the Docker observation.</remarks>
     internal void VerifyVolume(string daemonId, SupervisedVolume? existing)
     {
         if (_existingVolume is null && existing is null) return;
-        if (_existingVolume is not { Identity: var expected } || _existingVolume.DaemonId != daemonId
-            || existing?.Name != expected.Name || existing.CreatedAt != expected.CreatedAt
-            || existing.Mountpoint != expected.Mountpoint)
+        if (existing is null || _existingVolume is not { Identity: { Root: not null } expected } review)
+            throw Invalid();
+
+        if (string.IsNullOrWhiteSpace(review.DaemonId) || !SupervisedDocker.IsSupportedVolumeName(expected.Name)
+            || string.IsNullOrWhiteSpace(expected.CreatedAt) || expected.Mountpoint is not ['/', ..])
+            throw Invalid();
+
+        var approved = new SupervisedVolume(expected.Name, "local", "local", expected.CreatedAt, expected.Mountpoint);
+        if (review.DaemonId != daemonId || existing != approved)
             throw Invalid();
     }
 
     /// <summary>Checks the read-only worker's physical root observation before exposing any reviewed data to a server.</summary>
     internal void VerifyVolumeRoot(VolumeIdentity? actual)
     {
-        if (_existingVolume is not null && _existingVolume.Identity != actual) throw Invalid();
+        if (_existingVolume is not null && (actual?.Root is null || _existingVolume.Identity != actual)) throw Invalid();
     }
 
     private static AppSurfaceKeycloakException Invalid() => new(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration,

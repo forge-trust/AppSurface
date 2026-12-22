@@ -97,7 +97,36 @@ public sealed class BrandedImageTests
             File.WriteAllText(TestPathUtils.PathUnder(temp.Path, "login",
                 fault == "changed-file" ? "footer.ftl" : "extra.css"), "drift");
         }
-        Assert.Throws<AppSurfaceKeycloakException>(options.Validate);
+        var error = Assert.Throws<AppSurfaceKeycloakException>(options.Validate);
+        if (fault == "theme") Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, error.Code);
+    }
+
+    [Fact]
+    public void BrandedLaunchRequiresBothTheRegisteredAndCurrentTheme()
+    {
+        var options = new AppSurfaceKeycloakOptions { SupervisedExecution = new(), RequireIdentitySeed = true };
+        Orchard.Configure(options);
+        var snapshot = options.CreateRegistrationSnapshot();
+        var registered = Assert.IsType<AppSurfaceKeycloakThemeRegistrationState>(snapshot.Theme);
+        var login = snapshot.Options.LoginTheme;
+        var execution = snapshot.Options.SupervisedExecution!;
+        AppSurfaceKeycloakSupervisedRun.VerifyBrandedTheme(registered, login, execution);
+
+        Reject(null, login);
+        Reject(registered, null);
+        Reject(null, null);
+        Reject(registered with { SourceDirectory = "sensitive" }, login);
+        Reject(registered with { TemplateBaselineDigest = "sensitive" }, login);
+        // A missing registration must stop the launch before any source is read or revalidated.
+        Reject(null, new("invalid name", "sensitive", Orchard.Reference));
+
+        void Reject(AppSurfaceKeycloakThemeRegistrationState? registration, AppSurfaceKeycloakThemeOptions? theme)
+        {
+            var error = Assert.Throws<AppSurfaceKeycloakException>(() =>
+                AppSurfaceKeycloakSupervisedRun.VerifyBrandedTheme(registration, theme, execution));
+            Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.OwnershipUnavailable, error.Code);
+            Assert.DoesNotContain("sensitive", error.ToString());
+        }
     }
 
     [Fact]
@@ -107,17 +136,58 @@ public sealed class BrandedImageTests
         var volume = new SupervisedVolume(identity.Name, "local", "local", identity.CreatedAt, identity.Mountpoint);
         var fresh = Orchard.Bind();
         fresh.VerifyVolume("daemon", null);
-        Assert.Throws<AppSurfaceKeycloakException>(() => fresh.VerifyVolume("daemon", volume));
+        fresh.VerifyVolumeRoot(identity);
+        RejectVolume(() => fresh.VerifyVolume("daemon", volume));
         var approved = Orchard.Bind(existing: new("daemon", identity));
         approved.VerifyVolume("daemon", volume);
         approved.VerifyVolumeRoot(identity);
-        Assert.Throws<AppSurfaceKeycloakException>(() => approved.VerifyVolume("other", volume));
-        Assert.Throws<AppSurfaceKeycloakException>(() => approved.VerifyVolume("daemon", null));
-        Assert.Throws<AppSurfaceKeycloakException>(() => approved.VerifyVolume("daemon", volume with { Name = "legacy" }));
-        Assert.Throws<AppSurfaceKeycloakException>(() => approved.VerifyVolume("daemon", volume with { CreatedAt = "later" }));
-        Assert.Throws<AppSurfaceKeycloakException>(() => approved.VerifyVolume("daemon", volume with { Mountpoint = "/other" }));
-        Assert.Throws<AppSurfaceKeycloakException>(() => approved.VerifyVolumeRoot(null));
-        Assert.Throws<AppSurfaceKeycloakException>(() => approved.VerifyVolumeRoot(identity with { Root = new(1, 2, 3, 4, 6) }));
+        RejectVolume(() => approved.VerifyVolume("other", volume));
+        RejectVolume(() => approved.VerifyVolume("daemon", null));
+        RejectVolume(() => approved.VerifyVolume("daemon", volume with { Driver = "other" }));
+        RejectVolume(() => approved.VerifyVolume("daemon", volume with { Scope = "global" }));
+        RejectVolume(() => approved.VerifyVolume("daemon", volume with { Name = "legacy" }));
+        RejectVolume(() => approved.VerifyVolume("daemon", volume with { CreatedAt = "later" }));
+        RejectVolume(() => approved.VerifyVolume("daemon", volume with { Mountpoint = "/other" }));
+        RejectVolume(() => approved.VerifyVolumeRoot(null));
+        RejectVolume(() => approved.VerifyVolumeRoot(identity with { Root = new(1, 2, 3, 4, 6) }));
+    }
+
+    [Fact]
+    public void MalformedVolumeReviewsCannotMatchMissingOrEquallyIncompleteObservations()
+    {
+        var identity = new VolumeIdentity("fixture", "created", "/sensitive", new(1, 2, 3, 4, 5));
+        var volume = new SupervisedVolume(identity.Name, "local", "local", identity.CreatedAt, identity.Mountpoint);
+        var missing = Orchard.Bind(existing: new("daemon", null!));
+        RejectVolume(() => missing.VerifyVolume("daemon", volume));
+        RejectVolume(() => missing.VerifyVolumeRoot(null));
+        var unnamed = Orchard.Bind(existing: new("daemon", identity with { Name = null! }));
+        RejectVolume(() => unnamed.VerifyVolume("daemon", null));
+        RejectVolume(() => unnamed.VerifyVolume("daemon", volume with { Name = null! }));
+        var noRoot = identity with { Root = null! };
+        var incomplete = Orchard.Bind(existing: new("daemon", noRoot));
+        RejectVolume(() => incomplete.VerifyVolume("daemon", volume));
+        RejectVolume(() => incomplete.VerifyVolumeRoot(noRoot));
+    }
+
+    [Theory]
+    [InlineData(" ", "fixture", "created", "/fixture")]
+    [InlineData("daemon", "bad/name", "created", "/fixture")]
+    [InlineData("daemon", "fixture", " ", "/fixture")]
+    [InlineData("daemon", "fixture", "created", null)]
+    [InlineData("daemon", "fixture", "created", "")]
+    [InlineData("daemon", "fixture", "created", "sensitive")]
+    public void MatchingInvalidVolumeFieldsCannotAuthorizeReuse(string daemon, string name, string created, string? mount)
+    {
+        var identity = new VolumeIdentity(name, created, mount!, new(1, 2, 3, 4, 5));
+        var image = Orchard.Bind(existing: new(daemon, identity));
+        RejectVolume(() => image.VerifyVolume(daemon, new(name, "local", "local", created, mount!)));
+    }
+
+    private static void RejectVolume(Action verify)
+    {
+        var error = Assert.Throws<AppSurfaceKeycloakException>(verify);
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, error.Code);
+        Assert.DoesNotContain("sensitive", error.ToString());
     }
 
     [Fact]
@@ -306,9 +376,9 @@ internal static class Orchard
             new KeycloakObservedCheck("file:" + input.DestinationPath!.TrimStart('/'), "sha256:" + input.Sha256,
                 "sha256:" + (fault == "changed-check" ? other : input.Sha256))).ToList();
         foreach (var jar in operations.OfType<KeycloakOperation.ArtifactReplacementGroupOperation>()
-            .SelectMany(operation => operation.Group.Replacements).Select(item => item.Replacement))
+            .SelectMany(operation => operation.Group.Replacements).Select(item => item.Replacement)
+            .Where(jar => fault != "missing-observation" || jar.Sha256 != repair.DerivedSha256))
         {
-            if (fault == "missing-observation" && jar.Sha256 == repair.DerivedSha256) continue;
             checks.Add(new("file:" + jar.Destination.TrimStart('/'), "sha256:" + jar.Sha256, "sha256:" + jar.Sha256));
         }
         var evidence = new VerifiedKeycloakImageEvidence(fault == "plan" ? other : planDigest, image,

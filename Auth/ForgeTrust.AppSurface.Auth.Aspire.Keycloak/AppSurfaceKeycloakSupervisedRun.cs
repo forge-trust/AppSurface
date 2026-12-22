@@ -535,16 +535,26 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         return anchor;
     }
 
+    /// <summary>Rechecks the live branded source against its registration immediately before mounting it.</summary>
+    /// <remarks>Both the registered state and the captured login options are required for branded launch.</remarks>
+    /// <exception cref="AppSurfaceKeycloakException">The theme is missing, invalid or no longer matches its registration.</exception>
+    internal static void VerifyBrandedTheme(AppSurfaceKeycloakThemeRegistrationState? registered,
+        AppSurfaceKeycloakThemeOptions? loginTheme, AppSurfaceKeycloakSupervisedOptions execution)
+    {
+        if (registered is null || loginTheme is null)
+            throw ForSupervisedExecution(OwnershipUnavailable);
+
+        var current = loginTheme.CreateSupervisedRegistration(AppContext.BaseDirectory, execution);
+        if (current.SourceDirectory != registered.SourceDirectory || current.Registration != registered.Registration)
+            throw ForSupervisedExecution(OwnershipUnavailable);
+    }
+
     private async Task<StartedContainer> StartServerAndWaitForTransportAsync(
         SupervisedKeycloakOwnership ownership, string anchorId, CancellationToken ct)
     {
-        // The source is intentionally live after start. Recheck its registration bytes immediately before mounting.
         if (_execution.BrandedImage is not null)
-        {
-            var current = _options.LoginTheme!.CreateSupervisedRegistration(AppContext.BaseDirectory, _execution);
-            if (current.SourceDirectory != _theme?.SourceDirectory || current.Registration != _theme.Registration)
-                throw ForSupervisedExecution(OwnershipUnavailable);
-        }
+            VerifyBrandedTheme(_theme, _options.LoginTheme, _execution);
+
         var serverMounts = new List<OwnedMount> { Mount(ServerPrivate), Mount(Public) };
         if (ownership.Active.VolumeName is { } volume)
             serverMounts.Add(new(volume, ServerDataDirectory, Writable: true, Volume: true));
