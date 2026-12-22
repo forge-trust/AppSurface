@@ -37,7 +37,7 @@ jobs:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
           dotnet-version: |
-            10.0.402
+            10.0.405
 
       - name: Run benchmarks (JSON)
         run: |

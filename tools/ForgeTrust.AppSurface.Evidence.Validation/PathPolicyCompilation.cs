@@ -375,7 +375,8 @@ internal static partial class PathPolicyCompilation
         var arguments = settings.CaptureArguments(key.ProjectPath);
         await workspace.AddFixtureArgumentsAsync(relativeProject, arguments, cancellationToken).ConfigureAwait(false);
 
-        var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
+        var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, workspace.SnapshotRoot, cancellationToken)
+            .ConfigureAwait(false);
         return await workspace.Models.BuildAsync(owner, output, key.ProjectPath, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -391,14 +392,19 @@ internal static partial class PathPolicyCompilation
         var arguments = settings.CaptureArguments(scriptPath);
         arguments.AddRange(["--artifacts-path", artifacts]);
 
-        var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
+        // File-based builds resolve MSBuild result filenames beside the entry file.
+        var output = await CaptureCompilerArgumentsAsync(workspace, stage, arguments, Path.GetDirectoryName(scriptPath)!, cancellationToken)
+            .ConfigureAwait(false);
         var owner = CreateOwner(scriptRelative, output.TargetFramework, workspace.Configuration);
         return await workspace.Models.BuildAsync(owner, output, scriptPath, cancellationToken)
             .ConfigureAwait(false);
     }
 
+    /// <summary>Reads each build's compiler query from a fresh file so restore warnings remain in the SDK log.</summary>
+    /// <remarks>MSBuild resolves the result name in <paramref name="resultDirectory"/> inside the isolated snapshot.
+    /// Pass only a filename because dotnet build can strip quotes around paths containing commas or semicolons.</remarks>
     private static async Task<CompilerCapture> CaptureCompilerArgumentsAsync(CompilerWorkspace workspace,
-        SdkStage stage, List<string> arguments, CancellationToken cancellationToken)
+        SdkStage stage, List<string> arguments, string resultDirectory, CancellationToken cancellationToken)
     {
         arguments.AddRange(CaptureFields.Query);
         var output = await BuildAsync(stage).ConfigureAwait(false);
@@ -419,8 +425,19 @@ internal static partial class PathPolicyCompilation
 
         async Task<CompilerCapture> BuildAsync(SdkStage attempt)
         {
-            var json = await RunSdkQueryAsync(workspace, attempt, arguments, cancellationToken).ConfigureAwait(false);
-            return ParseCompilerCapture(json);
+            var resultName = $".path-policy-{Guid.NewGuid():N}.json";
+            var resultPath = PathUtils.PathUnder(resultDirectory, resultName);
+            var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
+            start.ArgumentList.Add("-getResultOutputFile:" + resultName);
+            try
+            {
+                await RunSdkAsync(workspace, attempt, start, cancellationToken).ConfigureAwait(false);
+                return ParseCompilerCapture(await File.ReadAllTextAsync(resultPath, cancellationToken).ConfigureAwait(false));
+            }
+            finally
+            {
+                File.Delete(resultPath);
+            }
         }
     }
 

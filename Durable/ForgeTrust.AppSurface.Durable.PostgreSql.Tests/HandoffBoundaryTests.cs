@@ -320,7 +320,7 @@ public sealed class HandoffBoundaryTests
         var stateBeforeSaveAsync = await ReadBackendStateAsync(lab.Database.DataSource, ownerPid);
         var queuedSavepoint = transaction.SaveAsync("issue869_queued_savepoint");
         Assert.True(queuedSavepoint.IsCompletedSuccessfully,
-            "The repository-pinned Npgsql 10.0.3 SaveAsync queues SAVEPOINT synchronously without a server round trip.");
+            "The repository-pinned Npgsql 10.0.4 SaveAsync queues SAVEPOINT synchronously without a server round trip.");
         await queuedSavepoint;
         var stateAfterSaveAsync = await ReadBackendStateAsync(lab.Database.DataSource, ownerPid);
         Assert.Equal(stateBeforeSaveAsync.StateChange, stateAfterSaveAsync.StateChange);

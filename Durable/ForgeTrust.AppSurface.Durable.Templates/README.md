@@ -35,6 +35,8 @@ The current authored package graph and the exact v1 generated path inventory are
 
 The generated [central package pins](content/durable-worker/Directory.Packages.props) select OpenTelemetry 1.17.0 to match the packed [Observability dependencies](../../Observability/ForgeTrust.AppSurface.Observability/README.md). Keep those three telemetry pins coordinated when upgrading AppSurface; a lower central pin fails restore with `NU1109` because central transitive pinning remains enabled.
 
+For existing workers, update the `SSH.NET` entry in the generated `Directory.Packages.props` to **2026.0.1** or later and keep central transitive pinning enabled. [Testcontainers](https://www.nuget.org/packages/Testcontainers) accepts older versions that lack the [SCP and SFTP fixes](https://github.com/sshnet/SSH.NET/releases/tag/2026.0.1). Updating the template leaves existing projects unchanged.
+
 The command block is pinned to the current authored coordinated baseline `0.2.0-preview.13`, including the prerelease suffix. Install only a package version present in the selected feed; release verification must use the exact candidate template and matching generated package versions.
 
 The four checkpoint lines are expected contract output, not captured output from this documentation change:

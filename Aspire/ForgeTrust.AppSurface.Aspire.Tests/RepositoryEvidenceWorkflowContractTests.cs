@@ -170,7 +170,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         using var global = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(repository, "global.json")));
         var sdk = global.RootElement.GetProperty("sdk");
         var pinnedSdk = sdk.GetProperty("version").GetString();
-        Assert.Equal("10.0.402", pinnedSdk);
+        Assert.Equal("10.0.405", pinnedSdk);
         Assert.Equal(ObservationCoverageSupplement.RequiredSdk, pinnedSdk);
         // Local builds may use a newer .NET 10 SDK; each worker below still installs only the exact version.
         Assert.Equal("latestFeature", sdk.GetProperty("rollForward").GetString());
@@ -195,7 +195,15 @@ public sealed class RepositoryEvidenceWorkflowContractTests
                     var inputs = step["with"].AsMapping();
                     Assert.Equal("${{ runner.temp }}/appsurface-dotnet", step["env"].AsMapping()["DOTNET_INSTALL_DIR"].AsScalar());
                     var binding = inputs["dotnet-version"].AsScalar().Trim();
-                    Assert.Equal(pinnedSdk, ResolveWorkerSdk(repository, workflowName, workflow, jobId.AsScalar(), step, binding));
+                    // The #780 study replays a frozen checkout. Its receipt records the SDK used by both arms.
+                    var expectedSdk = (workflowName, jobId.AsScalar()) switch
+                    {
+                        ("evidence-profile-replay.yml", "package-gate") or
+                        ("evidence-profile-study.yml", "seed") or
+                        ("evidence-profile-study-arm.yml", "sample") => "10.0.402",
+                        _ => pinnedSdk
+                    };
+                    Assert.Equal(expectedSdk, ResolveWorkerSdk(repository, workflowName, workflow, jobId.AsScalar(), step, binding));
                 }
             }
         }
@@ -792,7 +800,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     [Fact]
     public void NativeWorkflowUsesTheSharedExactSdkSelectorBeforeLockedBuild()
     {
-        Assert.Equal("10.0.402", _workflow["env"].AsMapping()["COVERAGE_SDK_VERSION"].AsScalar());
+        Assert.Equal("10.0.405", _workflow["env"].AsMapping()["COVERAGE_SDK_VERSION"].AsScalar());
 
         var steps = NativeJob["steps"].AsSequence();
         var install = FindStep(steps, "Install exact .NET SDK");
@@ -1575,7 +1583,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(steps, replayContracts) < IndexOf(steps, sdk));
         Assert.True(IndexOf(steps, replayContracts) < IndexOf(steps, themeProof));
         var sdkInputs = sdk["with"].AsMapping();
-        Assert.Equal("10.0.402", sdkInputs["dotnet-version"].AsScalar());
+        Assert.Equal("10.0.405", sdkInputs["dotnet-version"].AsScalar());
         var cacheLockfiles = sdkInputs["cache-dependency-path"].AsScalar()
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         Assert.Contains("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/packages.lock.json", cacheLockfiles);
