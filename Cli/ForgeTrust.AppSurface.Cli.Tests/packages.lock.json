@@ -997,6 +997,7 @@
         "type": "Project",
         "dependencies": {
           "CliWrap": "[3.10.1, )",
+          "ForgeTrust.AppSurface.Core": "[0.1.0, )",
           "ForgeTrust.AppSurface.Evidence.Contracts": "[0.1.0, )"
         }
       },
@@ -1032,6 +1033,12 @@
         "dependencies": {
           "ForgeTrust.AppSurface.Core": "[0.1.0, )",
           "Microsoft.Extensions.Options": "[10.0.16, )"
+        }
+      },
+      "forgetrust.appsurface.postgresql.testing": {
+        "type": "Project",
+        "dependencies": {
+          "Npgsql": "[10.0.4, )"
         }
       },
       "forgetrust.appsurface.releasecontracts": {

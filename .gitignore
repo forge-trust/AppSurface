@@ -21,6 +21,8 @@ x86/
 [Aa][Rr][Mm]64/
 bld/
 [Bb]in/
+# Per-test-host copies of build output made by `appsurface coverage run`; deleted when a host ends.
+*.host-*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/
 [Oo]bj/
 [Ll]og/
 [Ll]ogs/

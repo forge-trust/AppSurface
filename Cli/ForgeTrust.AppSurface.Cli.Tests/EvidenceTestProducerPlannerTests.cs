@@ -2,13 +2,12 @@ using System.Text;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
+using static ForgeTrust.AppSurface.Cli.Tests.TestProducerPolicyFixtures;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class EvidenceTestProducerPlannerTests
 {
-    private const string ProjectPath = "tests/Tooling.Tests/Tooling.Tests.csproj";
-
     [Fact]
     public void ValidPolicy_ShouldValidateAndPlanTheTestProducer()
     {
@@ -152,7 +151,7 @@ public sealed class EvidenceTestProducerPlannerTests
     {
         var projects = Enumerable.Range(0, 33).Select(static index => new EvidenceTestProject($"tests/P{index}/P{index}.csproj")).ToArray();
 
-        AssertCode(CreateProducer(projects) with { ArtifactSlots = [Slot(1_000_000)] }, "ASEVD138", "33");
+        AssertCode(CreateProducer(projects) with { ArtifactSlots = [ReceiptSlot(1_000_000)] }, "ASEVD138", "33");
     }
 
     [Theory]
@@ -177,7 +176,7 @@ public sealed class EvidenceTestProducerPlannerTests
     {
         AssertCode(CreateProducer(new EvidenceTestProject(null!)), "ASEVD139", "test.projects path");
         AssertCode(CreateProducer((EvidenceTestProject)null!), "ASEVD139", "test.projects path");
-        AssertCode(CreateProducer(new EvidenceTestProject(new string('a', 506) + ".csproj")) with { ArtifactSlots = [Slot(1_000_000)] }, "ASEVD139", "512");
+        AssertCode(CreateProducer(new EvidenceTestProject(new string('a', 506) + ".csproj")) with { ArtifactSlots = [ReceiptSlot(1_000_000)] }, "ASEVD139", "512");
     }
 
     [Theory]
@@ -247,12 +246,12 @@ public sealed class EvidenceTestProducerPlannerTests
     public void ReceiptSlot_ShouldBeTheSingleRequiredJsonReceipt()
     {
         AssertCode(CreateProducer() with { ArtifactSlots = [] }, "ASEVD146", "\"logicalName\": \"test-receipt\"");
-        AssertCode(CreateProducer() with { ArtifactSlots = [Slot(65536), new EvidenceArtifactSlot("extra", "test", "text/plain", false, 10)] }, "ASEVD146", "2 slot(s)");
-        AssertCode(CreateProducer() with { ArtifactSlots = [Slot(65536) with { LogicalName = "receipt" }] }, "ASEVD146", "test-receipt");
-        AssertCode(CreateProducer() with { ArtifactSlots = [Slot(65536) with { MediaType = "text/plain" }] }, "ASEVD146", "application/json");
-        AssertCode(CreateProducer() with { ArtifactSlots = [Slot(65536) with { Required = false }] }, "ASEVD146", "\"required\": true");
-        AssertCode(CreateProducer() with { ArtifactSlots = [Slot(65536) with { RelativeRoot = "receipts" }] }, "ASEVD146", "relativeRoot 'test'");
-        AssertCode(CreateProducer() with { ArtifactSlots = [Slot(65536) with { RelativeRoot = "test/nested" }] }, "ASEVD146", "\"relativeRoot\": \"test\"");
+        AssertCode(CreateProducer() with { ArtifactSlots = [ReceiptSlot(65536), new EvidenceArtifactSlot("extra", "test", "text/plain", false, 10)] }, "ASEVD146", "2 slot(s)");
+        AssertCode(CreateProducer() with { ArtifactSlots = [ReceiptSlot(65536) with { LogicalName = "receipt" }] }, "ASEVD146", "test-receipt");
+        AssertCode(CreateProducer() with { ArtifactSlots = [ReceiptSlot(65536) with { MediaType = "text/plain" }] }, "ASEVD146", "application/json");
+        AssertCode(CreateProducer() with { ArtifactSlots = [ReceiptSlot(65536) with { Required = false }] }, "ASEVD146", "\"required\": true");
+        AssertCode(CreateProducer() with { ArtifactSlots = [ReceiptSlot(65536) with { RelativeRoot = "receipts" }] }, "ASEVD146", "relativeRoot 'test'");
+        AssertCode(CreateProducer() with { ArtifactSlots = [ReceiptSlot(65536) with { RelativeRoot = "test/nested" }] }, "ASEVD146", "\"relativeRoot\": \"test\"");
     }
 
     [Fact]
@@ -261,8 +260,8 @@ public sealed class EvidenceTestProducerPlannerTests
         var minimum = 4096 + 512 + (6 * ProjectPath.Length);
 
         Assert.Equal(minimum, EvidenceTestProducerContract.GetMinimumReceiptBytes([new EvidenceTestProject(ProjectPath)]));
-        EvidencePlanner.ValidatePolicy(CreatePolicy(CreateProducer() with { ArtifactSlots = [Slot(minimum)] }));
-        AssertCode(CreateProducer() with { ArtifactSlots = [Slot(minimum - 1)] }, "ASEVD147", minimum.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        EvidencePlanner.ValidatePolicy(CreatePolicy(CreateProducer() with { ArtifactSlots = [ReceiptSlot(minimum)] }));
+        AssertCode(CreateProducer() with { ArtifactSlots = [ReceiptSlot(minimum - 1)] }, "ASEVD147", minimum.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
     [Fact]
@@ -275,9 +274,9 @@ public sealed class EvidenceTestProducerPlannerTests
 
         Assert.All(projects, static project => Assert.Equal(512, project.Path.Length));
         Assert.Equal(4096 + (32 * (512 + (6 * 512))), minimum);
-        EvidencePlanner.ValidatePolicy(CreatePolicy(CreateProducer(projects) with { ArtifactSlots = [Slot(minimum)] }));
+        EvidencePlanner.ValidatePolicy(CreatePolicy(CreateProducer(projects) with { ArtifactSlots = [ReceiptSlot(minimum)] }));
         var exception = Assert.Throws<EvidencePlanningException>(
-            () => EvidencePlanner.ValidatePolicy(CreatePolicy(CreateProducer(projects) with { ArtifactSlots = [Slot(minimum - 1)] })));
+            () => EvidencePlanner.ValidatePolicy(CreatePolicy(CreateProducer(projects) with { ArtifactSlots = [ReceiptSlot(minimum - 1)] })));
         Assert.Equal("ASEVD147", exception.Code);
         Assert.Contains(minimum.ToString(System.Globalization.CultureInfo.InvariantCulture), exception.Fix, StringComparison.Ordinal);
     }
@@ -330,38 +329,4 @@ public sealed class EvidenceTestProducerPlannerTests
     public void OtherKinds_ShouldKeepValidatingWithUnsafeIdsAndNoTestBlock() =>
         EvidencePlanner.ValidatePolicy(CreatePolicy(
             new EvidenceProducerDeclaration("has space/slash", "custom", "1", [], [EvidenceTestProducerContract.AssertionId], [], 5)));
-
-    private static void AssertCode(EvidenceProducerDeclaration producer, string code, string messageOrActionFragment)
-    {
-        var exception = Assert.Throws<EvidencePlanningException>(() => EvidencePlanner.ValidatePolicy(CreatePolicy(producer)));
-
-        Assert.Equal(code, exception.Code);
-        Assert.Contains(messageOrActionFragment, exception.Message + " " + exception.Fix, StringComparison.Ordinal);
-    }
-
-    private static EvidencePlan Resolve(EvidenceProducerDeclaration producer) =>
-        new EvidencePlanner().Resolve(CreatePolicy(producer), [new NormalizedDiffPath("scripts/build.sh")]);
-
-    private static EvidenceArtifactSlot Slot(long maximumBytes) =>
-        new(EvidenceTestProducerContract.ReceiptSlotLogicalName, "test", EvidenceTestProducerContract.ReceiptMediaType, true, maximumBytes);
-
-    private static EvidenceProducerDeclaration CreateProducer(params EvidenceTestProject[] projects) =>
-        new("release-tooling-tests", EvidenceTestProducerContract.Kind, "1.0.0", [], [EvidenceTestProducerContract.AssertionId], [Slot(65536)], 900)
-        {
-            Test = new EvidenceTestDeclaration(projects.Length == 0 ? [new EvidenceTestProject(ProjectPath)] : projects),
-        };
-
-    private static EvidencePolicy CreatePolicy(EvidenceProducerDeclaration producer) => new(
-        "sample",
-        "1",
-        "tests",
-        [
-            new EvidenceProfile(
-                "tests",
-                EvidenceProfileScope.Targeted,
-                [],
-                [producer],
-                [new EvidenceObligation("tests-complete", "tooling", "Selected tests ran and passed.", [producer.Id], EvidenceTestProducerContract.AssertionId)]),
-        ],
-        []);
 }

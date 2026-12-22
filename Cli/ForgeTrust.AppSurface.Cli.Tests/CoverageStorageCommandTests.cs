@@ -5,6 +5,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Verifies the storage command envelope, noninteractive behavior, and safe failure rendering.</summary>
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageStorageCommandTests
 {
     [Fact]

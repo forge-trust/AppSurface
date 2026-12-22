@@ -14,6 +14,7 @@ public sealed class EvidenceCoverageFanInProducerCollection
 }
 
 [Collection(EvidenceCoverageFanInProducerCollection.Name)]
+[Trait("TestHost", "native-consumer")]
 public sealed class EvidenceCoverageFanInProducerTests
 {
     private const string ProducerId = "coverage";

@@ -42,7 +42,7 @@ the repository root, even when invoked from a subdirectory. Use root-relative pr
 | --- | --- |
 | `task restore` | Check that the solution restores with the committed NuGet lock files. |
 | `task build` | Build the solution. |
-| `task test` | Build and run the solution's tests. After a matching build, use `task test -- --no-build`. |
+| `task test` | Build and run the solution's tests. After a matching build, use `task test -- --no-build`. Projects that opt in to [test sharding](./guides/test-sharding.md) run as several parallel test hosts and print one summary per host. |
 | `task format:check` | Check whether .NET formatting would change files. Use `task format` to apply the edits. |
 | `task evidence:plan` | Preview the checks selected for changes against `origin/main`. |
 | `task evidence` | Run the selected checks or reuse the verified pass for unchanged worktree inputs. See [local verification](#local-verification) for scope and prerequisites. |
