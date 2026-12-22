@@ -10,7 +10,7 @@ public sealed class CoverageArtifactProvenanceProcessEdgesTests
     [Fact]
     public async Task LargeRealGitStatusIsBoundedAndLeavesNoChildProcessHoldingTheProbe()
     {
-        using var temp = TestDirectory.Create();
+        await using var temp = TestDirectory.Create();
         await Git(temp.Path, "init", "-q");
         await Git(temp.Path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture");
         // -u normal still lists files at the repository root individually. This exceeds

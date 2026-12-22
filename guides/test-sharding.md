@@ -34,6 +34,9 @@ none of the listed names. The console prints one result summary per host.
 
 The hosts therefore always cover the whole assembly exactly once. A test with no trait, or with a
 trait value that is not listed in `TestHosts`, runs in the `default` host.
+The [sharding target tests](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing.Tests/TestShardingTargetsTests.cs)
+check the started hosts and their filters in real MSBuild. Extend them when you change the targets,
+because a host whose filter matches no test still exits 0.
 
 ## When sharding steps aside
 

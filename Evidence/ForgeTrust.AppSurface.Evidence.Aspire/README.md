@@ -101,7 +101,18 @@ The canonical [EvidenceHost guide](https://github.com/forge-trust/AppSurface/blo
 | `EvidenceHostRegistration` | Register each resource, producer, and verifier directly in code. Duplicate and ambient registration are rejected. |
 | `EvidenceHostOptions` | Require an envelope for a targeted run when the consumer's policy needs it. |
 
-For release scope, an accepted v1 envelope is represented as `ValidatedNotAttested`; that is intentionally weaker than independent artifact attestation and must be described honestly downstream.
+## Execution envelopes and observations
+
+Release profiles always require an explicit verifier. For a targeted profile, set `EvidenceHostOptions.RequireTrustedEnvelope` to `true` to require one. It defaults to `false`. In v1, `Accepted` controls whether execution can proceed. An accepted envelope records `ValidatedNotAttested` even when the verifier returns `Attested: true`.
+
+| Required envelope | Direct host `RunAsync` | `EvidenceHostBootstrap.PrepareAsync` |
+| --- | --- | --- |
+| No verifier registered | Returns a manifest with envelope status `Unavailable` | Throws `EvidenceHostException` with code `ASEVD302` |
+| Verifier rejects the plan | Returns a manifest with envelope status `Invalid` | Throws `EvidenceHostException` with code `reuse.envelope_invalid` |
+
+In either failure case the host skips readiness and producer execution. Direct registration code has already run. To defer resource startup until verification succeeds, create resources inside the prepared run's factory. The prepared host carries the verification result into execution without calling the verifier again.
+
+Both execution APIs default `observationOnly` to `false`. Setting it to `true` limits the claim to informational use. Required envelope checks still apply and accepted runs can still start resources and execute producers. See the [release evidence recipe](https://github.com/forge-trust/AppSurface/blob/main/guides/evidencehost-cookbook.md#release-evidence) for gate checks and isolation requirements.
 
 ## Pitfalls
 

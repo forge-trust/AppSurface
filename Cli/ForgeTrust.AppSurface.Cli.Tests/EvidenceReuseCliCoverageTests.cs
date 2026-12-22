@@ -312,6 +312,20 @@ public sealed class EvidenceReuseCliCoverageTests
             producer with { Kind = "browser-e2e" }, "/repo", solutionPath, "10.0.100").GetValueOrDefault("sdk", "not-applicable"));
     }
 
+    /// <summary>
+    /// A scoped run of Aspire.Tests printed nothing for 10 minutes and the watchdog ended it, because only the minimal
+    /// verbosity was requested and passing tests stayed silent.
+    /// </summary>
+    [Fact]
+    public void CoverageRequestReportsEachFinishedTestToTheNoProgressWatchdog()
+    {
+        var request = CoverageEvidenceProducer.CreateRunRequest("App.slnx", "run", new CoverageEvidenceRunSettings(options: null));
+
+        Assert.Equal(["console;verbosity=normal"], request.Loggers);
+        Assert.Equal(CoverageRunWatchdogMode.Fail, request.WatchdogMode);
+        Assert.Equal(TimeSpan.FromMinutes(10), request.NoProgressTimeout);
+    }
+
     [Fact]
     public async Task ResolverExplainAndRunReportCustomProducerAdmissionWithoutExecutingIt()
     {

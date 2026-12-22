@@ -40,7 +40,7 @@ Follow the request from the browser to MVC and back to the sidebar.
 :::
 ```
 
-The viewer supports the model's linked views, details, diagram controls, and animated steps. A caption remains readable if the viewer cannot load. For a complete guide, open the [RazorWire architecture walkthrough](../ForgeTrust.RazorWire/Docs/architecture.md).
+Hover over or tap a linked element, then choose **Navigate to view**. For example, follow **Island** in the [RazorWire overview](../ForgeTrust.RazorWire/Docs/architecture.md) to open the sidebar sequence. Choose **Start** and **Next** to follow the request. A caption remains readable if the viewer cannot load.
 
 The toolbar, canvas, and walkthrough use the [Docs theme](../ForgeTrust.AppSurface.Docs/README.md#theme-pairs-migration) in live pages and static exports. The model still controls element colors and shapes. On narrow pages the controls wrap above the diagram. Use **Zoom In** to read a dense view and **Fit View** to return to the overview. In Diagram and Sequence walkthroughs, drag the right edge of the step list to resize it. The zoom controls stack on the right so they stay within reach.
 

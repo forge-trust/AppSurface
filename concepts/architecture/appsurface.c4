@@ -1,0 +1,104 @@
+// The repository Docs host builds this directory as project "appsurface".
+// Start at index. Each view ID also appears in its guide's :::likec4 fence.
+
+specification {
+  element person {
+    style {
+      size sm
+      textSize md
+      shape person
+      color slate
+    }
+  }
+  element application {
+    style {
+      size sm
+      textSize md
+      color indigo
+    }
+  }
+  element component {
+    style {
+      size sm
+      textSize md
+      color blue
+    }
+  }
+  element appCode {
+    style {
+      size sm
+      textSize md
+      color indigo
+    }
+  }
+  element store {
+    style {
+      size sm
+      textSize md
+      shape storage
+      color green
+    }
+  }
+  element artifact {
+    style {
+      size sm
+      textSize md
+      shape document
+      color amber
+    }
+  }
+  element external {
+    style {
+      size sm
+      textSize md
+      color slate
+    }
+  }
+}
+
+model {
+  developer = person 'Developer' {
+    summary 'Runs examples with a coding agent.'
+  }
+  checkout = artifact 'Repository' {
+    technology 'Git'
+    summary 'Stores code, guides and policy.'
+    link https://github.com/forge-trust/AppSurface 'AppSurface source'
+  }
+  web = application 'Web example' {
+    technology 'ASP.NET Core'
+    summary 'Composes modules in one host.'
+    link https://github.com/forge-trust/AppSurface/tree/main/examples/web-app 'Run the example'
+  }
+  docs = application 'Docs host' {
+    technology 'AppSurface Docs'
+    summary 'Serves guides and API reference.'
+    link https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs.RepositoryHost/Program.cs 'Host composition'
+  }
+  evidence = application 'Evidence CLI' {
+    technology 'appsurface evidence'
+    summary 'Explains and runs selected checks.'
+    link https://github.com/forge-trust/AppSurface/blob/main/start-here/evidencehost.md 'EvidenceHost guide'
+  }
+
+  developer -> checkout 'Edits and reviews changes'
+  checkout -> web 'Supplies code'
+  checkout -> docs 'Supplies guides'
+  checkout -> evidence 'Supplies rules and diff'
+}
+
+views {
+  view index {
+    title 'Three ways to use one checkout'
+    description '''
+      These are independent processes. Explore [[view:modules|the web example]],
+      [[view:publishing|how this guide reaches a browser]] or
+      [[view:verification|what a check proves]].
+    '''
+    include developer, checkout
+    include web with { navigateTo modules }
+    include docs with { navigateTo publishing }
+    include evidence with { navigateTo verification }
+    autoLayout TopBottom 65 64
+  }
+}

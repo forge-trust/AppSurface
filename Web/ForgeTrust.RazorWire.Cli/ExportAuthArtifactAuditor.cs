@@ -41,9 +41,19 @@ internal static class ExportAuthArtifactAuditor
     /// </summary>
     internal const string ArtifactLeak = "auth-artifact-leak";
 
-    private static readonly Regex AttributeRegex = new(
-        @"\s(?<name>[a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:""(?<double>[^""]*)""|'(?<single>[^']*)'|(?<bare>[^\s>]+))",
-        RegexOptions.Compiled);
+    private const string AttributePattern =
+        @"\s(?<name>[a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:""(?<double>[^""]*)""|'(?<single>[^']*)'|(?<bare>[^\s>]+))";
+
+    private static readonly Regex AttributeRegex = new(AttributePattern, RegexOptions.Compiled);
+
+    // Social capture has a deadline. Bound each regex search as well as the input to the
+    // synchronous decoding and scanning steps that cannot observe cancellation mid-call.
+    private static readonly Regex BoundedAttributeRegex = new(
+        AttributePattern,
+        RegexOptions.NonBacktracking | RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(250));
+
+    internal const int MaxBoundedTextBytes = 8 * 1024 * 1024;
 
     private static readonly string[] TextExtensions =
     [
@@ -160,25 +170,50 @@ internal static class ExportAuthArtifactAuditor
         ArgumentNullException.ThrowIfNull(contents);
         ArgumentException.ThrowIfNullOrWhiteSpace(artifactKind);
 
-        foreach (var auditContents in EnumerateAuditRepresentations(contents))
+        ValidateTextArtifactCore(contents, artifactKind, route, artifactPath, AttributeRegex, CancellationToken.None);
+    }
+
+    private static void ValidateTextArtifactCore(
+        string contents,
+        string artifactKind,
+        string? route,
+        string? artifactPath,
+        Regex attributeRegex,
+        CancellationToken cancellationToken)
+    {
+        foreach (var auditContents in EnumerateAuditRepresentations(contents, cancellationToken))
         {
-            if (TryFindExportViolation(auditContents, out var violationReason, out var helper))
+            var diagnostics = false;
+            var unsafeMetadata = false;
+            var allowed = false;
+            foreach (var match in EnumerateAttributes(attributeRegex, auditContents, cancellationToken))
             {
-                throw CreateException(violationReason, artifactKind, route, helper, artifactPath);
+                var name = match.Groups["name"].Value;
+                if (name.Equals(AuthViewTagHelper.StaticViolationAttributeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw CreateException(AttributeValue(match), artifactKind, route,
+                        FindNearestHelper(auditContents, match.Index, attributeRegex, cancellationToken), artifactPath);
+                }
+
+                diagnostics |= name.Equals("data-rw-auth-policy", StringComparison.OrdinalIgnoreCase)
+                               || name.Equals("data-rw-auth-reason", StringComparison.OrdinalIgnoreCase);
+                unsafeMetadata |= name.Equals("data-rw-auth-outcome", StringComparison.OrdinalIgnoreCase);
+                allowed |= name.Equals("data-rw-auth-state", StringComparison.OrdinalIgnoreCase)
+                           && AttributeValue(match).Equals("allowed", StringComparison.OrdinalIgnoreCase);
             }
 
-            if (ContainsAttribute(auditContents, "data-rw-auth-policy")
-                || ContainsAttribute(auditContents, "data-rw-auth-reason"))
+            // Preserve the diagnostic priority of the original separate scans.
+            if (diagnostics)
             {
                 throw CreateException(Diagnostics, artifactKind, route, helper: null, artifactPath);
             }
 
-            if (ContainsAttribute(auditContents, "data-rw-auth-outcome"))
+            if (unsafeMetadata)
             {
                 throw CreateException(UnsafeMetadata, artifactKind, route, helper: null, artifactPath);
             }
 
-            if (ContainsAllowedAuthState(auditContents))
+            if (allowed)
             {
                 throw CreateException(PrivateContent, artifactKind, route, helper: null, artifactPath);
             }
@@ -210,6 +245,42 @@ internal static class ExportAuthArtifactAuditor
         {
             ValidateTextArtifact(decoded, artifactKind, route, artifactPath);
         }
+    }
+
+    /// <summary>Audits a bounded social-card response while observing the capture deadline.</summary>
+    /// <remarks>
+    /// The byte limit also bounds synchronous decoding and individual regex searches. All normal
+    /// audit representations and checks still run. Oversized or timed-out audits fail closed.
+    /// </remarks>
+    internal static void ValidateBoundedTextArtifactBytes(
+        byte[] contents,
+        string artifactKind,
+        string? route,
+        CancellationToken cancellationToken,
+        Encoding? declaredEncoding = null)
+    {
+        ArgumentNullException.ThrowIfNull(contents);
+        ArgumentException.ThrowIfNullOrWhiteSpace(artifactKind);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (contents.Length > MaxBoundedTextBytes)
+        {
+            throw new InvalidOperationException("Social card text exceeds the 8 MiB audit limit.");
+        }
+
+        try
+        {
+            foreach (var decoded in EnumerateByteAuditRepresentations(contents, declaredEncoding, cancellationToken))
+            {
+                ValidateTextArtifactCore(decoded, artifactKind, route, null, BoundedAttributeRegex, cancellationToken);
+            }
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // The exception contains the input text. Keep it out of diagnostics.
+            throw new InvalidOperationException("Social card text exceeded the audit work limit.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     /// <summary>
@@ -349,48 +420,50 @@ internal static class ExportAuthArtifactAuditor
         };
     }
 
-    private static bool TryFindExportViolation(string contents, out string reason, out string? helper)
+    private static IEnumerable<Match> EnumerateAttributes(
+        Regex regex, string contents, CancellationToken cancellationToken)
     {
-        reason = string.Empty;
-        helper = null;
-        foreach (Match match in AttributeRegex.Matches(contents))
+        cancellationToken.ThrowIfCancellationRequested();
+        var match = regex.Match(contents);
+        while (match.Success)
         {
-            var name = match.Groups["name"].Value;
-            if (string.Equals(name, AuthViewTagHelper.StaticViolationAttributeName, StringComparison.OrdinalIgnoreCase))
-            {
-                reason = AttributeValue(match);
-                helper = FindNearestHelper(contents, match.Index);
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static IEnumerable<string> EnumerateAuditRepresentations(string contents)
-    {
-        var backslashDecoded = DecodeBackslashEscapes(contents);
-        var candidates = new[]
-        {
-            contents,
-            WebUtility.HtmlDecode(contents),
-            backslashDecoded,
-            WebUtility.HtmlDecode(backslashDecoded),
-        };
-        var yielded = new List<string>(candidates.Length);
-        foreach (var candidate in candidates)
-        {
-            if (yielded.Contains(candidate, StringComparer.Ordinal))
-            {
-                continue;
-            }
-
-            yielded.Add(candidate);
-            yield return candidate;
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return match;
+            cancellationToken.ThrowIfCancellationRequested();
+            match = match.NextMatch();
         }
     }
 
-    private static IEnumerable<string> EnumerateByteAuditRepresentations(byte[] contents, Encoding? declaredEncoding)
+    private static IEnumerable<string> EnumerateAuditRepresentations(string contents, CancellationToken cancellationToken)
+    {
+        var yielded = new List<string>(4) { contents };
+        cancellationToken.ThrowIfCancellationRequested();
+        yield return contents;
+
+        var htmlDecoded = WebUtility.HtmlDecode(contents);
+        if (!yielded.Contains(htmlDecoded, StringComparer.Ordinal))
+        {
+            yielded.Add(htmlDecoded);
+            yield return htmlDecoded;
+        }
+
+        var backslashDecoded = DecodeBackslashEscapes(contents, cancellationToken);
+        if (!yielded.Contains(backslashDecoded, StringComparer.Ordinal))
+        {
+            yielded.Add(backslashDecoded);
+            yield return backslashDecoded;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var combined = WebUtility.HtmlDecode(backslashDecoded);
+        if (!yielded.Contains(combined, StringComparer.Ordinal))
+        {
+            yield return combined;
+        }
+    }
+
+    private static IEnumerable<string> EnumerateByteAuditRepresentations(
+        byte[] contents, Encoding? declaredEncoding, CancellationToken cancellationToken = default)
     {
         var encodings = new List<Encoding>();
         AddEncoding(encodings, declaredEncoding);
@@ -401,8 +474,10 @@ internal static class ExportAuthArtifactAuditor
         AddEncoding(encodings, Encoding.Latin1);
 
         var yielded = new List<string>(encodings.Count);
-        foreach (var decoded in encodings.Select(encoding => DecodeBytes(contents, encoding)))
+        foreach (var encoding in encodings)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            var decoded = DecodeBytes(contents, encoding);
             if (yielded.Contains(decoded, StringComparer.Ordinal))
             {
                 continue;
@@ -437,11 +512,18 @@ internal static class ExportAuthArtifactAuditor
                || mediaType.EndsWith("+xml", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string DecodeBackslashEscapes(string contents)
+    private static string DecodeBackslashEscapes(string contents, CancellationToken cancellationToken)
     {
         StringBuilder? builder = null;
+        var nextCancellationCheck = 0;
         for (var i = 0; i < contents.Length; i++)
         {
+            if (i >= nextCancellationCheck)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                nextCancellationCheck = i + Math.Min(4096, contents.Length - i);
+            }
+
             if (contents[i] != '\\' || i + 1 >= contents.Length)
             {
                 builder?.Append(contents[i]);
@@ -529,7 +611,8 @@ internal static class ExportAuthArtifactAuditor
             : -1;
     }
 
-    private static string? FindNearestHelper(string contents, int markerIndex)
+    private static string? FindNearestHelper(
+        string contents, int markerIndex, Regex attributeRegex, CancellationToken cancellationToken)
     {
         var tagStart = contents.LastIndexOf('<', Math.Max(0, markerIndex));
         if (tagStart < 0)
@@ -544,35 +627,11 @@ internal static class ExportAuthArtifactAuditor
         }
 
         var tag = contents[tagStart..tagEnd];
-        var match = AttributeRegex.Matches(tag)
-            .Cast<Match>()
+        var match = EnumerateAttributes(attributeRegex, tag, cancellationToken)
             .Where(match => string.Equals(match.Groups["name"].Value, "data-rw-auth-helper", StringComparison.OrdinalIgnoreCase))
             .FirstOrDefault();
 
         return match is null ? null : AttributeValue(match);
-    }
-
-    private static bool ContainsAttribute(string contents, string attributeName)
-    {
-        return AttributeRegex.Matches(contents)
-            .Cast<Match>()
-            .Any(match => string.Equals(match.Groups["name"].Value, attributeName, StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static bool ContainsAttributeValue(string contents, string attributeName, string value)
-    {
-        return AttributeRegex.Matches(contents)
-            .Cast<Match>()
-            .Any(match => string.Equals(match.Groups["name"].Value, attributeName, StringComparison.OrdinalIgnoreCase)
-                          && AttributeValue(match).Contains(value, StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static bool ContainsAllowedAuthState(string contents)
-    {
-        return AttributeRegex.Matches(contents)
-            .Cast<Match>()
-            .Any(match => string.Equals(match.Groups["name"].Value, "data-rw-auth-state", StringComparison.OrdinalIgnoreCase)
-                          && string.Equals(AttributeValue(match), "allowed", StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool ContainsArtifactLeakMarker(string contents)

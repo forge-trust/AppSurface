@@ -4,6 +4,9 @@ The **RazorWire CLI** is a command-line tool for managing RazorWire projects. It
 
 The CLI uses AppSurface's command-first console mode. That means help and validation output are intentionally quiet, without Generic Host lifecycle banners, while real export runs still emit useful progress logs.
 
+Use [`appsurface export`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#social-card-images) for social cards.
+Legacy `razorwire export` ignores ordinary social image metadata and rejects a `data-appsurface-card-source` declaration.
+
 ## Start here: export the package-only starter
 
 For the smallest install-shaped proof, use the [RazorWire brochure starter](https://github.com/forge-trust/AppSurface/tree/main/examples/razorwire-brochure-starter). It restores `ForgeTrust.RazorWire` from an explicitly selected package source and uses a local proof-only `ForgeTrust.RazorWire.Cli` tool package to export its six-page field-notes site in CDN mode. The sample has no Tailwind or RazorWire source-project references, and its contact form deliberately has no delivery endpoint.
