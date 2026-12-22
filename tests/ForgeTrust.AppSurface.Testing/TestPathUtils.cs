@@ -65,7 +65,8 @@ public static class TestPathUtils
         foreach (var segment in fullPath[current.Length..].Split(
                      [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
         {
-            var child = PathUnder(current, segment);
+            // Preserve native names from the normalized path. PathUnder rejects Unix components like C:feed.
+            var child = Path.GetFullPath(segment, current);
             // A link's final target can itself have an aliased parent, such as /var on macOS.
             if (new DirectoryInfo(child).ResolveLinkTarget(returnFinalTarget: true) is { } target)
             {

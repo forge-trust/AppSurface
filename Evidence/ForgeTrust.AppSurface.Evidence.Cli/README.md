@@ -252,6 +252,8 @@ execution and the rerun hint. With both prefixes absent it appends the [inline d
 after the VSTest separator. The filter, listing option, logger and results directory precede that separator.
 Set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` before starting Evidence to test automatic reload.
 A web-only setting remains intact. Conflicting environment aliases or a change between phases stop the launch.
+For that diagnostic, remove conflicting spellings of each reload variable, keep the environment stable and
+restart the evidence run. Retrying an individual command cannot repair the captured choice.
 The producer refuses nonblank `VSTestSetting`, `RunSettingsFilePath`, and `VSTestCLIRunSettings` values before restore.
 An inline project value would be replaced when the producer appends its default after the VSTest separator,
 which could discard the project's reload choice and other settings. Diagnostics identify the property without

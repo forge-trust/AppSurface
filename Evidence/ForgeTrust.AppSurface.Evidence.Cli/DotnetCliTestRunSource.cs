@@ -20,7 +20,11 @@ internal sealed record TestRunProject(string DeclaredPath, string FullPath, stri
 /// <param name="Failure">The reason the step failed, or <see langword="null"/> on success.</param>
 /// <param name="SubReason">Stable code for a discovery failure or incomplete evaluation output, when applicable.</param>
 /// <param name="Detail">Short operator detail free of child output, such as the host path or a <c>global.json</c> runner.</param>
-internal sealed record TestRunStep(string Phase, IReadOnlyList<string> Command, TestRunReason? Failure = null, string? SubReason = null, string? Detail = null);
+internal sealed record TestRunStep(string Phase, IReadOnlyList<string> Command, TestRunReason? Failure = null, string? SubReason = null, string? Detail = null)
+{
+    /// <summary>Optional redacted console guidance when the generic action for the failure reason is misleading.</summary>
+    internal string? NextAction { get; init; }
+}
 
 /// <summary>The discovered inventory of one project.</summary>
 /// <param name="Step">The discovery step and its failure, if any.</param>
@@ -187,9 +191,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.UnsupportedRunner, Detail = "TestingPlatformDotnetTestSupport=true" };
         }
 
-        return ReloadIsCurrent()
-            ? step
-            : step with { Failure = TestRunReason.BuildFailed, Detail = "the inherited reload environment is conflicting or changed" };
+        return ReloadIsCurrent() ? step : RefuseReload(step, TestRunReason.BuildFailed);
     }
 
     /// <inheritdoc />
@@ -220,11 +222,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         var step = new TestRunStep("discover", Command(arguments));
         if (!ReloadIsCurrent())
         {
-            return new TestRunInventory(step with
-            {
-                Failure = TestRunReason.DiscoveryFailed,
-                Detail = "the inherited reload environment is conflicting or changed",
-            }, []);
+            return new TestRunInventory(RefuseReload(step, TestRunReason.DiscoveryFailed), []);
         }
 
         var result = await _runner.RunAsync(new ChildProcessRequest(_dotnetPath, arguments, project.Directory), cancellationToken).ConfigureAwait(false);
@@ -262,7 +260,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
 
         if (!ReloadIsCurrent())
         {
-            return new TestRunResults(step with { Failure = TestRunReason.RunAborted, Detail = "the inherited reload environment is conflicting or changed" }, []);
+            return new TestRunResults(RefuseReload(step, TestRunReason.RunAborted), []);
         }
 
         Directory.CreateDirectory(resultsDirectory);
@@ -468,6 +466,13 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     }
 
     private bool ReloadIsCurrent() => _inherited is { } inherited && ReadInherited() is { } current && inherited == current;
+
+    private static TestRunStep RefuseReload(TestRunStep step, TestRunReason failure) => step with
+    {
+        Failure = failure,
+        Detail = "the inherited reload environment is conflicting or changed",
+        NextAction = "Remove conflicting reload aliases and keep the environment stable across phases. Restart the evidence run.",
+    };
 
     private static (string Code, string Detail) DescribeIncompleteOutput(ChildProcessResult result) =>
         result switch

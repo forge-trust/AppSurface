@@ -76,6 +76,17 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         _fixture.AssertHost(single.ObservationDirectory, "first", "false", null);
         _fixture.AssertBuildEnvironment(single.ObservationDirectory, expectRestore: true);
 
+        // A uniform, initially unset file can become an explicit opt-in inside the build.
+        File.Copy(TestPathUtils.PathUnder(_fixture.Root, "Probe", "unset.runsettings"),
+            TestPathUtils.PathUnder(_fixture.Root, "Probe", "rewritten.runsettings"), overwrite: true);
+        var rewritten = await _fixture.RunAsync(driver, "rewritten", framework: "net10.0");
+        var build = Assert.Single(rewritten.Runner.Commands, command => command[0] == "build");
+        Assert.Contains("--framework", build);
+        var launched = Assert.Single(rewritten.Runner.Commands, command => command[0] == "test");
+        Assert.Contains("--no-build", launched);
+        Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, launched);
+        _fixture.AssertHost(rewritten.ObservationDirectory, "first", "true", null);
+
         // An unset target cannot receive a .NET fallback when the other target has a web-only choice.
         var refusal = _fixture.CreateRun(driver, "web-unset");
         var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() => refusal.Workflow.RunAsync(
@@ -106,6 +117,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             ("paths-file", [], true),
             ("paths-vstest", [], true),
             ("paths-property-file", ["-p:RunSettingsFilePath=probe.runsettings"], true),
+            ("paths-property-alias", ["--p", "RunSettingsFilePath=probe.runsettings", "-e", SdkFixture.DotNetKey + "=false"], true),
+            ("paths-output", ["--output", TestPathUtils.RelativePath("Probe", "bin", "Debug", "net10.0")], true),
             ("paths-property-vstest", ["-p:VSTestSetting=probe.runsettings"], true),
             ("paths-cli", ["--settings", "probe.runsettings"], false),
             ("paths-parent", [], false),
@@ -350,6 +363,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                     <RunSettingsFilePath Condition="('$(T5_CASE)' == 'web-on' or '$(T5_CASE)' == 'web-unset') and '$(TargetFramework)' == 'net10.0'">$(MSBuildProjectDirectory)/web.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'web-on' and '$(TargetFramework)' == '$(SecondFramework)'">$(MSBuildProjectDirectory)/on.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'paths-file'">probe.runsettings</RunSettingsFilePath>
+                    <RunSettingsFilePath Condition="'$(T5_CASE)' == 'rewritten'">rewritten.runsettings</RunSettingsFilePath>
+                    <RunSettingsFilePath Condition="'$(T5_CASE)' == 'paths-output' and '$(_CommandLineDefinedOutputPath)' == 'true' and '$(OutputPath)' != ''">probe.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'paths-parent'">../probe.runsettings</RunSettingsFilePath>
                     <VSTestSetting Condition="'$(T5_CASE)' == 'paths-vstest' or '$(T5_CASE)' == 'paths-cli'">probe.runsettings</VSTestSetting>
                   </PropertyGroup>
@@ -363,6 +378,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                       Lines="dotnet=$([System.Environment]::GetEnvironmentVariable('DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE'));web=$([System.Environment]::GetEnvironmentVariable('ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE'))" />
                   </Target>
                   <Target Name="RecordBuild" BeforeTargets="Build" Condition="'$(T5_OBSERVATIONS)' != ''">
+                    <Copy Condition="'$(T5_CASE)' == 'rewritten'" SourceFiles="on.runsettings" DestinationFiles="rewritten.runsettings" />
                     <MakeDir Directories="$(T5_OBSERVATIONS)" />
                     <WriteLinesToFile File="$(T5_OBSERVATIONS)/build-$(TargetFramework).txt" Overwrite="true"
                       Lines="dotnet=$([System.Environment]::GetEnvironmentVariable('DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE'));web=$([System.Environment]::GetEnvironmentVariable('ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE'))" />

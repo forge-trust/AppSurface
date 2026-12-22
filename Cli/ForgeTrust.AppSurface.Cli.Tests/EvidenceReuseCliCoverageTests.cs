@@ -691,9 +691,10 @@ public sealed class EvidenceReuseCliCoverageTests
     }
 
     [Theory]
-    [InlineData("VSTestSetting")]
-    [InlineData("RunSettingsFilePath")]
-    public async Task ResolverRechecksActualSettingsBeforeLaunchAndSuppressesTransientDrift(string property)
+    [InlineData("VSTestSetting", true)]
+    [InlineData("RunSettingsFilePath", true)]
+    [InlineData("RunSettingsFilePath", false)]
+    public async Task ResolverDistinguishesPreflightFailureFromTransientSettingsDrift(string property, bool hasCollector)
     {
         using var repository = await EvidenceTestRepository.CreateAsync();
         TestSdkSelection.CopyTo(repository.Root);
@@ -713,7 +714,7 @@ public sealed class EvidenceReuseCliCoverageTests
                 <TargetFramework>net10.0</TargetFramework>
                 <{property}>selected.runsettings</{property}>
               </PropertyGroup>
-              <ItemGroup><PackageReference Include="coverlet.collector" /></ItemGroup>
+              <ItemGroup><PackageReference Include="{(hasCollector ? "coverlet.collector" : "unrelated")}" /></ItemGroup>
               <Target Name="NeverRun" BeforeTargets="Build;Restore"><Error Text="Unexpected target" /></Target>
             </Project>
             """);
@@ -754,6 +755,17 @@ public sealed class EvidenceReuseCliCoverageTests
             Assert.Null(runner.TestArguments);
             var result = await resolver.RunAsync(plan, null, "sample.slnx", TestPathUtils.PathUnder(repository.Root, "run"),
                 false, false, store, TimeSpan.FromSeconds(5), TextWriter.Null, TextWriter.Null, CancellationToken.None);
+            if (!hasCollector)
+            {
+                var failure = Assert.Single(result.Manifest.ProducerResults);
+                Assert.Equal(EvidenceProducerOutcome.Failed, failure.Outcome);
+                Assert.Contains("ASCOV113", failure.Diagnostic, StringComparison.Ordinal);
+                Assert.Null(runner.TestArguments);
+                var refusedReceipt = Assert.Single(result.Decisions);
+                Assert.Equal("reuse.inventory-result-not-passed", refusedReceipt.Reason);
+                Assert.Equal("suppressed", refusedReceipt.Publication);
+                return;
+            }
             Assert.Equal(EvidenceExecutionVerdict.Passed, result.Manifest.ExecutionVerdict);
             Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, Assert.IsAssignableFrom<IReadOnlyList<string>>(runner.TestArguments));
             Assert.Equal(original, await File.ReadAllTextAsync(file));

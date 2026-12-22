@@ -1111,13 +1111,12 @@ internal sealed class CoverageRunWorkflow
             terminalSchedulePlan = schedulePlan;
             CoverageRunOutputGuard.Validate(outputDirectory, resolution.SolutionDirectory, resolution.Projects);
             var collectorObservations = new List<CoverageArtifactSettingsResult>();
-            var reloadPlans = await CoverageRunDriverPreflight.ValidateAsync(request.CoverageDriver, request.Configuration, resolution, _dependencies.ProcessRunner, supervisor, supervisedCancellationToken,
-                request.TestArguments, (project, framework, json) =>
-                {
-                    collectorObservations.Add(
-                        CoverageArtifactSettings.Observe(project, framework, json, request.Configuration, request.TestArguments));
-                }, requiredCollectorVersion: request.RequiredCollectorVersion, noRestore: request.NoRestore,
-                implicitBuild: !request.NoBuild && !ShouldBuild(request, resolution), getEnvironmentVariable: _dependencies.GetEnvironmentVariable);
+            var reloadPlans = await CoverageRunDriverPreflight.ValidateAsync(
+                new(request, implicitBuild: !request.NoBuild && !ShouldBuild(request, resolution)),
+                resolution, _dependencies.ProcessRunner, supervisor, supervisedCancellationToken,
+                observeCapabilities: (project, framework, json) => collectorObservations.Add(
+                    CoverageArtifactSettings.Observe(project, framework, json, request.Configuration, request.TestArguments)),
+                getEnvironmentVariable: _dependencies.GetEnvironmentVariable);
             CoverageRunProjectExecutionState[] CreateExecutionStates(IReadOnlyDictionary<string, CoverageReloadPlan> plans)
             {
                 if (request.ReloadAdmission is { } admission) plans = admission.Bind(plans);
@@ -1160,14 +1159,11 @@ internal sealed class CoverageRunWorkflow
             terminalRunStarted = runStarted;
             var build = await BuildIfNeededAsync(request, resolution, supervisor, runConsole, supervisedCancellationToken);
             terminalBuildSeconds = build.Seconds;
-            if (request.ReloadAdmission is not null)
+            if (ShouldBuild(request, resolution) || request.ReloadAdmission is not null)
             {
                 // Restore or build can change an evaluated property or replace a settings file. Re-evaluate
                 // before tests, without running restore again. An incompatible launch remains a hard refusal.
-                var current = await CoverageRunDriverPreflight.ValidateAsync(request.CoverageDriver, request.Configuration,
-                    resolution, _dependencies.ProcessRunner, supervisor, supervisedCancellationToken, request.TestArguments,
-                    requiredCollectorVersion: request.RequiredCollectorVersion, noRestore: true, implicitBuild: false,
-                    getEnvironmentVariable: _dependencies.GetEnvironmentVariable);
+                var current = await RevalidateReloadAsync(request, resolution, supervisor, supervisedCancellationToken);
                 executionStates = CreateExecutionStates(current);
             }
             var projectResults = await RunScheduledProjectsAsync(request, resolution, schedulePlan, executionStates, outputDirectory, build.TestsShouldSkipBuild, supervisor, runConsole, supervisedCancellationToken);
@@ -2458,9 +2454,18 @@ internal sealed class CoverageRunWorkflow
         return terminalFailure;
     }
 
+    // Reload choices can depend on build outputs. Recheck the affected projects without another restore.
+    private Task<IReadOnlyDictionary<string, CoverageReloadPlan>> RevalidateReloadAsync(
+        CoverageRunRequest request, CoverageProjectResolution resolution,
+        CoverageRunWatchdogSupervisor supervisor, CancellationToken cancellationToken) =>
+        CoverageRunDriverPreflight.ValidateAsync(
+            new(request, implicitBuild: false) { NoRestore = true },
+            resolution, _dependencies.ProcessRunner, supervisor, cancellationToken,
+            getEnvironmentVariable: _dependencies.GetEnvironmentVariable);
+
     // The project slot and producer deadline span both children. Build without the fallback,
     // then reserve a separate lease for the sole test invocation only after a successful build.
-    private async Task<CoverageRunProcessResult> BuildMixedProjectAsync(
+    private async Task<CoverageRunProcessResult> BuildBeforeReloadCheckAsync(
         CoverageRunRequest request, CoverageProjectResolution resolution, CoverageRunProjectExecutionState state,
         CoverageRunOperation operation, string logFile, CancellationToken cancellationToken)
     {
@@ -2541,8 +2546,8 @@ internal sealed class CoverageRunWorkflow
         {
             try
             {
-                var build = state.Reload.IsMixed && !skipBuildDuringTests && !state.Reload.Inputs.NoBuild
-                    ? await BuildMixedProjectAsync(request, resolution, state, operation, logFile, cancellationToken)
+                var build = state.Reload.RequiresSeparateBuild && !skipBuildDuringTests && !state.Reload.Inputs.NoBuild
+                    ? await BuildBeforeReloadCheckAsync(request, resolution, state, operation, logFile, cancellationToken)
                     : null;
                 if (build is { ExitCode: not 0 })
                 {
@@ -2553,7 +2558,7 @@ internal sealed class CoverageRunWorkflow
                 }
                 else
                 {
-                    (processResult, normalization, cleanupLogPath) = await RunTestsAsync(operation, appendOutput: build is not null);
+                    (processResult, normalization, cleanupLogPath) = await RunTestsAsync(operation, builtSeparately: build is not null);
                 }
             }
             catch (OperationCanceledException)
@@ -2599,22 +2604,29 @@ internal sealed class CoverageRunWorkflow
             normalization.CleanupDiagnostic);
 
         async Task<(CoverageRunProcessResult Result, CoverageRunDriverNormalization Normalization, string? CleanupLog)>
-            RunTestsAsync(CoverageRunOperation operation, bool appendOutput)
+            RunTestsAsync(CoverageRunOperation operation, bool builtSeparately)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var reload = state.Reload;
+            if (builtSeparately)
+            {
+                var current = await RevalidateReloadAsync(request, resolution with { Projects = [project] }, supervisor, cancellationToken);
+                reload = current[project.FullPath];
+            }
             var hangPlan = CoverageRunHangPolicy.Plan(request);
             var driverInvocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
             if (driverInvocation.RawResultsDirectory is not null)
                 request.ArtifactSession?.Inventory.RecordFreshTree(driverInvocation.RawResultsDirectory);
-            var args = CreateTestArguments(request, project, driverInvocation, testResults, skipBuildDuringTests, hangPlan, state.Reload);
+            var args = CreateTestArguments(builtSeparately ? request with { NoRestore = true } : request,
+                project, driverInvocation, testResults, skipBuildDuringTests || builtSeparately, hangPlan, reload);
             state.InvocationId = Guid.NewGuid().ToString("N");
             state.OwnedResultsDirectory = driverInvocation.RawResultsDirectory;
             state.HangPlan = hangPlan;
             var result = await _dependencies.ProcessRunner.RunAsync(
                 new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
                 {
-                    AppendOutput = appendOutput,
-                    EnvironmentOverrides = state.Reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
+                    AppendOutput = builtSeparately,
+                    EnvironmentOverrides = reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
                 },
                 cancellationToken);
             InspectHangDiagnostics(state, outputDirectory);

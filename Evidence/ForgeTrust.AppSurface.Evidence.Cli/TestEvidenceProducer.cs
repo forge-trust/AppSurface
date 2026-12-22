@@ -55,7 +55,11 @@ internal sealed record TestProjectOutcome(
     string? SubReason,
     string Phase,
     IReadOnlyList<string> Command,
-    string? Detail);
+    string? Detail)
+{
+    /// <summary>Optional action from the deciding step. It affects console advice only and stays out of the receipt.</summary>
+    internal string? NextAction { get; init; }
+}
 
 /// <summary>
 /// The preview built-in <c>test</c> producer: runs the declared test projects and closes
@@ -296,7 +300,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
     }
 
     private static TestProjectOutcome Outcome(EvidenceTestProject declared, TestRunReason reason, TestRunStep step) =>
-        Outcome(declared, reason, step.Phase, step.Command, step.SubReason, step.Detail);
+        Outcome(declared, reason, step.Phase, step.Command, step.SubReason, step.Detail) with { NextAction = step.NextAction };
 
     private static TestProjectOutcome Outcome(
         EvidenceTestProject declared,

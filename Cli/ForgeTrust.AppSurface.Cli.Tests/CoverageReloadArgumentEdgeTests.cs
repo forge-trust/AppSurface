@@ -13,6 +13,130 @@ public sealed class CoverageReloadArgumentEdgeTests
     private const string DotNet = TestConfigurationReload.DotNetKey;
     private const string Web = TestConfigurationReload.AspNetCoreKey;
 
+    [Theory]
+    [InlineData("--p", "CollectCoverage=true")]
+    [InlineData("-p:CollectCoverage", null)]
+    [InlineData("/P=Other=a=b;  collectcoverage ", null)]
+    [InlineData("--p:CoverletOutput=target", null)]
+    [InlineData("--p=NoWarn=\"CS1591;CS1573\";Threshold=0", null)]
+    public void PropertyAliases_CannotOverrideDriverSettings(string option, string? value)
+    {
+        string[] arguments = value is null ? [option] : [option, value];
+        var error = Assert.Throws<CoverageExecutionException>(() =>
+            CoverageRunDriverStrategy.ValidateTestArguments(CoverageRunDriver.Msbuild, arguments));
+        Assert.Contains("ASCOV101", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("--p")]
+    [InlineData("--p:")]
+    [InlineData("--p=")]
+    [InlineData("-p:")]
+    public void PropertyAliases_PreserveOptInAndQuotedSeparators(string option)
+    {
+        using var temp = TestDirectory.Create();
+        WriteSettings(temp.Path, "on.runsettings", DotNet, "true");
+        const string warnings = "NoWarn=\"CS1591;CS1573,CS1574\"";
+        const string file = "RunSettingsFilePath=\"on.runsettings\"";
+        const string payload = warnings + ";" + file;
+        string[] arguments = option == "--p" ? [option, payload] : [option + payload];
+        var inputs = new CoverageReloadArguments("project", arguments);
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"),
+            "Debug", arguments, null, null);
+
+        Assert.Equal(["-property:" + warnings, "-property:" + file], inputs.Properties.ToArray());
+        Assert.Equal(arguments, inputs.BuildArguments.ToArray());
+        Assert.True(target.Effective!.Enabled);
+    }
+
+    [Theory]
+    [InlineData("-o", false)]
+    [InlineData("--output", true)]
+    [InlineData("-o:", true)]
+    [InlineData("--output=", false)]
+    public void OutputPath_UsesTheTestWorkingDirectoryAndPreservesTrailingSeparator(string option, bool trailing)
+    {
+        using var temp = TestDirectory.Create();
+        var suffix = trailing ? Path.DirectorySeparatorChar.ToString() : "";
+        var path = "test output" + suffix;
+        var expected = TestPathUtils.PathUnder(temp.Path, "test output") + (suffix == "\\" ? "\\\\" : suffix);
+        string[] arguments = option is "-o" or "--output" ? [option, path] : [option + path];
+        var inputs = new CoverageReloadArguments("project", arguments, temp.Path);
+
+        Assert.Equal([$"-property:OutputPath=\"{expected}\"", "-property:_CommandLineDefinedOutputPath=true"],
+            inputs.Properties.ToArray());
+        Assert.Equal(arguments, inputs.BuildArguments.ToArray());
+    }
+
+    [Fact]
+    public void OutputPath_QuotesAFinalBackslashWithoutEscapingTheClosingQuote()
+    {
+        using var temp = TestDirectory.Create();
+        var output = TestPathUtils.PathUnder(temp.Path, "out");
+        var inputs = new CoverageReloadArguments("project", ["-o", "out\\"], temp.Path);
+        Assert.Equal($"-property:OutputPath=\"{output}\\\\\"", inputs.Properties[0]);
+        Assert.Equal(["-o", "out\\"], inputs.BuildArguments.ToArray());
+    }
+
+    [Fact]
+    public void CallerProperties_WinOverSdkDefaultsRegardlessOfOptionOrder()
+    {
+        using var temp = TestDirectory.Create();
+        const string properties = "--p:OutputPath=custom;RuntimeIdentifier=linux-arm64;ArtifactsPath=explicit";
+        string[] defaults = ["-o", "out", "--artifacts-path", "artifacts", "-r", "linux-x64"];
+        foreach (var arguments in new string[][] { [properties, .. defaults], [.. defaults, properties] })
+        {
+            var inputs = new CoverageReloadArguments("project", arguments, temp.Path);
+            Assert.Equal(["-property:OutputPath=custom", "-property:RuntimeIdentifier=linux-arm64", "-property:ArtifactsPath=explicit"],
+                inputs.Properties.TakeLast(3));
+            Assert.Equal(arguments, inputs.BuildArguments.ToArray());
+        }
+    }
+
+    [Fact]
+    public void ArtifactsPath_UsesItsOwnSdkPropertyWithoutSettingOutputPath()
+    {
+        using var temp = TestDirectory.Create();
+        string[] arguments = ["--artifacts-path", "artifacts"];
+        var inputs = new CoverageReloadArguments("project", arguments, temp.Path);
+        Assert.Equal("-property:ArtifactsPath=" + TestPathUtils.PathUnder(temp.Path, "artifacts"),
+            Assert.Single(inputs.Properties));
+        Assert.Equal(arguments, inputs.BuildArguments.ToArray());
+    }
+
+    [Fact]
+    public void BareSdkEnvironmentNames_HaveExplicitEmptyValues()
+    {
+        using var temp = TestDirectory.Create();
+        string[] arguments = ["--environment", "CI", "-e:" + DotNet];
+        var inputs = new CoverageReloadArguments("project", arguments);
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", Capability("net10.0"),
+            "Debug", arguments, "true", null);
+
+        Assert.Equal("", inputs.EnvironmentOverrides!["CI"]);
+        Assert.Equal("", inputs.EnvironmentOverrides[DotNet]);
+        Assert.Equal(TestConfigurationReload.Source.DotNet, target.Effective!.Origin);
+        Assert.Null(target.Effective.Enabled);
+    }
+
+    [Theory]
+    [InlineData("true", false, "DotNet", true)]
+    [InlineData("", false, "Default", false)]
+    [InlineData("", true, "DotNet", true)]
+    [InlineData(" ", true, "DotNet", null)]
+    [InlineData("invalid", false, "DotNet", null)]
+    public void InlineSettings_TrimOnlyKeysAndIgnoreEmptyValues(string value, bool withFile, string origin, bool? enabled)
+    {
+        using var temp = TestDirectory.Create();
+        WriteSettings(temp.Path, "on.runsettings", DotNet, "true");
+        var json = Capability("net10.0", file: withFile ? "on.runsettings" : null);
+        string[] arguments = ["--", $" RunConfiguration.EnvironmentVariables.{DotNet}  ={value}"];
+        var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", json, "Debug", arguments, null, null);
+
+        Assert.Equal(origin, target.Effective!.Origin.ToString());
+        Assert.Equal(enabled, target.Effective.Enabled);
+    }
+
     [Fact]
     public void Projection_KeepsBuildInputsAndOriginalTestTokens()
     {
@@ -27,8 +151,9 @@ public sealed class CoverageReloadArgumentEdgeTests
         var inputs = new CoverageReloadArguments("project", arguments);
 
         Assert.Equal("NET10.0", inputs.Framework);
-        Assert.Equal(["-property:Flavor=Blue", "-property:RuntimeIdentifier=linux-x64"], inputs.Properties.ToArray());
-        Assert.Equal([arguments[0], arguments[2], "--verbosity", "detailed", "--no-incremental"], inputs.BuildArguments.ToArray());
+        Assert.Equal(["-property:RuntimeIdentifier=linux-x64", "-property:_CommandLineDefinedRuntimeIdentifier=true",
+            "-property:Flavor=Blue"], inputs.Properties.ToArray());
+        Assert.Equal([arguments[0], arguments[1], arguments[2], "--verbosity", "detailed", "--no-incremental"], inputs.BuildArguments.ToArray());
         Assert.True(inputs.CanSplitBuild);
         Assert.True(inputs.NoRestore);
         Assert.False(inputs.NoBuild);
@@ -44,6 +169,9 @@ public sealed class CoverageReloadArgumentEdgeTests
             ["--framework"], ["--framework="], ["-f", "--"], ["-f", "net9.0", "-p:TargetFramework=net10.0"],
             ["-p:TargetFramework=net9.0;net10.0"], ["-p:TargetFrameworks=net9.0"],
             ["--property", "VSTestCLIRunSettings=private-sentinel"], ["-p:Broken"], ["-p:=value"],
+            ["--p:NoWarn=\"unclosed"], ["--p:Name=escaped\\\"quote"], ["-o", "bad\"output"],
+            ["--artifacts-path", "out;VSTestSetting=private-sentinel"],
+            ["--p:\"VSTestSetting\"=file"], ["--p:Name=\"value\"extra"], ["--p:Name=\"bad\\\""],
             ["-p"], ["--environment", "=private-sentinel"], ["-e", "--"],
             ["--runtime", "linux-x64", "--arch", "arm64"], ["--filter"], ["--", "--"],
             ["@private-sentinel"], ["bad\0token"], [new string('x', 16 * 1024 + 1)],
@@ -134,7 +262,7 @@ public sealed class CoverageReloadArgumentEdgeTests
         using var temp = TestDirectory.Create();
         IReadOnlyList<string>[] cases =
         [
-            ["--environment"], ["-e", "--"], ["-e", ""], ["--environment="], ["-e:NAME"],
+            ["--environment"], ["-e", "--"], ["-e", ""], ["--environment="], ["-e:"],
             ["--environment==value"], ["-e=--"],
         ];
 
@@ -196,6 +324,20 @@ public sealed class CoverageReloadArgumentEdgeTests
 
         Assert.Equal(OperatingSystem.IsWindows() ? 1 : 2, inputs.EnvironmentOverrides!.Count);
         Assert.Equal(!OperatingSystem.IsWindows(), target.Effective is not null);
+    }
+
+    [Fact]
+    public void UnsetFile_RequiresARecheckBeforeInjectingAnInlineDefault()
+    {
+        using var temp = TestDirectory.Create();
+        File.WriteAllText(TestPathUtils.PathUnder(temp.Path, "settings.runsettings"), "<RunSettings />");
+        var plan = Plan(temp.Path, null, "settings.runsettings", ["--future-option"]);
+        Assert.True(plan.RequiresSeparateBuild);
+        Assert.False(plan.IsMixed);
+        var error = Assert.Throws<CoverageExecutionException>(() => plan.Validate(implicitBuild: true));
+        Assert.Contains("--no-build", error.Message, StringComparison.Ordinal);
+        plan.Validate(implicitBuild: false);
+        Assert.False(Plan(temp.Path, null, null, []).RequiresSeparateBuild);
     }
 
     [Fact]

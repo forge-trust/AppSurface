@@ -52,8 +52,10 @@ public sealed class CoverageReloadIdentityTests
             || a.StartsWith("-getProperty:", StringComparison.Ordinal)));
     }
 
-    [Fact]
-    public async Task Capture_MultiTargetUsesOnlyInnerSettingsAndFreezesCanonicalChoicesAndBytes()
+    [Theory]
+    [InlineData("net9.0;net10.0")]
+    [InlineData("net9.0;net10.0;")]
+    public async Task Capture_MultiTargetUsesOnlyInnerSettingsAndFreezesCanonicalChoicesAndBytes(string frameworks)
     {
         using var fixture = new ProbeFixture();
         var first = Settings(DotNet, "true");
@@ -68,7 +70,7 @@ public sealed class CoverageReloadIdentityTests
             Assert.Equal(fixture.ProjectPath, path);
             return Task.FromResult<string?>(framework switch
             {
-                null => Evaluation("Release", "", "net9.0;net10.0", "missing-outer.runsettings", "missing-default.runsettings"),
+                null => Evaluation("Release", "", frameworks, "missing-outer.runsettings", "missing-default.runsettings"),
                 "net9.0" => Evaluation("Release", framework, "net9.0;net10.0", "profiles/first.runsettings", "missing.runsettings"),
                 "net10.0" => Evaluation("Release", framework, "net9.0;net10.0", "", "profiles/second.runsettings"),
                 _ => throw new InvalidOperationException("Unexpected framework.")
@@ -512,7 +514,7 @@ public sealed class CoverageReloadIdentityTests
     [InlineData("net10.0;net10.0")]
     [InlineData("net9.0;net10.0,Other=1")]
     [InlineData("net9.0;net10.0%3Bfoo")]
-    [InlineData("net10.0;")]
+    [InlineData("; ;")]
     public async Task Capture_DoesNotForwardMalformedInnerFrameworkProperties(string frameworks)
     {
         using var fixture = new ProbeFixture();

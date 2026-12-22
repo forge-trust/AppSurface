@@ -91,6 +91,8 @@ public sealed class DotnetCliTestRunSourceSdkTests
                 Assert.Equal("BuildFailed", conflict.Reason);
                 Assert.Equal("DiscoveryFailed", conflict.ListingFailure);
                 Assert.Equal("RunAborted", conflict.RunFailure);
+                Assert.Equal(3, conflict.Hint!.Length);
+                Assert.All(conflict.Hint, action => Assert.Contains("Remove conflicting reload aliases", action, StringComparison.Ordinal));
                 Assert.False(conflict.StaleStartedProcess);
                 continue;
             }
@@ -301,7 +303,7 @@ public sealed class DotnetCliTestRunSourceSdkTests
                             ListingFailure = listing.Step.Failure?.ToString(),
                             ListCommand = (string[]?)null,
                             RunCommand = (string[]?)null,
-                            Hint = (string[]?)null,
+                            Hint = new[] { evaluation.NextAction, listing.Step.NextAction, result.Step.NextAction },
                             Results = Array.Empty<object>(),
                             RunFailure = result.Step.Failure?.ToString(),
                             Reason = evaluation.Failure?.ToString(),

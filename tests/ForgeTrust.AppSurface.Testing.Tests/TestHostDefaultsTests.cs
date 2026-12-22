@@ -1,6 +1,7 @@
 using CliWrap;
 using CliWrap.Buffered;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -83,6 +84,19 @@ public sealed class TestHostDefaultsTests
         using var next = Host.CreateDefaultBuilder(["--hostBuilder:reloadConfigOnChange=false"])
             .WithTestConfigurationDefaults().Build();
         AssertJson(next.Services.GetRequiredService<IConfiguration>(), false);
+    }
+
+    [Fact]
+    public void DeferredWebHost_RespectsCallerChainAfterWebAndCommandLine()
+    {
+        var settings = new ConfigurationBuilder()
+            .AddInMemoryCollection([new(TestConfigurationReload.HostKey, "false")]).Build();
+        using var host = Host.CreateDefaultBuilder(["--hostBuilder:reloadConfigOnChange=true"])
+            .ConfigureWebHostDefaults(web => web.Configure(_ => { }))
+            .ConfigureHostConfiguration(config => config.AddConfiguration(settings))
+            .WithTestWebConfigurationDefaults().Build();
+
+        AssertJson(host.Services.GetRequiredService<IConfiguration>(), false);
     }
 
     [Fact]

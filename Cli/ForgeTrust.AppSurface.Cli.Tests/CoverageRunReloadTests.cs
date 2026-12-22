@@ -114,6 +114,66 @@ public sealed partial class CoverageRunTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reload_BuildReplacesSettings_UsesTheUpdatedPlanWithoutRebuilding(bool explicitBuild)
+    {
+        using var repo = TempDirectory.Create("coverage-reload-build-");
+        var project = repo.WriteFile("Sample.Tests.csproj", "<Project />");
+        using var current = PushCurrentDirectory(repo.Path);
+        using var console = new FakeInMemoryConsole();
+        var runner = ReloadRunner(repo, explicitBuild ? null : "true", null);
+        var path = repo.WriteFile("generated.runsettings", "<RunSettings />");
+        runner.CapabilityOutputsByFramework["net10.0"] = ReloadCapability("net10.0", path);
+        if (explicitBuild) runner.CapabilityOutputsByFramework["net9.0"] = ReloadCapability("net9.0", path);
+        runner.BuildExitCodeProvider = _ =>
+        {
+            File.WriteAllText(path, $"<RunSettings><RunConfiguration><EnvironmentVariables><{Reload.DotNetKey}>true</{Reload.DotNetKey}></EnvironmentVariables></RunConfiguration></RunSettings>");
+            return Task.FromResult(0);
+        };
+
+        var result = await CreateWorkflow(runner, new RecordingReportGenerator()).RunAsync(
+            CreateRequest(TestProjects: [project], Build: explicitBuild), console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Single(runner.Commands, c => c.Arguments[0] == "build");
+        var test = Assert.Single(runner.Commands, c => c.Arguments[0] == "test");
+        Assert.Null(test.Environment);
+        Assert.Contains("--no-build", test.Arguments);
+        if (!explicitBuild) Assert.Contains("--no-restore", test.Arguments);
+        Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, test.Arguments);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reload_BuildInvalidatesSettings_RefusesTheAffectedLaunchAndRecordsTerminalState(bool explicitBuild)
+    {
+        using var repo = TempDirectory.Create("coverage-reload-invalid-");
+        var project = repo.WriteFile("Sample.Tests.csproj", "<Project />");
+        using var current = PushCurrentDirectory(repo.Path);
+        using var console = new FakeInMemoryConsole();
+        var runner = ReloadRunner(repo, "true", null);
+        runner.BuildExitCodeProvider = _ =>
+        {
+            File.WriteAllText(TestPathUtils.PathUnder(repo.Path, "net9.0.runsettings"), "<malformed>");
+            return Task.FromResult(0);
+        };
+
+        var failure = await Assert.ThrowsAsync<CoverageExecutionException>(() =>
+            CreateWorkflow(runner, new RecordingReportGenerator()).RunAsync(
+                CreateRequest(TestProjects: [project], Build: explicitBuild), console, CancellationToken.None));
+
+        Assert.Contains("ASCOV117", failure.Message, StringComparison.Ordinal);
+        Assert.Single(runner.Commands, c => c.Arguments[0] == "build");
+        Assert.DoesNotContain(runner.Commands, c => c.Arguments[0] == "test");
+        using var timings = JsonDocument.Parse(File.ReadAllText(
+            TestPathUtils.PathUnder(repo.Path, "TestResults", "coverage-merged", "timings.json")));
+        var recorded = Assert.Single(timings.RootElement.GetProperty("projects").EnumerateArray());
+        Assert.Equal(explicitBuild ? "skipped-after-terminal" : "terminated", recorded.GetProperty("executionStatus").GetString());
+    }
+
+    [Theory]
     [InlineData("Collector", "web")]
     [InlineData("Msbuild", "web")]
     [InlineData("Collector", "drift")]
@@ -333,18 +393,32 @@ public sealed partial class CoverageRunTests
         Assert.Empty(reports.CoverageFiles);
     }
 
+    [Fact]
+    public async Task Reload_UndeclaredFramework_IdentifiesTheProjectBeforeBuild()
+    {
+        var error = await AssertReloadRefusedBeforeBuildAsync("--framework", "net11.0");
+        Assert.Contains("Sample.Tests.csproj", error.Message, StringComparison.Ordinal);
+        Assert.Contains("the requested framework is not declared by this project", error.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
-    [InlineData("--framework", "net11.0")]
     [InlineData("-f:net9.0", "-p:TargetFramework=net10.0")]
     [InlineData("-f", "--")]
     [InlineData("--", "--")]
     [InlineData("--property", "TargetFrameworks=net9.0")]
     [InlineData("--property", "VSTestCLIRunSettings=SENSITIVE")]
     [InlineData("-p:Broken", "SENSITIVE")]
-    [InlineData("-e", "SENSITIVE")]
+    [InlineData("-e", "=SENSITIVE")]
     [InlineData("--arch:arm64", "--runtime:linux-arm64")]
     [InlineData("@SENSITIVE", "--no-build")]
     public async Task Reload_UncertainOptions_NeverReachTheBuild(string first, string second)
+    {
+        var error = await AssertReloadRefusedBeforeBuildAsync(first, second);
+        Assert.DoesNotContain("Sample.Tests.csproj", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Check the forwarded test arguments", error.Message, StringComparison.Ordinal);
+    }
+
+    private static async Task<CoverageExecutionException> AssertReloadRefusedBeforeBuildAsync(string first, string second)
     {
         using var repo = TempDirectory.Create("coverage-options-");
         var project = repo.WriteFile("Sample.Tests.csproj", "<Project />");
@@ -356,6 +430,7 @@ public sealed partial class CoverageRunTests
         Assert.Contains("ASCOV117", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("SENSITIVE", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, c => c.Arguments[0] is "test" or "build");
+        return error;
     }
 
     [Fact]
@@ -369,7 +444,9 @@ public sealed partial class CoverageRunTests
         Assert.True(inputs.CanSplitBuild);
         Assert.Null(inputs.Framework);
         Assert.Equal("a=b", inputs.EnvironmentOverrides!["SIBLING"]);
-        Assert.Equal(["-property:Flavor=Blue", "-property:Other=One", "-property:RuntimeIdentifier=linux-arm64"], inputs.Properties.ToArray());
+        var output = TestPathUtils.PathUnder(Directory.GetCurrentDirectory(), "artifacts");
+        Assert.Equal([$"-property:OutputPath=\"{output}\"", "-property:_CommandLineDefinedOutputPath=true",
+            "-property:RuntimeIdentifier=linux-arm64", "-property:Flavor=Blue", "-property:Other=One"], inputs.Properties.ToArray());
         Assert.Equal(["--property", "Flavor=Blue;Other=One", "-a", "arm64", "--os=linux", "--disable-build-servers", "-o", "artifacts"], inputs.BuildArguments.ToArray());
     }
 
@@ -386,6 +463,7 @@ public sealed partial class CoverageRunTests
         values[Reload.DotNetKey] = "SENSITIVE";
         var error = Assert.Throws<CoverageExecutionException>(() =>
             CoverageReloadPlan.ReadInherited("project", name => values.GetValueOrDefault(name), values.Keys));
+        Assert.Contains("Remove conflicting reload aliases", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("SENSITIVE", error.Message, StringComparison.Ordinal);
     }
 }

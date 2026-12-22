@@ -1455,7 +1455,9 @@ public sealed partial class CoverageRunTests
         var buildCommand = Assert.Single(runner.Commands, command => command.Arguments.FirstOrDefault() == "build");
         var testCommand = Assert.Single(runner.Commands, command => command.Arguments.FirstOrDefault() == "test");
         Assert.Same(buildCommand, runner.Commands[1]);
-        Assert.Same(testCommand, runner.Commands[2]);
+        Assert.Equal("msbuild", runner.Commands[2].Arguments[0]);
+        Assert.Contains(project, runner.Commands[2].Arguments);
+        Assert.Same(testCommand, runner.Commands[3]);
         Assert.Contains(project, buildCommand.Arguments);
         Assert.Contains("--no-restore", buildCommand.Arguments);
         Assert.Contains("--no-restore", testCommand.Arguments);

@@ -56,6 +56,9 @@ Relative `VSTestSetting` and `RunSettingsFilePath` values start in the test proj
 Missing, external, ignored, linked, ambiguous or undeclared inputs prevent a hit. For `reuse.reload_unavailable`,
 check the solution, project and settings declarations and the SDK evaluation. Fresh preflight still decides
 whether tests can run. A change during the build or test run can suppress publication even after a passing gate.
+For `reuse.reload_changed`, compare the evaluated settings before and after the build. If preflight itself
+fails, `reuse.inventory-result-not-passed` preserves the producer failure. Start with the coverage diagnostic
+in the [producer result](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md).
 The [preview test producer](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
 and [scoped patch coverage](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#scoped-coverage-pitfalls)
 always require a fresh CLI run. For `ASEVD220`, omit `--reuse` on the scoped profile.

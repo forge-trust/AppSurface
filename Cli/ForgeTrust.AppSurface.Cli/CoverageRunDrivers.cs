@@ -67,46 +67,63 @@ internal sealed record CoverageRunDriverNormalization(
 /// </summary>
 internal static class CoverageRunDriverPreflight
 {
+    /// <summary>Evaluation inputs shared by the initial capability check and post-build recheck.</summary>
+    /// <param name="Driver">The requested VSTest coverage driver.</param>
+    /// <param name="Configuration">The evaluated build configuration.</param>
+    /// <param name="RequiredCollectorVersion">Optional exact version required in both declared and restored metadata.</param>
+    /// <param name="NoRestore">Use existing assets for an exact version check. Always true on recheck.</param>
+    /// <remarks>Collector qualification can supply just the package inputs. Workflows must also forward the test options.</remarks>
+    internal sealed record Options(CoverageRunDriver Driver, string Configuration,
+        string? RequiredCollectorVersion = null, bool NoRestore = false)
+    {
+        /// <summary>Projects a workflow request without copying its arguments into diagnostics.</summary>
+        /// <param name="request">The active run, including the original test tokens.</param>
+        /// <param name="implicitBuild">Whether dotnet test would normally build the selected projects.</param>
+        internal Options(CoverageRunRequest request, bool implicitBuild)
+            : this(request.CoverageDriver, request.Configuration, request.RequiredCollectorVersion, request.NoRestore)
+        {
+            TestArguments = request.TestArguments;
+            ImplicitBuild = implicitBuild;
+        }
+
+        /// <summary>Literal caller arguments, empty for standalone collector qualification. Never log these values.</summary>
+        internal IReadOnlyList<string> TestArguments { get; } = [];
+
+        /// <summary>Whether to require a lossless build projection when isolating the reload default.</summary>
+        internal bool ImplicitBuild { get; } = true;
+    }
+
     /// <summary>
     /// Validates the selected engine and every selected project's evaluated coverage package.
     /// </summary>
-    /// <param name="driver">The requested VSTest coverage driver.</param>
-    /// <param name="configuration">The evaluated build configuration.</param>
+    /// <param name="options">Driver, version, build and argument choices for this evaluation.</param>
     /// <param name="resolution">The resolved solution and selected test projects.</param>
     /// <param name="processRunner">Runner used for supervised MSBuild capability queries.</param>
     /// <param name="supervisor">Run-scoped supervisor for discovery operations and cancellation.</param>
     /// <param name="cancellationToken">Cancellation token for capability evaluation.</param>
-    /// <param name="testArguments">Original literal test arguments used by an observer to resolve invocation overrides.</param>
     /// <param name="observeCapabilities">Optional observer called once for each successfully parsed outer or framework evaluation.</param>
-    /// <param name="requiredCollectorVersion">Optional exact collector version to verify from declared and restored metadata for each selected framework before artifact creation.</param>
-    /// <param name="noRestore">Uses the existing restored assets without invoking restore when true; exact-version runs must suppress subsequent implicit restore after validation.</param>
-    /// <param name="implicitBuild">Whether the workflow would normally build inside dotnet test.</param>
     /// <param name="getEnvironmentVariable">Inherited environment lookup. Defaults to the invoking process.</param>
     /// <returns>The validated launch decision for each selected project, keyed by full path.</returns>
     /// <remarks>Throws a stable coverage execution diagnostic for an engine incompatibility or aggregated project package and capability failures in stable project order.</remarks>
     public static async Task<IReadOnlyDictionary<string, CoverageReloadPlan>> ValidateAsync(
-        CoverageRunDriver driver,
-        string configuration,
+        Options options,
         CoverageProjectResolution resolution,
         ICoverageRunProcessRunner processRunner,
         CoverageRunWatchdogSupervisor supervisor,
         CancellationToken cancellationToken,
-        IReadOnlyList<string>? testArguments = null,
         Action<CoverageRunProject, string?, string>? observeCapabilities = null,
-        string? requiredCollectorVersion = null,
-        bool noRestore = false,
-        bool implicitBuild = true,
         Func<string, string?>? getEnvironmentVariable = null)
     {
         ValidateEngine(resolution.SolutionDirectory);
+        var (driver, configuration, requiredCollectorVersion, noRestore) = options;
         var requiredPackage = driver == CoverageRunDriver.Collector
             ? QualifiedCoverageCollectorPolicy.PackageId
             : "coverlet.msbuild";
         var failures = new List<string>();
         var plans = new Dictionary<string, CoverageReloadPlan>(StringComparer.Ordinal);
-        testArguments ??= [];
-        var label = resolution.Projects.FirstOrDefault()?.RelativePath ?? "coverage";
-        var inputs = new CoverageReloadArguments(label, testArguments);
+        var testArguments = options.TestArguments;
+        const string label = "coverage run";
+        var inputs = new CoverageReloadArguments(label, testArguments, resolution.SolutionDirectory);
         var (dotNet, aspNetCore) = CoverageReloadPlan.ReadInherited(label,
             getEnvironmentVariable ?? Environment.GetEnvironmentVariable, Environment.GetEnvironmentVariables().Keys.Cast<string>());
         var inherited = TestConfigurationReload.Resolve(null, dotNet, aspNetCore);
@@ -189,7 +206,7 @@ internal static class CoverageRunDriverPreflight
             plans.Add(project.FullPath, plan);
             if (failures.Count == 0 && plan.IsMixed)
             {
-                plan.Validate(implicitBuild);
+                plan.Validate(options.ImplicitBuild);
                 await probe.VerifyFallbackAsync(project, plan.Snapshot, evaluations, testArguments, aspNetCore);
             }
 
@@ -207,7 +224,7 @@ internal static class CoverageRunDriverPreflight
                 "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-driver-selection");
         }
 
-        foreach (var plan in plans.Values) plan.Validate(implicitBuild);
+        foreach (var plan in plans.Values) plan.Validate(options.ImplicitBuild);
         return plans;
 
         async Task<Evaluation?> ReadEvaluationAsync(CoverageRunProject project, string? framework)
@@ -561,7 +578,7 @@ internal static class CoverageRunDriverStrategy
                     "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-driver-selection");
             }
 
-            if (IsOwnedMsbuildPropertyArgument(argument)
+            if (IsOwnedMsbuildPropertyArgument(argument, index + 1 < arguments.Count ? arguments[index + 1] : null)
                 || driver == CoverageRunDriver.Collector
                 && (argument == "--"
                     || argument.StartsWith("DataCollectionRunSettings.", StringComparison.OrdinalIgnoreCase)
@@ -962,13 +979,12 @@ internal static class CoverageRunDriverStrategy
         return prefixes.Any(prefix => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static bool IsOwnedMsbuildPropertyArgument(string value)
+    private static bool IsOwnedMsbuildPropertyArgument(string value, string? next)
     {
-        var propertyPrefixes = new[] { "/p:", "-p:", "/property:", "-property:", "--property:" };
-        var prefix = propertyPrefixes.FirstOrDefault(candidate => value.StartsWith(candidate, StringComparison.OrdinalIgnoreCase));
-        if (prefix is null)
+        if (!CoverageArtifactSettings.TryGetPropertyPayload(value, out var payload))
         {
-            return false;
+            if (next is null || !CoverageArtifactSettings.IsSplitPropertyOption(value)) return false;
+            payload = next;
         }
 
         var ownedProperties = new[]
@@ -994,10 +1010,8 @@ internal static class CoverageRunDriverStrategy
             "ThresholdType",
             "ThresholdStat",
         };
-        return value[prefix.Length..]
-            .Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(property => property.Split('=', 2)[0])
-            .Any(name => ownedProperties.Contains(name, StringComparer.OrdinalIgnoreCase));
+        return CoverageArtifactSettings.PropertyAssignments(payload)
+            .Any(property => ownedProperties.Contains(property.Name, StringComparer.OrdinalIgnoreCase));
     }
 
     private static bool IsOwnedCollectorSplitArgument(string value)

@@ -150,6 +150,19 @@ public sealed class TestPathUtilsTests : IDisposable
     }
 
     [Fact]
+    public void ResolveDirectoryAliases_PreservesNativeUnixNamesWithoutRelaxingConstruction()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_tempRoot);
+        var root = TestPathUtils.ResolveDirectoryAliases(_tempRoot);
+        var feed = new DirectoryInfo(root).CreateSubdirectory("C:feed");
+        var packages = feed.CreateSubdirectory("packages");
+
+        Assert.Equal(packages.FullName, TestPathUtils.ResolveDirectoryAliases(packages.FullName));
+        Assert.Throws<ArgumentException>(() => TestPathUtils.PathUnder(root, feed.Name));
+    }
+
+    [Fact]
     public void ResolveDirectoryAliases_PreservesRootsAndIgnoresTrailingSeparators()
     {
         var root = Path.GetPathRoot(_tempRoot)!;

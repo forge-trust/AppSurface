@@ -251,7 +251,8 @@ internal static class TestEvidenceRunSupport
                 lines.Add($"  detail: {project.Detail}");
             }
 
-            lines.Add($"  next: {DescribeNextAction(project.Reason)}");
+            var next = project.NextAction ?? DescribeNextAction(project.Reason);
+            lines.Add($"  next: {next}");
             lines.Add($"  docs: {DocumentationPage}#{Anchor(project.Reason)}");
             lines.AddRange(FormatRerunHint(project.Command).Select(static line => "  " + line));
         }

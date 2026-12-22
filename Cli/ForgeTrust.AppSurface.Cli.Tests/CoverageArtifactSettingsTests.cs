@@ -150,7 +150,7 @@ public sealed class CoverageArtifactSettingsTests
     [InlineData(null, "true", null, "false", null, "true", null, "false", "AspNetCore", false)]
     [InlineData(null, null, null, "true", null, null, null, null, "AspNetCore", true)]
     [InlineData(null, "true", null, null, "secret-sentinel", null, null, null, "DotNet", null)]
-    [InlineData("true", "true", null, null, null, null, "", null, "DotNet", null)]
+    [InlineData("true", "true", null, null, null, null, "", null, "DotNet", true)]
     [InlineData(null, "secret-sentinel", null, null, null, null, null, null, "AspNetCore", null)]
     public void Resolve_MergesEachPrefixBeforeApplyingDotNetPrecedence(
         string? inheritedDotNet, string? inheritedWeb,
@@ -209,7 +209,7 @@ public sealed class CoverageArtifactSettingsTests
     [InlineData("--environment")]
     [InlineData("-E")]
     [InlineData("--environment|--filter")]
-    [InlineData("--environment|" + DotNetKey)]
+    [InlineData("--environment| " + DotNetKey)]
     [InlineData("-e|=secret-sentinel")]
     [InlineData("--environment|" + DotNetKey + "=true|-e|" + DotNetKey + "=false")]
     [InlineData("--environment|" + DotNetKey + "=true|-e|dotnet_hostbuilder:reloadconfigonchange=false")]

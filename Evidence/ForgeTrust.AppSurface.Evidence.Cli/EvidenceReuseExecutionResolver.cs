@@ -458,8 +458,9 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
                 ChildLifetime: childLifetime,
                 FinalReportRoot: output.ArtifactRoot)
             { ReloadAdmission = admission }, cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref _receiptIneligibilityReason, childLifetime is not null && admission?.Matched != true
-                ? "reuse.reload_changed" : execution.InventoryIneligibilityReason);
+            // Preflight can fail before binding. Preserve the producer's bounded failure instead of claiming drift.
+            Volatile.Write(ref _receiptIneligibilityReason, execution.InventoryIneligibilityReason
+                ?? (childLifetime is not null && admission?.Matched != true ? "reuse.reload_changed" : null));
             return execution.Result with { ElapsedMilliseconds = elapsed.ElapsedMilliseconds };
         }
 

@@ -96,17 +96,14 @@ internal static class CoverageReloadSettings
             var argument = arguments[index];
             if (argument == "--") break;
 
-            var option = CoverageReloadArguments.ReadEnvironmentOption(arguments, ref index, out var assignment);
+            var option = CoverageReloadArguments.ReadEnvironmentOption(arguments, ref index, out var name, out var value);
             if (option == CoverageReloadArguments.EnvironmentOptionKind.Unknown) return false;
             if (option == CoverageReloadArguments.EnvironmentOptionKind.None) continue;
             // A split option cannot consume another long option as its assignment.
-            if (assignment is null || option == CoverageReloadArguments.EnvironmentOptionKind.Separate
-                && assignment.StartsWith("--", StringComparison.Ordinal)) return false;
-            var separator = assignment.IndexOf('=');
-            if (separator <= 0) return false;
-            var name = assignment[..separator];
+            if (name is null || option == CoverageReloadArguments.EnvironmentOptionKind.Separate
+                && name.StartsWith("--", StringComparison.Ordinal)) return false;
             if (name != name.Trim() || name.Any(char.IsControl)
-                || !TrySetVariable(name, assignment[(separator + 1)..], values, seen))
+                || !TrySetVariable(name, value, values, seen))
                 return false;
         }
 
@@ -220,7 +217,9 @@ internal static class CoverageReloadSettings
         {
             var argument = arguments[index];
             var separator = argument.IndexOf('=');
-            var path = separator < 0 ? argument : argument[..separator];
+            // VSTest skips empty assignments and trims only the key. Whitespace in a value is significant.
+            if (separator >= 0 && separator == argument.Length - 1) continue;
+            var path = (separator < 0 ? argument : argument[..separator]).Trim();
             if (path.Equals("RunConfiguration.EnvironmentVariables", StringComparison.OrdinalIgnoreCase)
                 || path.Equals("RunConfiguration", StringComparison.OrdinalIgnoreCase) && separator >= 0)
                 return false;

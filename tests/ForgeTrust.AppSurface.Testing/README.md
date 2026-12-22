@@ -11,7 +11,7 @@ Setting the key after creating an eager builder leaves the original subscription
 | Fixture | Where to apply the default |
 | --- | --- |
 | Deferred generic host | Call `builder.WithTestConfigurationDefaults()` before `Build()`. It inserts a memory source below all host inputs, so command arguments stay intact. |
-| Deferred web startup | Call `builder.WithTestWebConfigurationDefaults().Build()` after the last `ConfigureWebHost` call. Each web callback can import the web environment again, even when it only sets the listener URL. The helper preserves higher-priority host inputs for the reload key alone. A fallback from an earlier `WithTestConfigurationDefaults()` call stays below an explicit web choice. |
+| Deferred web startup | Call `builder.WithTestWebConfigurationDefaults().Build()` after the last `ConfigureWebHost` call. Each web callback can import the web environment again, even when it only sets the listener URL. The helper preserves the order of explicit host inputs, including caller settings chained with `AddConfiguration`, for the reload key alone. A fallback from an earlier `WithTestConfigurationDefaults()` call stays below an explicit web choice. |
 | Direct Aspire test graph | Pass `TestHostDefaults.GenericArguments()` to `DistributedApplication.CreateBuilder`, or supply existing arguments to `GenericArguments(args)`. The [typed test factories](../../Aspire/ForgeTrust.AppSurface.Aspire.Testing/README.md#configuration-reload-in-typed-tests) apply the same rule themselves. |
 | Full or slim web host | Call `TestHostDefaults.CreateWebBuilder(options)` or `CreateSlimBuilder(options)`. Omit the options for a host without arguments. |
 | Wrapper that creates its own web builder | Pass `TestHostDefaults.WebOptions(options)` or `TestHostDefaults.WebArguments(args)` only to the builder. These methods make private copies and prepend a fallback when needed. Keep the original arguments for command dispatch. |
@@ -146,7 +146,8 @@ var outputPath = TestPathUtils.PathUnder(projectDirectory, outputRelativePath);
 
 When a tool reports the physical location of a trusted fixture directory, compare the two paths
 with [`TestPathUtils.ResolveDirectoryAliases(path)`](./TestPathUtils.cs). It walks each directory
-component and follows links, including a macOS `/var` alias. A link can lead outside the original
+component and follows links, including a macOS `/var` alias. Native names such as `C:feed` on Unix
+remain intact. A link can lead outside the original
 tree. Keep using `PathUnder` to construct fixture paths, and resolve aliases only for comparison
 or when the subprocess must use the physical directory.
 

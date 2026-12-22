@@ -650,7 +650,7 @@ internal sealed class EvidenceProducerReuseSession : IAsyncDisposable
                 _publicationSuppressed.Add(producer.Id);
                 _decisions[producer.Id] = new(producer.Id, EvidenceProducerReuseStatus.Ineligible,
                     reason.StartsWith("reuse.", StringComparison.Ordinal) ? reason : "reuse." + reason,
-                    "The fresh producer passed its execution contract but did not provide a complete bounded receipt inventory. Original reports are preserved; no receipt is published.", _identities[producer.Id].Key);
+                    "The producer could not establish receipt eligibility. Any original reports are preserved and no receipt is published.", _identities[producer.Id].Key);
             }
             var before = _identities[producer.Id];
             EvidenceProducerIdentity? after = null;

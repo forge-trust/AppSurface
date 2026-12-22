@@ -38,6 +38,30 @@ internal static class ReloadTestProcess
         using var explicitHost = BuildDeferredWebHost(args);
         TestHostDefaultsTests.AssertJson(explicitHost.Services.GetRequiredService<IConfiguration>(), !webFlag);
 
+        if (Environment.GetEnvironmentVariable(TestConfigurationReload.DotNetKey) is { } dotNet)
+        {
+            // The caller can use the same provider types as ConfigureWebHost with a different prefix.
+            var custom = new ConfigurationBuilder().AddInMemoryCollection().AddEnvironmentVariables("DOTNET_").Build();
+            using var customHost = Host.CreateDefaultBuilder(["--hostBuilder:reloadConfigOnChange=" + !bool.Parse(dotNet)])
+                .ConfigureWebHostDefaults(web => web.Configure(_ => { }))
+                .ConfigureHostConfiguration(c => c.AddConfiguration(custom))
+                .WithTestWebConfigurationDefaults().Build();
+            TestHostDefaultsTests.AssertJson(customHost.Services.GetRequiredService<IConfiguration>(), bool.Parse(dotNet));
+        }
+
+        // A caller's chain overrides the command line, even across repeated web callbacks.
+        foreach (var afterWeb in new[] { false, true })
+        {
+            var settings = new ConfigurationBuilder()
+                .AddInMemoryCollection([new(TestConfigurationReload.HostKey, webFlag.ToString())]).Build();
+            var builder = Host.CreateDefaultBuilder(args);
+            if (!afterWeb) builder.ConfigureHostConfiguration(c => c.AddConfiguration(settings));
+            builder.ConfigureWebHostDefaults(web => web.Configure(_ => { }));
+            if (afterWeb) builder.ConfigureHostConfiguration(c => c.AddConfiguration(settings));
+            using var chained = builder.WithTestWebConfigurationDefaults().Build();
+            TestHostDefaultsTests.AssertJson(chained.Services.GetRequiredService<IConfiguration>(), webFlag);
+        }
+
         if (Environment.GetEnvironmentVariable(TestConfigurationReload.DotNetKey) is null
             && Environment.GetEnvironmentVariable(TestConfigurationReload.AspNetCoreKey) is null)
         {

@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
-/// <summary>One preflight decision and the build inputs needed to isolate a mixed project.</summary>
+/// <summary>One preflight decision and the inputs needed to build separately before applying a default.</summary>
 /// <param name="Snapshot">Frozen choices for just the selected test frameworks.</param>
 /// <param name="Inputs">Caller options shared by evaluation and the optional build. Never log these values.</param>
 internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageReloadArguments Inputs)
@@ -14,12 +14,17 @@ internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageR
     /// <summary>Whether the test request needs the lower-priority environment fallback and a completed build.</summary>
     internal bool IsMixed => Snapshot.Launch == TestReloadSnapshot.LaunchKind.TestProcessDefault;
 
+    /// <summary>Whether an implicit build must finish before choosing the test-only override.</summary>
+    /// <remarks>A build can replace an unset file with an opt-in that an inline default would mask.</remarks>
+    internal bool RequiresSeparateBuild => IsMixed || Snapshot.Launch == TestReloadSnapshot.LaunchKind.InlineDefault
+        && Snapshot.Targets.Any(target => target.SettingsPath is not null);
+
     /// <summary>Refuses ambiguous settings or lossy build projections before any project starts.</summary>
     /// <param name="implicitBuild">True if the workflow would normally let dotnet test build this project.</param>
     internal void Validate(bool implicitBuild)
     {
         // selected inner evaluations -> explicit only       -> preserve
-        //                            -> all absent          -> one inline leaf
+        //                            -> all absent          -> recheck any file after building, then one inline leaf
         //                            -> .NET + absent       -> build if needed, then test-only environment
         //                            -> web-only + absent   -> stop (.NET would mask the web choice)
         switch (Snapshot.Launch)
@@ -28,9 +33,10 @@ internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageR
                 throw Refuse(Snapshot.Project, "the selected framework or its runsettings could not be resolved unambiguously");
             case TestReloadSnapshot.LaunchKind.ConflictingWebDefault:
                 throw Refuse(Snapshot.Project, "a .NET default would override a web-only setting on another framework");
-            case TestReloadSnapshot.LaunchKind.TestProcessDefault when implicitBuild && !Inputs.NoBuild && !Inputs.CanSplitBuild:
-                throw Refuse(Snapshot.Project, "an implicit build cannot be isolated without changing caller arguments");
         }
+        if (implicitBuild && RequiresSeparateBuild && !Inputs.NoBuild && !Inputs.CanSplitBuild)
+            throw Refuse(Snapshot.Project, "an implicit build cannot be isolated without changing caller arguments",
+                "Build first and use --no-build, or simplify the forwarded test arguments and select one --framework.");
     }
 
     /// <summary>Completes an already assembled driver command, retaining caller settings and collector siblings.</summary>
@@ -67,7 +73,8 @@ internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageR
         {
             if (name == canonical || read(name) is not { } value) return;
             if (current is not null && !string.Equals(current, value, StringComparison.OrdinalIgnoreCase))
-                throw Refuse(project, "the inherited environment has conflicting reload keys");
+                throw Refuse(project, "the inherited environment has conflicting reload keys",
+                    "Remove conflicting reload aliases from the environment and restart the run.");
             current = value;
         }
     }
@@ -80,10 +87,14 @@ internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageR
             [TestConfigurationReload.DotNetKey] = "false",
         };
 
-    /// <summary>Returns a redacted failure. Only pass a fixed reason, never an option, path or setting value.</summary>
-    internal static CoverageExecutionException Refuse(string project, string reason) =>
+    /// <summary>Returns a redacted failure. Use fixed reasons and actions without caller arguments or setting values.</summary>
+    /// <param name="project">Relative project label or run name for a run-wide failure.</param>
+    /// <param name="reason">Explanation of the refusal.</param>
+    /// <param name="action">Remedy for this input, defaulting to framework selection for project-specific conflicts.</param>
+    internal static CoverageExecutionException Refuse(string project, string reason,
+        string action = "Select one framework with --framework or align the settings across frameworks.") =>
         CoverageRunDiagnostics.Create("ASCOV117", "Coverage cannot safely apply the test configuration reload policy.",
-            $"{project}: {reason}.", "Select one framework with --framework or align the settings across frameworks.",
+            $"{project}: {reason}.", action,
             "Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload");
 
     /// <inheritdoc/>
@@ -91,7 +102,7 @@ internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageR
 }
 
 /// <summary>
-/// Projects literal dotnet test options onto MSBuild evaluation and, only for a mixed implicit launch,
+/// Projects literal dotnet test options onto MSBuild evaluation and, when a separate build is required,
 /// dotnet build. The test command retains its original tokens. Unclassified options cannot silently
 /// disappear into a split build. Stop interpreting runner options at the first VSTest separator.
 /// </summary>
@@ -111,43 +122,45 @@ internal sealed class CoverageReloadArguments
     }
 
     /// <summary>Explicit target selector, or null to use all declared frameworks.</summary>
-    internal string? Framework { get; private set; }
+    internal string? Framework { get; }
 
-    /// <summary>MSBuild properties for capability evaluation, excluding the per-query target selector.</summary>
-    internal ImmutableArray<string> Properties { get; private set; }
+    /// <summary>Evaluation properties in SDK precedence order, with caller properties last and the per-query selector excluded.</summary>
+    internal ImmutableArray<string> Properties { get; }
 
     /// <summary>Build-compatible options in caller order. Test filters, loggers and runsettings stay on the test.</summary>
-    internal ImmutableArray<string> BuildArguments { get; private set; }
+    internal ImmutableArray<string> BuildArguments { get; }
 
     /// <summary>Caller environment visible to SDK evaluation and implicit build. Never includes an injected default.</summary>
-    internal IReadOnlyDictionary<string, string?>? EnvironmentOverrides { get; private set; }
+    internal IReadOnlyDictionary<string, string?>? EnvironmentOverrides { get; }
 
     /// <summary>Whether every pre-separator token has a known build equivalent or is test-only.</summary>
-    internal bool CanSplitBuild { get; private set; } = true;
+    internal bool CanSplitBuild { get; } = true;
 
     /// <summary>Whether the test tokens themselves suppress build.</summary>
-    internal bool NoBuild { get; private set; }
+    internal bool NoBuild { get; }
 
     /// <summary>Whether the test tokens themselves suppress restore.</summary>
-    internal bool NoRestore { get; private set; }
+    internal bool NoRestore { get; }
 
     /// <summary>Captures SDK inputs once before discovery. A selector changes the inner queries, never the outer list.</summary>
-    /// <param name="project">Relative project label for redacted diagnostics.</param>
+    /// <param name="project">Run or project label for redacted diagnostics.</param>
     /// <param name="arguments">Tokens forwarded to dotnet test, excluding driver-owned options.</param>
-    internal CoverageReloadArguments(string project, IReadOnlyList<string> arguments)
+    /// <param name="invocationDirectory">Working directory of dotnet test for relative output paths. Defaults to the current directory.</param>
+    internal CoverageReloadArguments(string project, IReadOnlyList<string> arguments, string? invocationDirectory = null)
     {
         if (!CoverageArtifactSettings.AreArgumentsWithinLimits(arguments) || arguments.Any(value => value.Contains('\0')))
-            throw Invalid();
+            throw Invalid(project);
         var properties = ImmutableArray.CreateBuilder<string>();
+        var callerProperties = ImmutableArray.CreateBuilder<string>();
         var build = ImmutableArray.CreateBuilder<string>();
         var environment = new Dictionary<string, string?>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        string? arch = null, os = null, runtime = null;
+        string? arch = null, os = null, runtime = null, selectedFramework = null;
         for (var index = 0; index < arguments.Count; index++)
         {
             var argument = arguments[index];
             if (argument == "--")
             {
-                if (arguments.Skip(index + 1).Contains("--")) throw Invalid();
+                if (arguments.Skip(index + 1).Contains("--")) throw Invalid(project);
                 break;
             }
 
@@ -158,45 +171,25 @@ internal sealed class CoverageReloadArguments
             {
                 var value = delimiter >= 0 ? argument[(delimiter + 1)..] :
                     ++index < arguments.Count ? arguments[index] : null;
-                return string.IsNullOrWhiteSpace(value) || value == "--" ? throw Invalid() : value;
+                return string.IsNullOrWhiteSpace(value) || value == "--" ? throw Invalid(project) : value;
             }
 
-            if (CoverageArtifactSettings.TryGetPropertyPayload(argument, out var payload)
-                || CoverageArtifactSettings.IsSplitPropertyOption(argument))
-            {
-                if (delimiter < 0) payload = Value();
-                foreach (var assignment in payload.Split([';', ','], StringSplitOptions.None))
-                {
-                    var equals = assignment.IndexOf('=');
-                    if (equals <= 0) throw Invalid();
-                    var name = assignment[..equals].Trim();
-                    if (name.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase))
-                        Select(assignment[(equals + 1)..]);
-                    else if (name.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase)
-                        || name.Equals("VSTestCLIRunSettings", StringComparison.OrdinalIgnoreCase))
-                        throw Invalid();
-                    else
-                        properties.Add("-property:" + assignment);
-                }
-                for (var i = first; i <= index; i++) build.Add(arguments[i]);
-                continue;
-            }
-
-            var environmentOption = ReadEnvironmentOption(arguments, ref index, out var pair);
+            var environmentOption = ReadEnvironmentOption(arguments, ref index, out var name, out var value);
             if (environmentOption is EnvironmentOptionKind.Separate or EnvironmentOptionKind.Joined)
             {
-                if (string.IsNullOrWhiteSpace(pair) || pair == "--") throw Invalid();
-                var split = pair.IndexOf('=');
-                if (split <= 0) throw Invalid();
-                environment[pair[..split]] = pair[(split + 1)..];
+                if (name is null) throw Invalid(project);
+                environment[name] = value;
                 continue;
             }
 
             switch (option)
             {
+                case var _ when CoverageArtifactSettings.IsSplitPropertyOption(option):
+                    AddCallerProperties(Value());
+                    break;
                 case "-f" or "--framework":
                     Select(Value());
-                    continue;
+                    break;
                 case "-r" or "--runtime": runtime = Value(); break;
                 case "-a" or "--arch": arch = Value(); break;
                 case "--os": os = Value(); break;
@@ -213,11 +206,14 @@ internal sealed class CoverageReloadArguments
                     continue;
                 case "--disable-build-servers" or "--no-incremental" or "--no-dependencies":
                     break;
-                case "--artifacts-path" or "--output" or "-o" or "-v" or "--verbosity":
+                case "--output" or "-o" or "--artifacts-path":
+                    AddOutputProperties(properties, project, option, Value(), invocationDirectory);
+                    break;
+                case "-v" or "--verbosity":
                     _ = Value();
                     break;
                 default:
-                    if (argument.StartsWith('@')) throw Invalid();
+                    if (argument.StartsWith('@')) throw Invalid(project);
                     CanSplitBuild = false;
                     continue;
             }
@@ -225,55 +221,113 @@ internal sealed class CoverageReloadArguments
             for (var i = first; i <= index; i++) build.Add(arguments[i]);
         }
 
-        if (arch is not null || os is not null)
-        {
-            if (runtime is not null) throw Invalid();
-            var current = RuntimeInformation.RuntimeIdentifier;
-            var split = current.LastIndexOf('-');
-            if (split < 1) throw Invalid();
-            runtime = $"{os ?? current[..split]}-{arch ?? current[(split + 1)..]}";
-        }
-        if (runtime is not null) properties.Add("-property:RuntimeIdentifier=" + runtime);
+        AddRuntimeProperties(properties, project, runtime, arch, os);
+        // Explicit -p properties win over SDK option-derived defaults regardless of token order.
+        properties.AddRange(callerProperties);
+        Framework = selectedFramework;
         Properties = properties.ToImmutable();
         BuildArguments = build.ToImmutable();
         EnvironmentOverrides = environment.Count == 0 ? null : environment.ToImmutableDictionary(environment.Comparer);
 
+        void AddCallerProperties(string payload)
+        {
+            foreach (var (literal, name, value) in CoverageArtifactSettings.PropertyAssignments(payload))
+            {
+                if (value is null) throw Invalid(project);
+                if (name.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase))
+                    Select(value);
+                else if (name.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("VSTestCLIRunSettings", StringComparison.OrdinalIgnoreCase))
+                    throw Invalid(project);
+                else
+                    callerProperties.Add("-property:" + literal);
+            }
+        }
+
         void Select(string framework)
         {
             if (string.IsNullOrWhiteSpace(framework) || framework.Contains(';')
-                || Framework is not null && !string.Equals(Framework, framework, StringComparison.OrdinalIgnoreCase))
-                throw Invalid();
-            Framework = framework;
+                || selectedFramework is not null && !string.Equals(selectedFramework, framework, StringComparison.OrdinalIgnoreCase))
+                throw Invalid(project);
+            selectedFramework = framework;
         }
-
-        CoverageExecutionException Invalid() =>
-            CoverageReloadPlan.Refuse(project, "the supplied test options do not identify unambiguous evaluation inputs");
     }
 
-    /// <summary>Reads the shape and raw assignment of an environment option before the VSTest separator.</summary>
+    private static void AddOutputProperties(ImmutableArray<string>.Builder properties, string project,
+        string option, string output, string? invocationDirectory)
+    {
+        // The SDK preserves a supplied trailing separator. Output can be absolute or outside the solution.
+        if (output.Contains('"')) throw Invalid(project);
+        try
+        {
+            output = Path.GetFullPath(output, invocationDirectory ?? Directory.GetCurrentDirectory());
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
+        {
+            throw Invalid(project);
+        }
+        if (option == "--artifacts-path")
+        {
+            // Unlike OutputPath, this SDK property is unquoted. A delimiter would introduce
+            // another MSBuild assignment outside the validated property options.
+            if (output.IndexOfAny([';', ',']) >= 0) throw Invalid(project);
+            properties.Add("-property:ArtifactsPath=" + output);
+        }
+        else
+        {
+            // As in the SDK, an odd run of trailing backslashes must not escape the closing quote.
+            if ((output.Length - output.TrimEnd('\\').Length) % 2 != 0) output += "\\";
+            properties.Add($"-property:OutputPath=\"{output}\"");
+            properties.Add("-property:_CommandLineDefinedOutputPath=true");
+        }
+    }
+
+    private static void AddRuntimeProperties(ImmutableArray<string>.Builder properties, string project,
+        string? runtime, string? arch, string? os)
+    {
+        if (arch is not null || os is not null)
+        {
+            if (runtime is not null) throw Invalid(project);
+            var current = RuntimeInformation.RuntimeIdentifier;
+            var split = current.LastIndexOf('-');
+            if (split < 1) throw Invalid(project);
+            runtime = $"{os ?? current[..split]}-{arch ?? current[(split + 1)..]}";
+        }
+        if (runtime is not null) properties.Add("-property:RuntimeIdentifier=" + runtime);
+        if (runtime is not null && arch is null && os is null)
+            properties.Add("-property:_CommandLineDefinedRuntimeIdentifier=true");
+    }
+
+    private static CoverageExecutionException Invalid(string project) =>
+        CoverageReloadPlan.Refuse(project, "the supplied test options do not identify unambiguous evaluation inputs",
+            "Check the forwarded test arguments for missing values, conflicting options or unsupported syntax.");
+
+    /// <summary>Reads an SDK environment option before the VSTest separator, treating a bare name as an empty value.</summary>
     /// <param name="arguments">The original ordered test arguments.</param>
     /// <param name="index">The current token index. Advances to the value for a separate option, even when absent.</param>
-    /// <param name="assignment">The unvalidated assignment, or null when no value is available.</param>
+    /// <param name="name">The literal variable name. Null for an absent or malformed assignment.</param>
+    /// <param name="value">Everything after the first equals sign, or empty for a bare name.</param>
     /// <returns>The recognized shape, an unsupported environment spelling, or an unrelated token.</returns>
     /// <remarks>
     /// Callers stop at the VSTest separator and validate the assignment for their own purpose. Build
     /// projection treats unknown options as unclassified, while reload resolution must reject them.
     /// </remarks>
     internal static EnvironmentOptionKind ReadEnvironmentOption(
-        IReadOnlyList<string> arguments, ref int index, out string? assignment)
+        IReadOnlyList<string> arguments, ref int index, out string? name, out string value)
     {
         var argument = arguments[index];
-        assignment = null;
+        name = null;
+        value = string.Empty;
         if (argument is "-e" or "--environment")
         {
-            assignment = ++index < arguments.Count ? arguments[index] : null;
+            if (++index < arguments.Count) (name, value) = Split(arguments[index]);
             return EnvironmentOptionKind.Separate;
         }
 
         var delimiter = argument.IndexOfAny([':', '=']);
         if (delimiter >= 0 && argument[..delimiter] is "-e" or "--environment")
         {
-            assignment = argument[(delimiter + 1)..];
+            (name, value) = Split(argument[(delimiter + 1)..]);
             return EnvironmentOptionKind.Joined;
         }
 
@@ -283,5 +337,14 @@ internal sealed class CoverageReloadArguments
             || argument.StartsWith("-e", StringComparison.OrdinalIgnoreCase) && argument.Contains('=')
             ? EnvironmentOptionKind.Unknown
             : EnvironmentOptionKind.None;
+
+        static (string? Name, string Value) Split(string assignment)
+        {
+            var separator = assignment.IndexOf('=');
+            if (separator > 0) return (assignment[..separator], assignment[(separator + 1)..]);
+            if (separator == 0 || string.IsNullOrWhiteSpace(assignment) || assignment.StartsWith('-'))
+                return (null, string.Empty);
+            return (assignment, string.Empty);
+        }
     }
 }

@@ -51,23 +51,31 @@ public static class TestHostDefaults
     /// <remarks>
     /// The deferred web host adds ASPNETCORE_ settings after the generic host's arguments and DOTNET_
     /// environment. When that prefix supplies the key, restore only the higher-priority reload choice.
+    /// A caller's AddConfiguration chain retains its position among explicit host choices.
     /// Keep all other settings in framework order and leave command dispatch arguments untouched.
     /// </remarks>
     public static IHostBuilder WithTestWebConfigurationDefaults(this IHostBuilder builder) =>
         builder.ConfigureHostConfiguration(config =>
         {
-            // ConfigureWebHost chains its settings into the host, including ASPNETCORE_ values.
-            if (!config.Sources.OfType<ChainedConfigurationSource>().Any(source => source.Configuration?[Key] is not null))
-            {
-                TestHostConfiguration.InsertFallback(config);
-                return;
-            }
-
-            // A generic fixture may already have supplied a fallback. Only replay explicit choices
-            // from known providers, since arbitrary sources could start watchers or invoke application code.
+            TestHostConfiguration.InsertFallback(config);
+            // Only replay choices shadowed by web defaults. A later caller chain already wins naturally.
+            var webDefault = false;
             foreach (var source in config.Sources.Reverse())
             {
-                if (source is TestHostConfiguration.FallbackSource
+                if (source is ChainedConfigurationSource { Configuration: { } chain })
+                {
+                    if (chain[Key] is not { } choice) continue;
+                    if (IsWebEnvironment(chain))
+                    {
+                        webDefault = true;
+                        continue;
+                    }
+                    if (webDefault) config.AddInMemoryCollection([new(Key, choice)]);
+                    return;
+                }
+
+                // Do not build arbitrary sources here. They could start watchers or invoke application code.
+                if (!webDefault || source is TestHostConfiguration.FallbackSource
                     || source is not (CommandLineConfigurationSource or MemoryConfigurationSource
                     or EnvironmentVariablesConfigurationSource { Prefix: "DOTNET_" }))
                 {
@@ -83,6 +91,16 @@ public static class TestHostDefaults
                 }
             }
         });
+
+    // ConfigureWebHost chains an empty memory provider and the ASPNETCORE_ environment. UseSetting
+    // writes through to memory as well, so that value is an explicit choice, even if it matches the environment.
+    private static bool IsWebEnvironment(IConfiguration chain) =>
+        chain is IConfigurationRoot root
+        && root.Providers.ToArray() is [MemoryConfigurationProvider memory, EnvironmentVariablesConfigurationProvider environment]
+        && !memory.TryGet(Key, out _)
+        && environment.TryGet(Key, out _)
+        // Compare the framework's own prefix descriptions. The provider exposes no public Prefix property.
+        && environment.ToString() == new EnvironmentVariablesConfigurationProvider("ASPNETCORE_").ToString();
 
     /// <summary>Creates a full web test builder with the current invocation's reload choice.</summary>
     public static WebApplicationBuilder CreateWebBuilder() => CreateWebBuilder(new WebApplicationOptions());

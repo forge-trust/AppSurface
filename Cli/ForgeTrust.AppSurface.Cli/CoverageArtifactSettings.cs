@@ -354,14 +354,10 @@ internal static class CoverageArtifactSettings
     /// </remarks>
     internal static bool TryGetPropertyPayload(string argument, out string payload)
     {
-        foreach (var prefix in new[]
+        var separator = argument.IndexOfAny([':', '=']);
+        if (separator > 0 && IsSplitPropertyOption(argument[..separator]))
         {
-            "--property:", "--property=", "/property:", "/property=", "-property:", "-property=",
-            "/p:", "/p=", "-p:", "-p=",
-        })
-        {
-            if (!argument.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-            payload = argument[prefix.Length..];
+            payload = argument[(separator + 1)..];
             return true;
         }
 
@@ -374,6 +370,7 @@ internal static class CoverageArtifactSettings
     /// <returns>True for a supported split property option.</returns>
     /// <remarks>The caller must check that the following argument exists and contains valid assignments.</remarks>
     internal static bool IsSplitPropertyOption(string argument) => argument.Equals("--property", StringComparison.OrdinalIgnoreCase)
+        || argument.Equals("--p", StringComparison.OrdinalIgnoreCase)
         || argument.Equals("/property", StringComparison.OrdinalIgnoreCase)
         || argument.Equals("-property", StringComparison.OrdinalIgnoreCase)
         || argument.Equals("/p", StringComparison.OrdinalIgnoreCase)
@@ -386,25 +383,63 @@ internal static class CoverageArtifactSettings
         return true;
     }
 
+    /// <summary>Splits literal SDK property assignments without splitting commas or semicolons inside quoted values.</summary>
+    /// <param name="payload">Property text after a split or joined option.</param>
+    /// <returns>Original text for MSBuild, trimmed name and unquoted value. A null value indicates invalid syntax.</returns>
+    /// <remarks>
+    /// Preserve a bare name so the driver can reject owned properties even if the caller omitted the equals sign.
+    /// An explicit empty value is valid and can clear a project default. Never log caller text or values.
+    /// </remarks>
+    internal static IEnumerable<(string Literal, string Name, string? Value)> PropertyAssignments(string payload)
+    {
+        var start = 0;
+        var quoted = false;
+        for (var i = 0; i < payload.Length; i++)
+        {
+            if (payload[i] == '"')
+            {
+                // Only whole values may be quoted. Reject embedded or escaped quotes instead of
+                // guessing where an assignment ends and potentially hiding a settings override.
+                var valid = quoted
+                    ? payload[i - 1] != '\\' && (i + 1 == payload.Length || payload[i + 1] is ';' or ',')
+                    : i > start && payload.IndexOf('=', start, i - start) == i - 1;
+                if (!valid)
+                {
+                    yield return (string.Empty, string.Empty, null);
+                    yield break;
+                }
+                quoted = !quoted;
+            }
+            else if (!quoted && payload[i] is ';' or ',')
+            {
+                yield return Parse(payload[start..i]);
+                start = i + 1;
+            }
+        }
+        yield return quoted ? (string.Empty, string.Empty, null) : Parse(payload[start..]);
+
+        static (string Literal, string Name, string? Value) Parse(string literal)
+        {
+            var equals = literal.IndexOf('=');
+            if (equals < 0) return (literal, literal.Trim(), null);
+            if (equals == 0) return (literal, string.Empty, null);
+            return (literal, literal[..equals].Trim(), literal[(equals + 1)..].Trim('"'));
+        }
+    }
+
     private static bool TryAddPropertyOverrides(string payload, List<SettingsOverride> vstestOverrides, List<SettingsOverride> fileOverrides)
     {
         if (string.IsNullOrWhiteSpace(payload)) return false;
         // MSBuild accepts both separators. Escaped or expanded values cannot be projected safely.
-        var assignments = payload.Split([';', ','], StringSplitOptions.None);
-        foreach (var assignment in assignments)
+        foreach (var (_, name, value) in PropertyAssignments(payload))
         {
-            if (string.IsNullOrWhiteSpace(assignment)) return false;
-            var separator = assignment.IndexOf('=');
-            if (separator <= 0) return false;
-            var name = assignment[..separator].Trim();
-            if (name.Length == 0) return false;
+            if (value is null || name.Length == 0) return false;
             if (name.Equals("VSTestCLIRunSettings", StringComparison.OrdinalIgnoreCase)) return false;
             var overrides = name.Equals("VSTestSetting", StringComparison.OrdinalIgnoreCase)
                 ? vstestOverrides
                 : name.Equals("RunSettingsFilePath", StringComparison.OrdinalIgnoreCase) ? fileOverrides : null;
             if (overrides is null) continue;
 
-            var value = assignment[(separator + 1)..];
             if (value.Length > MaximumSettingsPathCharacters || value.Length > 0 && string.IsNullOrWhiteSpace(value)
                 || value.Contains('%') || value.Contains("$(", StringComparison.Ordinal)
                 || value.Contains("@(", StringComparison.Ordinal))
