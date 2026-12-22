@@ -809,18 +809,18 @@ public sealed class CoverageFanInApplicabilityTests
             fixture.Temp.WriteFile("repo/src/Example.cs", "public sealed class Example { }\n");
             fixture.Temp.WriteFile("repo/coverage.manifest", "version=1\n");
             await Command(fixture.Repository, "git", "init", $"--object-format={objectFormat}");
-            await Command(fixture.Repository, "git", "config", "user.email", "coverage-tests@example.invalid");
-            await Command(fixture.Repository, "git", "config", "user.name", "AppSurface applicability tests");
             await Command(fixture.Repository, "git", "add", ".");
-            await Command(fixture.Repository, "git", "commit", "-m", "applicability fixture baseline");
-            fixture.BaseCommit = await Command(fixture.Repository, "git", "rev-parse", "HEAD");
-            fixture.Policy = new(new(fixture.BaseCommit,
-                    await Command(fixture.Repository, "git", "rev-parse", "HEAD^{tree}"),
-                    await Command(fixture.Repository, "dotnet", "--version"), "Release"),
+            await fixture.CommitAsync("applicability fixture baseline");
+            var identity = await CoverageFanInFixtureSource.ReadAsync(fixture.Repository);
+            fixture.BaseCommit = identity.Commit;
+            fixture.Policy = new(identity,
                 new("local", "workflow-tests", Guid.NewGuid().ToString("N"), 1),
                 ["checks/Verification.csproj"], [], new(CoverageGateMode.AggregateOnly));
             return fixture;
         }
+
+        private Task<string> CommitAsync(string message) =>
+            EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", message);
 
         internal void SetSupplements(IReadOnlyList<CoverageSupplement> supplements) =>
             Policy = Policy with { Supplements = supplements };
@@ -899,14 +899,11 @@ public sealed class CoverageFanInApplicabilityTests
         private async Task CommitPatchAsync()
         {
             await Command(Repository, "git", "add", "-A", "--", ".");
-            await Command(Repository, "git", "commit", "-m", "applicability fixture patch");
+            await CommitAsync("applicability fixture patch");
+            var identity = await CoverageFanInFixtureSource.ReadAsync(Repository);
             Policy = Policy with
             {
-                Source = Policy.Source with
-                {
-                    Commit = await Command(Repository, "git", "rev-parse", "HEAD"),
-                    Tree = await Command(Repository, "git", "rev-parse", "HEAD^{tree}")
-                },
+                Source = identity,
                 Gate = new(CoverageGateMode.AggregateAndPatch, DiffBase: "HEAD^")
             };
         }

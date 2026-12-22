@@ -57,12 +57,14 @@ internal sealed class RepositoryGitChanges
         var paths = new List<NormalizedDiffPath>();
         if (merge != head)
             paths.AddRange(await ReadNameStatusAsync(root, ct, [merge, head]));
-        paths.AddRange(await ReadNameStatusAsync(root, ct, ["--cached", head]));
-        paths.AddRange(await ReadNameStatusAsync(root, ct, []));
+        var staged = await ReadLocalDiffAsync(root, ["--cached", head], ct);
+        var unstaged = await ReadLocalDiffAsync(root, [], ct);
+        paths.AddRange(staged.Paths);
+        paths.AddRange(unstaged.Paths);
         var untracked = await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z");
         foreach (var path in ParsePathList(untracked)) paths.Add(new NormalizedDiffPath(path, "added"));
         var normalized = Canonicalize(paths);
-        var digest = await ComputeLocalDigest(root, head, merge, normalized, untracked, ct);
+        var digest = await ComputeLocalDigest(root, head, merge, normalized, staged.PatchDigest, unstaged.PatchDigest, untracked, ct);
         return new(head, merge, normalized, digest) { ComparisonCommit = baseSha };
     }
 
@@ -557,16 +559,25 @@ internal sealed class RepositoryGitChanges
         return ParsePathList(await GitBytes(root, ct, "ls-tree", "-r", "--name-only", "-z", head)).Select(path => new NormalizedDiffPath(path, "added")).ToArray();
     }
 
+    // Each comparison has its own patch, even when staging changes no working-file bytes.
+    // An empty name-status inventory already tells us that this comparison's patch is empty.
+    private static async Task<(IReadOnlyList<NormalizedDiffPath> Paths, string PatchDigest)> ReadLocalDiffAsync(
+        string root, string[] comparison, CancellationToken ct)
+    {
+        var paths = await ReadNameStatusAsync(root, ct, comparison);
+        byte[] patch = paths.Count == 0 ? [] : await GitBytes(root, ct,
+            ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", .. comparison, "--"]);
+        return (paths, EvidenceDigest.Sha256(patch));
+    }
+
     private static async Task<string> ComputeLocalDigest(string root, string head, string @base,
-        IReadOnlyList<NormalizedDiffPath> paths, byte[] untracked, CancellationToken ct)
+        IReadOnlyList<NormalizedDiffPath> paths, string stagedPatch, string unstagedPatch, byte[] untracked, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Add(hash, head);
         Add(hash, @base);
-        // Include the complete staged and unstaged patch bytes so mode-only and index-only
-        // state changes remain visible even when the checked-out file content is identical.
-        Add(hash, EvidenceDigest.Sha256(await GitBytes(root, ct, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--cached", head, "--")));
-        Add(hash, EvidenceDigest.Sha256(await GitBytes(root, ct, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--")));
+        Add(hash, stagedPatch);
+        Add(hash, unstagedPatch);
         // Bind exactly the NUL-delimited inventory used to select the paths in this observation.
         // A later source check reads its own inventory and file contents from scratch.
         Add(hash, EvidenceDigest.Sha256(untracked));

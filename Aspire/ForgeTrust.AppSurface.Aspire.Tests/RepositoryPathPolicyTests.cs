@@ -1179,7 +1179,19 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     [Fact]
     public async Task Operation_UsesCompilerOwnershipForBroadChangesAndNewlyLinkedSources()
     {
-        await using var repository = await PathPolicyRepository.CreateWithAllSourceKindsAsync(includeUnownedSources: true);
+        // Only the production owner sees the alias. The all-source-kinds test separately
+        // exercises nested, test and file-based owners, each of which needs its own SDK work.
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(new Dictionary<string, string>
+        {
+            ["src/ForgeTrust.Production.csproj"] = PathPolicyRepository.ClassLibraryProject(
+                linkedSources: ["../shared/LinkedPaths.cs"]),
+            ["src/ExistingPaths.cs"] = PathPolicyRepository.LegacyProductionSource,
+            ["src/GlobalUsings.cs"] = PathPolicyRepository.GlobalUsingsSource,
+            ["src/ShadowedPath.cs"] = PathPolicyRepository.ShadowedPathSource,
+            ["shared/LinkedPaths.cs"] = PathPolicyRepository.LegacyLinkedSource,
+            ["unowned/LoosePaths.cs"] = PathPolicyRepository.UnownedSource,
+            ["unowned/NewlyLinkedPaths.cs"] = PathPolicyRepository.NewlyLinkedSource,
+        });
 
         await repository.CreateBranchAsync("root-props-change", new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -1207,7 +1219,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         await repository.CreateBranchAsync("new-project-owner", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["src/ForgeTrust.Production.csproj"] = PathPolicyRepository.ProductionProjectWithNewLink,
+            ["src/ForgeTrust.Production.csproj"] = PathPolicyRepository.ClassLibraryProject(
+                linkedSources: ["../shared/LinkedPaths.cs", "../unowned/NewlyLinkedPaths.cs"]),
         });
         var newlyLinked = await repository.RunPullRequestAsync();
         AssertExitCode(newlyLinked, 1);
@@ -2377,20 +2390,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             }
             """;
 
-        internal static string ProductionProjectWithNewLink => """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFramework>net10.0</TargetFramework>
-                <ImplicitUsings>enable</ImplicitUsings>
-                <Nullable>enable</Nullable>
-                <IsTestProject>false</IsTestProject>
-              </PropertyGroup>
-              <ItemGroup>
-                <Compile Include="../unowned/NewlyLinkedPaths.cs" Link="NewlyLinkedPaths.cs" />
-              </ItemGroup>
-            </Project>
-            """;
-
         internal static string ShadowedPathSource => """
             namespace Fixture.Shadowed;
 
@@ -2435,10 +2434,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         }
 
         /// <summary>
-        /// Exercises production, test, linked, nested and file-based sources together. Only the broad
-        /// ownership case adds loose sources that the compiler does not initially own.
+        /// Exercises production, test, linked, nested and file-based sources in the same Git snapshot.
         /// </summary>
-        internal static Task<PathPolicyRepository> CreateWithAllSourceKindsAsync(bool includeUnownedSources = false)
+        internal static Task<PathPolicyRepository> CreateWithAllSourceKindsAsync()
         {
             var files = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -2461,12 +2459,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                     """,
                 ["scripts/FileBased.cs"] = FileBasedSource,
             };
-            if (includeUnownedSources)
-            {
-                files["unowned/LoosePaths.cs"] = UnownedSource;
-                files["unowned/NewlyLinkedPaths.cs"] = NewlyLinkedSource;
-            }
-
             return CreateFromFilesAsync(files);
         }
 

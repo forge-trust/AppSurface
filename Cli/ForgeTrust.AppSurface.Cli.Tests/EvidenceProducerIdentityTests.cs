@@ -38,6 +38,16 @@ public sealed class EvidenceProducerIdentityTests
         Assert.Equal("src/file", Assert.Single(result.Identity!.Files).RelativePath);
     }
 
+    [CoverageUnixFact]
+    public async Task BuildAsync_ShouldReadRepositoryPathsContainingEmbeddedNewlines()
+    {
+        await using var repo = await TestRepository.CreateAsync("first\nsecond");
+        await repo.WriteAsync("src/file", "data");
+        var result = await BuildAsync(repo);
+        Assert.True(result.IsEligible, result.Diagnostic);
+        Assert.Equal("src/file", Assert.Single(result.Identity!.Files).RelativePath);
+    }
+
     [Fact]
     public async Task BuildAsync_ShouldShareNamespaceAcrossLinkedWorktreesButNotClones()
     {
@@ -277,8 +287,6 @@ public sealed class EvidenceProducerIdentityTests
         var nested = new TestRepository(Path.Combine(repo.Root, "nested"));
         Directory.CreateDirectory(nested.Root);
         await nested.GitAsync("init", "--quiet");
-        await nested.GitAsync("config", "user.email", "nested@example.invalid");
-        await nested.GitAsync("config", "user.name", "Nested Test");
         await nested.WriteAsync("inside.cs", "nested");
         await nested.CommitAsync("nested base");
 
@@ -573,10 +581,6 @@ public sealed class EvidenceProducerIdentityTests
         private async Task InitializeAsync()
         {
             await GitAsync("init", "--quiet");
-            await GitAsync("config", "user.email", "test@example.invalid");
-            await GitAsync("config", "user.name", "Identity Test");
-            await GitAsync("config", "commit.gpgsign", "false");
-            await GitAsync("config", "core.hooksPath", TestPathUtils.PathUnder(Root, "no-hooks"));
         }
 
         internal async Task WriteAsync(string relative, string contents)
@@ -591,10 +595,10 @@ public sealed class EvidenceProducerIdentityTests
             await GitAsync("commit", "--quiet", "-m", message, "--allow-empty");
         }
         internal Task GitAsync(params string[] arguments)
-            => EvidenceGitTestRunner.RunAsync(Root, arguments);
+            => EvidenceGitTestRunner.RunIdentityFixtureAsync(Root, arguments);
 
         internal async Task<string> GitOutputAsync(params string[] arguments)
-            => (await EvidenceGitTestRunner.RunAsync(Root, arguments)).TrimEnd('\r', '\n');
+            => (await EvidenceGitTestRunner.RunIdentityFixtureAsync(Root, arguments)).TrimEnd('\r', '\n');
 
         public async ValueTask DisposeAsync()
         {

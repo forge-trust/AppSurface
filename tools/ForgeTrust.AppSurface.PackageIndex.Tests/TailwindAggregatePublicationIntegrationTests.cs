@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,22 +10,24 @@ namespace ForgeTrust.AppSurface.PackageIndex.Tests;
 /// <summary>Exercises the release evidence path against a real producer ZIP and five on-disk host receipts.</summary>
 public sealed class TailwindAggregatePublicationIntegrationTests :
     IAsyncLifetime,
-    IClassFixture<TailwindAggregatePublicationIntegrationTests.RepositorySeed>
+    IClassFixture<TailwindRepositorySeed>
 {
     private const string PackageId = "ForgeTrust.AppSurface.Web.Tailwind";
     private const string Version = "1.2.3-ci.798";
     private static readonly string[] Rids = ["linux-x64", "linux-arm64", "osx-x64", "osx-arm64", "win-x64"];
     private readonly string _root = TestPathUtils.PathUnder(TailwindTestPaths.TemporaryRoot, "tailwind-aggregate-publication", Guid.NewGuid().ToString("N"));
-    private readonly RepositorySeed _repositorySeed;
+    private readonly TailwindRepositorySeed _repositorySeed;
 
-    public TailwindAggregatePublicationIntegrationTests(RepositorySeed repositorySeed)
+    public TailwindAggregatePublicationIntegrationTests(TailwindRepositorySeed repositorySeed)
     {
         _repositorySeed = repositorySeed;
     }
 
-    private Task<Fixture> CreateFixtureAsync(bool includeWebPublicationPlan = false, bool? includeDocsNativeTarget = null)
-        => Fixture.CreateAsync(_root, _repositorySeed.Repository, _repositorySeed.SourceCommit,
-            includeWebPublicationPlan, includeDocsNativeTarget);
+    private async Task<Fixture> CreateFixtureAsync(bool includeWebPublicationPlan = false, bool? includeDocsNativeTarget = null)
+    {
+        var (repository, commit) = await _repositorySeed.CheckoutAsync();
+        return await Fixture.CreateAsync(_root, repository, commit, includeWebPublicationPlan, includeDocsNativeTarget);
+    }
 
     public Task InitializeAsync() => _repositorySeed.AssertCleanAsync();
 
@@ -752,50 +753,6 @@ public sealed class TailwindAggregatePublicationIntegrationTests :
         Assert.Contains("expected aggregate SHA-256 must be 64 lowercase hexadecimal", error.Message, StringComparison.Ordinal);
     }
 
-    /// <summary>Owns one private checkout shared read-only by this class's sequential test cases.</summary>
-    public sealed class RepositorySeed : IAsyncLifetime
-    {
-        private readonly string _repository = TestPathUtils.PathUnder(
-            TailwindTestPaths.TemporaryRoot, "tailwind-aggregate-seed", Guid.NewGuid().ToString("N"));
-
-        public string Repository => _repository;
-        public string SourceCommit { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var sourceRoot = FindRepositoryRoot();
-            SourceCommit = await Git(sourceRoot, "rev-parse", "HEAD");
-            Directory.CreateDirectory(Path.GetDirectoryName(_repository)!);
-            try
-            {
-                await Git(sourceRoot, "clone", "--local", "--no-hardlinks", "--quiet", sourceRoot, _repository);
-                await AssertCleanAsync();
-            }
-            catch
-            {
-                if (Directory.Exists(_repository)) Directory.Delete(_repository, recursive: true);
-                throw;
-            }
-        }
-
-        /// <summary>Verifies that the private checkout remains at its captured commit with no tracked or untracked changes.</summary>
-        public async Task AssertCleanAsync()
-        {
-            var status = await Git(_repository, "status", "--porcelain=v2", "--branch", "--untracked-files=all");
-            var lines = status.ReplaceLineEndings("\n").Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            const string branchOidPrefix = "# branch.oid ";
-            var branchOid = Assert.Single(lines, line => line.StartsWith(branchOidPrefix, StringComparison.Ordinal));
-            Assert.Equal(SourceCommit, branchOid[branchOidPrefix.Length..]);
-            Assert.DoesNotContain(lines, line => !line.StartsWith("# ", StringComparison.Ordinal));
-        }
-
-        public Task DisposeAsync()
-        {
-            if (Directory.Exists(_repository)) Directory.Delete(_repository, recursive: true);
-            return Task.CompletedTask;
-        }
-    }
-
     private sealed class Fixture : IDisposable
     {
         private readonly string _root;
@@ -1323,25 +1280,4 @@ public sealed class TailwindAggregatePublicationIntegrationTests :
     }
 
     private static string Sha256(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-
-    private static string FindRepositoryRoot()
-    {
-        var current = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (current is not null && !File.Exists(TestPathUtils.PathUnder(current.FullName, "ForgeTrust.AppSurface.slnx"))) current = current.Parent;
-        return current?.FullName ?? throw new InvalidOperationException("Could not locate repository root for the exact-source fixture.");
-    }
-
-    private static async Task<string> Git(string workingDirectory, params string[] arguments)
-    {
-        var start = new ProcessStartInfo("git") { WorkingDirectory = workingDirectory, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        foreach (var argument in arguments) start.ArgumentList.Add(argument);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not launch git for test setup.");
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        var error = await stderr;
-        Assert.True(process.ExitCode == 0, $"git {string.Join(' ', arguments)} failed: {error}");
-        return (await stdout).Trim();
-    }
-
 }

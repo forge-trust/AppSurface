@@ -518,8 +518,7 @@ public sealed class CoverageFanInApiValidationTests
         var output = command.FileName == "dotnet" ? source.Sdk
             : args.Contains("--version") ? "git version 2.46.0"
             : args.Contains("config") ? string.Empty
-            : args.Contains("--is-shallow-repository") ? "false"
-            : args.Contains("--git-common-dir") ? ".git"
+            : args.Contains("--is-shallow-repository") ? "false\nsha1\n.git"
             : args.Contains("--show-toplevel") ? $"{source.Commit}\n{source.Tree}\n{root}"
             : args.Contains("HEAD^{tree}") ? source.Tree
             : args.Contains("HEAD") ? source.Commit

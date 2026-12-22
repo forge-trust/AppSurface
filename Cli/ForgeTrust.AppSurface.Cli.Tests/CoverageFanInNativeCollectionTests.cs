@@ -828,17 +828,15 @@ public sealed class CoverageFanInNativeCollectionTests
             foreach (var project in Projects) f._temp.WriteFile("repo/" + project, "<Project Sdk=\"Microsoft.NET.Sdk\"/>");
             f._temp.WriteFile("repo/src/Decision.cs", "class Decision { int Run() => 1; }\n");
             await Command(f.Repository, "git", "init");
-            await Command(f.Repository, "git", "config", "user.email", "coverage@example.invalid");
-            await Command(f.Repository, "git", "config", "user.name", "Native coverage tests");
             await Command(f.Repository, "git", "add", ".");
-            await Command(f.Repository, "git", "commit", "-m", "base");
+            await f.CommitAsync("base");
             var baseline = await Command(f.Repository, "git", "rev-parse", "HEAD");
             f._temp.WriteFile("repo/src/Decision.cs", "class Decision { int Run() => 2; }\n");
             await Command(f.Repository, "git", "add", ".");
-            await Command(f.Repository, "git", "commit", "-m", "current");
+            await f.CommitAsync("current");
+            var identity = await CoverageFanInFixtureSource.ReadAsync(f.Repository);
             var platform = OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "Darwin" : "Linux";
-            f.Policy = new(new(await Command(f.Repository, "git", "rev-parse", "HEAD"),
-                await Command(f.Repository, "git", "rev-parse", "HEAD^{tree}"), await Command(f.Repository, "dotnet", "--version"), "Release"),
+            f.Policy = new(identity,
                 new("local", "native-collection-tests", Guid.NewGuid().ToString("N"), 1), Projects,
                 [new("native", platform, "FullyQualifiedName~Consumer.", fallback ? null : Projects)],
                 new(CoverageGateMode.AggregateAndPatch, DiffBase: baseline));
@@ -862,6 +860,9 @@ public sealed class CoverageFanInNativeCollectionTests
             }));
             return f;
         }
+
+        private Task<string> CommitAsync(string message) =>
+            EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", message);
 
         internal CoverageCaptureRequest NativeRequest() => new(Policy, Repository, Native, "native",
             TimingsPath: Timings, RawCoveragePaths: RawPaths);

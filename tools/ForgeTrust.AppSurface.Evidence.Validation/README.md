@@ -269,6 +269,9 @@ Each local source observation uses the same NUL-delimited untracked inventory fo
 digest calculation. An exact comparison commit equal to HEAD needs no second lookup or merge-base
 query. When the merge base is HEAD, the committed diff is empty. Named comparisons still resolve
 on each collection. Staged, unstaged and untracked changes are checked afresh even on the same commit.
+The [Git collector](./RepositoryGitChanges.cs) hashes staged and unstaged patches separately. Each
+empty name-status list contributes the digest of zero bytes without launching another Git process.
+A nonempty list still requires the full binary patch, including index-only and mode changes.
 
 The initial policy digest and the policy used for planning come from the same byte snapshot. The
 snapshot applies the 20 MiB input limit while reading. Local execution hashes the current policy as
@@ -751,6 +754,24 @@ and [light-theme tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfa
 share a read-only host within each group. Client and browser state stay private to each case. Lifetime
 tests that measure startup and disposal continue to construct every host.
 
+[Local workflow tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
+copy a committed baseline, including the Git index, into a fresh directory per case. Each fixed-host
+test workflow reads one real SDK report. Cases that change the selected SDK or exercise a probe
+wrapper use `probeEverySdkRead`. Production always probes again. The
+[path-policy tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
+use the full nested, linked, file-based and test project fixture for cross-owner diagnostics.
+The broad-change case needs only the production owner, alias, linked source and unowned files.
+
+The [Tailwind source fixture](../ForgeTrust.AppSurface.PackageIndex.Tests/TailwindRepositorySeed.cs)
+owns one clean checkout per test class and verifies its commit and status. Each case creates its
+own producer bundles and outputs. Use an independent checkout for any test that changes source.
+
+[Fan-in fixtures](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureSource.cs) share only
+the expected SDK version for unpinned temporary projects. Every commit gets a new source identity.
+[Native workflow tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
+restore the consumer solution for builds and executions. Cases that require rejection before collection
+can omit the restore and check for rejection before a collector starts.
+
 The [CLI test assembly](../../Cli/ForgeTrust.AppSurface.Cli.Tests/AssemblyInfo.cs) limits xUnit to two
 concurrent collections. Its private `APPSURFACE_ARTIFACT_HOME` keeps synthetic runs out of the
 developer's [coverage history](../../guides/coverage-storage.md) and is removed at normal process exit.
@@ -762,7 +783,10 @@ in separate nested test classes. Partial files preserve their xUnit names and ac
 [fixture](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.Fixture.cs).
 Each database scenario starts a fresh container with disposable in-memory data and `initdb --no-sync`.
 These settings apply only to fixture initialization. Crash recovery tests would require durable storage. The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
-uses private build outputs, package cache and feed. The [child protocol tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceChildProtocolCoverageTests.cs)
+uses private build outputs, package cache and feed. Its candidate build produces the Release
+dependency binaries. The dependency pack steps use `--no-build` against those same private outputs
+and the same candidate version. The installed package and dependency byte checks still apply.
+The [child protocol tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceChildProtocolCoverageTests.cs)
 serialize real process and pipe checks.
 
 Optional

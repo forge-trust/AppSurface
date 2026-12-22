@@ -479,6 +479,27 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task CollectLocalAsync_DistinguishesStagingTheSameEditAndReturnsToTheCleanDigest()
+    {
+        Initialize();
+        Write("file.txt", "baseline");
+        var head = CommitAll("base");
+        var clean = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+
+        Write("file.txt", "changed");
+        var unstaged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Git("add", "file.txt");
+        var staged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+
+        Assert.Equal(unstaged.Paths, staged.Paths);
+        Assert.NotEqual(unstaged.SourceDigest, staged.SourceDigest);
+        Git("restore", "--source=HEAD", "--staged", "--worktree", "--", "file.txt");
+        var restored = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.Empty(restored.Paths);
+        Assert.Equal(clean.SourceDigest, restored.SourceDigest);
+    }
+
+    [Fact]
     public async Task IndexOnlyContentChange_ChangesDigestWhenWorkingFileBytesRemainTheSame()
     {
         Initialize();

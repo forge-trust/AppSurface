@@ -1130,8 +1130,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
             await Command(Repository, "git", "init");
             await Command(Repository, "git", "add", ".");
             await CommitAsync("fixture");
-            Policy = new(new(await Command(Repository, "git", "rev-parse", "HEAD"),
-                    await Command(Repository, "git", "rev-parse", "HEAD^{tree}"), await Command(Repository, "dotnet", "--version"), "Release"),
+            Policy = new(await CoverageFanInFixtureSource.ReadAsync(Repository),
                 new("local", "workflow-tests", Guid.NewGuid().ToString("N"), 1), ["checks/Verification.csproj"], [], new(CoverageGateMode.AggregateOnly));
             Temp.WriteFile("producer/coverage.xml", """<coverage lines-covered="1" lines-valid="1" branches-covered="2" branches-valid="2" line-rate="1" branch-rate="1"><packages><package name="Example"><classes><class name="Example" filename="src/Example.cs"><lines><line number="1" hits="1" branch="true" condition-coverage="100% (2/2)"/></lines></class></classes></package></packages></coverage>""");
             Temp.WriteFile("producer/timings.json", """{"configuration":"Release","coverageDriver":"collector","merge":{"exitCode":0},"artifacts":{"coverageFiles":1},"projects":[{"project":"checks/Verification.csproj","exitCode":0,"executionStatus":"completed","coverageArtifactStatus":"produced"}]}""");
@@ -1176,14 +1175,12 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
             await CommitAsync("measurable source");
             Policy = Policy with
             {
-                Source = Policy.Source with
-                { Commit = await Command(Repository, "git", "rev-parse", "HEAD"), Tree = await Command(Repository, "git", "rev-parse", "HEAD^{tree}") },
+                Source = await CoverageFanInFixtureSource.ReadAsync(Repository),
                 Gate = new(CoverageGateMode.AggregateAndPatch, DiffBase: "HEAD^")
             };
         }
         private Task<string> CommitAsync(string message) =>
-            Command(Repository, "git", "-c", "user.name=AppSurface tests", "-c", "user.email=test@example.invalid",
-                "commit", "-m", message);
+            EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", message);
 
         private static async Task<string> Command(string root, string executable, params string[] args)
         {

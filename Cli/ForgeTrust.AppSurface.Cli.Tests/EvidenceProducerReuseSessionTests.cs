@@ -1007,16 +1007,14 @@ public sealed class EvidenceProducerReuseSessionTests
         internal static async Task<Fixture> CreateAsync(bool coverage = false, int producerCount = 1,
             TimeSpan? callbackCleanupTimeout = null)
         {
-            var root = Path.Combine(Path.GetTempPath(), "evidence-reuse-session-" + Guid.NewGuid().ToString("N"));
+            var root = TestPathUtils.PathUnder(Path.GetTempPath(), "evidence-reuse-session-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
-            var repository = Path.Combine(root, "repository");
-            var store = Path.Combine(root, "private-store");
+            var repository = TestPathUtils.PathUnder(root, "repository");
+            var store = TestPathUtils.PathUnder(root, "private-store");
             Directory.CreateDirectory(repository);
             var fixture = new Fixture(root, repository, store, coverage, producerCount,
                 callbackCleanupTimeout ?? TimeSpan.FromMilliseconds(100));
             await fixture.GitAsync("init", "--quiet");
-            await fixture.GitAsync("config", "user.email", "evidence-test@example.invalid");
-            await fixture.GitAsync("config", "user.name", "Evidence Session Test");
             await fixture.WriteInputAsync("input bytes");
             return fixture;
         }
@@ -1133,25 +1131,8 @@ public sealed class EvidenceProducerReuseSessionTests
             await GitAsync("commit", "--quiet", "--no-gpg-sign", "--allow-empty", "-m", message);
         }
 
-        internal async Task GitAsync(params string[] arguments)
-        {
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo("git")
-                {
-                    WorkingDirectory = RepositoryRoot,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                },
-            };
-            foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
-            process.Start();
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            if (process.ExitCode != 0) throw new InvalidOperationException(await stderr + await stdout);
-        }
+        internal Task GitAsync(params string[] arguments) =>
+            EvidenceGitTestRunner.RunIdentityFixtureAsync(RepositoryRoot, arguments);
 
         private static EvidenceProducerDeclaration CreateProducer(int index, bool coverage)
         {
