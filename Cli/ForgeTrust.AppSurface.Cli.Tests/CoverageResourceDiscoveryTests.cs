@@ -876,6 +876,20 @@ public sealed class CoverageResourceDiscoveryTests
     }
 
     [Fact]
+    public void Resolve_RejectsExcessiveNestingInReferencedTypes()
+    {
+        using var fixture = new FixtureDirectory();
+        var names = Enumerable.Range(0, 130).Select(i => $"Nested{i}").ToArray();
+        var dependency = fixture.Compile("Nested.dll",
+            string.Concat(names.Select(name => $"public class {name} {{ ")) + new string('}', names.Length));
+        var target = fixture.Compile("Cases.dll", $"public class Cases : {string.Join(".", names)} {{ }}",
+            MetadataReference.CreateFromFile(dependency));
+
+        var error = Assert.Throws<InvalidDataException>(() => Resolve(target));
+        Assert.Contains("nesting", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Resolve_InheritsNestedBaseFromReferencedAssemblyAndIgnoresUnannotatedCollections()
     {
         using var fixture = new FixtureDirectory();

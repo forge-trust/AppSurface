@@ -4,6 +4,7 @@ using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageProcessTestSetup;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -46,6 +47,20 @@ public sealed class CoverageResourceBuildTests
     }
 
     [Fact]
+    public void Create_ProjectsColonOptionsWithoutRepeatingTheirValues()
+    {
+        string[] options = ["--framework:net10.0", "-r:linux-arm64", "-o:out=custom"];
+        var inputs = CoverageResourceBuildInputs.Create([.. options, "-e:MODE=test", "--settings:local.runsettings"], "Release");
+
+        Assert.Equal(options, inputs.BuildArguments);
+        Assert.Equal([.. options, "-e:MODE=test", "--settings:local.runsettings"], inputs.ListingArguments);
+        Assert.Equal("net10.0", inputs.TargetFramework);
+        Assert.Equal("linux-arm64", inputs.RuntimeIdentifier);
+        Assert.Equal("test", inputs.EnvironmentOverrides["MODE"]);
+        Assert.Contains("-property:OutputPath=" + TestPathUtils.PathUnder(Environment.CurrentDirectory, "out=custom"), inputs.EvaluationArguments);
+    }
+
+    [Fact]
     public void Create_LeavesApplicationArgumentsAfterSeparatorUnprojected()
     {
         var inputs = CoverageResourceBuildInputs.Create(["--framework", "net8.0", "--", "@data.rsp", "--runtime", "other"], "Debug");
@@ -72,6 +87,15 @@ public sealed class CoverageResourceBuildTests
         { ["-f", "net8.0", "--framework", "net10.0"], "Debug" },
         { ["--runtime", "linux-x64", "-p:RuntimeIdentifier=linux-arm64"], "Debug" },
         { ["--output", "one", "--artifacts-path", "two"], "Debug" },
+        { ["--framework:net8.0", "-f", "net10.0"], "Debug" },
+        { ["--self-contained", "--no-self-contained"], "Debug" },
+        { ["-p:SelfContained=false", "--self-contained"], "Debug" },
+        { ["--version-suffix=preview", "-p:versionsuffix=other"], "Debug" },
+        { ["--version-suffix", "preview", "--version-suffix:other"], "Debug" },
+        { ["--version-suffix=rc;SelfContained=true"], "Debug" },
+        { ["--version-suffix", "rc,TargetFramework=net8.0"], "Debug" },
+        { ["--self-contained=maybe"], "Debug" },
+        { ["--sc:false", "-p:SelfContained=true"], "Debug" },
         { ["@private-args.rsp"], "Debug" },
         { ["--environment", "TOKEN=secret", "-e", "TOKEN=changed"], "Debug" },
         { ["-p:Secret"], "Debug" },
@@ -298,14 +322,6 @@ public sealed class CoverageResourceBuildTests
         arguments.FirstOrDefault(argument => argument.StartsWith("-property:TargetFramework=", StringComparison.Ordinal))?
             .Split('=', 2)[1];
 
-    private static CoverageRunWatchdogSupervisor CreateSupervisor(FakeInMemoryConsole console) => new(
-        CoverageRunWatchdogMode.Off,
-        TimeSpan.Zero,
-        TimeSpan.Zero,
-        CoverageTextWriters.Create(console.Output, console.Error),
-        TimeProvider.System,
-        CancellationToken.None);
-
     [Fact]
     public void Create_ResolvesOnlyCommandLinePathsAndRespectsQuotedPropertyValues()
     {
@@ -362,6 +378,26 @@ public sealed class CoverageResourceBuildTests
         Assert.Contains("-property:VersionSuffix=preview", inputs.EvaluationArguments);
         Assert.Contains(inputs.BuildArguments, argument => argument.StartsWith("--verbosity=", StringComparison.Ordinal));
         Assert.Contains("--interactive", inputs.BuildArguments);
+    }
+
+    [Theory]
+    [InlineData("--self-contained", "false", "false")]
+    [InlineData("--self-contained:False", null, "false")]
+    [InlineData("--sc=false", null, "false")]
+    [InlineData("--sc", null, "true")]
+    [InlineData("--self-contained", "TRUE", "true")]
+    public void Create_KeepsExplicitSelfContainedValuesConsistent(string flag, string? value, string expected)
+    {
+        string[] selection = value is null ? [flag] : [flag, value];
+        var inputs = CoverageResourceBuildInputs.Create(
+            ["--nologo", .. selection, "--version-suffix", "rc", "--", "--sc=false"], "Debug");
+
+        string property = $"-property:SelfContained={expected}";
+        Assert.Equal([.. selection, "--version-suffix", "rc"], inputs.BuildArguments);
+        Assert.Equal(["--nologo", property, "-property:VersionSuffix=rc", "--", "--sc=false"], inputs.ExecutionArguments);
+        Assert.Equal([property, "-property:VersionSuffix=rc"], inputs.ListingArguments);
+        Assert.Contains(property, inputs.EvaluationArguments);
+        Assert.Contains(property, inputs.RestoreArguments);
     }
 
     [Theory]

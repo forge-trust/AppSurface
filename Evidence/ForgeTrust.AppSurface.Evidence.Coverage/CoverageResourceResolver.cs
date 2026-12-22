@@ -941,9 +941,16 @@ internal static class CoverageResourceResolver
             return ReadAssembly(path, typeInfo.AssemblyName, Path.GetRelativePath(_root, path));
         }
 
-        /// <summary>Reads a type identity from the supplied image's metadata.</summary>
-        public TypeReferenceInfo GetTypeInfo(MetadataImage image, EntityHandle handle)
+        // A cyclic declaring type or resolution scope must fail before it exhausts the CLI stack.
+        private static void CheckNesting(int depth)
         {
+            if (depth >= 128) throw new InvalidDataException("Metadata type nesting is cyclic or too deep.");
+        }
+
+        /// <summary>Reads a type identity, allowing at most 128 levels of recursive name resolution.</summary>
+        public TypeReferenceInfo GetTypeInfo(MetadataImage image, EntityHandle handle, int depth = 0)
+        {
+            CheckNesting(depth);
             if (handle.Kind == HandleKind.TypeSpecification)
             {
                 // A constructed base type begins GENERICINST, CLASS / VALUETYPE, then the
@@ -983,7 +990,7 @@ internal static class CoverageResourceResolver
                     fullName = JoinTypeName(ns, name);
                     break;
                 case HandleKind.TypeReference:
-                    var parent = GetTypeInfo(image, reference.ResolutionScope);
+                    var parent = GetTypeInfo(image, reference.ResolutionScope, depth + 1);
                     assemblyName = parent.AssemblyName;
                     publicKeyToken = parent.PublicKeyToken;
                     majorVersion = parent.AssemblyMajorVersion;
@@ -1110,8 +1117,9 @@ internal static class CoverageResourceResolver
             }
         }
 
-        private TypeNode GetTypeNode(MetadataImage image, TypeDefinitionHandle handle)
+        private TypeNode GetTypeNode(MetadataImage image, TypeDefinitionHandle handle, int depth = 0)
         {
+            CheckNesting(depth);
             if (_types.TryGetValue((image, handle), out var cached))
             {
                 return cached;
@@ -1122,7 +1130,7 @@ internal static class CoverageResourceResolver
             var declaring = definition.GetDeclaringType();
             var fullName = declaring.IsNil
                 ? JoinTypeName(image.Reader.GetString(definition.Namespace), name)
-                : GetTypeNode(image, declaring).FullName + "+" + name;
+                : GetTypeNode(image, declaring, depth + 1).FullName + "+" + name;
             var identity = new TypeIdentity(
                 image.AssemblyName,
                 image.ModuleName,

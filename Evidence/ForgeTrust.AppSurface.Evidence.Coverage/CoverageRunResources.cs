@@ -93,6 +93,7 @@ internal sealed partial class CoverageRunWorkflow
             {
                 ResourceCapacities = new ReadOnlyDictionary<string, int>(limits),
                 ResourceInputs = inputs,
+                TestArguments = inputs.ExecutionArguments,
                 NoBuild = request.NoBuild || inputs.NoBuild,
                 NoRestore = request.NoRestore || inputs.NoRestore,
             };

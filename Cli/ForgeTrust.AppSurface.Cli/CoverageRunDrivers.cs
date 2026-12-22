@@ -66,13 +66,14 @@ internal sealed record CoverageRunDriverNormalization(
 /// Projects caller-supplied <c>dotnet test</c> tokens onto the matching build, listing, and MSBuild evaluation.
 /// </summary>
 /// <remarks>
-/// Response files before <c>--</c> are rejected because this token-only API cannot resolve their contents. Original
-/// execution tokens remain on <see cref="CoverageRunRequest.TestArguments"/>. Environment values are kept in memory
-/// and never included in diagnostics.
+/// Response files before <c>--</c> are rejected because this token-only API cannot resolve their contents.
+/// Build-only switches become MSBuild properties for listing and execution. Other execution tokens retain
+/// their original spelling and order. Environment values are kept in memory and never included in diagnostics.
 /// </remarks>
 internal sealed record CoverageResourceBuildInputs
 {
     private CoverageResourceBuildInputs(
+        IReadOnlyList<string> executionArguments,
         IReadOnlyList<string> buildArguments,
         IReadOnlyList<string> listingArguments,
         IReadOnlyList<string> evaluationArguments,
@@ -83,6 +84,7 @@ internal sealed record CoverageResourceBuildInputs
         bool noBuild,
         bool noRestore)
     {
+        ExecutionArguments = executionArguments;
         BuildArguments = buildArguments;
         ListingArguments = listingArguments;
         EvaluationArguments = evaluationArguments;
@@ -93,6 +95,9 @@ internal sealed record CoverageResourceBuildInputs
         NoBuild = noBuild;
         NoRestore = noRestore;
     }
+
+    /// <summary>Caller tokens for <c>dotnet test</c> with build-only switches translated to properties.</summary>
+    internal IReadOnlyList<string> ExecutionArguments { get; }
 
     /// <summary>Build-affecting tokens accepted by <c>dotnet build</c>, in caller order.</summary>
     internal IReadOnlyList<string> BuildArguments { get; }
@@ -146,7 +151,7 @@ internal sealed record CoverageResourceBuildInputs
         }
 
         var projection = new ArgumentProjection(configuration, workingDirectory);
-
+        var execution = new List<string>(testArguments.Count);
         for (var index = 0; index < testArguments.Count; index++)
         {
             var argument = testArguments[index];
@@ -157,6 +162,7 @@ internal sealed record CoverageResourceBuildInputs
 
             if (argument == "--")
             {
+                execution.AddRange(testArguments.Skip(index));
                 break;
             }
 
@@ -165,127 +171,112 @@ internal sealed record CoverageResourceBuildInputs
                 throw new FormatException("Response files before '--' make the build identity ambiguous.");
             }
 
-            if (TryReadProperties(testArguments, ref index, argument, out var propertyTokens, out var properties))
+            var start = index;
+            if (ProjectArgument(projection, testArguments, ref index) is { } replacement)
             {
-                projection.ProjectProperties(propertyTokens, properties);
-                continue;
+                execution.Add(replacement);
             }
-
-            var value = ReadOption(testArguments, ref index, argument, "--configuration", "-c");
-            if (value is not null)
+            else
             {
-                projection.SelectConfiguration(value);
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--framework", "-f");
-            if (value is not null)
-            {
-                projection.ProjectFramework(argument, value);
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--runtime", "-r");
-            if (value is not null)
-            {
-                projection.ProjectRuntime(argument, value);
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--arch", "-a");
-            if (value is not null)
-            {
-                projection.ProjectArchitecture(argument, value);
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--os");
-            if (value is not null)
-            {
-                projection.ProjectOperatingSystem(argument, value);
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--output", "-o");
-            if (value is not null)
-            {
-                projection.ProjectOutputOption(argument, value, "OutputPath");
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--artifacts-path");
-            if (value is not null)
-            {
-                projection.ProjectOutputOption(argument, value, "ArtifactsPath");
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--environment", "-e");
-            if (value is not null)
-            {
-                projection.ProjectEnvironment(argument, value);
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--settings", "-s", "--test-adapter-path");
-            if (value is not null)
-            {
-                projection.AddListingOption(argument, value);
-                continue;
-            }
-
-            if (IsFlag(argument, "--no-build"))
-            {
-                projection.SkipBuild();
-                continue;
-            }
-
-            if (IsFlag(argument, "--no-restore"))
-            {
-                projection.SkipRestore();
-                continue;
-            }
-
-            if (IsFlag(argument, "--use-current-runtime", "--ucr"))
-            {
-                projection.SelectCurrentRuntime(argument);
-                continue;
-            }
-
-            if (IsFlag(argument, "--self-contained", "--no-self-contained"))
-            {
-                projection.ProjectSelfContained(argument);
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "--version-suffix");
-            if (value is not null)
-            {
-                projection.ProjectVersionSuffix(argument, value);
-                continue;
-            }
-
-            value = ReadOption(testArguments, ref index, argument, "-v", "-verbosity", "--verbosity");
-            if (value is not null)
-            {
-                projection.AddBuildOption(argument, value);
-                continue;
-            }
-
-            if (IsFlag(argument, "--no-incremental", "--no-dependencies", "--disable-build-servers", "--interactive"))
-            {
-                projection.AddBuildFlag(argument);
+                // Preserve the original spelling, including a separate operand if one was consumed.
+                for (var i = start; i <= index; i++) execution.Add(testArguments[i]);
             }
         }
 
-        return projection.Complete();
+        return projection.Complete(execution.ToArray());
+    }
+
+    /// <summary>
+    /// Projects one SDK switch and advances the index to its last token. Only build-only switches
+    /// need a replacement for execution. All other tokens pass through to the test command unchanged.
+    /// </summary>
+    private static string? ProjectArgument(ArgumentProjection projection, IReadOnlyList<string> arguments, ref int index)
+    {
+        var start = index;
+        var argument = arguments[start];
+        if (TryReadProperties(arguments, ref index, argument, out var tokens, out var properties))
+        {
+            projection.ProjectProperties(tokens, properties);
+        }
+        else if (ReadOption(arguments, ref index, argument, "--configuration", "-c") is { } configuration)
+        {
+            projection.SelectConfiguration(configuration);
+        }
+        else if (ReadOption(arguments, ref index, argument, "--framework", "-f") is { } framework)
+        {
+            projection.ProjectFramework(argument, framework);
+        }
+        else if (ReadOption(arguments, ref index, argument, "--runtime", "-r") is { } runtime)
+        {
+            projection.ProjectRuntime(argument, runtime);
+        }
+        else if (ReadOption(arguments, ref index, argument, "--arch", "-a") is { } architecture)
+        {
+            projection.ProjectArchitecture(argument, architecture);
+        }
+        else if (ReadOption(arguments, ref index, argument, "--os") is { } os)
+        {
+            projection.ProjectOperatingSystem(argument, os);
+        }
+        else if (ReadOption(arguments, ref index, argument, "--output", "-o") is { } output)
+        {
+            projection.ProjectOutputOption(argument, output, "OutputPath");
+        }
+        else if (ReadOption(arguments, ref index, argument, "--artifacts-path") is { } artifacts)
+        {
+            projection.ProjectOutputOption(argument, artifacts, "ArtifactsPath");
+        }
+        else if (ReadOption(arguments, ref index, argument, "--environment", "-e") is { } environment)
+        {
+            projection.ProjectEnvironment(argument, environment);
+        }
+        else if (ReadOption(arguments, ref index, argument, "--settings", "-s", "--test-adapter-path") is { } setting)
+        {
+            projection.AddListingOption(argument, setting);
+        }
+        else if (IsFlag(argument, "--no-build"))
+        {
+            projection.SkipBuild();
+        }
+        else if (IsFlag(argument, "--no-restore"))
+        {
+            projection.SkipRestore();
+        }
+        else if (IsFlag(argument, "--use-current-runtime", "--ucr"))
+        {
+            projection.SelectCurrentRuntime(argument);
+        }
+        else if (ReadOption(arguments, ref index, argument, "-v", "-verbosity", "--verbosity") is { } verbosity)
+        {
+            projection.AddBuildOption(argument, verbosity);
+        }
+        else if (IsFlag(argument, "--no-incremental", "--no-dependencies", "--disable-build-servers", "--interactive"))
+        {
+            projection.AddBuildFlag(argument);
+        }
+        else if (ReadSelfContained(arguments, ref index, argument) is { } enabled)
+        {
+            if (index == start) projection.AddBuildFlag(argument);
+            else projection.AddBuildOption(argument, arguments[index]);
+            return projection.ProjectBuildProperty("SelfContained", enabled ? "true" : "false");
+        }
+        else if (ReadOption(arguments, ref index, argument, "--version-suffix") is { } suffix)
+        {
+            // MSBuild interprets these as additional assignments, bypassing identity checks.
+            if (suffix.AsSpan().IndexOfAny(';', ',') >= 0)
+                throw new FormatException("A version suffix cannot contain MSBuild property separators.");
+            projection.AddBuildOption(argument, suffix);
+            return projection.ProjectBuildProperty("VersionSuffix", suffix);
+        }
+
+        return null;
     }
 
     /// <summary>
     /// Projects already recognized tokens into the ordered inputs for each process.
     /// </summary>
     /// <remarks>
-    /// Build and listing retain the original option spelling. Evaluation uses MSBuild properties, and restore
+    /// Build and listing retain supported option spellings. Evaluation uses MSBuild properties, and restore
     /// excludes the selected target framework. Keep these projections together when adding an option.
     /// </remarks>
     private sealed class ArgumentProjection
@@ -393,21 +384,17 @@ internal sealed record CoverageResourceBuildInputs
             AddBuildFlag(argument);
         }
 
-        public void ProjectSelfContained(string argument)
+        /// <summary>Forwards one build-only option as the same property to every other command.</summary>
+        public string ProjectBuildProperty(string name, string value)
         {
-            AddBuildFlag(argument);
-            AddSharedProperty(argument.Equals("--self-contained", StringComparison.OrdinalIgnoreCase)
-                ? "-property:SelfContained=true"
-                : "-property:SelfContained=false");
+            RecordIdentity(_identities, name, value);
+            var property = $"-property:{name}={value}";
+            AddSharedProperty(property);
+            _listing.Add(property);
+            return property;
         }
 
-        public void ProjectVersionSuffix(string argument, string value)
-        {
-            AddBuildOption(argument, value);
-            AddSharedProperty($"-property:VersionSuffix={value}");
-        }
-
-        public CoverageResourceBuildInputs Complete()
+        public CoverageResourceBuildInputs Complete(IReadOnlyList<string> executionArguments)
         {
             if (_outputSelectors.Count > 1)
             {
@@ -431,6 +418,7 @@ internal sealed record CoverageResourceBuildInputs
             }
 
             return new CoverageResourceBuildInputs(
+                executionArguments,
                 _build.ToArray(),
                 _listing.ToArray(),
                 _evaluation.ToArray(),
@@ -458,7 +446,7 @@ internal sealed record CoverageResourceBuildInputs
         private static void AddPair(List<string> destination, string argument, string value)
         {
             destination.Add(argument);
-            if (!argument.Contains('=', StringComparison.Ordinal)) destination.Add(value);
+            if (argument.AsSpan().IndexOfAny('=', ':') < 0) destination.Add(value);
         }
 
         private static void AddEnvironment(Dictionary<string, string?> environment, string assignment)
@@ -522,17 +510,22 @@ internal sealed record CoverageResourceBuildInputs
         out IReadOnlyList<string> originalTokens,
         out IReadOnlyList<KeyValuePair<string, string>> properties)
     {
-        string? payload = null;
-        if (argument.StartsWith("-p:", StringComparison.OrdinalIgnoreCase)
-            || argument.StartsWith("--property:", StringComparison.OrdinalIgnoreCase)
-            || argument.StartsWith("-property:", StringComparison.OrdinalIgnoreCase)
-            || argument.StartsWith("/p:", StringComparison.OrdinalIgnoreCase)
-            || argument.StartsWith("/property:", StringComparison.OrdinalIgnoreCase))
+        var separator = argument.AsSpan().IndexOfAny(':', '=');
+        var name = separator < 0 ? argument : argument[..separator];
+        if (!IsFlag(name, "-p", "--property", "-property", "/p", "/property"))
         {
-            payload = argument[(argument.IndexOf(':', StringComparison.Ordinal) + 1)..];
+            originalTokens = [];
+            properties = [];
+            return false;
+        }
+
+        string payload;
+        if (separator >= 0)
+        {
+            payload = argument[(separator + 1)..];
             originalTokens = [argument];
         }
-        else if (IsFlag(argument, "-p", "--property", "-property", "/p", "/property"))
+        else
         {
             if (index + 1 >= arguments.Count || string.IsNullOrEmpty(arguments[index + 1]) || arguments[index + 1] == "--")
             {
@@ -541,21 +534,6 @@ internal sealed record CoverageResourceBuildInputs
 
             payload = arguments[++index];
             originalTokens = [argument, payload];
-        }
-        else
-        {
-            var equals = argument.IndexOf('=', StringComparison.Ordinal);
-            if (equals > 0 && IsFlag(argument[..equals], "-p", "--property", "-property", "/p", "/property"))
-            {
-                payload = argument[(equals + 1)..];
-                originalTokens = [argument];
-            }
-            else
-            {
-                originalTokens = [];
-                properties = [];
-                return false;
-            }
         }
 
         var parsed = new List<KeyValuePair<string, string>>();
@@ -574,6 +552,24 @@ internal sealed record CoverageResourceBuildInputs
         return true;
     }
 
+    // The affirmative SDK switch accepts an optional Boolean. Do not consume the next unrelated token.
+    private static bool? ReadSelfContained(IReadOnlyList<string> arguments, ref int index, string argument)
+    {
+        if (IsFlag(argument, "--no-self-contained")) return false;
+        if (IsFlag(argument, "--self-contained", "--sc"))
+        {
+            if (index + 1 >= arguments.Count || !bool.TryParse(arguments[index + 1], out var enabled)) return true;
+            index++;
+            return enabled;
+        }
+
+        var value = ReadOption(arguments, ref index, argument, "--self-contained", "--sc");
+        if (value is null) return null;
+        return bool.TryParse(value, out var selected)
+            ? selected
+            : throw new FormatException("--self-contained requires a Boolean value.");
+    }
+
     private static string? ReadOption(IReadOnlyList<string> arguments, ref int index, string argument, params string[] names)
     {
         foreach (var name in names)
@@ -588,7 +584,8 @@ internal sealed record CoverageResourceBuildInputs
                 return arguments[++index];
             }
 
-            if (argument.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+            if (argument.Length > name.Length && argument[name.Length] is '=' or ':'
+                && argument.StartsWith(name, StringComparison.OrdinalIgnoreCase))
             {
                 var value = argument[(name.Length + 1)..];
                 if (value.Length == 0) throw new FormatException("A build-affecting option has an empty value.");
@@ -680,17 +677,11 @@ internal static class CoverageRunDriverPreflight
                     continue;
                 }
             }
-            var result = await EvaluateCapabilitiesAsync(
-                project,
-                configuration,
-                targetFramework: null,
-                resolution.SolutionDirectory,
-                processRunner,
-                supervisor,
-                cancellationToken,
-                includePackageVersions: requiredCollectorVersion is not null,
-                evaluationArguments: resourceInputs?.EvaluationArguments,
-                environmentOverrides: resourceInputs?.EnvironmentOverrides);
+
+            var evaluation = new ProjectEvaluation(project, configuration, resolution.SolutionDirectory,
+                processRunner, supervisor, resourceInputs, cancellationToken);
+            var includePackageVersions = requiredCollectorVersion is not null;
+            var result = await evaluation.EvaluateCapabilitiesAsync(targetFramework: null, includePackageVersions);
 
             if (result.ExitCode != 0
                 || result.StandardOutput is null
@@ -761,17 +752,7 @@ internal static class CoverageRunDriverPreflight
 
             foreach (var targetFramework in targetFrameworks)
             {
-                var innerResult = await EvaluateCapabilitiesAsync(
-                    project,
-                    configuration,
-                    targetFramework,
-                    resolution.SolutionDirectory,
-                    processRunner,
-                    supervisor,
-                    cancellationToken,
-                    includePackageVersions: requiredCollectorVersion is not null,
-                    evaluationArguments: resourceInputs?.EvaluationArguments,
-                    environmentOverrides: resourceInputs?.EnvironmentOverrides);
+                var innerResult = await evaluation.EvaluateCapabilitiesAsync(targetFramework, includePackageVersions);
                 if (innerResult.ExitCode != 0
                     || innerResult.StandardOutput is null
                     || !TryReadCapabilities(innerResult.StandardOutput, requiredPackage, out var innerHasPackage, out var innerHasDuplicatePackage, out var innerUsesMtp, out _, out _))
@@ -814,45 +795,6 @@ internal static class CoverageRunDriverPreflight
         }
     }
 
-    private static async Task<CoverageRunProcessResult> EvaluateCapabilitiesAsync(
-        CoverageRunProject project,
-        string configuration,
-        string? targetFramework,
-        string solutionDirectory,
-        ICoverageRunProcessRunner processRunner,
-        CoverageRunWatchdogSupervisor supervisor,
-        CancellationToken cancellationToken,
-        bool includePackageVersions,
-        IReadOnlyList<string>? evaluationArguments = null,
-        IReadOnlyDictionary<string, string?>? environmentOverrides = null)
-    {
-        var args = new List<string>
-        {
-            "msbuild",
-            project.FullPath,
-            includePackageVersions ? "-getItem:PackageReference,PackageVersion" : "-getItem:PackageReference",
-            includePackageVersions
-                ? "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration,TestHosts,TargetDir,ProjectAssetsFile,MSBuildProjectExtensionsPath,MSBuildProjectFullPath"
-                : "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration,TestHosts,TargetDir",
-            "-getItem:TestHostResource",
-            "-getProperty:TargetPath",
-            $"-property:Configuration={configuration}",
-            "-nologo",
-        };
-        if (evaluationArguments is not null)
-        {
-            args.InsertRange(args.Count - 1, evaluationArguments);
-        }
-
-        if (targetFramework is not null)
-        {
-            args.Insert(args.Count - 1, $"-property:TargetFramework={targetFramework}");
-        }
-
-        return await RunMsBuildAsync(project, args, solutionDirectory, processRunner, supervisor,
-            environmentOverrides, cancellationToken, continueOnCapturedContext: true);
-    }
-
     /// <summary>Evaluates resource items and the resolved target path for every selected target framework.</summary>
     /// <param name="project">The selected test project.</param>
     /// <param name="configuration">The request's build configuration.</param>
@@ -872,8 +814,9 @@ internal static class CoverageRunDriverPreflight
         CoverageResourceBuildInputs inputs,
         CancellationToken cancellationToken)
     {
-        var outerJson = await RunResourceEvaluationAsync(project, configuration, null, solutionDirectory,
-            processRunner, supervisor, inputs, cancellationToken).ConfigureAwait(false);
+        var evaluation = new ProjectEvaluation(project, configuration, solutionDirectory,
+            processRunner, supervisor, inputs, cancellationToken);
+        var outerJson = await evaluation.EvaluateResourcesAsync(targetFramework: null).ConfigureAwait(false);
         if (!TryReadResourceEvaluation(outerJson, out var outerProperties, out var frameworks, out var declaresFrameworks))
         {
             throw new InvalidDataException($"{project.RelativePath}: resource evaluation returned unresolved MSBuild data");
@@ -899,8 +842,7 @@ internal static class CoverageRunDriverPreflight
         var results = new List<string>(frameworks.Count);
         foreach (var framework in frameworks)
         {
-            var innerJson = await RunResourceEvaluationAsync(project, configuration, framework, solutionDirectory,
-                processRunner, supervisor, inputs, cancellationToken).ConfigureAwait(false);
+            var innerJson = await evaluation.EvaluateResourcesAsync(framework).ConfigureAwait(false);
             if (!TryReadResourceEvaluation(innerJson, out var innerProperties, out _, out _))
             {
                 throw new InvalidDataException($"{project.RelativePath} [{framework}]: resource evaluation returned unresolved MSBuild data");
@@ -925,69 +867,94 @@ internal static class CoverageRunDriverPreflight
         return selected is null || declared.Contains(selected, StringComparer.OrdinalIgnoreCase);
     }
 
-    private static async Task<string> RunResourceEvaluationAsync(
+    /// <summary>
+    /// Binds one project's discovery commands to the same configuration, working directory,
+    /// environment and supervisor for both the outer build and each selected target framework.
+    /// </summary>
+    /// <remarks>
+    /// Unrestricted capability checks omit projected inputs. A resource refresh uses the projection
+    /// passed to <see cref="EvaluateResourceTargetsAsync"/>. Keep the SDK argument order of each query.
+    /// </remarks>
+    private sealed class ProjectEvaluation(
         CoverageRunProject project,
         string configuration,
-        string? targetFramework,
         string solutionDirectory,
         ICoverageRunProcessRunner processRunner,
         CoverageRunWatchdogSupervisor supervisor,
-        CoverageResourceBuildInputs inputs,
+        CoverageResourceBuildInputs? inputs,
         CancellationToken cancellationToken)
     {
-        var args = new List<string>
-        {
-            "msbuild",
-            project.FullPath,
-            "-getItem:TestHostResource",
-            "-getProperty:TargetFramework,TargetFrameworks,TestHosts,TargetDir",
-            "-getProperty:TargetPath",
-        };
-        args.AddRange(inputs.EvaluationArguments);
-        args.Add($"-property:Configuration={configuration}");
-        if (targetFramework is not null) args.Add($"-property:TargetFramework={targetFramework}");
-        args.Add("-nologo");
+        private readonly IReadOnlyList<string> _evaluationArguments = inputs?.EvaluationArguments ?? [];
+        private readonly IReadOnlyDictionary<string, string?>? _environmentOverrides = inputs?.EnvironmentOverrides;
 
-        var result = await RunMsBuildAsync(project, args, solutionDirectory, processRunner, supervisor,
-            inputs.EnvironmentOverrides, cancellationToken, continueOnCapturedContext: false).ConfigureAwait(false);
-        if (result.ExitCode != 0 || result.StandardOutput is null)
+        /// <summary>Reads package capabilities and the declared targets, optionally including version metadata.</summary>
+        public async Task<CoverageRunProcessResult> EvaluateCapabilitiesAsync(string? targetFramework, bool includePackageVersions)
         {
-            throw new InvalidDataException($"{project.RelativePath}: resource target evaluation failed");
+            var args = new List<string>
+            {
+                "msbuild",
+                project.FullPath,
+                includePackageVersions ? "-getItem:PackageReference,PackageVersion" : "-getItem:PackageReference",
+                includePackageVersions
+                    ? "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration,TestHosts,TargetDir,ProjectAssetsFile,MSBuildProjectExtensionsPath,MSBuildProjectFullPath"
+                    : "-getProperty:TestingPlatformDotnetTestSupport,TargetFramework,TargetFrameworks,RunSettingsFilePath,Configuration,TestHosts,TargetDir",
+                "-getItem:TestHostResource",
+                "-getProperty:TargetPath",
+                $"-property:Configuration={configuration}",
+            };
+            args.AddRange(_evaluationArguments);
+            if (targetFramework is not null) args.Add($"-property:TargetFramework={targetFramework}");
+            args.Add("-nologo");
+
+            return await RunMsBuildAsync(args, continueOnCapturedContext: true);
         }
 
-        return result.StandardOutput;
-    }
+        /// <summary>Refreshes resource declarations and the output path, requiring a successful query with output.</summary>
+        public async Task<string> EvaluateResourcesAsync(string? targetFramework)
+        {
+            var args = new List<string>
+            {
+                "msbuild",
+                project.FullPath,
+                "-getItem:TestHostResource",
+                "-getProperty:TargetFramework,TargetFrameworks,TestHosts,TargetDir",
+                "-getProperty:TargetPath",
+            };
+            args.AddRange(_evaluationArguments);
+            args.Add($"-property:Configuration={configuration}");
+            if (targetFramework is not null) args.Add($"-property:TargetFramework={targetFramework}");
+            args.Add("-nologo");
 
-    /// <summary>
-    /// Runs either discovery query with the same process lease, progress observer and cancellation translation.
-    /// </summary>
-    /// <remarks>Preserves each query's existing continuation context.</remarks>
-    private static async Task<CoverageRunProcessResult> RunMsBuildAsync(
-        CoverageRunProject project,
-        IReadOnlyList<string> arguments,
-        string solutionDirectory,
-        ICoverageRunProcessRunner processRunner,
-        CoverageRunWatchdogSupervisor supervisor,
-        IReadOnlyDictionary<string, string?>? environmentOverrides,
-        CancellationToken cancellationToken,
-        bool continueOnCapturedContext)
-    {
-        using var operation = supervisor.Start("discovery", project.RelativePath,
-            commandOptions: ["msbuild", "-getItem", "-getProperty", "-nologo"]);
-        try
-        {
-            return await processRunner.RunAsync(
-                new CoverageRunProcessRequest("dotnet", arguments, solutionDirectory, null,
-                    operation.ObserveBytes, operation.ReserveProcess())
-                {
-                    EnvironmentOverrides = environmentOverrides,
-                },
-                cancellationToken).ConfigureAwait(continueOnCapturedContext);
+            var result = await RunMsBuildAsync(args, continueOnCapturedContext: false).ConfigureAwait(false);
+            if (result.ExitCode != 0 || result.StandardOutput is null)
+            {
+                throw new InvalidDataException($"{project.RelativePath}: resource target evaluation failed");
+            }
+
+            return result.StandardOutput;
         }
-        catch (OperationCanceledException)
+
+        // Capability preflight retains its caller context. Resource refresh does not require it.
+        private async Task<CoverageRunProcessResult> RunMsBuildAsync(
+            IReadOnlyList<string> arguments, bool continueOnCapturedContext)
         {
-            supervisor.ThrowIfFailed();
-            throw;
+            using var operation = supervisor.Start("discovery", project.RelativePath,
+                commandOptions: ["msbuild", "-getItem", "-getProperty", "-nologo"]);
+            try
+            {
+                return await processRunner.RunAsync(
+                    new CoverageRunProcessRequest("dotnet", arguments, solutionDirectory, null,
+                        operation.ObserveBytes, operation.ReserveProcess())
+                    {
+                        EnvironmentOverrides = _environmentOverrides,
+                    },
+                    cancellationToken).ConfigureAwait(continueOnCapturedContext);
+            }
+            catch (OperationCanceledException)
+            {
+                supervisor.ThrowIfFailed();
+                throw;
+            }
         }
     }
 

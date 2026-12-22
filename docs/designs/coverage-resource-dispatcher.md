@@ -10,6 +10,12 @@ Use **one dispatcher per [coverage run][cli]** to limit overlapping workloads th
 
 The [shared coverage engine][shared] owns two components. [CoverageResourceResolver](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageResourceResolver.cs) reads declarations and binds them to compiled files. [CoverageResourceDispatcher](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageResourceDispatcher.cs) owns admission, cancellation and accounting. The [workflow](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageRunResources.cs) passes the selected hosts and targets to the resolver and publishes the resulting job sets to the dispatcher. This keeps discovery out of the scheduler and preserves the existing watchdog and project aggregation.
 
+The resolver limits recursive metadata name resolution to 128 levels. A cyclic or excessively deep
+declaring type or resolution scope fails discovery with an invalid metadata diagnostic. With capacities
+enabled, the runner withholds the affected command. If an admitted runner cancels independently,
+the supervisor closes admission, cancels running siblings and preserves the initiating cancellation.
+An already revoked grant cannot replace the original failure.
+
 ## What a slot limits
 
 | Author or operator choice | Effect |
@@ -87,7 +93,7 @@ Set `--parallelism 4 --resource-capacity postgres=2 --resource-capacity browser=
 
 ## Verification matrix
 
-Use the case IDs below to find the corresponding checks in the [CLI tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests).
+Use the case IDs below to find the corresponding checks in the linked test files.
 
 | Area | Where to start |
 | --- | --- |

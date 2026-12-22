@@ -97,19 +97,15 @@ public sealed class CoverageRunArgumentBindingTests
     [InlineData("POSTGRES=1", false)]
     public async Task PublicCommandPipeline_BindsRepeatedResourceOptionsBeforeDiscovery(string second, bool valid)
     {
-        using var directory = new TemporaryDirectory();
+        using var directory = TestDirectory.Create();
         var project = TestPathUtils.PathUnder(directory.Path, "Example.Tests.csproj");
         await File.WriteAllTextAsync(project, "<Project />");
         var runner = new CapturingProcessRunner();
         using var console = new FakeInMemoryConsole();
-        await AppSurfaceCliApp.RunAsync(
+        await RunWithRunnerAsync(
             ["coverage", "run", "--test-project", project, "--dry-run", "--resource-capacity", "postgres=2",
                 "--resource-capacity", second, "--output", TestPathUtils.PathUnder(directory.Path, "out")],
-            options => options.CustomRegistrations.Add(services =>
-            {
-                services.AddSingleton<IConsole>(console);
-                services.AddSingleton<ICoverageRunProcessRunner>(runner);
-            }));
+            console, runner);
         if (valid)
         {
             Assert.Contains("postgres=2", console.ReadOutputString(), StringComparison.Ordinal);
@@ -127,7 +123,7 @@ public sealed class CoverageRunArgumentBindingTests
     [Fact]
     public async Task PublicCommandPipeline_ShouldForwardRestoredTestArgumentTokensInOrder()
     {
-        using var temporaryDirectory = new TemporaryDirectory();
+        using var temporaryDirectory = TestDirectory.Create();
         var solution = TestPathUtils.PathUnder(temporaryDirectory.Path, "Sample.slnx");
         var project = TestPathUtils.PathUnder(temporaryDirectory.Path, "Sample.Tests.csproj");
         await File.WriteAllTextAsync(solution, "<Solution />");
@@ -135,7 +131,7 @@ public sealed class CoverageRunArgumentBindingTests
         var runner = new CapturingProcessRunner { SolutionListOutput = "Sample.Tests.csproj" };
         using var console = new FakeInMemoryConsole();
 
-        await AppSurfaceCliApp.RunAsync(
+        await RunWithRunnerAsync(
             [
                 "coverage", "run",
                 "--solution", solution,
@@ -147,14 +143,7 @@ public sealed class CoverageRunArgumentBindingTests
                 "--test-argument", "120s",
                 "--test-argument=--help"
             ],
-            options =>
-            {
-                options.CustomRegistrations.Add(services =>
-                {
-                    services.AddSingleton<IConsole>(console);
-                    services.AddSingleton<ICoverageRunProcessRunner>(runner);
-                });
-            });
+            console, runner);
 
         Assert.True(
             runner.TestCommandArguments.Count == 1,
@@ -174,7 +163,7 @@ public sealed class CoverageRunArgumentBindingTests
     [Fact]
     public async Task PublicCommandPipeline_ShouldBindAndParseExclusiveProjectPolicyFile()
     {
-        using var temporaryDirectory = new TemporaryDirectory();
+        using var temporaryDirectory = TestDirectory.Create();
         var solution = TestPathUtils.PathUnder(temporaryDirectory.Path, "Sample.slnx");
         var project = TestPathUtils.PathUnder(temporaryDirectory.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
         var policy = TestPathUtils.PathUnder(temporaryDirectory.Path, "scripts", "coverage-exclusive-projects.txt");
@@ -189,7 +178,7 @@ public sealed class CoverageRunArgumentBindingTests
         };
         using var console = new FakeInMemoryConsole();
 
-        await AppSurfaceCliApp.RunAsync(
+        await RunWithRunnerAsync(
             [
                 "coverage", "run",
                 "--solution", solution,
@@ -198,14 +187,7 @@ public sealed class CoverageRunArgumentBindingTests
                 "--dry-run",
                 "--watchdog", "off",
             ],
-            options =>
-            {
-                options.CustomRegistrations.Add(services =>
-                {
-                    services.AddSingleton<IConsole>(console);
-                    services.AddSingleton<ICoverageRunProcessRunner>(runner);
-                });
-            });
+            console, runner);
 
         Assert.Contains("include exclusive tests/Sample.Tests/Sample.Tests.csproj", console.ReadOutputString(), StringComparison.Ordinal);
         Assert.Empty(runner.TestCommandArguments);
@@ -215,7 +197,7 @@ public sealed class CoverageRunArgumentBindingTests
     [Fact]
     public async Task PublicCommandPipeline_ShouldRejectExclusiveProjectPolicyWithExplicitTestProject()
     {
-        using var temporaryDirectory = new TemporaryDirectory();
+        using var temporaryDirectory = TestDirectory.Create();
         var project = TestPathUtils.PathUnder(temporaryDirectory.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
         var policy = TestPathUtils.PathUnder(temporaryDirectory.Path, "scripts", "coverage-exclusive-projects.txt");
         Directory.CreateDirectory(Path.GetDirectoryName(project)!);
@@ -223,20 +205,13 @@ public sealed class CoverageRunArgumentBindingTests
         var runner = new CapturingProcessRunner();
         using var console = new FakeInMemoryConsole();
 
-        await AppSurfaceCliApp.RunAsync(
+        await RunWithRunnerAsync(
             [
                 "coverage", "run",
                 "--test-project", project,
                 "--exclusive-test-project-file", policy,
             ],
-            options =>
-            {
-                options.CustomRegistrations.Add(services =>
-                {
-                    services.AddSingleton<IConsole>(console);
-                    services.AddSingleton<ICoverageRunProcessRunner>(runner);
-                });
-            });
+            console, runner);
 
         Assert.Contains("ASCOV101", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.Contains("cannot be combined with --test-project", console.ReadErrorString(), StringComparison.Ordinal);
@@ -334,14 +309,7 @@ public sealed class CoverageRunArgumentBindingTests
         using var console = new FakeInMemoryConsole();
         var runner = new CapturingProcessRunner();
 
-        await AppSurfaceCliApp.RunAsync(["coverage", "run", option], options =>
-        {
-            options.CustomRegistrations.Add(services =>
-            {
-                services.AddSingleton<IConsole>(console);
-                services.AddSingleton<ICoverageRunProcessRunner>(runner);
-            });
-        });
+        await RunWithRunnerAsync(["coverage", "run", option], console, runner);
 
         Assert.Contains("ASCOV101", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.Contains("--test-argument", console.ReadErrorString(), StringComparison.Ordinal);
@@ -369,6 +337,13 @@ public sealed class CoverageRunArgumentBindingTests
 
         Assert.Same(arguments, restored);
     }
+
+    private static Task RunWithRunnerAsync(string[] arguments, IConsole console, ICoverageRunProcessRunner runner) =>
+        AppSurfaceCliApp.RunAsync(arguments, options => options.CustomRegistrations.Add(services =>
+        {
+            services.AddSingleton<IConsole>(console);
+            services.AddSingleton<ICoverageRunProcessRunner>(runner);
+        }));
 
     private sealed class CapturingProcessRunner : ICoverageRunProcessRunner
     {
@@ -406,25 +381,6 @@ public sealed class CoverageRunArgumentBindingTests
             }
 
             return Task.FromResult(new CoverageRunProcessResult(0, string.Empty));
-        }
-    }
-
-    private sealed class TemporaryDirectory : IDisposable
-    {
-        public TemporaryDirectory()
-        {
-            Path = TestPathUtils.PathUnder(System.IO.Path.GetTempPath(), $"appsurface-argv-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(Path);
-        }
-
-        public string Path { get; }
-
-        public void Dispose()
-        {
-            if (Directory.Exists(Path))
-            {
-                Directory.Delete(Path, recursive: true);
-            }
         }
     }
 }

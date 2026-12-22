@@ -519,33 +519,19 @@ public sealed class CoverageResourceDispatcherTests
     public async Task I12_StartChecksCanceledTokenEvenWhileItsRegisteredCloseCallbackIsBlocked()
     {
         using var cancellation = new CancellationTokenSource();
-        using var callbackEntered = new ManualResetEventSlim();
-        using var releaseCallback = new ManualResetEventSlim();
         var sync = new object();
         using var dispatcher = new CoverageResourceDispatcher(
             1, Capacities(("database", 1)), TimeProvider.System, TimeProvider.System.GetTimestamp(), cancellation.Token, sync);
         var job = Job(0, 0, ["database"]);
         using var grant = await dispatcher.Enqueue([job])[0].WaitAsync(TimeSpan.FromSeconds(5));
-        using var delayedCallback = cancellation.Token.Register(() =>
-        {
-            callbackEntered.Set();
-            releaseCallback.Wait();
-        });
-        var cancelTask = Task.Run(cancellation.Cancel);
         var callbackCount = 0;
-        try
+        await WithBlockedCancellationCallback(cancellation, () =>
         {
-            Assert.True(callbackEntered.Wait(TimeSpan.FromSeconds(5)));
             lock (sync)
             {
                 Assert.ThrowsAny<OperationCanceledException>(() => grant.Start(() => ++callbackCount));
             }
-        }
-        finally
-        {
-            releaseCallback.Set();
-            await cancelTask.WaitAsync(TimeSpan.FromSeconds(5));
-        }
+        });
         Assert.Equal(0, callbackCount);
         Assert.Null(dispatcher.Snapshot(job)!.LaunchOrdinal);
     }
@@ -825,7 +811,7 @@ public sealed class CoverageResourceDispatcherTests
             foreach (var job in jobs)
             {
                 _order.Add(job, _nextOrder++);
-                _states.Add(job, new WaitState(job, _clock.Milliseconds));
+                _states.Add(job, new WaitState(_clock.Milliseconds));
                 _pending.Add(job);
             }
 
@@ -934,7 +920,6 @@ public sealed class CoverageResourceDispatcherTests
                 _pending.RemoveAt(index);
                 _active.Add(job);
                 _granted.Add(job);
-                _states[job].ResourceWaitMilliseconds = ResourceWaitSoFar(_states[job]);
             }
         }
 
@@ -950,21 +935,7 @@ public sealed class CoverageResourceDispatcherTests
                 return false;
             }
 
-            foreach (var id in job.Resources.Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                if (!_capacities.TryGetValue(id, out var limit))
-                {
-                    continue;
-                }
-
-                var uses = _active.Count(active => active.Resources.Contains(id, StringComparer.OrdinalIgnoreCase));
-                if (uses >= limit)
-                {
-                    return false;
-                }
-            }
-
-            return true;
+            return BlockingResources(job).Count == 0;
         }
 
         private void AccountWaiters()
@@ -1004,11 +975,8 @@ public sealed class CoverageResourceDispatcherTests
             return blocked;
         }
 
-        private long ResourceWaitSoFar(WaitState state) => state.ResourceWaitMilliseconds;
-
-        private sealed class WaitState(CoverageResourceJob job, long readyMilliseconds)
+        private sealed class WaitState(long readyMilliseconds)
         {
-            internal CoverageResourceJob Job { get; } = job;
             internal long LastAccountedMilliseconds { get; set; } = readyMilliseconds;
             internal long ResourceWaitMilliseconds { get; set; }
             internal HashSet<string> BlockingResources { get; } = new(StringComparer.Ordinal);
@@ -1081,21 +1049,11 @@ public sealed class CoverageResourceDispatcherTests
         using var cancellation = new CancellationTokenSource();
         using var dispatcher = new CoverageResourceDispatcher(
             1, Capacities(("database", 1)), TimeProvider.System, TimeProvider.System.GetTimestamp(), cancellation.Token);
-        using var callbackEntered = new ManualResetEventSlim();
-        using var releaseCallback = new ManualResetEventSlim();
         var job = Job(0, 0, ["database"]);
         using var observed = dispatcher.Observe(job);
-        using var delayedCallback = cancellation.Token.Register(() =>
-        {
-            callbackEntered.Set();
-            releaseCallback.Wait();
-        });
-        var cancellationTask = Task.Run(cancellation.Cancel);
         var starts = 0;
-
-        try
+        await WithBlockedCancellationCallback(cancellation, () =>
         {
-            Assert.True(callbackEntered.Wait(TimeSpan.FromSeconds(5)));
             observed.Dispose();
 
             var canceledJob = Job(1, 0, ["database"]);
@@ -1104,14 +1062,31 @@ public sealed class CoverageResourceDispatcherTests
             Assert.Null(dispatcher.Snapshot(canceledJob));
             Assert.Null(dispatcher.Snapshot(job)!.LaunchOrdinal);
             Assert.Equal(0, dispatcher.Peaks["database"]);
+        });
+
+        Assert.Equal(0, starts);
+    }
+
+    private static async Task WithBlockedCancellationCallback(CancellationTokenSource cancellation, Action assert)
+    {
+        using var callbackEntered = new ManualResetEventSlim();
+        using var releaseCallback = new ManualResetEventSlim();
+        // Register after the dispatcher so this callback runs before its cancellation callback.
+        using var delayedCallback = cancellation.Token.Register(() =>
+        {
+            callbackEntered.Set();
+            releaseCallback.Wait();
+        });
+        var cancellationTask = Task.Run(cancellation.Cancel);
+        try
+        {
+            Assert.True(callbackEntered.Wait(TimeSpan.FromSeconds(5)));
+            assert();
         }
         finally
         {
             releaseCallback.Set();
             await cancellationTask.WaitAsync(TimeSpan.FromSeconds(5));
         }
-
-        Assert.Equal(0, starts);
     }
-
 }

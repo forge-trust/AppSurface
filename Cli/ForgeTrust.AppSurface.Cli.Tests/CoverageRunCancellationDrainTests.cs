@@ -128,13 +128,7 @@ public sealed class CoverageRunCancellationDrainTests
         using var console = new FakeInMemoryConsole();
         using var caller = new CancellationTokenSource();
         await using var supervisor = CreateSupervisor(console, caller.Token, TimeSpan.FromMilliseconds(40), _ => { });
-        using var dispatcher = new CoverageResourceDispatcher(
-            1,
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
-            TimeProvider.System,
-            TimeProvider.System.GetTimestamp(),
-            CancellationToken.None,
-            supervisor.DispatchSync);
+        using var dispatcher = CoverageProcessTestSetup.CreateDispatcher(supervisor);
         supervisor.CloseAdmission = dispatcher.Close;
         var firstJob = new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]);
         var secondJob = new CoverageResourceJob(1, 0, 1, Shared: true, ["database"]);
@@ -172,13 +166,7 @@ public sealed class CoverageRunCancellationDrainTests
     {
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console, CancellationToken.None);
-        using var dispatcher = new CoverageResourceDispatcher(
-            1,
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
-            TimeProvider.System,
-            TimeProvider.System.GetTimestamp(),
-            CancellationToken.None,
-            supervisor.DispatchSync);
+        using var dispatcher = CoverageProcessTestSetup.CreateDispatcher(supervisor);
         supervisor.CloseAdmission = () =>
         {
             Assert.True(Monitor.IsEntered(supervisor.DispatchSync));

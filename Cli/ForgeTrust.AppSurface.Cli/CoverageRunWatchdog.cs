@@ -719,15 +719,19 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
 
     /// <summary>Stops sibling work on a fatal runner failure. A caller or watchdog cancellation takes
     /// precedence over any subsequent cleanup error. Revoked grants cannot replace the original fault.</summary>
-    internal async Task AbortResourceRunAsync(Exception error)
+    /// <param name="error">The exception observed by the project or host.</param>
+    /// <param name="grant">The acquired command grant, or null when waiting or propagating a host failure.</param>
+    internal async Task AbortResourceRunAsync(Exception error, CoverageResourceGrant? grant = null)
     {
         bool abort;
         lock (_sync)
         {
-            CloseAdmission?.Invoke();
+            // A runner can cancel independently of the shared token. Only a live owner can
+            // initiate that cancellation. A waiter or revoked sibling sees the result of closure.
             abort = !_linkedCancellation.IsCancellationRequested && ResourceFailure is null
-                && error is not OperationCanceledException;
+                && (error is not OperationCanceledException || grant is { IsRevoked: false });
             if (abort) ResourceFailure = ExceptionDispatchInfo.Capture(error);
+            CloseAdmission?.Invoke();
         }
         if (abort)
         {

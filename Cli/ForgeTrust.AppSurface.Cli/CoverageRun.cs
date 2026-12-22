@@ -2391,77 +2391,39 @@ internal sealed partial class CoverageRunWorkflow
         // A solution cannot accept a runtime identifier, and applying per-project framework or
         // output choices to unrelated projects can change their build. Keep the ordinary solution
         // build when there is no caller projection, otherwise build only the selected test projects.
+        long started;
         if (resolution.SolutionPath is null || request.ResourceInputs is { BuildArguments.Count: > 0 }
             or { EnvironmentOverrides.Count: > 0 })
         {
-            return new CoverageRunBuildResult(await BuildExplicitProjectsAsync(request, resolution, supervisor, console, cancellationToken), TestsShouldSkipBuild: true);
-        }
-
-        await console.WriteOutputAsync($"Building {resolution.SolutionPath}...", cancellationToken);
-        var started = _dependencies.TimeProvider.GetTimestamp();
-        var args = new List<string> { "build", resolution.SolutionPath, "--configuration", request.Configuration, "-v", "minimal" };
-        if (request.NoRestore)
-        {
-            args.Add("--no-restore");
-        }
-
-        CoverageRunProcessResult result;
-        using (var operation = supervisor.Start("build", commandOptions: ["build", "--configuration", "-v"]))
-        {
-            try
+            await console.WriteOutputAsync($"Building {resolution.Projects.Count.ToString(CultureInfo.InvariantCulture)} selected test project(s)...", cancellationToken);
+            started = _dependencies.TimeProvider.GetTimestamp();
+            foreach (var project in resolution.Projects)
             {
-                result = await _dependencies.ProcessRunner.RunAsync(
-                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, null, operation.ObserveBytes, operation.ReserveProcess())
-                    {
-                        EnvironmentOverrides = request.ResourceInputs?.EnvironmentOverrides,
-                    },
-                    cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                supervisor.ThrowIfFailed();
-                throw;
+                await BuildAsync(project.FullPath, project.RelativePath);
             }
         }
-        await console.WriteOutputAsync(result.Output, cancellationToken, appendNewLine: false);
-        if (result.ExitCode != 0)
+        else
         {
-            throw CoverageRunDiagnostics.Create(
-                "ASCOV110",
-                "Solution build failed.",
-                $"dotnet build exited with {result.ExitCode.ToString(CultureInfo.InvariantCulture)}.",
-                "Fix the build failure or pass --no-build when projects should build independently.",
-                "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
+            await console.WriteOutputAsync($"Building {resolution.SolutionPath}...", cancellationToken);
+            started = _dependencies.TimeProvider.GetTimestamp();
+            await BuildAsync(resolution.SolutionPath, project: null);
         }
 
         return new CoverageRunBuildResult(ElapsedSeconds(started), TestsShouldSkipBuild: true);
-    }
 
-    private async Task<long> BuildExplicitProjectsAsync(
-        CoverageRunRequest request,
-        CoverageProjectResolution resolution,
-        CoverageRunWatchdogSupervisor supervisor,
-        CoverageRunConsoleSink console,
-        CancellationToken cancellationToken)
-    {
-        await console.WriteOutputAsync($"Building {resolution.Projects.Count.ToString(CultureInfo.InvariantCulture)} selected test project(s)...", cancellationToken);
-        var started = _dependencies.TimeProvider.GetTimestamp();
-        foreach (var project in resolution.Projects)
+        async Task BuildAsync(string path, string? project)
         {
-            var args = new List<string> { "build", project.FullPath, "--configuration", request.Configuration, "-v", "minimal" };
-            if (request.ResourceInputs is { } inputs) args.AddRange(inputs.BuildArguments);
-            if (request.RequireRebuild)
+            var args = new List<string> { "build", path, "--configuration", request.Configuration, "-v", "minimal" };
+            if (project is not null)
             {
-                args.Add("--no-incremental");
+                if (request.ResourceInputs is { } inputs) args.AddRange(inputs.BuildArguments);
+                if (request.RequireRebuild) args.Add("--no-incremental");
             }
 
-            if (request.NoRestore)
-            {
-                args.Add("--no-restore");
-            }
+            if (request.NoRestore) args.Add("--no-restore");
 
             CoverageRunProcessResult result;
-            using (var operation = supervisor.Start("build", project.RelativePath, commandOptions: ["build", "--configuration", "-v"]))
+            using (var operation = supervisor.Start("build", project, commandOptions: ["build", "--configuration", "-v"]))
             {
                 try
                 {
@@ -2478,19 +2440,20 @@ internal sealed partial class CoverageRunWorkflow
                     throw;
                 }
             }
-            await console.WriteOutputAsync(result.Output, cancellationToken, appendNewLine: false);
-            if (result.ExitCode != 0)
-            {
-                throw CoverageRunDiagnostics.Create(
-                    "ASCOV110",
-                    "Test project build failed.",
-                    $"dotnet build exited with {result.ExitCode.ToString(CultureInfo.InvariantCulture)} for {project.RelativePath}.",
-                    "Fix the build failure or omit --build so dotnet test builds the project.",
-                    "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
-            }
-        }
 
-        return ElapsedSeconds(started);
+            await console.WriteOutputAsync(result.Output, cancellationToken, appendNewLine: false);
+            if (result.ExitCode == 0) return;
+
+            var failure = $"dotnet build exited with {result.ExitCode.ToString(CultureInfo.InvariantCulture)}";
+            throw CoverageRunDiagnostics.Create(
+                "ASCOV110",
+                project is null ? "Solution build failed." : "Test project build failed.",
+                project is null ? $"{failure}." : $"{failure} for {project}.",
+                project is null
+                    ? "Fix the build failure or pass --no-build when projects should build independently."
+                    : "Fix the build failure or omit --build so dotnet test builds the project.",
+                "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-diagnostics");
+        }
     }
 
     private async Task<IReadOnlyList<CoverageProjectRunResult>> RunScheduledProjectsAsync(
@@ -2644,7 +2607,7 @@ internal sealed partial class CoverageRunWorkflow
         }
         catch (Exception error)
         {
-            if (request.ResourceInputs is not null) await context.Supervisor.AbortResourceRunAsync(error);
+            if (request.ResourceInputs is not null) await context.Supervisor.AbortResourceRunAsync(error, single);
             throw;
         }
         finally
@@ -4470,18 +4433,7 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
                 executionCancellation,
                 budgetCharge));
 
-        var exitCode = -1;
-        try
-        {
-            var result = await StartCommand(command, request, executionCancellation.Token);
-            // Record confirmed exit before decoding output or disposing streams can fail.
-            request.Lease.Complete(processExited: true);
-            exitCode = result.ExitCode;
-        }
-        catch (Exception) when (budgetCharge.OutputLimitExceeded)
-        {
-            budgetCharge.ThrowIfFailed();
-        }
+        var exitCode = await ExecuteCommandAsync(command, request, budgetCharge, executionCancellation.Token);
 
         var outputTruncated = budgetCharge.OutputLimitExceeded
             || standardOutput.Length > standardOutputLimitBytes
@@ -4553,18 +4505,7 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
                 executionCancellation,
                 budgetCharge));
 
-        var exitCode = -1;
-        try
-        {
-            var result = await StartCommand(command, request, executionCancellation.Token);
-            // Record confirmed exit before decoding output or disposing streams can fail.
-            request.Lease.Complete(processExited: true);
-            exitCode = result.ExitCode;
-        }
-        catch (Exception) when (budgetCharge.OutputLimitExceeded)
-        {
-            budgetCharge.ThrowIfFailed();
-        }
+        var exitCode = await ExecuteCommandAsync(command, request, budgetCharge, executionCancellation.Token);
 
         var stderr = DecodeBufferedOutput(
             standardError,
@@ -4580,17 +4521,33 @@ internal sealed class CliWrapCoverageRunProcessRunner : ICoverageRunProcessRunne
         };
     }
 
-    private static Task<CliWrap.CommandResult> StartCommand(
+    /// <summary>
+    /// Starts under the grant or lease and records a confirmed exit before either output mode
+    /// decodes or disposes its streams. A budget failure takes precedence over internal cancellation.
+    /// </summary>
+    private static async Task<int> ExecuteCommandAsync(
         Command command,
         CoverageRunProcessRequest request,
+        CoverageRunProcessBudgetCharge budgetCharge,
         CancellationToken cancellationToken)
     {
         Task<CliWrap.CommandResult> Start()
             => command.ExecuteAsync(_ => { }, request.Lease.Attach, cancellationToken);
 
-        return request.ResourceGrant is { } resourceGrant
-            ? resourceGrant.Start(Start)
-            : request.Lease.Start(Start);
+        try
+        {
+            var execution = request.ResourceGrant is { } grant
+                ? grant.Start(Start)
+                : request.Lease.Start(Start);
+            var result = await execution;
+            request.Lease.Complete(processExited: true);
+            return result.ExitCode;
+        }
+        catch (Exception) when (budgetCharge.OutputLimitExceeded)
+        {
+            budgetCharge.ThrowIfFailed();
+            return -1;
+        }
     }
 
     /// <summary>Creates the child command and its guarded stdin pipe; exposed internally for deterministic pipe-fault tests.</summary>

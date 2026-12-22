@@ -141,6 +141,8 @@ public sealed class CoverageRunTestHostsTests
     [InlineData("-p:OutDir=/elsewhere/", true)]
     [InlineData("--output", true)]
     [InlineData("-o", true)]
+    [InlineData("-o:elsewhere", true)]
+    [InlineData("-o=elsewhere", true)]
     [InlineData("--output=/elsewhere", true)]
     [InlineData("--OUTPUT:/elsewhere", true)]
     [InlineData("--logger:junit;LogFilePath=/results/junit.xml", true)]

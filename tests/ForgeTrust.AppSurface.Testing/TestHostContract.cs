@@ -79,11 +79,12 @@ public static partial class TestHostContract
         ArgumentNullException.ThrowIfNull(processLocalCollections);
 
         var declared = ReadDeclaredHosts(projectFilePath);
+        var tests = ReadTests(testAssembly).ToArray();
         return
         [
             .. declared.Count == 0 ? ["TestHosts declares no host."] : Array.Empty<string>(),
-            .. FindProblems(declared, ReadTestHosts(testAssembly)),
-            .. FindCollectionProblems(testAssembly, processLocalCollections),
+            .. FindProblems(declared, AssignedHosts(tests)),
+            .. FindCollectionProblems(tests, processLocalCollections),
         ];
     }
 
@@ -115,8 +116,14 @@ public static partial class TestHostContract
         ArgumentNullException.ThrowIfNull(testAssembly);
         ArgumentNullException.ThrowIfNull(processLocalCollections);
 
+        return FindCollectionProblems(ReadTests(testAssembly), processLocalCollections);
+    }
+
+    private static IReadOnlyList<string> FindCollectionProblems(
+        IEnumerable<TestMethod> tests, IEnumerable<string> processLocalCollections)
+    {
         var processLocal = processLocalCollections.ToHashSet(StringComparer.Ordinal);
-        var split = ReadTests(testAssembly)
+        var split = tests
             .Select(test => (Collection: CollectionName(test.Type), test.Hosts))
             .Where(test => test.Collection is not null)
             .GroupBy(test => test.Collection!, StringComparer.Ordinal)
@@ -270,10 +277,16 @@ public static partial class TestHostContract
     {
         ArgumentNullException.ThrowIfNull(testAssembly);
 
-        return [.. ReadTests(testAssembly).Where(test => test.Hosts.Count > 0).Select(test => KeyValuePair.Create(test.Key, test.Hosts))];
+        return [.. AssignedHosts(ReadTests(testAssembly))];
     }
 
-    private static IEnumerable<(Type Type, string Key, IReadOnlyCollection<string> Hosts)> ReadTests(Assembly testAssembly)
+    /// <summary>One method after grouping overloads. Unassigned tests still participate in collection checks.</summary>
+    private readonly record struct TestMethod(Type Type, string Key, IReadOnlyCollection<string> Hosts);
+
+    private static IEnumerable<KeyValuePair<string, IReadOnlyCollection<string>>> AssignedHosts(IEnumerable<TestMethod> tests) =>
+        tests.Where(test => test.Hosts.Count > 0).Select(test => KeyValuePair.Create(test.Key, test.Hosts));
+
+    private static IEnumerable<TestMethod> ReadTests(Assembly testAssembly)
     {
         const BindingFlags methods = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static;
         return testAssembly.GetTypes()
@@ -290,10 +303,10 @@ public static partial class TestHostContract
             })
             .GroupBy(test => test.Key, StringComparer.Ordinal)
             .OrderBy(group => group.Key, StringComparer.Ordinal)
-            .Select(group => (
+            .Select(group => new TestMethod(
                 group.First().Type,
                 group.Key,
-                (IReadOnlyCollection<string>)[.. group.SelectMany(test => test.Hosts).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)]));
+                [.. group.SelectMany(test => test.Hosts).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)]));
     }
 
     private static string? CollectionName(Type type) =>

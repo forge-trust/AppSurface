@@ -253,6 +253,7 @@ internal static partial class CoverageRunTestHosts
             argument is "--filter" or "--list-tests" or "-t" or "--output" or "-o"
             || HasOptionValue(argument, "--filter")
             || HasOptionValue(argument, "--output")
+            || HasOptionValue(argument, "-o")
             || argument.Contains("TestCaseFilter", StringComparison.OrdinalIgnoreCase)
             || argument.Contains("OutDir=", StringComparison.OrdinalIgnoreCase)
             || WritesFixedFile(argument));
@@ -755,7 +756,7 @@ internal sealed partial class CoverageRunWorkflow
                 }
                 catch (Exception error)
                 {
-                    await context.Supervisor.AbortResourceRunAsync(error);
+                    await context.Supervisor.AbortResourceRunAsync(error, grant);
                     throw;
                 }
             }

@@ -159,11 +159,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
             }
 
             var now = _clock.GetTimestamp();
-            if (_cancellationToken.IsCancellationRequested)
-            {
-                CloseUnsafe(now, canceled);
-            }
-
+            CloseIfCanceledUnsafe(now, canceled);
             AccountWaitersUnsafe(now);
             if (_closed)
             {
@@ -214,10 +210,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
         lock (_sync)
         {
             var now = _clock.GetTimestamp();
-            if (_cancellationToken.IsCancellationRequested)
-            {
-                CloseUnsafe(now, canceled);
-            }
+            CloseIfCanceledUnsafe(now, canceled);
 
             if (_closed)
             {
@@ -233,12 +226,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
                     throw new ArgumentException("Each phase must use a distinct job object for every command.", nameof(job));
                 }
 
-                var jobState = new JobState(job, validated.ResourceIds)
-                {
-                    WaitFinalized = true,
-                    ResourceWaitMilliseconds = 0,
-                    LastAccountedTimestamp = now,
-                };
+                var jobState = new JobState(job, validated.ResourceIds);
                 _jobs.Add(job, jobState);
                 state = new GrantState(jobState, reserved: false, completion: null);
                 _grants.Add(state);
@@ -277,15 +265,9 @@ internal sealed class CoverageResourceDispatcher : IDisposable
 
             var waitTicks = state.ResourceWaitTicks;
             var blocking = new HashSet<string>(state.BlockingResources, StringComparer.Ordinal);
-            if (!state.WaitFinalized && _pending.Contains(state))
+            if (_pending.Contains(state))
             {
-                var now = _clock.GetTimestamp();
-                var saturated = FindBlockingResourcesUnsafe(state);
-                if (saturated.Count > 0)
-                {
-                    waitTicks = checked(waitTicks + ElapsedTicks(state.LastAccountedTimestamp, now));
-                    blocking.UnionWith(saturated);
-                }
+                waitTicks = MeasureWaitTicksUnsafe(state, _clock.GetTimestamp(), blocking);
             }
 
             var orderedBlocking = blocking.Order(StringComparer.Ordinal).ToArray();
@@ -293,7 +275,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
                 state.LaunchOrdinal,
                 state.StartMilliseconds,
                 state.FinishMilliseconds,
-                state.WaitFinalized ? state.ResourceWaitMilliseconds : ToMilliseconds(waitTicks),
+                ToMilliseconds(waitTicks),
                 Array.AsReadOnly(orderedBlocking));
         }
     }
@@ -367,7 +349,6 @@ internal sealed class CoverageResourceDispatcher : IDisposable
             }
 
             _pending.RemoveAt(index);
-            FinalizeWaitUnsafe(candidate);
             var grant = new GrantState(candidate, reserved: true, candidate.Completion);
             ReserveUnsafe(candidate);
             _grants.Add(grant);
@@ -447,36 +428,39 @@ internal sealed class CoverageResourceDispatcher : IDisposable
     {
         foreach (var state in _pending)
         {
-            var elapsed = ElapsedTicks(state.LastAccountedTimestamp, now);
-            var blocking = FindBlockingResourcesUnsafe(state);
-            if (blocking.Count > 0)
-            {
-                state.ResourceWaitTicks = checked(state.ResourceWaitTicks + elapsed);
-                state.BlockingResources.UnionWith(blocking);
-            }
-
+            state.ResourceWaitTicks = MeasureWaitTicksUnsafe(state, now, state.BlockingResources);
             state.LastAccountedTimestamp = now;
         }
     }
 
-    private HashSet<string> FindBlockingResourcesUnsafe(JobState state)
+    /// <summary>
+    /// Counts the interval once if any resource is full, even when all blockers were seen before.
+    /// Snapshots supply a copy of the blocker set and leave the job's accounting cursor unchanged.
+    /// </summary>
+    private long MeasureWaitTicksUnsafe(JobState state, long now, HashSet<string> blocking)
     {
-        var blocking = new HashSet<string>(StringComparer.Ordinal);
+        var blocked = false;
         foreach (var id in state.ResourceIds)
         {
             if (_capacities[id].IsFull)
             {
                 blocking.Add(id);
+                blocked = true;
             }
         }
 
-        return blocking;
+        return blocked
+            ? checked(state.ResourceWaitTicks + ElapsedTicks(state.LastAccountedTimestamp, now))
+            : state.ResourceWaitTicks;
     }
 
-    private void FinalizeWaitUnsafe(JobState state)
+    // The token can be canceled while its registered callback is still waiting for this lock.
+    private void CloseIfCanceledUnsafe(long now, List<TaskCompletionSource<CoverageResourceGrant>> canceled)
     {
-        state.WaitFinalized = true;
-        state.ResourceWaitMilliseconds = ToMilliseconds(state.ResourceWaitTicks);
+        if (_cancellationToken.IsCancellationRequested)
+        {
+            CloseUnsafe(now, canceled);
+        }
     }
 
     private void CloseUnsafe(long now, List<TaskCompletionSource<CoverageResourceGrant>> canceled)
@@ -490,7 +474,6 @@ internal sealed class CoverageResourceDispatcher : IDisposable
         _closed = true;
         foreach (var state in _pending)
         {
-            FinalizeWaitUnsafe(state);
             canceled.Add(state.Completion);
         }
 
@@ -523,10 +506,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
         lock (_sync)
         {
             var now = _clock.GetTimestamp();
-            if (_cancellationToken.IsCancellationRequested && !_closed)
-            {
-                CloseUnsafe(now, canceled);
-            }
+            CloseIfCanceledUnsafe(now, canceled);
 
             if (grant.Revoked || _closed)
             {
@@ -577,10 +557,7 @@ internal sealed class CoverageResourceDispatcher : IDisposable
         lock (_sync)
         {
             var now = _clock.GetTimestamp();
-            if (_cancellationToken.IsCancellationRequested && !_closed)
-            {
-                CloseUnsafe(now, canceled);
-            }
+            CloseIfCanceledUnsafe(now, canceled);
 
             if (!grant.Disposed && !grant.Revoked)
             {
@@ -664,11 +641,9 @@ internal sealed class CoverageResourceDispatcher : IDisposable
         internal long EnqueueSequence { get; set; }
         internal long LastAccountedTimestamp { get; set; }
         internal long ResourceWaitTicks { get; set; }
-        internal long? ResourceWaitMilliseconds { get; set; }
         internal long? LaunchOrdinal { get; set; }
         internal long? StartMilliseconds { get; set; }
         internal long? FinishMilliseconds { get; set; }
-        internal bool WaitFinalized { get; set; }
     }
 
     internal sealed class GrantState(JobState jobState, bool reserved, TaskCompletionSource<CoverageResourceGrant>? completion)
@@ -697,6 +672,9 @@ internal sealed class CoverageResourceGrant : IDisposable
         _dispatcher = dispatcher;
         _state = state;
     }
+
+    /// <summary>Whether closure revoked this grant before launch. Read under the shared dispatch lock.</summary>
+    internal bool IsRevoked => _state.Revoked;
 
     /// <summary>Invokes the synchronous process-start operation while admission closure is excluded.</summary>
     /// <typeparam name="T">The returned handle, commonly an awaitable process-completion task.</typeparam>

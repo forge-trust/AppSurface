@@ -155,6 +155,67 @@ public sealed partial class CoverageRunTestHostWorkflowTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ResourceQueue_IndependentRunnerCancellationStopsSiblings(bool listing)
+    {
+        using var fixture = Fixture.Create();
+        using var console = new FakeInMemoryConsole();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var independent = new CancellationTokenSource();
+        independent.Cancel();
+        var runner = fixture.ResourceRunner();
+        var siblings = new ResourceQueueSiblings(listing, () => throw new OperationCanceledException(independent.Token));
+        runner.OnStarted = siblings.OnStarted;
+
+        var run = fixture.Workflow(runner).RunAsync(fixture.Request() with
+        {
+            TestHostParallelism = 2,
+            ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 2 },
+        }, console, timeout.Token);
+
+        var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.False(timeout.IsCancellationRequested);
+        Assert.Equal(independent.Token, canceled.CancellationToken);
+        Assert.Equal(2, siblings.Starts);
+        Assert.Equal(1, siblings.Stopped);
+    }
+
+    [Theory]
+    [InlineData("--version-suffix", "preview")]
+    [InlineData("--version-suffix=preview", null)]
+    [InlineData("--version-suffix:preview", null)]
+    public async Task ResourceQueue_ProjectsBuildOnlyOptionsIntoEachTestCommand(string suffix, string? value)
+    {
+        using var fixture = Fixture.Create();
+        using var console = new FakeInMemoryConsole();
+        var runner = fixture.ResourceRunner();
+        var result = await fixture.Workflow(runner).RunAsync(fixture.Request() with
+        {
+            Build = true,
+            NoBuild = false,
+            TestArguments = value is null ? [suffix, "--no-self-contained"] : [suffix, value, "--no-self-contained"],
+            ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 2 },
+        }, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var build = Assert.Single(runner.Commands, args => args[0] == "build");
+        Assert.Contains(suffix, build);
+        Assert.Contains("--no-self-contained", build);
+        var tests = runner.Commands.Where(args => args[0] == "test").ToArray();
+        Assert.Contains(tests, args => args.Contains("--list-tests"));
+        Assert.Contains(tests, args => !args.Contains("--list-tests"));
+        Assert.All(tests, args =>
+        {
+            Assert.Contains("-property:VersionSuffix=preview", args);
+            Assert.Contains("-property:SelfContained=false", args);
+            Assert.DoesNotContain(suffix, args);
+            Assert.DoesNotContain("preview", args);
+            Assert.DoesNotContain("--no-self-contained", args);
+        });
+    }
+
+    [Theory]
     [InlineData(false, true)]
     [InlineData(true, true)]
     [InlineData(false, false)]
@@ -165,25 +226,12 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         using var console = new FakeInMemoryConsole();
         using var caller = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var runner = fixture.ResourceRunner();
-        var starts = 0;
-        var stopped = 0;
-        runner.OnStarted = async (request, token) =>
+        var siblings = new ResourceQueueSiblings(listing, async () =>
         {
-            if (request.Arguments.Contains("--list-tests") != listing) return;
-            if (Interlocked.Increment(ref starts) == 2)
-            {
-                if (callerCancels) await caller.CancelAsync();
-                throw new IOException("runner failure");
-            }
-            try
-            {
-                await Task.Delay(Timeout.InfiniteTimeSpan, token);
-            }
-            finally
-            {
-                Interlocked.Increment(ref stopped);
-            }
-        };
+            if (callerCancels) await caller.CancelAsync();
+            throw new IOException("runner failure");
+        });
+        runner.OnStarted = siblings.OnStarted;
 
         var run = fixture.Workflow(runner).RunAsync(fixture.Request() with
         {
@@ -193,8 +241,31 @@ public sealed partial class CoverageRunTestHostWorkflowTests
 
         if (callerCancels) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
         else Assert.Equal("runner failure", (await Assert.ThrowsAsync<IOException>(() => run)).Message);
-        Assert.Equal(2, starts);
-        Assert.Equal(1, stopped);
+        Assert.Equal(2, siblings.Starts);
+        Assert.Equal(1, siblings.Stopped);
+    }
+
+    private sealed class ResourceQueueSiblings(bool listing, Func<Task> failSecond)
+    {
+        private int _starts;
+        private int _stopped;
+
+        public int Starts => Volatile.Read(ref _starts);
+        public int Stopped => Volatile.Read(ref _stopped);
+
+        public async Task OnStarted(CoverageRunProcessRequest request, CancellationToken token)
+        {
+            if (request.Arguments.Contains("--list-tests") != listing) return;
+            if (Interlocked.Increment(ref _starts) == 2) await failSecond();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            }
+            finally
+            {
+                Interlocked.Increment(ref _stopped);
+            }
+        }
     }
 
     [Theory]

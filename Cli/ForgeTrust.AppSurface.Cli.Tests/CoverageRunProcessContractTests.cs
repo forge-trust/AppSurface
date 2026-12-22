@@ -5,6 +5,7 @@ using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageProcessTestSetup;
 using CoverageDogfoodCommand = DogfoodAssembly::CoverageDogfoodCommand;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -612,13 +613,7 @@ public sealed class CoverageRunProcessContractTests
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
-        using var dispatcher = new CoverageResourceDispatcher(
-            1,
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
-            TimeProvider.System,
-            TimeProvider.System.GetTimestamp(),
-            CancellationToken.None,
-            supervisor.DispatchSync);
+        using var dispatcher = CreateDispatcher(supervisor);
         supervisor.CloseAdmission = dispatcher.Close;
 
         var readyFile = TestPathUtils.PathUnder(directory.Path, "child-ready.txt");
@@ -653,13 +648,7 @@ public sealed class CoverageRunProcessContractTests
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
-        using var dispatcher = new CoverageResourceDispatcher(
-            1,
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
-            TimeProvider.System,
-            TimeProvider.System.GetTimestamp(),
-            CancellationToken.None,
-            supervisor.DispatchSync);
+        using var dispatcher = CreateDispatcher(supervisor);
         supervisor.CloseAdmission = dispatcher.Close;
         var outputFile = TestPathUtils.PathUnder(directory.Path, "failed-process.log");
         var grants = dispatcher.Enqueue([
@@ -698,13 +687,7 @@ public sealed class CoverageRunProcessContractTests
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
         using var cancellation = new CancellationTokenSource();
-        using var dispatcher = new CoverageResourceDispatcher(
-            1,
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
-            TimeProvider.System,
-            TimeProvider.System.GetTimestamp(),
-            CancellationToken.None,
-            supervisor.DispatchSync);
+        using var dispatcher = CreateDispatcher(supervisor);
         supervisor.CloseAdmission = dispatcher.Close;
 
         var readyFile = TestPathUtils.PathUnder(directory.Path, "child-ready.txt");
@@ -874,8 +857,13 @@ public sealed class CoverageRunProcessContractTests
             await Task.Delay(TimeSpan.FromMilliseconds(10), timeout.Token);
         }
     }
+}
 
-    private static CoverageRunWatchdogSupervisor CreateSupervisor(FakeInMemoryConsole console)
+/// <summary>Creates the shared supervisor and dispatcher used by process tests.</summary>
+internal static class CoverageProcessTestSetup
+{
+    /// <summary>Creates a supervisor with the watchdog disabled.</summary>
+    internal static CoverageRunWatchdogSupervisor CreateSupervisor(FakeInMemoryConsole console)
         => new(
             CoverageRunWatchdogMode.Off,
             TimeSpan.Zero,
@@ -883,4 +871,14 @@ public sealed class CoverageRunProcessContractTests
             CoverageTextWriters.Create(console.Output, console.Error),
             TimeProvider.System,
             CancellationToken.None);
+
+    /// <summary>Creates a dispatcher sharing the supervisor's admission lock. The caller owns its disposal.</summary>
+    internal static CoverageResourceDispatcher CreateDispatcher(CoverageRunWatchdogSupervisor supervisor)
+        => new(
+            1,
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
+            TimeProvider.System,
+            TimeProvider.System.GetTimestamp(),
+            CancellationToken.None,
+            supervisor.DispatchSync);
 }

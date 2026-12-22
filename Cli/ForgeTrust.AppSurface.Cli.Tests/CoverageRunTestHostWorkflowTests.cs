@@ -897,32 +897,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             if (arguments[0] == "sln") return new CoverageRunProcessResult(0, SolutionProject!);
             if (arguments[0] == "msbuild")
             {
-                if (PostBuildItems is not null && !arguments.Contains("-getItem:PackageReference"))
-                {
-                    var properties = new { TargetFramework = "net10.0", TargetFrameworks = "", TargetPath };
-                    var refreshed = JsonSerializer.Serialize(new { Properties = properties, Items = JsonSerializer.Deserialize<JsonElement>(PostBuildItems) });
-                    return new CoverageRunProcessResult(0, refreshed, StandardOutput: refreshed);
-                }
-                var items = new Dictionary<string, object>
-                {
-                    ["PackageReference"] = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } },
-                };
-                if (!OmitResourceItems) items["TestHostResource"] = SelectItems?.Invoke(arguments[1]) ?? ResourceItems;
-                var json = JsonSerializer.Serialize(new
-                {
-                    Properties = new
-                    {
-                        TestingPlatformDotnetTestSupport = "false",
-                        TargetFramework = "net10.0",
-                        TargetFrameworks = "",
-                        TestHosts = ProjectsWithoutHosts.Contains(arguments[1]) ? string.Empty : hosts,
-                        TargetDir = arguments.FirstOrDefault(a => a.StartsWith("-property:OutputPath=", StringComparison.Ordinal))
-                            ?["-property:OutputPath=".Length..] ?? targetDirectory,
-                        TargetPath = SelectTarget is null ? TargetPath : SelectTarget(arguments[1]),
-                    },
-                    Items = items,
-                });
-                return new CoverageRunProcessResult(0, json, StandardOutput: json);
+                return BuildMsbuildResponse(arguments);
             }
 
             if (arguments[0] != "test")
@@ -1004,6 +979,36 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             }
 
             return new CoverageRunProcessResult(TestExitCodes.GetValueOrDefault(filter), string.Empty);
+        }
+
+        private CoverageRunProcessResult BuildMsbuildResponse(IReadOnlyList<string> arguments)
+        {
+            if (PostBuildItems is not null && !arguments.Contains("-getItem:PackageReference"))
+            {
+                var properties = new { TargetFramework = "net10.0", TargetFrameworks = "", TargetPath };
+                var refreshed = JsonSerializer.Serialize(new { Properties = properties, Items = JsonSerializer.Deserialize<JsonElement>(PostBuildItems) });
+                return new CoverageRunProcessResult(0, refreshed, StandardOutput: refreshed);
+            }
+            var items = new Dictionary<string, object>
+            {
+                ["PackageReference"] = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } },
+            };
+            if (!OmitResourceItems) items["TestHostResource"] = SelectItems?.Invoke(arguments[1]) ?? ResourceItems;
+            var json = JsonSerializer.Serialize(new
+            {
+                Properties = new
+                {
+                    TestingPlatformDotnetTestSupport = "false",
+                    TargetFramework = "net10.0",
+                    TargetFrameworks = "",
+                    TestHosts = ProjectsWithoutHosts.Contains(arguments[1]) ? string.Empty : hosts,
+                    TargetDir = arguments.FirstOrDefault(a => a.StartsWith("-property:OutputPath=", StringComparison.Ordinal))
+                        ?["-property:OutputPath=".Length..] ?? targetDirectory,
+                    TargetPath = SelectTarget is null ? TargetPath : SelectTarget(arguments[1]),
+                },
+                Items = items,
+            });
+            return new CoverageRunProcessResult(0, json, StandardOutput: json);
         }
 
         /// <summary>
