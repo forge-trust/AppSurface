@@ -600,7 +600,7 @@ and Cobertura report hash. On a [rerun](#rerunning-failed-coverage-jobs), the co
 The replay must match that attempt even when `--evidence-attempt` selects an earlier attempt for the collection
 receipt. The receipt, replay result and each case reject duplicate, missing or unexpected fields.
 The result must list N01, N02, and N03 exactly once, in order, with successful case records. The SDK is
-`10.0.402`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
+`10.0.405`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
 Replay input, collection output and temporary merge staging must be disjoint. A trailing directory
 separator does not change that check. Directories with a shared name prefix may be siblings.
 The bounded XML reader rejects DTDs, processing instructions, external references, source paths outside the
@@ -745,7 +745,7 @@ size. The helper checks the decoded bytes against the directory entry's CRC befo
 
 Run the offline [contracts](https://github.com/forge-trust/AppSurface/blob/main/tests/coverage-schedule-history/contracts.cs)
 from the repository root with the SDK pinned by
-[`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), currently `10.0.402` or a newer .NET 10 SDK.
+[`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), currently `10.0.405` or a newer .NET 10 SDK.
 
 ```sh
 dotnet run --file tests/coverage-schedule-history/contracts.cs

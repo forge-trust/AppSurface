@@ -4,7 +4,7 @@ permissions:
   contents: read
 
 env:
-  COVERAGE_SDK_VERSION: 10.0.402
+  COVERAGE_SDK_VERSION: 10.0.405
   COVERAGE_CLI_CANDIDATE_FEED_NAME: coverage-candidate-feed
   COVERAGE_COLLECTION_DIRECTORY_NAME: solution-coverage-collection
   COVERAGE_SOURCE_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -86,7 +86,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
       - name: Run source provider proof
         run: dotnet run --project examples/config-key-contract --configuration Release
       - name: Run framework-neutral conformance package tests
@@ -589,7 +589,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
           cache: true
           cache-dependency-path: |
             Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/packages.lock.json
@@ -842,7 +842,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
           cache: true
           cache-dependency-path: |
             Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/packages.lock.json
@@ -1494,7 +1494,7 @@ jobs:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
           dotnet-version: |
-            10.0.402
+            10.0.405
           cache: true
           cache-dependency-path: |
             **/packages.lock.json
