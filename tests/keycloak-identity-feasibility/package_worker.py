@@ -60,9 +60,11 @@ class Endpoint(BaseHTTPRequestHandler):
         if self.path != '/realms/master/protocol/openid-connect/token':
             return self.reply(403, {})
         body = self.rfile.read(int(self.headers['Content-Length'])).decode()
-        if parse_qs(body).get('password') != [self.server.password]:
+        if parse_qs(body, keep_blank_values=True) != {
+                'grant_type': ['password'], 'client_id': ['admin-cli'],
+                'username': ['fixture'], 'password': [self.server.form_marker]}:
             return self.reply(401, {})
-        self.reply(200, {'access_token': self.server.token})
+        return self.reply(200, {'access_token': self.server.token})
 
     def do_GET(self):
         if self.path.startswith('/admin/') and self.headers.get('Authorization') != 'Bearer ' + self.server.token:
@@ -79,7 +81,7 @@ class Endpoint(BaseHTTPRequestHandler):
         if self.path not in self.server.responses:
             return self.reply(404, {})
         self.server.observed.append(self.path)
-        self.reply(200, self.server.responses[self.path])
+        return self.reply(200, self.server.responses[self.path])
 
 
 def responses(origin: str) -> dict:
@@ -100,7 +102,7 @@ def verify_worker(result, raw: bytes, worker: Path, dotnet: Path, server) -> dic
     code, stage, status = ('Ready', 'ready', 0) if server.accept else ('ChallengeRejected', 'metadata-challenge', 20)
     if (result.returncode != status or result.stdout
             or result.stderr != f'AppSurface Keycloak reconciliation: {code}/{stage}.\n'.encode()
-            or any(value.encode() in raw for value in (server.password, server.token))):
+            or any(value.encode() in raw for value in (server.form_marker, server.token))):
         raise SmokeFailure('unexpected worker channels')
     envelope = json.loads(raw)
     outcome = envelope['result']
@@ -133,12 +135,15 @@ def exercise_worker(dotnet: Path, host: Path, cwd: Path, env: dict[str, str]) ->
                     '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-keyout', key, '-out', cert],
                    env=env, cwd=cwd, capture_output=True, check=True, timeout=15, stdin=subprocess.DEVNULL)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain(cert, key)
     with LoopbackServer(('127.0.0.1', 0), Endpoint) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         origin = f'https://localhost:{server.server_port}'
         server.responses = responses(origin)
-        server.password = secrets.token_hex(24)
+        # The worker requires a nonempty field in a regular file. Exercise form encoding
+        # with a public marker derived solely from the listener, never a credential.
+        server.form_marker = f'loopback-{server.server_port}'
         server.token = secrets.token_hex(24)
         declaration = subprocess.run([dotnet, host / (host.name + '.dll')], cwd=cwd, capture_output=True,
                                      env=dict(env, FIXTURE_PORT=str(server.server_port)), timeout=30,
@@ -148,7 +153,8 @@ def exercise_worker(dotnet: Path, host: Path, cwd: Path, env: dict[str, str]) ->
         desired = cwd / 'desired.json'
         desired.write_bytes(declaration.stdout)
         bindings = cwd / 'bindings.json'
-        bindings.write_text(json.dumps(dict(BaseAddress=origin, AdminUsername='fixture', AdminPassword=server.password)))
+        bindings.write_text(json.dumps(dict(BaseAddress=origin, AdminUsername='fixture',
+                                            AdminPassword=server.form_marker)))
         bindings.chmod(0o400)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

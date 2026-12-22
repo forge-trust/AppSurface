@@ -1,8 +1,10 @@
 """Offline regression cards for the #888 package smoke. No live feeds, Docker or published bytes."""
 
 from copy import deepcopy
+from io import BytesIO
 import json
 from pathlib import Path
+import ssl
 from subprocess import CompletedProcess, TimeoutExpired
 import tempfile
 from types import SimpleNamespace
@@ -11,8 +13,8 @@ from unittest.mock import patch
 from xml.etree import ElementTree
 
 import package_consumer as consumer
-import package_worker
-from package_worker import ADMIN, BROKERS, CHALLENGE, CLIENT, MAPPERS, METADATA, verify_worker
+from package_worker import (ADMIN, BROKERS, CHALLENGE, CLIENT, MAPPERS, METADATA, Endpoint, exercise_worker,
+                            verify_worker)
 from test_prepare_normal_supervised import write_candidate_pair
 from worker_payload import (PURE_LIBRARY, WORKER_ASSEMBLY, WORKER_DEPS_FILE, WORKER_DLL, WORKER_OUTPUT_DIRECTORY,
                             WORKER_PREFIX, WORKER_RUNTIME_CONFIG, write_worker_payload)
@@ -215,6 +217,27 @@ class ConsumerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'absent'):
             check(files)
 
+    def test_worker_token_form(self):
+        """protects=synthetic form contract fails_when=wrong or duplicate fields pass no_claim=real authentication"""
+        server = SimpleNamespace(form_marker='loopback-12345', token='fixture-token')
+        form = 'grant_type=password&client_id=admin-cli&username=fixture&password=loopback-12345'
+        for label, body, expected in (
+                ('exact', form, 200),
+                ('missing', form.split('&password=')[0], 401),
+                ('wrong marker', form.replace('12345', '54321'), 401),
+                ('duplicate', form + '&password=', 401),
+                ('extra', form + '&other=', 401),
+                ('wrong user', form.replace('fixture', 'other'), 401),
+                ('wrong client', form.replace('admin-cli', 'other'), 401),
+                ('wrong grant', form.replace('grant_type=password', 'grant_type=other'), 401)):
+            with self.subTest(case=label):
+                statuses = []
+                request = SimpleNamespace(server=server, path='/realms/master/protocol/openid-connect/token',
+                                          rfile=BytesIO(body.encode()), headers={'Content-Length': str(len(body))},
+                                          reply=lambda status, value: statuses.append(status))
+                Endpoint.do_POST(request)
+                self.assertEqual([expected], statuses)
+
     def test_worker_evidence(self):
         """protects=process evidence fails_when=receipt lies or sensitive output leaks no_claim=real challenge"""
         worker = self.root / 'worker'
@@ -223,7 +246,7 @@ class ConsumerTests(unittest.TestCase):
         paths[-1].parent.mkdir()
         for path in paths:
             path.touch()
-        server = SimpleNamespace(accept=True, password='sensitive-password', token='sensitive-token',
+        server = SimpleNamespace(accept=True, form_marker='loopback-12345', token='sensitive-token',
                                  observed=[ADMIN, CLIENT, MAPPERS, BROKERS] * 2 + [METADATA, CHALLENGE])
         envelope = dict(result=dict(Ready=True, Code='Ready', Stage='ready', Writes=0, Retries=0),
                         pureReferences=['System'], workerReferences=['System'],
@@ -238,25 +261,53 @@ class ConsumerTests(unittest.TestCase):
         for key, value in (('Writes', False), ('Retries', 0.0), ('Retries', 1)):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, 'worker observations'):
                 check(result={**envelope['result'], key: value})
-        for overrides in (dict(extra=server.password), dict(extra=server.token), dict(assemblies=[]),
-                          dict(assemblies=[dict(location=str(self.root))]), dict(workerReferences=[]),
+        for overrides in (dict(assemblies=[]), dict(workerReferences=[]),
+                          dict(assemblies=[dict(location=str(self.root))]),
                           dict(pureReferences=['Aspire.Hosting']), dict(result={'Ready': 1})):
             with self.assertRaises(ValueError):
                 check(**overrides)
-        result.stdout = b'unexpected'
-        with self.assertRaises(ValueError):
-            check()
+
+        def reject_leak(**overrides):
+            with self.assertRaises(ValueError) as failure:
+                check(**overrides)
+            self.assertTrue(str(failure.exception) == 'unexpected worker channels')
+
+        reject_leak(extra=server.form_marker)
+        reject_leak(extra=server.token)
+        result.stdout = server.token.encode()
+        reject_leak()
+        result.stdout = b''
+        result.stderr += server.form_marker.encode()
+        reject_leak()
 
     def test_worker_timeout(self):
-        """protects=bounded fixture lifetime fails_when=failed worker leaves a listener no_claim=live server"""
+        """protects=secure launch and cleanup fails_when=unsafe inputs or leaked listener no_claim=live server"""
         declaration = json.dumps({'Authority': 'https://localhost:12345/realms/appsurface-dev'}).encode()
         responses = [CompletedProcess([], 0), CompletedProcess([], 0, declaration, b''), TimeoutExpired('worker', 125)]
-        with patch('package_worker.LoopbackServer') as listener, patch('ssl.SSLContext'), \
-                patch('threading.Thread') as thread, patch('subprocess.run', side_effect=responses):
+        keylog = self.root / 'session-keys'
+        with patch('package_worker.LoopbackServer') as listener, patch.dict('os.environ', SSLKEYLOGFILE=str(keylog)), \
+                patch.object(ssl.SSLContext, 'load_cert_chain'), \
+                patch.object(ssl.SSLContext, 'wrap_socket', autospec=True) as wrap, \
+                patch('threading.Thread') as thread, patch('subprocess.run', side_effect=responses) as run:
             server = listener.return_value.__enter__.return_value
             server.server_port = 12345
             with self.assertRaises(TimeoutExpired):
-                package_worker.exercise_worker(self.args.dotnet, self.root / self.host, self.root, {})
+                exercise_worker(self.args.dotnet, self.root / self.host, self.root, {})
+            context = wrap.call_args.args[0]
+            self.assertEqual(ssl.PROTOCOL_TLS_SERVER, context.protocol)
+            self.assertEqual(ssl.TLSVersion.TLSv1_2, context.minimum_version)
+            self.assertFalse(keylog.exists())
+            bindings = self.root / 'bindings.json'
+            self.assertEqual(0o400, bindings.stat().st_mode & 0o777)
+            # Compare without including unexpected file contents or process inputs in test failures.
+            expected_bindings = {
+                'BaseAddress': 'https://localhost:12345', 'AdminUsername': 'fixture', 'AdminPassword': 'loopback-12345',
+            }
+            self.assertTrue(json.loads(bindings.read_bytes()) == expected_bindings)
+            for call in run.call_args_list:
+                inputs = [*call.args[0], *call.kwargs['env'].values()]
+                self.assertFalse(any(value in str(item) for item in inputs
+                                     for value in (server.form_marker, server.token)))
             server.shutdown.assert_called_once()
             thread.return_value.join.assert_called_once()
             listener.return_value.__exit__.assert_called_once()
