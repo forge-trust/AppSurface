@@ -9,6 +9,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Exercises the public v3 workflow against pinned Git objects for screenshot baseline replacements.</summary>
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageFanInVisualBaselineGitFixtureTests
 {
     private const string VisualBaselineDiffPolicy = "appsurface-visual-baseline-png-v1";

@@ -18,16 +18,20 @@ GitHub returned `Branch not protected` for `main` on 2026-06-02, so there is no 
 
 ### Coverage time limits and failed-job reruns
 
-The `coverage-collection` job has an 85-minute limit and its coverage command stops after 75 minutes. On
-2026-12-09 and 2026-12-11, successful collection jobs took 59m40s and 53m25s, and others were cancelled at the
-previous 60-minute limit. See [collection limits](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
-before changing either value. The limit is headroom, not a target: collection is
-one of the longest jobs in this workflow. The Windows and macOS native coverage lanes also allow 85 minutes; the Windows
-lane took 54 minutes on 2026-12-11. The Linux native capture runs at the end of `coverage-collection` and shares its limit.
+In [build 50683991798](https://github.com/forge-trust/AppSurface/actions/runs/50683991798/attempts/1),
+setup took over ten minutes before GitHub cancelled collection at the old 85-minute job limit.
+On the [second attempt](https://github.com/forge-trust/AppSurface/actions/runs/50683991798/attempts/2),
+all 62 projects and the primary merge succeeded. The validator reached the Observation merge about
+70 minutes and 24 seconds into collection, past its old 70-minute cutoff.
 
-If one coverage job fails for an unrelated reason, **Re-run failed jobs** reuses the jobs that passed. See
-[rerunning failed coverage jobs](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#rerunning-failed-coverage-jobs)
-for what is reused and when a full rerun is needed.
+The [collection limits](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
+now allow 90 minutes for collection and replay inside a 105-minute job. Setup, Linux capture and
+diagnostic uploads share the other 15 minutes. The Windows and macOS coverage jobs each retain 85 minutes.
+
+If the Observation worker passed but collection failed, choose **Re-run all jobs** so both run in
+the same attempt. If only a downstream job failed, check the
+[coverage retry table](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#rerunning-failed-coverage-jobs)
+before reusing the collection.
 
 ### Browser and cold-Docker prerequisites
 

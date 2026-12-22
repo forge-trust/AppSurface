@@ -17,6 +17,10 @@ ForgeTrust.AppSurface.Web.Tailwind treats the Tailwind standalone executable as 
 MSBuild targets, the compiled task, tailwind.release.json, and notices. It does not
 carry a native Tailwind executable or depend on a Tailwind.Runtime companion package.
 
+When importing the targets from source, the task builds for the MSBuild host even
+when the application targets another runtime. The consumer's `RuntimeIdentifier`
+still separates staged task files for concurrent builds.
+
 On the first normal build, the task selects the machine running MSBuild, obtains the
 matching official Tailwind binary, verifies it against the package-pinned release
 manifest, and atomically stores it in a user or CI-owned cache. Later builds rehash and
@@ -113,6 +117,11 @@ from the app build and watch cache, even when a solution builds both at once. Th
 and native package contents are unchanged; existing app caches still work, while the first runtime
 package build populates its own directory. When no user cache root is available, runtime packages
 continue to use their project-specific intermediate output directory.
+
+Concurrent builds can share an empty runtime package cache. Each build downloads into its own
+`.staging-<id>` directory beside the payload and publishes the finished file without replacing one
+that is already there; every build then checks the published file's SHA-256 digest. A build that is
+killed mid-download can leave its staging directory behind, which is safe to delete once no build is running.
 
 ## Build and watch policy
 

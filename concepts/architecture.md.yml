@@ -1,0 +1,20 @@
+title: AppSurface architecture
+summary: Trace module startup, authorization, HTML updates, background work, approvals, evidence and docs publishing from diagrams to source.
+page_type: guide
+concept_id: appsurface-architecture
+nav_group: Concepts
+order: 10
+aliases:
+  - C4 diagrams
+  - architecture walkthroughs
+keywords:
+  - LikeC4
+  - module dependencies
+  - RazorWire
+  - Durable Work
+  - Flow
+  - EvidenceHost
+related_pages:
+  - concepts/glossary.md
+  - start-here/first-success-path.md
+  - Web/ForgeTrust.RazorWire/Docs/architecture.md

@@ -437,6 +437,10 @@ class NativeAttestationTests(unittest.TestCase):
             dotnet.write_text(
                 "#!/usr/bin/env python3\nimport json, os, sys\n"
                 "from pathlib import Path\n"
+                "if os.environ.get('FIXTURE_CHECK_PRIVATE_SESSION') == 'true':\n"
+                "    session = Path(os.environ['RUNNER_TEMP']) / 'vstest-session'\n"
+                "    session.mkdir(parents=True)\n"
+                "    assert session.stat().st_mode & 0o777 == 0o700\n"
                 "if os.environ.get('FIXTURE_CHECK_CAPTURE_PUBLICATION') == 'true':\n"
                 "    lines = Path(os.environ['GITHUB_OUTPUT']).read_text(encoding='utf-8').splitlines()\n"
                 "    assert lines == ['capture-path=' + os.environ['COVERAGE_DOGFOOD_OUTPUT']], lines\n"
@@ -454,6 +458,7 @@ class NativeAttestationTests(unittest.TestCase):
             result = subprocess.run(
                 ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(entry)],
                 cwd=WORKFLOW.parents[2], env=env, text=True, capture_output=True, timeout=30,
+                umask=0o022,  # Exercise the workflow's own permissions even on a restrictive developer host.
             )
             output = Path(env["GITHUB_OUTPUT"])
             return result, env, output.read_text(encoding="utf-8") if output.exists() else ""
@@ -581,6 +586,15 @@ class NativeAttestationTests(unittest.TestCase):
                 self.assertIn(f"collection-path={collection}", output.splitlines())
                 self.assertEqual(options["--attempt"], "1")
                 self.assert_planned_route(options, "true", "true", PR_BASE)
+
+    def test_linux_keycloak_creates_private_test_sessions_and_propagates_failure(self) -> None:
+        result, _, _ = self.run_attestation(
+            self.matrix, COVERAGE_NATIVE_PLATFORM="Linux", COVERAGE_NATIVE_PRODUCER="linux-arm64-keycloak",
+            COVERAGE_KEYCLOAK_LANE="true", FIXTURE_CHECK_PRIVATE_SESSION="true", FIXTURE_ATTESTATION_EXIT="17",
+        )
+        self.assertIn("--native-producer", json.loads(result.stdout))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Native coverage capture failed", result.stderr)
 
     def test_linux_capture_publishes_the_path_before_invoking_the_adapter(self) -> None:
         for exit_code in ("0", "17"):

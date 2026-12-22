@@ -1,0 +1,10 @@
+title: RazorWire Architecture
+page_type: guide
+concept_id: razorwire-architecture
+sequence_key: razorwire-proof
+order: 5
+related_pages:
+  - Web/ForgeTrust.RazorWire/README.md
+  - Web/ForgeTrust.RazorWire/Docs/form-interactions.md
+  - Web/ForgeTrust.RazorWire/Docs/hybrid-hosting.md
+  - examples/razorwire-mvc/README.md

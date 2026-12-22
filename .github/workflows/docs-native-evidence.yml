@@ -87,7 +87,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
           architecture: ${{ matrix.architecture }}
 
       - name: Verify direct and transitive packed consumers
@@ -115,7 +115,7 @@ jobs:
         if: matrix.rid == 'linux-arm'
         shell: bash
         env:
-          ARM32_SDK_IMAGE: mcr.microsoft.com/dotnet/sdk:10.0.402-noble-arm32v7@sha256:0d752973134e13d538ffd19a32a24e85162468c33877cb1b86cff35355dfaf4f
+          ARM32_SDK_IMAGE: mcr.microsoft.com/dotnet/sdk:10.0.405-noble-arm32v7@sha256:a4f8ce15d176ff2a5a58ac2bab31d052544e0ccd3fa3c29dcd40f41cfd010c27
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
@@ -202,7 +202,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
           architecture: x64
 
       - name: Start both Linux-published consumers on Windows

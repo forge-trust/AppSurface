@@ -3774,6 +3774,55 @@ public class DocAggregatorTests : IDisposable
     }
 
     [Fact]
+    public async Task PinProjectExportSnapshotAsync_ShouldIncludeOnlyFencesInThePublishedTypedNamespaceIntro()
+    {
+        const string namespaceName = "ForgeTrust.Web";
+        const string namespacePath = "Namespaces/ForgeTrust.Web";
+        const string supersededRoute = "/docs/_fence-assets/testviz/superseded.js";
+        const string currentRoute = "/docs/_fence-assets/testviz/current.js";
+        var namespaceMetadata = new DocMetadata { Namespace = namespaceName };
+        var harvestedDocs = new List<DocNode>
+        {
+            new("Web", namespacePath, string.Empty)
+            {
+                CSharpNamespaceDocument = new CSharpNamespaceDocument(
+                    namespaceName, "Web", [], [], [], [], [], string.Empty)
+            },
+            new(
+                "README",
+                "docs/ForgeTrust.Web/README.md",
+                """<span data-appsurfacedocs-fence-placeholder="old"></span>""")
+            {
+                MarkdownFenceMounts = [new("old", "testviz", "superseded", supersededRoute, "{}")]
+            },
+            new(
+                "Namespace intro",
+                "docs/ForgeTrust.Web/NAMESPACE.md",
+                """<span data-appsurfacedocs-fence-placeholder="new"></span>""",
+                Metadata: namespaceMetadata)
+            {
+                MarkdownFenceMounts = [new("new", "testviz", "current", currentRoute, "{}")]
+            },
+            new(
+                "Namespace metadata",
+                "docs/metadata/NAMESPACE.md",
+                string.Empty,
+                Metadata: namespaceMetadata with { Title = "Web API" })
+        };
+        A.CallTo(() => _harvesterFake.HarvestAsync(A<string>._, A<CancellationToken>._)).Returns(harvestedDocs);
+
+        var snapshot = await _aggregator.PinProjectExportSnapshotAsync();
+        var docs = await _aggregator.GetDocsAsync();
+        var namespaceNode = Assert.Single(docs, node => node.Path == namespacePath);
+        var document = Assert.IsType<CSharpNamespaceDocument>(namespaceNode.CSharpNamespaceDocument);
+
+        Assert.Equal("Web API", document.Title);
+        Assert.Contains(currentRoute, document.IntroHtml, StringComparison.Ordinal);
+        Assert.DoesNotContain(supersededRoute, document.IntroHtml, StringComparison.Ordinal);
+        Assert.Equal(currentRoute, Assert.Single(snapshot.MarkdownFenceAssets).RoutePath);
+    }
+
+    [Fact]
     public async Task GetSearchIndexPayloadAsync_ShouldOmitRichAuthoringChromeAndFencesFromTypedNamespaceIntro()
     {
         var typedDocument = new CSharpNamespaceDocument(
@@ -4682,6 +4731,32 @@ public class DocAggregatorTests : IDisposable
         Assert.Contains("href=\"/docs/docs/forgetrust.web/guide\"", namespaceDoc.Content);
         Assert.DoesNotContain("href=\"/docs/docs/ForgeTrust.Web/README\"", namespaceDoc.Content);
         Assert.Contains("</section><section class=\"doc-namespace-intro\">", namespaceDoc.Content);
+    }
+
+    [Fact]
+    public async Task GetDocsAsync_MergedNamespaceShouldKeepTheFirstReaderForEachFenceRoute()
+    {
+        const string route = "/docs/_fence-assets/testviz/current.js";
+        Func<CancellationToken, ValueTask<AppSurfaceDocsMarkdownFenceAssetContent?>> firstReader = _ => default;
+        var harvestedDocs = new List<DocNode>
+        {
+            new("Web", "Namespaces/ForgeTrust.Web", """<span data-appsurfacedocs-fence-placeholder="first"></span>""")
+            {
+                MarkdownFenceMounts = [new("first", "testviz", "current", route, "{}", firstReader)]
+            },
+            new("README", "docs/ForgeTrust.Web/README.md", """<span data-appsurfacedocs-fence-placeholder="second"></span>""")
+            {
+                MarkdownFenceMounts = [new("second", "testviz", "current", route, "{}", _ => default)]
+            }
+        };
+        A.CallTo(() => _harvesterFake.HarvestAsync(A<string>._, A<CancellationToken>._)).Returns(harvestedDocs);
+
+        var docs = await _aggregator.GetDocsAsync();
+
+        var merged = Assert.Single(docs, doc => doc.Path == "Namespaces/ForgeTrust.Web");
+        var asset = Assert.Single(merged.MarkdownFenceAssets!);
+        Assert.Equal(route, asset.RoutePath);
+        Assert.Same(firstReader, asset.OpenAssetAsync);
     }
 
     [Fact]

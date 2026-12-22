@@ -20,6 +20,10 @@ PILOT_WORKFLOW_BLOBS = (
     "58f8cf801fc5aa59e7004d69c87319efd6897d7c",
     "0d69d7443e79700afed7abaffef215dbf4dc86d9",
 )
+# This revision only adds the LikeC4 proof glob to the always-run diagnostics
+# upload after package verification. It leaves execution, parity inputs and
+# receipt generation unchanged for the archived pilot.
+PILOT_UPLOAD_WORKFLOW_BLOB = "1fa06b7ae92354c4c83fd93ecdc61bf8eda16276"
 
 
 def read_replay_file(path, limit, reason_prefix):
@@ -128,7 +132,13 @@ def validate_study_replay(definition, data, workflow):
     current_blob = hashlib.sha1(f"blob {len(workflow)}\0".encode() + workflow).hexdigest()
     replay_blob = receipt.get("replayWorkflowBlob")
     pilot_transition = (
-        (replay_blob, current_blob) == PILOT_WORKFLOW_BLOBS
+        (
+            (replay_blob, current_blob) == PILOT_WORKFLOW_BLOBS
+            or (
+                digest == PILOT_RECEIPT_SHA256
+                and (replay_blob, current_blob) == (PILOT_WORKFLOW_BLOBS[0], PILOT_UPLOAD_WORKFLOW_BLOB)
+            )
+        )
         and receipt["replayRun"] == 46169069579 and receipt["replayAttempt"] == 1
     )
     require(replay_blob == current_blob or pilot_transition, "study-replay-workflow")

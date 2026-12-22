@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -188,8 +189,14 @@ public sealed class EvidenceReceiptQuotaCapacityTests
                         LastSuccessfulUse = usedAt,
                         AuthorityState = CreateReceiptState(key, payloadName, now, settledProducerRecord, lastSuccessfulUse: usedAt)
                     };
-                    using var keyRoot = namespaceRoot.CreateArtifactDirectory(key);
-                    using (keyRoot.CreateArtifactDirectory(payloadName)) { }
+                    // Only the first seeded row is asserted on afterwards, so only it gets real directories.
+                    // The rest exist to bring the index up to its size limit; publishing does not open them.
+                    if (settledIndex == 1)
+                    {
+                        using var keyRoot = namespaceRoot.CreateArtifactDirectory(key);
+                        using (keyRoot.CreateArtifactDirectory(payloadName)) { }
+                    }
+
                     index.Entries.Add(row);
                     seedLength += JsonSerializer.SerializeToUtf8Bytes(row).Length + 1; // Comma between entries.
                 }
@@ -222,6 +229,8 @@ public sealed class EvidenceReceiptQuotaCapacityTests
             Assert.True(Directory.Exists(Path.Combine(root, repositoryNamespace, quarantinedKey, "payload-quarantined")));
             Assert.True(Directory.Exists(Path.Combine(root, repositoryNamespace, busyKey, "payload-busy")));
             Assert.False(Directory.Exists(Path.Combine(root, repositoryNamespace, firstSettledKey, "payload-settled-0000")));
+            var secondSettledKey = Hash("quota-pressure-settled-1");
+            Assert.True(Directory.Exists(TestPathUtils.PathUnder(root, repositoryNamespace, secondSettledKey, "payload-settled-0001")));
             Assert.Equal("unknown-execution", ReadEntry(root, unknownKey)
                 .GetProperty("AuthorityState").GetProperty("InFlightExecutionId").GetString());
             Assert.True(ReadEntry(root, quarantinedKey).GetProperty("Quarantined").GetBoolean());

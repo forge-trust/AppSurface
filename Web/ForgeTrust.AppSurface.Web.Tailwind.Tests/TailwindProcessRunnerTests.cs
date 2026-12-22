@@ -66,13 +66,10 @@ public sealed class TailwindProcessRunnerTests : IDisposable
             return;
         }
 
-        var scriptPath = await WriteUnixScriptAsync(
-            "colored-tailwind",
-            """
-            #!/bin/sh
+        // Invoke the installed shell directly. A just-written executable can fail with ETXTBSY on Linux.
+        const string script = """
             printf '\033[3m\033[1m\033[34m≈ tailwindcss v4.1.18\033[0m\n\033[32mDone in 34ms\033[0m\n\033[33mWarning: unexpected input\033[0m\n\033[31mError: boom\033[0m\nDone in 34ms\033[2K\n' >&2
-            exit 0
-            """);
+            """;
         string[] expectedLines =
         [
             "\u001b[3m\u001b[1m\u001b[34m≈ tailwindcss v4.1.18\u001b[0m",
@@ -84,8 +81,8 @@ public sealed class TailwindProcessRunnerTests : IDisposable
         var stderrLines = new List<(string Line, TailwindOutputLevel Level)>();
 
         var result = await TailwindProcessRunner.ExecuteAsync(
-            scriptPath,
-            [],
+            "/bin/sh",
+            ["-c", script],
             _tempRoot,
             null,
             (line, level) => stderrLines.Add((line, level)),
@@ -109,18 +106,14 @@ public sealed class TailwindProcessRunnerTests : IDisposable
             return;
         }
 
-        var scriptPath = await WriteUnixScriptAsync(
-            "line-endings-tailwind",
-            """
-            #!/bin/sh
+        const string script = """
             printf 'alpha\r\nbeta\rgamma'
-            exit 0
-            """);
+            """;
         var stdoutLines = new List<string>();
 
         var result = await TailwindProcessRunner.ExecuteAsync(
-            scriptPath,
-            [],
+            "/bin/sh",
+            ["-c", script],
             _tempRoot,
             stdoutLines.Add,
             null,
@@ -141,7 +134,7 @@ public sealed class TailwindProcessRunnerTests : IDisposable
             return;
         }
 
-        var scriptPath = Path.Join(_tempRoot, "not-executable-tailwind");
+        var scriptPath = TestPathUtils.PathUnder(_tempRoot, "not-executable-tailwind");
         await File.WriteAllTextAsync(scriptPath, "#!/bin/sh\nexit 0\n");
 
         var exception = await Assert.ThrowsAsync<TailwindProcessStartException>(() =>
@@ -184,18 +177,14 @@ public sealed class TailwindProcessRunnerTests : IDisposable
             return;
         }
 
-        var scriptPath = await WriteUnixScriptAsync(
-            "uncaptured-tailwind",
-            """
-            #!/bin/sh
+        const string script = """
             printf 'stdout'
             printf 'stderr' >&2
-            exit 0
-            """);
+            """;
 
         var result = await TailwindProcessRunner.ExecuteAsync(
-            scriptPath,
-            [],
+            "/bin/sh",
+            ["-c", script],
             _tempRoot,
             null,
             null,
@@ -205,27 +194,5 @@ public sealed class TailwindProcessRunnerTests : IDisposable
         Assert.Equal(0, result.ExitCode);
         Assert.Equal(string.Empty, result.Stdout);
         Assert.Equal(string.Empty, result.Stderr);
-    }
-
-    private async Task<string> WriteUnixScriptAsync(string fileName, string contents)
-    {
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            throw new PlatformNotSupportedException("These tests write Unix executable scripts.");
-        }
-
-        if (Path.IsPathRooted(fileName) || Path.GetFileName(fileName) != fileName)
-        {
-            throw new ArgumentException("Script file names must not include directory components.", nameof(fileName));
-        }
-
-        var scriptPath = TestPathUtils.PathUnder(_tempRoot, fileName);
-        await File.WriteAllTextAsync(scriptPath, contents);
-        const UnixFileMode executableMode =
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-            UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
-        File.SetUnixFileMode(scriptPath, executableMode);
-        return scriptPath;
     }
 }

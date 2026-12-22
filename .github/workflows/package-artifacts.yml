@@ -31,7 +31,8 @@ env:
 
 jobs:
   package-artifacts:
-    runs-on: ubuntu-latest
+    # The packed consumer browser proof requires an image supported by pinned Playwright.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       producer_artifact_id: ${{ steps.upload-package-artifacts.outputs.artifact-id }}
@@ -74,7 +75,7 @@ jobs:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
           dotnet-version: |
-            10.0.402
+            10.0.405
 
       - name: Setup pnpm
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
@@ -142,6 +143,7 @@ jobs:
             ${{ runner.temp }}/package-artifacts/coverage-cli-consumer-proof/consumer/TestResults/**
             ${{ runner.temp }}/package-artifacts/coverage-cli-consumer-proof/logs/**
             ${{ runner.temp }}/package-artifacts/docs-package-consumer-proof.md
+            ${{ runner.temp }}/package-artifacts/docs-package-consumer-proof.likec4.*
             ${{ runner.temp }}/package-artifacts/docs-package-consumer-proof/consumer/NuGet.config
             ${{ runner.temp }}/package-artifacts/docs-package-consumer-proof/consumer/Docs.ConsumerProof.csproj
             ${{ runner.temp }}/package-artifacts/docs-package-consumer-proof/consumer/packages.lock.json
@@ -324,7 +326,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.405
       - name: Restore verifier from locked dependencies
         run: dotnet restore tools/ForgeTrust.AppSurface.PackageIndex/ForgeTrust.AppSurface.PackageIndex.csproj --locked-mode
       - name: Build source-stamped verifier

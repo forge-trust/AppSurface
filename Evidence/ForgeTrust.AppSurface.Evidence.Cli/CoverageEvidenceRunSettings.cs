@@ -28,4 +28,11 @@ internal sealed class CoverageEvidenceRunSettings(EvidenceCoverageExecutionOptio
     internal const bool Build = true;
     /// <summary>The built-in producer excludes test assemblies from measured coverage.</summary>
     internal const string TestExclusion = "[*.Tests]*,[*.IntegrationTests]*";
+    /// <summary>The console logger that prints each test as it finishes.</summary>
+    /// <remarks>
+    /// The no-progress watchdog counts output bytes. With only the minimal verbosity, a passing project prints nothing
+    /// until its summary, so its whole duration counts as a stall. The logger changes console output, not test selection
+    /// or coverage, so it is not part of the receipt identity.
+    /// </remarks>
+    internal const string ProgressLogger = "console;verbosity=normal";
 }

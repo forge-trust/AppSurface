@@ -11,7 +11,7 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
     // The explicit-selection proof pins the patched minimum; it does not establish later-runtime compatibility.
     private const string AspireOverrideVersion = "13.6.5";
     private const string AspireBaselineVersion = "13.6.5";
-    private const string HostingBaselineVersion = "10.0.14";
+    private const string HostingBaselineVersion = "10.0.16";
     private const string MessagePackVersion = "2.5.307";
     private const string AppSurfaceTestingPackageId = "ForgeTrust.AppSurface.Aspire.Testing";
     private const string SkoolitSourceCommit = "a589f164ef3346d4ecf8bf39b8a73ec71ea1cb1e";
