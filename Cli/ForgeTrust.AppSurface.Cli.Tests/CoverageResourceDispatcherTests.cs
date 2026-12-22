@@ -853,13 +853,7 @@ public sealed class CoverageResourceDispatcherTests
             _closed = true;
             _canceled.UnionWith(_pending);
             _pending.Clear();
-            foreach (var job in _active.ToArray())
-            {
-                if (!_started.Contains(job))
-                {
-                    _active.Remove(job);
-                }
-            }
+            _active.IntersectWith(_started);
         }
 
         internal bool IsGranted(CoverageResourceJob job) => _granted.Contains(job);

@@ -361,9 +361,8 @@ internal sealed partial class CoverageRunWorkflow
     {
         // MSBuild preserves the author's metadata spelling but compares names case-insensitively.
         string? result = null;
-        foreach (var property in element.EnumerateObject())
+        foreach (var property in element.EnumerateObject().Where(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)))
         {
-            if (!string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
             if (property.Value.ValueKind == JsonValueKind.Null && name is "TargetPath" or "TestHosts") continue;
             if (result is not null || property.Value.ValueKind != JsonValueKind.String)
                 throw new InvalidDataException($"Invalid MSBuild {name}.");

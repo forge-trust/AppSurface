@@ -193,14 +193,11 @@ internal static class CoverageResourceResolver
     private static HashSet<string> ReadResourceIds(IEnumerable<TraitValue> traits, string typeName, int methodToken)
     {
         var resources = new HashSet<string>(NameComparer);
-        foreach (var trait in traits)
+        foreach (var trait in traits.Where(t => NameComparer.Equals(t.Name, ResourceTraitName)))
         {
-            if (string.Equals(trait.Name, ResourceTraitName, StringComparison.OrdinalIgnoreCase))
-            {
-                if (!IsValidId(trait.Value))
-                    throw new FormatException($"Invalid TestResource declaration on {typeName}, method token {methodToken:X8}.");
-                resources.Add(trait.Value);
-            }
+            if (!IsValidId(trait.Value))
+                throw new FormatException($"Invalid TestResource declaration on {typeName}, method token {methodToken:X8}.");
+            resources.Add(trait.Value);
         }
 
         return resources;
@@ -692,9 +689,8 @@ internal static class CoverageResourceResolver
             foreach (var type in _context.GetClassChain(node))
             {
                 var attributes = type.Image.Reader.GetTypeDefinition(type.Handle).GetCustomAttributes();
-                foreach (var handle in attributes)
+                foreach (var attribute in attributes.Select(type.Image.Reader.GetCustomAttribute))
                 {
-                    var attribute = type.Image.Reader.GetCustomAttribute(handle);
                     if (IsXunitAttribute(_context.GetAttributeType(type.Image, attribute), "Xunit.Sdk.TraitDiscovererAttribute"))
                         return true;
                 }
@@ -709,9 +705,8 @@ internal static class CoverageResourceResolver
             {
                 _cancellationToken.ThrowIfCancellationRequested();
                 var definition = type.Image.Reader.GetTypeDefinition(type.Handle);
-                foreach (var handle in definition.GetCustomAttributes())
+                foreach (var attribute in definition.GetCustomAttributes().Select(type.Image.Reader.GetCustomAttribute))
                 {
-                    var attribute = type.Image.Reader.GetCustomAttribute(handle);
                     if (!IsXunitAttribute(_context.GetAttributeType(type.Image, attribute), "Xunit.CollectionDefinitionAttribute"))
                     {
                         continue;
