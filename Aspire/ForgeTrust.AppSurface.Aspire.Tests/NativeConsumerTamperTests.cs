@@ -14,7 +14,10 @@ public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamp
 {
     private readonly CandidateFixture _candidateFixture;
 
-    public NativeConsumerTamperTests(CandidateFixture candidateFixture) => _candidateFixture = candidateFixture;
+    public NativeConsumerTamperTests(CandidateFixture candidateFixture)
+    {
+        _candidateFixture = candidateFixture;
+    }
 
     // Value: protects=Consumer identity, artifact inventory and final source checks reject real journey tampering;
     // fails_when=The corresponding installed-byte, required-artifact or final-integrity guard is removed;
