@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Cli;
@@ -38,7 +39,10 @@ internal sealed record TestEvidenceProducerOptions(string RepositoryRoot)
 
 /// <summary>What happened to one declared project, kept for console output. Never contains a test name.</summary>
 /// <param name="Path">The declared project path.</param>
-/// <param name="FilterSha256">Lower-case SHA-256 of the UTF-8 filter text, or <see langword="null"/> without a filter.</param>
+/// <param name="FilterSha256">
+/// Lower-case SHA-256 of the UTF-8 filter text passed to the test platform, or <see langword="null"/> without a filter.
+/// For a group entry the text is the group's filter, <c>TestGroup=&lt;id&gt;</c>.
+/// </param>
 /// <param name="MinimumTests">The effective minimum.</param>
 /// <param name="Counts">Counts; zero where a step never ran.</param>
 /// <param name="Reason">The single reason.</param>
@@ -55,7 +59,18 @@ internal sealed record TestProjectOutcome(
     string? SubReason,
     string Phase,
     IReadOnlyList<string> Command,
-    string? Detail);
+    string? Detail)
+{
+    /// <summary>Gets the declared test group ID, or <see langword="null"/> for an entry without a group.</summary>
+    public string? Group { get; init; }
+
+    /// <summary>
+    /// Gets the lower-case SHA-256 of the discovered test identities of a group entry, or <see langword="null"/>
+    /// for an entry without a group or when discovery did not finish.
+    /// </summary>
+    /// <remarks>See <see cref="TestEvidenceProducer.ComputeSelectionSha256"/> for the exact bytes.</remarks>
+    public string? SelectionSha256 { get; init; }
+}
 
 /// <summary>
 /// The preview built-in <c>test</c> producer: runs the declared test projects and closes
@@ -142,7 +157,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         var started = context.TimeProvider.GetTimestamp();
         var scratch = _options.ScratchRoot ?? Path.Join(Path.GetTempPath(), "appsurface-test-evidence-" + Guid.NewGuid().ToString("N"));
         var outcomes = new TestProjectOutcome?[declared.Count];
-        var discovered = new int[declared.Count];
+        var discovered = new (int Count, string? SelectionSha256)[declared.Count];
         LastProjects = [];
         LastTracePath = null;
         try
@@ -159,10 +174,15 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             {
                 for (var index = 0; index < declared.Count; index++)
                 {
-                    // A project whose listing finished before the deadline keeps its discovered count in the receipt.
+                    // A project whose listing finished before the deadline keeps its discovered count and selection
+                    // digest in the receipt.
                     var reason = index == inFlight ? TestRunReason.DeadlineExceeded : TestRunReason.NotRun;
-                    var counts = new TestRunCounts(discovered[index], 0, 0, 0, 0);
-                    outcomes[index] ??= Outcome(declared[index], reason, "deadline") with { Counts = counts };
+                    var counts = new TestRunCounts(discovered[index].Count, 0, 0, 0, 0);
+                    outcomes[index] ??= Outcome(declared[index], reason, "deadline") with
+                    {
+                        Counts = counts,
+                        SelectionSha256 = discovered[index].SelectionSha256,
+                    };
                 }
             }
 
@@ -198,7 +218,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
     private async Task RunProjectsAsync(
         IReadOnlyList<EvidenceTestProject> declared,
         TestProjectOutcome?[] outcomes,
-        int[] discovered,
+        (int Count, string? SelectionSha256)[] discovered,
         string scratch,
         Action<int> setInFlight,
         CancellationToken cancellationToken)
@@ -207,10 +227,10 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         var projects = new TestRunProject?[declared.Count];
         for (var index = 0; index < declared.Count; index++)
         {
-            var fullPath = Path.GetFullPath(Path.Join(root, declared[index].Path.Replace('/', Path.DirectorySeparatorChar)));
+            var fullPath = PathUtils.PathUnder(root, declared[index].Path.Replace('/', Path.DirectorySeparatorChar));
             if (File.Exists(fullPath) && IsInside(root, ResolveRealPath(fullPath)))
             {
-                projects[index] = new TestRunProject(declared[index].Path, fullPath, declared[index].Filter);
+                projects[index] = new TestRunProject(declared[index].Path, fullPath, EvidenceTestProducerContract.GetEffectiveFilter(declared[index]));
             }
             else
             {
@@ -252,7 +272,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         TestRunProject project,
         int index,
         int count,
-        int[] discovered,
+        (int Count, string? SelectionSha256)[] discovered,
         string scratch,
         CancellationToken cancellationToken)
     {
@@ -277,22 +297,65 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             return Outcome(declared, discoveryFailure, inventory.Step);
         }
 
-        var minimum = declared.MinimumTests ?? 1;
-        discovered[index] = inventory.Identities.Count;
+        // Every outcome after discovery carries the digest, a deadline outcome included; an outcome without one means
+        // discovery did not finish.
+        var selection = declared.Group is null ? null : ComputeSelectionSha256(inventory.Identities);
+        discovered[index] = (inventory.Identities.Count, selection);
+        var outcome = await RunDiscoveredAsync(declared, project, inventory, index, count, scratch, cancellationToken).ConfigureAwait(false);
+        return outcome with { SelectionSha256 = selection };
+    }
+
+    private async Task<TestProjectOutcome> RunDiscoveredAsync(
+        EvidenceTestProject declared,
+        TestRunProject project,
+        TestRunInventory inventory,
+        int index,
+        int count,
+        string scratch,
+        CancellationToken cancellationToken)
+    {
         if (inventory.Identities.Count == 0)
         {
             return Outcome(declared, TestRunReason.EmptyDiscovery, inventory.Step);
         }
 
         Report(index, count, $"running {inventory.Identities.Count} tests");
-        var results = await _source.RunAsync(project, Path.Join(scratch, $"results-{index}"), cancellationToken).ConfigureAwait(false);
+        var results = await _source.RunAsync(project, PathUtils.PathUnder(scratch, $"results-{index}"), cancellationToken).ConfigureAwait(false);
         if (results.Step.Failure is { } runFailure)
         {
-            return Outcome(declared, runFailure, results.Step) with { Counts = new TestRunCounts(inventory.Identities.Count, 0, 0, 0, 0) };
+            return Outcome(declared, runFailure, results.Step) with
+            {
+                Counts = new TestRunCounts(inventory.Identities.Count, 0, 0, 0, 0),
+            };
         }
 
-        var reconciliation = TestRunReconciler.Reconcile(inventory.Identities, results.Results, minimum);
-        return Outcome(declared, reconciliation.Reason, results.Step with { Phase = "reconcile" }) with { Counts = reconciliation.Counts };
+        var reconciliation = TestRunReconciler.Reconcile(inventory.Identities, results.Results, declared.MinimumTests ?? 1);
+        return Outcome(declared, reconciliation.Reason, results.Step with { Phase = "reconcile" }) with
+        {
+            Counts = reconciliation.Counts,
+        };
+    }
+
+    /// <summary>Computes the selection digest recorded for a group entry.</summary>
+    /// <remarks>
+    /// The identities are sorted by ordinal comparison with duplicates kept, each is written as UTF-8 followed by one
+    /// line feed, and the bytes are hashed with SHA-256. An empty list hashes the empty input. The digest lets two
+    /// receipts be compared for a change in group membership without the receipt holding a test name. It is not
+    /// checked by <c>verify</c>, which has no test names to recompute it from.
+    /// </remarks>
+    /// <param name="identities">Discovered identities with multiplicity.</param>
+    /// <returns>The lower-case hexadecimal digest.</returns>
+    internal static string ComputeSelectionSha256(IReadOnlyList<string> identities)
+    {
+        ArgumentNullException.ThrowIfNull(identities);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var identity in identities.Order(StringComparer.Ordinal))
+        {
+            hash.AppendData(Encoding.UTF8.GetBytes(identity));
+            hash.AppendData("\n"u8);
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 
     private static TestProjectOutcome Outcome(EvidenceTestProject declared, TestRunReason reason, TestRunStep step) =>
@@ -307,14 +370,19 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         string? detail = null) =>
         new(
             declared.Path,
-            declared.Filter is null ? null : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(declared.Filter))).ToLowerInvariant(),
+            EvidenceTestProducerContract.GetEffectiveFilter(declared) is { } filter
+                ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(filter))).ToLowerInvariant()
+                : null,
             declared.MinimumTests ?? 1,
             TestRunCounts.Zero,
             reason,
             subReason,
             phase,
             command ?? [],
-            detail);
+            detail)
+        {
+            Group = declared.Group,
+        };
 
     private static async Task<IReadOnlyList<EvidenceArtifactResult>?> WriteReceiptAsync(EvidenceProducerContext context, IReadOnlyList<TestProjectOutcome> projects)
     {
@@ -332,7 +400,15 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         return [artifact];
     }
 
-    /// <summary>Serializes receipt schema version 1. It holds counts, reasons and a filter hash; never a test name or filter text.</summary>
+    /// <summary>
+    /// Serializes receipt schema version 1. It holds counts, reasons, a filter hash and, for a group entry, the group
+    /// ID and a selection hash; never a test name or filter text.
+    /// </summary>
+    /// <remarks>
+    /// <c>group</c> and <c>selectionSha256</c> are written only for a group entry, after <c>filterSha256</c>, so a
+    /// receipt without a group keeps its earlier bytes. They add to schema version 1 without changing the meaning of
+    /// an existing field. <c>selectionSha256</c> is null when discovery did not finish.
+    /// </remarks>
     /// <param name="projects">Per-project outcomes in declaration order.</param>
     /// <returns>UTF-8 JSON bytes.</returns>
     internal static byte[] SerializeReceipt(IReadOnlyList<TestProjectOutcome> projects)
@@ -354,6 +430,19 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
                 else
                 {
                     writer.WriteString("filterSha256", project.FilterSha256);
+                }
+
+                if (project.Group is not null)
+                {
+                    writer.WriteString("group", project.Group);
+                    if (project.SelectionSha256 is null)
+                    {
+                        writer.WriteNull("selectionSha256");
+                    }
+                    else
+                    {
+                        writer.WriteString("selectionSha256", project.SelectionSha256);
+                    }
                 }
 
                 writer.WriteNumber("minimumTests", project.MinimumTests);

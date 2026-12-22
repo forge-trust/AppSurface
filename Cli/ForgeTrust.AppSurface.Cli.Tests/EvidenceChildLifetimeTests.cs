@@ -7,6 +7,7 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection(EvidenceReuseSyntheticLocalContextCollection.Name)]
+[Trait("TestHost", "evidence-reuse")]
 public sealed class EvidenceChildLifetimeTests
 {
     private static readonly IReadOnlyDictionary<string, string> EmptyEnvironment = new Dictionary<string, string>();

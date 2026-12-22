@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Coverage;
@@ -542,7 +543,7 @@ internal static class EvidenceProducerIdentityBuilder
             {
                 try
                 {
-                    _ = File.GetAttributes(Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)));
+                    _ = File.GetAttributes(PathUtils.PathUnder(root, path));
                     return true;
                 }
                 catch (FileNotFoundException) { return false; }

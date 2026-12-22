@@ -9,6 +9,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Exercises the public v3 workflow against pinned Git objects for screenshot baseline replacements.</summary>
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     CoverageFanInVisualBaselineGitFixtureTests.SharedGitRepository template)
     : IClassFixture<CoverageFanInVisualBaselineGitFixtureTests.SharedGitRepository>

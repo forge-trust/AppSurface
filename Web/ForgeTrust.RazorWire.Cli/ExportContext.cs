@@ -102,6 +102,33 @@ public class ExportContext
     /// </remarks>
     public string? PublicOrigin { get; }
 
+    /// <summary>Enables AppSurface image metadata handling. The caller owns the renderer lifetime.</summary>
+    internal IExportCardRenderer? CardRenderer { get; init; }
+
+    /// <summary>Removes marked cards while preserving ordinary static image validation.</summary>
+    internal bool SkipSocialCards { get; init; }
+
+    /// <summary>AppSurface validates static previews even when generated cards are skipped.</summary>
+    internal bool ProcessesSocialImages => CardRenderer is not null || SkipSocialCards;
+
+    /// <summary>Unique captures by normalized publish path, populated before scheduling asset fetches.</summary>
+    internal Dictionary<string, ExportCardJob> CardJobs { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>First page referencing each local social image, used to diagnose invalid responses during and after the crawl.</summary>
+    internal Dictionary<string, string> MetaImageOwners { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Final response URIs for pages whose preview paths need the complete declaration inventory.
+    /// Resolve these after the crawl, including in hybrid exports.
+    /// </summary>
+    internal Dictionary<string, Uri> DeferredImagePages { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>App-relative paths of cards removed by the skip option, across all pages.</summary>
+    internal HashSet<string> SkippedCardImages { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>Physical output paths reserved by routes during an AppSurface social export.</summary>
+    internal Dictionary<string, (string Route, bool IsImage)> PublishPathOwners { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// Gets the set of URLs that have already been visited during the crawl.
     /// </summary>

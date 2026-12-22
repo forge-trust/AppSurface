@@ -20,6 +20,9 @@ internal enum ExportReferenceKind
     /// <summary>An image <c>src</c> attribute.</summary>
     ImgSrc,
 
+    /// <summary>A local Open Graph or Twitter image in the document head.</summary>
+    MetaImage,
+
     /// <summary>One URL candidate inside a <c>srcset</c> attribute.</summary>
     ImgSrcSet,
 

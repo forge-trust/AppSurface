@@ -105,12 +105,6 @@ writer cannot hide a reader cleanup failure. The tests retain the expected SQLST
 assertions, and immediate fence-release checks. A held real backend must still fail observation; the barrier neither retries
 the preflight, makes a rejected caller succeed, nor renews its deadline.
 
-The [second-pair drift tests](../ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.SecondPairDrift.cs)
-prepare the canonical role recipe once for database-local mutations. Each case creates a separate database
-from the prepared catalog, verifies its initial signature, runs the three callers and drops the database
-without forcing connections closed. Role flags, membership and renames affect the entire PostgreSQL cluster.
-Keep those cases on dedicated servers. New diagnostic categories use a dedicated server by default.
-
 The manifest authorizes the expected set; database policies and ACLs are evidence only. Checks require every expected
 role to resolve exactly once and be a restricted LOGIN leaf with no forbidden attributes, membership edges, or
 database/package-object ownership; exact raw runtime targets on all managed policies; exactly the heartbeat runtime
@@ -862,7 +856,9 @@ Options:
 - `--exclude-test-project`: Repeatable normalized segment glob that excludes matching solution-discovered test projects from coverage execution. It cannot be combined with `--test-project`, and every pattern must match at least one discovered test project.
 - `--output`: Coverage output directory. Defaults to `TestResults/coverage-merged`.
 - `--configuration`: Build/test configuration. Defaults to `Debug`.
-- `--parallelism`: Positive integer for non-exclusive test project concurrency. Defaults to `1`.
+- `--parallelism`: Positive integer for how many non-exclusive test processes run at once. A project that runs in one host is one process; each [test host](#coverage-run-test-hosts) of a project is one process. Defaults to `2`. Exclusive projects and a run of exactly one project are not bound by it.
+- `--no-test-hosts`: Runs every project in one test host, even when it declares `TestHosts`. See [test hosts](#coverage-run-test-hosts).
+- `--test-host-parallelism`: Most test hosts of one project that run at once. `0` (the default) uses half the logical processors, and never more than the project has hosts. On a machine with 3 or fewer logical processors that is 1, so projects run in one host and the run log says so; set the option explicitly on small CI runners that should still split. A non-exclusive project in a run of several projects is also bound by `--parallelism`.
 - `--schedule`: Project scheduling mode. Use `input-order` for stable input order or `longest-first` to start longer non-exclusive projects first. Defaults to `input-order`.
 - `--schedule-timings`: Explicit `timings.json` file for `--schedule longest-first`. When omitted, longest-first reads the previous `timings.json` from the current output directory before cleanup.
 - `--priority-test-project`: Repeatable non-exclusive project path or file name to schedule before duration-sorted projects when `--schedule longest-first` is used.
@@ -950,7 +946,9 @@ Artifacts are local and private by default:
 - `projects/<project-name-hash>/coverage-project.json`: Schema-versioned project identity manifest consumed by PackageIndex proof; it contains the normalized solution-relative project path and CLI-owned slug.
 - `projects/<project-name-hash>/collector-results/<run-id>/`: Unique raw collector attachment tree retained for diagnosis.
 - Invocation-owned VSTest sequence files (`Sequence.xml`, `Sequence_<id>.xml`, or `<id>_Sequence.xml`): Preserved under the current invocation's results directory when available; inspect locally alongside the safe last-started-test summary.
-- `projects/<project-name-hash>/dotnet-test.log`: Full `dotnet test` output for that project. The console shows a [bounded replay](#project-log-replay).
+- `projects/<project-name-hash>/dotnet-test.log`: Full `dotnet test` output for that project. The console shows a [bounded replay](#project-log-replay). For a project that ran in [test hosts](#coverage-run-test-hosts), it holds every host's log in host order, each under a `--- test host <name> (exit <code>, <seconds>s, <count> tests listed) ---` line.
+- `projects/<project-name-hash>/hosts/_all/list-tests.log` and `projects/<project-name-hash>/hosts/<host>/list-tests.log`: The unfiltered and per-host test listings used for the partition check, when the project ran in test hosts.
+- `projects/<project-name-hash>/hosts/<host>/`: One host's `dotnet-test.log`, its raw `collector-results/<run-id>/` tree (Coverlet JSON, and Cobertura when the run keeps it), its own `coverage.cobertura.xml` until the project report is published, and `junit.xml` when managed test results are on. After a clean run with `--artifact-retention managed` (the defaults) publishes the project report, the hosts' Cobertura files are removed, so the project directory holds exactly one `coverage.cobertura.xml`, as a project without hosts does. `--no-clean` or `--artifact-retention full` keeps them. The project's `collector-results/<run-id>/test-hosts/coverage.cobertura.xml` is the combined report before normalization.
 - `projects/<project-name-hash>/coverage-normalization.log`: Secondary collector-artifact cleanup diagnostics that are intentionally not replayed to the console.
 - `coverage-watchdog.json`: Latest classified watchdog warning or termination, when one occurs.
 - `.appsurface-coverage-output`: Ownership marker containing `AppSurface coverage output directory`; it allows future runs to clean only known AppSurface-owned artifacts.
@@ -1003,6 +1001,61 @@ Use this GitHub Actions shape for a private pull request workflow that already h
 ```
 
 GitHub's default `pull_request` checkout is the synthetic merge commit. `fetch-depth: 2` brings in the merge commit and its base parent, so `--diff-base HEAD^1` reports the pull request changes as tested by the job without fetching the full repository. If `fetch-depth: 2` is omitted, `actions/checkout` fetches only `HEAD`, `HEAD^1` is unavailable, and the gate fails closed with `ASCOV010`. If a workflow checks out the pull request head instead, use a head-vs-base source for that same tree; do not reuse merge-ref coverage artifacts with a head diff.
+
+#### Coverage run test hosts
+
+A test project can run its tests in several test host processes at once. This helps a project whose slow test collections must stay serial inside one process (they change environment variables, the working directory or the console) and so queue behind each other. The [test sharding guide](../../guides/test-sharding.md) explains how to choose hosts and how the same declaration works for plain `dotnet test`.
+
+A project opts in with one MSBuild property and a trait on its tests:
+
+```xml
+<PropertyGroup>
+  <TestHosts>coverage-workflow;coverage-native</TestHosts>
+</PropertyGroup>
+```
+
+```csharp
+[Trait("TestHost", "coverage-workflow")]
+public sealed class CoverageWorkflowTests { }
+```
+
+`coverage run` then starts one `dotnet test` per named host, with `--filter TestHost=<name>`, and one `default` host with `--filter "TestHost!=<a>&TestHost!=<b>"` for every other test. Together the hosts run exactly the tests of a one-host run.
+
+What `coverage run` does for a project with hosts:
+
+1. **Checks the partition.** It lists the project's tests once without a filter and once per host, against the uninstrumented build output. Every listed test must be listed by exactly one host. Otherwise the project fails with `ASCOV144` before any test runs.
+2. **Gives each host its own copy of the build output.** Coverlet rewrites assemblies in place, so two collecting hosts must never share a directory. The copy renames the first directory of the output path under the project (`bin.host-<name>-<id>/Debug/net10.0/`), so it keeps its depth and its configuration and framework directory names. Tests that walk up from their base directory, or read those names to find a sibling project's output, behave as before. Add `*.host-*/` to `.gitignore`, and add `<DefaultItemExcludes>$(DefaultItemExcludes);*.host-*/**</DefaultItemExcludes>` to the project (or a `Directory.Build.props`) so a copy a killed run left behind is never picked up by the SDK's default `Compile`, `None` or `Content` globs. It is deleted when the host ends. On file systems with copy-on-write clones (APFS, Btrfs, XFS with reflink) a copy uses almost no extra disk; elsewhere it costs the size of the output per running host.
+3. **Runs the hosts side by side.** Each host collects Coverlet JSON and Cobertura. How many run at once depends on the project:
+   - A **non-exclusive** project draws from the `--parallelism` budget. That option bounds test processes, and a host counts as one, the same as a project that runs in one host. With `--parallelism 4`, a project with six hosts and two one-host projects never have more than four test processes between them. This is what lets a project with serialized test collections use the parallel slots without being marked exclusive.
+   - An **exclusive** project, or the **only project** of a run (for example `--test-project X`), runs with nothing else, so only `--test-host-parallelism` bounds its hosts.
+4. **Combines the hosts' coverage into one project report.** Line hits are summed. Branch coverage is combined per branch arm from the JSON reports, because Cobertura records only a covered count per line and cannot say which arms two hosts took. Rates are recomputed with Coverlet's rounding. The result is the report a one-host run would write, apart from hit counts that differ from run to run anyway. If two hosts report different methods, lines or arms the project fails with `ASCOV145`; nothing is guessed.
+5. **Publishes the same per-project files as before**: one `coverage.cobertura.xml`, one `coverage-project.json`, one `dotnet-test.log`, one JUnit file and one row in `timings.json`. The row gains a `hosts` array with each host's `host`, `seconds`, `exitCode`, `log` and `listedTests`; it is `null` for a project that ran in one host. The project's exit code is the first failing host's.
+
+Hosts are used only when all of the following hold. Otherwise the project runs in one host exactly as it always has, and the run log says why (`Test hosts: <project> runs in one host (<reason>).`):
+
+- **At least two of its hosts may run at once.** A non-exclusive project is bound by `--parallelism` and `--test-host-parallelism`; an [exclusive](#exclusive-project-policy-file) project, and the only project of a run, by `--test-host-parallelism` alone. With a limit of one, hosts would only run one after another, so the project stays in one host.
+- **The collector driver is selected.** The `msbuild` driver stays single-host.
+- **Tests run with `--no-build`**: a solution run, `--build`, or `--no-build`. A host needs finished output to copy.
+- **No test argument selects or lists tests** (`--filter`, `--list-tests`, a `TestCaseFilter` setting) or moves the output (`OutDir`, `--output`, `-o`). A caller's filter is honored as given and is not combined with host filters. The partition check lists the default build output, so a run whose tests read another output would check the wrong build.
+- **No logger writes one fixed file.** A `--logger` value, or a `--test-argument` logger, with `LogFilePath=` would be written by every host, and the file would end up holding one host's results. Loggers that write per run, such as `trx;LogFileName=`, go to each host's own results directory and keep hosts on.
+- **`--no-test-hosts` is not passed.** Under `--no-test-hosts` the `TestHosts` list is not checked either, so an invalid list does not stop the run.
+
+A project that sets `TargetFrameworks` always runs in one host under `coverage run`, and the run log has no line for it, because `coverage run` reads one build output per project. Plain `dotnet test` still splits each framework's run into its hosts; see [test sharding](../../guides/test-sharding.md#when-sharding-steps-aside).
+
+The host names are checked before the run: each is 1 to 64 letters, digits, `.`, `_` or `-`, starts with a letter or digit, is not `default` in any case, and is listed once. An invalid list fails with `ASCOV143`. The partition check runs its listings with `DOTNET_CLI_UI_LANGUAGE=en`, because it reads the English header that `dotnet test --list-tests` prints, so a machine set to another language still uses hosts.
+
+Pitfalls:
+
+- **A test with two listed `TestHost` traits fails the partition check.** It would run twice.
+- **An unlisted or mistyped trait value is not an error.** The test runs in `default`. Only names in `TestHosts` get a host.
+- **A host with no tests is an error**, not an empty success. It usually means a renamed host.
+- **Each host's JUnit file is removed before the host starts**, even under `--no-clean`. The files under `hosts/<name>/` are inputs to the project's JUnit file, so a host that exits without writing one contributes nothing rather than an earlier run's results.
+- **The project's JUnit file is removed when the hosts' files cannot be combined**, for example when one is not JUnit XML. The run prints `Test hosts: Junit results for <project> could not be combined` and publishes no JUnit file for that project, so `--no-clean` cannot leave an earlier run's file in its place.
+- **Automatic hang diagnostics read one results directory.** When a host fails, the last-started-test summary comes from the first failing host whose tests started. A host that stopped with `ASCOV146` before its tests started is skipped, unless every failing host did.
+- **A crash can leave a `bin.host-<name>-<id>` directory in the project directory.** It is safe to delete when no coverage run is active.
+- **A project's `seconds` in `timings.json` includes time its hosts waited for a slot.** In a parallel run that is longer than the same project would take alone, and `--schedule longest-first` reads that value on the next run.
+- **A test that depends on the literal directory name `bin` in its own base path sees `bin.host-<name>-<id>` instead.** Read the name from the path, or keep that test out of hosted projects.
+- **More hosts is not always faster.** Each host is a full test process with its own children. Measure before raising `--test-host-parallelism` above the default.
 
 #### Project log replay
 
@@ -1181,6 +1234,11 @@ Every `ASCOV###` diagnostic includes the problem, likely cause, exact fix, docs 
 | `ASCOV121` | Fail-mode watchdog termination claimed the run. | Inspect the reported watchdog artifact path and project logs; if the path is unavailable, use the ASCOV122 detail, then fix the stall or tune the timeout and rerun. |
 | `ASCOV122` | A bounded watchdog artifact write or promotion failed. | Use a writable dedicated output directory; the process cancellation outcome remains authoritative. |
 | `ASCOV123` | A failed collector-artifact normalization also left its staged temporary file behind. | Inspect the project's `coverageCleanupLog` in `timings.json`, then remove the `.coverage.*.tmp` file after confirming no coverage run is active. |
+| `ASCOV143` | A project's `TestHosts` property names an invalid host, lists `default`, or lists a host twice. No artifact is created. | List each host once, separated by semicolons, using letters, digits, `.`, `_` and `-`, starting with a letter or digit (at most 64 characters). See [test hosts](#coverage-run-test-hosts). |
+| `ASCOV144` | The [test hosts](#coverage-run-test-hosts) of a project do not partition it: a listing failed, a host lists no test, a test is listed by two hosts, or no host lists it. No test of that project ran. | Read the listings under `projects/<project-name-hash>/hosts/`. Remove the second `TestHost` trait from the named test, fix or remove the empty host, or pass `--no-test-hosts`. |
+| `ASCOV145` | The coverage reports of a project's test hosts could not be combined, because two hosts report different methods, lines or branch arms, or a report is unreadable. The project publishes no report. | Rebuild so every host copies the same output, inspect `projects/<project-name-hash>/hosts/<host>/collector-results/`, or pass `--no-test-hosts`. |
+| `ASCOV146` | A [test host](#coverage-run-test-hosts) could not prepare its files: it could not copy the project's build output, or could not remove an earlier `--no-clean` run's test results from `hosts/<host>/`. The usual causes are a full disk, a locked file or a read-only directory. That host's tests did not run, so the project fails like one whose tests fail (`ASCOV120`); other projects still run. | Free disk space, close the program holding the file or make the directory writable, then rerun; or pass `--no-test-hosts`. |
+| `ASCOV147` | Warning. After a [hosted project](#coverage-run-test-hosts) published its report, a host's own `coverage.cobertura.xml` could not be removed. The project still succeeds, but its directory holds more than one Cobertura report, which the evidence validator refuses. | Remove the named file, or rerun once the program holding it has closed it. |
 
 ### `appsurface coverage gate`
 
@@ -1413,6 +1471,109 @@ appsurface export --mode hybrid \
 The command shares the RazorWire export engine and accepts the same source choices as `razorwire export`: exactly one of `--url`, `--project`, or `--dll`, plus `--framework`, `--app-args`, and `--no-build` for launched apps. `--public-origin` rewrites same-origin canonical metadata to the public static host; it does not change crawl routing or app links. `--mode hybrid` by itself preserves application-style URLs and can support same-origin backend passthrough for RazorWire endpoints, including lazy anti-forgery token refresh. Hybrid still fails missing browser-delivered static assets with RazorWire `RWEXPORT003` diagnostics; fix missing CSS, image, script, stylesheet, module preload, icon, font, and asset-shaped preload/prefetch references instead of using hybrid as an asset-ignore mode. Exporter-managed artifact fetches handle redirects inside the shared engine before response content is read or written: same-origin redirects are allowed only when they stay inside the configured export origin and app path, while invalid redirects, redirect loops, and cross-origin or cross-path artifact redirects fail with RazorWire `RWEXPORT008`. Adding `--live-origin` enables split-origin rewriting for RazorWire-managed live surfaces. `--hybrid-credentials auto` is the default and includes credentials for managed live calls when a live origin is configured; `omit` is an advanced escape hatch for anonymous split-origin live endpoints. See the RazorWire [Hybrid Hosting With Cloud Run](../../Web/ForgeTrust.RazorWire/Docs/hybrid-hosting.md) guide for the local split-origin proof, Cloud Run live-origin recipe, CORS setup, and first-interaction cold-start tradeoff.
 
 Static website deployment extras follow the same export boundary as `razorwire export`: seeds are app routes, exporter-owned provider artifacts such as `_redirects` are generated by the exporter, and opaque files such as `CNAME` belong in the deployment publish root through `--publish-root-extras ./deploy/export-extras.yml`. The manifest is explicit single-file copy only and fails with RazorWire `RWEXPORT007` when an extra is malformed, symlinked, reserved, collides with generated output, or targets an existing file. See the RazorWire CLI [Static website deployment extras](../../Web/ForgeTrust.RazorWire.Cli/README.md#static-website-deployment-extras) guidance for the provider table, GitHub Pages `CNAME` flow, and migration examples.
+
+#### Social card images
+
+In CDN and hybrid exports, set `--public-origin` to the origin readers visit. For example, run this
+against a [site with a social card](../../Web/ForgeTrust.AppSurface.Web/README.md#social-card-tag-helper).
+
+```bash
+appsurface export --url http://localhost:5100 --public-origin https://example.org --output dist
+```
+
+The exporter discovers `og:image`, its alias `og:image:url`, `og:image:secure_url` and `twitter:image` in page heads, including
+`404.html`. It crawls and validates local images even when they appear only in metadata. Absolute URLs
+under the source app or public origin also resolve locally, including URLs starting with `//` that
+name either host. External images stay external. Without
+`--public-origin`, local image URLs stay relative and `RWEXPORT-CARD-002` warns that previews may omit them.
+Relative image URLs resolve against the final page URL after redirects. Use public image URLs without
+credentials. Missing-image diagnostics omit the query string and fragment.
+
+Serve each local preview with its correct image type. If the path has an extension, it must match
+the format. For example, use `.png` for a PNG so a static host cannot mistake it for an HTML document.
+The exporter decodes the URL path once when choosing the filename. It reserves each image destination
+to avoid overwriting another asset. Keep image responses within 32 MiB, even for ordinary links
+and seeds that the crawler may visit before discovering a preview. The exporter checks
+PNG raster data and verifies the container structure and presence of image data in JPEG, GIF, WebP,
+AVIF, BMP and ICO files. Bitmap entries in ICO files need a complete AND mask, including row padding.
+PNG entries do not need a separate mask. These checks cannot detect every decoding error. Other binary formats fail validation.
+The raster size limits are 33,554,432 pixels and 65,535 pixels per side. Static PNGs also have a
+65 MiB limit on decoded scanlines. Use a still PNG without animation or compressed text chunks.
+Embedded PNG color profiles must fit within 4 MiB both before and after decompression.
+GIF and WebP frame sizes count toward the cumulative pixel limit. Use a single opaque AV1
+still for AVIF. The exporter verifies the primary item's dimensions, configuration and data
+extent. Sequences, grids, auxiliary images such as alpha planes, and unsupported container
+features fail validation. Convert those images to a still PNG before export.
+
+Use a simple, self-contained SVG for a vector preview. The exporter publishes the original file,
+so it only accepts static shapes, paths, text, groups, gradients and clipping with supported attributes
+and at most 64 levels of nesting.
+Scripts, event handlers, foreign content, external references, stylesheets, inline styles, processing
+instructions and DTDs fail validation. Export complex art as PNG instead.
+
+As with [other static assets](../../Web/ForgeTrust.RazorWire.Cli/README.md),
+the exporter preserves cache-busting queries in metadata and fetches one file per path. Give different
+image variants distinct paths.
+For a mounted app, a static URL such as `/shop/preview.png` under the crawl base
+`https://example.org/shop/` exports to `/preview.png`. The tag helper always takes app-relative paths.
+If a card declares the exact path `/shop/preview.png`, that declaration takes precedence for
+root-relative metadata on every page, regardless of crawl order.
+
+For a generated image, add the [Web tag helper](../../Web/ForgeTrust.AppSurface.Web/README.md#social-card-tag-helper).
+The CLI captures each distinct PNG path once. Every declaration for that path must agree on the source
+and dimensions. Leave the source page out of links and seeds to keep it out of the export. Remove any
+previously committed PNG and its seed before migrating. A missing seed can be replaced by a generated card,
+but an existing artifact at that path fails the export. The crawler checks metadata-only references
+after it has read all declarations. A seed or ordinary link to the same image still probes the route
+for an existing file, regardless of which page it visits first. Use a fresh output directory and publish only on
+exit code zero. A failed export can leave partial output.
+
+The renderer looks for an installed Chrome, Chromium or Edge. Use `--browser-path` to select an executable
+or set `APPSURFACE_BROWSER`. Point to the browser itself. A launcher that detaches the browser and
+exits prevents the CLI from managing its lifetime. Without an override, the CLI searches platform install locations and then
+`PATH`. Missing browsers fail with `RWEXPORT-CARD-001`. For a sandboxed browser such as Snap Chromium,
+point `TMPDIR` at a writable directory shared between the CLI and the browser. For an export without generated cards,
+`--skip-social-cards` removes matching image metadata across pages, leaves hand-written Twitter card settings intact and
+continues validating unrelated static images. It never opens a browser or the card cache. The legacy
+[`razorwire export`](../../Web/ForgeTrust.RazorWire.Cli/README.md) rejects card declarations.
+
+**Captures require a trusted host or a job with an isolated loopback network.** The CLI launches a
+temporary browser profile and controls the browser through a DevTools WebSocket on a loopback port.
+Other processes sharing that loopback network can control the browser while it runs.
+
+Design for static capture. The CLI blocks page scripts and CSS animation, waits for images, fonts and
+layout, then captures at device scale 1. It selects light colors, reduced motion, normal contrast and
+no forced colors. Use still images and fixed data. Serve assets and redirects within the crawl origin
+and match the app path's letter case. Ship your own web fonts so the design works on Linux runners.
+The renderer enforces the source page's Content Security Policy alongside its own restrictions.
+Avoid client-side navigation and declarative shadow trees. The capture must stay on the audited
+document and the exporter must be able to inspect every embedded image.
+Serve linked and imported stylesheets from the app as `text/css`. Data URL stylesheets are blocked.
+A fallback HTML response fails capture even
+if it returns HTTP 200. Chrome decodes CSS background images. The exporter checks embedded image data, including
+SVG text. Serve nested images separately. Nested data URLs, escaped URLs in SVG styles, internal DTDs
+and XML processing instructions can prevent the audit and fail the export. The renderer checks up to
+65,536 elements, 256 distinct embedded URLs and 48 MiB of serialized embedded URLs per card.
+Each text resource, including SVG, must fit within the 8 MiB text audit limit. Embedded base64
+images may omit padding. Captured raster assets use the same format checks as local previews.
+The CLI limits each capture to 16,777,216 pixels and 16,384 pixels per side to bound memory use.
+`RWEXPORT-CARD-003` identifies invalid declarations, output collisions and capture failures, including a
+missing resource, a response over 32 MiB, a capture exceeding 60 seconds or an invalid PNG.
+Check the source route and the resource named by the diagnostic.
+
+The CLI keeps verified snapshots in `artifacts/social-cards` under the working directory. Reuse depends
+on the crawl origin (including port), app path, source, viewport, browser and renderer version,
+HTML and all fetched dependencies, including imported stylesheets, background images and web fonts.
+The CLI rechecks these against the current app. A changed source policy invalidates the snapshot.
+A response with `Cache-Control: no-store`, including a redirect or dependency, prevents reuse and
+storage of the capture. Snapshots over 96 MiB are ignored.
+Use a stable `--url` for repeat builds. A new port on a project or DLL launch requires a fresh capture.
+System font fallback, a document too deep to inspect fully, embedded data URLs,
+SVG images containing text or nested images, and other unverifiable inputs
+also force a fresh capture. Keep timestamps and per-request nonces out of the card if you want
+repeatable cache hits. The cache is disposable and belongs outside the publish directory.
+Only reuse caches from trusted builds. The snapshots include dependency URLs and query strings,
+so use public routes without credentials or signed secrets.
 
 ### `appsurface docs`
 

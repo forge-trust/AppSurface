@@ -17,7 +17,6 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
     private const string DispatcherB = "preflight_dispatcher_b";
     private const string RuntimeB = "preflight_runtime_b";
     private const string RolePassword = "durable-preflight-test-password";
-    private const string Image = "postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877";
     private readonly ITestOutputHelper _output;
 
     public DurableSchemaPreflightIntegrationTests(ITestOutputHelper output)
@@ -400,7 +399,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
 
     /// <summary>Checks cancellation and server exit before releasing the test's preceding writer.</summary>
     /// <remarks>
-    /// Keeps the 400 ms work cancellation and observes server exit in the existing ten-second window,
+    /// Starts the 400 ms work cancellation once the reader is waiting, and observes server exit in the existing ten-second window,
     /// within the same 30-second deadline started before the call. The writer is never released to make exit pass.
     /// </remarks>
     /// <param name="fixture">Owns the real database and independent session observer.</param>
@@ -419,9 +418,13 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
 
         const string readerName = "issue845-cancelled-reader";
         using var completionDeadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        using var cancellation = new CancellationTokenSource();
         var read = fixture.RunAsync(RuntimeA, applicationName: readerName, cancellationToken: cancellation.Token);
         await fixture.WaitForWaitEventAsync(readerName, "advisory");
+
+        // Cancel once the server shows the reader waiting on the fence. A timer started before the call could fire
+        // before the wait exists on a busy machine, and then there is no session to observe.
+        cancellation.CancelAfter(TimeSpan.FromMilliseconds(400));
         var error = await Record.ExceptionAsync(async () => await read);
         Assert.NotNull(error);
         if (error is DurablePreflightException preflightError)
@@ -660,7 +663,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
     }
 
     [Theory]
-    [InlineData("ALTER DATABASE appsurface_durable OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
+    [InlineData("ALTER DATABASE {database} OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
     [InlineData("ALTER SCHEMA appsurface_durable OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
     [InlineData("CREATE SEQUENCE appsurface_durable.issue845_first_runtime_owned_sequence; ALTER SEQUENCE appsurface_durable.issue845_first_runtime_owned_sequence OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
     [InlineData("CREATE FUNCTION appsurface_durable.issue845_first_runtime_owned_function() RETURNS integer LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION appsurface_durable.issue845_first_runtime_owned_function() OWNER TO preflight_runtime_a", "runtime_ownership", "runtime_ownership[pair=1,role=\"preflight_runtime_a\"]")]
@@ -1158,6 +1161,35 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
         await fixture.MutateAsync(mutation);
         return await RunMutationForCallersAsync(
             fixture, mutation, expectedCategory, RuntimeA, [RuntimeA, RuntimeB, Owner]);
+    }
+
+    [Fact]
+    public async Task Fixtures_reuse_one_server_and_leave_no_roles_or_database_behind()
+    {
+        string firstServer;
+        string firstDatabase;
+        await using (var first = await Fixture.CreateAsync(pairCount: 1))
+        {
+            var connection = new NpgsqlConnectionStringBuilder(first.OwnerConnection);
+            firstServer = $"{connection.Host}:{connection.Port}";
+            firstDatabase = connection.Database!;
+            await first.MutateAsync(
+                "ALTER ROLE preflight_runtime_a RENAME TO preflight_runtime_a_renamed; " +
+                "CREATE ROLE preflight_left_behind NOLOGIN; " +
+                "ALTER DATABASE {database} OWNER TO preflight_left_behind");
+        }
+
+        await using var second = await Fixture.CreateAsync(pairCount: 1);
+        var secondConnection = new NpgsqlConnectionStringBuilder(second.OwnerConnection);
+
+        // A discarded server is replaced by a new container on a new port, so the same address proves reuse.
+        Assert.Equal(firstServer, $"{secondConnection.Host}:{secondConnection.Port}");
+        Assert.NotEqual(firstDatabase, secondConnection.Database);
+        Assert.Equal(0L, await second.CountAsync(
+            "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname IN ('preflight_runtime_a_renamed', 'preflight_left_behind')"));
+        Assert.Equal(0L, await second.CountAsync(
+            "SELECT count(*) FROM pg_catalog.pg_database WHERE datname = @name", firstDatabase));
+        Assert.Empty((await second.RunAsync(RuntimeA)).FailedChecks);
     }
 
     internal static string CategoryOf(string failure) => failure.Split('[', 2)[0];

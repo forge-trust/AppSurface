@@ -13,6 +13,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Verifies strict CLI request admission, facade dispatch, output channels, and safe result delivery.</summary>
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageFanInCommandTests
 {
     private static readonly JsonSerializerOptions WireOptions = CreateWireOptions();

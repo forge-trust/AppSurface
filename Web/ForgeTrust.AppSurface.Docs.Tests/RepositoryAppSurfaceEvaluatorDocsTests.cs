@@ -18,16 +18,21 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
         "guides/from-program-cs-to-module.md"
     ];
 
-    private static readonly string[] AuthoredPages =
+    private sealed record PageExpectation(string Path, string FeaturedIntent, string[] Aliases, string[] Keywords);
+
+    private static readonly PageExpectation[] AuthoredPages =
     [
-        "start-here/appsurface-evaluator.md",
-        "start-here/should-i-use-appsurface.md",
-        "start-here/first-success-path.md",
-        "start-here/auth-adoption-ladder.md",
-        "start-here/evidencehost.md",
-        "guides/from-program-cs-to-module.md",
-        "troubleshooting/startup-and-modules.md",
-        "concepts/glossary.md"
+        new("start-here/appsurface-evaluator.md", "evaluate-appsurface", ["startup standardization"], []),
+        new("start-here/should-i-use-appsurface.md", "evaluate-appsurface", ["plain ASP.NET Core"], []),
+        new("concepts/architecture.md", "evaluate-appsurface", ["C4 diagrams"], ["LikeC4", "module dependencies"]),
+        new("start-here/first-success-path.md", "prove-first-service",
+            ["package-first", "NuGet"], ["dotnet package add", "ForgeTrust.AppSurface.Web"]),
+        new("guides/from-program-cs-to-module.md", "prove-first-service",
+            ["Program.cs", "status pages"], ["WebOptions.Errors"]),
+        new("troubleshooting/startup-and-modules.md", "recover-and-read", ["module did not run"], []),
+        new("concepts/glossary.md", "recover-and-read", ["root module"], ["IAppSurfaceModule"]),
+        new("start-here/auth-adoption-ladder.md", "choose-package", ["Auth.Testing"], ["host-owned auth", "ProblemDetails"]),
+        new("start-here/evidencehost.md", "choose-package", ["EvidenceHost"], ["CI evidence"])
     ];
 
     [Fact]
@@ -35,10 +40,15 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
     {
         var docs = await RepositoryMarkdownHarvest.GetDocumentsAsync();
         var rootLanding = SingleDoc(docs, "README.md");
+        var groups = rootLanding.Metadata?.FeaturedPageGroups ?? [];
+        AssertIntentOrder(groups, "evaluate-appsurface", "prove-first-service", "recover-and-read");
+        Assert.Contains(groups, group => string.Equals(group.Intent, "evaluate-release", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(groups, group => string.Equals(group.Intent, "build-docs", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(groups, group => string.Equals(group.Intent, "see-it-working", StringComparison.OrdinalIgnoreCase));
 
-        foreach (var path in AuthoredPages)
+        Assert.All(AuthoredPages, page =>
         {
-            var doc = SingleDoc(docs, path);
+            var doc = SingleDoc(docs, page.Path);
 
             Assert.NotNull(doc.Metadata);
             Assert.False(string.IsNullOrWhiteSpace(doc.Metadata.Title));
@@ -48,25 +58,11 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
             Assert.NotEmpty(doc.Metadata.Aliases ?? []);
             Assert.NotEmpty(doc.Metadata.Keywords ?? []);
             Assert.NotNull(doc.Metadata.Order);
-        }
+            AssertFeaturedPage(groups, page.FeaturedIntent, page.Path);
+        });
 
         AssertEvaluatorSequenceMetadata(docs);
         AssertFirstSuccessPathCoversRepoAndPackageProofs(docs);
-
-        var groups = rootLanding.Metadata?.FeaturedPageGroups ?? [];
-        AssertIntentOrder(groups, "evaluate-appsurface", "prove-first-service", "recover-and-read");
-        Assert.Contains(groups, group => string.Equals(group.Intent, "choose-package", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(groups, group => string.Equals(group.Intent, "evaluate-release", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(groups, group => string.Equals(group.Intent, "build-docs", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(groups, group => string.Equals(group.Intent, "see-it-working", StringComparison.OrdinalIgnoreCase));
-
-        AssertFeaturedPage(groups, "evaluate-appsurface", "start-here/should-i-use-appsurface.md");
-        AssertFeaturedPage(groups, "evaluate-appsurface", "start-here/appsurface-evaluator.md");
-        AssertFeaturedPage(groups, "prove-first-service", "start-here/first-success-path.md");
-        AssertFeaturedPage(groups, "prove-first-service", "guides/from-program-cs-to-module.md");
-        AssertFeaturedPage(groups, "choose-package", "start-here/auth-adoption-ladder.md");
-        AssertFeaturedPage(groups, "recover-and-read", "troubleshooting/startup-and-modules.md");
-        AssertFeaturedPage(groups, "recover-and-read", "concepts/glossary.md");
     }
 
     [Fact]
@@ -80,37 +76,7 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
         await AssertRelatedPagesAsync(aggregator);
 
         var searchIndex = await aggregator.GetSearchIndexPayloadAsync();
-
-        AssertSearchMetadata(
-            searchIndex,
-            "start-here/should-i-use-appsurface.md",
-            aliases: ["plain ASP.NET Core"],
-            keywords: []);
-        AssertSearchMetadata(
-            searchIndex,
-            "start-here/first-success-path.md",
-            aliases: ["package-first", "NuGet"],
-            keywords: ["dotnet package add", "ForgeTrust.AppSurface.Web"]);
-        AssertSearchMetadata(
-            searchIndex,
-            "guides/from-program-cs-to-module.md",
-            aliases: ["Program.cs", "status pages"],
-            keywords: ["WebOptions.Errors"]);
-        AssertSearchMetadata(
-            searchIndex,
-            "start-here/appsurface-evaluator.md",
-            aliases: ["startup standardization"],
-            keywords: []);
-        AssertSearchMetadata(
-            searchIndex,
-            "start-here/auth-adoption-ladder.md",
-            aliases: ["Auth.Testing"],
-            keywords: ["host-owned auth", "ProblemDetails"]);
-        AssertSearchMetadata(
-            searchIndex,
-            "troubleshooting/startup-and-modules.md",
-            aliases: ["module did not run"],
-            keywords: []);
+        Assert.All(AuthoredPages, page => AssertSearchMetadata(searchIndex, page));
     }
 
     [Fact]
@@ -349,22 +315,18 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests
             page => string.Equals(page.Href, expectedHref, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static void AssertSearchMetadata(
-        DocsSearchIndexPayload payload,
-        string sourcePath,
-        IReadOnlyList<string> aliases,
-        IReadOnlyList<string> keywords)
+    private static void AssertSearchMetadata(DocsSearchIndexPayload payload, PageExpectation page)
     {
         var document = Assert.Single(
             payload.Documents,
-            doc => string.Equals(doc.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase));
+            doc => string.Equals(doc.SourcePath, page.Path, StringComparison.OrdinalIgnoreCase));
 
-        foreach (var alias in aliases)
+        foreach (var alias in page.Aliases)
         {
             Assert.Contains(document.Aliases, item => string.Equals(item, alias, StringComparison.OrdinalIgnoreCase));
         }
 
-        foreach (var keyword in keywords)
+        foreach (var keyword in page.Keywords)
         {
             Assert.Contains(document.Keywords, item => string.Equals(item, keyword, StringComparison.OrdinalIgnoreCase));
         }

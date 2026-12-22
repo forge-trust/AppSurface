@@ -68,7 +68,7 @@ appsurface coverage merge --source ./shards --output ./TestResults/coverage-merg
 | First-party Evidence coverage | Same managed default through the existing declaration; full is an optional declaration value | Same artifact policy; no new Evidence no-clean option | Nested run and gate reuse the same execution context; see the [EvidenceHost guide](../start-here/evidencehost.md) and [private coverage engine guide](../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/README.md) |
 | Explicit coverage clean | Does not create a snapshot | Retains its existing authorized deletion behavior and reports whether a verified archive already exists | Cleanup does not promise to save history |
 | Explicit coverage clean --all | Does not create a snapshot | Broad worktree sweep remains an explicit action and may include outputs from nonparticipating writers | Never run automatically |
-| coverage storage maintain | Not applicable | Preview only by default; --apply deletes eligible owned history only | Current, pinned, unknown, and unmanaged data are skipped |
+| coverage storage maintain | Not applicable | Preview only by default; --apply deletes eligible owned history and drops registrations of [deleted runs](#deleted-runs) | Current, pinned, unknown, and unmanaged data are skipped |
 | coverage storage pin --run ID | If ID resolves to current output, create and verify an archive first | Protects the archive after verification | A pin protects an archive, not a future replacement of the current path |
 | coverage storage unpin --run ID | Not applicable | Removes the pin from a verified archive | It may become eligible on the next maintenance pass; no grace period is promised |
 | coverage storage restore --run ID --output DIR | Not applicable | Restores to a fresh destination using private staging and atomic no-replace publication | Never overwrites current or partial output |
@@ -85,8 +85,8 @@ The commands below are implemented on this branch. Installation and release comp
 | --- | --- | --- |
 | coverage storage status [--json] | Reads the current domain and registrations | Reports policy, current/history/pinned/protected/unmanaged observations, counts, completeness, limits, and management capability. No mutation. |
 | coverage storage inspect --root DIR [--json] | Reads the named root and directly registered outputs | Cancellable bounded inspection, including unmanaged TestResults. It neither adopts files nor deletes them. |
-| coverage storage maintain [--json] | Reads eligible archive inventory | Preview by default. Lists eligible candidates, protected/corrupt skips, and remaining work. |
-| coverage storage maintain --apply [--json] | Deletes eligible archived history | Revalidates each candidate and every stored/expanded payload length and hash under its exclusive lease. Damaged archives are preserved and reported as a failure. It never adopts or removes current or unmanaged data. Partial deletion is reported with exact completed effects. |
+| coverage storage maintain [--json] | Reads eligible archive inventory | Preview by default. Lists eligible candidates, [deleted runs](#deleted-runs) (`forgottenRunIds`), protected/corrupt skips, and remaining work. |
+| coverage storage maintain --apply [--json] | Deletes eligible archived history and drops registrations of [deleted runs](#deleted-runs) | Revalidates each candidate and every stored/expanded payload length and hash under its exclusive lease. Damaged archives are preserved and reported as a failure. It never adopts or removes current or unmanaged data. Partial deletion is reported with exact completed effects. |
 | coverage storage restore --run ID --output DIR [--json] | Reads one verified archive and writes a new destination | Destination must be fresh and non-linked; trailing directory separators are normalized before parent and destination checks. Validate first, extract to a private sibling stage on the destination volume, verify every file, then publish atomically without replacing an existing path. |
 | coverage storage pin --run ID [--json] | Reads current output or a verified archive; updates archive protection | Resolve the run through the registry. If it is current, snapshot and verify it before marking the archive pinned. |
 | coverage storage unpin --run ID [--json] | Updates archive protection | Reports the actual final protection state. Unpinned history may expire at the next maintenance pass. |
@@ -160,7 +160,15 @@ The following bounds are fixed safety/resource limits and are not user-configura
 | Expiry receipts | 10,000 entries or 4 MiB; receipts at most seven days old |
 | Registration overflow observation | 64 KiB and 32 recent observations, included in the 16 MiB metadata allowance |
 
-A snapshot over an automatic limit is skipped as a whole; it does not limit collection or change gate results. At registry or inventory capacity, optional registration/history publication is skipped with an explicit warning. Active, current, or pinned ownership metadata is never dropped to make room. Overflow observations are lower bounds, not additive exact totals; repeated scans must not be counted twice. A capacity warning is due even when the observed lower bound is below the usual growth threshold.
+A snapshot over an automatic limit is skipped as a whole; it does not limit collection or change gate results. At registry or inventory capacity, optional registration/history publication is skipped with an explicit warning. Active, current, or pinned ownership metadata is never dropped to make room. A run stops being current when its output directory is deleted or replaced; [deleted runs](#deleted-runs) explains when its registration is dropped. Overflow observations are lower bounds, not additive exact totals; repeated scans must not be counted twice. A capacity warning is due even when the observed lower bound is below the usual growth threshold.
+
+### Deleted runs
+
+Each participating coverage command, and [coverage storage maintain --apply](#storage-commands), drops the registration of a current run whose output directory no longer exists or was replaced by a new directory at the same path. Only metadata changes; no files are deleted. This keeps the registry small, because every run reads and rewrites it under one lock per domain.
+
+A registration is kept when the run is archived or pinned, has a snapshot in progress, or cannot be checked. That includes unreadable paths and unmounted volumes: a missing path counts as deleted only when its nearest existing parent is on the volume that held the output. An output directory that was moved elsewhere counts as deleted, and it is registered again the next time a run writes to it.
+
+If the registry reached its limit, new runs register again as soon as enough deleted runs are dropped. Status keeps reporting incomplete accounting until seven days pass without another overflow, because the runs that were refused were never counted.
 
 The 512 MiB reservation covers history-store staging and crash remnants. Restore stages beside the fresh destination on its volume and accounts for that space separately from history-store reservations; the 64 GiB expanded-byte and 10,000-file bounds still apply.
 
@@ -269,7 +277,7 @@ Pin or unpin did not reach the requested verified final state. A failed pin does
 
 ### ASCOV207: Metadata capacity
 
-A bounded registry or metadata category reached its count or byte limit. The manager preserves active/current/pinned ownership and does not discard it to admit more records. Status reports incomplete accounting and bounded overflow observations; inspect the current repository to refresh its lower bound.
+A bounded registry or metadata category reached its count or byte limit. The manager preserves active/current/pinned ownership and does not discard it to admit more records. Status reports incomplete accounting and bounded overflow observations; inspect the current repository to refresh its lower bound. Registrations of [deleted runs](#deleted-runs) are dropped automatically. If the registry is still full, its remaining runs still exist or are protected; delete coverage outputs you no longer need, for example with [coverage clean](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-clean), then run `appsurface coverage storage maintain --apply`.
 
 ### ASCOV208: Invalid storage input
 

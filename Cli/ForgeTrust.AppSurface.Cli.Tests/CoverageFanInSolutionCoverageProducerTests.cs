@@ -15,6 +15,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 // Keep the orchestration contracts in the native coverage collector's test project.
 // Retained collector method records must observe these branches, not just the normalized primary report.
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
+[Trait("TestGroup", "lifecycle-cli")]
 public sealed class CoverageFanInSolutionCoverageProducerTests
 {
     private const string NativeV3DiffBase = "0123456789abcdef0123456789abcdef01234567";
@@ -44,6 +46,7 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         Assert.Equal(EvidenceProducerOutcome.Failed, result.Outcome);
         var args = Assert.Single(commands).Arguments.SkipWhile(arg => arg != "coverage").ToArray();
         Assert.Equal("2", ValueAfter(args, "--parallelism"));
+        Assert.Equal("2", ValueAfter(args, "--test-host-parallelism"));
         Assert.DoesNotContain("--no-build", args);
         Assert.DoesNotContain("--exclude-test-project", args);
         Assert.Contains("--exclusive-test-project-file", args);
@@ -116,6 +119,7 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         Assert.DoesNotContain("--exclusive-test-project", run.Arguments);
         Assert.DoesNotContain("--priority-test-project", run.Arguments);
         Assert.Equal("2", ValueAfter(run.Arguments, "--parallelism"));
+        Assert.Equal("2", ValueAfter(run.Arguments, "--test-host-parallelism"));
         Assert.Equal("longest-first", ValueAfter(run.Arguments, "--schedule"));
         Assert.DoesNotContain("--schedule-timings", run.Arguments);
         Assert.Contains("--require-non-sandbox", run.Arguments);

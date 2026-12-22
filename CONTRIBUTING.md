@@ -42,7 +42,7 @@ the repository root, even when invoked from a subdirectory. Use root-relative pr
 | --- | --- |
 | `task restore` | Check that the solution restores with the committed NuGet lock files. |
 | `task build` | Build the solution. |
-| `task test` | Build and run the solution's tests. After a matching build, use `task test -- --no-build`. |
+| `task test` | Build and run the solution's tests. After a matching build, use `task test -- --no-build`. Projects that opt in to [test sharding](./guides/test-sharding.md) run as several parallel test hosts and print one summary per host. |
 | `task format:check` | Check whether .NET formatting would change files. Use `task format` to apply the edits. |
 | `task evidence:plan` | Preview the checks selected for changes against `origin/main`. |
 | `task evidence` | Run the selected checks or reuse the verified pass for unchanged worktree inputs. See [local verification](#local-verification) for scope and prerequisites. |
@@ -170,7 +170,8 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 
 For full coverage the [evidence validator](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
 builds the solution once and runs exclusive projects first. It then starts Aspire and CLI together
-on the same runner, with at most two test projects active at a time. Project durations overlap.
+on the same runner. The runner has two slots for test hosts, including hosts of exclusive projects.
+Project durations can overlap.
 Use the total in `coverage/timings.json` for elapsed collection time.
 The [lifecycle selection](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#lifecycle-selection)
 assigns overlapping tests to the coverage jobs. Use the [focused build checks](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#focused-build-checks)

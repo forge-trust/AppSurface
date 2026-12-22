@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed record RepositoryCheckSettings(string RepositoryRoot, string DotnetPath, string OutputDirectory,
     string? DiffBase = null, string? NativeCoverageDirectory = null, string? DiffFile = null, string? CoverageCliPath = null)
 {
-    /// <summary>Maximum number of independent test projects per repository coverage run on one runner.</summary>
+    /// <summary>Maximum concurrent test hosts per runner, including hosts of a sole or exclusive project.</summary>
     internal const int CoverageParallelism = 2;
 
     /// <summary>Repository-relative list of test projects that must have the runner to themselves.</summary>

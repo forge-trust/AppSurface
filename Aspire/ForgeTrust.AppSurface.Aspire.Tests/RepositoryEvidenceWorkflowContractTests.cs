@@ -998,7 +998,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("foreach ($project in $projects)", command);
         Assert.Contains("$arguments += @('--test-project', $project)", command);
         Assert.Equal("false", collector["env"].AsMapping()["TailwindEnabled"].AsScalar());
-        Assert.Contains("'--no-restore', '--build', '--parallelism', '2'", command);
+        Assert.Contains("'--no-restore', '--build', '--parallelism', '2', '--test-host-parallelism', '2'", command);
         Assert.Matches(
             "(?s)'--configuration', 'Release', '--no-restore'.*'--test-argument', '/p:TailwindEnabled=false'.*'--test-argument', '--filter', '--test-argument', \\$filter",
             command);
@@ -1935,9 +1935,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         var collection = BuildWorkflow["jobs"].AsMapping()["coverage-collection"].AsMapping();
         var jobLimit = TimeSpan.FromMinutes(int.Parse(collection["timeout-minutes"].AsScalar(), CultureInfo.InvariantCulture));
 
-        Assert.Equal(TimeSpan.FromMinutes(85), jobLimit);
-        Assert.True(jobLimit - SolutionCoverageProducer.CollectionCommandTimeout >= TimeSpan.FromMinutes(10));
-        Assert.True(SolutionCoverageProducer.CollectionCommandTimeout > TimeSpan.FromMinutes(60));
+        Assert.Equal(TimeSpan.FromMinutes(105), jobLimit);
+        Assert.Equal(TimeSpan.FromMinutes(90), SolutionCoverageProducer.CollectionCommandTimeout);
+        Assert.True(jobLimit - SolutionCoverageProducer.CollectionCommandTimeout >= TimeSpan.FromMinutes(15));
     }
 
     [Theory]

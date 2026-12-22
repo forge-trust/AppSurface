@@ -3,6 +3,7 @@ using Microsoft.Playwright;
 
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
+[Trait("TestHost", "docs-consumer-layout")]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests : IClassFixture<AppSurfaceDocsConsumerLayoutFixture>
 {

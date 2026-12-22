@@ -2,6 +2,7 @@ using System.Net;
 
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
+[Trait("TestHost", "docs-source-routes")]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsSourceRouteRedirectTests : IClassFixture<AppSurfaceDocsSourceRouteRedirectFixture>
 {
@@ -48,6 +49,8 @@ public sealed class AppSurfaceDocsSourceRouteRedirectTests : IClassFixture<AppSu
 /// <summary>Starts and warms one standalone Docs host for the source-route redirect theory.</summary>
 public sealed class AppSurfaceDocsSourceRouteRedirectFixture : IAsyncLifetime
 {
+    private static readonly TimeSpan HarvestReadyTimeout = TimeSpan.FromSeconds(90);
+
     private AppSurfaceDocsInProcessHost? _host;
 
     /// <summary>Gets the loopback base URL after the initial harvest reports healthy.</summary>
@@ -87,7 +90,8 @@ public sealed class AppSurfaceDocsSourceRouteRedirectFixture : IAsyncLifetime
 
     private static async Task WaitUntilHealthyAsync(HttpClient client)
     {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        // The first harvest of the repository takes tens of seconds on a busy machine. This is a ceiling, not a wait.
+        var deadline = DateTimeOffset.UtcNow.Add(HarvestReadyTimeout);
         HttpResponseMessage? lastResponse = null;
 
         while (DateTimeOffset.UtcNow < deadline)

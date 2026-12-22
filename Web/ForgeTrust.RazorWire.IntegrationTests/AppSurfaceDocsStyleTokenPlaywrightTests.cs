@@ -9,6 +9,7 @@ using Microsoft.Playwright;
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
 [Collection(AppSurfaceDocsIntegrationCollection.Name)]
+[Trait("TestHost", "docs")]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsStyleTokenPlaywrightTests : IClassFixture<AppSurfaceDocsLightHostFixture>
 {

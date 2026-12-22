@@ -38,6 +38,21 @@ The result is a docs surface with:
 - optional trust bars for release notes, policies, and provenance-heavy pages
 - optional `Source of truth` links back to the exact files readers should inspect or edit
 
+## Publish a diagram with a guide
+
+This page uses the optional [LikeC4 integration](../ForgeTrust.AppSurface.Docs.LikeC4/README.md).
+The [repository Docs host](../ForgeTrust.AppSurface.Docs.RepositoryHost/README.md) builds the
+[architecture model](https://github.com/forge-trust/AppSurface/tree/main/concepts/architecture)
+under the name `appsurface`. The Markdown reference `:::likec4 appsurface publishing` selects the view below.
+
+:::likec4 appsurface publishing
+The build produces a manifest and viewer. The Docs host resolves the named view while harvesting the guide. Static export copies the rendered page and viewer assets so readers can explore the same model from a static host.
+:::
+
+Keep the caption in Markdown so readers and coding agents can follow the explanation without JavaScript.
+Use the [project-backed export](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-docs-export)
+when the host registers a diagram provider.
+
 ## Fastest path
 
 For a dedicated docs host, reference `ForgeTrust.AppSurface.Docs` and run the module:

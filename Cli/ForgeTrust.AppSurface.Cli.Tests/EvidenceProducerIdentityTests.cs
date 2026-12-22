@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
@@ -7,8 +6,6 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class EvidenceProducerIdentityTests
 {
-    private const int WindowsSharingViolation = unchecked((int)0x80070020);
-
     [Fact]
     public async Task BuildAsync_ShouldBeStableAndIgnoreCommitHistory()
     {
@@ -622,25 +619,6 @@ public sealed class EvidenceProducerIdentityTests
         internal async Task<string> GitOutputAsync(params string[] arguments)
             => (await EvidenceGitTestRunner.RunIdentityFixtureAsync(Root, arguments)).TrimEnd('\r', '\n');
 
-        public async ValueTask DisposeAsync()
-        {
-            var directory = new TestDirectory(Root);
-            var started = Stopwatch.GetTimestamp();
-            while (true)
-            {
-                try
-                {
-                    directory.Dispose();
-                    return;
-                }
-                catch (IOException exception) when (OperatingSystem.IsWindows()
-                    && exception.HResult == WindowsSharingViolation
-                    && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5))
-                {
-                    // A Windows sharing violation can outlast the fixture's Git commands.
-                    await (waitForRetry?.Invoke() ?? Task.Delay(TimeSpan.FromMilliseconds(100)));
-                }
-            }
-        }
+        public ValueTask DisposeAsync() => new TestDirectory(Root).DisposeAsync(waitForRetry);
     }
 }

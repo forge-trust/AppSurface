@@ -96,6 +96,7 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests : IAsyncL
         await AssertEmbeddedControlsAsync(page, sidebar);
         await ExerciseDiagramAndSequenceInteractionsAsync(sidebar, counter);
         await assertPage(page, sidebar);
+        await AssertLinkedSequenceAsync(await FindPayloadMountAsync(mounts, "index"));
 
         Assert.Empty(externalRequests);
         Assert.Empty(errors);
@@ -120,26 +121,7 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests : IAsyncL
             Assert.StartsWith(staticPrefix + "/docs/_fence-assets/likec4/", source, StringComparison.Ordinal);
         }
 
-        await WaitForDiagramAsync(overview);
-        var deploymentNode = overview.Locator(".likec4-element-node").Filter(new LocatorFilterOptions
-        {
-            HasTextString = "ASP.NET Core MVC"
-        });
-        Assert.Equal(1, await deploymentNode.CountAsync());
-        await deploymentNode.HoverAsync();
-        var navigateToView = deploymentNode.GetByRole(AriaRole.Button, new LocatorGetByRoleOptions
-        {
-            Name = "Navigate to view",
-            Exact = true
-        });
-        await navigateToView.WaitForAsync(new LocatorWaitForOptions
-        {
-            State = WaitForSelectorState.Visible,
-            Timeout = 10_000
-        });
-        Assert.Equal(1, await navigateToView.CountAsync());
-        Assert.False(await navigateToView.IsDisabledAsync());
-        await navigateToView.ClickAsync();
+        await FollowLinkedViewAsync(overview, "ASP.NET Core MVC");
         await overview.GetByText("Docs host", new LocatorGetByTextOptions
         {
             Exact = true
@@ -148,6 +130,29 @@ public sealed class AppSurfaceDocsLikeC4PackageConsumerPlaywrightTests : IAsyncL
         {
             Exact = true
         }).WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Visible, Timeout = 30_000 });
+    }
+
+    private static async Task AssertLinkedSequenceAsync(ILocator overview)
+    {
+        await FollowLinkedViewAsync(overview, "Island");
+        await Assertions.Expect(overview.GetByRole(AriaRole.Radio, new() { Name = "Sequence", Exact = true }))
+            .ToBeCheckedAsync();
+        // A stale view can briefly show the sequence title before restoring the overview.
+        await GetButton(overview, "Start").ClickAsync();
+        await GetButton(overview, "Next").ClickAsync();
+        await Assertions.Expect(overview.GetByText("Step 2 / 8", new() { Exact = true })).ToBeVisibleAsync();
+    }
+
+    private static async Task FollowLinkedViewAsync(ILocator overview, string elementName)
+    {
+        await WaitForDiagramAsync(overview);
+        var node = overview.Locator(".likec4-element-node").Filter(new() { HasTextString = elementName });
+        await Assertions.Expect(node).ToHaveCountAsync(1);
+        // Scrolling between diagrams can leave the hover action inert until the pointer moves.
+        await node.ClickAsync();
+        var navigateToView = GetButton(node, "Navigate to view");
+        await Assertions.Expect(navigateToView).ToBeEnabledAsync();
+        await navigateToView.ClickAsync();
     }
 
     private static ILocator GetPayloadMounts(IPage page) => page.Locator(

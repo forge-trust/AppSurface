@@ -21,19 +21,18 @@ public sealed class EvidenceChildProtocolCoverageTests
     public async Task CancellingSettlementWaitDoesNotCancelAnEnrolledChild()
     {
         await using var session = EvidenceChildLifetimeSession.Start("wait-cancel-" + Guid.NewGuid().ToString("N"));
+        // Give each five-second pipe handshake its own hang guard so enrollment cannot consume cleanup time.
+        var handshakeTimeout = TimeSpan.FromSeconds(10);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var child = EvidenceOwnedChild.RunAsync(async _ =>
+        var child = EvidenceOwnedChild.RunAsync(_ =>
         {
             started.SetResult();
-            await release.Task;
+            return release.Task;
         }, session.Environment, CancellationToken.None);
         try
         {
-            // The child already bounds both pipe handshakes. Surface an enrollment failure
-            // immediately instead of racing that protocol with a shorter test timer.
-            var enrollment = await Task.WhenAny(started.Task, child);
-            await enrollment;
+            Assert.Same(started.Task, await Task.WhenAny(started.Task, child).WaitAsync(handshakeTimeout));
             session.CloseEnrollment();
             using var cancellation = new CancellationTokenSource();
             cancellation.Cancel();
@@ -43,16 +42,15 @@ public sealed class EvidenceChildProtocolCoverageTests
 
             Assert.False(child.IsCompleted);
             Assert.False(session.IsSettled);
-            release.SetResult();
-            await child;
-            Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(2), CancellationToken.None));
-            Assert.True(session.IsSettled);
         }
         finally
         {
-            release.TrySetResult();
-            await child;
+            release.SetResult();
+            await child.WaitAsync(handshakeTimeout);
         }
+
+        Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(2), CancellationToken.None));
+        Assert.True(session.IsSettled);
     }
 
     [Fact]
