@@ -46,10 +46,10 @@ public sealed class PreflightConsumerTemplateTests : IDisposable
             reference => (string)reference.Attribute("Include")!,
             reference => (string)reference.Attribute("Version")!,
             StringComparer.Ordinal);
-        Assert.Equal("10.0.3", explicitPackageReferences["Npgsql"]);
+        Assert.Equal("10.0.4", explicitPackageReferences["Npgsql"]);
         Assert.Equal("4.13.0", explicitPackageReferences["Testcontainers.PostgreSql"]);
-        Assert.Equal("10.0.14", explicitPackageReferences["Microsoft.Extensions.DependencyInjection"]);
-        Assert.Equal("2026.0.0", explicitPackageReferences["SSH.NET"]);
+        Assert.Equal("10.0.16", explicitPackageReferences["Microsoft.Extensions.DependencyInjection"]);
+        Assert.Equal("2026.0.1", explicitPackageReferences["SSH.NET"]);
         Assert.Equal(4, explicitPackageReferences.Count);
         var templatePins = packageReferences
             .Where(reference => (string?)reference.Attribute("Include") != "ForgeTrust.AppSurface.Durable.PostgreSql")

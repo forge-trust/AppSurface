@@ -421,6 +421,9 @@ public class ExportDeploymentExtrasManifestReaderTests
             publishPath: /CNAME
           - *extra
         """)]
+    // CVE-2026-142212: loading recursive keys must reach schema validation without exhausting the stack.
+    [InlineData("? &key [*key]\n: value")]
+    [InlineData("? &key {child: *key}\n: value")]
     public async Task Read_Should_Reject_Schema_Violations(string manifest)
     {
         var root = Directory.CreateTempSubdirectory("razorwire-extras-manifest-").FullName;

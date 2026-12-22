@@ -68,7 +68,7 @@ internal static class DocsNativeReleaseEvidence
         var proof = document.RootElement.Deserialize<Proof>(ProofOptions);
         if (proof is null
             || proof.Schema != "appsurface-docs-native-proof-v1"
-            || proof.SdkVersion != "10.0.402"
+            || proof.SdkVersion != "10.0.405"
             || proof.ProducerArtifactId != producerArtifactId
             || proof.SourceCommit != sourceCommit
             || proof.PackageVersion != packageVersion

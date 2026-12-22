@@ -1133,6 +1133,32 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(1, scratch.Stages.Batches);
     }
 
+    [Fact]
+    public async Task LoadAsync_KeepsRestoreWarningsOutOfIndividualCompilerResults()
+    {
+        using var scratch = new ScratchDirectory("compiler,outputs");
+        const string source = "Library/Source.cs";
+        WriteFile(scratch.Snapshot, "Library/Directory.Build.rsp", "-p:DefineConstants=FROM_RESPONSE");
+        WriteFile(scratch.Snapshot, "Library/Library.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <Target Name="WarnDuringRestore" BeforeTargets="Restore">
+                <Warning Code="NU1903" Text="Audit warning from the base revision" />
+              </Target>
+            </Project>
+            """);
+        WriteFile(scratch.Snapshot, source, "public class Library { }");
+
+        var contexts = await scratch.LoadAsync([source]);
+
+        Assert.Equal("Library", GetDeclaredTypeName(Assert.Single(contexts)));
+        Assert.Equal(1, scratch.Stages.Individual);
+        var logs = TestPathUtils.PathUnder(scratch.CompilerScratch, "path-policy-logs");
+        var capture = Assert.Single(Directory.EnumerateFiles(logs, "path-policy-compile-*.log"));
+        Assert.Contains("NU1903", await File.ReadAllTextAsync(capture));
+        Assert.Empty(Directory.EnumerateFiles(scratch.Snapshot, ".path-policy-*.json"));
+    }
+
     [Theory]
     [InlineData("First/Directory.Build.rsp")]
     [InlineData("First/MSBuild.rsp")]
