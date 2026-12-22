@@ -10,6 +10,10 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Release.Tests" />
+    <Compile Include="../../Web/ForgeTrust.AppSurface.Docs/Services/DocFenceArchiveModuleBinder.cs"
+             Link="DocFenceArchiveModuleBinder.cs" />
+    <Compile Include="../../Web/ForgeTrust.AppSurface.Docs/Services/DocArchivedCspHashes.cs"
+             Link="DocArchivedCspHashes.cs" />
   </ItemGroup>
 
   <ItemGroup>

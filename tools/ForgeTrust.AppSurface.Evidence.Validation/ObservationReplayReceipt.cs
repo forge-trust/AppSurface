@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed class ObservationReplayReceipt
 {
     /// <summary>The only SDK supported by the baseline replay.</summary>
-    internal const string RequiredSdk = "10.0.402";
+    internal const string RequiredSdk = "10.0.405";
     /// <summary>The sole selector for the N01–N03 replay and its artifact directory.</summary>
     internal const string BaselineSelector = "None";
     /// <summary>Fixed receipt label shared by schema and retained-file diagnostics.</summary>

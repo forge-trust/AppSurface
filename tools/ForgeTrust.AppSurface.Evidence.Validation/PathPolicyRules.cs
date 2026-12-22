@@ -45,13 +45,12 @@ internal static partial class PathPolicyRules
         ArgumentNullException.ThrowIfNull(model);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var root = model.SyntaxTree.GetRoot(cancellationToken);
         var framework = FrameworkSymbols.Create(model.Compilation);
         var findings = new Dictionary<FindingKey, PathPolicyFinding>();
 
-        ScanDirectPathCalls(root, model, framework, findings, cancellationToken);
-
-        new PathPolicyFlowScanner(model, framework, findings, cancellationToken).Scan(root);
+        var flowRoots = ScanDirectCallsAndCollectFlowRoots(model, framework, findings, cancellationToken);
+        if (flowRoots.Count > 0)
+            new PathPolicyFlowScanner(model, framework, findings, cancellationToken).Scan(flowRoots);
 
         return findings.Values
             .OrderBy(finding => finding.Source.SpanStart)
@@ -60,13 +59,16 @@ internal static partial class PathPolicyRules
             .ToArray();
     }
 
-    private static void ScanDirectPathCalls(
-        SyntaxNode root,
+    /// <summary>Reports direct path calls and selects bodies for flow analysis in one traversal of the syntax tree.</summary>
+    /// <returns>Distinct candidate graph roots enclosing filesystem calls or two-argument GetFullPath calls.</returns>
+    private static IReadOnlySet<SyntaxNode> ScanDirectCallsAndCollectFlowRoots(
         SemanticModel model,
         FrameworkSymbols framework,
         Dictionary<FindingKey, PathPolicyFinding> findings,
         CancellationToken cancellationToken)
     {
+        var root = model.SyntaxTree.GetRoot(cancellationToken);
+        var flowRoots = new HashSet<SyntaxNode>();
         foreach (var syntax in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -100,12 +102,33 @@ internal static partial class PathPolicyRules
                 continue;
             }
 
-            if (!IsTwoArgumentFullPath(method, framework))
+            var flowUse = framework.ClassifyFlowUse(method);
+            if (flowUse == FrameworkSymbols.FlowUseKind.None)
+                continue;
+
+            AddEnclosingFlowRoots(syntax, flowRoots);
+            if (flowUse != FrameworkSymbols.FlowUseKind.TwoArgumentGetFullPath)
                 continue;
 
             var child = FindArgument(invocation, 0);
             if (IsStaticallyRelative(child.Value.Syntax, model))
                 AddFinding(findings, CreateFullPathFinding(invocation, child));
+        }
+
+        return flowRoots;
+    }
+
+    // Local functions and lambdas need the enclosing graph to retain assignments and guards.
+    // Top-level statements share a single graph rooted at the compilation unit.
+    private static void AddEnclosingFlowRoots(InvocationExpressionSyntax invocation, HashSet<SyntaxNode> roots)
+    {
+        foreach (var node in invocation.Ancestors())
+        {
+            if (node is GlobalStatementSyntax)
+                roots.Add(node.Parent!);
+            else if (node is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax or EqualsValueClauseSyntax
+                     or ArrowExpressionClauseSyntax)
+                roots.Add(node);
         }
     }
 
@@ -431,9 +454,6 @@ internal static partial class PathPolicyRules
         yield return (ExpressionSyntax)argument.Value.Syntax;
     }
 
-    private static bool IsTwoArgumentFullPath(IMethodSymbol method, FrameworkSymbols framework) =>
-        framework.IsPathMethod(method, "GetFullPath") && method.Parameters.Length == 2;
-
     private static IArgumentOperation FindArgument(IInvocationOperation invocation, int ordinal) =>
         invocation.Arguments.Single(argument => argument.Parameter!.Ordinal == ordinal);
 
@@ -485,6 +505,19 @@ internal static partial class PathPolicyRules
 
     private sealed class FrameworkSymbols
     {
+        /// <summary>Describes how a bound method participates in path-flow analysis.</summary>
+        internal enum FlowUseKind
+        {
+            /// <summary>The method does not select a flow graph or produce a flow finding.</summary>
+            None,
+
+            /// <summary>The method is declared by System.IO.File or System.IO.Directory.</summary>
+            FileSystem,
+
+            /// <summary>The method is the two-parameter Path.GetFullPath overload.</summary>
+            TwoArgumentGetFullPath,
+        }
+
         private readonly INamedTypeSymbol _path;
         private readonly INamedTypeSymbol _file;
         private readonly INamedTypeSymbol _directory;
@@ -505,8 +538,26 @@ internal static partial class PathPolicyRules
         internal bool IsPathMethod(IMethodSymbol method, string name) =>
             method.Name == name && SameType(method.ContainingType, _path) && method.IsStatic;
 
-        internal bool IsFileSystemMethod(IMethodSymbol method) =>
-            SameType(method.ContainingType, _file) || SameType(method.ContainingType, _directory);
+        /// <summary>
+        /// Classifies calls that select flow graphs and calls that can produce flow findings.
+        /// </summary>
+        /// <remarks>
+        /// File and Directory calls select their bodies for flow analysis and can report findings
+        /// for path parameters. The two-parameter Path.GetFullPath overload selects its body and
+        /// can report a finding when its child is proven relative. All other calls classify as
+        /// None. A one-parameter Path.GetFullPath call does not select a flow graph, while its
+        /// argument origin still propagates during evaluation.
+        /// </remarks>
+        internal FlowUseKind ClassifyFlowUse(IMethodSymbol method)
+        {
+            if (SameType(method.ContainingType, _file) || SameType(method.ContainingType, _directory))
+                return FlowUseKind.FileSystem;
+
+            if (IsPathMethod(method, "GetFullPath") && method.Parameters.Length == 2)
+                return FlowUseKind.TwoArgumentGetFullPath;
+
+            return FlowUseKind.None;
+        }
 
         internal bool IsPolicyMethod(IMethodSymbol method) => IsPolicyMember(method.ContainingType, method.Name);
 

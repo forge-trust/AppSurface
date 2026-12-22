@@ -7,6 +7,7 @@ using Calls = ForgeTrust.AppSurface.Evidence.Coverage.CoverageRunOutputLease.Cov
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Exercises native result orchestration; these tests make no native-platform acceptance claim.</summary>
+[Trait("TestGroup", "lifecycle-cli")]
 public sealed class CoverageArtifactEnumerationDecisionTests
 {
     [Theory]

@@ -33,10 +33,19 @@
     <None Include="$(MSBuildProjectDirectory)\THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
-  <Target Name="AddTailwindBuildTaskFilesToPackage">
+  <Target Name="AddTailwindBuildTaskFilesToPackage" DependsOnTargets="PrepareProjectReferences">
     <ItemGroup>
-      <TfmSpecificPackageFile Include="..\ForgeTrust.AppSurface.Web.Tailwind.Tasks\bin\$(Configuration)\net10.0\*.dll" PackagePath="build\tasks" />
-      <TfmSpecificPackageFile Include="..\ForgeTrust.AppSurface.Web.Tailwind.Tasks\bin\$(Configuration)\net10.0\*.deps.json" PackagePath="build\tasks" />
+      <_TailwindTaskProjectReference Include="@(_MSBuildProjectReferenceExistent)"
+                                    Condition="'%(_MSBuildProjectReferenceExistent.Filename)' == 'ForgeTrust.AppSurface.Web.Tailwind.Tasks'" />
+    </ItemGroup>
+    <MSBuild Projects="@(_TailwindTaskProjectReference)"
+             Targets="ResolveTailwindTaskFiles"
+             Properties="%(_TailwindTaskProjectReference.SetConfiguration);%(_TailwindTaskProjectReference.SetPlatform);%(_TailwindTaskProjectReference.SetTargetFramework)"
+             RemoveProperties="%(_TailwindTaskProjectReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)">
+      <Output TaskParameter="TargetOutputs" ItemName="_TailwindPackageTaskFiles" />
+    </MSBuild>
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="@(_TailwindPackageTaskFiles)" PackagePath="build\tasks" />
     </ItemGroup>
   </Target>
 </Project>

@@ -62,26 +62,22 @@ internal static class PathPolicySdkSelection
         return document;
     }
 
-    private static async Task<string?> QueryAsync(byte[] configuration, string dotnet, TimeSpan timeout,
-        CancellationToken cancellationToken)
-    {
-        var directory = Directory.CreateTempSubdirectory("appsurface-path-policy-sdk-");
-        try
+    private static Task<string?> QueryAsync(byte[] configuration, string dotnet, TimeSpan timeout,
+        CancellationToken cancellationToken) =>
+        PathPolicyScratch.RunAsync("appsurface-path-policy-sdk-", async directory =>
         {
-            await File.WriteAllBytesAsync(PathUtils.PathUnder(directory.FullName, "global.json"), configuration,
-                cancellationToken).ConfigureAwait(false);
-            var result = await PackedProofProcess.RunAsync("path-policy-sdk",
-                PackedProofProcess.CreateStartInfo(dotnet, ["--version"], directory.FullName),
-                PathUtils.PathUnder(directory.FullName, "sdk.log"), cancellationToken, timeout).ConfigureAwait(false);
-            return result.ExitCode == 0 ? result.StandardOutput.Trim() : null;
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return null;
-        }
-        finally
-        {
-            directory.Delete(recursive: true);
-        }
-    }
+            try
+            {
+                await File.WriteAllBytesAsync(PathUtils.PathUnder(directory.FullName, "global.json"), configuration,
+                    cancellationToken).ConfigureAwait(false);
+                var result = await PackedProofProcess.RunAsync("path-policy-sdk",
+                    PackedProofProcess.CreateStartInfo(dotnet, ["--version"], directory.FullName),
+                    PathUtils.PathUnder(directory.FullName, "sdk.log"), cancellationToken, timeout).ConfigureAwait(false);
+                return result.ExitCode == 0 ? result.StandardOutput.Trim() : null;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+        });
 }

@@ -159,7 +159,8 @@ public sealed class EvidencePlanner
             .Distinct(StringComparer.Ordinal)
             .OrderBy(static id => id, StringComparer.Ordinal)
             .ToArray());
-        var contractVersion = requestedProfileId is not null ? EvidenceContractVersions.V12
+        var contractVersion = requestedProfileId is not null
+            || EvidenceContractVersions.RequiresVersion12(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V12
             : EvidenceContractVersions.RequiresVersion11(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V11
             : EvidencePlan.CurrentContractVersion;
 
@@ -562,11 +563,12 @@ public sealed class EvidencePlanner
     }
 
     /// <summary>
-    /// Applies the preview <c>test</c> producer rules (ASEVD137 through ASEVD149). Other kinds are only checked for a stray <c>test</c> block.
+    /// Applies the preview <c>test</c> producer rules (ASEVD137 through ASEVD149, ASEVD166 and ASEVD167). Other kinds are only checked for a stray <c>test</c> block.
     /// </summary>
     /// <remarks>
     /// Check order, first failure wins: block on another kind (143), producer id (149), block and project count (137, 138),
-    /// per project path, duplicate, filter and minimum (139 through 142), coverage fields (144), assertion id (145),
+    /// per project path, duplicate, filter, filter beside group, group and minimum (139, 140, 141, 166, 167, 142),
+    /// coverage fields (144), assertion id (145),
     /// receipt slot shape, including its root, and size (146, 147), timeout (148).
     /// </remarks>
     private static void ValidateTestProducer(EvidenceProducerDeclaration producer)
@@ -636,6 +638,22 @@ public sealed class EvidencePlanner
                     "ASEVD141",
                     $"Test producer '{producer.Id}' has an invalid filter for '{path}' ({filter.Length} characters).",
                     $"Use a nonempty VSTest filter of at most {EvidenceTestProducerContract.MaximumFilterLength} characters with no control character or line break, or omit filter.");
+            }
+
+            if (project.Group is not null && project.Filter is not null)
+            {
+                throw new EvidencePlanningException(
+                    "ASEVD166",
+                    $"Test producer '{producer.Id}' declares both a filter and group '{project.Group}' for '{path}'.",
+                    $"Keep one. A group is the filter {EvidenceTestProducerContract.GroupTraitName}=<id>; to combine it with other terms, write the whole selection as a filter.");
+            }
+
+            if (project.Group is { } group && !EvidenceTestProducerContract.IsValidGroup(group))
+            {
+                throw new EvidencePlanningException(
+                    "ASEVD167",
+                    $"Test producer '{producer.Id}' has an invalid group for '{path}' ({group.Length} characters).",
+                    $"Use 1 to {EvidenceTestProducerContract.MaximumGroupLength} characters from A-Z, a-z, 0-9, '.', '_' and '-', matching the {EvidenceTestProducerContract.GroupTraitName} trait value in the test code.");
             }
 
             if (project.MinimumTests is { } minimumTests && minimumTests < 1)

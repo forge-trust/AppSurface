@@ -14,6 +14,10 @@ featured_page_groups:
         path: start-here/appsurface-evaluator.md
         supporting_copy: Follow the shortest reading path for team leads, managers, architects, and senior developers evaluating startup standardization.
         order: 20
+      - question: How does AppSurface fit together?
+        path: concepts/architecture.md
+        supporting_copy: Follow the architecture diagrams from a working example to the code that makes each decision.
+        order: 30
   - intent: prove-first-service
     label: Prove the first service
     summary: Run the smallest web proof, then inspect the first reusable startup concern.

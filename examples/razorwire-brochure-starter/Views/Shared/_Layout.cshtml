@@ -6,6 +6,15 @@
     <meta name="description" content="Northstar Field Guide — steady practices for small teams." />
     <title>@ViewData["Title"] · Northstar Field Guide</title>
     <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
+    @if (Environment.GetEnvironmentVariable("NORTHSTAR_SOCIAL_CARD") == "1")
+    {
+        <meta property="og:image" content="/og.png" data-appsurface-card-source="/social-card.html" />
+        <meta property="og:image:width" content="1200" />
+        <meta property="og:image:height" content="630" />
+        <meta property="og:image:alt" content="Northstar Field Guide. Make the signal clearer." />
+        <meta name="twitter:card" content="summary_large_image" data-appsurface-card />
+        <meta name="twitter:image" content="/og.png" />
+    }
     @await RenderSectionAsync("Head", required: false)
 </head>
 <body>

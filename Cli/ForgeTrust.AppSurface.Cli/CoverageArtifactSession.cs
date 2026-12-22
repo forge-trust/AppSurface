@@ -83,6 +83,8 @@ internal sealed class CoverageArtifactSession : IDisposable
             {
                 try
                 {
+                    // Drop deleted runs first: a full registry would otherwise refuse this run's registration.
+                    _ = store.ForgetDeletedRuns(apply: true, token, routineBudget);
                     session._expiredRuns += (await store.MaintainAsync(apply: true, token, routineBudget,
                         heldSourceLease: operation).ConfigureAwait(false)).Count;
                 }

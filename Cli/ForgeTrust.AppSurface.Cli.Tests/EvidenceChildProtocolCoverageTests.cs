@@ -17,6 +17,10 @@ public sealed class EvidenceChildProtocolTransportCollection
 [Collection(EvidenceChildProtocolTransportCollection.Name)]
 public sealed class EvidenceChildProtocolCoverageTests
 {
+    // Ceiling for an event a test expects. The collection serializes only within this test process; test hosts run
+    // other processes beside it, so a loaded machine can delay a callback by seconds. It never slows a passing test.
+    private static readonly TimeSpan SignalLimit = TimeSpan.FromSeconds(30);
+
     [Fact]
     public void ChildWireMessagesKeepTheirLiteralRepresentationsAndParsingRules()
     {
@@ -657,9 +661,9 @@ public sealed class EvidenceChildProtocolCoverageTests
                 throw new SocketException((int)SocketError.OperationAborted);
             });
 
-        await waitStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
-        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await waitStarted.Task.WaitAsync(SignalLimit);
+        Assert.True(await session.WaitForSettlementAsync(SignalLimit, CancellationToken.None));
+        await session.DisposeAsync().AsTask().WaitAsync(SignalLimit);
 
         Assert.True(session.IsSettled);
         Assert.False(session.IsUnknown);

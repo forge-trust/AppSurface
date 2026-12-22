@@ -4,7 +4,7 @@
 Run: python3 .github/tests/evidence_profile_study_sdk_tests.py
 """
 
-from hashlib import sha256
+from hashlib import sha1, sha256
 import json
 import os
 from pathlib import Path
@@ -65,6 +65,8 @@ class EvidenceProfileStudySdkTests(unittest.TestCase):
         definition["runner"].update(sdk="9.0.123", node="21.2.3", pnpm="8.7.6", aspire="7.4.5")
         replay = json.loads(ARM_SCRIPT.with_name("untimed-replay-parity.json").read_bytes())
         replay.update(schemaVersion=2, ordinaryReferenceSha256=definition["ordinaryReferenceSha256"])
+        workflow = (REPOSITORY / ".github/workflows/evidence-profile-replay.yml").read_bytes()
+        replay["replayWorkflowBlob"] = sha1(f"blob {len(workflow)}\0".encode() + workflow).hexdigest()
         for facts in replay["runnerFacts"].values():
             facts["toolchain"].update(dotnet="9.0.123", node="21.2.3", pnpm="8.7.6", aspire="7.4.5")
         replay_receipt = json.dumps(replay).encode()

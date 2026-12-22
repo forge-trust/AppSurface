@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
@@ -311,6 +312,17 @@ internal sealed class DocsSearchIndexProjectionCache
 /// </remarks>
 internal sealed record MarkdownDownloadSource(byte[] Bytes, string CanonicalPath);
 
+/// <summary>Read-only export projections captured from one pinned Docs snapshot.</summary>
+/// <param name="MarkdownFenceAssets">Distinct published module references with ordinal identifier and route equality.</param>
+/// <param name="RouteManifest">Public canonical routes and aliases for this snapshot.</param>
+/// <param name="ConceptPages">Version-switching concept pages in this snapshot.</param>
+/// <param name="Health">The health and diagnostics from the same harvest.</param>
+internal sealed record AppSurfaceDocsPinnedExportSnapshot(
+    IReadOnlySet<AppSurfaceDocsMarkdownFencePageAssetReference> MarkdownFenceAssets,
+    AppSurfaceDocsRouteManifest RouteManifest,
+    IReadOnlyList<AppSurfaceDocsConceptExportPage> ConceptPages,
+    DocHarvestHealthSnapshot Health);
+
 /// <summary>
 /// Service responsible for aggregating documentation from multiple harvesters and caching the results.
 /// </summary>
@@ -346,11 +358,16 @@ public class DocAggregator : IDisposable, IAsyncDisposable
     private readonly CachePolicy _docsCachePolicy;
     private readonly Func<DateTimeOffset> _utcNow;
     private readonly Guid _cacheScope = Guid.NewGuid();
-    private readonly object _markdownDownloadSourcesGate = new();
+    private readonly object _snapshotPublicationGate = new();
+    private CachedDocsSnapshot? _projectExportSnapshot;
     private long _cacheGeneration;
     private long _nextSnapshotSequence;
     private long _lastPublishedSnapshotSequence;
     private MarkdownDownloadSourceSnapshot? _activeMarkdownDownloadSources;
+    private FrozenSet<AppSurfaceDocsMarkdownFencePageAssetReference> _currentFenceAssets =
+        FrozenSet<AppSurfaceDocsMarkdownFencePageAssetReference>.Empty;
+    private FrozenSet<AppSurfaceDocsMarkdownFencePageAssetReference> _previousFenceAssets =
+        FrozenSet<AppSurfaceDocsMarkdownFencePageAssetReference>.Empty;
 
     internal AppSurfaceDocsHarvestLifetime HarvestLifetime { get; }
 
@@ -418,6 +435,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
 
     private sealed record CachedDocsSnapshot(
         Dictionary<string, DocNode> DocsByPath,
+        FrozenSet<AppSurfaceDocsMarkdownFencePageAssetReference> MarkdownFenceAssets,
         DocPathResolver PathResolver,
         DocRouteIdentityCatalog RouteIdentityCatalog,
         AppSurfaceDocsRouteManifest RouteManifest,
@@ -432,15 +450,16 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         string HarvestRunId,
         long Sequence)
     {
-        private readonly TaskCompletionSource<bool> _downloadSourcePublication =
+        private readonly TaskCompletionSource<bool> _publicationCompletion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Task<bool> DownloadSourcePublication => _downloadSourcePublication.Task;
+        /// <summary>Completes when publication of the snapshot's download sources and fence assets succeeds or is abandoned.</summary>
+        public Task<bool> Publication => _publicationCompletion.Task;
 
-        public bool HasPublishedDownloadSources =>
-            DownloadSourcePublication.IsCompletedSuccessfully && DownloadSourcePublication.Result;
+        public bool WasPublished =>
+            Publication.IsCompletedSuccessfully && Publication.Result;
 
-        public void CompleteDownloadSourcePublication(bool published) => _downloadSourcePublication.TrySetResult(published);
+        public void CompletePublication(bool published) => _publicationCompletion.TrySetResult(published);
     }
 
     /// <summary>Connects the snapshot produced by a scoped read to the commit outcome returned by Memo.</summary>
@@ -464,7 +483,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             }
             else
             {
-                snapshot.CompleteDownloadSourcePublication(false);
+                snapshot.CompletePublication(false);
             }
 
             return snapshot;
@@ -510,7 +529,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             }
             finally
             {
-                snapshot.CompleteDownloadSourcePublication(false);
+                snapshot.CompletePublication(false);
             }
 
             return snapshot;
@@ -923,6 +942,32 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         return snapshot.DocsByPath.Values.OrderBy(n => n.Path).ToList();
     }
 
+    /// <summary>Resolves the exact published module reference and its optional server-side reader.</summary>
+    /// <remarks>
+    /// A browser can receive HTML before refresh and first fetch the module afterward. Keep one preceding
+    /// publication's references per instance. A pinned export admits only its own inventory.
+    /// </remarks>
+    /// <param name="reference">The provider, asset, and route triple to match using ordinal equality.</param>
+    /// <param name="cancellationToken">Token observed while waiting for the snapshot.</param>
+    /// <returns>The authorized reference from the publication, or null for an unknown or expired route.</returns>
+    internal async ValueTask<AppSurfaceDocsMarkdownFencePageAssetReference?> FindPublishedMarkdownFenceAssetAsync(
+        AppSurfaceDocsMarkdownFencePageAssetReference reference,
+        CancellationToken cancellationToken)
+    {
+        await GetCachedDocsSnapshotAsync(waitForPublicationOnFreshHit: true).WaitAsync(cancellationToken);
+        lock (_snapshotPublicationGate)
+        {
+            if (Volatile.Read(ref _projectExportSnapshot) is { } pinned)
+            {
+                return pinned.MarkdownFenceAssets.TryGetValue(reference, out var match) ? match : null;
+            }
+
+            return _currentFenceAssets.TryGetValue(reference, out var current)
+                ? current
+                : _previousFenceAssets.TryGetValue(reference, out var previous) ? previous : null;
+        }
+    }
+
     /// <summary>
     /// Returns structured health for the current AppSurface Docs harvest snapshot.
     /// </summary>
@@ -1009,8 +1054,8 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             return null;
         }
 
-        var snapshot = await GetCachedDocsSnapshotAsync(waitForFreshDownloadSources: true).WaitAsync(cancellationToken);
-        if (!snapshot.HasPublishedDownloadSources)
+        var snapshot = await GetCachedDocsSnapshotAsync(waitForPublicationOnFreshHit: true).WaitAsync(cancellationToken);
+        if (!snapshot.WasPublished)
         {
             return null;
         }
@@ -1058,6 +1103,44 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var snapshot = await GetCachedDocsSnapshotAsync().WaitAsync(cancellationToken);
+        return BuildConceptExportPages(snapshot);
+    }
+
+    /// <summary>
+    /// Pins one immutable Docs snapshot for the lifetime of a project-backed export host and returns all export facts
+    /// projected from that exact snapshot.
+    /// </summary>
+    /// <remarks>
+    /// Once pinned, ordinary page, route, health, and Markdown-fence asset reads on this aggregator resolve through the
+    /// pinned snapshot. Cache invalidation cannot replace it while the export child remains alive. The short-lived
+    /// project-export host owns the pin until its process exits.
+    /// </remarks>
+    /// <param name="cancellationToken">Token observed while waiting for snapshot generation.</param>
+    /// <returns>All export-facing projections from the same snapshot sequence.</returns>
+    internal async Task<AppSurfaceDocsPinnedExportSnapshot> PinProjectExportSnapshotAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var snapshot = await GetCachedDocsSnapshotAsync().WaitAsync(cancellationToken);
+        var pinned = Interlocked.CompareExchange(ref _projectExportSnapshot, snapshot, null);
+        if (pinned is not null && !ReferenceEquals(pinned, snapshot))
+        {
+            throw new InvalidOperationException("This Docs runtime already pinned a different snapshot for project export.");
+        }
+
+        var health = snapshot.HarvestHealth with
+        {
+            Harvesters = snapshot.HarvestHealth.Harvesters.ToArray(),
+            Diagnostics = snapshot.HarvestHealth.Diagnostics.ToArray()
+        };
+        return new AppSurfaceDocsPinnedExportSnapshot(
+            snapshot.MarkdownFenceAssets,
+            snapshot.RouteManifest,
+            BuildConceptExportPages(snapshot),
+            health);
+    }
+
+    private static IReadOnlyList<AppSurfaceDocsConceptExportPage> BuildConceptExportPages(CachedDocsSnapshot snapshot)
+    {
         var landingSourcePaths = snapshot.PublicSections
             .Where(section => section.LandingDoc is not null)
             .Select(section => section.LandingDoc!.Path)
@@ -1215,7 +1298,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
     public void InvalidateCache()
     {
         // Use a monotonic generation so repeated refreshes cannot resurface a still-live pre-refresh snapshot.
-        lock (_markdownDownloadSourcesGate)
+        lock (_snapshotPublicationGate)
         {
             _activeMarkdownDownloadSources?.Release();
             _activeMarkdownDownloadSources = null;
@@ -1235,11 +1318,20 @@ public class DocAggregator : IDisposable, IAsyncDisposable
     /// The memoized cache entry is created with the configured absolute expiration from
     /// <see cref="AppSurfaceDocsOptions.CacheExpirationMinutes"/>.
     /// </remarks>
+    /// <param name="waitForPublicationOnFreshHit">
+    /// Set when reading a download or fence asset that depends on the producer confirming publication.
+    /// A stale hit can use the previous snapshot while its refresh runs.
+    /// </param>
     /// <returns>A cached snapshot containing both docs and search-index payload.</returns>
-    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync(bool waitForFreshDownloadSources = false) =>
-        HarvestLifetime.RunAsync(() => ReadCachedDocsSnapshotAsync(waitForFreshDownloadSources));
+    private Task<CachedDocsSnapshot> GetCachedDocsSnapshotAsync(bool waitForPublicationOnFreshHit = false)
+    {
+        var pinned = Volatile.Read(ref _projectExportSnapshot);
+        return pinned is not null
+            ? Task.FromResult(pinned)
+            : HarvestLifetime.RunAsync(() => ReadCachedDocsSnapshotAsync(waitForPublicationOnFreshHit));
+    }
 
-    private Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync(bool waitForFreshDownloadSources)
+    private Task<CachedDocsSnapshot> ReadCachedDocsSnapshotAsync(bool waitForPublicationOnFreshHit)
     {
         var generation = Interlocked.Read(ref _cacheGeneration);
         var inputs = new SnapshotHarvestInputs(
@@ -1252,7 +1344,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
             HarvestLifetime.RunAsync(() => BuildDocsSnapshotAsync(inputs, HarvestLifetime.Token));
 
         return HarvestLifetime.ScopedMemo is { } memo
-            ? ReadScopedSnapshotAsync(memo, generation, BuildSnapshotAsync, waitForFreshDownloadSources)
+            ? ReadScopedSnapshotAsync(memo, generation, BuildSnapshotAsync, waitForPublicationOnFreshHit)
             : ReadCustomMemoSnapshotAsync(generation, BuildSnapshotAsync);
     }
 
@@ -1345,8 +1437,12 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                 SnapshotCacheDuration.TotalMinutes);
 
             var markdownDownloadSourceSnapshot = new MarkdownDownloadSourceSnapshot(markdownDownloadSources);
+            var markdownFenceAssets = docsByPath.Values
+                .SelectMany(doc => doc.MarkdownFenceAssets ?? [])
+                .ToFrozenSet();
             return new CachedDocsSnapshot(
                 docsByPath,
+                markdownFenceAssets,
                 pathResolver,
                 finalRouteIdentityCatalog,
                 routeManifest,
@@ -1423,8 +1519,17 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                     var sanitizedContent = string.IsNullOrEmpty(n.Content)
                         ? string.Empty
                         : _sanitizer.Sanitize(n.Content) ?? string.Empty;
+                    var materializedFenceContent = AppSurfaceDocsMarkdownFenceHtmlMaterializer.MaterializeAfterSanitization(
+                        sanitizedContent,
+                        n.MarkdownFenceMounts);
 
-                    return n with { Content = sanitizedContent, CanonicalPath = null };
+                    return n with
+                    {
+                        Content = materializedFenceContent.Content,
+                        CanonicalPath = null,
+                        MarkdownFenceAssets = materializedFenceContent.Assets,
+                        MarkdownFenceMounts = null
+                    };
                 })
             .ToList();
 
@@ -1528,7 +1633,7 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         Memo memo,
         long generation,
         Func<Task<CachedDocsSnapshot>> build,
-        bool waitForFreshDownloadSources)
+        bool waitForPublicationOnFreshHit)
     {
         var publication = new ScopedSnapshotPublication(this, generation);
         MemoScopedRead<CachedDocsSnapshot> read;
@@ -1554,11 +1659,11 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         }
 
         await publication.ReadCompletedAsync(read);
-        if (waitForFreshDownloadSources && read.CommitReceipt is null)
+        if (waitForPublicationOnFreshHit && read.CommitReceipt is null)
         {
             // A fresh hit can see the cache entry before its producer has confirmed the write.
-            // Stale reads carry a refresh receipt and keep serving the previous download sources immediately.
-            await read.Value.DownloadSourcePublication;
+            // Stale reads carry a refresh receipt and can serve the previous snapshot immediately.
+            await read.Value.Publication;
         }
 
         return read.Value;
@@ -1566,30 +1671,30 @@ public class DocAggregator : IDisposable, IAsyncDisposable
 
     private ValueTask ReportSnapshotCommitFailureAsync(CachedDocsSnapshot snapshot)
     {
-        snapshot.CompleteDownloadSourcePublication(false);
+        snapshot.CompletePublication(false);
         return ReportSnapshotPublicationAsync(snapshot, AppSurfaceDocsHarvestProgressReporter.FailureStage.CacheCommit);
     }
 
     private async ValueTask PublishSnapshotAsync(long generation, CachedDocsSnapshot snapshot)
     {
-        if (snapshot.HasPublishedDownloadSources)
+        if (snapshot.WasPublished)
         {
             return;
         }
 
-        if (!HarvestLifetime.TryPublish(() => PublishMarkdownDownloadSources(generation, snapshot), out var outcome))
+        if (!HarvestLifetime.TryPublish(() => PublishSnapshotAssets(generation, snapshot), out var outcome))
         {
-            snapshot.CompleteDownloadSourcePublication(false);
+            snapshot.CompletePublication(false);
             return;
         }
 
-        if (outcome == DownloadSourcePublicationOutcome.Published)
+        if (outcome == SnapshotPublicationOutcome.Published)
         {
             await ReportSnapshotPublicationAsync(snapshot, failure: null);
         }
-        else if (outcome == DownloadSourcePublicationOutcome.Superseded)
+        else if (outcome == SnapshotPublicationOutcome.Superseded)
         {
-            snapshot.CompleteDownloadSourcePublication(false);
+            snapshot.CompletePublication(false);
             await ReportSnapshotPublicationAsync(
                 snapshot,
                 AppSurfaceDocsHarvestProgressReporter.FailureStage.PublicationSuperseded);
@@ -1626,35 +1731,38 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         AppSurfaceDocsHarvestDiagnostics.LogSafely(() =>
             _logger.LogWarning(exception, "AppSurface Docs could not report the snapshot commit outcome."));
 
-    private enum DownloadSourcePublicationOutcome
+    private enum SnapshotPublicationOutcome
     {
         Published,
         AlreadyPublished,
         Superseded
     }
 
-    private DownloadSourcePublicationOutcome PublishMarkdownDownloadSources(long generation, CachedDocsSnapshot snapshot)
+    private SnapshotPublicationOutcome PublishSnapshotAssets(long generation, CachedDocsSnapshot snapshot)
     {
-        lock (_markdownDownloadSourcesGate)
+        lock (_snapshotPublicationGate)
         {
-            if (snapshot.HasPublishedDownloadSources)
+            if (snapshot.WasPublished)
             {
-                return DownloadSourcePublicationOutcome.AlreadyPublished;
+                return SnapshotPublicationOutcome.AlreadyPublished;
             }
 
             if (Interlocked.Read(ref _cacheGeneration) != generation || snapshot.Sequence < _lastPublishedSnapshotSequence)
             {
                 snapshot.MarkdownDownloadSources.Release();
-                return DownloadSourcePublicationOutcome.Superseded;
+                return SnapshotPublicationOutcome.Superseded;
             }
 
             // Same-generation stale-while-revalidate requests may still hold the previous snapshot. Let that source map
             // remain reachable through its snapshot until the memo cache replaces it; explicit invalidation releases the
             // active map before moving to a new generation.
+            // Rotate only on successful publication, never on a request, invalidation or superseded harvest.
+            _previousFenceAssets = _currentFenceAssets;
+            _currentFenceAssets = snapshot.MarkdownFenceAssets;
             _activeMarkdownDownloadSources = snapshot.MarkdownDownloadSources;
             _lastPublishedSnapshotSequence = snapshot.Sequence;
-            snapshot.CompleteDownloadSourcePublication(true);
-            return DownloadSourcePublicationOutcome.Published;
+            snapshot.CompletePublication(true);
+            return SnapshotPublicationOutcome.Published;
         }
     }
 
@@ -1998,6 +2106,11 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                 or DocHarvestDiagnosticCodes.JavaScriptMalformedPublicDoclet
                 or DocHarvestDiagnosticCodes.JavaScriptLifecycleConflict
                 or DocHarvestDiagnosticCodes.JavaScriptMalformedLifecycle);
+        }
+
+        if (harvester is MarkdownHarvester && ParticipatesInStrictHealth(harvester))
+        {
+            return diagnostics.FirstOrDefault(DocHarvestDiagnosticCodes.IsBlockingMarkdownFence);
         }
 
         if (harvester is not PythonDocHarvester || !ParticipatesInStrictHealth(harvester))
@@ -3557,15 +3670,16 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                 continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(readmeNode.Content) || readmeNode.Metadata != null)
+            var hasReadmeContent = !string.IsNullOrWhiteSpace(readmeNode.Content);
+            if (hasReadmeContent || readmeNode.Metadata != null)
             {
                 var readmeMetadata = PrepareNamespaceReadmeMetadata(
                     readmeNode.Metadata,
                     readmeNode.Path,
                     namespaceNode.Metadata);
-                var mergedContent = string.IsNullOrWhiteSpace(readmeNode.Content)
-                    ? namespaceNode.Content
-                    : MergeNamespaceIntroIntoContent(namespaceNode.Content, readmeNode.Content);
+                var mergedContent = hasReadmeContent
+                    ? MergeNamespaceIntroIntoContent(namespaceNode.Content, readmeNode.Content)
+                    : namespaceNode.Content;
                 var mergedMetadata = DocMetadata.Merge(readmeMetadata, namespaceNode.Metadata);
                 if (namespaceNode.Metadata?.Contributor?.HideContributorInfo == true
                     && mergedMetadata is { Contributor: not null })
@@ -3577,33 +3691,36 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                 }
 
                 var mergedOutline = CombineOutlines(readmeNode.Outline, namespaceNode.Outline);
+                var mergedNamespaceNode = namespaceNode with
+                {
+                    Title = mergedMetadata?.Title ?? namespaceNode.Title,
+                    Metadata = mergedMetadata,
+                    Outline = mergedOutline,
+                    RichAuthoringTabsTokens = (namespaceNode.RichAuthoringTabsTokens ?? [])
+                        .Concat(readmeNode.RichAuthoringTabsTokens ?? [])
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray()
+                };
+
+                var namespaceIndex = nodes.FindIndex(n => string.Equals(n.Path, namespaceNode.Path, StringComparison.OrdinalIgnoreCase));
                 if (namespaceNode.CSharpNamespaceDocument is { } typedNamespace)
                 {
                     var effectiveEntryPoints = mergedMetadata?.EntryPoints ?? typedNamespace.EntryPoints;
-                    var introHtml = string.IsNullOrWhiteSpace(readmeNode.Content)
-                        ? typedNamespace.IntroHtml
-                        : MergeNamespaceIntroIntoContent(string.Empty, readmeNode.Content);
+                    var introHtml = hasReadmeContent
+                        ? MergeNamespaceIntroIntoContent(string.Empty, readmeNode.Content)
+                        : typedNamespace.IntroHtml;
                     if (renderEntryPointPanel)
                     {
                         var entryPointDiagnostics = ValidateTypedNamespaceEntryPoints(
                             namespaceName,
                             mergedOutline ?? [],
                             effectiveEntryPoints);
-                        diagnostics.AddRange(entryPointDiagnostics);
-                        foreach (var diagnostic in entryPointDiagnostics)
-                        {
-                            logger.LogWarning(
-                                "AppSurface Docs namespace README warning {Code}: {Problem} Cause: {Cause} Fix: {Fix}",
-                                diagnostic.Code,
-                                diagnostic.Problem,
-                                diagnostic.Cause,
-                                diagnostic.Fix);
-                        }
+                        RecordEntryPointDiagnostics(entryPointDiagnostics);
                     }
 
                     var mergedTypedNamespace = typedNamespace with
                     {
-                        Title = mergedMetadata?.Title ?? namespaceNode.Title,
+                        Title = mergedNamespaceNode.Title,
                         IntroHtml = introHtml,
                         EntryPoints = effectiveEntryPoints,
                         Outline = mergedOutline ?? [],
@@ -3614,22 +3731,17 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                                 effectiveEntryPoints)
                             : typedNamespace.ReaderText
                     };
-                    var mergedTypedNode = namespaceNode with
+                    var mergedTypedNode = mergedNamespaceNode with
                     {
-                        Title = mergedMetadata?.Title ?? namespaceNode.Title,
-                        Metadata = mergedMetadata,
-                        Outline = mergedOutline,
                         CSharpNamespaceDocument = mergedTypedNamespace,
-                        RichAuthoringTabsTokens = (namespaceNode.RichAuthoringTabsTokens ?? [])
-                            .Concat(readmeNode.RichAuthoringTabsTokens ?? [])
-                            .Distinct(StringComparer.Ordinal)
-                            .ToArray()
+                        MarkdownFenceAssets = hasReadmeContent
+                            ? readmeNode.MarkdownFenceAssets
+                            : namespaceNode.MarkdownFenceAssets
                     };
 
-                    var typedNamespaceIndex = nodes.FindIndex(n => string.Equals(n.Path, namespaceNode.Path, StringComparison.OrdinalIgnoreCase));
-                    if (typedNamespaceIndex >= 0)
+                    if (namespaceIndex >= 0)
                     {
-                        nodes[typedNamespaceIndex] = mergedTypedNode;
+                        nodes[namespaceIndex] = mergedTypedNode;
                         namespaceNodes[namespaceName] = mergedTypedNode;
                     }
 
@@ -3644,31 +3756,15 @@ public class DocAggregator : IDisposable, IAsyncDisposable
                         mergedOutline,
                         mergedMetadata?.EntryPoints);
                     mergedContent = panelResult.Content;
-                    diagnostics.AddRange(panelResult.Diagnostics);
-                    foreach (var diagnostic in panelResult.Diagnostics)
-                    {
-                        logger.LogWarning(
-                            "AppSurface Docs namespace README warning {Code}: {Problem} Cause: {Cause} Fix: {Fix}",
-                            diagnostic.Code,
-                            diagnostic.Problem,
-                            diagnostic.Cause,
-                            diagnostic.Fix);
-                    }
+                    RecordEntryPointDiagnostics(panelResult.Diagnostics);
                 }
 
-                var mergedNamespaceNode = namespaceNode with
+                mergedNamespaceNode = mergedNamespaceNode with
                 {
-                    Title = mergedMetadata?.Title ?? namespaceNode.Title,
                     Content = mergedContent,
-                    Metadata = mergedMetadata,
-                    Outline = mergedOutline,
-                    RichAuthoringTabsTokens = (namespaceNode.RichAuthoringTabsTokens ?? [])
-                        .Concat(readmeNode.RichAuthoringTabsTokens ?? [])
-                        .Distinct(StringComparer.Ordinal)
-                        .ToArray()
+                    MarkdownFenceAssets = MergeMarkdownFenceAssets(namespaceNode, readmeNode)
                 };
 
-                var namespaceIndex = nodes.FindIndex(n => string.Equals(n.Path, namespaceNode.Path, StringComparison.OrdinalIgnoreCase));
                 if (namespaceIndex >= 0)
                 {
                     nodes[namespaceIndex] = mergedNamespaceNode;
@@ -3679,6 +3775,30 @@ public class DocAggregator : IDisposable, IAsyncDisposable
         }
 
         return diagnostics;
+
+        void RecordEntryPointDiagnostics(IReadOnlyList<DocHarvestDiagnostic> warnings)
+        {
+            diagnostics.AddRange(warnings);
+            foreach (var warning in warnings)
+            {
+                logger.LogWarning(
+                    "AppSurface Docs namespace README warning {Code}: {Problem} Cause: {Cause} Fix: {Fix}",
+                    warning.Code,
+                    warning.Problem,
+                    warning.Cause,
+                    warning.Fix);
+            }
+        }
+    }
+
+    private static IReadOnlyList<AppSurfaceDocsMarkdownFencePageAssetReference> MergeMarkdownFenceAssets(
+        DocNode first,
+        DocNode second)
+    {
+        return (first.MarkdownFenceAssets ?? [])
+            .Concat(second.MarkdownFenceAssets ?? [])
+            .Distinct()
+            .ToArray();
     }
 
     private static string BuildTypedNamespaceReaderText(

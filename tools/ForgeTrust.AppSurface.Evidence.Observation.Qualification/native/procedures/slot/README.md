@@ -40,6 +40,11 @@ the [N03 result](https://github.com/forge-trust/AppSurface/blob/main/tools/Forge
 the final newline, and compare the live worker and broker identities. Only the
 original protected execution can produce the native result.
 
+After reading the dispatcher, the worker starts a fixture only if the deadline
+is strictly later than the current monotonic time plus 665 seconds. This allows
+630 seconds for the fixture, 30 for retention and 5 for finalization. Comparing
+absolute deadlines keeps rounding from admitting a fixture at the cutoff.
+
 If that fixture fails and the fixed retainer returns its archive, `execute_case`
 saves those unchanged bytes to the exclusive `native-private.tar` output before
 rethrowing the original failure. Save expiry, an occupied destination, or an I/O

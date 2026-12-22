@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using CliFx;
 using FakeItEasy;
 using Microsoft.Extensions.Logging;
@@ -92,9 +93,8 @@ public class ExportSourceResolverTests
     {
         var fakeProcess = new FakeTargetAppProcess();
         var factory = new FakeTargetAppProcessFactory(_ => fakeProcess);
-        var resolver = CreateResolver(
-            factory,
-            new TestHttpHelpers.Factory(TestHttpHelpers.FixedStatus(System.Net.HttpStatusCode.OK)));
+        var httpFactory = new TestHttpHelpers.Factory(TestHttpHelpers.FixedStatus(System.Net.HttpStatusCode.OK));
+        var resolver = CreateResolver(factory, httpFactory);
         resolver.ListeningUrlTimeout = TimeSpan.FromSeconds(1);
         resolver.AppReadyTimeout = TimeSpan.FromSeconds(1);
         resolver.AppReadyPollInterval = TimeSpan.FromMilliseconds(10);
@@ -116,6 +116,135 @@ public class ExportSourceResolverTests
         Assert.Equal("http://127.0.0.1:5010", result.BaseUrl);
         Assert.True(fakeProcess.Started);
         Assert.False(fakeProcess.Disposed);
+        Assert.Equal(["ExportEngine"], httpFactory.RequestedClientNames);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Now listening on: http://0.0.0.0:5012")]
+    public async Task StartForPrivateHandoffAsync_UsesNeitherListenerLogsNorAnHttpProbe(string? line)
+    {
+        var process = new FakeTargetAppProcess();
+        process.OnStart = () =>
+        {
+            if (line is not null)
+            {
+                process.EmitOutput(line);
+            }
+
+            process.EmitError("diagnostic");
+        };
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        resolver.ListeningUrlTimeout = TimeSpan.Zero;
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false);
+
+        await using var child = await resolver.StartForPrivateHandoffAsync(request, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Same(process, child);
+        Assert.True(process.Started);
+        Assert.False(child.HasExited);
+        Assert.False(process.Disposed);
+    }
+
+    [Fact]
+    public async Task StartForPrivateHandoffAsync_RejectsUrlSources()
+    {
+        var process = new FakeTargetAppProcess();
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        var request = new ExportSourceRequest(ExportSourceKind.Url, "http://localhost:5012", null, [], false);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => resolver.StartForPrivateHandoffAsync(request, CancellationToken.None));
+        Assert.False(process.Started);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartForPrivateHandoffAsync_DisposesOnCancellationOrExitDuringStart(bool cancel)
+    {
+        var process = new FakeTargetAppProcess();
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false);
+        using var cancellation = new CancellationTokenSource();
+        process.OnStart = cancel ? cancellation.Cancel : process.TriggerExit;
+
+        if (cancel)
+        {
+            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                resolver.StartForPrivateHandoffAsync(request, cancellation.Token));
+            Assert.Equal(cancellation.Token, error.CancellationToken);
+        }
+        else
+        {
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                resolver.StartForPrivateHandoffAsync(request, cancellation.Token));
+            Assert.Contains("before it became ready", failure.Message, StringComparison.Ordinal);
+        }
+
+        Assert.True(process.Disposed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartupFailureSurvivesDisposalFailure(bool privateHandoff)
+    {
+        var failure = new InvalidOperationException("start failed");
+        var cleanup = new IOException("stop failed");
+        var process = new FakeTargetAppProcess { OnStart = () => throw failure, DisposeException = cleanup };
+        var logger = A.Fake<ILogger>();
+        A.CallTo(() => _loggerFactory.CreateLogger(A<string>._)).Returns(logger);
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => privateHandoff
+            ? (Task)resolver.StartForPrivateHandoffAsync(request, CancellationToken.None)
+            : resolver.ResolveAsync(request));
+
+        Assert.Same(failure, error);
+        Assert.True(process.Disposed);
+        var warning = Assert.Single(Fake.GetCalls(logger), call => call.Method.Name == nameof(ILogger.Log));
+        Assert.Equal(LogLevel.Warning, warning.Arguments[0]);
+        Assert.Same(cleanup, warning.Arguments[3]);
+    }
+
+    [Fact]
+    public async Task PrivateHandoffCancellationSurvivesDisposalAndWarningFailures()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var process = new FakeTargetAppProcess
+        {
+            OnStart = cancellation.Cancel,
+            DisposeException = new IOException("stop failed")
+        };
+        var logger = A.Fake<ILogger>();
+        A.CallTo(() => _loggerFactory.CreateLogger(A<string>._)).Returns(logger);
+        A.CallTo(logger).Where(call => call.Method.Name == nameof(ILogger.Log))
+            .Throws(new InvalidOperationException("logger failed"));
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false);
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            resolver.StartForPrivateHandoffAsync(request, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.True(process.Disposed);
+        Assert.Contains(Fake.GetCalls(logger), call => call.Method.Name == nameof(ILogger.Log));
+    }
+
+    [Fact]
+    public async Task StartForPrivateHandoffAsync_PreCanceledTokenDoesNotStartTheProcess()
+    {
+        var process = new FakeTargetAppProcess();
+        var resolver = CreateResolver(new FakeTargetAppProcessFactory(_ => process), new ThrowingHttpClientFactory());
+        var request = new ExportSourceRequest(ExportSourceKind.Dll, "/tmp/site.dll", null, [], false);
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            resolver.StartForPrivateHandoffAsync(request, cancellation.Token));
+        Assert.False(process.Started);
     }
 
     [Fact]
@@ -616,6 +745,136 @@ public class ExportSourceResolverTests
         Assert.Contains("Release", capturedPublishArgs);
         Assert.Contains("-o", capturedPublishArgs);
         Assert.Contains(Path.Combine(tempDir.FullPath, "bin", "razorwire-export"), capturedPublishArgs);
+    }
+
+    [Theory]
+    [InlineData("razorwire-project-publish.lock", "already in use")]
+    [InlineData("publish", "isolated project publish directory already exists")]
+    public async Task ResolveLaunchRequestAsync_Should_Preserve_A_Preexisting_Private_Run(
+        string existingEntry,
+        string expectedMessage)
+    {
+        using var tempDir = new TempDirectory();
+        var projectPath = TestPathUtils.PathUnder(tempDir.FullPath, "MySite.csproj");
+        await File.WriteAllTextAsync(projectPath, "<Project />");
+        var run = TestPathUtils.PathUnder(tempDir.FullPath, "run");
+        Directory.CreateDirectory(run);
+        var existing = TestPathUtils.PathUnder(run, existingEntry);
+        if (existingEntry == "publish")
+        {
+            Directory.CreateDirectory(existing);
+            existing = TestPathUtils.PathUnder(existing, "owner.txt");
+        }
+
+        await File.WriteAllTextAsync(existing, "other-run");
+        var executor = A.Fake<ICommandExecutor>();
+        A.CallTo(() => executor.ExecuteCommandAsync(
+                A<string>._,
+                A<IReadOnlyList<string>>._,
+                A<string>._,
+                A<CancellationToken>._))
+            .Returns(new ProcessResult(0, "MySite", string.Empty));
+        var resolver = CreateResolver(
+            new FakeTargetAppProcessFactory(_ => new FakeTargetAppProcess()),
+            new ThrowingHttpClientFactory(),
+            executor);
+        var request = new ExportSourceRequest(ExportSourceKind.Project, projectPath, null, [], false)
+        {
+            PrivateRunDirectory = run
+        };
+
+        var error = await Assert.ThrowsAsync<CommandException>(() => resolver.ResolveLaunchRequestAsync(request));
+
+        Assert.Contains(expectedMessage, error.Message, StringComparison.Ordinal);
+        Assert.Equal("other-run", await File.ReadAllTextAsync(existing));
+        A.CallTo(() => executor.ExecuteCommandAsync(
+                A<string>._,
+                A<IReadOnlyList<string>>.That.Matches(args => args.Count != 0 && args[0] == "publish"),
+                A<string>._,
+                A<CancellationToken>._))
+            .MustNotHaveHappened();
+    }
+
+    [Fact]
+    public async Task ResolveLaunchRequestAsync_Should_Isolate_Concurrent_Project_Publishes()
+    {
+        using var tempDir = new TempDirectory();
+        var projectPath = TestPathUtils.PathUnder(tempDir.FullPath, "src", "MySite.csproj");
+        Directory.CreateDirectory(Path.GetDirectoryName(projectPath)!);
+        await File.WriteAllTextAsync(
+            projectPath,
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <OutputType>Exe</OutputType>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+
+        var runOne = TestPathUtils.PathUnder(tempDir.FullPath, "runs", "one");
+        var runTwo = TestPathUtils.PathUnder(tempDir.FullPath, "runs", "two");
+        var bothPublishing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var capturedPublishArgs = new ConcurrentBag<IReadOnlyList<string>>();
+        var executor = A.Fake<ICommandExecutor>();
+        A.CallTo(() => executor.ExecuteCommandAsync(
+                A<string>._,
+                A<IReadOnlyList<string>>._,
+                A<string>._,
+                A<CancellationToken>._))
+            .ReturnsLazily(async (string _, IReadOnlyList<string> args, string _, CancellationToken token) =>
+            {
+                if (args.Contains("-getProperty:AssemblyName"))
+                {
+                    return new ProcessResult(0, "MySite", string.Empty);
+                }
+
+                if (args.Count > 0 && args[0] == "publish")
+                {
+                    capturedPublishArgs.Add(args.ToArray());
+                    if (capturedPublishArgs.Count == 2)
+                    {
+                        bothPublishing.TrySetResult();
+                    }
+
+                    await bothPublishing.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+                    var outputIndex = args.ToList().IndexOf("-o");
+                    var outputDirectory = args[outputIndex + 1];
+                    Directory.CreateDirectory(outputDirectory);
+                    File.WriteAllText(TestPathUtils.PathUnder(outputDirectory, "MySite.dll"), string.Empty);
+                }
+
+                return new ProcessResult(0, string.Empty, string.Empty);
+            });
+
+        var resolver = CreateResolver(
+            new FakeTargetAppProcessFactory(_ => new FakeTargetAppProcess()),
+            new TestHttpHelpers.Factory(TestHttpHelpers.FixedStatus(System.Net.HttpStatusCode.OK)),
+            executor);
+        var requestOne = new ExportSourceRequest(ExportSourceKind.Project, projectPath, "net10.0", [], false)
+        {
+            PrivateRunDirectory = runOne
+        };
+        var requestTwo = new ExportSourceRequest(ExportSourceKind.Project, projectPath, "net10.0", [], false)
+        {
+            PrivateRunDirectory = runTwo
+        };
+
+        var resolved = await Task.WhenAll(
+            resolver.ResolveLaunchRequestAsync(requestOne),
+            resolver.ResolveLaunchRequestAsync(requestTwo));
+
+        Assert.Equal(2, capturedPublishArgs.Count);
+        Assert.NotEqual(resolved[0].SourceValue, resolved[1].SourceValue);
+        Assert.Contains(TestPathUtils.PathUnder(runOne, "publish"), capturedPublishArgs.Single(args => args.Contains(TestPathUtils.PathUnder(runOne, "artifacts"))));
+        Assert.Contains(TestPathUtils.PathUnder(runTwo, "publish"), capturedPublishArgs.Single(args => args.Contains(TestPathUtils.PathUnder(runTwo, "artifacts"))));
+        Assert.Contains(TestPathUtils.PathUnder(runOne, "artifacts"), capturedPublishArgs.Single(args => args.Contains(TestPathUtils.PathUnder(runOne, "artifacts"))));
+        Assert.Contains(TestPathUtils.PathUnder(runTwo, "artifacts"), capturedPublishArgs.Single(args => args.Contains(TestPathUtils.PathUnder(runTwo, "artifacts"))));
+        Assert.All(capturedPublishArgs, args =>
+        {
+            Assert.DoesNotContain(args, argument => argument.StartsWith("-p:BaseIntermediateOutputPath=", StringComparison.Ordinal));
+            Assert.DoesNotContain(args, argument => argument.StartsWith("-p:MSBuildProjectExtensionsPath=", StringComparison.Ordinal));
+        });
     }
 
     [Fact]
@@ -1241,40 +1500,6 @@ public class ExportSourceResolverTests
         }
 
         public ITargetAppProcess Create(ProcessLaunchSpec spec) => _factory(spec);
-    }
-
-    private sealed class FakeTargetAppProcess : ITargetAppProcess
-    {
-        public event Action<string>? OutputLineReceived;
-        public event Action<string>? ErrorLineReceived;
-        public event Action? Exited;
-
-        public bool HasExited { get; private set; }
-        public bool Started { get; private set; }
-        public bool Disposed { get; private set; }
-        public Action? OnStart { get; set; }
-
-        public void Start()
-        {
-            Started = true;
-            OnStart?.Invoke();
-        }
-
-        public void EmitOutput(string line) => OutputLineReceived?.Invoke(line);
-        public void EmitError(string line) => ErrorLineReceived?.Invoke(line);
-
-        public void TriggerExit()
-        {
-            HasExited = true;
-            Exited?.Invoke();
-        }
-
-        public ValueTask DisposeAsync()
-        {
-            Disposed = true;
-            HasExited = true;
-            return ValueTask.CompletedTask;
-        }
     }
 
     private sealed class ThrowingHttpClientFactory : IHttpClientFactory

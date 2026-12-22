@@ -21,7 +21,9 @@ The [merged candidate](https://github.com/forge-trust/AppSurface/pull/956) has a
 For rehearsal, set `FEED` to a new absolute folder, `VERSION` to one exact normalized lowercase version and `OUT` to a fresh private evidence root. From the repository root, pack the adapter, pure library, OIDC and all their packable AppSurface project dependencies. At this revision those dependencies are Core, Console, Deployment, Aspire, Auth and Auth.AspNetCore. Use normal shared caches for these packs. Repeat this command with `PROJECT` set to each project path. Never pack the internal worker separately.
 
 ```sh
-DOTNET="$HOME/.dotnet/dotnet"
+# Put the intended host first on PATH. Check its SDK against global.json before packing.
+DOTNET="$(command -v dotnet)"
+"$DOTNET" --version
 "$DOTNET" pack "$PROJECT" -c Release -p:Version="$VERSION" -p:PackageVersion="$VERSION" \
   -p:RestoreLockedMode=true -m:1 --disable-build-servers -o "$FEED"
 ```

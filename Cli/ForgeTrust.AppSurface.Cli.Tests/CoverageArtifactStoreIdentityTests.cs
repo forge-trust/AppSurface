@@ -9,6 +9,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Simulated reopen observations and native private metadata checks; no simulated remount is native lifecycle evidence.</summary>
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageArtifactStoreIdentityTests
 {
     private const string Persisted = "FileObjectIdentity { DeviceOrVolume = 16777232, FileId = 930550216 }";
