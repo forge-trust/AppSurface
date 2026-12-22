@@ -50,6 +50,8 @@ The repository selector adds `darwin-arm64-keycloak` and `linux-arm64-keycloak` 
 
 The same-source installed collector rebuilds the declared test project with Coverlet 10.0.1 and retains indexed original reports and project timings. The build imports the exact selected set of captures and independently verifies v3 composition and acceptance for the pinned base, source, SDK, configuration, run and attempt. The Ubuntu primary still supplies the full-solution aggregate gate. The native measurements contribute to the existing Codecov-mode patch gate, with the same thresholds, tolerance and accounting limits.
 
+The [Linux ARM64 capture step](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) starts the Keycloak collector with `umask 077`. Its child processes inherit the mask so that VSTest session directories allow only the owner to access them. Use the same mask when reproducing the capture locally. A more permissive mask can cause VSTest to return a failure after every test passes.
+
 The ARM64 tests exercise the instrumented worker and adapter. Extracted-package qualification separately proves runtime closure, pinned Keycloak, required seed, real browser login/logout, the 30-second stop bound and stop-before-clean.
 
 ### Rollout qualification

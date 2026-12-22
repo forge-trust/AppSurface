@@ -18,7 +18,7 @@ import zipfile
 DOCS = "ForgeTrust.AppSurface.Docs"
 ASSET_PACKAGE = "treesitter.dotnet"
 TREE_SITTER = "TreeSitter.DotNet"
-SDK_VERSION = "10.0.402"
+SDK_VERSION = "10.0.405"
 HOST_ARCHITECTURES = {
     "linux-arm": "Arm",
     "linux-arm64": "Arm64",
