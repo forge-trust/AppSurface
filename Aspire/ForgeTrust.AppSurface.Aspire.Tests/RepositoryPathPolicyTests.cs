@@ -404,7 +404,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
     [Fact]
     [Trait("TestHost", "path-policy-b")]
-    public async Task Operation_DistributedReportsMatchLocalComparisonAndRejectMissingOrMismatchedReports()
+    public async Task Operation_DistributedReportsMatchLocalComparisonAndRequireEveryWorker()
     {
         const string webPath = "Web/NewWebPaths.cs";
         const string verifier = "tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyExample.cs";
@@ -494,26 +494,28 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var plan = await repository.RunPathPolicyPhaseAsync("main", "plan", null, reports);
         AssertExitCode(plan, 0);
         Assert.Equal("distributed", await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "route")));
-        foreach (var phase in new[] { "base", "head" })
+        // Head and base use independent snapshots and write different files. Pair them as in CI,
+        // keeping the test bounded to two workers even when the matrix grows.
+        foreach (var shard in PathPolicyShard.Names)
+            await Task.WhenAll(CaptureAsync("base", shard), CaptureAsync("head", shard));
+
+        async Task CaptureAsync(string phase, string shard)
         {
-            foreach (var shard in PathPolicyShard.Names)
+            var worker = await repository.RunPathPolicyPhaseAsync("main", phase, shard, reports);
+            AssertExitCode(worker, 0);
+            Assert.True(File.Exists(TestPathUtils.PathUnder(reports, $"{phase}-{shard}.json")),
+                $"The {phase}/{shard} worker did not publish its report.");
+            if (phase == "head" && shard.StartsWith("projects-", StringComparison.Ordinal))
             {
-                var worker = await repository.RunPathPolicyPhaseAsync("main", phase, shard, reports);
-                AssertExitCode(worker, 0);
-                Assert.True(File.Exists(TestPathUtils.PathUnder(reports, $"{phase}-{shard}.json")),
-                    $"The {phase}/{shard} worker did not publish its report.");
-                if (phase == "head" && shard.StartsWith("projects-", StringComparison.Ordinal))
-                {
-                    var configuration = shard["projects-".Length..];
-                    Assert.Contains($"head {configuration}: compiler-hosted analyzer accepted 3 sources for src/ForgeTrust.CoreFixture.csproj|net10.0|{configuration}",
-                        worker.StandardOutput, StringComparison.Ordinal);
-                    Assert.Contains($"head {configuration}: compiler-hosted analyzer accepted 2 sources for lib/BatchFixture.csproj|net10.0|{configuration}",
-                        worker.StandardOutput, StringComparison.Ordinal);
-                    Assert.DoesNotContain("sources for disabled/DisabledFixture.csproj|", worker.StandardOutput, StringComparison.Ordinal);
-                    Assert.True(Regex.IsMatch(worker.StandardOutput,
-                            $@"head {configuration}: batch admitted (?:[2-9]|[1-9][0-9]+) of [0-9]+ owners"),
-                        $"Expected a compatible SDK batch for {shard}.{Environment.NewLine}{worker.Output}");
-                }
+                var configuration = shard["projects-".Length..];
+                Assert.Contains($"head {configuration}: compiler-hosted analyzer accepted 3 sources for src/ForgeTrust.CoreFixture.csproj|net10.0|{configuration}",
+                    worker.StandardOutput, StringComparison.Ordinal);
+                Assert.Contains($"head {configuration}: compiler-hosted analyzer accepted 2 sources for lib/BatchFixture.csproj|net10.0|{configuration}",
+                    worker.StandardOutput, StringComparison.Ordinal);
+                Assert.DoesNotContain("sources for disabled/DisabledFixture.csproj|", worker.StandardOutput, StringComparison.Ordinal);
+                Assert.True(Regex.IsMatch(worker.StandardOutput,
+                        $@"head {configuration}: batch admitted (?:[2-9]|[1-9][0-9]+) of [0-9]+ owners"),
+                    $"Expected a compatible SDK batch for {shard}.{Environment.NewLine}{worker.Output}");
             }
         }
 
@@ -552,6 +554,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Equal(local.StandardError, distributed.StandardError);
 
         var missingReport = TestPathUtils.PathUnder(reports, "base-consumers-Debug.json");
+        var original = await File.ReadAllBytesAsync(missingReport);
         File.Delete(missingReport);
         var missing = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
         AssertExitCode(missing, 2);
@@ -559,8 +562,32 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         var restoredWorker = await repository.RunPathPolicyPhaseAsync("main", "base", "consumers-Debug", reports);
         AssertExitCode(restoredWorker, 0);
+        Assert.Equal(original, await File.ReadAllBytesAsync(missingReport));
+    }
 
-        var mismatchedReport = TestPathUtils.PathUnder(reports, "head-projects-Debug.json");
+    [Fact]
+    [Trait("TestHost", "path-policy-b")]
+    public async Task Operation_DistributedReportsRejectMalformedCorruptAndMismatchedInputs()
+    {
+        const string path = "src/ExistingPaths.cs";
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["src/Sample.csproj"] = PathPolicyRepository.ClassLibraryProject(),
+                [path] = PathPolicyRepository.LegacyProductionSource,
+            });
+        await repository.CreateBranchAsync("report-integrity", new Dictionary<string, string>
+        {
+            [path] = "// Shift the call\n" + PathPolicyRepository.LegacyProductionSource,
+        });
+
+        // The verifier must reject the first damaged report before reading the next worker.
+        // Reproduce this with one small owner, independently of the full comparison fixture.
+        var reports = repository.CreateReportsDirectory();
+        var shard = PathPolicyShard.Names.First();
+        var worker = await repository.RunPathPolicyPhaseAsync("main", "head", shard, reports);
+        AssertExitCode(worker, 0);
+        var mismatchedReport = TestPathUtils.PathUnder(reports, $"head-{shard}.json");
         var contents = await File.ReadAllTextAsync(mismatchedReport);
         Assert.Contains("src/ExistingPaths.cs", contents, StringComparison.Ordinal);
         await File.WriteAllTextAsync(mismatchedReport, "{ invalid json");
@@ -570,18 +597,18 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         await File.WriteAllTextAsync(mismatchedReport, contents.Replace("src/ExistingPaths.cs", "src/Other.cs", StringComparison.Ordinal));
         var corrupt = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
         AssertExitCode(corrupt, 2);
-        Assert.Contains("head-projects-Debug.json' does not match this comparison", corrupt.StandardError, StringComparison.Ordinal);
+        Assert.Contains($"head-{shard}.json' does not match this comparison", corrupt.StandardError, StringComparison.Ordinal);
 
         File.Delete(mismatchedReport);
         var ordinaryReports = TestPathUtils.PathUnder(reports, "ordinary");
         var ordinary = await repository.RunPathPolicyPhaseAsync("HEAD", "plan", null, ordinaryReports);
         AssertExitCode(ordinary, 0);
         Assert.Equal("ordinary", await File.ReadAllTextAsync(TestPathUtils.PathUnder(ordinaryReports, "route")));
-        var differentComparisonWorker = await repository.RunPathPolicyPhaseAsync("HEAD", "head", "projects-Debug", reports);
+        var differentComparisonWorker = await repository.RunPathPolicyPhaseAsync("HEAD", "head", shard, reports);
         AssertExitCode(differentComparisonWorker, 0);
         var mismatched = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
         AssertExitCode(mismatched, 2);
-        Assert.Contains("head-projects-Debug.json' does not match this comparison", mismatched.StandardError, StringComparison.Ordinal);
+        Assert.Contains($"head-{shard}.json' does not match this comparison", mismatched.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
