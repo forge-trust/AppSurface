@@ -11,6 +11,59 @@ public sealed class DurableTemplateStagingTests : IDisposable
         Directory.CreateDirectory(_root);
     }
 
+    [Fact]
+    public void CleanupRequiresAnExistingTreeAndLeavesItsContentsInPlace()
+    {
+        var cache = TestPathUtils.PathUnder(_root, ".nuget", "packages");
+        Assert.ThrowsAny<IOException>(() => DurableTemplateStaging.RequireRegularTree(cache));
+
+        Directory.CreateDirectory(cache);
+        var first = TestPathUtils.PathUnder(cache, "first");
+        var second = TestPathUtils.PathUnder(cache, "second");
+        File.WriteAllText(first, "one");
+        File.WriteAllText(second, "two");
+
+        DurableTemplateStaging.RequireRegularTree(_root);
+
+        Assert.Equal("one", File.ReadAllText(first));
+        Assert.Equal("two", File.ReadAllText(second));
+    }
+
+    [DirectorySymlinkFact]
+    public void CleanupRejectsLinkedDirectoriesInGeneratedOutputAndAboveTheRequestedRoot()
+    {
+        var owned = TestPathUtils.PathUnder(_root, "owned");
+        var generated = TestPathUtils.PathUnder(owned, "obj", ".cache");
+        var external = TestPathUtils.PathUnder(_root, "external");
+        var target = TestPathUtils.PathUnder(external, "packages");
+        Directory.CreateDirectory(generated);
+        Directory.CreateDirectory(target);
+        var link = TestPathUtils.PathUnder(generated, "link");
+        Directory.CreateSymbolicLink(link, external);
+        try
+        {
+            Assert.Throws<PackageIndexException>(() => DurableTemplateStaging.RequireRegularTree(owned));
+            Assert.Throws<PackageIndexException>(() =>
+                DurableTemplateStaging.RequireRegularTree(TestPathUtils.PathUnder(link, "packages")));
+            Assert.True(Directory.Exists(target));
+        }
+        finally
+        {
+            Directory.Delete(link);
+        }
+    }
+
+    [UnixFileSystemFact]
+    public void CleanupRejectsADanglingFileLinkInAHiddenDirectory()
+    {
+        var cache = TestPathUtils.PathUnder(_root, ".nuget");
+        Directory.CreateDirectory(cache);
+        var link = TestPathUtils.PathUnder(cache, "broken");
+        File.CreateSymbolicLink(link, TestPathUtils.PathUnder(_root, "absent"));
+
+        Assert.Throws<PackageIndexException>(() => DurableTemplateStaging.RequireRegularTree(_root));
+    }
+
     [Theory]
     [InlineData("absent")]
     [InlineData("file")]

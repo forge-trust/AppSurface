@@ -254,8 +254,7 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
             }
             try
             {
-                RequireCleanupTree(root);
-                DurableTemplateStaging.RequireRegularPath(root);
+                DurableTemplateStaging.RequireRegularTree(root);
                 Directory.Delete(root, recursive: true);
                 cleanup = !Directory.Exists(root) && !cleanupBudget.IsCancellationRequested;
                 if (!cleanup) { succeeded = false; failure = "TemplateCleanupFailed"; }
@@ -420,16 +419,6 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
             hash.AppendData([0]);
         }
         return Convert.ToHexStringLower(hash.GetHashAndReset());
-    }
-
-    private static void RequireCleanupTree(string root)
-    {
-        DurableTemplateStaging.RequireRegularPath(root);
-        foreach (var path in Directory.EnumerateFileSystemEntries(root))
-        {
-            DurableTemplateStaging.RequireRegularPath(path);
-            if (Directory.Exists(path)) RequireCleanupTree(path);
-        }
     }
 
     private static void RequireSource(string source)

@@ -101,21 +101,50 @@ internal static class DurableTemplateStaging
         }
     }
 
+    /// <summary>Checks a complete, existing proof directory before its owner removes it.</summary>
+    /// <param name="root">Private directory owned by a settled template proof or timing sample.</param>
+    /// <remarks>
+    /// Recheck the full ancestor chain before descending into each directory. Sibling files share that
+    /// check, but each entry must pass its own reparse-point check, including hidden and generated files.
+    /// Unlike staging, cleanup requires every directory to exist. This check does not delete anything
+    /// or make a tree safe for concurrent writers.
+    /// </remarks>
+    internal static void RequireRegularTree(string root)
+    {
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(root));
+        while (pending.TryPop(out var directory))
+        {
+            CheckPath(directory.FullName, allowMissing: false);
+            foreach (var entry in directory.EnumerateFileSystemInfos())
+            {
+                RequireRegularAttributes(entry.Attributes);
+                if (entry is DirectoryInfo child)
+                    pending.Push(child);
+            }
+        }
+        CheckPath(root, allowMissing: false);
+    }
+
     /// <summary>Rejects linked/reparse components before proof IO or cleanup.</summary>
     /// <param name="path">Absolute or relative file/directory path; existing ancestors are inspected.</param>
     /// <remarks>Absent final components are permitted; an existing ancestor must never redirect ownership.</remarks>
-    internal static void RequireRegularPath(string path)
+    internal static void RequireRegularPath(string path) => CheckPath(path, allowMissing: true);
+
+    private static void CheckPath(string path, bool allowMissing)
     {
         var current = Path.GetFullPath(path);
         while (!string.IsNullOrEmpty(current))
         {
-            if ((File.Exists(current) || Directory.Exists(current))
-                && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-            {
-                // macOS /tmp resolves to /private/tmp. Callers use canonical roots before this check.
-                throw new PackageIndexException("Template proof paths must not contain symbolic links or reparse points.");
-            }
+            if (!allowMissing || File.Exists(current) || Directory.Exists(current))
+                RequireRegularAttributes(File.GetAttributes(current));
             current = Path.GetDirectoryName(current);
         }
+    }
+
+    private static void RequireRegularAttributes(FileAttributes attributes)
+    {
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+            throw new PackageIndexException("Template proof paths must not contain symbolic links or reparse points.");
     }
 }

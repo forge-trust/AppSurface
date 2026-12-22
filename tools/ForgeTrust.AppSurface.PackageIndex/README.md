@@ -435,6 +435,13 @@ Disposal lock acquisition and cluster teardown consume the same cleanup allowanc
 
 Native server identity accepts a numeric version with an optional complete parenthesized distribution label, such as `16.5 (Ubuntu 16.5-1)`. The receipt retains the numeric version. Its major and minor release numbers must match both the validated tool version and PostgreSQL's integer [`server_version_num`](https://www.postgresql.org/docs/16/runtime-config-preset.html#GUC-SERVER-VERSION-NUM), with the PostgreSQL 16 floor preserved. Arbitrary suffix text, malformed labels and contradictory numeric identities fail before the generated smoke runs; the owned cluster is still stopped and cleaned up.
 
+Before deletion, the [consumer proof](./DurableTemplateConsumerProof.cs) and [timing samples](./DurableTemplateTimingWorkflow.cs)
+call [`RequireRegularTree`](./DurableTemplateStaging.cs) on their private directories after the child processes settle.
+It checks the ancestors of each directory once before entering it, inspects every entry including hidden package caches
+and generated outputs, and checks the root again at the end. A missing directory, a symbolic link or a reparse point
+fails cleanup. Use this check only for an existing tree with no concurrent writers. Staging a new destination uses
+`RequireRegularPath` because its last path components can still be absent. The consumer proof keeps its 20-second cleanup budget.
+
 The receipt is bounded schema-v1 JSON (64KiB, depth16), emitted after owned cleanup. It contains a full source revision, every producer package ID/version/SHA-512, deterministic generated-content SHA-256, SDK/RID/image, fixed phase identifiers with elapsed seconds/exit/truncation status, assertion booleans, safe failure code/phase, cleanup status and native tool/server identity. It retains no command arguments, process output, payloads, bearer credentials or connection strings. A failed, incomplete, truncated or uncertain-cleanup proof cannot authorize publication. These records rely on the existing trusted workflow and immutable artifact downloads; they are not portable signatures. See [artifact provenance](../../docs/tailwind-artifact-provenance.md) for the separate existing trust boundary.
 
 For failures after replacement commands return, `FailurePhase` identifies the local check that failed: `replacement-stage`, `replacement-apply`, `replacement-graph`, `feed-graph`, or `sql-identity`. Command failures retain their command phase, and native callback failures retain the more specific native subphase when available.
