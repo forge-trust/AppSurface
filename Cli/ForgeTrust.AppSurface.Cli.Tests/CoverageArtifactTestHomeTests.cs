@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -14,6 +15,6 @@ public sealed class CoverageArtifactTestHomeTests
         var userData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
 
         Assert.Equal(CoverageRunOutputLease.NormalizePlatformPath(CoverageArtifactTestHome.StorePath), store.RootPath);
-        Assert.False(store.RootPath.StartsWith(Path.Join(userData, "ForgeTrust"), StringComparison.OrdinalIgnoreCase));
+        Assert.False(store.RootPath.StartsWith(TestPathUtils.PathUnder(userData, "ForgeTrust"), StringComparison.OrdinalIgnoreCase));
     }
 }
