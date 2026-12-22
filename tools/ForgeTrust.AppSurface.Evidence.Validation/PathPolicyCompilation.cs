@@ -152,6 +152,15 @@ internal static partial class PathPolicyCompilation
         }
 
         var fixtures = ExplicitFixtureMappings(snapshotRoot);
+        if (options.Shard is not null)
+        {
+            // Staged programs add trees to an existing compilation, so keep their real owner models.
+            workspace.Candidates.UnionWith(requestedByFullPath.Keys);
+            workspace.Candidates.UnionWith(snapshotSources);
+            workspace.FixtureOwners.UnionWith(fixtures.Values);
+            workspace.FixtureOwners.UnionWith(graph.Projects.Values.Where(project =>
+                project.Contexts.Any(context => context.StagedSources.Length > 0)).Select(project => project.ProjectPath));
+        }
         // The declared owner supplies references for staged programs, even when a different
         // project is closer to the file. Order its capture before nested builds too.
         var stagedOwners = graph.Projects.Values.SelectMany(project => project.Contexts
@@ -253,6 +262,10 @@ internal static partial class PathPolicyCompilation
     // Match the verifier's extension rule on case-sensitive filesystems as well.
     private static IEnumerable<string> EnumerateCSharpSources(string root) =>
         EnumerateFiles(root, "*").Where(path => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Filters compiler inputs by the snapshot's source and generated-directory rules.</summary>
+    internal static bool IsAuthoredSource(string relativePath) =>
+        relativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !relativePath.Split('/').Any(IsGeneratedDirectory);
 
     private static bool IsGeneratedDirectory(string name)
         => name is ".git" or "bin" or "obj" or "node_modules" or "artifacts" or "TestResults";
@@ -360,7 +373,7 @@ internal static partial class PathPolicyCompilation
         return inventories;
     }
 
-    private static async Task<LoadedProjectContext> LoadProjectContextAsync(CompilerWorkspace workspace, ProjectCaptureKey key,
+    private static async Task<CapturedProject> LoadProjectContextAsync(CompilerWorkspace workspace, ProjectCaptureKey key,
         CancellationToken cancellationToken)
     {
         var owner = workspace.OwnerFor(key);
@@ -381,7 +394,7 @@ internal static partial class PathPolicyCompilation
             .ConfigureAwait(false);
     }
 
-    private static async Task<LoadedProjectContext> LoadScriptContextAsync(CompilerWorkspace workspace, string scriptPath,
+    private static async Task<CapturedProject> LoadScriptContextAsync(CompilerWorkspace workspace, string scriptPath,
         CancellationToken cancellationToken)
     {
         var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
@@ -471,20 +484,20 @@ internal static partial class PathPolicyCompilation
         };
     }
 
-    private static void AddOwnedContexts(IEnumerable<(string FullPath, string RelativePath)> selectedSources, LoadedProjectContext loaded,
+    private static void AddOwnedContexts(IEnumerable<(string FullPath, string RelativePath)> selectedSources, CapturedProject loaded,
         IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, bool expandedOwner = false,
         bool fallback = false, Func<string, PathPolicyLateBinding?>? lateBinding = null)
     {
         foreach (var (fullPath, relativePath) in selectedSources.OrderBy(source => source.FullPath, PathComparer))
         {
-            if (!loaded.SyntaxTrees.TryGetValue(fullPath, out var tree))
-                throw new InvalidOperationException($"The SDK compiler inputs for '{loaded.Owner}' omitted selected source '{fullPath}'.");
             // A conditional primary already represents this same compiler context if it becomes a fallback.
             if (fallback && result.ContainsKey((relativePath, loaded.Owner)))
                 continue;
-            result[(relativePath, loaded.Owner)] = new(relativePath, loaded.Owner, loaded.IsTest,
-                loaded.Compilation.GetSemanticModel(tree), expandedOwner)
-            { Fallback = fallback, LateBinding = lateBinding?.Invoke(fullPath) };
+            result[(relativePath, loaded.Owner)] = loaded.Source(fullPath, relativePath, expandedOwner) with
+            {
+                Fallback = fallback,
+                LateBinding = lateBinding?.Invoke(fullPath),
+            };
         }
     }
 
@@ -550,7 +563,7 @@ internal static partial class PathPolicyCompilation
 
     // Both SDK entry kinds use the captured compiler inputs. A requested path
     // retains its repository spelling, and expansion adds authored sources only.
-    private static IEnumerable<(string FullPath, string RelativePath)> SelectCompilerSources(LoadedProjectContext loaded,
+    private static IEnumerable<(string FullPath, string RelativePath)> SelectCompilerSources(CapturedProject loaded,
         IReadOnlyDictionary<string, string> requestedByFullPath, string snapshotRoot, IReadOnlySet<string> snapshotSources, bool isExpanded)
     {
         foreach (var path in loaded.CompilerSourcePaths)
@@ -665,7 +678,8 @@ internal static partial class PathPolicyCompilation
         async Task AddFixtureGroupAsync(string project, string framework, string directory, string[] fixturePaths,
             string? assemblyName, bool expanded)
         {
-            var loaded = await workspace.GetOrLoadAsync(new(project, framework), cancellationToken).ConfigureAwait(false);
+            if (await workspace.GetOrLoadAsync(new(project, framework), cancellationToken).ConfigureAwait(false) is not LoadedProjectContext loaded)
+                throw new InvalidOperationException("Staged fixtures require the original owner compilation.");
             var compilePaths = fixturePaths.Where(loaded.SyntaxTrees.ContainsKey).ToArray();
             if (compilePaths.Length > 0)
                 throw new InvalidOperationException($"Explicit compiler fixtures unexpectedly became normal Compile items in '{loaded.Owner}': "
@@ -913,7 +927,11 @@ internal static partial class PathPolicyCompilation
 
         /// <summary>Shares fixture inputs across inventory, ordering restores and captures in this configuration only.</summary>
         internal PathPolicyProjectSettings ProjectSettings { get; } = options.ProjectSettings ?? new();
-        private readonly Dictionary<ProjectCaptureKey, LoadedProjectContext> _captures = [];
+        private readonly Dictionary<ProjectCaptureKey, CapturedProject> _captures = [];
+        /// <summary>Projects whose staged sources need the full compilation after the build.</summary>
+        internal HashSet<string> FixtureOwners { get; } = new(PathComparer);
+        /// <summary>All potentially selected compiler sources before the first build writes outputs.</summary>
+        internal HashSet<string> Candidates { get; } = new(PathComparer);
         internal string SnapshotRoot { get; } = snapshotRoot;
         internal string Dotnet { get; } = dotnet;
         internal string ScratchRoot { get; } = scratchRoot;
@@ -939,7 +957,7 @@ internal static partial class PathPolicyCompilation
         internal bool IsCaptured(ProjectCaptureKey key) => _captures.ContainsKey(key);
 
         /// <summary>Records a completed project capture and reports its count once, before any reuse.</summary>
-        internal void RecordCapture(ProjectCaptureKey key, LoadedProjectContext context)
+        internal void RecordCapture(ProjectCaptureKey key, CapturedProject context)
         {
             _captures.Add(key, context);
             ReportProgress?.Invoke($"captured project context {_captures.Count}");
@@ -947,7 +965,7 @@ internal static partial class PathPolicyCompilation
 
         /// <summary>Reuses a completed capture or builds this project and framework individually on a cache miss.</summary>
         /// <remarks>Sequential callers share the context across normal, late source and explicit fixture selection.</remarks>
-        internal async Task<LoadedProjectContext> GetOrLoadAsync(ProjectCaptureKey key, CancellationToken cancellationToken)
+        internal async Task<CapturedProject> GetOrLoadAsync(ProjectCaptureKey key, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!_captures.TryGetValue(key, out var loaded))
@@ -1065,11 +1083,17 @@ internal sealed class PathPolicyProjectSettings(
 /// <param name="Path">Repository-relative source path.</param>
 /// <param name="Owner">The compiler owner and configuration.</param>
 /// <param name="IsTest">Whether the owner is a test project.</param>
-/// <param name="Model">The source's semantic model in this compiler context.</param>
+/// <param name="BoundModel">Reconstructed model for local checks and owners requiring fallback. Null for hosted results.</param>
 /// <param name="ExpandedOwner">Whether the whole owner was selected for comparison.</param>
-internal readonly record struct PathPolicySourceContext(string Path, PathPolicyOwner Owner, bool IsTest, SemanticModel Model,
+internal readonly record struct PathPolicySourceContext(string Path, PathPolicyOwner Owner, bool IsTest, SemanticModel? BoundModel,
     bool ExpandedOwner = false)
 {
+    /// <summary>The semantic model is available only on the reconstruction path.</summary>
+    internal SemanticModel Model => BoundModel ?? throw new InvalidOperationException("This source was analyzed by the compiler.");
+
+    /// <summary>Complete compiler findings, including an empty list for a clean source. Null requires local analysis.</summary>
+    internal List<PathPolicyVerifier.Occurrence>? HostedFindings { get; init; }
+
     /// <summary>Nearest-project binding, used only if no partition found a primary owner in this configuration.</summary>
     internal bool Fallback { get; init; }
 
@@ -1077,14 +1101,29 @@ internal readonly record struct PathPolicySourceContext(string Path, PathPolicyO
     internal PathPolicyLateBinding? LateBinding { get; init; }
 }
 
+/// <summary>How an owner participates once the head findings determine the requested base paths.</summary>
+internal enum PathPolicyOwnerSelection
+{
+    /// <summary>No requested input selects this owner.</summary>
+    Excluded,
+    /// <summary>An evaluated input selects this owner directly.</summary>
+    Primary,
+    /// <summary>The nearest project supplies the source only if no primary owner covers it.</summary>
+    Fallback,
+}
+
 /// <summary>Replays the original selection for an input added by a target after MSBuild evaluation.</summary>
 /// <param name="Triggers">Evaluated sources that would select this owner and framework for capture.</param>
 /// <param name="Nearest">Whether this project can also serve as a nearest-project fallback for the input.</param>
 internal sealed record PathPolicyLateBinding(string[] Triggers, bool Nearest)
 {
-    /// <summary>Returns false for a primary owner, true for a fallback, or null when the owner would not participate.</summary>
-    internal bool? ResolveFallback(IReadOnlySet<string> requested) =>
-        Triggers.Any(requested.Contains) ? false : Nearest ? true : null;
+    /// <summary>Prefers a requested trigger over nearest-project fallback, even for a nearby project.</summary>
+    internal PathPolicyOwnerSelection SelectOwner(IReadOnlySet<string> requested)
+    {
+        if (Triggers.Any(requested.Contains))
+            return PathPolicyOwnerSelection.Primary;
+        return Nearest ? PathPolicyOwnerSelection.Fallback : PathPolicyOwnerSelection.Excluded;
+    }
 }
 
 /// <summary>Identifies one compiler context independently of its diagnostic display.</summary>

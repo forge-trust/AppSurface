@@ -1,78 +1,91 @@
+using System.Text;
 using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
-/// <summary>One invocation of the distributed check. Omit the distribution to run the complete comparison locally.</summary>
-/// <param name="Phase">Routing plan, head capture, base capture or final verification.</param>
-/// <param name="Shard">Compiler owner group for a capture. Verification always reads every group.</param>
-/// <param name="Reports">Absolute directory for this comparison's reports, separate from the compiler snapshots.</param>
-internal sealed record PathPolicyShard(string Phase, string? Shard, string Reports)
+/// <summary>One phase of the distributed check. Omit it for a complete local comparison.</summary>
+/// <param name="Reports">Absolute run directory shared by all phases, separate from compiler snapshots.</param>
+internal abstract record PathPolicyDistribution(string Reports)
 {
-    /// <summary>One job handles both configurations for smaller groups. Larger builds get a runner per configuration.</summary>
-    internal static IReadOnlyList<string> Names { get; } =
-    [
-        "core", "auth", "aspire-Release", "aspire-Debug", "data", "web-Release", "web-Debug", "docs", "likec4",
-        "tools-Release", "tools-Debug", "cli-Release", "cli-Debug", "samples-Release", "samples-Debug", "fixtures", "compatibility",
-    ];
+    /// <summary>Selects ordinary or distributed execution using the committed source expansion.</summary>
+    internal sealed record Plan(string Reports) : PathPolicyDistribution(Reports)
+    {
+        /// <summary>Publishes the selected route once. An existing plan must never be overwritten.</summary>
+        internal async Task WriteRouteAsync(bool broad, CancellationToken cancellationToken)
+        {
+            Directory.CreateDirectory(Reports);
+            await using var output = new FileStream(PathUtils.PathUnder(Reports, "route"), FileMode.CreateNew, FileAccess.Write);
+            await output.WriteAsync(Encoding.UTF8.GetBytes(broad ? "distributed" : "ordinary"), cancellationToken);
+        }
+    }
 
-    /// <summary>Returns the compiler group for a validated worker name, without its optional configuration suffix.</summary>
-    internal static string Group(string name) => name.Split('-')[0];
+    /// <summary>Produces one worker report. Only capture phases have a worker assignment.</summary>
+    /// <param name="Phase">Either <c>head</c> or <c>base</c>, matching the snapshot label.</param>
+    /// <param name="Worker">Owner group and configuration to capture.</param>
+    /// <param name="Reports">Run directory for the comparison.</param>
+    internal sealed record Capture(string Phase, PathPolicyShard Worker, string Reports) : PathPolicyDistribution(Reports);
 
-    /// <summary>Returns the ordered configurations required in one worker's report. Unqualified workers must supply both.</summary>
-    internal static string[] ConfigurationsFor(string name) =>
-        name.Split('-') is [_, var configuration] ? [configuration] : ["Release", "Debug"];
+    /// <summary>Requires both complete report sets before issuing a distributed verdict.</summary>
+    internal sealed record Verify(string Reports) : PathPolicyDistribution(Reports);
 
-    /// <summary>Rejects partial or unknown selections. Only the unqualified command and verify can pass the policy.</summary>
-    internal static PathPolicyShard? Parse(string? phase, string? shard, string? reports)
+    /// <summary>Rejects incomplete phase selections and unknown, mis-cased or misplaced worker names.</summary>
+    internal static PathPolicyDistribution? Parse(string? phase, string? shard, string? reports)
     {
         if (phase is null && shard is null && reports is null)
             return null;
-        if (phase is null || string.IsNullOrWhiteSpace(reports) || !(phase switch
+
+        if (!string.IsNullOrWhiteSpace(reports))
         {
-            "head" or "base" => shard is not null && Names.Contains(shard, StringComparer.Ordinal),
-            "plan" or "verify" => shard is null,
-            _ => false,
-        }))
-            throw new ValidationUsageException($"Use --phase head|base --shard <{string.Join('|', Names)}> --reports <directory> or --phase plan|verify --reports <directory>.");
-        return new(phase, shard, Path.GetFullPath(reports));
+            switch (phase)
+            {
+                case "plan" when shard is null:
+                    return new Plan(Path.GetFullPath(reports));
+                case "verify" when shard is null:
+                    return new Verify(Path.GetFullPath(reports));
+                case "head" or "base" when PathPolicyShard.All.SingleOrDefault(worker => worker.Name == shard) is { } worker:
+                    return new Capture(phase, worker, Path.GetFullPath(reports));
+            }
+        }
+
+        throw new ValidationUsageException($"Use --phase head|base --shard <{string.Join('|', PathPolicyShard.Names)}> --reports <directory> or --phase plan|verify --reports <directory>.");
     }
 
-    /// <summary>Names a report using only validated phase and shard names, never repository input paths.</summary>
-    internal string FileFor(string phase, string shard) => PathUtils.PathUnder(Reports, $"{phase}-{shard}.json");
+    /// <summary>Names a report using only validated phase and worker names, never repository input paths.</summary>
+    internal string FileFor(string phase, PathPolicyShard worker) => PathUtils.PathUnder(Reports, $"{phase}-{worker.Name}.json");
+}
 
-    /// <summary>Assigns each repository-relative compiler entry, including new projects and scripts, to exactly one worker.</summary>
-    /// <remarks>Keep nested outputs away from their enclosing globs and isolate the two source-built feeds.
-    /// Assignment controls only scheduling. Every worker evaluates the entire graph before selecting owners.</remarks>
-    internal static string ForOwner(string entry)
-    {
-        if (entry.StartsWith("tests/config-key-compatibility/", StringComparison.Ordinal))
-            return "compatibility";
-        if (entry.StartsWith("examples/appsurface-likec4-package-consumer/", StringComparison.Ordinal))
-            return "tools";
-        if (entry.Contains("/runtimes/", StringComparison.Ordinal) || entry.Contains("/realm-ready/", StringComparison.Ordinal)
-            || entry.Contains("/content/durable-worker/", StringComparison.Ordinal)
-            || entry.Contains("/ForgeTrust.AppSurface.Docs.LikeC4/Tasks/", StringComparison.Ordinal)
-            || entry.Contains("/ForgeTrust.AppSurface.Evidence.Validation/fixtures/", StringComparison.Ordinal)
-            || entry.Contains("/native/procedures/", StringComparison.Ordinal))
-            return "fixtures";
+/// <summary>A compiler owner group assigned to one runner for one configuration.</summary>
+/// <param name="Group">Owner group returned by <see cref="ForOwner"/>.</param>
+/// <param name="Configuration">Single configuration to capture.</param>
+internal sealed record PathPolicyShard(string Group, string Configuration)
+{
+    /// <summary>Two project groups in each isolated configuration, with the same assignments on both revisions.</summary>
+    internal static IReadOnlyList<PathPolicyShard> All { get; } =
+        [.. Split("projects"), .. Split("consumers")];
 
-        return entry.Split('/')[0] switch
-        {
-            "Auth" when entry.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Aspire.", StringComparison.Ordinal) => "aspire",
-            "Aspire" => "aspire",
-            "Auth" => "auth",
-            "Durable" or "Config" or "PostgreSql" or "Flow" => "data",
-            "Web" when entry.StartsWith("Web/ForgeTrust.AppSurface.Docs.LikeC4/", StringComparison.Ordinal)
-                || entry.StartsWith("Web/ForgeTrust.AppSurface.Docs.RepositoryHost/", StringComparison.Ordinal) => "likec4",
-            "Web" when entry.StartsWith("Web/ForgeTrust.AppSurface.Docs", StringComparison.Ordinal) => "docs",
-            "Web" => "web",
-            "tools" => "tools",
-            "Cli" => "cli",
-            "Evidence" or "Coverage" => "cli",
-            "examples" => "samples",
-            "tests" when entry.StartsWith("tests/keycloak-identity-feasibility/", StringComparison.Ordinal)
-                && entry.Count(c => c == '/') > 2 => "fixtures",
-            _ => "core",
-        };
-    }
+    /// <summary>Exact command-line identifiers in matrix order.</summary>
+    internal static IEnumerable<string> Names => All.Select(worker => worker.Name);
+
+    /// <summary>Worker identifier used on the command line and in report filenames.</summary>
+    internal string Name => $"{Group}-{Configuration}";
+
+    /// <summary>Configurations required in the report, in capture order.</summary>
+    internal IReadOnlyList<string> Configurations => [Configuration];
+
+    private static IEnumerable<PathPolicyShard> Split(string group) =>
+        PathPolicyVerifier.Configurations.Select(configuration => new PathPolicyShard(group, configuration));
+
+    /// <summary>Schedules web builds, examples and isolated consumer fixtures alongside the main project graph.</summary>
+    /// <remarks>Only scheduling depends on the directory. Unrecognized entries always join the main group.
+    /// Both groups evaluate the complete graph before selecting owners.</remarks>
+    internal static string ForOwner(string entry) =>
+        entry.StartsWith("Web/", StringComparison.Ordinal)
+        || entry.StartsWith("examples/", StringComparison.Ordinal)
+        || entry.StartsWith("tests/config-key-compatibility/", StringComparison.Ordinal)
+        || entry.Contains("/content/durable-worker/", StringComparison.Ordinal)
+        || entry.Contains("/ForgeTrust.AppSurface.Evidence.Validation/fixtures/", StringComparison.Ordinal)
+        || entry.Contains("/realm-ready/", StringComparison.Ordinal)
+        || entry.Contains("/native/procedures/", StringComparison.Ordinal)
+        || entry.StartsWith("tests/keycloak-identity-feasibility/", StringComparison.Ordinal) && entry.Count(c => c == '/') > 2
+            ? "consumers" : "projects";
 }

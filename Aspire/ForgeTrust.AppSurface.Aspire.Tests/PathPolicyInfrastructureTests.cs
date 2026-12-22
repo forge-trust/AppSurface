@@ -18,18 +18,55 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int LockViolation = unchecked((int)0x80070021);
 
+    [Fact]
+    public void ReadAnalyzerResult_RequiresOneMatchingCompletionAndRetainsCleanInputs()
+    {
+        var request = new PathPolicyAnalyzerRequest(_root, new("src/Lib.csproj", "net10.0", "Release"), "attempt");
+        var report = new PathPolicyAnalyzerReport(request, false, new() { ["src/Clean.cs"] = [] });
+        var complete = Diagnostic(report);
+        var unrelated = new { ruleId = "CS0168" };
+
+        Assert.Null(PathPolicyCompilation.ReadAnalyzerResult(Log(), request));
+        Assert.Null(PathPolicyCompilation.ReadAnalyzerResult(Log(unrelated), request));
+        var accepted = PathPolicyCompilation.ReadAnalyzerResult(Log(unrelated, complete), request);
+        Assert.NotNull(accepted);
+        Assert.Empty(accepted.Sources["src/Clean.cs"]);
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(complete, complete), request));
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(complete), request with { Attempt = "stale" }));
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(complete), request with
+        {
+            Owner = request.Owner with { Configuration = "Debug" }
+        }));
+        var incomplete = report with { Sources = new() { ["src/Clean.cs"] = null! } };
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(Diagnostic(incomplete)), request));
+        Assert.Throws<JsonException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(Diagnostic(new { })), request));
+
+        static JsonElement Log(params object[] results) => JsonSerializer.SerializeToElement(new { runs = new[] { new { results } } });
+        static object Diagnostic(object payload) => new
+        {
+            ruleId = "ASPATH001",
+            properties = new { customProperties = new { pathPolicy = JsonSerializer.Serialize(payload, PathPolicyVerifier.ReportOptions) } }
+        };
+    }
+
     [Theory]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, true)]
-    [InlineData(false, false, null)]
-    public void LateBaseInput_RequiresAnEvaluatedTriggerOrAnEligibleNearestProject(bool selected, bool nearest, bool? fallback)
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LateBaseInput_AnEvaluatedTriggerSelectsAPrimaryOwner(bool nearest)
+    {
+        var binding = new PathPolicyLateBinding(["Other.cs", "Trigger.cs"], nearest);
+        var requested = new HashSet<string>(StringComparer.Ordinal) { "Late.cs", "Trigger.cs" };
+        Assert.Equal(PathPolicyOwnerSelection.Primary, binding.SelectOwner(requested));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LateBaseInput_OnlyANearestProjectCanParticipateWithoutATrigger(bool nearest)
     {
         var binding = new PathPolicyLateBinding(["Other.cs", "Trigger.cs"], nearest);
         var requested = new HashSet<string>(StringComparer.Ordinal) { "Late.cs" };
-        if (selected)
-            requested.Add("Trigger.cs");
-        Assert.Equal(fallback, binding.ResolveFallback(requested));
+        Assert.Equal(nearest ? PathPolicyOwnerSelection.Fallback : PathPolicyOwnerSelection.Excluded, binding.SelectOwner(requested));
     }
 
     [Fact]
@@ -42,7 +79,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         options.ConfigureDownloads(debug, _root);
         Assert.Empty(debug);
 
-        options = options with { Shard = "fixtures" };
+        options = options with { Shard = "consumers" };
         options.ConfigureDownloads(debug, TestPathUtils.PathUnder(_root, "Debug"));
         options.ConfigureDownloads(release, TestPathUtils.PathUnder(_root, "Release"));
         Assert.Equal(TestPathUtils.PathUnder(_root, "Debug", "tailwind"), debug[key]);
@@ -54,35 +91,35 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Theory]
-    [InlineData("New/Library.csproj", "core")]
-    [InlineData("Auth/Project.csproj", "auth")]
-    [InlineData("Aspire/Project.csproj", "aspire")]
-    [InlineData("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/Project.csproj", "aspire")]
-    [InlineData("Evidence/Project.csproj", "cli")]
-    [InlineData("Web/ForgeTrust.AppSurface.Docs.Tests/Tests.csproj", "docs")]
-    [InlineData("Web/ForgeTrust.AppSurface.Docs.RepositoryHost/Host.csproj", "likec4")]
-    [InlineData("Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4.csproj", "likec4")]
-    [InlineData("Auth/Project/realm-ready/Worker.csproj", "fixtures")]
-    [InlineData("Durable/Project.csproj", "data")]
-    [InlineData("Durable/Project/content/durable-worker/src/Worker.csproj", "fixtures")]
-    [InlineData("Web/Project.csproj", "web")]
-    [InlineData("Web/Tailwind/runtimes/Runtime.csproj", "fixtures")]
-    [InlineData("Web/ForgeTrust.AppSurface.Docs.LikeC4/Tasks/Tasks.csproj", "fixtures")]
-    [InlineData("tools/Validator.csproj", "tools")]
-    [InlineData("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/Consumer.csproj", "fixtures")]
-    [InlineData("tools/Qualification/native/procedures/helpers/peer/Broker.csproj", "fixtures")]
-    [InlineData("Cli/Project.csproj", "cli")]
-    [InlineData("examples/file-based-console/Program.cs", "samples")]
-    [InlineData("examples/appsurface-likec4-package-consumer/Consumer.csproj", "tools")]
-    [InlineData("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", "compatibility")]
-    [InlineData("tests/keycloak-identity-feasibility/Replay.csproj", "core")]
-    [InlineData("tests/keycloak-identity-feasibility/acceptance-apphost/Host.csproj", "fixtures")]
+    [InlineData("New/Library.csproj", "projects")]
+    [InlineData("Auth/Project.csproj", "projects")]
+    [InlineData("Aspire/Project.csproj", "projects")]
+    [InlineData("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/Project.csproj", "projects")]
+    [InlineData("Evidence/Project.csproj", "projects")]
+    [InlineData("Web/ForgeTrust.AppSurface.Docs.Tests/Tests.csproj", "consumers")]
+    [InlineData("Web/ForgeTrust.AppSurface.Docs.RepositoryHost/Host.csproj", "consumers")]
+    [InlineData("Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4.csproj", "consumers")]
+    [InlineData("Auth/Project/realm-ready/Worker.csproj", "consumers")]
+    [InlineData("Durable/Project.csproj", "projects")]
+    [InlineData("Durable/Project/content/durable-worker/src/Worker.csproj", "consumers")]
+    [InlineData("Web/Project.csproj", "consumers")]
+    [InlineData("Web/Tailwind/runtimes/Runtime.csproj", "consumers")]
+    [InlineData("Web/ForgeTrust.AppSurface.Docs.LikeC4/Tasks/Tasks.csproj", "consumers")]
+    [InlineData("tools/Validator.csproj", "projects")]
+    [InlineData("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/Consumer.csproj", "consumers")]
+    [InlineData("tools/Qualification/native/procedures/helpers/peer/Broker.csproj", "consumers")]
+    [InlineData("Cli/Project.csproj", "projects")]
+    [InlineData("examples/file-based-console/Program.cs", "consumers")]
+    [InlineData("examples/appsurface-likec4-package-consumer/Consumer.csproj", "consumers")]
+    [InlineData("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", "consumers")]
+    [InlineData("tests/keycloak-identity-feasibility/Replay.csproj", "projects")]
+    [InlineData("tests/keycloak-identity-feasibility/acceptance-apphost/Host.csproj", "consumers")]
     public void Shard_AssignsNewAndNestedCompilerEntriesToOneKnownWorker(string entry, string expected)
     {
         var shard = PathPolicyShard.ForOwner(entry);
         Assert.Equal(expected, shard);
-        var workers = PathPolicyShard.Names.Where(name => PathPolicyShard.Group(name) == shard);
-        Assert.Equal(["Release", "Debug"], workers.SelectMany(PathPolicyShard.ConfigurationsFor));
+        var workers = PathPolicyShard.All.Where(worker => worker.Group == shard);
+        Assert.Equal(["Release", "Debug"], workers.SelectMany(worker => worker.Configurations));
     }
 
     [Theory]

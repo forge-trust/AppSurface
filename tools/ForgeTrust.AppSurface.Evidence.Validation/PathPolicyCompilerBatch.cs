@@ -107,10 +107,11 @@ internal static partial class PathPolicyCompilation
         var includesNested = group.Any(key => graph.NestedProjects.Contains(key.ProjectPath))
             || dependencies.Any(graph.NestedProjects.Contains);
         var request = new PathPolicyBatchRequest(settings, dependencies, includesNested);
-        var (directory, driver, targets) = await WriteBatchBuildFilesAsync(workspace.ScratchRoot, group, request, cancellationToken)
+        var (directory, driver, targets) = await WriteBatchBuildFilesAsync(workspace, group, request, cancellationToken)
             .ConfigureAwait(false);
-        // Debug and Release can be building concurrently on the same runner.
-        var nodes = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+        // Local comparisons run both configurations concurrently. A worker owns just one.
+        var parallelConfigurations = workspace.Options.Shard is null ? 2 : 1;
+        var nodes = Math.Clamp(Environment.ProcessorCount / parallelConfigurations, 1, 4);
         var arguments = settings.CaptureArguments(driver);
         arguments.AddRange(["-nologo", "-v:q", $"-m:{nodes}",
             $"-p:{PathPolicyMsBuild.CaptureImportProperty}={PathPolicyMsBuild.EscapePath(targets)}"]);
@@ -145,10 +146,10 @@ internal static partial class PathPolicyCompilation
     /// <summary>Writes a traversal driver for independent owners and a capture import that preserves native reference negotiation.</summary>
     /// <returns>The fresh response directory and the absolute paths of both generated files.</returns>
     private static async Task<(string Directory, string Driver, string Targets)> WriteBatchBuildFilesAsync(
-        string scratchRoot, IEnumerable<ProjectCaptureKey> group, PathPolicyBatchRequest request, CancellationToken cancellationToken)
+        CompilerWorkspace workspace, IReadOnlyList<ProjectCaptureKey> group, PathPolicyBatchRequest request, CancellationToken cancellationToken)
     {
         // The caller can reuse scratch for a warm build. Never consume a prior capture.
-        var directory = Directory.CreateDirectory(PathUtils.PathUnder(scratchRoot, Guid.NewGuid().ToString("N"))).FullName;
+        var directory = Directory.CreateDirectory(PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N"))).FullName;
         var driver = PathUtils.PathUnder(directory, "build.proj");
         var targets = PathPolicyBatchRequest.CaptureTargets(directory);
         var escapedDirectory = PathPolicyMsBuild.EscapePath(directory);
@@ -174,6 +175,8 @@ internal static partial class PathPolicyCompilation
                     new XAttribute(nameof(PathPolicyCaptureTask.ProjectPath), "$(MSBuildProjectFullPath)"),
                     new XAttribute(nameof(PathPolicyCaptureTask.Directory), escapedDirectory),
                     CaptureFields.TaskBindings())));
+        if (workspace.Options.Shard is not null)
+            AttachAnalyzer(capture, workspace, group, directory);
         await File.WriteAllTextAsync(targets, capture.ToString(), cancellationToken);
         return (directory, driver, targets);
     }
@@ -194,9 +197,15 @@ internal static partial class PathPolicyCompilation
             var capture = JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file, cancellationToken))!;
             // An incremental build may not have run CoreCompile. Leave these projects to
             // the ordinary per-owner capture, which can force a fresh compiler invocation.
-            if (capture.CompilerArguments.Count > 0)
-                workspace.RecordCapture(key,
-                    await workspace.Models.BuildAsync(owner, capture, key.ProjectPath, cancellationToken, references));
+            if (capture.CompilerArguments.Count == 0)
+                continue;
+
+            var analysis = await ReadAnalysisAsync(workspace, directory, key, cancellationToken);
+            var project = await workspace.Models.BuildAsync(owner, capture, key.ProjectPath, cancellationToken, references,
+                analysis is null ? null : (analysis, workspace.Candidates));
+            if (project is AnalyzedProject hosted)
+                workspace.ReportProgress?.Invoke($"compiler-hosted analyzer accepted {hosted.Report.Sources.Count} sources for {owner}");
+            workspace.RecordCapture(key, project);
         }
     }
 

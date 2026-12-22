@@ -90,8 +90,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, auth, aspire-Release, aspire-Debug, data, web-Release, web-Debug, docs, likec4, tools-Release, tools-Debug, cli-Release, cli-Debug, samples-Release, samples-Debug, fixtures, compatibility]
-    steps:
+        phase: [head]
+        shard: &path-policy-shards [projects-Release, projects-Debug, consumers-Release, consumers-Debug]
+    steps: &path-policy-worker-steps
       - *path-policy-checkout
       - &path-policy-baseline
         name: Fetch the historical Config fixture baseline
@@ -133,17 +134,16 @@ jobs:
           tar -xf validator.tar
           [[ "$VALIDATOR_FILE" =~ ^[[:alnum:]_.-]+\.dll$ && -f "$VALIDATOR_FILE" ]]
           echo "VALIDATOR_DLL=$PWD/$VALIDATOR_FILE" >> "$GITHUB_ENV"
-      - name: Check head path-policy shard
+      - name: Check ${{ matrix.phase }} path-policy shard
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/path-reports"
-          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --phase head --shard "${{ matrix.shard }}" --reports "$RUNNER_TEMP/path-reports"
-      - name: Upload same-attempt head path-policy report
+          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --phase ${{ matrix.phase }} --shard "${{ matrix.shard }}" --reports "$RUNNER_TEMP/path-reports"
+      - name: Upload same-attempt ${{ matrix.phase }} path-policy report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: path-policy-head-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/path-reports/head-${{ matrix.shard }}.json
+          name: path-policy-${{ matrix.phase }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/path-reports/${{ matrix.phase }}-${{ matrix.shard }}.json
           if-no-files-found: error
           retention-days: 7
 
@@ -158,27 +158,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, auth, aspire-Release, aspire-Debug, data, web-Release, web-Debug, docs, likec4, tools-Release, tools-Debug, cli-Release, cli-Debug, samples-Release, samples-Debug, fixtures, compatibility]
-    steps:
-      - *path-policy-checkout
-      - *path-policy-baseline
-      - *path-policy-dotnet-sdk
-      - *path-policy-select-sdk
-      - *path-policy-aspire-bundle
-      - *path-policy-download
-      - *path-policy-verify
-      - name: Check base path-policy shard
-        shell: bash
-        run: |
-          set -euo pipefail
-          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --phase base --shard "${{ matrix.shard }}" --reports "$RUNNER_TEMP/path-reports"
-      - name: Upload same-attempt base path-policy report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: path-policy-base-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/path-reports/base-${{ matrix.shard }}.json
-          if-no-files-found: error
-          retention-days: 7
+        phase: [base]
+        shard: *path-policy-shards
+    steps: *path-policy-worker-steps
 
   path-policy:
     name: Pull request filesystem path policy

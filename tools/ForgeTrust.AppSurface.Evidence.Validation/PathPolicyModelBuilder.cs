@@ -17,10 +17,12 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
     /// <param name="projectPath">Absolute project or script path used to resolve SDK-relative inputs.</param>
     /// <param name="cancellationToken">Cancels source reads.</param>
     /// <param name="batchReferences">Optional cache for one completed batch. A later build can replace an assembly at the same path.</param>
-    /// <returns>The compilation and its source lookup, including generated trees for binding.</returns>
-    internal async Task<LoadedProjectContext> BuildAsync(PathPolicyOwner owner,
+    /// <param name="analysis">Optional in-compiler result with the set of possible authored inputs. Missing evidence uses reconstruction.</param>
+    /// <returns>A compiler result validated against the SDK response or a complete reconstructed compilation.</returns>
+    internal async Task<CapturedProject> BuildAsync(PathPolicyOwner owner,
         CompilerCapture output, string projectPath, CancellationToken cancellationToken,
-        Dictionary<(string Path, MetadataReferenceProperties Properties), MetadataReference>? batchReferences = null)
+        Dictionary<(string Path, MetadataReferenceProperties Properties), MetadataReference>? batchReferences = null,
+        (PathPolicyAnalyzerReport Report, IReadOnlySet<string> Candidates)? analysis = null)
     {
         var ownerLabel = owner.ToString();
         if (output.CompilerArguments.Count == 0)
@@ -49,12 +51,20 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
             .Select(Path.GetFullPath)
             .OrderBy(path => path, PathComparer);
         var sourcePaths = compilerSourcePaths.Concat(generatedSources).Distinct(PathComparer).ToArray();
+        if (analysis is { } hosted && hosted.Report.IsTest == output.IsTest && hosted.Report.Request.Owner == owner
+            && compilerSourcePaths.Where(hosted.Candidates.Contains).All(path =>
+                hosted.Report.Sources.ContainsKey(RelativePath(snapshotRoot, path))))
+        {
+            ValidateInputs(output.NuGetPackageRoot, sourcePaths);
+            return new AnalyzedProject(hosted.Report, compilerSourcePaths.ToHashSet(PathComparer));
+        }
+
         var trees = await ParseSyntaxTreesAsync(output.NuGetPackageRoot, sourcePaths,
             parsedArguments, cancellationToken).ConfigureAwait(false);
         var compilation = CSharpCompilation.Create(parsedArguments.CompilationName ?? Hash(ownerLabel), trees,
             references, (CSharpCompilationOptions)parsedArguments.CompilationOptions);
         var sourceTreeMap = trees.ToDictionary(tree => Path.GetFullPath(tree.FilePath), tree => tree, PathComparer);
-        return new(owner, output.IsTest, compilation, sourceTreeMap,
+        return new LoadedProjectContext(owner, output.IsTest, compilation, sourceTreeMap,
             compilerSourcePaths.ToHashSet(PathComparer), parsedArguments);
     }
 
@@ -124,27 +134,34 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
         IReadOnlyCollection<string> compilePaths, CSharpCommandLineArguments arguments,
         CancellationToken cancellationToken)
     {
-        // Some restored targets add package-owned sources to the real compile, such as the
-        // Microsoft.NET.Test.Sdk entry point. Use them for binding, never as candidate files.
-        var compilerRoots = new List<string> { snapshotRoot, scratchRoot };
-        if (Path.IsPathFullyQualified(nugetPackageRoot))
-            compilerRoots.Add(Path.GetFullPath(nugetPackageRoot));
-
+        ValidateInputs(nugetPackageRoot, compilePaths);
         var trees = new List<SyntaxTree>(compilePaths.Count);
         foreach (var path in compilePaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!compilerRoots.Any(root => IsContainedBy(root, path)))
-                throw new InvalidOperationException($"Compiler source is outside this snapshot, scratch outputs, and restored packages: '{path}'.");
-            if (!File.Exists(path))
-                throw new FileNotFoundException($"SDK compiler input is missing from its snapshot or scratch output: '{path}'.", path);
-
             var source = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
             var sourceText = SourceText.From(source, arguments.Encoding, arguments.ChecksumAlgorithm);
             trees.Add(CSharpSyntaxTree.ParseText(sourceText, arguments.ParseOptions, path));
         }
 
         return trees;
+    }
+
+    private void ValidateInputs(string nugetPackageRoot, IReadOnlyCollection<string> compilePaths)
+    {
+        // Some restored targets add package-owned sources to the real compile, such as the
+        // Microsoft.NET.Test.Sdk entry point. Use them for binding, never as candidate files.
+        var compilerRoots = new List<string> { snapshotRoot, scratchRoot };
+        if (Path.IsPathFullyQualified(nugetPackageRoot))
+            compilerRoots.Add(Path.GetFullPath(nugetPackageRoot));
+
+        foreach (var path in compilePaths)
+        {
+            if (!compilerRoots.Any(root => IsContainedBy(root, path)))
+                throw new InvalidOperationException($"Compiler source is outside this snapshot, scratch outputs, and restored packages: '{path}'.");
+            if (!File.Exists(path))
+                throw new FileNotFoundException($"SDK compiler input is missing from its snapshot or scratch output: '{path}'.", path);
+        }
     }
 
     /// <summary>Resolves the SDK's generated-source directory within the isolated compiler inputs.</summary>
@@ -181,6 +198,13 @@ internal sealed record CompilerCapture(string TargetFramework, bool IsTest,
     internal static bool ParseTestFlag(string value) => bool.TryParse(value, out var test) && test;
 }
 
+/// <summary>Compiler-confirmed ownership. All source selection uses the same command line regardless of scan mode.</summary>
+internal abstract record CapturedProject(PathPolicyOwner Owner, bool IsTest, IReadOnlySet<string> CompilerSourcePaths)
+{
+    /// <summary>Returns the findings or the semantic model for one selected compiler input.</summary>
+    internal abstract PathPolicySourceContext Source(string fullPath, string relativePath, bool expanded);
+}
+
 /// <summary>A captured compilation ready for source selection and explicit fixture binding.</summary>
 /// <param name="Owner">Project or script and the SDK configuration that compiled it.</param>
 /// <param name="IsTest">Whether the SDK classified the owner as a test project.</param>
@@ -190,4 +214,14 @@ internal sealed record CompilerCapture(string TargetFramework, bool IsTest,
 /// <param name="Arguments">Parsed SDK arguments reused when binding explicit fixtures.</param>
 internal sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,
     CSharpCompilation Compilation, IReadOnlyDictionary<string, SyntaxTree> SyntaxTrees,
-    IReadOnlySet<string> CompilerSourcePaths, CSharpCommandLineArguments Arguments);
+    IReadOnlySet<string> CompilerSourcePaths, CSharpCommandLineArguments Arguments)
+    : CapturedProject(Owner, IsTest, CompilerSourcePaths)
+{
+    /// <inheritdoc />
+    internal override PathPolicySourceContext Source(string fullPath, string relativePath, bool expanded)
+    {
+        if (!SyntaxTrees.TryGetValue(fullPath, out var tree))
+            throw new InvalidOperationException($"The SDK compiler inputs for '{Owner}' omitted selected source '{fullPath}'.");
+        return new(relativePath, Owner, IsTest, Compilation.GetSemanticModel(tree), expanded);
+    }
+}
