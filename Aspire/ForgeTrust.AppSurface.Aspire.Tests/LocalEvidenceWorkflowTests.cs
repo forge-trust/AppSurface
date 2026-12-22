@@ -1104,11 +1104,8 @@ public sealed class LocalEvidenceWorkflowTests(
             runs++;
             return BuildCompleteProofAsync(runOptions, token);
         });
-        // Establish a reusable pass in the representative source case before checking each specific invalidation reason.
-        if (reason == "source")
-            await VerifyInitialReuseAsync(workflow, options);
-        else
-            await CreateInitialPassAsync(workflow, options);
+        // Each mutation must turn a known hit into a miss, even when several causes share one diagnostic.
+        await VerifyInitialReuseAsync(workflow, options);
         Assert.Equal(1, runs);
 
         const string environmentName = "APPSURFACE_TEST_LOCAL_EVIDENCE_INPUT";

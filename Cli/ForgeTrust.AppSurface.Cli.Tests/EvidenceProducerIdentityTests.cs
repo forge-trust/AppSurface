@@ -36,6 +36,20 @@ public sealed class EvidenceProducerIdentityTests
     }
 
     [CoverageUnixFact]
+    public async Task BuildAsync_IgnoresUnselectedNativeNamesThatLookRootedOnWindows()
+    {
+        await using var repo = await TestRepository.CreateAsync();
+        await repo.WriteAsync("src/file", "data");
+        await repo.WriteAsync("./C:notes", "untracked");
+        await repo.WriteAsync(@"./\notes", "also untracked");
+
+        var result = await BuildAsync(repo);
+
+        Assert.True(result.IsEligible, result.Diagnostic);
+        Assert.Equal("src/file", Assert.Single(result.Identity!.Files).RelativePath);
+    }
+
+    [CoverageUnixFact]
     public async Task BuildAsync_ShouldReadRepositoryPathsContainingEmbeddedNewlines()
     {
         await using var repo = await TestRepository.CreateAsync("first\nsecond");

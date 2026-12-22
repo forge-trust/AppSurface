@@ -543,7 +543,12 @@ internal static class EvidenceProducerIdentityBuilder
             {
                 try
                 {
-                    _ = File.GetAttributes(PathUtils.PathUnder(root, path));
+                    // Git lists native relative names. A Unix filename can look like a drive or UNC
+                    // path to a portable path parser. Keep the literal Git name for matching and hashing.
+                    var relative = !OperatingSystem.IsWindows() && (path.StartsWith('\\') || path is [_, ':', ..] && char.IsAsciiLetter(path[0]))
+                        ? "./" + path
+                        : path;
+                    _ = File.GetAttributes(PathUtils.PathUnder(root, relative));
                     return true;
                 }
                 catch (FileNotFoundException) { return false; }

@@ -1154,7 +1154,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
             {
                 var clone = await TestGitCommandRunner.RunAsync(Temp.Path,
                     ["clone", "--local", template.Repository, Repository],
-                    TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(5));
+                    TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(5), isolateSystemAndGlobalConfig: true);
                 Assert.True(clone.ExitCode == 0, clone.StandardError);
             }
 
