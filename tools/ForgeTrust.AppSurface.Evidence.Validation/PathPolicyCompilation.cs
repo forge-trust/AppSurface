@@ -153,8 +153,13 @@ internal static partial class PathPolicyCompilation
         {
             var fixtureOwners = fixtures.Where(item => requestedByFullPath.ContainsKey(item.Key) || expandedProjectPaths.Contains(item.Value))
                 .Select(item => item.Value).Concat(stagedOwners.Select(key => key.ProjectPath)).ToHashSet(PathComparer);
-            await CaptureSolutionAsync(workspace, solutionRoot, graph, selectedKeys.Union(fallbackKeys).ToHashSet(),
-                requestedByFullPath, fixtureOwners, cancellationToken);
+            var owners = selectedKeys.Union(fallbackKeys).ToHashSet();
+            // Config packs its own Git archives with private caches. Join both operations before
+            // supplemental restores consume those packages or scratch cleanup removes their inputs.
+            await Task.WhenAll(
+                CaptureSolutionAsync(workspace, solutionRoot, graph, owners, requestedByFullPath, fixtureOwners, cancellationToken),
+                workspace.ProjectSettings.PrepareCompatibilityAsync(
+                    owners.Select(key => workspace.OwnerFor(key).EntryPath), cancellationToken)).ConfigureAwait(false);
         }
         await CaptureProjectsAsync(workspace, selectedKeys, fallbackKeys, graph, cancellationToken).ConfigureAwait(false);
 
@@ -953,7 +958,7 @@ internal static partial class PathPolicyCompilation
 
 /// <summary>Supplies project-specific SDK arguments for one snapshot and build configuration.</summary>
 /// <param name="docsOverlayPath">Absolute path to the committed Docs project-reference overlay. Null uses the generated Docs feed.</param>
-/// <param name="compatibilityInputs">Prepares verified Config feeds on the first Config compiler capture in this snapshot.</param>
+/// <param name="compatibilityInputs">Prepares verified Config feeds once per snapshot that needs them.</param>
 internal sealed class PathPolicyProjectSettings(
     string? docsOverlayPath = null,
     Func<CancellationToken, Task<PathPolicyCompatibilityInputs>>? compatibilityInputs = null)
@@ -982,6 +987,20 @@ internal sealed class PathPolicyProjectSettings(
     /// <returns>The overlay argument for a Docs consumer, or null to use the regular compiler inputs.</returns>
     internal string? GetDocsOverlayArgument(string project) => GetDocsOverlayArgument(PathPolicyFixtureFeed.GetPackageFamily(project));
 
+    /// <summary>Prepares the isolated Config packages alongside the solution build only for selected Config owners.</summary>
+    /// <param name="projects">Repository-relative project paths selected for this snapshot.</param>
+    /// <param name="cancellationToken">Cancels package preparation.</param>
+    /// <remarks>Call after inventory and before ordering restores. Scoped checks use the same provider on demand.</remarks>
+    internal async Task PrepareCompatibilityAsync(IEnumerable<string> projects, CancellationToken cancellationToken)
+    {
+        if (projects.FirstOrDefault(PathPolicyCompatibilityInputs.AppliesTo) is { } project)
+            await GetCompatibilityInputsAsync(project, cancellationToken).ConfigureAwait(false);
+    }
+
+    private Task<PathPolicyCompatibilityInputs> GetCompatibilityInputsAsync(string project, CancellationToken cancellationToken) =>
+        _preparedCompatibilityInputs ??= compatibilityInputs?.Invoke(cancellationToken)
+            ?? throw new InvalidOperationException($"Config compiler capture requires verified compatibility package inputs for '{project}'.");
+
     /// <summary>Resolves the same fixture policy for compiler capture, preparing feeds only when needed.</summary>
     /// <param name="project">Normalized, repository-relative compiler entry project path.</param>
     /// <param name="prepareDocsFeed">Prepares the workspace's source-built Docs feed.</param>
@@ -997,11 +1016,7 @@ internal sealed class PathPolicyProjectSettings(
         IReadOnlyList<string>? resolved = null;
         if (configFamily is not null)
         {
-            if (compatibilityInputs is null)
-                throw new InvalidOperationException($"Config compiler capture requires verified compatibility package inputs for '{project}'.");
-
-            _preparedCompatibilityInputs ??= compatibilityInputs(cancellationToken);
-            var inputs = await _preparedCompatibilityInputs.ConfigureAwait(false);
+            var inputs = await GetCompatibilityInputsAsync(project, cancellationToken).ConfigureAwait(false);
             resolved = inputs.GetRestoreArguments(project);
         }
         else if (family is (PathPolicyFixturePackages.DocsCandidate or PathPolicyFixturePackages.DocsLikeC4Candidate) && overlay is null)

@@ -328,6 +328,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 """, StringComparison.Ordinal);
         // This owner is outside the solution and must still be checked.
         files["outside/Outside.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../shared/Linked.cs"]);
+        files["outside/Standalone.cs"] = "public class Standalone { }";
         files[linkedPath] = linkedSource;
         files[latePath] = lateSource;
         // App needs reconstruction for a target-added input. A second project exercises compiler reuse.
@@ -355,6 +356,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         AssertExitCode(result, 1);
         Assert.Contains("head Release: shared solution build", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("head Release: solution supplied 3 distinct requested files; 1 remaining for supplemental analysis",
+            result.StandardOutput, StringComparison.Ordinal);
         Assert.True(Regex.IsMatch(result.StandardOutput,
                 @"head Release: compiler-hosted analyzer accepted [1-9][0-9]* sources for lib/Lib\.csproj"),
             result.Output);

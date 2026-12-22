@@ -130,16 +130,21 @@ public sealed class PathPolicyCompilerContextTests
         const string previous = "tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj";
         const string plugin = "tests/config-key-compatibility/previous-provider-plugin/PreviousProviderPlugin.csproj";
 
+        await settings.PrepareCompatibilityAsync(["tests/unmapped/Consumer.csproj"], CancellationToken.None);
         var unmapped = await settings.ResolveCompilerInputsAsync("tests/unmapped/Consumer.csproj",
             UnexpectedDocsPreparation, CancellationToken.None);
         Assert.Null(unmapped.RestoreArguments);
         Assert.Null(unmapped.DocsOverlayArgument);
         Assert.Equal(0, preparations);
 
+        var early = settings.PrepareCompatibilityAsync(["app/App.csproj", previous, candidate], CancellationToken.None);
+        Assert.False(early.IsCompleted);
+        Assert.Equal(1, preparations);
         var pending = new[] { candidate, previous, plugin }.Select(project =>
             settings.ResolveCompilerInputsAsync(project, UnexpectedDocsPreparation, CancellationToken.None)).ToArray();
         Assert.Equal(1, preparations);
         preparation.SetResult(inputs);
+        await early;
         var arguments = await Task.WhenAll(pending);
 
         Assert.Equal(1, preparations);
@@ -188,6 +193,9 @@ public sealed class PathPolicyCompilerContextTests
         var settings = new PathPolicyProjectSettings(compatibilityInputs: _ =>
             Task.FromException<PathPolicyCompatibilityInputs>(failure));
 
+        var early = await Assert.ThrowsAsync<InvalidDataException>(() => settings.PrepareCompatibilityAsync(
+            ["tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj"], CancellationToken.None));
+        Assert.Same(failure, early);
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => settings.ResolveCompilerInputsAsync(
             "tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj", UnexpectedDocsPreparation,
             CancellationToken.None));

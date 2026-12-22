@@ -21,8 +21,9 @@ internal static partial class PathPolicyCompilation
         var owners = new Dictionary<ProjectCaptureKey, ProjectCaptureKey>();
         foreach (var project in graph.Projects.Values)
         {
-            // An automatic command-line response file belongs to its entry project, not the solution.
-            if (HasResponseFile(project.ProjectPath, workspace.SnapshotRoot))
+            // A solution build cannot supply a consumer's private package feed or entry response file.
+            if (PathPolicyFixtureFeed.GetPackageFamily(RelativePath(workspace.SnapshotRoot, project.ProjectPath)) is not null
+                || HasResponseFile(project.ProjectPath, workspace.SnapshotRoot))
                 continue;
             foreach (var context in project.Contexts)
             {
@@ -82,6 +83,7 @@ internal static partial class PathPolicyCompilation
         var builder = new PathPolicyModelBuilder(root, workspace.ScratchRoot);
         var candidates = requested.Values.Select(path => PathUtils.PathUnder(root, path.Split('/'))).ToHashSet(PathComparer);
         var references = new Dictionary<(string, MetadataReferenceProperties), MetadataReference>();
+        var solutionSources = new HashSet<string>(PathComparer);
         var accepted = 0;
         foreach (var (buildKey, key) in owners)
         {
@@ -109,8 +111,11 @@ internal static partial class PathPolicyCompilation
             var sources = result.CompilerSourcePaths.Where(candidates.Contains)
                 .Select(path => PathUtils.PathUnder(workspace.SnapshotRoot, RelativePath(root, path).Split('/'))).ToHashSet(PathComparer);
             workspace.RecordCapture(key, new SolutionProject(result, root, sources, model));
+            solutionSources.UnionWith(sources);
         }
         workspace.ReportProgress?.Invoke($"accepted {accepted} compiler-hosted analyzer reports");
+        workspace.ReportProgress?.Invoke($"solution supplied {solutionSources.Count} distinct requested files; " +
+            $"{requested.Count - solutionSources.Count} remaining for supplemental analysis");
     }
 
     private static bool HasResponseFile(string project, string root)
