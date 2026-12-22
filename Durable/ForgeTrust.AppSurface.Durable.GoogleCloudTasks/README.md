@@ -6,7 +6,7 @@ This public preview package depends on the official Google Cloud Tasks client an
 
 ## Proof-first quickstart
 
-Use the repository's [.NET SDK 10.0.405](../../global.json) with the .NET 10.0.16 runtime. The local SDK transport cases were also verified with .NET 10.0.2. The command below runs the full local HTTP/2 transport theory, including successful creation and a response lost after simulated acceptance. It requires no Docker and makes no Google API calls:
+Use the repository's [.NET SDK 10.0.405](https://github.com/forge-trust/AppSurface/blob/main/global.json) with the .NET 10.0.16 runtime. The local SDK transport cases were also verified with .NET 10.0.2. The command below runs the full local HTTP/2 transport theory, including successful creation and a response lost after simulated acceptance. It requires no Docker and makes no Google API calls:
 
 ```bash
 dotnet restore Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests/ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests.csproj --locked-mode
