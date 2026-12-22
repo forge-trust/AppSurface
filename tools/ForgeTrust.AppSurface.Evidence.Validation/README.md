@@ -743,7 +743,12 @@ project uses the second option to limit its own [test hosts](../../Cli/ForgeTrus
 The number of xUnit collections inside a process is independent of those limits.
 
 The [Aspire collection orderer](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AspireTestCollectionOrderer.cs)
-queues the independent path-policy collections and candidate packaging first. The
+queues the independent path-policy collections and candidate packaging first.
+[Repository path-policy tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
+create a separate Git repository and compiler scratch tree for each scan. Their collection orders
+work inside each process, so the [host contract](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/TestHostContractTests.cs)
+permits the default host and both path-policy hosts to run those cases independently. Keep any
+fixture that needs a shared file or fixed port in one host. The
 [Aspire test assembly](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AssemblyInfo.cs) limits xUnit
 to two concurrent collections. Tests that change the process environment, current directory,
 exit code, or console streams use non-parallel collections. The
