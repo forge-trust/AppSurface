@@ -508,7 +508,12 @@ jobs:
               captureBinding = $proof.captureBinding
             } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $env:COVERAGE_DOGFOOD_OUTPUT 'darwin-rss.json') -Encoding utf8NoBOM
           } else {
-            dotnet @command
+            if ($keycloakLane -and $env:COVERAGE_NATIVE_PLATFORM -eq 'Linux') {
+              # VSTest requires owner-only session directories, including those created by child processes.
+              bash -c 'umask 077 && exec dotnet "$@"' coverage @command
+            } else {
+              dotnet @command
+            }
             if ($LASTEXITCODE -ne 0) { throw "Native coverage capture failed" }
           }
 
