@@ -249,6 +249,13 @@ final inventory. If either inventory is unavailable or the inputs change, the ca
 and validation must run again after the input issue is resolved. Unreadable reuse inputs, a missing receipt,
 or different archive bytes also trigger fresh execution. The first run
 after upgrading produces a newly verified archive and records its identity for future reuse.
+
+The [local workflow tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs) use independent
+worktrees and receipts. For an invalidation case, create a passing archive and receipt before changing
+the input. Exercise a full reuse hit when the scenario depends on that hit. Fixed-host fixtures may
+share a successful `dotnet --info` report. Tests that change SDK selection or probe behavior must
+observe each call. This fixture optimization leaves the live validator's input checks unchanged.
+
 Use `task evidence -- --fresh true` for a new compact pass after changing machine state outside this
 identity, such as a running Docker service or an external feed, or when reproducing an intermittent result. The equivalent direct option is `--fresh true`
 on the `local` command. Planning and explicit `--output` runs keep their existing behavior.

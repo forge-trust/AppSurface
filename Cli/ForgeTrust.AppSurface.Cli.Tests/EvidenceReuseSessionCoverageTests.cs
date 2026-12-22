@@ -295,11 +295,11 @@ public sealed class EvidenceReuseSessionCoverageTests
         var options = ReuseOptions(repository.Root, store) with
         { BeforeAuthorityWriteForTests = _ => { if (++writes == 2) throw new UnusualProbeException("authority-fault-marker"); } };
 
+        var identity = await BuildIdentityAsync(repository.Root, plan, declarations[0]);
         await using (var failed = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
             new Dictionary<string, string>(), options, _ => artifacts, CancellationToken.None))
         {
             var keys = failed.Decisions.Select(decision => Assert.IsType<string>(decision.ProducerKey)).ToArray();
-            var identity = await BuildIdentityAsync(repository.Root, plan, declarations[0]);
             Assert.False(await failed.BeginExecutionAsync(CancellationToken.None));
             Assert.Equal(2, writes);
             Assert.True(failed.IsUnavailable);
@@ -317,9 +317,8 @@ public sealed class EvidenceReuseSessionCoverageTests
         Assert.True(await retry.BeginExecutionAsync(CancellationToken.None));
         Assert.All(retry.Decisions, decision => Assert.Equal(EvidenceProducerReuseStatus.Miss, decision.Status));
         retry.CompleteUnsuccessfulSettlement(actualCleanupCompleted: true);
-        var finalIdentity = await BuildIdentityAsync(repository.Root, plan, declarations[0]);
         foreach (var decision in retry.Decisions)
-            Assert.Null(EvidenceReceiptQuota.ReadAuthority(store, finalIdentity.RepositoryNamespace,
+            Assert.Null(EvidenceReceiptQuota.ReadAuthority(store, identity.RepositoryNamespace,
                 Assert.IsType<string>(decision.ProducerKey))?.InFlightExecutionId);
     }
 

@@ -135,11 +135,10 @@ internal static class EvidenceProducerIdentityBuilder
                 ?? throw new InvalidOperationException("Git common directory is unavailable.");
             var namespaceId = Hash(Encoding.UTF8.GetBytes(commonDirectory.ArtifactDirectoryIdentity));
             stage = "inventory";
-            var paths = await ReadExistingInventoryAsync(root, deadline.Token).ConfigureAwait(false);
+            var (paths, gitlinks) = await ReadInitialInventoryAsync(root, deadline.Token).ConfigureAwait(false);
             var includes = request.Producer.Inputs!.Include;
             var excludes = request.Producer.Inputs.Exclude ?? [];
-            var indexedPaths = await GitAsync(root, ["ls-files", "--stage", "-z"], deadline.Token, raw: true).ConfigureAwait(false);
-            if (HasSelectedNestedRepository(root, paths, indexedPaths, includes, deadline.Token))
+            if (HasSelectedNestedRepository(root, paths, gitlinks, includes, deadline.Token))
                 return Ineligible("reuse.identity.nested_repository", "A declared include pattern may select files inside a nested Git repository or submodule.");
             if (HasSelectedLinkedDirectory(root, paths, includes, deadline.Token))
                 return Ineligible("reuse.identity.linked_input", "A declared include pattern may select files through a linked directory.");
@@ -386,18 +385,9 @@ internal static class EvidenceProducerIdentityBuilder
         return false;
     }
 
-    private static bool HasSelectedNestedRepository(string root, IReadOnlyList<string> listedPaths, string indexedPaths,
+    private static bool HasSelectedNestedRepository(string root, IReadOnlyList<string> listedPaths, HashSet<string> nestedRoots,
         IReadOnlyList<string> includePatterns, CancellationToken token)
     {
-        var nestedRoots = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in indexedPaths.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-        {
-            token.ThrowIfCancellationRequested();
-            var separator = entry.IndexOf('\t');
-            if (separator > 0 && entry.StartsWith("160000 ", StringComparison.Ordinal))
-                nestedRoots.Add(entry[(separator + 1)..]);
-        }
-
         foreach (var listedPath in listedPaths)
         {
             token.ThrowIfCancellationRequested();
@@ -487,11 +477,66 @@ internal static class EvidenceProducerIdentityBuilder
         return (fields[0].TrimEnd('\r'), fields[1]);
     }
 
+    /// <summary>Reads working paths and indexed gitlinks together, retaining gitlinks even without a checkout.</summary>
+    /// <param name="root">Repository root for both the index and filesystem observations.</param>
+    /// <param name="token">Identity preparation deadline and caller cancellation.</param>
+    /// <param name="combinedLimit">Combined query character budget. Tests can lower it to exercise the separate queries.</param>
+    /// <returns>Sorted existing paths and the independent set of indexed gitlink paths.</returns>
+    internal static async Task<(string[] Paths, HashSet<string> Gitlinks)> ReadInitialInventoryAsync(
+        string root, CancellationToken token, int combinedLimit = MaximumMetadataBytes)
+    {
+        var gitlinks = new HashSet<string>(StringComparer.Ordinal);
+        string tagged;
+        try
+        {
+            tagged = await GitAsync(root, ["ls-files", "--cached", "--others", "--exclude-standard", "--stage", "-t", "-z"],
+                token, raw: true, limit: combinedLimit).ConfigureAwait(false);
+        }
+        catch (GitInventoryLimitException)
+        {
+            // Large worktrees can fit the two original per-command budgets but exceed one combined response.
+            var paths = await ReadExistingInventoryAsync(root, token).ConfigureAwait(false);
+            var index = await GitAsync(root, ["ls-files", "--stage", "-z"], token, raw: true).ConfigureAwait(false);
+            foreach (var entry in index.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+            {
+                token.ThrowIfCancellationRequested();
+                _ = ReadIndexPath(entry);
+            }
+            return (paths, gitlinks);
+        }
+
+        var entries = tagged.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < entries.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var entry = entries[i];
+            if (entry.Length < 3 || entry[1] != ' ')
+                throw new InvalidOperationException("Git returned an invalid inventory tag.");
+            // An untracked filename can itself contain a stage-like prefix and a tab.
+            entries[i] = entry[0] == '?' ? entry[2..] : ReadIndexPath(entry[2..]);
+        }
+        return (ExistingPaths(root, entries), gitlinks);
+
+        string ReadIndexPath(string entry)
+        {
+            var separator = entry.IndexOf('\t');
+            if (separator <= 0 || separator == entry.Length - 1)
+                throw new InvalidOperationException("Git returned an invalid index record.");
+            var path = entry[(separator + 1)..];
+            if (entry.StartsWith("160000 ", StringComparison.Ordinal))
+                gitlinks.Add(path);
+            return path;
+        }
+    }
+
     private static async Task<string[]> ReadExistingInventoryAsync(string root, CancellationToken token)
     {
         var listed = await GitAsync(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], token, raw: true).ConfigureAwait(false);
-        return listed.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-            .Distinct(StringComparer.Ordinal)
+        return ExistingPaths(root, listed.Split('\0', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    private static string[] ExistingPaths(string root, string[] listed) =>
+        listed.Distinct(StringComparer.Ordinal)
             .Order(StringComparer.Ordinal)
             .Where(path =>
             {
@@ -504,7 +549,6 @@ internal static class EvidenceProducerIdentityBuilder
                 catch (DirectoryNotFoundException) { return false; }
             })
             .ToArray();
-    }
 
     private static Dictionary<string, string> Sorted(IReadOnlyDictionary<string, string> values) => values.OrderBy(static pair => pair.Key, StringComparer.Ordinal).ToDictionary(static pair => pair.Key, static pair => pair.Value, StringComparer.Ordinal);
     private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -532,7 +576,8 @@ internal static class EvidenceProducerIdentityBuilder
 
     private static EvidenceProducerIdentityResult Ineligible(string reason, string diagnostic) => new(null, reason, diagnostic);
 
-    private static async Task<string> GitAsync(string root, string[] arguments, CancellationToken token, bool raw = false)
+    private static async Task<string> GitAsync(string root, string[] arguments, CancellationToken token, bool raw = false,
+        int limit = MaximumMetadataBytes)
     {
         using var process = new Process { StartInfo = new ProcessStartInfo("git") { WorkingDirectory = root, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true } };
         process.StartInfo.StandardOutputEncoding = new UTF8Encoding(false, true);
@@ -543,7 +588,7 @@ internal static class EvidenceProducerIdentityBuilder
             process.StartInfo.ArgumentList.Add(argument);
         foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
         process.Start();
-        var stdout = ReadBoundedAsync(process.StandardOutput, MaximumMetadataBytes + 1, token);
+        var stdout = ReadBoundedAsync(process.StandardOutput, limit, token, inventory: true);
         var stderr = ReadBoundedAsync(process.StandardError, 64 * 1024, token);
         var exit = process.WaitForExitAsync(token);
         try
@@ -558,12 +603,13 @@ internal static class EvidenceProducerIdentityBuilder
             throw;
         }
         var output = await stdout.ConfigureAwait(false);
-        if (output.Length > MaximumMetadataBytes) throw new InvalidOperationException("Git inventory output exceeded its limit.");
         if (process.ExitCode != 0) throw new InvalidOperationException("Git identity query failed.");
         return raw ? output : output.TrimEnd('\r', '\n');
     }
 
-    private static async Task<string> ReadBoundedAsync(StreamReader reader, int limit, CancellationToken token)
+    private sealed class GitInventoryLimitException() : InvalidOperationException("Git inventory output exceeded its limit.") { }
+
+    private static async Task<string> ReadBoundedAsync(StreamReader reader, int limit, CancellationToken token, bool inventory = false)
     {
         var buffer = new char[8192]; var output = new StringBuilder(Math.Min(limit, 8192)); var exceeded = false;
         while (true)
@@ -574,6 +620,7 @@ internal static class EvidenceProducerIdentityBuilder
             if (remaining > 0) output.Append(buffer, 0, Math.Min(remaining, read));
             if (read > remaining) exceeded = true;
         }
+        if (exceeded && inventory) throw new GitInventoryLimitException();
         if (exceeded) throw new InvalidOperationException("Command output exceeded its limit.");
         return output.ToString();
     }

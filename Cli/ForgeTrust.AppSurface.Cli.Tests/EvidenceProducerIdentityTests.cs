@@ -299,6 +299,28 @@ public sealed class EvidenceProducerIdentityTests
     }
 
     [Fact]
+    public async Task CombinedInventoryMatchesSeparateQueriesForMissingGitlinksAndStageLikeNames()
+    {
+        await using var repo = await TestRepository.CreateAsync();
+        await repo.WriteAsync("src/tracked.cs", "tracked");
+        await repo.WriteAsync(".gitignore", "ignored.txt");
+        await repo.CommitAsync("base");
+        var commit = await repo.GitOutputAsync("rev-parse", "HEAD");
+        await repo.GitAsync("update-index", "--add", "--cacheinfo", $"160000,{commit},missing");
+        var untracked = OperatingSystem.IsWindows() ? "160000 name" : $"160000 {commit} 0\tfake";
+        await repo.WriteAsync(untracked, "untracked");
+        await repo.WriteAsync("ignored.txt", "ignored");
+
+        var combined = await EvidenceProducerIdentityBuilder.ReadInitialInventoryAsync(repo.Root, CancellationToken.None);
+        var separate = await EvidenceProducerIdentityBuilder.ReadInitialInventoryAsync(repo.Root, CancellationToken.None, combinedLimit: 1);
+
+        Assert.Equal([".gitignore", untracked, "src/tracked.cs"], combined.Paths);
+        Assert.Equal("missing", Assert.Single(combined.Gitlinks));
+        Assert.Equal(combined.Paths, separate.Paths);
+        Assert.Equal("missing", Assert.Single(separate.Gitlinks));
+    }
+
+    [Fact]
     public async Task BuildAsync_ShouldRejectAnExactIncludedGitlinkWhenItsCheckoutIsMissing()
     {
         await using var repo = await TestRepository.CreateAsync();
