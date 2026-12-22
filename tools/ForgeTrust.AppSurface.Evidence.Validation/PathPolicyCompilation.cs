@@ -271,10 +271,6 @@ internal static partial class PathPolicyCompilation
     private static IEnumerable<string> EnumerateCSharpSources(string root) =>
         EnumerateFiles(root, "*").Where(path => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Filters compiler inputs by the snapshot's source and generated-directory rules.</summary>
-    internal static bool IsAuthoredSource(string relativePath) =>
-        relativePath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !relativePath.Split('/').Any(IsGeneratedDirectory);
-
     private static bool IsGeneratedDirectory(string name)
         => name is ".git" or "bin" or "obj" or "node_modules" or "artifacts" or "TestResults";
 

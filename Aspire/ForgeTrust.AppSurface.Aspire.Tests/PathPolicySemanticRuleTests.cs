@@ -1,12 +1,143 @@
+using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Validation;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class PathPolicySemanticRuleTests
 {
     private static readonly MetadataReference[] References = GetFrameworkReferences();
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("false", false)]
+    [InlineData("True", true)]
+    public async Task Analyzer_ReportsSelectedCompilerInputsWithTheSameFindingsAsLocalBinding(string? testFlag, bool isTest)
+    {
+        var root = TestPathUtils.PathUnder(AppContext.BaseDirectory, "snapshot");
+        var request = new PathPolicyAnalyzerRequest(root, new("src/Sample.csproj", "net10.0", "Debug"), "first");
+        const string relative = "src/Paths.cs";
+        const string clean = "src/Clean.cs";
+        const string source = """
+            using System.IO;
+            public class Paths
+            {
+                public bool Read(string root)
+                {
+                    var file = $"{root}/input.txt";
+                    return File.Exists(file) || File.Exists(Path.Combine(root, "child"));
+                }
+            }
+            """;
+        var tree = CSharpSyntaxTree.ParseText(source, path: TestPathUtils.PathUnder(root, "src", "Paths.cs"));
+        var compilation = CSharpCompilation.Create("HostedPathRules",
+            [
+                tree,
+                CSharpSyntaxTree.ParseText("// Clean", path: TestPathUtils.PathUnder(root, "src", "Clean.cs")),
+                CSharpSyntaxTree.ParseText("// Other spelling", path: TestPathUtils.PathUnder(root, "src", "Other.cs")),
+                CSharpSyntaxTree.ParseText("// Unselected", path: TestPathUtils.PathUnder(root, "BuildOnly.cs")),
+                CSharpSyntaxTree.ParseText("// Outside", path: TestPathUtils.PathUnder(AppContext.BaseDirectory, "Outside.cs")),
+                CSharpSyntaxTree.ParseText("// Generated", path: "Relative.cs")
+            ], References, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var inputs = new PathPolicyAnalyzerInputs(request, [relative, clean, "src/other.cs", "Relative.cs", "Outside.cs"]);
+        var diagnostics = await RunAnalyzerAsync(compilation, EncodeInputs(inputs), testFlag);
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("ASPATH001", diagnostic.Id);
+        Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+        var payload = diagnostic.Properties["pathPolicy"];
+        Assert.NotNull(payload);
+        var report = JsonSerializer.Deserialize<PathPolicyAnalyzerReport>(payload, PathPolicyVerifier.ReportOptions);
+        Assert.NotNull(report);
+        Assert.Equal(request, report.Request);
+        Assert.Equal(isTest, report.IsTest);
+        Assert.Equal([clean, relative], report.Sources.Keys.Order(StringComparer.Ordinal));
+        Assert.Empty(report.Sources[clean]);
+
+        var captured = new AnalyzedProject(report, new HashSet<string> { tree.FilePath });
+        var hosted = captured.Source(tree.FilePath, relative, expanded: true);
+        Assert.True(hosted.ExpandedOwner);
+        Assert.Throws<InvalidOperationException>(() => hosted.Model);
+        var findings = hosted.HostedFindings;
+        Assert.NotNull(findings);
+        Assert.Contains(findings, finding => finding.Rule == "Path.Combine");
+        Assert.Contains(findings, finding => finding.SinkStart is not null);
+        Assert.All(findings, finding => Assert.Equal(
+            isTest ? PathPolicyVerifier.PathHelper.TestPathUnder : PathPolicyVerifier.PathHelper.ProductionPathUnder, finding.Helper));
+        var local = PathPolicyVerifier.AnalyzeSource(new(relative, request.Owner, isTest, compilation.GetSemanticModel(tree)), CancellationToken.None);
+        Assert.Equal(JsonSerializer.Serialize(local, PathPolicyVerifier.ReportOptions),
+            JsonSerializer.Serialize(findings, PathPolicyVerifier.ReportOptions));
+
+        // A completion for another file or a different owner must not authorize even valid findings.
+        var altered = new PathPolicyAnalyzerReport(request, isTest, new() { [clean] = findings });
+        Assert.Throws<InvalidDataException>(() => ReadReport(altered));
+        altered.Sources.Clear();
+        altered.Sources[relative] = [findings[0] with { Owner = request.Owner with { Configuration = "Release" } }];
+        Assert.Throws<InvalidDataException>(() => ReadReport(altered));
+        altered.Sources[relative] = [null!];
+        Assert.Throws<InvalidDataException>(() => ReadReport(altered));
+
+        PathPolicyAnalyzerReport? ReadReport(PathPolicyAnalyzerReport candidate)
+        {
+            var serialized = JsonSerializer.Serialize(candidate, PathPolicyVerifier.ReportOptions);
+            var result = new { ruleId = diagnostic.Id, properties = new { customProperties = new { pathPolicy = serialized } } };
+            var log = JsonSerializer.SerializeToElement(new { runs = new[] { new { results = new[] { result } } } });
+            return PathPolicyCompilation.ReadAnalyzerResult(log, request);
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task Analyzer_RemainsInactiveWithoutARequest(string? request)
+    {
+        var compilation = CSharpCompilation.Create("Unconfigured", references: References);
+        Assert.Empty(await RunAnalyzerAsync(compilation, request, null));
+    }
+
+    [Fact]
+    public async Task Analyzer_ReportsMissingRequestAndDuplicateInputToTheCompiler()
+    {
+        var root = TestPathUtils.PathUnder(AppContext.BaseDirectory, "snapshot");
+        var path = TestPathUtils.PathUnder(root, "Duplicate.cs");
+        var compilation = CSharpCompilation.Create("DuplicateInputs",
+            [CSharpSyntaxTree.ParseText("// One", path: path), CSharpSyntaxTree.ParseText("// Two", path: path)], References);
+        var request = new PathPolicyAnalyzerRequest(root, new("Owner.csproj", "net10.0", "Release"), "second");
+        var duplicate = await RunAnalyzerAsync(compilation, EncodeInputs(new(request, ["Duplicate.cs"])), null);
+        Assert.Contains(duplicate, diagnostic => diagnostic.Id == "AD0001" && diagnostic.GetMessage().Contains("Duplicate compiler input", StringComparison.Ordinal));
+        var missing = await RunAnalyzerAsync(compilation, EncodeInputs(null), null);
+        Assert.Contains(missing, diagnostic => diagnostic.Id == "AD0001" && diagnostic.GetMessage().Contains("Missing path analysis request", StringComparison.Ordinal));
+    }
+
+    private static string EncodeInputs(PathPolicyAnalyzerInputs? inputs) =>
+        Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs, PathPolicyVerifier.ReportOptions));
+
+    private static async Task<ImmutableArray<Diagnostic>> RunAnalyzerAsync(CSharpCompilation compilation, string? request, string? testFlag)
+    {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (request is not null)
+            values.Add("build_property.AppSurfacePathPolicyRequest", request);
+        if (testFlag is not null)
+            values.Add("build_property.IsTestProject", testFlag);
+        var options = new AnalyzerOptions([], new CompilerOptions(values));
+        return await compilation.WithAnalyzers([new PathPolicyAnalyzer()], options).GetAnalyzerDiagnosticsAsync();
+    }
+
+    private sealed class CompilerOptions(Dictionary<string, string> values) : AnalyzerConfigOptionsProvider
+    {
+        public override AnalyzerConfigOptions GlobalOptions { get; } = new GlobalProperties(values);
+        public override AnalyzerConfigOptions GetOptions(SyntaxTree tree) => GlobalOptions;
+        public override AnalyzerConfigOptions GetOptions(AdditionalText textFile) => GlobalOptions;
+    }
+
+    private sealed class GlobalProperties(Dictionary<string, string> values) : AnalyzerConfigOptions
+    {
+        public override bool TryGetValue(string key, [NotNullWhen(true)] out string? value) => values.TryGetValue(key, out value);
+    }
 
     [Fact]
     public void Scan_IncludesOuterGraphsForNestedAndTopLevelFilesystemUses()
