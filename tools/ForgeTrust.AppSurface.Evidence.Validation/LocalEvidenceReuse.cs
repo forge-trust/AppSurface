@@ -38,10 +38,11 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
     /// <param name="forceFresh">Whether to execute the checks regardless of a matching prior pass.</param>
     /// <param name="verifySourceAsync">Checks the pinned source and policy before admitting the retained archive.</param>
     /// <param name="token">Cancels the reuse check.</param>
+    /// <param name="beforeInvalidate">Admits fresh execution on a miss. A refusal leaves the prior receipt intact.</param>
     /// <returns>The reuse decision and the latest input snapshot, which supplies the starting inputs for a fresh run on a miss.</returns>
     internal async Task<(Decision Decision, LocalEvidenceInputFingerprint.Snapshot Inputs)> BeginAsync(
         Func<CancellationToken, Task<LocalEvidenceInputFingerprint.Snapshot>> captureInputsAsync,
-        bool forceFresh, Func<CancellationToken, Task> verifySourceAsync, CancellationToken token)
+        bool forceFresh, Func<CancellationToken, Task> verifySourceAsync, CancellationToken token, Action? beforeInvalidate = null)
     {
         var snapshot = await captureInputsAsync(token);
         Decision decision;
@@ -84,6 +85,7 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
             }
         }
 
+        beforeInvalidate?.Invoke();
         Invalidate();
         return (decision, snapshot);
     }

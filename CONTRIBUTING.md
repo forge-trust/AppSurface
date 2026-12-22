@@ -170,6 +170,12 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 
 The validator keeps the latest compact proof and latest failure diagnostics in `TestResults/repository-evidence/local/` for each worktree. Use its default for final validation. It reuses the verified pass when the current inputs and retained archive both match. Run `task evidence -- --fresh true` to execute the selected checks again with compact retention, or give `--output` a fresh path to keep the unpacked outputs of a new run. If cleanup is unconfirmed, execution pauses in that worktree and `local-plan` remains available after the prior validator releases its lock. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) for recovery, retained files and package-cache behavior.
 
+Only one checkout at a time can run fresh local evidence producers on the same machine. If another
+checkout is busy, wait for it to finish and retry `task evidence`. You can still use `task evidence:plan`
+or reuse a matching verified pass in a different checkout. The
+[machine-wide guard](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#machine-wide-local-validation)
+also covers `--fresh true` and `--output`.
+
 Managed validation lists retained scratch before each run. If fresh producers are deferred, follow
 [retained workspaces and disk pressure](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#retained-workspaces-and-disk-pressure)
 to check the per-run journal, storage budget and recovery steps. Keep interrupted evidence and isolated

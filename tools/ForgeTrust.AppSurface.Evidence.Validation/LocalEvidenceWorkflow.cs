@@ -33,6 +33,9 @@ internal sealed record LocalEvidenceRequest(bool PlanOnly)
     /// <summary>Gets whether execution must replace the retained pass with a fresh run.</summary>
     internal bool Fresh { get; init; }
 
+    /// <summary>Gets the machine producer lock name. Only in-process test fixtures supply a private name.</summary>
+    internal string ProducerGateName { get; init; } = LocalEvidenceProducerGate.MachineName;
+
     /// <summary>Rejects invalid option values before the worktree is inspected.</summary>
     /// <remarks>Every supplied value is checked because planning and an empty inventory never reach the code that uses some of them.</remarks>
     /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
@@ -161,7 +164,8 @@ internal sealed class LocalEvidenceWorkflow
         var packageProjects = PackageProjectSnapshot.NotSelected;
         if (managedRun.Reuse is { } reuse)
         {
-            var result = await reuse.BeginAsync(CaptureInputsAsync, request.Fresh, execution.VerifySourceAsync, cancellationToken);
+            var result = await reuse.BeginAsync(CaptureInputsAsync, request.Fresh, execution.VerifySourceAsync,
+                cancellationToken, AdmitProducers);
             if (result.Decision == LocalEvidenceReuse.Decision.Reused)
                 return LocalEvidenceOutput.RunOutcome.Reused;
 
@@ -169,9 +173,11 @@ internal sealed class LocalEvidenceWorkflow
             initialInputDigest = result.Inputs.Digest;
             packageProjects = result.Inputs.PackageProjects;
         }
-        else if (inputs.IncludesPackageChecks)
+        else
         {
-            packageProjects = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository, cancellationToken);
+            AdmitProducers();
+            if (inputs.IncludesPackageChecks)
+                packageProjects = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository, cancellationToken);
         }
 
         var proof = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName);
@@ -184,7 +190,6 @@ internal sealed class LocalEvidenceWorkflow
         };
         if (dotnet is not null)
         {
-            managedRun.RequireProducerCapacity(RepositoryEvidenceWorkflow.RequiresPackage(plan.Profile));
             run = run with { Dotnet = dotnet, Repository = repository, DiffBase = changes.BaseCommit };
             // Both the repository-wide gate and scoped routes score the same pinned local patch.
             if (RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
@@ -226,6 +231,13 @@ internal sealed class LocalEvidenceWorkflow
         var reusableInputDigest = await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution,
             cancellationToken, verifyInputsAsync: initialInputDigest is not null || packageProjects.IsRequired ? VerifyFinalInputsAsync : null);
         return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest, reusableInputDigest);
+
+        void AdmitProducers()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (dotnet is not null)
+                managedRun.AdmitProducers(request.ProducerGateName, RepositoryEvidenceWorkflow.RequiresPackage(plan.Profile));
+        }
 
         Task<LocalEvidenceInputFingerprint.Snapshot> CaptureInputsAsync(CancellationToken token) =>
             LocalEvidenceInputFingerprint.CaptureAsync(inputs, managedRun.Settlement, token, _probeCommand);

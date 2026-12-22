@@ -1922,6 +1922,95 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
     }
 
     [Fact]
+    public async Task MachineGate_BlocksFreshProducersAcrossCheckoutsButAllowsPlansAndReuse()
+    {
+        var first = await CreateFixtureAsync();
+        var second = await CreateFixtureAsync();
+        await ChangeAsync(first, "src/change.cs", "class First { }");
+        await ChangeAsync(second, "src/change.cs", "class Second { }");
+        var options = ManagedOptions(second, scope: "coverage");
+        var other = second.CreateWorkflow(BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(other, options);
+
+        var control = TestPathUtils.PathUnder(second.Root, ".git", "appsurface-local-evidence");
+        var results = TestPathUtils.PathUnder(second.Root, "TestResults", "repository-evidence", "local");
+        var archive = TestPathUtils.PathUnder(results, "latest.zip");
+        var receipt = TestPathUtils.PathUnder(control, "latest-pass.json");
+        var failure = TestPathUtils.PathUnder(results, "latest-failure.zip");
+        var cache = TestPathUtils.PathUnder(results, ".scratch", "package-restore");
+        Directory.CreateDirectory(cache);
+        var package = TestPathUtils.PathUnder(cache, "isolated.nupkg");
+        await File.WriteAllTextAsync(package, "warm restore");
+        await File.WriteAllTextAsync(failure, "prior diagnostics");
+        var proofBytes = await File.ReadAllBytesAsync(archive);
+        var receiptBytes = await File.ReadAllBytesAsync(receipt);
+
+        var active = first.CreateWorkflow(async (run, token, execution) =>
+        {
+            Assert.NotEqual(cache, execution.ManagedRun.PackageRestoreCache);
+            var busy = await Assert.ThrowsAsync<IOException>(() =>
+                other.RunAsync(options with { Fresh = true }, token));
+            Assert.Contains("running on this machine", busy.Message, StringComparison.Ordinal);
+            var unpacked = Options(second, scope: "coverage") with { ProducerGateName = options.ProducerGateName };
+            await Assert.ThrowsAsync<IOException>(() => other.RunAsync(unpacked, token));
+            Assert.False(Directory.Exists(TestPathUtils.PathUnder(unpacked.Output!, "proof")));
+            Assert.Equal(0, await other.RunAsync(options with { PlanOnly = true }, token));
+            await AssertReusedRunAsync(other, options);
+            return await BuildCompleteProofAsync(run, token);
+        });
+        var owner = ManagedOptions(first, scope: "coverage") with { ProducerGateName = options.ProducerGateName };
+        Assert.Equal(0, await active.RunAsync(owner, CancellationToken.None));
+        Assert.Equal(proofBytes, await File.ReadAllBytesAsync(archive));
+        Assert.Equal(receiptBytes, await File.ReadAllBytesAsync(receipt));
+        Assert.Equal("prior diagnostics", await File.ReadAllTextAsync(failure));
+        Assert.Equal("warm restore", await File.ReadAllTextAsync(package));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(control, "run.pending-cleanup")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.revoked")));
+        await AssertFreshRunAsync(other, options with { Fresh = true });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MachineGate_ReleasesAfterCancelledOrFailedExecution(bool managed)
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/change.cs", "class Change { }");
+        var options = managed ? ManagedOptions(fixture, scope: "coverage") : Options(fixture, scope: "coverage");
+        var workflow = fixture.CreateWorkflow(async (_, _, _) =>
+        {
+            await Task.Yield();
+            Assert.Throws<IOException>(() => LocalEvidenceProducerGate.Acquire(options.ProducerGateName));
+            if (managed) throw new OperationCanceledException();
+            throw new InvalidOperationException("startup failed");
+        });
+        if (managed)
+            await Assert.ThrowsAsync<OperationCanceledException>(() => workflow.RunAsync(options, CancellationToken.None));
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
+        using var retry = LocalEvidenceProducerGate.Acquire(options.ProducerGateName);
+    }
+
+    [Fact]
+    public void MachineGate_UsesOneNameAndFailsClosedOnInvalidNames()
+    {
+        var request = new LocalEvidenceRequest(false);
+        var prefix = OperatingSystem.IsWindows() ? @"Global\" : OperatingSystem.IsMacOS() ? "/private/tmp/" : "/tmp/";
+        Assert.StartsWith(prefix, request.ProducerGateName, StringComparison.Ordinal);
+        Assert.Equal(request.ProducerGateName, new LocalEvidenceRequest(false) { Output = _root }.ProducerGateName);
+        var failure = Assert.Throws<IOException>(() => LocalEvidenceProducerGate.Acquire(""));
+        Assert.IsType<ArgumentException>(failure.InnerException);
+        if (OperatingSystem.IsWindows()) return;
+        var file = TestPathUtils.PathUnder(_root, "gate-file");
+        File.WriteAllText(file, "keep");
+        Assert.Throws<IOException>(() => LocalEvidenceProducerGate.Acquire(file));
+        Assert.Equal("keep", File.ReadAllText(file));
+        var link = TestPathUtils.PathUnder(_root, "gate-link");
+        Directory.CreateSymbolicLink(link, _root);
+        Assert.Throws<IOException>(() => LocalEvidenceProducerGate.Acquire(link));
+    }
+
+    [Fact]
     public async Task ManagedOutput_RejectsOverlappingRunInTheSameWorktree()
     {
         var fixture = await CreateFixtureAsync();
@@ -2104,9 +2193,13 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         return ManagedOptions(fixture, planOnly, scope) with { Output = _lastOutput };
     }
 
-    private static LocalEvidenceRequest ManagedOptions(Fixture fixture, bool planOnly = false, string scope = "all") =>
+    private LocalEvidenceRequest ManagedOptions(Fixture fixture, bool planOnly = false, string scope = "all") =>
         new(planOnly)
         {
+            // A test process can itself be running under a live local validator.
+            ProducerGateName = OperatingSystem.IsWindows()
+                ? LocalEvidenceProducerGate.MachineName + "." + Guid.NewGuid().ToString("N")
+                : TestPathUtils.PathUnder(_root, "gate-" + Guid.NewGuid().ToString("N")),
             Repository = fixture.Root,
             Base = fixture.Head,
             Policy = TestPathUtils.PathUnder(fixture.Root, ".github", "evidence.policy.json"),

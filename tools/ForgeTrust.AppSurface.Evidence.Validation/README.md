@@ -198,6 +198,31 @@ planning with `--no-build --no-restore` to avoid rebuilding the validator during
 `.scratch/package-restore/` cache keeps package discovery out of restored fixtures and keeps the package-gate build warm and its worktree restore metadata usable
 between runs. Installed-consumer and cold-cache proofs still have their own isolated restores and feeds.
 
+### Machine-wide local validation
+
+Large concurrent runs can each allocate several GiB in separate worktrees and user temp directories.
+The [local workflow](./LocalEvidenceWorkflow.cs) therefore admits **one fresh producer run per machine**
+across participating checkouts. All local scopes, `--fresh true` and explicit `--output` share the same
+[producer guard](./LocalEvidenceProducerGate.cs). No command option changes the limit. The guard
+coordinates timing only. Each run keeps its own package paths, consumer feeds and restore policy.
+
+The worktree lock comes first. Planning, an empty inventory, a plan with no producers and a verified
+pass reuse can finish in another worktree while the machine is busy. On a miss, admission precedes
+receipt invalidation, packing and producer execution. A busy or inaccessible lock stops the command
+with exit code 1. Wait for the other validator to finish and retry from current inputs. A refused run
+keeps earlier managed receipts and execution archives. Explicit output may already contain the plan.
+Keep it and choose a new empty path on retry.
+
+The validator holds the lock through verification, publication and cleanup. On macOS and Linux
+it locks the empty directory `ForgeTrust.AppSurface.LocalEvidence.Producers.lock` under
+`/private/tmp` or `/tmp` respectively, independent of `TMPDIR`. Leave this directory in place.
+Its existence alone does not indicate an active run. Windows uses the named OS object
+`Global\ForgeTrust.AppSurface.LocalEvidence.Producers`. The OS releases the handle at process exit.
+A crash can leave children running, so follow the [cleanup marker procedure](#local-development)
+even when the machine
+lock is available. Older binaries, separate OS namespaces, direct test commands and CI's lower-level
+`run` operation can still consume disk independently. Avoid overlapping those jobs on the same volume.
+
 ### Retained workspaces and disk pressure
 
 [Managed local output](./LocalEvidenceOutput.cs) inventories earlier `evidence-workspace-<id>`
@@ -227,8 +252,8 @@ A managed execution checks for a reusable pass before admitting fresh producers.
   one large validation. Incomplete inventory, links inside retained trees, more than 100,000 entries or
   excessive nesting also defer production. Planning and pass reuse remain available subject to their
   normal lock, cleanup and workspace requirements.
-- Require **6 GiB available** for managed production. The allowance covers two estimated 2.5 GiB runs
-  sharing a volume plus 1 GiB for recovery. Check before building a candidate and again before starting
+- Require **6 GiB available** for managed production. Allow 2.5 GiB for this run, another 2.5 GiB for
+  other disk activity and 1 GiB for recovery. Check before building a candidate and again before starting
   the host, including the native scratch volume when applicable. This is a point-in-time estimate.
   Stagger other disk-heavy work when space is tight. Workspace creation still needs the
   [normal minimum](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/EvidenceWorkspace.cs).

@@ -12,9 +12,31 @@ internal static class LocalEvidenceOutput
     /// <summary>Tracks worktree cleanup and the callback's outcome for one execution or plan.</summary>
     /// <param name="packageRestoreCache">The private restore cache, or null for explicit output.</param>
     /// <param name="reuse">The previous-pass receipt for managed execution, or null for planning or explicit output.</param>
-    internal sealed class ManagedRun(string? packageRestoreCache, LocalEvidenceReuse? reuse = null)
+    internal sealed class ManagedRun(string? packageRestoreCache, LocalEvidenceReuse? reuse = null) : IDisposable
     {
         private bool _hostCleanupUnconfirmed;
+        private IDisposable? _producerLease;
+
+        /// <summary>Reserves the machine before invalidating a pass or starting fresh producers in either output mode.</summary>
+        /// <param name="name">The OS object name shared by participating validators.</param>
+        /// <param name="checkSpace">Whether a managed package build also needs a free-space check.</param>
+        /// <exception cref="IOException">The machine is busy or safe admission could not be confirmed.</exception>
+        internal void AdmitProducers(string name, bool checkSpace)
+        {
+            try
+            {
+                _producerLease = LocalEvidenceProducerGate.Acquire(name);
+                RequireProducerCapacity(checkSpace);
+            }
+            catch (IOException)
+            {
+                Deferred = true;
+                throw;
+            }
+        }
+
+        /// <summary>Releases the machine slot once all output and cleanup handling has finished.</summary>
+        public void Dispose() => _producerLease?.Dispose();
 
         /// <summary>Gets or sets the managed journal. Explicit caller-owned output does not participate.</summary>
         internal LocalEvidenceLifecycle? Journal { get; set; }
@@ -228,7 +250,7 @@ internal static class LocalEvidenceOutput
     private static async Task<int> RunExplicitOutputAsync(string output, string pending, string operation,
         Func<string, ManagedRun, Task<RunOutcome>> run)
     {
-        var state = new ManagedRun(null);
+        using var state = new ManagedRun(null);
         var outcome = await state.RunWithRetryGuardAsync(output, pending, operation, run);
         if (outcome.Publication?.Manifest is { } manifest)
         {
@@ -263,7 +285,7 @@ internal static class LocalEvidenceOutput
             ? new LocalEvidenceReuse(control, publisher.SuccessfulArchivePath)
             : null;
         LocalEvidenceLifecycle? journal = null;
-        var state = new ManagedRun(packageCache, reuse) { RetainedBytes = retained };
+        using var state = new ManagedRun(packageCache, reuse) { RetainedBytes = retained };
         var cleanup = false;
         var runFailed = false;
         var archivePublished = false;
@@ -294,7 +316,7 @@ internal static class LocalEvidenceOutput
                 journal?.Record(exception is OperationCanceledException ? "cancelled" : "failed", state.CleanupUnconfirmed);
                 try
                 {
-                    // A storage refusal produces no execution evidence. Preserve the earlier failure ZIP.
+                    // Admission refusals produce no execution evidence. Preserve the earlier failure ZIP.
                     if (!state.Deferred && Directory.Exists(output))
                     {
                         publisher.PublishDiagnostic($"Failed: {exception.GetType().Name}: {exception.Message}",

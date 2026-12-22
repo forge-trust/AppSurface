@@ -5,7 +5,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>Checks available space before a managed local evidence run starts producing scratch data.</summary>
 /// <remarks>
-/// The estimate includes room for two full runs on the same volume. This is a point-in-time check,
+/// The estimate reserves a second run's worth of space for independent writers. This is a point-in-time check,
 /// and other processes can still consume space after admission. Planning, reuse and caller-owned output
 /// do not need this check.
 /// </remarks>
@@ -19,7 +19,7 @@ internal static class LocalEvidenceDiskBudget
     /// <summary>Estimated peak demand for one full run, rounded up from approximately 2.2 GiB.</summary>
     internal const long EstimatedRunBytes = 5 * BytesPerGiB / 2;
 
-    /// <summary>Number of full runs covered by the initial free-space estimate.</summary>
+    /// <summary>Budget units for this run and independent writers. The producer guard admits a single run.</summary>
     internal const int ConcurrentRunAllowance = 2;
 
     /// <summary>Minimum available space required when a managed run is admitted.</summary>
@@ -50,7 +50,7 @@ internal static class LocalEvidenceDiskBudget
         if (availableBytes < RequiredFreeBytes)
             throw Refuse($"Insufficient free space for managed local evidence at '{fullPath}'. " +
                 $"Found {(double)availableBytes / BytesPerGiB:F2} GiB ({availableBytes} bytes). " +
-                "Two estimated runs and the reserve require 6 GiB. Wait for other runs to finish or free space before retrying.");
+                "Validation, concurrent disk activity and the reserve require 6 GiB. Wait for other runs to finish or free space before retrying.");
     }
 
     /// <summary>Reports only the controlled admission diagnostic before the CLI sanitizes I/O exceptions.</summary>
