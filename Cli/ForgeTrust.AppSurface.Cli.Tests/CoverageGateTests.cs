@@ -17,6 +17,7 @@ public sealed class CoverageGateProcessStateCollection
 }
 
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageGateTests
 {
     [Theory]

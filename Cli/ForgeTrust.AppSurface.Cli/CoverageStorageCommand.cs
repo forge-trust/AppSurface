@@ -199,6 +199,8 @@ internal abstract class CoverageStorageCommandBase(string operation) : ICommand
                 ? value.ToString(CultureInfo.InvariantCulture)
                 : "unknown";
             await console.Output.WriteLineAsync($"  candidates: {candidates}; apply: {ReadBool(data, "apply")}").ConfigureAwait(false);
+            if (data.TryGetProperty("forgottenRunIds", out var forgotten) && forgotten.ValueKind == JsonValueKind.Array && forgotten.GetArrayLength() > 0)
+                await console.Output.WriteLineAsync($"  registrations of deleted runs: {forgotten.GetArrayLength().ToString(CultureInfo.InvariantCulture)}").ConfigureAwait(false);
         }
         else if (operation is "restore" or "pin" or "unpin")
         {
@@ -428,8 +430,12 @@ internal sealed partial class CoverageStorageInspectCommand : CoverageStorageCom
     }
 }
 
-/// <summary>Previews history expiry, applying it only when explicitly requested with --apply.</summary>
-[Command("coverage storage maintain", Description = "Preview eligible coverage history expiry; pass --apply to remove it.")]
+/// <summary>Previews history expiry and registrations of deleted runs, applying both only when requested with --apply.</summary>
+/// <remarks>
+/// <c>forgottenRunIds</c> lists runs whose output directory was deleted or replaced. Dropping them changes metadata only,
+/// so they are never counted in <c>candidateCount</c> or <c>deletedRunIds</c>, which describe archives.
+/// </remarks>
+[Command("coverage storage maintain", Description = "Preview eligible coverage history expiry and registrations of deleted runs; pass --apply to remove them.")]
 internal sealed partial class CoverageStorageMaintainCommand : CoverageStorageCommandBase
 {
     /// <summary>Creates the maintenance command.</summary>
@@ -445,13 +451,15 @@ internal sealed partial class CoverageStorageMaintainCommand : CoverageStorageCo
         if (Apply) setEffects("unknown");
         var progress = new MaintenanceProgress(Apply);
         if (Apply) PublishPartialDetails(progress);
+        progress.ForgottenRunIds = store.ForgetDeletedRuns(Apply, token);
+        if (Apply && progress.ForgottenRunIds.Count > 0) setEffects("partial");
         var ids = await store.MaintainAsync(Apply, token, onArchiveDeleted: runId =>
         {
             progress.DeletedRunIds.Add(runId);
             setEffects("partial");
         }).ConfigureAwait(false);
         progress.SetCandidates(ids);
-        if (Apply) setEffects(ids.Count > 0 ? "complete" : "none");
+        if (Apply) setEffects(ids.Count > 0 || progress.ForgottenRunIds.Count > 0 ? "complete" : "none");
         return progress;
     }
 
@@ -461,6 +469,7 @@ internal sealed partial class CoverageStorageMaintainCommand : CoverageStorageCo
         public IReadOnlyList<string>? CandidateRunIds { get; private set; }
         public List<string> DeletedRunIds { get; } = [];
         public int? CandidateCount { get; private set; }
+        public IReadOnlyList<string> ForgottenRunIds { get; set; } = [];
 
         public void SetCandidates(IReadOnlyList<string> runIds)
         {

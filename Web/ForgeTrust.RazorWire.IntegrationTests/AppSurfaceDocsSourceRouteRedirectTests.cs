@@ -2,9 +2,12 @@ using System.Net;
 
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
+[Trait("TestHost", "docs-source-routes")]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsSourceRouteRedirectTests
 {
+    private static readonly TimeSpan HarvestReadyTimeout = TimeSpan.FromSeconds(90);
+
     [Theory]
     [InlineData(
         "/docs/examples/razorwire-mvc/README.md?view=compact",
@@ -50,7 +53,8 @@ public sealed class AppSurfaceDocsSourceRouteRedirectTests
 
     private static async Task WaitUntilHealthyAsync(HttpClient client)
     {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        // The first harvest of the repository takes tens of seconds on a busy machine. This is a ceiling, not a wait.
+        var deadline = DateTimeOffset.UtcNow.Add(HarvestReadyTimeout);
         HttpResponseMessage? lastResponse = null;
 
         while (DateTimeOffset.UtcNow < deadline)
