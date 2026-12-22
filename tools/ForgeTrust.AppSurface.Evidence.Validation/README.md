@@ -1045,7 +1045,10 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 for an empty CI diff. The [C# collector tests](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryGitChangesTests.cs)
 exercise real Git repositories and malformed inputs, and the
 [workflow contract tests](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryEvidenceWorkflowContractTests.cs)
-verify the CI integration using the existing .NET test project. This path requires only Git and .NET.
+verify the CI integration using the existing .NET test project. The
+[focused job checks](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryEvidenceWorkflowContractTests.FocusedTests.cs)
+share the contract class so native and lifecycle filters still select them. Each case loads only
+the workflow documents it reads and keeps mutable YAML nodes private. This path requires only Git and .NET.
 
 `LocalEvidenceWorkflow` has internal package-command and execution delegates for deterministic orchestration
 tests. The execution delegate replaces only the `run` operation: policy planning, source snapshots and the

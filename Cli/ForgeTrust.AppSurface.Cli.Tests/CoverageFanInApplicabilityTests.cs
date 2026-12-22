@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -777,18 +776,8 @@ public sealed class CoverageFanInApplicabilityTests
         .Select(path => Path.GetRelativePath(directory, path) + ":" + Hash(File.ReadAllBytes(path)))
         .Order(StringComparer.Ordinal).ToArray();
 
-    private sealed class Fixture : IDisposable
+    private sealed class Fixture : CoverageFanInFixture
     {
-        private readonly string? _priorArtifactHome = Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME");
-
-        private Fixture()
-        {
-            Temp = TestDirectory.Create();
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", Path.Join(Temp.Path, "store"));
-        }
-
-        internal TestDirectory Temp { get; }
-        internal string Repository => Path.Join(Temp.Path, "repo");
         internal string PrimaryReport => Path.Join(Temp.Path, "producer", "primary.xml");
         internal string NativeReport => Path.Join(Temp.Path, "producer", "native.xml");
         internal string Timings => Path.Join(Temp.Path, "producer", "timings.json");
@@ -798,29 +787,26 @@ public sealed class CoverageFanInApplicabilityTests
         internal string Accepted => Path.Join(Temp.Path, "accepted");
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
         internal string BaseCommit { get; private set; } = null!;
-        internal static string CurrentPlatform => OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "Darwin" : "Linux";
 
-        internal static async Task<Fixture> CreateAsync(string objectFormat = "sha1")
+        internal static Task<Fixture> CreateAsync(string objectFormat = "sha1") =>
+            PrepareAsync(new Fixture(), fixture => fixture.InitializeAsync(objectFormat));
+
+        private async Task InitializeAsync(string objectFormat)
         {
-            var fixture = new Fixture();
-            fixture.Temp.WriteFile("repo/checks/Verification.csproj",
+            Temp.WriteFile("repo/checks/Verification.csproj",
                 "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
-            fixture.Temp.WriteFile("repo/src/Aggregate.cs", "public sealed class Aggregate { }\n");
-            fixture.Temp.WriteFile("repo/src/Example.cs", "public sealed class Example { }\n");
-            fixture.Temp.WriteFile("repo/coverage.manifest", "version=1\n");
-            await Command(fixture.Repository, "git", "init", $"--object-format={objectFormat}");
-            await Command(fixture.Repository, "git", "add", ".");
-            await fixture.CommitAsync("applicability fixture baseline");
-            var identity = await CoverageFanInFixtureSource.ReadAsync(fixture.Repository);
-            fixture.BaseCommit = identity.Commit;
-            fixture.Policy = new(identity,
+            Temp.WriteFile("repo/src/Aggregate.cs", "public sealed class Aggregate { }\n");
+            Temp.WriteFile("repo/src/Example.cs", "public sealed class Example { }\n");
+            Temp.WriteFile("repo/coverage.manifest", "version=1\n");
+            await GitAsync("init", $"--object-format={objectFormat}");
+            await GitAsync("add", ".");
+            await CommitAsync("applicability fixture baseline");
+            var identity = await CoverageFanInFixtureSource.ReadAsync(Repository);
+            BaseCommit = identity.Commit;
+            Policy = new(identity,
                 new("local", "workflow-tests", Guid.NewGuid().ToString("N"), 1),
                 ["checks/Verification.csproj"], [], new(CoverageGateMode.AggregateOnly));
-            return fixture;
         }
-
-        private Task<string> CommitAsync(string message) =>
-            EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", message);
 
         internal void SetSupplements(IReadOnlyList<CoverageSupplement> supplements) =>
             Policy = Policy with { Supplements = supplements };
@@ -885,7 +871,7 @@ public sealed class CoverageFanInApplicabilityTests
         internal async Task SelectRenamePatchAsync()
         {
             Directory.CreateDirectory(Path.Join(Repository, "docs"));
-            await Command(Repository, "git", "mv", "src/Example.cs", "docs/Example.cs");
+            await GitAsync("mv", "src/Example.cs", "docs/Example.cs");
             await CommitPatchAsync();
         }
 
@@ -898,7 +884,7 @@ public sealed class CoverageFanInApplicabilityTests
 
         private async Task CommitPatchAsync()
         {
-            await Command(Repository, "git", "add", "-A", "--", ".");
+            await GitAsync("add", "-A", "--", ".");
             await CommitAsync("applicability fixture patch");
             var identity = await CoverageFanInFixtureSource.ReadAsync(Repository);
             Policy = Policy with
@@ -1040,32 +1026,5 @@ public sealed class CoverageFanInApplicabilityTests
 
         internal CoverageVerifyRequest VerifyRequest(IReadOnlyList<string> supplements) =>
             new(Policy, Repository, PrimaryCapture, supplements, Composed, Accepted);
-
-        private static async Task<string> Command(string root, string executable, params string[] arguments)
-        {
-            using var process = new Process
-            {
-                StartInfo = new(executable)
-                {
-                    WorkingDirectory = root,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false
-                }
-            };
-            foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
-            process.Start();
-            var output = process.StandardOutput.ReadToEndAsync();
-            var error = process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            Assert.True(process.ExitCode == 0, await error);
-            return (await output).Trim();
-        }
-
-        public void Dispose()
-        {
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _priorArtifactHome);
-            Temp.Dispose();
-        }
     }
 }

@@ -333,80 +333,71 @@ public sealed class CoverageFanInNativeWorkflowTests
         }
     }
 
-    private sealed class Fixture : IDisposable
+    private sealed class Fixture : CoverageFanInFixture
     {
-        private readonly string? _previousArtifactHome = Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME");
         private const string CurrentDecision = "value >= 0 ? \"non-negative\" : \"negative\"";
         private const string BaselineDecision = "value < 0 ? \"negative\" : \"non-negative\"";
-        private readonly TestDirectory _temp = TestDirectory.Create();
 
-        private Fixture() { }
-
-        internal string Repository => Path.Join(_temp.Path, "repo");
         internal string Solution => Path.Join(Repository, "Consumer.slnx");
         internal string[] TestProjects =>
         [
             "Consumer.Alpha.Tests/Consumer.Alpha.Tests.csproj",
             "Consumer.Beta.Tests/Consumer.Beta.Tests.csproj",
         ];
-        internal string PrimaryCapture => Path.Join(_temp.Path, "primary-capture");
-        internal string PrimaryCollection => Path.Join(_temp.Path, "primary-collection");
-        internal string NativeCapture => Path.Join(_temp.Path, "native-capture");
-        internal string NativeCollection => Path.Join(_temp.Path, "native-collection");
-        internal string Composition => Path.Join(_temp.Path, "composition");
+        internal string PrimaryCapture => TestPathUtils.PathUnder(Temp.Path, "primary-capture");
+        internal string PrimaryCollection => TestPathUtils.PathUnder(Temp.Path, "primary-collection");
+        internal string NativeCapture => TestPathUtils.PathUnder(Temp.Path, "native-capture");
+        internal string NativeCollection => TestPathUtils.PathUnder(Temp.Path, "native-collection");
+        internal string Composition => TestPathUtils.PathUnder(Temp.Path, "composition");
 
         /// <summary>Creates a private two-commit repository. Only pre-collection rejections can omit the SDK restore.</summary>
         /// <param name="restore">Keep true for all cases that build, run tests or inspect generated outputs.</param>
-        internal static async Task<Fixture> CreateAsync(bool restore = true)
+        internal static Task<Fixture> CreateAsync(bool restore = true) =>
+            PrepareAsync(new Fixture(), fixture => fixture.InitializeAsync(restore));
+
+        private async Task InitializeAsync(bool restore)
         {
-            var fixture = new Fixture();
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", Path.Join(fixture._temp.Path, "store"));
             var consumer = FindRepositoryRoot();
-            var source = Path.Join(consumer, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "consumer");
-            CopyDirectory(source, fixture.Repository);
-            Assert.False(File.Exists(Path.Join(fixture.Repository, "global.json")));
-            await File.WriteAllTextAsync(Path.Join(fixture.Repository, ".gitignore"),
+            var source = TestPathUtils.PathUnder(consumer, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "consumer");
+            CopyDirectory(source, Repository);
+            Assert.False(File.Exists(TestPathUtils.PathUnder(Repository, "global.json")));
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(Repository, ".gitignore"),
                 "**/bin/\n**/obj/\n**/TestResults/\n");
 
-            await Command(fixture.Repository, "git", "init");
-            var testSource = Path.Join(fixture.Repository, "Consumer.Alpha.Tests", "AlphaDecisionTests.cs");
+            await Command(Repository, "git", "init");
+            var testSource = TestPathUtils.PathUnder(Repository, "Consumer.Alpha.Tests", "AlphaDecisionTests.cs");
             var testText = await File.ReadAllTextAsync(testSource);
             await File.WriteAllTextAsync(testSource, testText.Replace("=> Assert.Equal(",
                 "{ System.Console.WriteLine(\"private-test-output-sentinel\"); Assert.Equal(", StringComparison.Ordinal)
                 .Replace("AlphaDecision.Describe(2));", "AlphaDecision.Describe(2)); }", StringComparison.Ordinal)
                 .Replace("AlphaDecision.Describe(-2));", "AlphaDecision.Describe(-2)); }", StringComparison.Ordinal));
             if (restore)
-                await Command(fixture.Repository, "dotnet", "restore", "Consumer.slnx", "--ignore-failed-sources");
+                await Command(Repository, "dotnet", "restore", "Consumer.slnx", "--ignore-failed-sources");
 
-            var sourceFile = Path.Join(fixture.Repository, "Consumer.Alpha", "AlphaDecision.cs");
+            var sourceFile = TestPathUtils.PathUnder(Repository, "Consumer.Alpha", "AlphaDecision.cs");
             var current = await File.ReadAllTextAsync(sourceFile);
             Assert.Contains(CurrentDecision, current, StringComparison.Ordinal);
             await File.WriteAllTextAsync(sourceFile, current.Replace(CurrentDecision, BaselineDecision, StringComparison.Ordinal));
-            await Command(fixture.Repository, "git", "add", ".");
-            await fixture.CommitAsync("coverage fixture base");
+            await Command(Repository, "git", "add", ".");
+            await CommitAsync("coverage fixture base");
             await File.WriteAllTextAsync(sourceFile, current);
-            await Command(fixture.Repository, "git", "add", ".");
-            await fixture.CommitAsync("coverage fixture current source");
-            Assert.Equal(string.Empty, await Command(fixture.Repository, "git", "status", "--porcelain"));
-            return fixture;
+            await Command(Repository, "git", "add", ".");
+            await CommitAsync("coverage fixture current source");
+            Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain"));
         }
 
         internal async Task<CoverageFanInPolicy> PolicyAsync(bool useAllNative = false)
         {
-            var platform = OperatingSystem.IsMacOS() ? "Darwin" : OperatingSystem.IsWindows() ? "Windows" : "Linux";
             var identity = await CoverageFanInFixtureSource.ReadAsync(Repository);
             return new(
                 identity,
                 new CoverageRunIdentity("local", "issue-897-native-workflow", "fixture-run", 1),
                 TestProjects,
-                [new CoverageSupplement("native", platform,
+                [new CoverageSupplement("native", CurrentPlatform,
                     useAllNative ? "FullyQualifiedName~Consumer." : "FullyQualifiedName~Consumer.Alpha.Tests.AlphaDecisionTests",
                     useAllNative ? TestProjects : ["Consumer.Alpha.Tests/Consumer.Alpha.Tests.csproj"])],
                 new CoverageGatePolicy(CoverageGateMode.AggregateOnly));
         }
-
-        private Task<string> CommitAsync(string message) =>
-            EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", message);
 
         internal async Task HideTrackedEditAsync(string flag)
         {
@@ -460,7 +451,7 @@ public sealed class CoverageFanInNativeWorkflowTests
         {
             const string projectDirectory = "Consumer.Alpha.Tests";
             var source = TestPathUtils.PathUnder(Repository, projectDirectory);
-            var remote = TestPathUtils.PathUnder(_temp.Path, "test-project-submodule");
+            var remote = TestPathUtils.PathUnder(Temp.Path, "test-project-submodule");
             CopyDirectory(source, remote);
             await File.WriteAllTextAsync(TestPathUtils.PathUnder(remote, ".gitignore"), "bin/\nobj/\nTestResults/\n");
             await Command(remote, "git", "init");
@@ -476,7 +467,7 @@ public sealed class CoverageFanInNativeWorkflowTests
 
         internal async Task PrepareSubmoduleAsync(string setting)
         {
-            var remote = Path.Join(_temp.Path, "submodule-source");
+            var remote = TestPathUtils.PathUnder(Temp.Path, "submodule-source");
             Directory.CreateDirectory(remote);
             await Command(remote, "git", "init");
             await File.WriteAllTextAsync(Path.Join(remote, "dependency.txt"), "pinned source");
@@ -603,12 +594,6 @@ public sealed class CoverageFanInNativeWorkflowTests
             }
             Assert.True(process.ExitCode == 0, $"{executable} {string.Join(' ', arguments)} failed: {error}\n{output}");
             return output.Trim();
-        }
-
-        public void Dispose()
-        {
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _previousArtifactHome);
-            _temp.Dispose();
         }
     }
 }

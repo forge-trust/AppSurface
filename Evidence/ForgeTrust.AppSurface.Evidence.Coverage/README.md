@@ -181,6 +181,14 @@ V3 record-limit admission uses the closed `limit-exceeded` cause and `budget` ro
 
 `CoverageFanInEngineRequest.IdentityRunner` is an internal per-invocation subprocess seam used by deadline, failure and source-change regressions. Public adapters leave it null and use the normal bounded runner. Every Git identity probe explicitly disables `core.fsmonitor` so inspecting source identity cannot execute a repository-configured monitor hook. The seam does not alter expected source checks or publication authority. The read-only `verify` branch rechecks source identity and clean state after accepted-evidence validation, then rechecks retained input bindings before setting `Verified`; source rejection changes no evidence. These observations do not make caller source immutable; use the [dedicated-checkout guidance](../../guides/coverage-fan-in.md#c-operations-and-ordering).
 
+The [fan-in test fixture](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixture.cs)
+owns a temporary tree and an artifact home in the nonparallel coverage collection. Use
+`PrepareAsync` to restore the active home and remove the new tree if setup fails. The checkout
+is private by default. A retained baseline can release the process setting early with
+`ReleaseArtifactHome` and lend its read-only checkout to a case with its own store.
+Checkout-local Git setup uses a 30-second deadline. The native SDK workflow retains its
+separate two-minute setup deadline.
+
 The [workflow fault cases](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInWorkflowTests.cs)
 share a read-only checkout and healthy payloads for each gate mode. Each case republishes only the
 stages it needs to a private store with new registrations and completion markers. Positive controls

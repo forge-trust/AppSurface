@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -12,6 +11,35 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultInputs inputs)
     : IClassFixture<CoverageFanInWorkflowTests.FaultInputs>
 {
+    [Fact]
+    public async Task FailedFixtureSetupRestoresTheActiveStoreAndRemovesOnlyItsOwnTree()
+    {
+        using var owner = new Fixture();
+        var failed = new Fixture();
+        var error = new IOException("Fixture setup failed.");
+
+        var thrown = await Assert.ThrowsAsync<IOException>(() =>
+            CoverageFanInFixture.PrepareAsync(failed, _ => Task.FromException(error)));
+
+        Assert.Same(error, thrown);
+        Assert.False(Directory.Exists(failed.Temp.Path));
+        Assert.True(Directory.Exists(owner.Temp.Path));
+        Assert.Equal(owner.StoreHome, Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME"));
+    }
+
+    [Fact]
+    public void RetainedBaselineDisposalLeavesTheNextStoreActive()
+    {
+        var baseline = new Fixture();
+        baseline.ReleaseArtifactHome();
+        using var next = new Fixture();
+
+        baseline.Dispose();
+
+        Assert.False(Directory.Exists(baseline.Temp.Path));
+        Assert.Equal(next.StoreHome, Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME"));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1043,41 +1071,25 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
                 _baselines.Add(patch, baseline);
             }
 
-            var row = new Fixture(baseline);
-            try
+            return await CoverageFanInFixture.PrepareAsync(new Fixture(baseline), async row =>
             {
                 await PublishAsync(row, row.Captured, "capture", Payload(baseline.Captured), replace: false);
                 if (stage >= Through.Composition)
                     await PublishAsync(row, row.Composed, "composition", Payload(baseline.Composed), replace: false);
                 if (stage >= Through.Acceptance)
                     await PublishAsync(row, row.Accepted, "acceptance", Payload(baseline.Accepted), replace: false);
-                return row;
-            }
-            catch
-            {
-                row.Dispose();
-                throw;
-            }
+            });
         }
 
-        private static async Task<Fixture> CreateBaselineAsync(bool patch)
-        {
-            var baseline = await Fixture.Create();
-            try
+        private static async Task<Fixture> CreateBaselineAsync(bool patch) =>
+            await CoverageFanInFixture.PrepareAsync(await Fixture.Create(), async baseline =>
             {
                 if (patch) await baseline.SelectPatch();
                 Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(baseline.Capture())).Outcome);
                 Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.ComposeAsync(baseline.Compose())).Outcome);
                 Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.AcceptAsync(baseline.Accept())).Outcome);
                 baseline.ReleaseArtifactHome();
-                return baseline;
-            }
-            catch
-            {
-                baseline.Dispose();
-                throw;
-            }
-        }
+            });
 
         /// <inheritdoc />
         public void Dispose()
@@ -1087,48 +1099,27 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     }
 
     /// <summary>Owns one case's artifact store and a fresh or explicitly read-only repository.</summary>
-    internal sealed class Fixture : IDisposable
+    internal sealed class Fixture : CoverageFanInFixture
     {
-        internal Fixture(Fixture? baseline = null)
+        internal Fixture(Fixture? baseline = null) : base(baseline?.Repository)
         {
-            Repository = baseline?.Repository ?? TestPathUtils.PathUnder(Temp.Path, "repo");
             if (baseline is not null) Policy = baseline.Policy;
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", StoreHome);
         }
 
-        internal TestDirectory Temp { get; } = TestDirectory.Create();
-        private readonly string? _priorHome = Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME");
-        private bool _ownsArtifactHome = true;
-        internal string Repository { get; }
         internal string Report => TestPathUtils.PathUnder(Temp.Path, "producer", "coverage.xml");
         internal string Timings => TestPathUtils.PathUnder(Temp.Path, "producer", "timings.json");
         internal string Captured => TestPathUtils.PathUnder(Temp.Path, "captured");
         internal string Composed => TestPathUtils.PathUnder(Temp.Path, "composed");
         internal string Accepted => TestPathUtils.PathUnder(Temp.Path, "accepted");
-        internal string StoreHome => TestPathUtils.PathUnder(Temp.Path, "store");
-        internal static string CurrentPlatform => OperatingSystem.IsMacOS() ? "Darwin"
-            : OperatingSystem.IsWindows() ? "Windows" : "Linux";
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
-        internal static async Task<Fixture> Create()
-        {
-            var fixture = new Fixture();
-            try
-            {
-                await fixture.InitializeAsync();
-                return fixture;
-            }
-            catch
-            {
-                fixture.Dispose();
-                throw;
-            }
-        }
+        internal static Task<Fixture> Create() =>
+            PrepareAsync(new Fixture(), fixture => fixture.InitializeAsync());
 
         private async Task InitializeAsync()
         {
             Temp.WriteFile("repo/checks/Verification.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
-            await Command(Repository, "git", "init");
-            await Command(Repository, "git", "add", ".");
+            await GitAsync("init");
+            await GitAsync("add", ".");
             await CommitAsync("fixture");
             Policy = new(await CoverageFanInFixtureSource.ReadAsync(Repository),
                 new("local", "workflow-tests", Guid.NewGuid().ToString("N"), 1), ["checks/Verification.csproj"], [], new(CoverageGateMode.AggregateOnly));
@@ -1164,58 +1155,20 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
             File.WriteAllText(Path.Join(Repository, ".git", "hooks", hook),
                 "#!/bin/sh\nprintf ran > .git/appsurface-fsmonitor-ran\nprintf 'test-token\\0/\\0'\n");
             // Git evaluates the hook with its POSIX shell, including on Git for Windows.
-            await Command(Repository, "git", "config", "core.fsmonitor", ". .git/hooks/" + hook);
-            await Command(Repository, "git", "status", "--porcelain", "--untracked-files=all");
+            await GitAsync("config", "core.fsmonitor", ". .git/hooks/" + hook);
+            await GitAsync("status", "--porcelain", "--untracked-files=all");
             return Path.Join(Repository, ".git", "appsurface-fsmonitor-ran");
         }
         internal async Task SelectPatch(string source = "public class Example { }\n")
         {
             Temp.WriteFile("repo/src/Example.cs", source);
-            await Command(Repository, "git", "add", ".");
+            await GitAsync("add", ".");
             await CommitAsync("measurable source");
             Policy = Policy with
             {
                 Source = await CoverageFanInFixtureSource.ReadAsync(Repository),
                 Gate = new(CoverageGateMode.AggregateAndPatch, DiffBase: "HEAD^")
             };
-        }
-        private Task<string> CommitAsync(string message) =>
-            EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", message);
-
-        private static async Task<string> Command(string root, string executable, params string[] args)
-        {
-            using var process = new Process
-            {
-                StartInfo = new(executable)
-                {
-                    WorkingDirectory = root,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false
-                }
-            };
-            foreach (var arg in args) process.StartInfo.ArgumentList.Add(arg);
-            process.Start();
-            var output = process.StandardOutput.ReadToEndAsync(); var error = process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            Assert.True(process.ExitCode == 0, await error);
-            return (await output).Trim();
-        }
-        /// <summary>
-        /// Restores the caller's home once. A read-only baseline keeps its files after setup
-        /// and must leave the current process environment alone at class teardown.
-        /// </summary>
-        internal void ReleaseArtifactHome()
-        {
-            if (!_ownsArtifactHome) return;
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _priorHome);
-            _ownsArtifactHome = false;
-        }
-
-        public void Dispose()
-        {
-            ReleaseArtifactHome();
-            Temp.Dispose();
         }
     }
 }

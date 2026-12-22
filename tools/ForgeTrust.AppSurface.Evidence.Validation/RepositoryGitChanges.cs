@@ -64,8 +64,17 @@ internal sealed class RepositoryGitChanges
         var untracked = await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z");
         foreach (var path in ParsePathList(untracked)) paths.Add(new NormalizedDiffPath(path, "added"));
         var normalized = Canonicalize(paths);
-        var digest = await ComputeLocalDigest(root, head, merge, normalized, staged.PatchDigest, unstaged.PatchDigest, untracked, ct);
-        return new(head, merge, normalized, digest) { ComparisonCommit = baseSha };
+
+        // Retained proofs bind the comparison and patch digests in this exact order.
+        // Hash the same NUL-delimited inventory that supplied this observation's paths.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Add(hash, head);
+        Add(hash, merge);
+        Add(hash, staged.PatchDigest);
+        Add(hash, unstaged.PatchDigest);
+        Add(hash, EvidenceDigest.Sha256(untracked));
+        await AppendLocalPathsAsync(hash, root, normalized, ct);
+        return new(head, merge, normalized, Convert.ToHexStringLower(hash.GetHashAndReset())) { ComparisonCommit = baseSha };
     }
 
     /// <summary>Resolves the requested comparison revision independently of its merge base with HEAD.</summary>
@@ -570,22 +579,13 @@ internal sealed class RepositoryGitChanges
         return (paths, EvidenceDigest.Sha256(patch));
     }
 
-    private static async Task<string> ComputeLocalDigest(string root, string head, string @base,
-        IReadOnlyList<NormalizedDiffPath> paths, string stagedPatch, string unstagedPatch, byte[] untracked, CancellationToken ct)
+    /// <summary>Appends each canonical path followed by the current state of its previous and current names.</summary>
+    private static async Task AppendLocalPathsAsync(IncrementalHash hash, string root,
+        IReadOnlyList<NormalizedDiffPath> paths, CancellationToken ct)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        Add(hash, head);
-        Add(hash, @base);
-        Add(hash, stagedPatch);
-        Add(hash, unstagedPatch);
-        // Bind exactly the NUL-delimited inventory used to select the paths in this observation.
-        // A later source check reads its own inventory and file contents from scratch.
-        Add(hash, EvidenceDigest.Sha256(untracked));
         foreach (var p in paths)
         {
-            Add(hash, p.Kind);
-            Add(hash, p.Path);
-            Add(hash, p.PreviousPath ?? string.Empty);
+            AppendPathIdentity(hash, p);
             foreach (var path in p.PreviousPath is null ? new[] { p.Path } : new[] { p.PreviousPath, p.Path })
             {
                 var full = Path.GetFullPath(Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)));
@@ -614,7 +614,6 @@ internal sealed class RepositoryGitChanges
                 Add(hash, Convert.ToHexString(await HashFile(full, ct)));
             }
         }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 
     private static async Task<byte[]> HashFile(string path, CancellationToken ct)
@@ -628,13 +627,16 @@ internal sealed class RepositoryGitChanges
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Add(hash, head);
         Add(hash, @base);
-        foreach (var path in paths)
-        {
-            Add(hash, path.Kind);
-            Add(hash, path.Path);
-            Add(hash, path.PreviousPath ?? string.Empty);
-        }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        foreach (var path in paths) AppendPathIdentity(hash, path);
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    /// <summary>Encodes the shared path fields in the order used by both event and local digests.</summary>
+    private static void AppendPathIdentity(IncrementalHash hash, NormalizedDiffPath path)
+    {
+        Add(hash, path.Kind);
+        Add(hash, path.Path);
+        Add(hash, path.PreviousPath ?? string.Empty);
     }
 
     private static void Add(IncrementalHash hash, string text)
