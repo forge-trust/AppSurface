@@ -27,7 +27,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
 
     /// <summary>
     /// CI collection and the Observation merge share 90 minutes. The <c>coverage-collection</c> job in
-    /// <c>build.yml</c> allows another 15 minutes for setup, Linux capture and diagnostic uploads.
+    /// <c>build.yml</c> allows another 25 minutes for setup, PR path verification, Linux capture and diagnostic uploads.
     /// </summary>
     internal static TimeSpan CollectionCommandTimeout { get; } = TimeSpan.FromMinutes(90);
 
@@ -72,6 +72,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var stage = "settings";
         try
         {
+            if (_settings.BuiltReleaseCommit is not null)
+                throw new InvalidDataException("A verified Release build can only be reused by CI coverage collection.");
             if (!Directory.Exists(root) || !File.Exists(RepositorySolution.PathIn(root))
                 || !Path.IsPathFullyQualified(_settings.DotnetPath) || !File.Exists(_settings.DotnetPath)
                 || !Path.IsPathFullyQualified(output) || !CoveragePaths.IsDescendant(output, coverage)
@@ -238,6 +240,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// Collection uses the explicitly selected installed CLI when supplied, otherwise the source CLI.
     /// It does not require native inputs and cannot satisfy final acceptance.
     /// </summary>
+    /// <remarks>
+    /// A build pin asserts that the caller already built and verified the full Release solution in this checkout.
+    /// The pin must match the clean checkout before the installed CLI may skip its build.
+    /// </remarks>
     internal async Task CollectAsync(CancellationToken cancellationToken)
     {
         if (_settings.DiffFile is not null || _settings.NativeCoverageDirectory is not null || _settings.CoverageCollectionDirectory is not null)
@@ -247,6 +253,11 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (_settings.CoverageCliPath is { } coverageCli
             && (!Path.IsPathFullyQualified(coverageCli) || !File.Exists(coverageCli)))
             throw new ArgumentException("The installed coverage CLI must be an existing absolute executable.");
+        if (_settings.BuiltReleaseCommit is { } builtCommit
+            && (!IsRepositoryCommit(builtCommit) || _settings.CoverageCliPath is null))
+            throw new InvalidDataException("A verified Release build requires a full lowercase SHA-1 commit and the installed coverage CLI.");
+        if (_settings.BuiltReleaseCommit is not null && _settings.VerifyLocalSourceAsync is not null)
+            throw new InvalidDataException("A verified Release build cannot be reused for local evidence.");
         var root = Path.GetFullPath(_settings.RepositoryRoot);
         var coverage = PathUtils.PathUnder(Path.GetFullPath(_settings.OutputDirectory), "coverage");
         var solutionPath = RepositorySolution.PathIn(root);
@@ -262,6 +273,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var proof = new List<CommandProof>();
         var identity = await ReadIdentityAsync(root, proof, cancellationToken).ConfigureAwait(false);
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
+        if (_settings.BuiltReleaseCommit is { } verifiedCommit && verifiedCommit != identity.Commit)
+            throw new InvalidDataException("The verified Release build commit does not match the unchanged checkout.");
         ObservationReplayRequest? replay = null;
         if (_settings.ObservationCoverageDirectory is { } replayDirectory)
         {
@@ -272,7 +285,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         }
         Directory.CreateDirectory(coverage);
         var collectedOutputs = await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof,
-            CollectionCommandTimeout, cancellationToken, replay).ConfigureAwait(false);
+            CollectionCommandTimeout, cancellationToken, replay, skipBuild: _settings.BuiltReleaseCommit is not null).ConfigureAwait(false);
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         await SolutionCoverageHandoff.WriteAsync(coverage, identity, workflow.CollectionRun, cancellationToken,
             collectedOutputs.CompilerSymbols).ConfigureAwait(false);
@@ -292,10 +305,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// <remarks>Checks the source before staging symbols. Callers recheck the source before publishing a receipt or running gates.</remarks>
     private async Task<CollectedCoverage> CollectCoverageAsync(string root, string coverage, string commit,
         IReadOnlyList<string> expected, List<CommandProof> proof, TimeSpan commandTimeout, CancellationToken cancellationToken,
-        ObservationReplayRequest? replay = null)
+        ObservationReplayRequest? replay = null, bool skipBuild = false)
     {
         var collectionStart = Stopwatch.GetTimestamp();
-        await RunCoverageCollectorAsync(root, coverage, proof, expected, commandTimeout, cancellationToken).ConfigureAwait(false);
+        await RunCoverageCollectorAsync(root, coverage, proof, expected, commandTimeout, cancellationToken, skipBuild).ConfigureAwait(false);
         var collectedOutputs = ValidateCollectedOutputs(coverage, expected, cancellationToken, resolveCanonicalReports: replay is not null);
         if (_settings.IncludeKeycloakNativeCoverage)
         {
@@ -314,7 +327,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     }
 
     private async Task RunCoverageCollectorAsync(string root, string coverage, List<CommandProof> proof,
-        IReadOnlyList<string> expectedProjects, TimeSpan commandTimeout, CancellationToken cancellationToken)
+        IReadOnlyList<string> expectedProjects, TimeSpan commandTimeout, CancellationToken cancellationToken, bool skipBuild)
     {
         var installedCli = _settings.CoverageCliPath;
         List<string> runArgs = installedCli is null
@@ -325,6 +338,12 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             ]
             : ["coverage", "run", "--solution", RepositorySolution.PathIn(root),
                 "--output", coverage, "--configuration", "Release", "--parallelism", "2"];
+        if (skipBuild)
+        {
+            if (installedCli is null)
+                throw new InvalidOperationException("A verified Release build requires the installed coverage CLI.");
+            runArgs.Add("--no-build");
+        }
         runArgs.AddRange(["--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);

@@ -48,6 +48,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["collect-coverage --repository"] = AnyNonblank,
         ["collect-coverage --output"] = "{root}",
         ["collect-coverage --dotnet"] = "{missing}",
+        ["collect-coverage --built-release-commit"] = "invalid",
         ["collect-coverage --coverage-cli"] = "{missing}",
         ["collect-coverage --observation-coverage-directory"] = "{missing}",
         ["collect-coverage --evidence-attempt"] = "0",
@@ -134,10 +135,8 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["path-policy --base"] = "main\nHEAD",
         ["path-policy --event-file"] = AnyNonblank,
         ["path-policy --event-name"] = "push",
+        ["path-policy --build-solution"] = "yes",
         ["path-policy --dotnet"] = "{missing}",
-        ["path-policy --phase"] = "unknown",
-        ["path-policy --shard"] = "unknown",
-        ["path-policy --reports"] = AnyNonblank,
         ["scoped-routes --repository"] = AnyNonblank,
         ["scoped-routes --mode"] = "fix",
         ["schema-generate --repository"] = AnyNonblank,
@@ -166,7 +165,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         await AssertUsageErrorAsync(command, option, "");
         await AssertUsageErrorAsync(command, option, " ");
         // A bare switch is the documented spelling of true.
-        if (option is not ("--no-restore" or "--full-coverage")) await AssertUsageErrorAsync(command, option);
+        if (option is not ("--no-restore" or "--full-coverage" or "--build-solution")) await AssertUsageErrorAsync(command, option);
     }
 
     [Theory]

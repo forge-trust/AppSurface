@@ -25,211 +25,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  path-policy-route:
-    name: Route pull request filesystem path policy
-    if: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    outputs:
-      route: ${{ steps.route.outputs.route }}
-      validator_hash: ${{ steps.route.outputs.validator_hash }}
-      validator_file: ${{ steps.route.outputs.validator_file }}
-    steps:
-      - &path-policy-checkout
-        name: Checkout exact event head with full history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - &path-policy-dotnet-sdk
-        name: Setup .NET SDK
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-        env:
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
-        with:
-          dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
-      - &path-policy-select-sdk
-        name: Select exact coverage SDK
-        shell: pwsh
-        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
-      - name: Restore and build validator
-        shell: pwsh
-        run: ./.github/scripts/build-locked-validator.ps1
-      - name: Route broad path-policy inputs
-        id: route
-        shell: bash
-        run: |
-          set -euo pipefail
-          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --phase plan --reports "$RUNNER_TEMP/path-plan"
-          route=$(<"$RUNNER_TEMP/path-plan/route")
-          [[ "$route" == ordinary || "$route" == distributed ]]
-          echo "route=$route" >> "$GITHUB_OUTPUT"
-          tar -C "$(dirname "$VALIDATOR_DLL")" -cf "$RUNNER_TEMP/validator.tar" .
-          digest=$(sha256sum "$RUNNER_TEMP/validator.tar" | cut -d ' ' -f 1)
-          echo "validator_hash=$digest" >> "$GITHUB_OUTPUT"
-          echo "validator_file=$(basename "$VALIDATOR_DLL")" >> "$GITHUB_OUTPUT"
-      - name: Upload locked path-policy validator
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: path-validator-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/validator.tar
-          if-no-files-found: error
-          retention-days: 1
-
-  path-policy-head:
-    name: Path policy head (${{ matrix.shard }})
-    needs: [path-policy-route]
-    if: ${{ needs.path-policy-route.outputs.route == 'distributed' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        phase: [head]
-        shard: &path-policy-shards [projects-Release, projects-Debug, consumers-Release, consumers-Debug, packages]
-    steps: &path-policy-worker-steps
-      - *path-policy-checkout
-      - &path-policy-baseline
-        name: Fetch the historical Config fixture baseline
-        shell: bash
-        run: |
-          baseline=$(<tests/config-key-compatibility/baseline-commit.txt)
-          baseline=${baseline%$'\r'}
-          if [[ ! "$baseline" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid historical Config fixture baseline commit in tests/config-key-compatibility/baseline-commit.txt." >&2
-            exit 2
-          fi
-          git fetch --no-tags origin "$baseline"
-      - *path-policy-dotnet-sdk
-      - *path-policy-select-sdk
-      # Compiler capture builds the Keycloak tests' AppHost reference, whose Aspire targets fail with ASPIRE009
-      # unless a DCP and dashboard layout is installed. Run 50678944275 failed there when the bundle was left to
-      # the targets' automatic setup.
-      - &path-policy-aspire-bundle
-        name: Prepare pinned Aspire CLI bundle
-        shell: bash
-        run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
-      - &path-policy-download
-        name: Download locked path-policy validator
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: path-validator-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/path-validator
-      - &path-policy-verify
-        name: Verify locked path-policy validator
-        shell: bash
-        env:
-          VALIDATOR_HASH: ${{ needs.path-policy-route.outputs.validator_hash }}
-          VALIDATOR_FILE: ${{ needs.path-policy-route.outputs.validator_file }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/path-validator"
-          [[ "$VALIDATOR_HASH" =~ ^[0-9a-f]{64}$ ]]
-          printf '%s  validator.tar\n' "$VALIDATOR_HASH" | sha256sum --check -
-          tar -xf validator.tar
-          [[ "$VALIDATOR_FILE" =~ ^[[:alnum:]_.-]+\.dll$ && -f "$VALIDATOR_FILE" ]]
-          echo "VALIDATOR_DLL=$PWD/$VALIDATOR_FILE" >> "$GITHUB_ENV"
-      - name: Check ${{ matrix.phase }} path-policy shard
-        shell: bash
-        run: |
-          set -euo pipefail
-          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --phase ${{ matrix.phase }} --shard "${{ matrix.shard }}" --reports "$RUNNER_TEMP/path-reports"
-      - name: Upload same-attempt ${{ matrix.phase }} path-policy report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: path-policy-${{ matrix.phase }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/path-reports/${{ matrix.phase }}-${{ matrix.shard }}.json
-          if-no-files-found: error
-          retention-days: 7
-
-  path-policy-base:
-    name: Path policy base (${{ matrix.shard }})
-    needs: [path-policy-route]
-    if: ${{ needs.path-policy-route.outputs.route == 'distributed' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        phase: [base]
-        shard: *path-policy-shards
-    steps: *path-policy-worker-steps
-
   path-policy:
     name: Pull request filesystem path policy
-    needs: [path-policy-route, path-policy-head, path-policy-base]
+    needs: [coverage-collection]
     if: ${{ always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
-      - name: Verify path-policy route and required workers
-        id: verify-route
-        if: ${{ always() }}
+      - name: Verify pull request path policy verdict
         shell: bash
         env:
-          PATH_POLICY_ROUTE_RESULT: ${{ needs.path-policy-route.result }}
-          PATH_POLICY_ROUTE: ${{ needs.path-policy-route.outputs.route }}
-          PATH_POLICY_HEAD_RESULT: ${{ needs.path-policy-head.result }}
-          PATH_POLICY_BASE_RESULT: ${{ needs.path-policy-base.result }}
+          PATH_POLICY_OUTCOME: ${{ needs.coverage-collection.outputs.path_policy_outcome }}
+          PATH_POLICY_COMMIT: ${{ needs.coverage-collection.outputs.path_policy_commit }}
+          PR_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          if [[ "$PATH_POLICY_ROUTE_RESULT" != success ]]; then
-            echo "Path-policy routing did not succeed." >&2
+          if [[ "$PATH_POLICY_OUTCOME" != success || ! "$PR_HEAD_COMMIT" =~ ^[0-9a-f]{40}$ || "$PATH_POLICY_COMMIT" != "$PR_HEAD_COMMIT" ]]; then
+            echo "The path-policy check must succeed for the pull request head." >&2
             exit 1
           fi
-          case "$PATH_POLICY_ROUTE" in
-            ordinary)
-              if [[ "$PATH_POLICY_HEAD_RESULT" != skipped || "$PATH_POLICY_BASE_RESULT" != skipped ]]; then
-                echo "Distributed path-policy workers ran for an ordinary route." >&2
-                exit 1
-              fi
-              ;;
-            distributed)
-              if [[ "$PATH_POLICY_HEAD_RESULT" != success || "$PATH_POLICY_BASE_RESULT" != success ]]; then
-                echo "Distributed path-policy requires successful head and base matrices." >&2
-                exit 1
-              fi
-              ;;
-            *)
-              echo "Path-policy route is missing or unknown." >&2
-              exit 1
-              ;;
-          esac
-      - *path-policy-checkout
-      - *path-policy-baseline
-      - *path-policy-dotnet-sdk
-      - *path-policy-select-sdk
-      - *path-policy-aspire-bundle
-      - *path-policy-download
-      - *path-policy-verify
-      - name: Download all same-attempt path-policy reports
-        if: ${{ needs.path-policy-route.outputs.route == 'distributed' }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: path-policy-*-${{ github.run_id }}-${{ github.run_attempt }}-*
-          path: ${{ runner.temp }}/path-reports
-          merge-multiple: true
-      - name: Check pull request path policy
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${{ needs.path-policy-route.outputs.route }}" == ordinary ]]; then
-            dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request
-          elif [[ "${{ needs.path-policy-route.outputs.route }}" == distributed ]]; then
-            dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --phase verify --reports "$RUNNER_TEMP/path-reports"
-          else
-            echo "Path-policy route is missing or unknown." >&2
-            exit 1
-          fi
+          echo "The pull request filesystem path policy passed."
 
   config-package-contract:
     name: Config package contract (${{ matrix.os }})
@@ -1078,9 +895,12 @@ jobs:
       needs.observation-worker-qualification.result == 'skipped')) }}
     # Microsoft.Playwright 1.60.0 supports this image; ubuntu-latest may advance beyond its host table.
     runs-on: ubuntu-24.04
-    # Run 50683991798 spent over 10 minutes in setup and reached the Observation merge after 70 minutes.
-    # Allow 15 minutes beyond SolutionCoverageProducer.CollectionCommandTimeout for setup, Linux capture and uploads.
-    timeout-minutes: 105
+    # Allow time for the pull request path-policy solution build, the 90-minute collection deadline,
+    # Linux capture and diagnostics uploads.
+    timeout-minutes: 115
+    outputs:
+      path_policy_outcome: ${{ steps.path-policy-check.outcome }}
+      path_policy_commit: ${{ steps.path-policy-check.outputs.commit }}
     permissions:
       contents: read
       actions: read
@@ -1162,6 +982,18 @@ jobs:
       - name: Test supervised browser identity feasibility
         run: node --test tests/keycloak-identity-feasibility/supervised-browser.test.mjs
 
+      - name: Fetch the historical Config fixture baseline
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          baseline=$(<tests/config-key-compatibility/baseline-commit.txt)
+          baseline=${baseline%$'\r'}
+          if [[ ! "$baseline" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid historical Config fixture baseline commit in tests/config-key-compatibility/baseline-commit.txt." >&2
+            exit 2
+          fi
+          git fetch --no-tags origin "$baseline"
+
       - name: Prepare pinned Aspire CLI bundle
         run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
 
@@ -1210,9 +1042,21 @@ jobs:
         run: dotnet run --file .github/scripts/coverage-schedule-history.cs -- restore --output "$RUNNER_TEMP/coverage-schedule/timings.json"
 
       - name: Build validation tool
-        if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
+        if: ${{ github.event_name == 'pull_request' || needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         shell: pwsh
         run: ./.github/scripts/build-locked-validator.ps1
+
+      - name: Check pull request path policy
+        id: path-policy-check
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_seconds=$(date +%s)
+          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --build-solution
+          echo "Path policy and Release solution build wall duration: $(( $(date +%s) - start_seconds ))s"
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Download same-attempt Observation native coverage
         if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
@@ -1226,10 +1070,15 @@ jobs:
         env:
           APP_SURFACE_TEST_ARTIFACTS_DIR: ${{ runner.temp }}/docs-outline-layout-evidence
           COVERAGE_INCLUDE_KEYCLOAK: ${{ needs.coverage-evidence-plan.outputs.include_keycloak_native_coverage }}
+          BUILT_RELEASE_COMMIT: ${{ steps.path-policy-check.outputs.commit }}
         run: |
           set -euo pipefail
           validation="$VALIDATOR_DLL"
           args=(collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/$COVERAGE_COLLECTION_DIRECTORY_NAME" --evidence-attempt "$COVERAGE_RUN_ATTEMPT" --observation-coverage-directory "$RUNNER_TEMP/observation-coverage")
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            : "${BUILT_RELEASE_COMMIT:?Pull request coverage requires the successful path-policy Release build.}"
+            args+=(--built-release-commit "$BUILT_RELEASE_COMMIT")
+          fi
           if [[ "$COVERAGE_INCLUDE_KEYCLOAK" == "true" ]]; then
             args+=(--include-keycloak-native true)
           fi

@@ -12,88 +12,6 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 {
-    [Theory]
-    [InlineData("Release")]
-    [InlineData("Debug")]
-    public async Task ScanConfigurationsAsync_CancelsAndJoinsThePeerOnFailure(string failingConfiguration)
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var peerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var peerSettled = false;
-        var failure = new InvalidOperationException("Compiler failed");
-
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            PathPolicyVerifier.ScanConfigurationsAsync<int>(async (configuration, token) =>
-            {
-                if (configuration == failingConfiguration)
-                {
-                    await peerStarted.Task.WaitAsync(token);
-                    throw failure;
-                }
-
-                peerStarted.SetResult();
-                try
-                {
-                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
-                    return 0;
-                }
-                finally
-                {
-                    await Task.Yield();
-                    peerSettled = true;
-                }
-            }, timeout.Token));
-
-        Assert.Same(failure, error);
-        Assert.True(peerSettled);
-        Assert.False(timeout.IsCancellationRequested);
-    }
-
-    [Theory]
-    [InlineData("Debug")]
-    [InlineData("Release")]
-    public async Task ScanConfigurationsAsync_PreservesCompilerErrorWhenCancelledPeerHasAFileInUse(string failingConfiguration)
-    {
-        using var diagnostics = new StringWriter();
-        ValidationConsole.Use(TextWriter.Null, diagnostics);
-        var compiler = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var peer = new TaskCompletionSource<int>();
-        var failure = new InvalidOperationException("Compiler failed");
-        var scans = PathPolicyVerifier.ScanConfigurationsAsync<int>((configuration, token) =>
-        {
-            if (configuration == failingConfiguration)
-                return compiler.Task;
-
-            token.Register(() => peer.SetException(new IOException("File in use")));
-            return peer.Task;
-        }, CancellationToken.None);
-
-        compiler.SetException(failure);
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => scans.WaitAsync(TimeSpan.FromSeconds(30)));
-        Assert.Same(failure, error);
-        Assert.Contains("File in use", diagnostics.ToString(), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task ScanConfigurationsAsync_PropagatesAnIndependentFileError()
-    {
-        var failure = new IOException("Cannot read project");
-        var error = await Assert.ThrowsAsync<IOException>(() => PathPolicyVerifier.ScanConfigurationsAsync<int>(
-            (_, _) => throw failure, CancellationToken.None));
-
-        Assert.Same(failure, error);
-    }
-
-    [Fact]
-    public async Task ScanConfigurationsAsync_SkipsBothScansWhenAlreadyCancelled()
-    {
-        using var cancellation = new CancellationTokenSource();
-        cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            PathPolicyVerifier.ScanConfigurationsAsync<int>((_, _) => throw new InvalidOperationException("Unexpected scan"),
-                cancellation.Token));
-    }
-
     [Fact]
     [Trait("TestHost", "path-policy-a")]
     public async Task Operation_CompilesDocsFixtureWithTheSourceFromEachSnapshot()
@@ -380,283 +298,174 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains("Path policy check error:", invalidBase.StandardError, StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData("global using Paths = System.IO.Path;", "distributed")]
-    [InlineData("public class NewType { }", "ordinary")]
-    [Trait("TestHost", "path-policy-a")]
-    public async Task Operation_PlanUsesActualBindingScope(string change, string route)
-    {
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["src/Fixture.csproj"] = PathPolicyRepository.ClassLibraryProject(),
-                ["src/Other.cs"] = "public class Other { }",
-            });
-        await repository.CreateBranchAsync("route", new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["src/New.cs"] = change,
-        });
-        var reports = repository.CreateReportsDirectory();
-        var plan = await repository.RunPathPolicyPhaseAsync("main", "plan", null, reports);
-        AssertExitCode(plan, 0);
-        Assert.Equal(route, await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "route")));
-    }
-
     [Fact]
-    [Trait("TestHost", "path-policy-b")]
-    public async Task Operation_DistributedReportsMatchLocalComparisonAndRequireEveryWorker()
+    [Trait("TestHost", "path-policy-a")]
+    public async Task Operation_BuildsTheReleaseSolutionAndComparesEveryLinkedOwnerToTheMergeBase()
     {
-        const string webPath = "Web/NewWebPaths.cs";
-        const string verifier = "tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyExample.cs";
-        const string cleanPath = "src/CleanPaths.cs";
-        const string batchPath = "lib/BatchPaths.cs";
-        const string linkedPath = "Shared/BatchLinked.cs";
-        const string disabledPath = "disabled/DisabledPaths.cs";
-        const string examplePath = "examples/fixture/ExamplePaths.cs";
-        const string cleanSource = "namespace Fixture.Batch; public static class CleanPaths { public static string Read(string root) => root; }";
-        const string batchSource = "namespace Fixture.Batch; public static class BatchPaths { public static string Read(string root) => root; }";
-        const string linkedSource = "namespace Fixture.Batch; public static class BatchLinked { public static string Read(string root) => root; }";
-        const string disabledSource = "namespace Fixture.Disabled; public static class DisabledPaths { public static string Read(string root) => root; }";
-        var coreProject = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + verifier]);
-        // A build can generate a source outside obj after inventory. It contributes symbols
-        // to the compiler but is not a selected repository input.
-        var batchProject = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + linkedPath])
+        const string linkedPath = "shared/Linked.cs";
+        const string latePath = "shared/Late.cs";
+        const string linkedSource = """
+            namespace Fixture.Shared;
+            public static class Linked
+            {
+                public static string Read(string root, string child) => root + child;
+            }
+            """;
+        const string lateSource = """
+            namespace Fixture.Shared;
+            public static class Late
+            {
+                public static string Read(string root, string child) => root + child;
+            }
+            """;
+        var files = SolutionFixtureFiles();
+        files["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../shared/Linked.cs"])
             .Replace("</Project>", """
-                <Target Name="GenerateBuildOnly" BeforeTargets="CoreCompile">
-                  <WriteLinesToFile File="BuildOnly.cs" Lines="internal class GeneratedForBuild { }" Overwrite="true" />
-                  <ItemGroup><Compile Include="BuildOnly.cs" /></ItemGroup>
+                <Target Name="AddLateSource" BeforeTargets="CoreCompile">
+                  <ItemGroup><Compile Include="../shared/Late.cs" /></ItemGroup>
                 </Target>
                 </Project>
                 """, StringComparison.Ordinal);
-        // Only a clean source selects the web project at evaluation. A late input outside the
-        // project must not acquire a base match just because distributed capture saw that source.
-        var webProject = PathPolicyRepository.ClassLibraryProject().Replace("</Project>", """
-            <ItemGroup><Compile Remove="Nearest.cs" /></ItemGroup>
-            <Target Name="LateInputs" BeforeTargets="CoreCompile">
-              <ItemGroup><Compile Include="Nearest.cs;../Shared/External.cs" /></ItemGroup>
-            </Target>
-            </Project>
-            """, StringComparison.Ordinal);
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                // Match the SDK used by CI even when the test host has a newer SDK installed.
-                ["global.json"] = TestSdkSelection.ReadRepositoryConfiguration(),
-                ["src/ForgeTrust.CoreFixture.csproj"] = coreProject,
-                [verifier] = "// Prior verifier",
-                ["src/ExistingPaths.cs"] = PathPolicyRepository.LegacyProductionSource,
-                [cleanPath] = cleanSource,
-                ["lib/BatchFixture.csproj"] = batchProject,
-                [batchPath] = batchSource,
-                [linkedPath] = linkedSource,
-                ["disabled/DisabledFixture.csproj"] = PathPolicyRepository.ClassLibraryProject().Replace(
-                    "</Project>", "<PropertyGroup><RunAnalyzers>false</RunAnalyzers></PropertyGroup></Project>", StringComparison.Ordinal),
-                [disabledPath] = disabledSource,
-                ["examples/fixture/Example.csproj"] = PathPolicyRepository.ClassLibraryProject(),
-                [examplePath] = "namespace Fixture.Example; public static class ExamplePaths { public static string Read(string root) => root; }",
-                ["Web/ForgeTrust.WebFixture.csproj"] = webProject,
-                ["Shared/External.cs"] = PathPolicyRepository.LegacyProductionSource,
-                ["Web/Nearest.cs"] = PathPolicyRepository.LegacyProductionSource.Replace("ExistingPaths", "Nearest", StringComparison.Ordinal),
-                ["Web/ExistingWebPaths.cs"] = "namespace Fixture.Web; public static class ExistingWebPaths { public static string Existing(string root) => root; }\n",
-            });
-        await repository.CreateBranchAsync("distributed-path-policy", new Dictionary<string, string>(StringComparer.Ordinal)
+        // This owner is outside the solution and must still be checked.
+        files["outside/Outside.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../shared/Linked.cs"]);
+        files[linkedPath] = linkedSource;
+        files[latePath] = lateSource;
+        // App needs reconstruction for a target-added input. A second project exercises compiler reuse.
+        files["lib/Existing.cs"] = PathPolicyRepository.LegacyProductionSource;
+        files["lib/Lib.csproj"] = PathPolicyRepository.ClassLibraryProject();
+        files["lib/packages.lock.json"] = EmptyPackageLock;
+        files["ForgeTrust.AppSurface.slnx"] = files["ForgeTrust.AppSurface.slnx"].Replace(
+            "</Solution>", """<Project Path="lib/Lib.csproj" /></Solution>""", StringComparison.Ordinal);
+        files["outside/packages.lock.json"] = EmptyPackageLock;
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+
+        var changedLinked = linkedSource.Replace("root + child", "System.IO.Path.Combine(root, child)", StringComparison.Ordinal);
+        var changedLate = lateSource.Replace("root + child", "System.IO.Path.Join(root, child)", StringComparison.Ordinal);
+        var changes = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [verifier] = "public class PathPolicyExample { }",
-            [cleanPath] = cleanSource + "\n// Changed clean source",
-            [batchPath] = batchSource.Replace("=> root;", "=> System.IO.Path.Combine(root, \"child\");", StringComparison.Ordinal),
-            [linkedPath] = """
-                namespace Fixture.Batch;
-                public static class BatchLinked
-                {
-                #if DEBUG
-                    public static string Read(string root) => System.IO.Path.Join(root, "child");
-                #else
-                    public static string Read(string root) => root;
-                #endif
-                }
-                """,
-            [disabledPath] = disabledSource.Replace("=> root;", "=> System.IO.Path.Combine(root, \"child\");", StringComparison.Ordinal),
-            [examplePath] = "namespace Fixture.Example; public static class ExamplePaths { public static string Read(string root) => System.IO.Path.Combine(root, \"child\"); }",
-            [webPath] = """
-                using System.IO;
+            [linkedPath] = changedLinked,
+            [latePath] = changedLate,
+        };
+        // The target contains the same changes. Comparing against its tip would hide the findings.
+        await repository.CreateBranchAsync("target", changes);
+        await repository.CreateBranchAsync("candidate", changes);
+        await repository.RestoreSolutionLockedAsync();
 
-                namespace Fixture.Web;
+        var result = await repository.RunBuildSolutionAsync("target");
 
-                public static class NewWebPaths
-                {
-                    public static string Combine(string root, string child) => Path.Combine(root, child);
-                }
-                """,
-        });
-
-        var reports = repository.CreateReportsDirectory();
-        Assert.Equal(new[] { "projects-Release", "projects-Debug", "consumers-Release", "consumers-Debug", "packages" }, PathPolicyShard.Names);
-        var plan = await repository.RunPathPolicyPhaseAsync("main", "plan", null, reports);
-        AssertExitCode(plan, 0);
-        Assert.Equal("distributed", await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "route")));
-        // Head and base use independent snapshots and write different files. Pair them as in CI,
-        // keeping the test bounded to two workers even when the matrix grows.
-        foreach (var shard in PathPolicyShard.Names)
-            await Task.WhenAll(CaptureAsync("base", shard), CaptureAsync("head", shard));
-
-        async Task CaptureAsync(string phase, string shard)
-        {
-            var worker = await repository.RunPathPolicyPhaseAsync("main", phase, shard, reports);
-            AssertExitCode(worker, 0);
-            Assert.True(File.Exists(TestPathUtils.PathUnder(reports, $"{phase}-{shard}.json")),
-                $"The {phase}/{shard} worker did not publish its report.");
-            if (phase == "head" && shard.StartsWith("projects-", StringComparison.Ordinal))
-            {
-                var configuration = shard["projects-".Length..];
-                Assert.Contains($"head {configuration}: compiler-hosted analyzer accepted 3 sources for src/ForgeTrust.CoreFixture.csproj|net10.0|{configuration}",
-                    worker.StandardOutput, StringComparison.Ordinal);
-                Assert.Contains($"head {configuration}: compiler-hosted analyzer accepted 2 sources for lib/BatchFixture.csproj|net10.0|{configuration}",
-                    worker.StandardOutput, StringComparison.Ordinal);
-                Assert.DoesNotContain("sources for disabled/DisabledFixture.csproj|", worker.StandardOutput, StringComparison.Ordinal);
-                Assert.True(Regex.IsMatch(worker.StandardOutput,
-                        $@"head {configuration}: batch admitted (?:[2-9]|[1-9][0-9]+) of [0-9]+ owners"),
-                    $"Expected a compatible SDK batch for {shard}.{Environment.NewLine}{worker.Output}");
-            }
-        }
-
-        var consumerReport = await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "head-consumers-Debug.json"));
-        Assert.Contains("Web/ForgeTrust.WebFixture.csproj", consumerReport, StringComparison.Ordinal);
-        Assert.Contains("examples/fixture/Example.csproj", consumerReport, StringComparison.Ordinal);
-        var projectReport = await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "head-projects-Debug.json"));
-        Assert.DoesNotContain("examples/fixture/Example.csproj", projectReport, StringComparison.Ordinal);
-        Assert.DoesNotContain("Web/ForgeTrust.WebFixture.csproj", projectReport, StringComparison.Ordinal);
-
-        var distributed = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
-        AssertExitCode(distributed, 1);
-        Assert.Contains(webPath + ":", distributed.StandardError, StringComparison.Ordinal);
-        Assert.Contains("Shared/External.cs:", distributed.StandardError, StringComparison.Ordinal);
-        Assert.Contains(batchPath + ":", distributed.StandardError, StringComparison.Ordinal);
-        Assert.Contains(linkedPath + ":", distributed.StandardError, StringComparison.Ordinal);
-        var linkedDiagnostic = Assert.Single(distributed.StandardError.Split('\n'),
+        AssertExitCode(result, 1);
+        Assert.Contains("head Release: shared solution build", result.StandardOutput, StringComparison.Ordinal);
+        Assert.True(Regex.IsMatch(result.StandardOutput,
+                @"head Release: compiler-hosted analyzer accepted [1-9][0-9]* sources for lib/Lib\.csproj"),
+            result.Output);
+        Assert.Contains("head Release: scan complete", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("base Release: scan complete", result.StandardOutput, StringComparison.Ordinal);
+        var linkedDiagnostic = Assert.Single(result.StandardError.Split('\n'),
             line => line.StartsWith("Path policy: " + linkedPath + ":", StringComparison.Ordinal));
-        Assert.Contains("lib/BatchFixture.csproj|net10.0|Debug", linkedDiagnostic, StringComparison.Ordinal);
-        Assert.DoesNotContain("|Release", linkedDiagnostic, StringComparison.Ordinal);
-        Assert.Contains(examplePath + ":", distributed.StandardError, StringComparison.Ordinal);
-        // RunAnalyzers=false must still be checked by the ordinary compiler-model fallback.
-        Assert.Contains(disabledPath + ":", distributed.StandardError, StringComparison.Ordinal);
-        foreach (var configuration in new[] { "Debug", "Release" })
-        {
-            Assert.Contains("disabled/DisabledFixture.csproj|net10.0|" + configuration, distributed.StandardError, StringComparison.Ordinal);
-        }
-        Assert.DoesNotContain(cleanPath + ":", distributed.StandardError, StringComparison.Ordinal);
-        Assert.DoesNotContain("Web/Nearest.cs:", distributed.StandardError, StringComparison.Ordinal);
-        Assert.Contains("|Debug", distributed.StandardError, StringComparison.Ordinal);
-        Assert.Contains("|Release", distributed.StandardError, StringComparison.Ordinal);
-        Assert.DoesNotContain("src/ExistingPaths.cs", distributed.StandardError, StringComparison.Ordinal);
-
-        var local = await repository.RunLocalAsync("main");
-        Assert.Equal(local.ExitCode, distributed.ExitCode);
-        Assert.Equal(local.StandardError, distributed.StandardError);
-
-        var missingReport = TestPathUtils.PathUnder(reports, "base-consumers-Debug.json");
-        var original = await File.ReadAllBytesAsync(missingReport);
-        File.Delete(missingReport);
-        var missing = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
-        AssertExitCode(missing, 2);
-        Assert.Contains("Missing or invalid path policy report 'base-consumers-Debug.json'", missing.StandardError, StringComparison.Ordinal);
-
-        var restoredWorker = await repository.RunPathPolicyPhaseAsync("main", "base", "consumers-Debug", reports);
-        AssertExitCode(restoredWorker, 0);
-        Assert.Equal(original, await File.ReadAllBytesAsync(missingReport));
+        Assert.Contains("app/App.csproj|net10.0|Release", linkedDiagnostic, StringComparison.Ordinal);
+        Assert.Contains("outside/Outside.csproj|net10.0|Release", linkedDiagnostic, StringComparison.Ordinal);
+        Assert.Contains(latePath + ":", result.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("lib/Existing.cs:", result.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("|Debug", result.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
     [Trait("TestHost", "path-policy-b")]
-    public async Task Operation_DistributedReportsRejectMalformedCorruptAndMismatchedInputs()
+    public async Task Operation_BuildSolutionRequiresAnOwnerForEveryTrackedSource()
     {
-        const string path = "src/ExistingPaths.cs";
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["src/Sample.csproj"] = PathPolicyRepository.ClassLibraryProject(),
-                [path] = PathPolicyRepository.LegacyProductionSource,
-            });
-        await repository.CreateBranchAsync("report-integrity", new Dictionary<string, string>
+        var files = SolutionFixtureFiles();
+        files["unowned/Clean.cs"] = "public static class Clean { public static int Value => 1; }";
+        files["README.md"] = "Before";
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.CreateBranchAsync("documentation-only", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [path] = "// Shift the call\n" + PathPolicyRepository.LegacyProductionSource,
+            ["README.md"] = "After",
         });
 
-        // The verifier must reject the first damaged report before reading the next worker.
-        // Reproduce this with one small owner, independently of the full comparison fixture.
-        var reports = repository.CreateReportsDirectory();
-        var shard = PathPolicyShard.Names.First();
-        var worker = await repository.RunPathPolicyPhaseAsync("main", "head", shard, reports);
-        AssertExitCode(worker, 0);
-        var mismatchedReport = TestPathUtils.PathUnder(reports, $"head-{shard}.json");
-        var contents = await File.ReadAllTextAsync(mismatchedReport);
-        Assert.Contains("src/ExistingPaths.cs", contents, StringComparison.Ordinal);
-        await File.WriteAllTextAsync(mismatchedReport, "{ invalid json");
-        var invalid = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
-        AssertExitCode(invalid, 2);
-        Assert.Contains("Path policy check error:", invalid.StandardError, StringComparison.Ordinal);
-        await File.WriteAllTextAsync(mismatchedReport, contents.Replace("src/ExistingPaths.cs", "src/Other.cs", StringComparison.Ordinal));
-        var corrupt = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
-        AssertExitCode(corrupt, 2);
-        Assert.Contains($"head-{shard}.json' does not match this comparison", corrupt.StandardError, StringComparison.Ordinal);
+        // The ordinary local comparison has no affected C# files.
+        var local = await repository.RunLocalAsync("main");
+        AssertExitCode(local, 0);
+        Assert.DoesNotContain("shared solution build", local.StandardOutput, StringComparison.Ordinal);
 
-        File.Delete(mismatchedReport);
-        var ordinaryReports = TestPathUtils.PathUnder(reports, "ordinary");
-        var ordinary = await repository.RunPathPolicyPhaseAsync("HEAD", "plan", null, ordinaryReports);
-        AssertExitCode(ordinary, 0);
-        Assert.Equal("ordinary", await File.ReadAllTextAsync(TestPathUtils.PathUnder(ordinaryReports, "route")));
-        var differentComparisonWorker = await repository.RunPathPolicyPhaseAsync("HEAD", "head", shard, reports);
-        AssertExitCode(differentComparisonWorker, 0);
-        var mismatched = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
-        AssertExitCode(mismatched, 2);
-        Assert.Contains($"head-{shard}.json' does not match this comparison", mismatched.StandardError, StringComparison.Ordinal);
+        await repository.RestoreSolutionLockedAsync();
+        var full = await repository.RunBuildSolutionAsync("main");
+        AssertExitCode(full, 2);
+        Assert.Contains("Path policy could not obtain a C# context for 'unowned/Clean.cs'.",
+            full.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Distribution_RejectsRetiredAndMalformedWorkerNames()
+    [Trait("TestHost", "path-policy-b")]
+    public async Task Operation_BindsStagedConsumerAndDomainToTheSharedCompilationAndRejectsDirtyCheckouts()
     {
-        string[] invalidNames =
-        [
-            "core", "auth", "aspire-Release", "aspire-Debug", "data", "web-Release", "web-Debug",
-            "docs", "likec4", "tools-Release", "tools-Debug", "cli-Release", "cli-Debug",
-            "samples-Release", "samples-Debug", "fixtures", "compatibility",
-            "projects", "consumers", "projects-debug", "Projects-Release", "consumers-Debug ",
-            "projects-Release-extra", "consumers-Unknown", "packages-Debug", "packages-Release", "",
-        ];
-        foreach (var phase in new[] { "head", "base" })
+        const string projectDirectory = "Config/ForgeTrust.AppSurface.Config.Testing/";
+        const string project = projectDirectory + "ForgeTrust.AppSurface.Config.Testing.csproj";
+        const string domain = "tests/config-package-consumer/fixtures/domain/DomainConfigs.cs";
+        const string consumer = "tests/config-package-consumer/Program.cs";
+        var files = SolutionFixtureFiles();
+        files["ForgeTrust.AppSurface.slnx"] = files["ForgeTrust.AppSurface.slnx"].Replace(
+            "</Solution>", $"<Project Path=\"{project}\" /></Solution>", StringComparison.Ordinal);
+        files[project] = PathPolicyRepository.ClassLibraryProject();
+        files[projectDirectory + "Source.cs"] = "public static class Source { }";
+        files[projectDirectory + "packages.lock.json"] = EmptyPackageLock;
+        files[domain] = """public static class Domain { public static string Root => "root"; }""";
+        files[consumer] = """Console.WriteLine(Path.Combine(Domain.Root, "legacy"));""";
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.CreateBranchAsync("staged", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            foreach (var name in invalidNames)
-                Assert.Throws<ValidationUsageException>(() => PathPolicyDistribution.Parse(phase, name, AppContext.BaseDirectory));
-        }
+            [consumer] = files[consumer] + "\n" + """Console.WriteLine(Path.Combine(Domain.Root, "new"));""",
+        });
+        await repository.RestoreSolutionLockedAsync();
+        var result = await repository.RunBuildSolutionAsync("main");
+        var violation = AssertSinglePathPolicyDiagnostic(result);
+        Assert.Contains(consumer + ":2:", violation, StringComparison.Ordinal);
+        Assert.Contains("fixture:tests/config-package-consumer", violation, StringComparison.Ordinal);
+
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, "untracked.cs"), "// local changes");
+        var dirty = await repository.RunBuildSolutionAsync("main");
+        AssertExitCode(dirty, 2);
+        Assert.Contains("clean checkout", dirty.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
-    [Trait("TestHost", "path-policy-a")]
-    public async Task Operation_RejectsMalformedDistributedPathPolicyArguments()
+    public async Task Operation_RejectsRetiredPathPolicyOptions()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
-        var reports = repository.CreateReportsDirectory();
-        string[][] invalidOptions =
+        string[][] retiredOptions =
         [
-            ["--phase", "other", "--reports", reports],
-            ["--phase", "head", "--reports", reports],
-            ["--phase", "plan", "--shard", "projects-Debug", "--reports", reports],
-            ["--phase", "head", "--shard", "projects-debug", "--reports", reports],
-            ["--phase", "base", "--shard", "unknown", "--reports", reports],
-            ["--phase", "verify", "--shard", "consumers-Release", "--reports", reports],
-            ["--phase", "verify"],
-            ["--phase", "verify", "--reports", " "],
-            ["--phase", "head", "--shard", "projects-Release"],
-            ["--shard", "projects-Release", "--reports", reports],
-            ["--reports", reports],
+            ["--phase", "plan"],
+            ["--shard", "projects-Release"],
+            ["--reports", "unused"],
         ];
 
-        foreach (var options in invalidOptions)
+        foreach (var options in retiredOptions)
         {
             var result = await repository.RunExecutableAsync(repository.OperationArguments(["--base", "main", .. options]));
-            Assert.True(result.ExitCode == 2,
-                $"Expected malformed path-policy options to return 2, got {result.ExitCode}.{Environment.NewLine}{result.Output}");
+            AssertExitCode(result, 2);
+            Assert.Contains(options[0], result.Output, StringComparison.Ordinal);
         }
     }
+
+    private const string EmptyPackageLock = """
+        {
+          "version": 1,
+          "dependencies": { "net10.0": {} }
+        }
+        """;
+
+    /// <summary>Creates a small solution with locked restores and ignored build outputs.</summary>
+    private static Dictionary<string, string> SolutionFixtureFiles() => new(StringComparer.Ordinal)
+    {
+        ["global.json"] = TestSdkSelection.ReadRepositoryConfiguration(),
+        [".gitignore"] = "bin/\nobj/\n",
+        ["ForgeTrust.AppSurface.slnx"] = """
+            <Solution>
+              <Project Path="app/App.csproj" />
+            </Solution>
+            """,
+        ["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(),
+        ["app/packages.lock.json"] = EmptyPackageLock,
+    };
 
     [Fact]
     public async Task Operation_ReturnsTheCancellationExitCodeWhenAlreadyCancelled()
@@ -674,64 +483,31 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
     [Fact]
     [Trait("TestHost", "path-policy-a")]
-    public async Task Operation_ReportsNewDebugOnlyPathAndPairsAnUnchangedOccurrenceInABenignRevision()
+    public async Task Operation_ReportsReleaseOnlyPathsAndPairsUnchangedOccurrences()
     {
-        const string existingPath = "src/DebugOnlyExistingPaths.cs";
+        const string existingPath = "src/ReleaseOnlyExistingPaths.cs";
         const string existingSource = """
             using System.IO;
-            using System.Text.RegularExpressions;
 
-            internal static partial class DebugOnlyExistingPaths
+            internal static class ReleaseOnlyExistingPaths
             {
-            #if DEBUG
-                internal static string Read(string root, string child)
-                {
-                    var path = $"{root}/{child}";
-                    return File.ReadAllText(path);
-                }
-            #else
-                [GeneratedRegex("example")]
-                internal static partial Regex ReportPattern();
+            #if !DEBUG
+                internal static string Read(string root, string child) => Path.Combine(root, child);
             #endif
-
                 internal static string Label() => "original";
             }
             """;
-        var revisedExistingSource = existingSource.Replace(
-            "Label() => \"original\"",
-            "Label() => \"revised\"",
-            StringComparison.Ordinal);
-        Assert.NotEqual(existingSource, revisedExistingSource);
-
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                [existingPath] = existingSource,
-                ["src/Directory.Build.targets"] = """
-                    <Project>
-                      <PropertyGroup>
-                        <CompilerGeneratedFilesOutputPath>obj/policy-generated</CompilerGeneratedFilesOutputPath>
-                      </PropertyGroup>
-                      <Target Name="CheckGeneratedSourceIsolation" BeforeTargets="CoreCompile"
-                              Condition="'$(Configuration)' == 'Debug' And '$(EmitCompilerGeneratedFiles)' == 'true'">
-                        <ItemGroup>
-                          <StaleGeneratedSource Include="$(CompilerGeneratedFilesOutputPath)/**/*.cs" />
-                        </ItemGroup>
-                        <Error Condition="'@(StaleGeneratedSource)' != ''"
-                               Text="Debug compiler capture reused generated sources from another configuration." />
-                      </Target>
-                    </Project>
-                    """,
-            });
-        await repository.CreateBranchAsync("debug-only-path-policy", new Dictionary<string, string>(StringComparer.Ordinal)
+            new Dictionary<string, string>(StringComparer.Ordinal) { [existingPath] = existingSource });
+        await repository.CreateBranchAsync("release-only-path-policy", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [existingPath] = revisedExistingSource,
-            ["src/DebugOnlyNewPaths.cs"] = """
+            [existingPath] = existingSource.Replace("original", "revised", StringComparison.Ordinal),
+            ["src/ReleaseOnlyNewPaths.cs"] = """
                 using System.IO;
 
-                internal static class DebugOnlyNewPaths
+                internal static class ReleaseOnlyNewPaths
                 {
-                #if DEBUG
+                #if !DEBUG
                     internal static string Read(string root, string child)
                     {
                         var path = $"{root}/{child}";
@@ -745,12 +521,12 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var result = await repository.RunPullRequestAsync();
 
         var diagnostic = AssertSinglePathPolicyDiagnostic(result);
-        Assert.StartsWith("Path policy: src/DebugOnlyNewPaths.cs:", diagnostic, StringComparison.Ordinal);
+        Assert.StartsWith("Path policy: src/ReleaseOnlyNewPaths.cs:", diagnostic, StringComparison.Ordinal);
         Assert.Contains("HandBuiltPath.Interpolation", diagnostic, StringComparison.Ordinal);
         Assert.Contains("Filesystem path argument at line", diagnostic, StringComparison.Ordinal);
         Assert.Contains("Owner: src/ForgeTrust.Production.csproj|", diagnostic, StringComparison.Ordinal);
-        Assert.Contains("|Debug", diagnostic, StringComparison.Ordinal);
-        Assert.DoesNotContain("|Release", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("|Release", diagnostic, StringComparison.Ordinal);
+        Assert.DoesNotContain("|Debug", diagnostic, StringComparison.Ordinal);
         Assert.DoesNotContain(existingPath, result.StandardError, StringComparison.Ordinal);
     }
 
@@ -765,6 +541,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         AssertExitCode(help, 0);
         Assert.Contains("path-policy --repository <value>", help.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("--event-file", help.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("--build-solution", help.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("Exits 0 pass, 1 violation, 2 check error, 130 cancelled.", help.StandardOutput, StringComparison.Ordinal);
     }
 
@@ -925,10 +702,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 && line.TrimEnd().EndsWith(": scan complete", StringComparison.Ordinal))
             .Select(line => line[(line.IndexOf("): ", StringComparison.Ordinal) + 3)..].TrimEnd())
             .ToArray();
-        Assert.Equal(["head Debug: scan complete", "head Release: scan complete"],
-            completedScans.Take(2).Order(StringComparer.Ordinal));
-        Assert.Equal(["base Debug: scan complete", "base Release: scan complete"],
-            completedScans.Skip(2).Order(StringComparer.Ordinal));
+        Assert.Equal(["head Release: scan complete", "base Release: scan complete"], completedScans);
         Assert.Contains("head Release: evaluating ", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("head Release: captured project context ", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("comparison completed with 0 violations", result.StandardOutput, StringComparison.Ordinal);
@@ -1934,7 +1708,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains("head Release: evaluating 0 file-based entries", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains($"{expectedCaller}/Caller.cs:", diagnostic, StringComparison.Ordinal);
         Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
-        Assert.Contains($"{expectedCaller}/{expectedCaller}.csproj|net10.0|Debug", diagnostic, StringComparison.Ordinal);
+        Assert.DoesNotContain("|Debug", diagnostic, StringComparison.Ordinal);
         Assert.Contains($"{expectedCaller}/{expectedCaller}.csproj|net10.0|Release", diagnostic, StringComparison.Ordinal);
     }
 
@@ -2798,6 +2572,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             Directory.CreateDirectory(root);
             var fixture = new PathPolicyRepository(scratch, root, string.Empty);
 
+            if (!files.ContainsKey("global.json"))
+                await fixture.WriteAsync("global.json", TestSdkSelection.ReadRepositoryConfiguration());
             if (!files.ContainsKey(PathPolicyExceptions.RepositoryPath))
                 await fixture.WriteAsync(PathPolicyExceptions.RepositoryPath, "entries: []\n");
             foreach (var (relativePath, content) in files)
@@ -2842,19 +2618,24 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         internal Task<PathPolicyProcessResult> RunLocalAsync(string target) =>
             RunExecutableAsync(OperationArguments("--base", target));
 
-        internal Task<PathPolicyProcessResult> RunPathPolicyPhaseAsync(string target, string phase, string? shard, string reports)
+        /// <summary>Runs the full tracked-source check using the optional solution build switch.</summary>
+        internal async Task<PathPolicyProcessResult> RunBuildSolutionAsync(string target)
         {
-            var distributionArguments = shard is null
-                ? new[] { "--phase", phase, "--reports", reports }
-                : new[] { "--phase", phase, "--shard", shard, "--reports", reports };
-            return RunExecutableAsync(OperationArguments(["--base", target, .. distributionArguments]));
+            using var console = new CliFx.Infrastructure.FakeInMemoryConsole();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            var code = await Program.RunAsync(OperationArguments("--base", target, "--build-solution"),
+                timeout.Token, console: console);
+            return new(code, console.ReadOutputString(), console.ReadErrorString());
         }
 
-        internal string CreateReportsDirectory()
+        /// <summary>Restores the committed fixture in locked mode before the shared build.</summary>
+        internal async Task RestoreSolutionLockedAsync()
         {
-            var reports = TestPathUtils.PathUnder(_scratch, "reports-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(reports);
-            return reports;
+            var solution = await RunProcessAsync(TestDotnetHost.ResolveExisting(),
+                ["restore", "ForgeTrust.AppSurface.slnx", "--locked-mode"], Root);
+            AssertExitCode(solution, 0);
+            var status = await GitAsync("status", "--porcelain");
+            Assert.Empty(status);
         }
 
         internal async Task<PathPolicyProcessResult> RunPullRequestAsync()

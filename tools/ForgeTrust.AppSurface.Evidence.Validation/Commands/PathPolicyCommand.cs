@@ -29,17 +29,10 @@ internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation inv
     [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host. Defaults to DOTNET_HOST_PATH, then PATH.")]
     public string? Dotnet { get; set; }
 
-    /// <summary>Gets or sets a distributed phase. Omit all distributed options for the complete local check.</summary>
-    [CommandOption("phase", Validators = [typeof(NonblankOptionValidator)], Description = "Distributed scan. Plan selects a route, head or base writes a report, and verify checks all reports.")]
-    public string? Phase { get; set; }
-
-    /// <summary>Gets or sets the compiler owner partition for a head or base capture.</summary>
-    [CommandOption("shard", Validators = [typeof(NonblankOptionValidator)], Description = "Worker name for head or base. Use the exact group and configuration from the path-policy workflow matrix.")]
-    public string? Shard { get; set; }
-
-    /// <summary>Gets or sets the run-specific report directory. Each capture creates a new file.</summary>
-    [CommandOption("reports", Validators = [typeof(NonblankOptionValidator)], Description = "Directory shared by the distributed phases of one comparison.")]
-    public string? Reports { get; set; }
+    /// <summary>Build the locked Release solution in this checkout and require complete tracked source coverage.</summary>
+    [CommandOption("build-solution", Converter = typeof(BuildSolutionConverter),
+        Description = "Analyze all tracked C# during the shared Release build. Requires a clean checkout and prior locked restore.")]
+    public bool BuildSolution { get; set; }
 
     /// <inheritdoc />
     protected override int FailureExitCode => 2;
@@ -48,7 +41,7 @@ internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation inv
     protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
         PathPolicyVerifier.RunAsync(new PathPolicyRequest(Repository, Base, EventFile, EventName, Dotnet)
         {
-            Distribution = PathPolicyDistribution.Parse(Phase, Shard, Reports),
+            BuildSolution = BuildSolution,
         }, cancellationToken);
 
     /// <inheritdoc />
@@ -64,3 +57,6 @@ internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation inv
         return FailureExitCode;
     }
 }
+
+/// <summary>Converts the optional shared Release build switch. A bare switch enables it.</summary>
+internal sealed class BuildSolutionConverter() : SwitchConverter("--build-solution");
