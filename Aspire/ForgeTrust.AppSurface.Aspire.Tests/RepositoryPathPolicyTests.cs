@@ -2679,8 +2679,10 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         /// <summary>Restores the committed fixture in locked mode before the shared build.</summary>
         internal async Task RestoreSolutionLockedAsync()
         {
+            // These tiny solutions need only one MSBuild node. A reusable Windows worker can
+            // keep the buffered command's output pipes open past the end of the restore.
             var solution = await RunProcessAsync(TestDotnetHost.ResolveExisting(),
-                ["restore", "ForgeTrust.AppSurface.slnx", "--locked-mode"], Root);
+                ["restore", "ForgeTrust.AppSurface.slnx", "--locked-mode", "--disable-build-servers", "-m:1"], Root);
             AssertExitCode(solution, 0);
             var status = await GitAsync("status", "--porcelain");
             Assert.Empty(status);
