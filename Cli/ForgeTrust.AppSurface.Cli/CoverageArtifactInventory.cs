@@ -11,14 +11,22 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// <param name="enumerationCalls">Optional invocation-local native enumeration seam; null uses the host APIs.</param>
 /// <param name="maximumHistoryFiles">Positive history registration and enumeration limit, at most
 /// <see cref="CoverageArtifactLimits.MaximumFiles"/>. Tests can use a smaller limit to exercise the boundary.</param>
+/// <param name="maximumEncodedBytes">Positive limit on the JSON-encoded inventory that limited capture may publish,
+/// at most <see cref="CoverageArtifactLimits.RunInventoryMaxBytes"/>, which is the default. It cannot be raised or
+/// turned off. Tests use a smaller limit to reach the boundary with a few files; ordinary capture ignores it.</param>
 /// <remarks>
 /// Writers register each attempted file publication and only invocation-unique subtrees. Hashing occurs after
 /// producers drain, under the caller's output lease. An incomplete inventory cannot publish complete history.
 /// </remarks>
 internal sealed class CoverageArtifactInventory(string outputDirectory, TimeProvider clock,
     CoverageRunOutputLease.CoverageArtifactEnumerationCalls? enumerationCalls = null,
-    int maximumHistoryFiles = CoverageArtifactLimits.MaximumFiles)
+    int maximumHistoryFiles = CoverageArtifactLimits.MaximumFiles,
+    long maximumEncodedBytes = CoverageArtifactLimits.RunInventoryMaxBytes)
 {
+    // Tests lower this to reach the limit with a few files; production callers use the default.
+    private readonly long _maximumEncodedBytes = maximumEncodedBytes is > 0 and <= CoverageArtifactLimits.RunInventoryMaxBytes
+        ? maximumEncodedBytes
+        : throw new ArgumentOutOfRangeException(nameof(maximumEncodedBytes));
     private readonly object _sync = new();
     private readonly int _maximumHistoryFiles = maximumHistoryFiles is > 0 and <= CoverageArtifactLimits.MaximumFiles
         ? maximumHistoryFiles
@@ -230,7 +238,7 @@ internal sealed class CoverageArtifactInventory(string outputDirectory, TimeProv
                 result.Add(new(relative.Replace('\\', '/'), length, Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant()));
             }
         }
-        if (!ordinary && JsonSerializer.SerializeToUtf8Bytes(result).LongLength > CoverageArtifactLimits.RunInventoryMaxBytes)
+        if (!ordinary && JsonSerializer.SerializeToUtf8Bytes(result).LongLength > _maximumEncodedBytes)
             throw new InvalidDataException("Writer inventory exceeds its encoded metadata limit.");
         return result;
     }

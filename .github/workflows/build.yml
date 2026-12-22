@@ -60,6 +60,12 @@ jobs:
       - name: Select exact coverage SDK
         shell: pwsh
         run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
+      # Compiler capture builds the Keycloak tests' AppHost reference, whose Aspire targets fail with ASPIRE009
+      # unless a DCP and dashboard layout is installed. Run 50678944275 failed there when the bundle was left to
+      # the targets' automatic setup.
+      - name: Prepare pinned Aspire CLI bundle
+        shell: bash
+        run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
       - name: Restore and build validator
         shell: pwsh
         run: ./.github/scripts/build-locked-validator.ps1

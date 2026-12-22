@@ -649,6 +649,103 @@ internal sealed class CoverageArtifactStore : IDisposable
         return apply ? removed : remove.Select(item => item.RunId).ToArray();
     }
 
+    /// <summary>Finds current runs whose output directory was deleted or replaced, and optionally drops their registrations.</summary>
+    /// <remarks>
+    /// Without this, a run stays current until another run registers the same physical output, which cannot happen once
+    /// that directory is deleted. The registry would then grow until it refuses every new run.
+    /// A run is dropped only when its registered directory is no longer at the registered path and the nearest existing
+    /// directory is on the same volume. Unreadable paths, unmounted volumes, archived or pinned runs, and runs with an
+    /// active snapshot reservation are kept. Files are never deleted.
+    /// Paths are checked without holding the domain lock. Each registration is checked again under the exclusive lock, so a
+    /// run registered or archived in the meantime is kept.
+    /// Apply also restores complete accounting once every overflow observation is older than
+    /// <see cref="CoverageArtifactLimits.ExpiryReceiptMaxAgeDays"/> days.
+    /// </remarks>
+    /// <param name="apply">False returns the runs without changing the registry.</param>
+    /// <param name="cancellationToken">The caller's cancellation token.</param>
+    /// <param name="routineBudget">Optional shared budget. When it runs out, the runs found so far are used, oldest first.</param>
+    /// <param name="beforeRemoval">Optional race seam after the path checks and before the exclusive lock; production omits it.</param>
+    /// <returns>The identifiers of the dropped runs, or of the runs that apply would drop.</returns>
+    internal IReadOnlyList<string> ForgetDeletedRuns(bool apply, CancellationToken cancellationToken,
+        CoverageArtifactWorkBudget? routineBudget = null, Action? beforeRemoval = null)
+    {
+        if (apply) ThrowIfReadOnly();
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+        if (!_initialized) return [];
+        StoreRegistry observed;
+        using (var readLease = _readOnly ? null : CoverageArtifactOperationLease.Acquire(RootPath, exclusive: false))
+        {
+            readLease?.VerifyBinding();
+            using var readRoot = CoverageRunOutputLease.AcquireArtifactDirectory(RootPath, false, true)!;
+            observed = ReadRegistry(readRoot);
+        }
+
+        var deleted = new Dictionary<string, StoreRegistration>(StringComparer.Ordinal);
+        var identities = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var item in ForgettableRuns(observed).OrderBy(item => item.ObservedAtUtc))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (routineBudget?.Remaining == TimeSpan.Zero) break;
+            if (IsOutputDeleted(item, identities)) deleted.Add(item.RunId, item);
+        }
+        if (!apply) return deleted.Keys.ToArray();
+        if (deleted.Count == 0 && !CanRestoreCompleteAccounting(observed)) return [];
+
+        beforeRemoval?.Invoke();
+        using var metadata = CoverageArtifactOperationLease.Acquire(RootPath, exclusive: true);
+        metadata.VerifyBinding();
+        using var root = CoverageRunOutputLease.AcquireArtifactDirectory(RootPath, false, true)!;
+        var latest = ReadRegistry(root);
+        var forgotten = ForgettableRuns(latest)
+            .Where(item => deleted.TryGetValue(item.RunId, out var seen)
+                && item.OutputIdentity == seen.OutputIdentity && item.ObservedAtUtc == seen.ObservedAtUtc)
+            .Select(item => item.RunId).ToHashSet(StringComparer.Ordinal);
+        var restoreAccounting = CanRestoreCompleteAccounting(latest);
+        if (forgotten.Count == 0 && !restoreAccounting) return [];
+        cancellationToken.ThrowIfCancellationRequested();
+        var updated = latest with { Registrations = latest.Registrations.Where(item => !forgotten.Contains(item.RunId)).ToArray() };
+        if (restoreAccounting) updated = updated with { OverflowObservations = [], IsComplete = true, IncompleteReason = null };
+        PersistRegistry(root, updated);
+        return forgotten.ToArray();
+    }
+
+    private static IEnumerable<StoreRegistration> ForgettableRuns(StoreRegistry registry)
+    {
+        var reserved = registry.Reservations.Select(item => item.RunId).ToHashSet(StringComparer.Ordinal);
+        return registry.Registrations.Where(item => item.Current && !item.Archived && !item.Pinned && !reserved.Contains(item.RunId));
+    }
+
+    private bool CanRestoreCompleteAccounting(StoreRegistry registry) => !registry.IsComplete
+        && registry.OverflowObservations.All(item =>
+            _clock.GetUtcNow() - item.ObservedAtUtc > TimeSpan.FromDays(CoverageArtifactLimits.ExpiryReceiptMaxAgeDays));
+
+    // An unmounted volume also makes a path look absent. The nearest existing directory is then on another volume,
+    // so only a path that still leads to the registered volume proves that the directory was deleted or replaced.
+    private static bool IsOutputDeleted(StoreRegistration item, Dictionary<string, string?> identities)
+    {
+        if (!Path.IsPathFullyQualified(item.OutputPath)) return false;
+        try
+        {
+            for (var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(item.OutputPath)); path is not null; path = Path.GetDirectoryName(path))
+            {
+                if (!identities.TryGetValue(path, out var identity))
+                {
+                    using var directory = CoverageRunOutputLease.AcquireArtifactDirectory(path, false, false);
+                    identity = directory?.ArtifactDirectoryIdentity;
+                    identities.Add(path, identity);
+                }
+                if (identity is not null)
+                    return identity != item.OutputIdentity && CoverageArtifactStoreFailure.IsSameVolume(item.OutputIdentity, identity);
+            }
+            return false;
+        }
+        catch (Exception exception) when (IsOptionalFailure(exception))
+        {
+            return false;
+        }
+    }
+
     // Missing entries grant metadata reconciliation only. Enumerate through the retained archives
     // parent so access errors, links and unexpected entries cannot be mistaken for absence.
     private void ReconcileMissingArchives(CoverageRunOutputLease root, CancellationToken token,

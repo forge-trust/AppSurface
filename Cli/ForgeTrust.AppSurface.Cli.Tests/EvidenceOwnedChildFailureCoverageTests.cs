@@ -11,6 +11,7 @@ using static ForgeTrust.AppSurface.Testing.ReceiptSettlementProtocol;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection(EvidenceReuseSyntheticLocalContextCollection.Name)]
+[Trait("TestHost", "evidence-reuse")]
 public sealed class EvidenceOwnedChildFailureCoverageTests
 {
     [Fact]

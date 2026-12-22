@@ -6,6 +6,7 @@ namespace ForgeTrust.RazorWire.IntegrationTests;
 // Found by /qa on 2026-06-03 while validating issue #443.
 
 [Collection(AppSurfaceDocsIntegrationCollection.Name)]
+[Trait("TestHost", "docs")]
 [Trait("Category", "Integration")]
 public sealed class AppSurfaceDocsPackageChooserHashNavigationRegression1Tests
 {
