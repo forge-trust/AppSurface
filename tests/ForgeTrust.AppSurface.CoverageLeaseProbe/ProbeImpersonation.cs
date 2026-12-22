@@ -131,10 +131,7 @@ internal static class ProbeImpersonation
             return 0;
         }
         if (mode is "stdout-limit" or "stdout-boundary")
-        {
-            await Console.Out.WriteAsync(new string('x', 16 * 1024 * 1024 + (mode == "stdout-limit" ? 2 : 1)));
-            return 0;
-        }
+            return await WriteOversizedGitOutputAsync(mode == "stdout-limit" ? 2 : 1);
         await Console.Error.WriteAsync("private-git-probe-error-marker");
         return 17;
     }
@@ -159,7 +156,20 @@ internal static class ProbeImpersonation
         }
     }
 
+    /// <summary>Exceeds the Git reader's 16 MiB limit by the requested number of ASCII characters.</summary>
+    private static async Task<int> WriteOversizedGitOutputAsync(int excess)
+    {
+        var block = new string('x', 64 * 1024);
+        for (var i = 0; i < 256; i++)
+            await Console.Out.WriteAsync(block);
+        await Console.Out.WriteAsync(new string('x', excess));
+        return 0;
+    }
+
     /// <summary>Handles Git inventory and common-directory queries when selected.</summary>
+    /// <remarks>Fixture files are untracked. A tagged listing prefixes each name with "? " and a
+    /// stage-only listing has no records. The deletion case forces the bounded split-query fallback
+    /// so the file still disappears after discovery and before the reader opens it.</remarks>
     private static async Task<int?> TryRunGitInventoryAsync(string[] args, string gitProbeRoot, string? mode)
     {
         if (mode == "inventory-collision") Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -181,20 +191,25 @@ internal static class ProbeImpersonation
                 await Console.Out.WriteLineAsync(TestPathUtils.PathUnder(gitProbeRoot, common));
                 return 0;
             }
-            if (args.Contains("--stage", StringComparer.Ordinal))
+            var listingCounter = TestPathUtils.PathUnder(gitProbeRoot, GitInventoryQueryCountFile);
+            var listings = File.Exists(listingCounter) ? int.Parse(await File.ReadAllTextAsync(listingCounter), System.Globalization.CultureInfo.InvariantCulture) : 0;
+            await File.WriteAllTextAsync(listingCounter, (listings + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            var staged = args.Contains("--stage", StringComparer.Ordinal);
+            if (staged && !args.Contains("--others", StringComparer.Ordinal))
             {
                 if (mode == "inventory-delete") File.Delete(TestPathUtils.PathUnder(gitProbeRoot, "input.txt"));
                 return 0;
             }
-            var listingCounter = TestPathUtils.PathUnder(gitProbeRoot, "git-probe-listing-count");
-            var listings = File.Exists(listingCounter) ? int.Parse(await File.ReadAllTextAsync(listingCounter), System.Globalization.CultureInfo.InvariantCulture) : 0;
-            await File.WriteAllTextAsync(listingCounter, (listings + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (staged && mode == "inventory-delete")
+                return await WriteOversizedGitOutputAsync(1);
             var files = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(TestPathUtils.PathUnder(gitProbeRoot, GitInventoryFile)))!;
             if (mode == "inventory-change" && listings > 0)
             {
                 await File.WriteAllTextAsync(TestPathUtils.PathUnder(gitProbeRoot, "added.txt"), "added after input hashing");
                 files = [.. files, "added.txt"];
             }
+            if (args.Contains("-t", StringComparer.Ordinal))
+                files = files.Select(file => "? " + file).ToArray();
             await Console.Out.WriteAsync(string.Join('\0', files) + "\0");
             return 0;
         }
