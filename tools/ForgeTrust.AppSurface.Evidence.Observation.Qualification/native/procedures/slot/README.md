@@ -1,10 +1,9 @@
-# N01–N03 slot and peer fixture bridge
+# Protected slot and peer fixtures
 
-This prototype supports the ordinary `None` selector only. Its fixed dispatcher
-uses `execute_case(context, *, deadline)` for the existing N01/N02/N03 native
-fixture and returns those three case rows after the actual run and retained-byte
-checks complete. It keeps the original Linux root and platform checks, source
-and build receipts, owned process joins, worker/peer protocol, original deadline,
+The dispatcher runs the ordinary N01–N03 procedure with `None`. Each private build
+runs one collision with the same entry and peer prerequisites. The bridge returns
+only the selected rows after execution and retained-byte verification. It keeps the
+original Linux root and platform checks, source and build receipts, owned process joins, worker/peer protocol, original deadline,
 and post-run physical rechecks intact.
 
 The [dispatcher](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/run-native.py) passes [`binding.read`](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/binding.py) and
@@ -17,8 +16,7 @@ The bridge stages current source plus the verified CLI, runtime, and peer helper
 images, performs the same-host OS and ELF audit, materializes the captured
 `checkpoint-none.sh.in` from its pinned fragments, and executes it under the
 existing protected owner. The N03 peer helper and its source-bound build files
-remain the only published native helper. The generated workflow selects `None`
-without a selector matrix or selector input.
+remain the only published native helper. The workflow fixes each selector at build time.
 
 Execution and `verify_packet(context, *, deadline)` independently use the captured
 [archive reader](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/parsers/inspect_retained_archive.py). It checks the fixed
@@ -26,7 +24,7 @@ inventory, order, file metadata and size limits. The counts of present and missi
 files and the total data bytes must match the archive. The [retainer](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/retain-none.sh.in)
 excludes `retention-selection.json` itself from all three counts.
 
-Each case file holds a copy of the same canonical packet. After the dispatcher
+Each baseline case file holds a copy of the same canonical packet. After the dispatcher
 checks each digest, [readback](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/bridge.py) independently rereads all three files
 under the original deadline and the 8 MiB per-file limit. All three copies must
 match each other and the canonical JSON bytes used for the result digest.
@@ -50,6 +48,26 @@ saves those unchanged bytes to the exclusive `native-private.tar` output before
 rethrowing the original failure. Save expiry, an occupied destination, or an I/O
 error cannot replace the original failure or produce a passing result.
 
-The baseline retains only the `None` fixture definition and N01/N02/N03
-procedures. The full N01–N16 contract remains in the separate draft #965/#850
-work, outside this local baseline workflow.
+## Protected collisions
+
+The [N05 and N06 images](../../../ObservationQualification.props) use the existing
+launcher, process observer, deadline and bounded retainer. The supervisor puts
+a sentinel file in an existing slot for N05. For N06 it creates a symlink to
+the sibling `raw-results` directory and places the sentinel there. The worker
+receives the same empty Observation request in both cases.
+
+The [collision reader](records-collision.py) verifies the original supervisor
+stderr, including setup and post-join metadata, the exact joined worker bytes,
+and the terminal failure. It requires a failed `CreateSlot` with Linux errno 17,
+worker diagnostic `ASEVD409` and supervisor diagnostic `ASEVD410`. A different
+failure, changed inode, changed sentinel, missing join or published manifest
+fails the job. The [identity checks](../parsers/check_slot_identity.py) compare
+the live worker sample with the original monitor, the digest of the descriptor
+from READY, and the complete output hashes.
+
+[After the owner exits](verify-collision.sh), the fixture checks both directions
+of the generated user and group lookups and retains the sealed descriptor and
+numeric IDs. These collisions must leave the accounts quarantined on the
+disposable runner. Never reuse that workspace or interpret the qualification
+result as successful evidence. Each job credits only its own case and requires
+a fresh run with its own build and input generation.

@@ -8,15 +8,17 @@ They have not been executed as part of source preparation.
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import time
 import unittest
 import unittest.mock as mock
+import xml.etree.ElementTree as ET
 
 import binding
 
-from . import REPOSITORY
+from . import REPOSITORY, ROOT
 
 
 HEAD = "1" * 40
@@ -134,6 +136,57 @@ class CaptureTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
+    def test_msbuild_properties_define_only_the_two_private_symbols(self):
+        root = ET.parse(ROOT.parent / "ObservationQualification.props").getroot()
+        definitions = {}
+        for element in root.findall("./PropertyGroup/DefineConstants"):
+            match = re.fullmatch(r"'\$\(EvidencePrivateQualification\)' == '([^']+)'", element.attrib["Condition"])
+            self.assertIsNotNone(match)
+            definitions[match.group(1)] = element.text
+        self.assertEqual({
+            "N05": "$(DefineConstants);EVIDENCE_PRIVATE_N05",
+            "N06": "$(DefineConstants);EVIDENCE_PRIVATE_N06",
+        }, definitions)
+        error = root.find("./Target[@Name='ValidateEvidencePrivateQualification']/Error")
+        self.assertIsNotNone(error)
+        self.assertIn("'$(EvidencePrivateQualification)' != 'None'", error.attrib["Condition"])
+        self.assertIn("'$(EvidencePrivateQualification)' != 'N05'", error.attrib["Condition"])
+        self.assertIn("'$(EvidencePrivateQualification)' != 'N06'", error.attrib["Condition"])
+        package_guard = root.find("./Target[@Name='RejectPrivateEvidenceQualificationPackage']/Error")
+        self.assertIsNotNone(package_guard)
+        self.assertEqual("'$(EvidencePrivateQualification)' != 'None'", package_guard.attrib["Condition"])
+
+    def test_fixed_selector_case_sets_and_helper_binding(self):
+        expected = {"None": ("N01", "N02", "N03"), "N05": ("N05",), "N06": ("N06",)}
+        self.assertEqual(("None", "N05", "N06"), binding.SELECTORS)
+        self.assertEqual(expected, binding.CASE_SETS)
+        for selector in expected:
+            with self.subTest(selector=selector):
+                self.assertEqual({"peer"}, binding.required_helpers(selector))
+                value, raw = build_model(selector)
+                binding.validate_build(value, raw, HEAD, selector)
+                self.assertEqual({"peer"}, set(value["helpers"]))
+                for command in value["commands"]:
+                    self.assertIn("-p:EvidencePrivateQualification=" + selector, command["argv"])
+
+    def test_result_receipts_keep_only_the_selected_case_set(self):
+        capture_raw = binding.canonical(capture_model())
+        for selector, cases in binding.CASE_SETS.items():
+            value = {
+                "schema": "issue779-checkpoint1-result-v1", "source": HEAD,
+                "source_capture_sha256": binding.digest(capture_raw), "selector": selector,
+                "build_receipt_sha256": SHA, "plan_sha256": OTHER,
+                "exit": 0, "skipped": 0, "native_acceptance": False,
+                "cases": [{"case": case, "passed": True, "skipped": False,
+                           "procedure_sha256": SHA, "evidence_sha256": OTHER} for case in cases],
+            }
+            with self.subTest(selector=selector):
+                binding.validate_result(value, capture_raw)
+                changed = copy.deepcopy(value)
+                changed["cases"][0]["case"] = "N06" if cases[0] != "N06" else "N05"
+                with self.assertRaisesRegex(binding.Rejected, "^result-case-set$"):
+                    binding.validate_result(changed, capture_raw)
+
     def test_every_selector_has_valid_adjacent_build_model(self):
         for selector in binding.SELECTORS:
             with self.subTest(selector=selector):

@@ -1715,6 +1715,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         const string project = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
         const string nativeRoot = $"tools/{project}/native";
         var discovery = bind["run"].AsScalar();
+        Assert.Contains("checkpoint1-${C1_SELECTOR}-evidence", discovery);
+        Assert.Contains("checkpoint1-${C1_SELECTOR}-inputs", discovery);
         Assert.Contains($"Path('{nativeRoot}').resolve()", discovery);
         Assert.Contains("loader.discover(str(root), pattern='test_*.py')", discovery);
         Assert.Contains("suite.countTestCases() == 0", discovery);
@@ -1740,8 +1742,12 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("boolean", input["type"].AsScalar());
         Assert.Equal(EventHeadExpression, qualification["env"].AsMapping()["C1_SOURCE"].AsScalar());
         var workerJob = qualification["jobs"].AsMapping()["worker-selector"].AsMapping();
-        Assert.Equal("None", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
-        Assert.DoesNotContain(new YamlScalarNode("strategy"), workerJob.Children.Keys);
+        var strategy = workerJob["strategy"].AsMapping();
+        Assert.Equal("false", strategy["fail-fast"].AsScalar());
+        var matrix = strategy["matrix"].AsMapping();
+        Assert.Single(matrix.Children);
+        Assert.Equal(["None", "N05", "N06"], matrix["selector"].AsSequence().Select(node => node.AsScalar()));
+        Assert.Equal("${{ matrix.selector }}", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
         var workers = workerJob["steps"].AsSequence();
         var original = FindStep(workers, "Execute the fixed genuine Linux procedure with its original clocks");
         var pristine = FindStep(workers, "Retain current selector receipts and private diagnostics");
@@ -1761,7 +1767,9 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("steps.native.outputs.driver_returned == 'true'",
             FindStep(workers, "Validate bounded private artifacts")["if"].AsScalar());
         Assert.Contains("observation-coverage.py capture", replay["run"].AsScalar());
-        const string collectCoverage = "${{ success() && inputs.requires_solution_coverage }}";
+        Assert.Equal("issue779-checkpoint1-selector-${{ matrix.selector }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            pristine["with"].AsMapping()["name"].AsScalar());
+        const string collectCoverage = "${{ success() && inputs.requires_solution_coverage && matrix.selector == 'None' }}";
         Assert.Equal(collectCoverage, replay["if"].AsScalar());
         Assert.Equal(collectCoverage, upload["if"].AsScalar());
 

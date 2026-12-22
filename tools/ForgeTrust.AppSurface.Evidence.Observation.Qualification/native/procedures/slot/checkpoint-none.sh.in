@@ -126,7 +126,7 @@ pin_file "$source_capture" "$source_capture_sha256" "$MAX_MANIFEST_BYTES"
 pin_file "$binding_validator" "$binding_validator_sha256" 131072
 bounded /usr/bin/python3 -I -S -B "$binding_validator" root-verify \
  --source-capture "$source_capture" --build-receipt "$build_receipt" \
- --source "$source_revision" --selector None \
+ --source "$source_revision" --selector @SLOT_SELECTOR@ \
  --deadline-monotonic "$binding_deadline_monotonic" >/dev/null
 diagnostic_stage=source-input
 verify_tree "$source_root" "$source_manifest" "$source_manifest_sha256" "$source_nodes" "$source_nodes_sha256" source
@@ -198,12 +198,12 @@ cleanup() {
  left >/dev/null || bad=1
  if ((original!=0 || bad!=0 || success!=1)); then printf '%s\n' 'NATIVE_FIXTURE_FAILED:PATHS_AND_ACCOUNTS_PRESERVED'; exit 1; fi
  # Publication happens ONLY after joins/group checks and final original deadline check.
- try_bounded jq -jcS -n --arg g "$G" --arg input "$n03_helper_generation" --arg source "$source_revision" --arg base "$base_revision" --arg policy "$policy_sha" --arg owner "$owner" --arg worker "$worker" --argjson n01 "$n01" --argjson n02 "$n02" --argjson n03 "$n03_exit" --arg n03sha "$n03_result_sha256" '{schema:"issue779-native-n01-n02-n03-fixture-v1",generation:$g,input_generation:$input,source_revision:$source,base_revision:$base,policy_sha256:$policy,owner_unit:$owner,worker_unit:$worker,n01_exit:$n01,n02_exit:$n02,n03_exit:$n03,n03_result_sha256:$n03sha,native_controls_executed:["N02","N03","N01"],file_inspection:"raw-bytes-sha-json-facts-only",canonical_verification:"actual-csharp-RootCustody",owned_process_groups_joined:true,trusted_enabled:false,remaining_thirteen_controls:"pending"}' >"$private/fixture-result.pending" || status=1
+@SLOT_RESULT@
  left >/dev/null || status=1
  ((status==0)) || { printf '%s\n' 'NATIVE_FIXTURE_FAILED:PUBLICATION'; exit 1; }
  try_bounded mv -T -- "$private/fixture-result.pending" "$private/fixture-result.json" || exit 1
  left >/dev/null || { printf '%s\n' 'NATIVE_FIXTURE_FAILED:LATE_PUBLICATION'; exit 1; }
- printf '%s\n' 'N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES'
+ printf '%s\n' '@SLOT_TERMINAL@'
  left >/dev/null || { printf '%s\n' 'NATIVE_FIXTURE_FAILED:LATE_TERMINAL_OUTPUT'; exit 1; }
  exit 0
 }
@@ -219,28 +219,7 @@ n03_run() (
 @N03_N01_RUN@
 if ((observed != 0)); then printf 'FIXTURE_N01_OBSERVER_JOIN_STATUS:%d\n' "$observed" >&2; fi
 # The join retires every fully settled registration; failed exits stay failed.
-[[ $n01 == 0 && $observed == 0 && -s $private/worker-live.json ]] || fail N01-outcome
-[[ $(bounded stat -c %s "$log/n01.stdout") -le 4096 && ! -s $log/n01.stderr ]] || fail N01-console-bound
-bounded jq -e 'keys==["ClaimKind","CleanupCompleted","Eligibility","ExecutionVerdict","Mode"] and .Mode=="Observation" and .ClaimKind=="ObservationOnly" and .Eligibility=="Informational" and .ExecutionVerdict=="Passed" and .CleanupCompleted==true' "$log/n01.stdout" >/dev/null || fail N01-summary
-absent_accounts
-workspace=/run/appsurface-evidence-$G; slot=$workspace/output/evidence
-[[ -d $slot && ! -L $slot ]] || fail final-workspace
-[[ -d $workspace/raw-results && ! -L $workspace/raw-results ]] || fail final-workspace
-raw_entries=$(bounded find -P "$workspace/raw-results" -mindepth 1 -printf x -quit) || fail final-workspace
-[[ -z $raw_entries ]] || fail final-workspace
-slot_entries=$(bounded find -P "$slot" -mindepth 1 -maxdepth 1 -printf x | wc -c) || fail final-file-set
-[[ $slot_entries == 3 ]] || fail final-file-set
-for name in evidence-plan.json evidence-manifest.json evidence-summary.json; do
- p=$slot/$name; absolute "$p"
- [[ -f $p && $(bounded stat -c '%u:%g:%a:%h' "$p") == 0:0:400:1 && $(bounded stat -c %s "$p") -le 20971520 ]] || fail final-file-custody
- h=$(bounded sha256sum "$p"); h=${h:0:64}
- bounded cp -- "$p" "$private/raw-$name"; bounded chmod 600 "$private/raw-$name"
- pin_file "$private/raw-$name" "$h" 20971520; pin_file "$p" "$h" 20971520
- bounded jq -e 'type=="object"' "$private/raw-$name" >/dev/null || fail final-JSON-inspection
- printf '%s  %s\n' "$h" "$name" >>"$private/final-files.sha256"
-done
-bounded jq -e '.Mode=="Observation" and .ClaimKind=="ObservationOnly" and .Eligibility=="Informational" and .ExecutionVerdict=="Passed" and .Metrics.CleanupCompleted==true and (.ResourceResults|length)==0 and (.ProducerResults|length)==0' "$private/raw-evidence-manifest.json" >/dev/null || fail manifest-result
-# Raw bytes/hash/JSON facts are inspection ONLY. Actual C# RootCustody owns canonical verification.
+@SLOT_VERIFY@
 bounded jq -e --arg source "$source_revision" '
  keys==["asevd402_observed","broker_exit","broker_pid","control","descriptor_supplied","kernel_peer_bound_to_owned_worker","native_acceptance","owned_process_groups_joined","ready_request_observed","request_bytes","schema","sent_bytes","source_commit","status","stream_custody","systemd_worker_authority","worker_exit","worker_pid","worker_stdout_bytes"] and
  .schema=="issue779-n03-peer-observation-v1" and .source_commit==$source and .control=="N03" and .status=="observed" and

@@ -19,6 +19,7 @@ import types
 HERE = Path(__file__).resolve().parent
 C1 = HERE.parents[1]
 CASES = ("N01", "N02", "N03")
+CASE_SETS = {"None": CASES, "N05": ("N05",), "N06": ("N06",)}
 N03_RESULT_PARSER = C1 / "procedures/parsers/check_n03_result.py"
 RETAINED_ARCHIVE_PARSER = C1 / "procedures/parsers/inspect_retained_archive.py"
 MAX_PROCEDURE = 131072
@@ -131,10 +132,14 @@ def install_retainer(case, source_root, capture, save, reviewed, *, deadline):
 
 
 def load_records(case, capture, source_root, *, deadline):
-    need(case == "None", "slot-case-selector")
+    need(case in CASE_SETS, "slot-case-selector")
     paths = {"check_n03_result": N03_RESULT_PARSER,
-             "slot_records": HERE / "records-none.py"}
-    return load_modules(paths, capture, source_root, deadline=deadline)["slot_records"]
+             "baseline_records": HERE / "records-none.py"}
+    if case != "None":
+        paths["check_slot_identity"] = C1 / "procedures/parsers/check_slot_identity.py"
+        paths["collision_records"] = HERE / "records-collision.py"
+    modules = load_modules(paths, capture, source_root, deadline=deadline)
+    return modules["baseline_records" if case == "None" else "collision_records"]
 
 
 def save_archive(path, raw, *, deadline):
@@ -186,7 +191,7 @@ def _write_archive(path, raw, deadline):
 def prerequisites(context, *, deadline):
     """Verify original current inputs and adopt only the dispatcher's five root600 files."""
     need(os.geteuid() == 0 and sys.platform == "linux"
-         and context.get("selector") == "None", "root-selector")
+         and context.get("selector") in CASE_SETS, "root-selector")
     need(0 < remaining(deadline) <= 900 and re.fullmatch("[0-9a-f]{32}", context["generation"]), "deadline-generation")
     cap_raw = read(context["capture_path"], MAX_JSON, deadline=deadline)
     build_raw = read(context["build_receipt_path"], MAX_JSON, deadline=deadline)
@@ -236,7 +241,7 @@ def load_modules(paths, capture, source_root, *, deadline):
 
 def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, archive_raw, deadline):
     """Re-run original readable data predicates against all actual retained raw bytes."""
-    need(context.get("selector") == "None", "slot-case-selector")
+    need(context.get("selector") in CASE_SETS, "slot-case-selector")
     case = context["selector"]
     capture, build = decode(capture_raw), decode(build_raw)
     need(sha(capture_raw) == context["capture_sha256"] and sha(build_raw) == context["build_receipt_sha256"], "packet-inputs")
@@ -259,12 +264,15 @@ def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, arc
     members = archive_reader.unpack_members(archive_raw, records.ARCHIVE_NAMES, need=need)
     need(members == raw_members, "packet-raw-archive-members")
     need(re.fullmatch("[0-9a-f]{40}", packet["base_revision"]), "packet-base")
-    records.validate(members, source=context["source"], base=packet["base_revision"],
-                     generation=context["generation"])
+    identity = dict(source=context["source"], base=packet["base_revision"], generation=context["generation"])
+    if case != "None":
+        identity.update(case=case, workflow=context["workflow_identity"],
+                        entry_sha256=build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"])
+    records.validate(members, **identity)
     rows = [
         {"case": name, "passed": True, "skipped": False,
          "procedure_sha256": packet["procedure_sha256"], "evidence_sha256": sha(canonical(packet))}
-        for name in CASES
+        for name in CASE_SETS[case]
     ]
     return rows
 
@@ -387,14 +395,14 @@ def execute_case(context, *, deadline):
     result = validate_packet(context, packet, prepared["capture_raw"], prepared["build_raw"], values,
                              archive_raw=archive, deadline=deadline)
     packet_raw = canonical(packet)
-    for name in CASES:
+    for name in CASE_SETS[case]:
         staging.save(output / (name + "-evidence.json"), packet_raw)
     return result
 
 
-def read_case_packet(output, *, deadline):
+def read_case_packet(output, *, deadline, case="None"):
     """Require every bounded case file to match the canonical bytes used for the result digest."""
-    primary, *copies = (output / (name + "-evidence.json") for name in CASES)
+    primary, *copies = (output / (name + "-evidence.json") for name in CASE_SETS[case])
     raw = read(primary, MAX_JSON, deadline=deadline)
     for path in copies:
         need(read(path, MAX_JSON, deadline=deadline) == raw, "packet-copy")
@@ -405,9 +413,9 @@ def read_case_packet(output, *, deadline):
 
 def verify_packet(context, *, deadline):
     """No process/repair: bind retained actual leaves and repeat original data predicates."""
-    need(context.get("selector") == "None", "slot-case-selector")
+    need(context.get("selector") in CASE_SETS, "slot-case-selector")
     output = Path(context["output"])
-    packet = read_case_packet(output, deadline=deadline)
+    packet = read_case_packet(output, deadline=deadline, case=context["selector"])
     capture_raw = read(context["capture_path"], MAX_JSON, deadline=deadline)
     build_raw = read(context["build_receipt_path"], MAX_JSON, deadline=deadline)
     need(sha(capture_raw) == context["capture_sha256"] and

@@ -141,6 +141,16 @@ class ObservationCoverageTests(unittest.TestCase):
             "plan_sha256": binding.digest(b"instrumented plan"),
         })
 
+    def test_collision_images_cannot_start_coverage_or_supply_baseline_reports(self):
+        for selector in ("N05", "N06"):
+            with self.subTest(selector=selector), patch.dict(os.environ, C1_SELECTOR=selector), \
+                    patch.object(subprocess, "run") as run:
+                for operation in (coverage.capture, lambda: coverage.replay("worker"),
+                                  lambda: coverage.verify_report(NONE_COMPOSED_REPORT, selector)):
+                    with self.assertRaisesRegex(binding.Rejected, "coverage-selector"):
+                        operation()
+                run.assert_not_called()
+
     def test_report_binds_commit_tree_run_attempt_and_exact_bytes(self):
         with (patch.object(binding, "verify_build") as verify,
               patch.object(binding, "validate_result"),
