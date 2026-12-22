@@ -45,6 +45,9 @@ internal sealed record PathPolicyCompilationOptions(
     /// <summary>Limits captures to one owner partition after global discovery. Null captures all owners.</summary>
     internal string? Shard { get; init; }
 
+    /// <summary>Record conditional owner selection for a base scan that runs before the head findings are available.</summary>
+    internal bool DeferBaseSelection { get; init; }
+
     /// <summary>Isolates cold Tailwind runtime downloads per distributed snapshot without overriding explicit caches.</summary>
     /// <param name="environment">Child environment for one SDK invocation.</param>
     /// <param name="scratch">Absolute scratch directory scoped to one revision and configuration.</param>
@@ -134,7 +137,7 @@ internal static partial class PathPolicyCompilation
         var snapshotSources = expandedProjectPaths.Count > 0 || expandedScriptPaths.Count > 0
             ? EnumerateCSharpSources(snapshotRoot).ToHashSet(PathComparer)
             : new HashSet<string>(PathComparer);
-        var scriptSelections = new List<string>();
+        var scriptSelections = new Dictionary<string, string[]>(PathComparer);
         options.ReportProgress?.Invoke($"evaluating {scriptCandidates.Length} file-based entries");
         foreach (var scriptPath in scriptCandidates)
         {
@@ -145,7 +148,7 @@ internal static partial class PathPolicyCompilation
             if (evaluation.ProjectReferences.Any(expandedProjectPaths.Contains))
                 expandedScriptPaths.Add(scriptPath);
             if (expandedScriptPaths.Contains(scriptPath) || evaluation.CompilePaths.Any(requestedByFullPath.ContainsKey))
-                scriptSelections.Add(scriptPath);
+                scriptSelections.Add(scriptPath, evaluation.CompilePaths);
         }
 
         var fixtures = ExplicitFixtureMappings(snapshotRoot);
@@ -156,11 +159,11 @@ internal static partial class PathPolicyCompilation
             .Select(context => new ProjectCaptureKey(project.ProjectPath, context.TargetFramework)));
         // Selection and consumer expansion need the complete graph, including linked sources in other partitions.
         projectSelections = projectSelections.Where(item => workspace.Includes(item.Key.ProjectPath)).ToArray();
-        scriptSelections.RemoveAll(path => !workspace.Includes(path));
+        var selectedScripts = scriptSelections.Keys.Where(workspace.Includes).OrderBy(path => path, PathComparer).ToArray();
         var selectedKeys = projectSelections.Select(item => item.Key).ToArray();
         var fallbackKeys = FallbackCaptureKeys(graph, fixtures, requestedByFullPath, unclaimed).Concat(stagedOwners)
             .Where(key => workspace.Includes(key.ProjectPath));
-        options.ReportProgress?.Invoke($"capturing {selectedKeys.Length} selected project contexts and {scriptSelections.Count} file-based entries");
+        options.ReportProgress?.Invoke($"capturing {selectedKeys.Length} selected project contexts and {selectedScripts.Length} file-based entries");
         await CaptureProjectsAsync(workspace, selectedKeys, fallbackKeys, graph, cancellationToken).ConfigureAwait(false);
 
         var result = new Dictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext>();
@@ -168,17 +171,32 @@ internal static partial class PathPolicyCompilation
         {
             var loaded = await workspace.GetOrLoadAsync(selection.Key, cancellationToken).ConfigureAwait(false);
             var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, selection.IsExpanded);
-            AddOwnedContexts(selected, loaded, result, selection.IsExpanded);
+            AddOwnedContexts(selected, loaded, result, selection.IsExpanded,
+                lateBinding: LateBinding(selection.CompilePaths, selection.Key.ProjectPath));
         }
 
-        foreach (var scriptPath in scriptSelections.OrderBy(path => path, PathComparer))
+        foreach (var scriptPath in selectedScripts)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var isExpanded = expandedScriptPaths.Contains(scriptPath);
             var loaded = await LoadScriptContextAsync(workspace, scriptPath, cancellationToken)
                 .ConfigureAwait(false);
             var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
-            AddOwnedContexts(selected, loaded, result, isExpanded);
+            AddOwnedContexts(selected, loaded, result, isExpanded, lateBinding: LateBinding(scriptSelections[scriptPath], null));
+        }
+
+        // A target can add a compiler input after evaluation. A full base capture sees it even when
+        // the eventual requested paths would not select this owner. Keep only the evaluated triggers
+        // for such inputs. Staged, explicit and ordinary evaluated sources select themselves.
+        Func<string, PathPolicyLateBinding?>? LateBinding(string[] compilePaths, string? project)
+        {
+            if (!options.DeferBaseSelection)
+                return null;
+            var evaluated = compilePaths.ToHashSet(PathComparer);
+            var triggers = evaluated.Where(requestedByFullPath.ContainsKey)
+                .Select(path => requestedByFullPath[path]).Order(StringComparer.Ordinal).ToArray();
+            return path => evaluated.Contains(path) ? null : new(triggers, project is not null &&
+                NearestProjects(graph.Projects.Values, path).Any(owner => PathComparer.Equals(owner.ProjectPath, project)));
         }
 
         options.ReportProgress?.Invoke("checking fixture and fallback source ownership");
@@ -440,15 +458,18 @@ internal static partial class PathPolicyCompilation
 
     private static void AddOwnedContexts(IEnumerable<(string FullPath, string RelativePath)> selectedSources, LoadedProjectContext loaded,
         IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, bool expandedOwner = false,
-        bool fallback = false)
+        bool fallback = false, Func<string, PathPolicyLateBinding?>? lateBinding = null)
     {
         foreach (var (fullPath, relativePath) in selectedSources.OrderBy(source => source.FullPath, PathComparer))
         {
             if (!loaded.SyntaxTrees.TryGetValue(fullPath, out var tree))
                 throw new InvalidOperationException($"The SDK compiler inputs for '{loaded.Owner}' omitted selected source '{fullPath}'.");
+            // A conditional primary already represents this same compiler context if it becomes a fallback.
+            if (fallback && result.ContainsKey((relativePath, loaded.Owner)))
+                continue;
             result[(relativePath, loaded.Owner)] = new(relativePath, loaded.Owner, loaded.IsTest,
                 loaded.Compilation.GetSemanticModel(tree), expandedOwner)
-            { Fallback = fallback };
+            { Fallback = fallback, LateBinding = lateBinding?.Invoke(fullPath) };
         }
     }
 
@@ -478,7 +499,7 @@ internal static partial class PathPolicyCompilation
         IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result,
         CancellationToken cancellationToken)
     {
-        var coveredPaths = result.Keys.Select(key => key.Path).ToHashSet(StringComparer.Ordinal);
+        var coveredPaths = result.Values.Where(source => source.LateBinding is null).Select(source => source.Path).ToHashSet(StringComparer.Ordinal);
         var fallbackProjects = new Dictionary<string, (ProjectInventory Inventory, HashSet<string> Paths)>(PathComparer);
         foreach (var (relativePath, fullPath) in lateSources)
         {
@@ -669,7 +690,7 @@ internal static partial class PathPolicyCompilation
                 if (!isExpanded && !context.CompilePaths.Any(requestedByFullPath.ContainsKey))
                     continue;
 
-                selections.Add(new(new ProjectCaptureKey(inventory.ProjectPath, context.TargetFramework), isExpanded));
+                selections.Add(new(new ProjectCaptureKey(inventory.ProjectPath, context.TargetFramework), isExpanded, context.CompilePaths));
             }
         }
 
@@ -927,7 +948,7 @@ internal static partial class PathPolicyCompilation
     private sealed record NormalizedPath(string RelativePath, string FullPath);
 
     /// <summary>Controls whether source selection includes every authored compiler input for this owner.</summary>
-    private sealed record ProjectSelection(ProjectCaptureKey Key, bool IsExpanded);
+    private sealed record ProjectSelection(ProjectCaptureKey Key, bool IsExpanded, string[] CompilePaths);
 }
 
 /// <summary>Supplies project-specific SDK arguments for one snapshot and build configuration.</summary>
@@ -1008,6 +1029,19 @@ internal readonly record struct PathPolicySourceContext(string Path, PathPolicyO
 {
     /// <summary>Nearest-project binding, used only if no partition found a primary owner in this configuration.</summary>
     internal bool Fallback { get; init; }
+
+    /// <summary>Selection rule for a target-added source in an independently captured base.</summary>
+    internal PathPolicyLateBinding? LateBinding { get; init; }
+}
+
+/// <summary>Replays the original selection for an input added by a target after MSBuild evaluation.</summary>
+/// <param name="Triggers">Evaluated sources that would select this owner and framework for capture.</param>
+/// <param name="Nearest">Whether this project can also serve as a nearest-project fallback for the input.</param>
+internal sealed record PathPolicyLateBinding(string[] Triggers, bool Nearest)
+{
+    /// <summary>Returns false for a primary owner, true for a fallback, or null when the owner would not participate.</summary>
+    internal bool? ResolveFallback(IReadOnlySet<string> requested) =>
+        Triggers.Any(requested.Contains) ? false : Nearest ? true : null;
 }
 
 /// <summary>Identifies one compiler context independently of its diagnostic display.</summary>

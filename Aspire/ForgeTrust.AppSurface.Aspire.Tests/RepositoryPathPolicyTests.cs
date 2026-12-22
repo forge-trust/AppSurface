@@ -402,13 +402,24 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         const string webPath = "Web/NewWebPaths.cs";
         const string verifier = "tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyExample.cs";
         var coreProject = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + verifier]);
+        // Only a clean source selects the web project at evaluation. A late input outside the
+        // project must not acquire a base match just because distributed capture saw that source.
+        var webProject = PathPolicyRepository.ClassLibraryProject().Replace("</Project>", """
+            <ItemGroup><Compile Remove="Nearest.cs" /></ItemGroup>
+            <Target Name="LateInputs" BeforeTargets="CoreCompile">
+              <ItemGroup><Compile Include="Nearest.cs;../Shared/External.cs" /></ItemGroup>
+            </Target>
+            </Project>
+            """, StringComparison.Ordinal);
         await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["src/ForgeTrust.CoreFixture.csproj"] = coreProject,
                 [verifier] = "// Prior verifier",
                 ["src/ExistingPaths.cs"] = PathPolicyRepository.LegacyProductionSource,
-                ["Web/ForgeTrust.WebFixture.csproj"] = PathPolicyRepository.ClassLibraryProject(),
+                ["Web/ForgeTrust.WebFixture.csproj"] = webProject,
+                ["Shared/External.cs"] = PathPolicyRepository.LegacyProductionSource,
+                ["Web/Nearest.cs"] = PathPolicyRepository.LegacyProductionSource.Replace("ExistingPaths", "Nearest", StringComparison.Ordinal),
                 ["Web/ExistingWebPaths.cs"] = "namespace Fixture.Web; public static class ExistingWebPaths { public static string Existing(string root) => root; }\n",
             });
         await repository.CreateBranchAsync("distributed-path-policy", new Dictionary<string, string>(StringComparer.Ordinal)
@@ -430,7 +441,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var plan = await repository.RunPathPolicyPhaseAsync("main", "plan", null, reports);
         AssertExitCode(plan, 0);
         Assert.Equal("distributed", await File.ReadAllTextAsync(TestPathUtils.PathUnder(reports, "route")));
-        foreach (var phase in new[] { "head", "base" })
+        foreach (var phase in new[] { "base", "head" })
         {
             foreach (var shard in PathPolicyShard.Names)
             {
@@ -444,6 +455,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var distributed = await repository.RunPathPolicyPhaseAsync("main", "verify", null, reports);
         AssertExitCode(distributed, 1);
         Assert.Contains(webPath + ":", distributed.StandardError, StringComparison.Ordinal);
+        Assert.Contains("Shared/External.cs:", distributed.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("Web/Nearest.cs:", distributed.StandardError, StringComparison.Ordinal);
         Assert.Contains("|Debug", distributed.StandardError, StringComparison.Ordinal);
         Assert.Contains("|Release", distributed.StandardError, StringComparison.Ordinal);
         Assert.DoesNotContain("src/ExistingPaths.cs", distributed.StandardError, StringComparison.Ordinal);

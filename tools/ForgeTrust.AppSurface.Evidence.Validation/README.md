@@ -135,14 +135,16 @@ The routing job builds the validator with locked dependencies. Workers verify it
 
 Each distributed configuration gets a separate Tailwind runtime download directory under its scratch root unless the caller sets [`TailwindDownloadCacheRoot`](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Web.Tailwind/README.md). This prevents simultaneous cold downloads from racing checksum verification, including on older base commits.
 
-Use the following options only to reproduce a distributed run. Keep the same checkout, comparison arguments, SDK and validator for every invocation. Start with a fresh `--reports` directory. Run each capture once per [worker name](./PathPolicyShard.cs), including the exact case of any `-Debug` or `-Release` suffix. Finish all head captures before starting any base captures.
+Use the following options only to reproduce a distributed run. Keep the same checkout, comparison arguments, SDK and validator for every invocation. Start with a fresh `--reports` directory. Run each capture once per [worker name](./PathPolicyShard.cs), including the exact case of any `-Debug` or `-Release` suffix. Head and base captures can run concurrently. Finish every capture before verification.
 
 | Options added to `path-policy` | Required inputs and result |
 | --- | --- |
 | `--phase plan --reports DIR` | Write `ordinary` or `distributed` to `route`. This optional step only selects a schedule. |
 | `--phase head --shard NAME --reports DIR` | Write `head-NAME.json` after all assigned configurations succeed. |
-| `--phase base --shard NAME --reports DIR` | Read all head reports, derive the base paths from the combined findings and write `base-NAME.json`. |
+| `--phase base --shard NAME --reports DIR` | Capture possible merge-base counterparts independently of the head findings and write `base-NAME.json`. |
 | `--phase verify --reports DIR` | Read both complete report sets, validate required ownership and exceptions, and compare occurrences across revisions. |
+
+Independent base capture trades extra compiler work for elapsed time. It uses the same Git mapping for copies and renames as the ordinary comparison. At verification, only paths selected by the combined head findings can supply base matches. A target can add a source after evaluation. Its [recorded selection rule](./PathPolicyCompilation.cs) requires an evaluated input of that owner to be selected, or an eligible nearest-project fallback. This prevents an unrelated clean source from granting a match. A broken project in the broader base capture can fail a distributed check even if the narrower local base scan never needs it.
 
 A worker exit of 0 confirms only that its report was produced. Only verification gives a distributed policy verdict. The [report reader](./PathPolicyReports.cs) requires both configurations, matching revisions, scope, worker assignment and intact contents. Clean sources count toward ownership. A nearest-project fallback applies only when no worker found a primary owner in that configuration. Missing or mismatched reports fail the check. The workflow uses artifacts from the same run attempt. Rerun the whole workflow if reports are unavailable. Never substitute artifacts from another run or an untrusted directory.
 

@@ -18,6 +18,20 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int LockViolation = unchecked((int)0x80070021);
 
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, null)]
+    public void LateBaseInput_RequiresAnEvaluatedTriggerOrAnEligibleNearestProject(bool selected, bool nearest, bool? fallback)
+    {
+        var binding = new PathPolicyLateBinding(["Other.cs", "Trigger.cs"], nearest);
+        var requested = new HashSet<string>(StringComparer.Ordinal) { "Late.cs" };
+        if (selected)
+            requested.Add("Trigger.cs");
+        Assert.Equal(fallback, binding.ResolveFallback(requested));
+    }
+
     [Fact]
     public void DistributedSdkDownloads_IsolateConcurrentTailwindChecksAndRespectExplicitCaches()
     {

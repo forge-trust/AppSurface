@@ -146,8 +146,8 @@ jobs:
 
   path-policy-base:
     name: Path policy base (${{ matrix.shard }})
-    needs: [path-policy-route, path-policy-head]
-    if: ${{ needs.path-policy-route.outputs.route == 'distributed' && needs.path-policy-head.result == 'success' }}
+    needs: [path-policy-route]
+    if: ${{ needs.path-policy-route.outputs.route == 'distributed' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -164,12 +164,6 @@ jobs:
       - *path-policy-aspire-bundle
       - *path-policy-download
       - *path-policy-verify
-      - name: Download all same-attempt head path-policy reports
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: path-policy-head-${{ github.run_id }}-${{ github.run_attempt }}-*
-          path: ${{ runner.temp }}/path-reports
-          merge-multiple: true
       - name: Check base path-policy shard
         shell: bash
         run: |

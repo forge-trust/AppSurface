@@ -7,7 +7,8 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal static partial class PathPolicyVerifier
 {
     // Keep empty findings: even a clean file proves ownership and suppresses nearest-project fallback.
-    private sealed record SourceScan(string Path, PathPolicyOwner Owner, bool Expanded, bool Fallback, List<Occurrence> Findings);
+    private sealed record SourceScan(string Path, PathPolicyOwner Owner, bool Expanded, bool Fallback,
+        PathPolicyLateBinding? LateBinding, List<Occurrence> Findings);
     private sealed record ConfigurationScan(string Configuration, List<SourceScan> Sources);
     private sealed record ScanReport(string Input, string Phase, string Shard, ConfigurationScan[] Scans, string Checksum);
 
@@ -25,7 +26,7 @@ internal static partial class PathPolicyVerifier
     private static string ReportInput(RepositoryChangeSet range, PathPolicyScanSnapshot snapshot) =>
         Digest(new
         {
-            Version = 1,
+            Version = 2,
             range.HeadCommit,
             range.BaseCommit,
             range.SourceDigest,
@@ -78,6 +79,7 @@ internal static partial class PathPolicyVerifier
                 foreach (var source in scan.Sources)
                 {
                     if (source is null || source.Owner.Configuration != scan.Configuration
+                        || source.LateBinding is not null && (snapshot.Label != "base" || source.Fallback || source.LateBinding.Triggers.Length == 0)
                         || PathPolicyShard.ForOwner(source.Owner.EntryPath) != PathPolicyShard.Group(name) || !covered.Add((source.Path, source.Owner))
                         || source.Findings.Any(finding => finding is null || finding.Path != source.Path || finding.Owner != source.Owner))
                         throw new InvalidDataException($"Invalid or duplicate compiler context in '{file.Name}'.");

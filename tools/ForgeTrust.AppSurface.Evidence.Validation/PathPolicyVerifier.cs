@@ -137,6 +137,13 @@ internal static partial class PathPolicyVerifier
                 return 0;
             }
 
+            var matcher = new OccurrenceMatcher(repository, scratch, range, baseTree, headTree);
+            if (request.Distribution?.Phase == "base")
+            {
+                await ScanBaseAsync([]);
+                return await CompleteCaptureAsync();
+            }
+
             var (head, expandedHeadPaths) = await ScanAsync(
                 snapshot: new PathPolicyScanSnapshot(
                     Repository: repository,
@@ -157,40 +164,50 @@ internal static partial class PathPolicyVerifier
 
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
-            // Resolve each file once so the base scan and occurrence matching agree about copies and renames.
-            var matcher = new OccurrenceMatcher(repository, scratch, range, baseTree, headTree);
             var files = head.Where(item => pathsToCompare.Contains(item.Path))
                 .GroupBy(item => item.Path, StringComparer.Ordinal)
                 .Select(file => (Findings: file, Comparison: matcher.FindBase(file.Key))).ToArray();
             var beforePaths = files.Select(file => file.Comparison?.BasePath).OfType<string>()
                 .Distinct(StringComparer.Ordinal).ToArray();
 
-            var before = new List<Occurrence>();
-            if (request.Distribution is not null || beforePaths.Length > 0 && range.BaseCommit != range.HeadCommit)
+            var before = await ScanBaseAsync(beforePaths);
+
+            async Task<List<Occurrence>> ScanBaseAsync(string[] requested)
             {
+                // A distributed worker does not yet know which head paths have findings. Capture
+                // every possible counterpart, respecting additions, copies, deletions and renames.
+                // Only the exact original request can supply matches in the final comparison.
+                var paths = request.Distribution is null ? requested : headFiles.Keys.Where(IsSource)
+                    .Select(path => matcher.FindBase(path)?.BasePath).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+                if (range.BaseCommit == range.HeadCommit)
+                    paths = [];
+                if (request.Distribution is null && paths.Length == 0)
+                    return [];
+
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
-                ReportProgress($"materializing base snapshots for {beforePaths.Length} paths");
-                if (request.Distribution?.Phase != "verify" && beforePaths.Length > 0 && range.BaseCommit != range.HeadCommit)
+                if (request.Distribution?.Phase != "verify" && paths.Length > 0)
+                {
+                    ReportProgress($"materializing base snapshots for {paths.Length} paths");
                     await MaterializeSnapshotsAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
-                (before, _) = await ScanAsync(
+                }
+                var (findings, _) = await ScanAsync(
                     snapshot: new PathPolicyScanSnapshot(
                         Repository: repository,
                         Commit: baseTree.Commit,
                         CompatibilityRunnerRoot: compatibilityRunnerRoot,
                         Root: baseRoot,
-                        Paths: range.BaseCommit == range.HeadCommit ? [] : beforePaths,
+                        Paths: paths,
                         RequiredPaths: [],
                         ExpandOwners: [],
                         Scratch: baseArtifacts,
                         Label: "base"),
                     range: range, distribution: request.Distribution, dotnet: dotnet,
                     reportProgress: ReportProgress,
-                    cancellationToken: cancellationToken);
+                    cancellationToken: cancellationToken,
+                    requestedBase: request.Distribution?.Phase == "verify" ? requested.ToHashSet(StringComparer.Ordinal) : null);
+                return findings;
             }
-
-            if (request.Distribution?.Phase == "base")
-                return await CompleteCaptureAsync();
 
             async Task<int> CompleteCaptureAsync()
             {
@@ -520,7 +537,7 @@ internal static partial class PathPolicyVerifier
 
     private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(
         PathPolicyScanSnapshot snapshot, RepositoryChangeSet range, PathPolicyShard? distribution, string dotnet,
-        Action<string> reportProgress, CancellationToken cancellationToken)
+        Action<string> reportProgress, CancellationToken cancellationToken, IReadOnlySet<string>? requestedBase = null)
     {
         var docsTargets = PathUtils.PathUnder(snapshot.CompatibilityRunnerRoot, "tests", "fixtures", "DocsPathPolicyReferences.targets");
         var docsOverlayPath = File.Exists(docsTargets) ? docsTargets : null;
@@ -543,9 +560,15 @@ internal static partial class PathPolicyVerifier
 
         // Nearest-project lookup is a fallback only within one configuration. Another partition
         // can own the same linked source, even when it contains no filesystem calls.
-        var primary = scans.SelectMany(scan => scan.Sources.Where(source => !source.Fallback))
+        var selected = scans.SelectMany(scan => scan.Sources).ToArray();
+        if (requestedBase is not null)
+        {
+            reportProgress($"selecting base compiler contexts for {requestedBase.Count} paths");
+            selected = SelectBaseSources(selected, requestedBase).ToArray();
+        }
+        var primary = selected.Where(source => !source.Fallback)
             .Select(source => (source.Path, source.Owner.Configuration)).ToHashSet();
-        var sources = scans.SelectMany(scan => scan.Sources)
+        var sources = selected
             .Where(source => !source.Fallback || !primary.Contains((source.Path, source.Owner.Configuration))).ToArray();
         var coveredPaths = sources.Select(source => source.Path);
         var missing = snapshot.RequiredPaths.Except(coveredPaths, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
@@ -578,7 +601,10 @@ internal static partial class PathPolicyVerifier
                     Configuration: configuration,
                     ProjectSettings: projectSettings,
                     ReportProgress: ReportConfiguration)
-                { Shard = distribution?.Shard is { } worker ? PathPolicyShard.Group(worker) : null });
+                {
+                    Shard = distribution?.Shard is { } worker ? PathPolicyShard.Group(worker) : null,
+                    DeferBaseSelection = distribution?.Phase == "base",
+                });
             ReportConfiguration($"scanning {contexts.Count} compiler contexts");
             foreach (var context in contexts)
             {
@@ -594,10 +620,24 @@ internal static partial class PathPolicyVerifier
                     var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
                     result.Add(Occurrence.Create(context, finding, helper, scanToken));
                 }
-                sources.Add(new(context.Path, context.Owner, expanded, context.Fallback, result));
+                sources.Add(new(context.Path, context.Owner, expanded, context.Fallback, context.LateBinding, result));
             }
             ReportConfiguration("scan complete");
             return new(configuration, sources);
+        }
+    }
+
+    /// <summary>Projects an independent base capture onto the paths the ordinary comparison would request.</summary>
+    private static IEnumerable<SourceScan> SelectBaseSources(IEnumerable<SourceScan> candidates, IReadOnlySet<string> requested)
+    {
+        foreach (var source in candidates)
+        {
+            if (!requested.Contains(source.Path))
+                continue;
+            if (source.LateBinding is null)
+                yield return source;
+            else if (source.LateBinding.ResolveFallback(requested) is { } fallback)
+                yield return source with { Fallback = fallback };
         }
     }
 

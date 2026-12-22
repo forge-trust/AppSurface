@@ -1332,8 +1332,8 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ needs.path-policy-route.outputs.route == 'distributed' }}", headJob["if"].AsScalar());
         Assert.Equal(expectedShards, headJob["strategy"].AsMapping()["matrix"].AsMapping()["shard"].AsSequence().Select(node => node.AsScalar()));
         var baseJob = jobs["path-policy-base"].AsMapping();
-        Assert.Equal(["path-policy-route", "path-policy-head"], baseJob["needs"].AsSequence().Select(node => node.AsScalar()));
-        Assert.Equal("${{ needs.path-policy-route.outputs.route == 'distributed' && needs.path-policy-head.result == 'success' }}", baseJob["if"].AsScalar());
+        Assert.Equal(["path-policy-route"], baseJob["needs"].AsSequence().Select(node => node.AsScalar()));
+        Assert.Equal("${{ needs.path-policy-route.outputs.route == 'distributed' }}", baseJob["if"].AsScalar());
         Assert.DoesNotContain("always()", baseJob["if"].AsScalar(), StringComparison.Ordinal);
         Assert.Equal(expectedShards, baseJob["strategy"].AsMapping()["matrix"].AsMapping()["shard"].AsSequence().Select(node => node.AsScalar()));
 
@@ -1419,10 +1419,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
             Assert.Same(FindStep(headSteps, sharedStepName), FindStep(steps, sharedStepName));
         }
 
-        var baseDownload = FindStep(baseSteps, "Download all same-attempt head path-policy reports");
-        Assert.Equal("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", baseDownload["uses"].AsScalar());
-        Assert.Equal("path-policy-head-${{ github.run_id }}-${{ github.run_attempt }}-*", baseDownload["with"].AsMapping()["pattern"].AsScalar());
-        Assert.Equal("true", baseDownload["with"].AsMapping()["merge-multiple"].AsScalar());
+        Assert.DoesNotContain(baseSteps, step => step.AsMapping()["name"].AsScalar().Contains("head path-policy reports", StringComparison.Ordinal));
         var finalDownload = FindStep(steps, "Download all same-attempt path-policy reports");
         Assert.Equal("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", finalDownload["uses"].AsScalar());
         Assert.Equal("path-policy-*-${{ github.run_id }}-${{ github.run_attempt }}-*", finalDownload["with"].AsMapping()["pattern"].AsScalar());
