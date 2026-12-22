@@ -480,13 +480,13 @@
       "sha256": "19ef4543efe6e0d1008bdc2c09167897d6c481bfc52979b1f0d4f89af05a3e14"
     },
     {
-      "bytes": 13955,
+      "bytes": 14093,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/parsers/check_slot_identity.py",
-      "ported_sha256": "206d2a246d3e9c65cce3a1c42cb938525bf184c438674a23187ee16c0c18ed3c",
-      "sha256": "206d2a246d3e9c65cce3a1c42cb938525bf184c438674a23187ee16c0c18ed3c"
+      "ported_sha256": "26957d54eef0246395f3f756927a24c164025345ee575db8564b155be55a02d2",
+      "sha256": "26957d54eef0246395f3f756927a24c164025345ee575db8564b155be55a02d2"
     }
   ],
   "historical_harness": "0c34f22388d4d35db94765d211213054a42f91e0",

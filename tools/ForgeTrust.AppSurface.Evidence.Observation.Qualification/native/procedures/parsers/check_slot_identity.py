@@ -1,5 +1,6 @@
 """Check detached N05/N06 descriptor, worker and kernel data; never confer authority."""
 
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -146,9 +147,10 @@ def _request(value, generation, policy_sha256):
     _require(value["policy_sha256"] == policy_sha256)
     _require(re.fullmatch(r"[0-9a-f]{40}", value["base_revision"]) is not None
              and re.fullmatch(r"[0-9a-f]{40}", value["subject_revision"]) is not None
-             and re.fullmatch(r"[A-Za-z0-9/._:@-]{1,256}", value["workflow_identity"]) is not None
-             and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
-                              value["job_deadline_utc"]) is not None)
+             and re.fullmatch(r"[A-Za-z0-9/._:@-]{1,256}", value["workflow_identity"]) is not None)
+    # EvidenceWorkerDescriptorData serializes DateTimeOffset with +00:00, even when the request uses Z.
+    deadline = value["job_deadline_utc"]
+    _require(deadline.endswith("+00:00") and datetime.fromisoformat(deadline).isoformat(timespec="seconds") == deadline)
     run_root = "/run/appsurface-evidence-" + generation
     stage_root = FIXTURE_STAGE + generation
     _require(value["tool_root"] == stage_root + "/tool"

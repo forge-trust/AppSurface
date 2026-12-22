@@ -32,7 +32,7 @@ def slot_identity(stderr=b"slot allocation failed\n"):
         "worker_pid": 123, "broker_pid": 124, "worker_uid": worker_uid, "worker_gid": worker_gid,
         "subject_uid": subject_uid, "subject_gid": subject_gid,
         "unit": "appsurface-evidence-worker-" + GENERATION + ".service", "cgroup": GROUP,
-        "job_deadline_utc": "2026-06-28T12:00:00Z", "tool_root": STAGE + "/tool",
+        "job_deadline_utc": "2026-06-28T12:00:00+00:00", "tool_root": STAGE + "/tool",
         "subject_root": STAGE + "/subject", "output_parent": "/run/appsurface-evidence-" + GENERATION + "/output",
         "output_slot": "evidence", "dotnet_path": STAGE + "/runtime/dotnet",
         "test_output_root": "/run/appsurface-evidence-" + GENERATION + "/raw-results",

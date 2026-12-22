@@ -56,16 +56,16 @@ a sentinel file in an existing slot for N05. For N06 it creates a symlink to
 the sibling `raw-results` directory and places the sentinel there. The worker
 receives the same empty Observation request in both cases.
 
-The [collision reader](records-collision.py) verifies the original supervisor
+The [collision reader](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/records-collision.py) verifies the original supervisor
 stderr, including setup and post-join metadata, the exact joined worker bytes,
 and the terminal failure. It requires a failed `CreateSlot` with Linux errno 17,
 worker diagnostic `ASEVD409` and supervisor diagnostic `ASEVD410`. A different
 failure, changed inode, changed sentinel, missing join or published manifest
-fails the job. The [identity checks](../parsers/check_slot_identity.py) compare
+fails the job. The [identity checks](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/parsers/check_slot_identity.py) compare
 the live worker sample with the original monitor, the digest of the descriptor
 from READY, and the complete output hashes.
 
-[After the owner exits](verify-collision.sh), the fixture checks both directions
+[After the owner exits](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/verify-collision.sh), the fixture checks both directions
 of the generated user and group lookups and retains the sealed descriptor and
 numeric IDs. These collisions must leave the accounts quarantined on the
 disposable runner. Never reuse that workspace or interpret the qualification

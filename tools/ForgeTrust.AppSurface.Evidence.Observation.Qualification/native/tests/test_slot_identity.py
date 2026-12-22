@@ -34,6 +34,15 @@ class SlotIdentityControls(unittest.TestCase):
                 inputs = slot_identity(diagnostic)
                 self.assertEqual(json.loads(inputs["descriptor_raw"]), require_slot_identity(**inputs))
 
+    def test_deadline_must_match_the_serialized_utc_descriptor_even_with_a_rebound_digest(self):
+        inputs = slot_identity()
+        descriptor = json.loads(inputs["descriptor_raw"])
+        self.assertEqual("2026-06-28T12:00:00+00:00", require_slot_identity(**inputs)["job_deadline_utc"])
+        for deadline in ("2026-06-28T12:00:00Z", "2026-06-28T12:00:00", "2026-06-28T12:00:00+01:00",
+                         "2026-06-28T12:00:00.1+00:00", "2026-02-30T12:00:00+00:00"):
+            with self.subTest(deadline=deadline):
+                self.assert_rejected(rebind(inputs, dict(descriptor, job_deadline_utc=deadline)))
+
     def test_rejects_descriptor_policy_parent_and_closed_shape_substitution(self):
         inputs = slot_identity()
         self.assert_rejected({**inputs, "policy_sha256": "e" * 64})
