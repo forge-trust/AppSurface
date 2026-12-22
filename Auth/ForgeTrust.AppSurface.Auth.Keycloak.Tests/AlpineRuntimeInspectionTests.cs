@@ -89,7 +89,7 @@ public sealed partial class AlpineResolutionTests
         controls["busybox"] = controls["busybox"] with { Triggers = "/bin /usr/*" };
         Assert.Equal("Unsupported BusyBox trigger patterns.", Assert.Throws<InvalidDataException>(() => Check(trigger)).Message);
 
-        string Check(bool include) => AlpineInstallMetadata.VerifyLog([], Encoding.UTF8.GetBytes(log.ToString()
+        string Check(bool include) => AlpineInstallMetadata.VerifyLog([], Encoding.UTF8.GetBytes(log
             + (include ? "Executing busybox-1.37.0-r35.trigger\n" : "") + "OK: 1.0 MiB in 7 packages\n"),
             prior, installed, controls, removed is null ? [] : [removed], 1 << 20);
     }

@@ -186,13 +186,8 @@ internal static class AlpineInstallMetadata
             "Unsupported BusyBox trigger patterns.");
         if (upgraded)
             return true;
-        foreach (var path in changed)
-        {
-            var directory = "/" + OciReader.Parent(path);
-            // FNM_PATHNAME lets the final '*' match exactly one directory component.
-            if (patterns.Contains(directory) || patterns.Contains(OciReader.Parent(directory) + "/*"))
-                return true;
-        }
-        return false;
+        // FNM_PATHNAME lets the final '*' match exactly one directory component.
+        return changed.Select(static path => "/" + OciReader.Parent(path))
+            .Any(directory => patterns.Contains(directory) || patterns.Contains(OciReader.Parent(directory) + "/*"));
     }
 }
