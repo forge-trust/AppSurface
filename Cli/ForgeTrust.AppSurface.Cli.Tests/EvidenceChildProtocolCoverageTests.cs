@@ -17,9 +17,41 @@ public sealed class EvidenceChildProtocolTransportCollection
 [Collection(EvidenceChildProtocolTransportCollection.Name)]
 public sealed class EvidenceChildProtocolCoverageTests
 {
-    // Ceiling for an event a test expects. The collection serializes only within this test process; test hosts run
-    // other processes beside it, so a loaded machine can delay a callback by seconds. It never slows a passing test.
-    private static readonly TimeSpan SignalLimit = TimeSpan.FromSeconds(30);
+    [Fact]
+    public async Task CancellingSettlementWaitDoesNotCancelAnEnrolledChild()
+    {
+        await using var session = EvidenceChildLifetimeSession.Start("wait-cancel-" + Guid.NewGuid().ToString("N"));
+        // Give each five-second pipe handshake its own hang guard so enrollment cannot consume cleanup time.
+        var handshakeTimeout = TimeSpan.FromSeconds(10);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var child = EvidenceOwnedChild.RunAsync(_ =>
+        {
+            started.SetResult();
+            return release.Task;
+        }, session.Environment, CancellationToken.None);
+        try
+        {
+            Assert.Same(started.Task, await Task.WhenAny(started.Task, child).WaitAsync(handshakeTimeout));
+            session.CloseEnrollment();
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                session.WaitForSettlementAsync(TimeSpan.FromSeconds(2), cancellation.Token));
+
+            Assert.False(child.IsCompleted);
+            Assert.False(session.IsSettled);
+        }
+        finally
+        {
+            release.SetResult();
+            await child.WaitAsync(handshakeTimeout);
+        }
+
+        Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(2), CancellationToken.None));
+        Assert.True(session.IsSettled);
+    }
 
     [Fact]
     public void ChildWireMessagesKeepTheirLiteralRepresentationsAndParsingRules()
@@ -661,9 +693,9 @@ public sealed class EvidenceChildProtocolCoverageTests
                 throw new SocketException((int)SocketError.OperationAborted);
             });
 
-        await waitStarted.Task.WaitAsync(SignalLimit);
-        Assert.True(await session.WaitForSettlementAsync(SignalLimit, CancellationToken.None));
-        await session.DisposeAsync().AsTask().WaitAsync(SignalLimit);
+        await waitStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(await session.WaitForSettlementAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.True(session.IsSettled);
         Assert.False(session.IsUnknown);

@@ -1,6 +1,4 @@
 ForgeTrust.AppSurface.Config.Tests.csproj
-ForgeTrust.AppSurface.Aspire.Tests.csproj
-ForgeTrust.AppSurface.Cli.Tests.csproj
 AuthAspNetCoreDevAuthExample.Tests.csproj
 AuthWebRazorWireProofExample.Tests.csproj
 ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests.csproj

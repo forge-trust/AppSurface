@@ -81,6 +81,52 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task CollectLocalAsync_HashesContentBelowWhitespaceOnlyDirectories()
+    {
+        Initialize();
+        Write("tracked.txt", "baseline");
+        var head = CommitAll("base");
+        // Win32 trims trailing ASCII spaces, so use an em space on that platform.
+        var path = OperatingSystem.IsWindows() ? "assets/\u2003/file.txt" : "assets/ /  /file.txt";
+        Write(path, "before");
+
+        var before = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.Equal(path, Assert.Single(before.Paths).Path);
+        Write(path, "after");
+        var after = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.NotEqual(before.SourceDigest, after.SourceDigest);
+    }
+
+    [Fact]
+    public async Task LocalSourceRechecks_BindOneUntrackedInventoryAndResolveMovingComparisonRefs()
+    {
+        Initialize();
+        Write("tracked.txt", "baseline");
+        var head = CommitAll("base");
+        Git("branch", "comparison");
+        Write("new.txt", "untracked");
+        var pinned = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var named = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None);
+        Assert.Equal(head, named.ComparisonCommit);
+        Assert.Equal(head, pinned.BaseCommit);
+        Assert.Equal(pinned.SourceDigest, named.SourceDigest);
+        Assert.Equal("new.txt", Assert.Single(pinned.Paths).Path);
+
+        Write("other.txt", "untracked");
+        var added = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.NotEqual(pinned.SourceDigest, added.SourceDigest);
+        Assert.Equal(["new.txt", "other.txt"], added.Paths.Select(path => path.Path));
+
+        Git("checkout", "-q", "comparison");
+        var ahead = CommitAll("next");
+        Git("checkout", "-q", "--detach", head);
+        var moved = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None);
+        Assert.Equal(ahead, moved.ComparisonCommit);
+        Assert.Equal(head, moved.BaseCommit);
+        Assert.Empty(moved.Paths);
+    }
+
+    [Fact]
     public async Task ListIgnoredPathsAsync_KeepsReportedDirectoriesThatMatchIgnoreRules()
     {
         Initialize();
@@ -450,6 +496,27 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task CollectLocalAsync_DistinguishesStagingTheSameEditAndReturnsToTheCleanDigest()
+    {
+        Initialize();
+        Write("file.txt", "baseline");
+        var head = CommitAll("base");
+        var clean = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+
+        Write("file.txt", "changed");
+        var unstaged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Git("add", "file.txt");
+        var staged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+
+        Assert.Equal(unstaged.Paths, staged.Paths);
+        Assert.NotEqual(unstaged.SourceDigest, staged.SourceDigest);
+        Git("restore", "--source=HEAD", "--staged", "--worktree", "--", "file.txt");
+        var restored = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.Empty(restored.Paths);
+        Assert.Equal(clean.SourceDigest, restored.SourceDigest);
+    }
+
+    [Fact]
     public async Task IndexOnlyContentChange_ChangesDigestWhenWorkingFileBytesRemainTheSame()
     {
         Initialize();
@@ -465,6 +532,31 @@ public sealed class RepositoryGitChangesTests : IDisposable
         var second = await _collector.CollectLocalAsync(_root, baseCommit, CancellationToken.None);
         Assert.Equal(first.Paths, second.Paths);
         Assert.NotEqual(first.SourceDigest, second.SourceDigest);
+    }
+
+    [Fact]
+    public async Task CollectLocalAsync_DoesNotReadTrackedChildrenThroughAReplacementDirectoryLink()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Initialize();
+        Write("nested/file.txt", "tracked");
+        var baseline = CommitAll("baseline");
+        var nested = TestPathUtils.PathUnder(_root, "nested");
+        var outside = Directory.CreateTempSubdirectory("repository-git-external-").FullName;
+        try
+        {
+            var target = TestPathUtils.PathUnder(outside, "file.txt");
+            await File.WriteAllTextAsync(target, "first");
+            Directory.Delete(nested, recursive: true);
+            Directory.CreateSymbolicLink(nested, outside);
+
+            var first = await _collector.CollectLocalAsync(_root, baseline, CancellationToken.None);
+            Assert.Contains(first.Paths, p => p.Path == "nested/file.txt" && p.Kind == "deleted");
+            await File.WriteAllTextAsync(target, "second");
+            var second = await _collector.CollectLocalAsync(_root, baseline, CancellationToken.None);
+            Assert.Equal(first.SourceDigest, second.SourceDigest);
+        }
+        finally { Directory.Delete(outside, recursive: true); }
     }
 
     [Fact]

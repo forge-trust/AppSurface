@@ -10,13 +10,6 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// <summary>Exercises both fence orders, stable snapshots and terminal cleanup using controlled barriers.</summary>
 public sealed class DurableDoctorConcurrencyTests
 {
-    /// <summary>The budget of tests that expire it with a fake clock.</summary>
-    /// <remarks>
-    /// The real PostgreSQL driver derives its timeouts from the same budget, so a short one fails on a busy machine
-    /// before the fake clock expires it. The service reserves a fifth of any budget up to ten seconds for cleanup.
-    /// </remarks>
-    private static readonly TimeSpan FakeClockTimeout = TimeSpan.FromSeconds(10);
-
     private static readonly TimeSpan TestLimit = TimeSpan.FromSeconds(20);
 
     [Theory]
@@ -61,16 +54,21 @@ public sealed class DurableDoctorConcurrencyTests
     {
         await using var fixture = await DurableDoctorFixture.CreateAsync();
         var clock = new DoctorManualClock();
+        // Npgsql also uses real socket and query timers. Give setup room to reach the selected stage,
+        // then expire the exact work budget on the owned clock, independent of host load.
+        var request = fixture.CreateRequest(timeout: TestLimit);
+        var budget = new DurableDoctorBudget(request.Timeout, clock);
         var stages = new List<DurableDoctorStage>();
         var service = new DurableDoctorService(clock, (stage, _) =>
         {
             stages.Add(stage);
-            if (stage == (DurableDoctorStage)stageValue) clock.Advance(FakeClockTimeout * 0.8);
+            if (stage == (DurableDoctorStage)stageValue) clock.Advance(budget.WorkTimeout);
             return ValueTask.CompletedTask;
         });
         var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(async () =>
             await service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, "doctor-fake-deadline"),
-                fixture.CreateRequest(timeout: FakeClockTimeout), CancellationToken.None));
+                request, CancellationToken.None));
+        Assert.Contains((DurableDoctorStage)stageValue, stages);
         Assert.Equal(DurableDoctorFailureKind.Unavailable, failure.Kind);
         Assert.Equal(["deadline"], failure.Categories);
         Assert.DoesNotContain(DurableDoctorStage.Commit, stages);
@@ -85,19 +83,20 @@ public sealed class DurableDoctorConcurrencyTests
     {
         await using var fixture = await DurableDoctorFixture.CreateAsync();
         var clock = new DoctorManualClock();
+        var request = fixture.CreateRequest(timeout: TestLimit);
         using var caller = new CancellationTokenSource();
         var service = new DurableDoctorService(clock, (stage, _) =>
         {
             if (stage == DurableDoctorStage.Unlock)
             {
-                clock.Advance(FakeClockTimeout);
+                clock.Advance(request.Timeout);
                 if (cancelCaller) caller.Cancel();
             }
             return ValueTask.CompletedTask;
         });
         var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(async () =>
             await service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, "doctor-fake-cleanup"),
-                fixture.CreateRequest(timeout: FakeClockTimeout), caller.Token));
+                request, caller.Token));
         Assert.Equal(cancelCaller ? DurableDoctorFailureKind.Canceled : DurableDoctorFailureKind.Unavailable, failure.Kind);
         Assert.Equal(cancelCaller ? new[] { "caller-canceled" } : new[] { "cleanup" }, failure.Categories);
         await AssertReleasedAsync(fixture, "doctor-fake-cleanup");
@@ -447,26 +446,26 @@ public sealed class DurableDoctorConcurrencyTests
     public async Task Caller_cancel_before_or_after_online_deadline_wins_at_cleanup(bool afterDeadline)
     {
         await using var fixture = await DurableDoctorFixture.CreateAsync();
+        var clock = new DoctorManualClock();
+        var request = fixture.CreateRequest(timeout: TestLimit);
+        var budget = new DurableDoctorBudget(request.Timeout, clock);
         using var caller = new CancellationTokenSource();
         var atRuntime = Signal();
         var never = Signal();
-
-        // The real one-second budget starts when the Runtime stage is entered, so a slow start cannot expire it early.
-        var clock = new StageGatedClock();
         var service = new DurableDoctorService(clock, async (stage, token) =>
         {
             if (stage == DurableDoctorStage.Runtime)
             {
-                if (afterDeadline) clock.Release();
                 atRuntime.TrySetResult();
                 await never.Task.WaitAsync(token);
             }
             if (afterDeadline && stage == DurableDoctorStage.Rollback) caller.Cancel();
         });
         var call = service.InspectAsync(MarkSession(fixture.RuntimeConnectionString, "doctor-caller-deadline"),
-            fixture.CreateRequest(timeout: TimeSpan.FromSeconds(1)), caller.Token).AsTask();
+            request, caller.Token).AsTask();
         await atRuntime.Task.WaitAsync(TestLimit);
-        if (!afterDeadline) caller.Cancel();
+        if (afterDeadline) clock.Advance(budget.WorkTimeout);
+        else caller.Cancel();
         var failure = await Assert.ThrowsAsync<DurableDoctorFailureException>(() => call);
         Assert.Equal(DurableDoctorFailureKind.Canceled, failure.Kind);
         Assert.Equal(["caller-canceled"], failure.Categories);

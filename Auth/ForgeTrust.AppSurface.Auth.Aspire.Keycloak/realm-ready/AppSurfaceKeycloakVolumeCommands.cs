@@ -9,87 +9,56 @@ internal static class AppSurfaceKeycloakVolumeCommands
 {
     private const int MaximumRootIdentityCharacters = 256;
 
-    /// <summary>Runs a recognized volume command using the worker's fixed native readers and initializer.</summary>
-    /// <param name="args">The exact worker command arguments.</param>
-    /// <param name="volumeRoot">The fixed mounted volume root.</param>
-    /// <param name="standardOutput">The JSON result writer.</param>
-    /// <param name="standardError">The safe failure writer.</param>
-    /// <returns>The command exit code, or null when the arguments select another worker mode.</returns>
-    internal static int? TryRun(string[] args, string volumeRoot, TextWriter standardOutput, TextWriter standardError)
+    /// <summary>Writes one root incarnation as JSON, or returns one and reports only a safe failure.</summary>
+    internal static int ReadIncarnation(string volumeRoot, TextWriter standardOutput, TextWriter standardError,
+        Func<string, KeycloakVolumeIncarnation> readIncarnation)
     {
-        var metadataResult = RunVolumeMetadataCommand(
-            args, volumeRoot, standardOutput, standardError,
-            KeycloakVolumeIncarnation.Read,
-            KeycloakVolumeIncarnation.ReadOwnership,
-            KeycloakVolumeIncarnation.ReadPinnedDatabaseOwnership);
-        if (metadataResult is { } exitCode) return exitCode;
-
-        return args switch
+        try
         {
-            [KeycloakWorkerProtocol.InitializeVolume, var uid, var expectedRoot] =>
-                RunInitializeVolumeCommand(volumeRoot, uid, standardError, InitializeNativeVolume, expectedRoot),
-            [KeycloakWorkerProtocol.InitializeVolume, var uid] =>
-                RunInitializeVolumeCommand(volumeRoot, uid, standardError, InitializeNativeVolume),
-            _ => null
-        };
+            var incarnation = readIncarnation(volumeRoot);
+            standardOutput.WriteLine(JsonSerializer.Serialize(incarnation, KeycloakWorkerProtocol.VolumeMetadataJson));
+            return 0;
+        }
+        catch (Exception error) when (!WorkerInvocation.IsProcessFatal(error))
+        {
+            standardError.WriteLine("AppSurface Keycloak volume identity unavailable.");
+            return 1;
+        }
     }
 
-    /// <summary>Runs a volume metadata command while keeping native reads behind injectable, guarded readers.</summary>
-    /// <param name="args">The exact worker command arguments.</param>
-    /// <param name="volumeRoot">The fixed mounted volume root.</param>
-    /// <param name="standardOutput">The JSON result writer.</param>
-    /// <param name="standardError">The safe failure writer.</param>
-    /// <param name="readIncarnation">The root incarnation reader, Linux ARM64 guarded in production.</param>
-    /// <param name="readOwnership">The root incarnation and UID/GID reader, Linux ARM64 guarded in production.</param>
-    /// <param name="readPinnedDatabaseOwnership">The no-follow pinned H2 owner reader, Linux ARM64 guarded in production.</param>
-    /// <returns>The command exit code, or null when the arguments select another worker mode.</returns>
-    internal static int? RunVolumeMetadataCommand(
-        string[] args,
-        string volumeRoot,
-        TextWriter standardOutput,
-        TextWriter standardError,
-        Func<string, KeycloakVolumeIncarnation> readIncarnation,
+    /// <summary>Reads both owners before emitting a single JSON line. A missing database has a null owner.</summary>
+    internal static int ReadOwnership(string volumeRoot, TextWriter standardOutput, TextWriter standardError,
         Func<string, (KeycloakVolumeIncarnation Incarnation, uint Uid, uint Gid)> readOwnership,
         Func<string, (uint Uid, uint Gid)?> readPinnedDatabaseOwnership)
     {
-        if (args is [KeycloakWorkerProtocol.VolumeIncarnation])
+        try
         {
-            try
-            {
-                var incarnation = readIncarnation(volumeRoot);
-                standardOutput.WriteLine(JsonSerializer.Serialize(incarnation, KeycloakWorkerProtocol.VolumeMetadataJson));
-                return 0;
-            }
-            catch { standardError.WriteLine("AppSurface Keycloak volume identity unavailable."); return 1; }
+            var (incarnation, uid, gid) = readOwnership(volumeRoot);
+            var database = readPinnedDatabaseOwnership(volumeRoot);
+            var ownership = new KeycloakWorkerVolumeOwnership(incarnation, uid, gid,
+                database is { } owner ? new KeycloakWorkerDatabaseOwnership(owner.Uid, owner.Gid) : null);
+            standardOutput.WriteLine(JsonSerializer.Serialize(ownership, KeycloakWorkerProtocol.VolumeMetadataJson));
+            return 0;
         }
-        if (args is [KeycloakWorkerProtocol.VolumeOwnership])
+        catch (Exception error) when (!WorkerInvocation.IsProcessFatal(error))
         {
-            try
-            {
-                var (incarnation, uid, gid) = readOwnership(volumeRoot);
-                var database = readPinnedDatabaseOwnership(volumeRoot);
-                var ownership = new KeycloakWorkerVolumeOwnership(incarnation, uid, gid,
-                    database is { } owner ? new KeycloakWorkerDatabaseOwnership(owner.Uid, owner.Gid) : null);
-                standardOutput.WriteLine(JsonSerializer.Serialize(ownership, KeycloakWorkerProtocol.VolumeMetadataJson));
-                return 0;
-            }
-            catch { standardError.WriteLine("AppSurface Keycloak volume ownership unavailable."); return 1; }
+            standardError.WriteLine("AppSurface Keycloak volume ownership unavailable.");
+            return 1;
         }
-        return null;
     }
 
     /// <summary>Validates the initializer arguments and reports failures without echoing native details.</summary>
     /// <param name="volumeRoot">The fixed mounted volume root.</param>
-    /// <param name="uidText">The requested nonzero numeric UID.</param>
+    /// <param name="uid">The requested nonzero numeric UID.</param>
     /// <param name="standardError">The safe failure writer.</param>
     /// <param name="initializeVolume">The guarded volume initializer.</param>
     /// <param name="expectedRootJson">The complete, bounded root identity recorded by the supervised observer.
     /// A null argument selects the legacy fixture command form.</param>
     /// <returns>The initializer's exit status, or one when the arguments or operation are invalid.</returns>
-    internal static int RunInitializeVolumeCommand(string volumeRoot, string uidText, TextWriter standardError,
+    internal static int RunInitializeVolumeCommand(string volumeRoot, uint uid, TextWriter standardError,
         Func<string, uint, KeycloakVolumeIncarnation?, int> initializeVolume, string? expectedRootJson = null)
     {
-        if (!uint.TryParse(uidText, out var uid) || uid is 0 or uint.MaxValue) return 1;
+        if (uid is 0 or uint.MaxValue) return 1;
 
         KeycloakVolumeIncarnation? expectedRoot = null;
         if (expectedRootJson is not null)
@@ -101,7 +70,11 @@ internal static class AppSurfaceKeycloakVolumeCommands
         }
 
         try { return initializeVolume(volumeRoot, uid, expectedRoot); }
-        catch { standardError.WriteLine("AppSurface Keycloak new-volume initialization failed."); return 1; }
+        catch (Exception error) when (!WorkerInvocation.IsProcessFatal(error))
+        {
+            standardError.WriteLine("AppSurface Keycloak new-volume initialization failed.");
+            return 1;
+        }
     }
 
     /// <summary>Runs the guarded native initializer against the worker's fixed volume root.</summary>
@@ -109,7 +82,7 @@ internal static class AppSurfaceKeycloakVolumeCommands
     /// <param name="uid">The validated nonzero UID.</param>
     /// <param name="expectedRoot">The root recorded before launch, or null for the legacy fixture.</param>
     /// <returns>Zero only when the root is admitted and keeps its identity through the write.</returns>
-    private static int InitializeNativeVolume(string volumeRoot, uint uid, KeycloakVolumeIncarnation? expectedRoot)
+    internal static int InitializeNativeVolume(string volumeRoot, uint uid, KeycloakVolumeIncarnation? expectedRoot)
     {
         if (!OperatingSystem.IsLinux()) return 1;
         return InitializeVolumeCore(volumeRoot, uid,

@@ -164,13 +164,14 @@ public sealed class AppSurfaceKeycloakThemeOptions
         var sourceDirectory = ResolveDirectory(SourceDirectory, sourceBaseDirectory, nameof(SourceDirectory));
         var manifest = AppSurfaceKeycloakThemeManifest.Create(Name, sourceDirectory);
         var developmentOnlyResourcePaths = ValidateRequirements(manifest, sourceDirectory);
-        var templateBaselineDigest = ValidateTemplateBaseline(manifest, sourceBaseDirectory);
+        var baseline = ValidateTemplateBaseline(manifest, sourceBaseDirectory);
+        supervisedExecution?.BrandedImage?.ValidateTheme(BaseImage, manifest, baseline);
         return new AppSurfaceKeycloakThemeRegistrationState(
             sourceDirectory,
             manifest,
             BaseImage,
             Platform,
-            templateBaselineDigest,
+            baseline?.Digest,
             developmentOnlyResourcePaths);
     }
 
@@ -200,7 +201,7 @@ public sealed class AppSurfaceKeycloakThemeOptions
         return snapshot;
     }
 
-    private string? ValidateTemplateBaseline(AppSurfaceKeycloakThemeManifest manifest, string sourceBaseDirectory)
+    private AppSurfaceKeycloakThemeManifest? ValidateTemplateBaseline(AppSurfaceKeycloakThemeManifest manifest, string sourceBaseDirectory)
     {
         var templatePaths = manifest.Files
             .Where(file => string.Equals(Path.GetExtension(file.RelativePath), ".ftl", StringComparison.OrdinalIgnoreCase))
@@ -235,7 +236,7 @@ public sealed class AppSurfaceKeycloakThemeOptions
             throw TemplateBaselineInvalid($"copied template '{unexpectedTemplate}' has no reviewed upstream baseline entry.");
         }
 
-        return baseline.Digest;
+        return baseline;
     }
 
     private IReadOnlySet<string> ValidateRequirements(AppSurfaceKeycloakThemeManifest manifest, string sourceDirectory)

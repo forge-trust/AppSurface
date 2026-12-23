@@ -37,7 +37,7 @@ internal sealed class SyntheticDockerCreateProjection
         var entrypointIndex = Array.IndexOf(arguments, "--entrypoint");
         if (entrypointIndex < 0 || entrypointIndex + 2 >= arguments.Length)
             throw new InvalidOperationException("Synthetic Docker create is missing its entrypoint or image.");
-        return new SyntheticDockerCreateProjection(id, imageId, arguments[entrypointIndex + 2], arguments[..entrypointIndex]);
+        return new SyntheticDockerCreateProjection(id, imageId, arguments[entrypointIndex + 2], arguments[..(entrypointIndex + 2)]);
     }
 
     /// <summary>Renders one Docker inspect snapshot using captured options and the scenario's current state.</summary>
@@ -52,7 +52,7 @@ internal sealed class SyntheticDockerCreateProjection
                 Id,
                 Name = "/" + Name,
                 Image = _imageId,
-                Config = new { Image, Labels = new Dictionary<string, string>
+                Config = new { Image, Entrypoint = new[] { ValueAfter("--entrypoint") }, Env = ValuesAfter("--env").ToArray(), Labels = new Dictionary<string, string>
                     { ["appsurface.run"] = RunLabel, ["appsurface.supervised"] = "1" }, User },
                 HostConfig = new
                 {

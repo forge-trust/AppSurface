@@ -5,6 +5,7 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Testing;
+using Microsoft.Extensions.Time.Testing;
 using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -39,12 +40,27 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
         var (plan, solution) = await CreatePlanAsync(repository);
         using var fixture = new SdkProcessFixture(repository.Root, mode);
-        var resolver = Resolver(out var runner, fixture.ExecutablePath);
+        var clock = mode == "deadline" ? new FakeTimeProvider() : null;
+        var resolver = Resolver(out var runner, fixture.ExecutablePath, sdkClock: clock);
         var output = TestPathUtils.PathUnder(repository.Root, "run");
 
-        var result = await resolver.RunAsync(plan, null, solution, output, false, false,
+        using var watchdog = new CancellationTokenSource();
+        if (clock is not null) watchdog.CancelAfter(TimeSpan.FromSeconds(40));
+        var running = resolver.RunAsync(plan, null, solution, output, false, false,
             TestPathUtils.PathUnder(repository.Root, "receipts"), TimeSpan.FromSeconds(3),
-            TextWriter.Null, TextWriter.Null, CancellationToken.None);
+            TextWriter.Null, TextWriter.Null, watchdog.Token);
+        if (clock is not null)
+        {
+            var pid = TestPathUtils.PathUnder(repository.Root, SdkPidFile);
+            while (!File.Exists(pid) && !running.IsCompleted)
+            {
+                // gstack-timing-ok: wait for the real SDK probe to reach its blocking operation.
+                await Task.Delay(TimeSpan.FromMilliseconds(20), watchdog.Token);
+            }
+            Assert.True(File.Exists(pid));
+            ExpireSdkDeadline(clock, running);
+        }
+        var result = await running;
 
         Assert.Equal(EvidenceExecutionVerdict.Passed, result.Manifest.ExecutionVerdict);
         Assert.Equal(EvidenceClaimKind.TargetedComplete, result.Manifest.ClaimKind);
@@ -75,7 +91,8 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         Process? child = null;
         var settled = false;
-        var explaining = Resolver(out _, fixture.ExecutablePath).ExplainAsync(plan, null, solution,
+        var clock = new FakeTimeProvider();
+        var explaining = Resolver(out _, fixture.ExecutablePath, sdkClock: clock).ExplainAsync(plan, null, solution,
             TestPathUtils.PathUnder(repository.Root, "receipts"), TimeSpan.FromSeconds(3), cancellation.Token);
         try
         {
@@ -103,6 +120,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             }
             else
             {
+                ExpireSdkDeadline(clock, explaining);
                 var decision = Assert.Single(await explaining.WaitAsync(TimeSpan.FromSeconds(40)));
                 Assert.Equal("reuse.sdk_unavailable", decision.Reason);
             }
@@ -415,12 +433,23 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         }
     }
 
+    /// <summary>Exercise the actual probe timer after process readiness, independently of the real-time watchdog.</summary>
+    private static void ExpireSdkDeadline(FakeTimeProvider clock, Task pending)
+    {
+        var timeout = EvidenceReuseExecutionResolver.SdkQueryTimeout;
+        Assert.Equal(TimeSpan.FromSeconds(30), timeout);
+        var lastSecond = TimeSpan.FromSeconds(1);
+        clock.Advance(timeout - lastSecond);
+        Assert.False(pending.IsCompleted);
+        clock.Advance(lastSecond);
+    }
+
     private static EvidenceReuseExecutionResolver Resolver(out EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner runner,
-        string? executable = null, Action? onTestInvocation = null)
+        string? executable = null, Action? onTestInvocation = null, TimeProvider? sdkClock = null)
     {
         runner = new("tests/Sample.Tests/Sample.Tests.csproj", onTestInvocation);
         return new(new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            runner, new EvidenceCoverageInventoryEdgeTests.FixtureReportGenerator(), TimeProvider.System))), executable);
+            runner, new EvidenceCoverageInventoryEdgeTests.FixtureReportGenerator(), TimeProvider.System))), executable, sdkClock);
     }
 
     private static async Task<(EvidencePlan Plan, string Solution)> CreatePlanAsync(

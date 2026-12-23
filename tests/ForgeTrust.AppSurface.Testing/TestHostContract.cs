@@ -45,6 +45,10 @@ public static partial class TestHostContract
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
     private static partial Regex HostName();
 
+    // A Windows device name remains reserved even with a file extension.
+    [GeneratedRegex(@"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex WindowsDeviceName();
+
     /// <summary>
     /// Runs every check a sharded test project needs: its hosts and traits agree, and only collections named as
     /// process-local are split across hosts.
@@ -75,11 +79,12 @@ public static partial class TestHostContract
         ArgumentNullException.ThrowIfNull(processLocalCollections);
 
         var declared = ReadDeclaredHosts(projectFilePath);
+        var tests = ReadTests(testAssembly).ToArray();
         return
         [
             .. declared.Count == 0 ? ["TestHosts declares no host."] : Array.Empty<string>(),
-            .. FindProblems(declared, ReadTestHosts(testAssembly)),
-            .. FindCollectionProblems(testAssembly, processLocalCollections),
+            .. FindProblems(declared, AssignedHosts(tests)),
+            .. FindCollectionProblems(tests, processLocalCollections),
         ];
     }
 
@@ -111,8 +116,14 @@ public static partial class TestHostContract
         ArgumentNullException.ThrowIfNull(testAssembly);
         ArgumentNullException.ThrowIfNull(processLocalCollections);
 
+        return FindCollectionProblems(ReadTests(testAssembly), processLocalCollections);
+    }
+
+    private static IReadOnlyList<string> FindCollectionProblems(
+        IEnumerable<TestMethod> tests, IEnumerable<string> processLocalCollections)
+    {
         var processLocal = processLocalCollections.ToHashSet(StringComparer.Ordinal);
-        var split = ReadTests(testAssembly)
+        var split = tests
             .Select(test => (Collection: CollectionName(test.Type), test.Hosts))
             .Where(test => test.Collection is not null)
             .GroupBy(test => test.Collection!, StringComparer.Ordinal)
@@ -143,9 +154,10 @@ public static partial class TestHostContract
     /// <param name="testHosts">Each test's display name and the distinct host names from its class and method traits.</param>
     /// <returns>One message per problem, in a stable order; empty when the inputs agree.</returns>
     /// <remarks>
-    /// Reported problems: a listed name that does not start with a letter or digit or is not 1 to 64 letters, digits,
-    /// dots, underscores or hyphens, the reserved name <c>default</c> in the list, a duplicate listed name, a listed
-    /// name no test uses, a trait value that is not listed, a trait value that differs from its listed name only in case,
+    /// Reports listed names outside the 1 to 64 letter, digit, dot, underscore or hyphen grammar, names that
+    /// do not start with a letter or digit, trailing periods, Windows device names, the reserved name <c>default</c>,
+    /// a duplicate listed name, a listed name no test uses, a trait value that is not listed,
+    /// a trait value that differs from its listed name only in case,
     /// and a test with more than one host name. The reserved name and duplicates are compared without regard to case,
     /// because the test runner matches trait values that way and <c>appsurface coverage run</c> refuses the same lists.
     /// For the same reason a trait value that matches a listed name except for case still runs in that host; it is
@@ -163,7 +175,11 @@ public static partial class TestHostContract
         var listed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var host in declaredHosts)
         {
-            if (!HostName().IsMatch(host))
+            if (host.EndsWith('.') || WindowsDeviceName().IsMatch(host))
+            {
+                problems.Add($"TestHosts name '{host}' cannot be a Windows device name or end in a period.");
+            }
+            else if (!HostName().IsMatch(host))
             {
                 problems.Add($"TestHosts name '{host}' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.");
             }
@@ -261,10 +277,16 @@ public static partial class TestHostContract
     {
         ArgumentNullException.ThrowIfNull(testAssembly);
 
-        return [.. ReadTests(testAssembly).Where(test => test.Hosts.Count > 0).Select(test => KeyValuePair.Create(test.Key, test.Hosts))];
+        return [.. AssignedHosts(ReadTests(testAssembly))];
     }
 
-    private static IEnumerable<(Type Type, string Key, IReadOnlyCollection<string> Hosts)> ReadTests(Assembly testAssembly)
+    /// <summary>One method after grouping overloads. Unassigned tests still participate in collection checks.</summary>
+    private readonly record struct TestMethod(Type Type, string Key, IReadOnlyCollection<string> Hosts);
+
+    private static IEnumerable<KeyValuePair<string, IReadOnlyCollection<string>>> AssignedHosts(IEnumerable<TestMethod> tests) =>
+        tests.Where(test => test.Hosts.Count > 0).Select(test => KeyValuePair.Create(test.Key, test.Hosts));
+
+    private static IEnumerable<TestMethod> ReadTests(Assembly testAssembly)
     {
         const BindingFlags methods = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static;
         return testAssembly.GetTypes()
@@ -281,10 +303,10 @@ public static partial class TestHostContract
             })
             .GroupBy(test => test.Key, StringComparer.Ordinal)
             .OrderBy(group => group.Key, StringComparer.Ordinal)
-            .Select(group => (
+            .Select(group => new TestMethod(
                 group.First().Type,
                 group.Key,
-                (IReadOnlyCollection<string>)[.. group.SelectMany(test => test.Hosts).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)]));
+                [.. group.SelectMany(test => test.Hosts).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)]));
     }
 
     private static string? CollectionName(Type type) =>

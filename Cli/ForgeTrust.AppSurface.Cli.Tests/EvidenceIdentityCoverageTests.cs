@@ -423,10 +423,6 @@ public sealed class EvidenceIdentityCoverageTests
                 // Resolve the owned directory independently of Git, including macOS /var -> /private/var.
                 var repository = new TestRepository(PhysicalDirectory(created), directory);
                 await repository.GitAsync("init", "--quiet");
-                await repository.GitAsync("config", "user.email", "test@example.invalid");
-                await repository.GitAsync("config", "user.name", "Identity Coverage Test");
-                await repository.GitAsync("config", "commit.gpgsign", "false");
-                await repository.GitAsync("config", "core.hooksPath", TestPathUtils.PathUnder(repository.Root, "no-hooks"));
                 var gitRoot = Path.GetFullPath((await repository.GitAsync("rev-parse", "--show-toplevel")).Trim());
                 if (!string.Equals(repository.Root, gitRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                     throw new InvalidOperationException("Git did not initialize the fixture-owned directory.");
@@ -459,7 +455,7 @@ public sealed class EvidenceIdentityCoverageTests
             await GitAsync("commit", "--quiet", "--allow-empty", "-m", "identity coverage");
         }
         private Task<string> GitAsync(params string[] arguments)
-            => EvidenceGitTestRunner.RunAsync(Root, arguments);
+            => EvidenceGitTestRunner.RunIdentityFixtureAsync(Root, arguments);
 
         public void Dispose() => _directory.Dispose();
     }

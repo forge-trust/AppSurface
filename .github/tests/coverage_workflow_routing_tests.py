@@ -393,6 +393,21 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                     ])
 
 
+class NativeLifecycleTests(unittest.TestCase):
+    """Only a passing native matrix and passing same-run coverage can close the lifecycle check."""
+
+    def test_native_gate_requires_both_results(self) -> None:
+        script = workflow_step_script(WORKFLOW.read_text(encoding="utf-8"), "Require both parts of the lifecycle selection")
+        for native in ("success", "failure", "cancelled", "skipped", ""):
+            for coverage in ("success", "failure", "cancelled", "skipped", ""):
+                with self.subTest(native=native, coverage=coverage):
+                    result = subprocess.run(
+                        ["bash", "-c", script], text=True, capture_output=True, timeout=5,
+                        env=dict(os.environ, NATIVE_RESULT=native, COVERAGE_RESULT=coverage),
+                    )
+                    self.assertEqual(result.returncode == 0, native == coverage == "success", result.stdout + result.stderr)
+
+
 class NativeAttestationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

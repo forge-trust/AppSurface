@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Auth.Keycloak;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests.Tests;
 
@@ -59,4 +60,26 @@ public sealed class CacheBindingTests
         Assert.False(Path.Exists(destination)); Assert.Empty(Directory.EnumerateDirectories(fixture.Root, ".capture-inputs-*"));
     }
 
+    [Fact]
+    public async Task Approved_download_cannot_use_the_staging_parent_as_its_destination()
+    {
+        using var fixture = SecurityRecipeFixture.Create();
+        // The existing parent also prevents transport if capture regresses to a raw path join.
+        var download = fixture.Recipe.MaterialReferences.First(x => !x.CapturedHostInput) with { Id = ".." };
+        var recipe = fixture.Recipe with { MaterialReferences = fixture.Recipe.MaterialReferences.Insert(0, download) };
+        var policy = fixture.Policy with
+        {
+            MaterialSha256ByIdentity = fixture.Policy.MaterialSha256ByIdentity.Add(download.Id, download.Sha256)
+        };
+        var bindings = fixture.Bindings with { ReviewedRecipeId = KeycloakSecurity.Hash(KeycloakCanonicalJson.Write(recipe)) };
+        var destination = TestPathUtils.PathUnder(fixture.Root, "unsafe-download");
+
+        var error = await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
+            KeycloakSecurity.CaptureAsync(recipe, policy, bindings, destination));
+
+        Assert.Equal(KeycloakSafePhase.Capture, error.Phase);
+        Assert.Equal(KeycloakFailureCode.Invalid, error.Code);
+        Assert.False(Path.Exists(destination));
+        Assert.Empty(Directory.EnumerateDirectories(fixture.Root, ".capture-inputs-*"));
+    }
 }
