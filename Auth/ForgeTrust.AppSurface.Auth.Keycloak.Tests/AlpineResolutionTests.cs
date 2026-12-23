@@ -103,6 +103,20 @@ public sealed partial class AlpineResolutionTests
         await AssertRejectedBeforeProbe(plan, image);
     }
 
+    /// <summary>An unchanged package count cannot conceal replacement of a required package name.</summary>
+    [Fact]
+    public async Task InspectionRejectsRenamedPackageBeforeReadingPayloads()
+    {
+        using var fixture = new Candidate();
+        var candidate = await fixture.Resolve();
+        using var image = FinalImage(candidate, "amd64", "", fixture.RuntimeLayers, files =>
+            ReplaceText(files, RuntimeUpdatePolicy.Installed, "P:busybox\n", "P:other\n"));
+        var (baseline, observed) = ReadInspectionPair(fixture, image);
+        var failure = Assert.Throws<InvalidDataException>(() =>
+            KeycloakSecurity.InspectAlpine(candidate, baseline, observed, fixture.Image.Root, [], default));
+        Assert.Equal("Installed Alpine package differs from verified inventory.", failure.Message);
+    }
+
     private static async Task AssertRejectedBeforeProbe(CapturedKeycloakPlan plan, TinyImageFixture image)
     {
         var command = Command(image);
@@ -235,6 +249,47 @@ public sealed partial class AlpineResolutionTests
             {
                 Operations = [new KeycloakOperation.RuntimeProfileOperation(profile)]
             }));
+    }
+
+    /// <summary>A matching seed digest cannot authorize an Alpine update for the legacy theme-only profile.</summary>
+    [Fact]
+    public async Task AlpinePreviewRejectsLegacySeed()
+    {
+        using var fixture = new Candidate();
+        var image = fixture.Image;
+        var update = fixture.Update with { SeedRecipeSha256 = image.Bindings.ReviewedRecipeId };
+        var failure = await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
+            KeycloakSecurity.ResolveRuntimePackagesAsync(image.Recipe, fixture.Approve(update), image.Bindings, update, fixture.State));
+        Assert.Equal(KeycloakFailureCode.ProvenanceRejected, failure.Code);
+        Assert.Equal(KeycloakSafePhase.Acquisition, failure.Phase);
+    }
+
+    /// <summary>Reject remote materials and attempts to bind a local file to a protected trust identity.</summary>
+    [Theory]
+    [InlineData("runtime-resolution")]
+    [InlineData("runtime-update-policy")]
+    [InlineData("remote")]
+    public async Task AlpinePreviewRequiresLocalMaterialOutsideReservedIdentities(string id)
+    {
+        using var fixture = new Candidate();
+        var local = id != "remote";
+        var material = new KeycloakMaterialReference(id, local ? "" : fixture.Update.Repository + "extra",
+            fixture.State.SnapshotDigest, 1048576)
+        { CapturedHostInput = local };
+        var seed = fixture.Seed with
+        {
+            MaterialReferences = fixture.Seed.MaterialReferences.Add(material),
+            CapturedHostInputs = local ? fixture.Seed.CapturedHostInputs.Add(id) : fixture.Seed.CapturedHostInputs
+        };
+        var update = fixture.Update with { SeedRecipeSha256 = KeycloakSecurity.Hash(KeycloakCanonicalJson.Write(seed)) };
+        var trust = fixture.Approve(update);
+        if (!trust.MaterialSha256ByIdentity.ContainsKey(id))
+            trust = trust with { MaterialSha256ByIdentity = trust.MaterialSha256ByIdentity.Add(id, material.Sha256) };
+        var inputs = fixture.Inputs with { ReviewedRecipeId = update.SeedRecipeSha256 };
+        var failure = await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
+            KeycloakSecurity.ResolveRuntimePackagesAsync(seed, trust, inputs, update, fixture.State));
+        Assert.Equal(KeycloakFailureCode.ProvenanceRejected, failure.Code);
+        Assert.Contains("Require local material", failure.NextAction, StringComparison.Ordinal);
     }
 
     /// <summary>Current host withdrawal must stop both preview and capture with a trust diagnostic and no staged plan.</summary>
@@ -402,6 +457,12 @@ public sealed partial class AlpineResolutionTests
     {
         using var fixture = new Candidate();
         var bytes = fixture.Update.Write();
+        using var policy = JsonDocument.Parse(bytes);
+        Assert.Equal(new[]
+        {
+            "schemaVersion", "ownerApprovalReference", "seedRecipeSha256", "platform", "repository",
+            "signingKeyName", "signingFingerprint", "algorithm", "maxAgeSeconds", "packages"
+        }, policy.RootElement.EnumerateObject().Select(field => field.Name));
         var json = Encoding.UTF8.GetString(bytes);
         var implicitExact = json.Replace("\"mode\":\"Exact\",", "");
         Assert.NotEqual(json, implicitExact);

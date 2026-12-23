@@ -9,6 +9,20 @@ internal sealed record AlpinePackage(string Name, string Version, string Origin,
 {
     /// <summary>The installed binsh record can reflect a portable control under a target-specific BusyBox index.</summary>
     internal bool IsPortableBinsh => Name == "busybox-binsh" && Origin == "busybox" && Architecture == "noarch";
+
+    /// <summary>
+    /// Compare all package fields, including the exact architecture and compressed size.
+    /// Dependency and provider order can differ in the installed database. Preserve duplicate counts.
+    /// </summary>
+    internal bool MatchesRecord(AlpinePackage other) =>
+        Name == other.Name && Version == other.Version && Origin == other.Origin && Architecture == other.Architecture
+        && Checksum == other.Checksum && Size == other.Size
+        && SameEntries(Dependencies, other.Dependencies) && SameEntries(Provides, other.Provides);
+
+    // Selection has already sorted both lists. Only sort on demand for unordered inventory records.
+    private static bool SameEntries(string[] left, string[] right) =>
+        left.Length == right.Length && (left.SequenceEqual(right)
+            || left.Order(StringComparer.Ordinal).SequenceEqual(right.Order(StringComparer.Ordinal)));
 }
 
 /// <summary>Selects a closed, deterministic set of explicitly authorized Alpine package changes.</summary>
@@ -131,7 +145,7 @@ internal static class AlpinePackageSelection
                 && !MatchesInstalledRecord(baseFact.Package, fact.Package, target))
                 throw Conflict(target, managed.Rule.Name, managed.Rule.Mode, "Resolve the conflicting base and index identities with the package owner.");
             if (!available[fact.Package.Name].TryAdd(fact.Package.Version, fact)
-                && !SameRecord(available[fact.Package.Name][fact.Package.Version].Package, fact.Package))
+                && !available[fact.Package.Name][fact.Package.Version].Package.MatchesRecord(fact.Package))
                 throw Conflict(target, managed.Rule.Name, managed.Rule.Mode, "Resolve the conflicting signed package identities with the repository owner.");
         }
 
@@ -371,13 +385,8 @@ internal static class AlpinePackageSelection
     {
         if (installed.IsPortableBinsh && indexed.Architecture == target)
             installed = installed with { Architecture = target };
-        return SameRecord(installed, indexed);
+        return installed.MatchesRecord(indexed);
     }
-
-    private static bool SameRecord(AlpinePackage a, AlpinePackage b) =>
-        a.Name == b.Name && a.Version == b.Version && a.Origin == b.Origin && a.Architecture == b.Architecture
-        && a.Checksum == b.Checksum && a.Size == b.Size && a.Dependencies.SequenceEqual(b.Dependencies)
-        && a.Provides.SequenceEqual(b.Provides);
 
     private static bool PackageName(string? name) => name is { Length: > 0 and <= 128 }
         && char.IsAsciiLetterOrDigit(name[0]) && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '_' or '.' or '-');

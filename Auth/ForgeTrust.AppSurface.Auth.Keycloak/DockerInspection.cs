@@ -49,7 +49,7 @@ internal static class DockerInspection
     {
         var run = command ?? Run;
         Validate(image);
-        KeycloakSecurity.Require(version is "26.7.2" or "26.8.2", "Unsupported runtime profile version.");
+        KeycloakSecurity.Require(version is "26.7.2" or RuntimeUpdatePolicy.KeycloakVersion, "Unsupported runtime profile version.");
         var before = await ImageIdentity(image.ManifestDigest, token, run).ConfigureAwait(false);
         Verify(before, image);
         var name = "appsurface-keycloak-probe-" + Guid.NewGuid().ToString("N");
@@ -57,7 +57,8 @@ internal static class DockerInspection
         try
         {
             // Fixed framework-owned probes only. No host paths, credentials, callback, or recipe shell.
-            var certificates = version == "26.8.2" ? "/usr/lib/jvm/default-jvm/lib/security/cacerts" : "/opt/java/openjdk/lib/security/cacerts";
+            var certificates = version == RuntimeUpdatePolicy.KeycloakVersion
+                ? "/usr/lib/jvm/default-jvm/lib/security/cacerts" : "/opt/java/openjdk/lib/security/cacerts";
             var script = $"test \"$(id -u)\" = 1000 && test -s /etc/ssl/certs/ca-certificates.crt && test -s {certificates} && test ! -e /usr/bin/pebble && ! command -v curl && java -version && /opt/keycloak/bin/kc.sh --version && /opt/keycloak/bin/kcadm.sh --help >/dev/null";
             _ = await run(["create", "--name", name, "--platform", image.Platform, "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "3g", "--cpus", "4", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m", "--entrypoint", "/bin/sh", image.ManifestDigest, "-ec", script], token).ConfigureAwait(false);
             var container = await run(["inspect", "--format", "{{.Image}}", name], token).ConfigureAwait(false);

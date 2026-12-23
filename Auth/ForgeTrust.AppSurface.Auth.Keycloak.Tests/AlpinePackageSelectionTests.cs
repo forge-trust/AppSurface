@@ -512,6 +512,24 @@ public sealed class AlpinePackageSelectionTests
         ExpectConflict(() => Select([rule], [package with { Provides = ["cmd:c=1"] }], [reordered]));
     }
 
+    /// <summary>Inventory order is immaterial. Keep duplicate counts and the exact installed architecture.</summary>
+    [Fact]
+    public void PackageRecordComparisonKeepsAllIdentityFields()
+    {
+        var shell = Package("busybox-binsh", "1.37.0-r35", "busybox", "noarch",
+            ["busybox", "musl"], ["/bin/sh", "cmd:sh"]);
+        var reordered = shell with { Dependencies = ["musl", "busybox"], Provides = ["cmd:sh", "/bin/sh"] };
+        Assert.True(shell.MatchesRecord(reordered));
+        Assert.False(shell.MatchesRecord(reordered with { Name = "busybox" }));
+        Assert.False(shell.MatchesRecord(reordered with { Version = "1.37.0-r34" }));
+        Assert.False(shell.MatchesRecord(reordered with { Origin = "other" }));
+        Assert.False(shell.MatchesRecord(reordered with { Architecture = "aarch64" }));
+        Assert.False(shell.MatchesRecord(reordered with { Checksum = "Q1-other" }));
+        Assert.False(shell.MatchesRecord(reordered with { Size = shell.Size + 1 }));
+        Assert.False(shell.MatchesRecord(reordered with { Dependencies = ["musl", "musl"] }));
+        Assert.False(shell.MatchesRecord(reordered with { Provides = ["/bin/sh", "cmd:sh", "cmd:sh"] }));
+    }
+
     // Protects base and protected-prior identity checks. Rejects foreign or duplicate installed names,
     // wrong origins and unknown or malformed prior entries. Synthetic priors cannot attest acceptance.
     [Theory]

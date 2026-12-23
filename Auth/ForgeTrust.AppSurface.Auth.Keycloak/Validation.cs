@@ -22,7 +22,7 @@ public static class KeycloakRecipeValidation
             throw Error(KeycloakFailureCode.Unsupported, "schemaVersion", "Use schema version 1.");
         if (recipe.SourceProfiles.IsDefault || recipe.SourceProfiles.IsEmpty || recipe.EntrypointPath is null)
             throw Error(KeycloakFailureCode.Required, "recipeProfile", "Provide initialized source profiles and a reviewed entrypoint.");
-        var alpine = recipe.KeycloakVersion == "26.8.2" && recipe.Mode == KeycloakRecipeMode.Security;
+        var alpine = recipe.KeycloakVersion == RuntimeUpdatePolicy.KeycloakVersion && recipe.Mode == KeycloakRecipeMode.Security;
         if (!Enum.IsDefined(recipe.Mode) || (!alpine && recipe.KeycloakVersion != "26.7.2") || !recipe.SourceProfiles.SequenceEqual(["keycloak-" + recipe.KeycloakVersion], StringComparer.Ordinal) || (recipe.EntrypointPath != "/opt/keycloak/bin/kc.sh" && !recipe.EntrypointPath.StartsWith("/opt/keycloak/bin/", StringComparison.Ordinal)))
             throw Error(KeycloakFailureCode.Invalid, "recipeProfile", "Use the matching Keycloak source profile and reviewed entrypoint path.");
         ValidateImagePath(recipe.EntrypointPath);
@@ -213,10 +213,10 @@ public static class KeycloakRecipeValidation
             || !RuntimeUpdatePolicy.Digest(snapshot.Sha256) || !RuntimeUpdatePolicy.Digest(snapshot.SigningFingerprint)
             || snapshot.KeyringMaterialId != profile.RuntimeOciIdentities[0].ArchiveMaterialId
             || snapshot.PackageIndexMaterialIds is not { Count: 1 }
-            || snapshot.PackageIndexMaterialIds.GetValueOrDefault("APKINDEX.tar.gz") != "apk-index"
+            || snapshot.PackageIndexMaterialIds.GetValueOrDefault(RuntimeUpdatePolicy.IndexFileName) != RuntimeUpdatePolicy.IndexMaterialId
             || profile.RequiredPackages.Any(x => x is null || !RuntimeUpdatePolicy.Digest(x.Sha256)
                 || x.Architecture != architecture || !AlpinePackageSelection.ValidVersion(x.Version)
-                || x.MaterialId != "apk-" + x.Name)
+                || x.MaterialId != RuntimeUpdatePolicy.PackageMaterialId(x.Name))
             || !profile.RequiredPackages.Select(x => x.Name).Order(StringComparer.Ordinal).SequenceEqual(RuntimeUpdatePolicy.Names))
             throw Error(KeycloakFailureCode.Invalid, profile.Id, "Use the exact six-package Alpine v3.24 main closure and matching platform.");
         ValidateOci(profile.RuntimeOciIdentities[0]);

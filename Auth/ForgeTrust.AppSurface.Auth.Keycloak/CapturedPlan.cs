@@ -63,7 +63,7 @@ public static partial class KeycloakSecurity
             if (OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException("This capture profile requires Unix file modes.");
             KeycloakRecipeValidation.Validate(recipe);
-            if ((recipe.KeycloakVersion == "26.8.2") != (resolution is not null))
+            if ((recipe.KeycloakVersion == RuntimeUpdatePolicy.KeycloakVersion) != (resolution is not null))
                 throw KeycloakDiagnostics.Failure(KeycloakFailureCode.ProvenanceRejected, KeycloakSafePhase.Capture,
                     RuntimeUpdatePolicy.Template, KeycloakEffectState.None, "Supply a verified runtime policy resolution.");
             KeycloakRecipeValidation.Validate(trustPolicy);
@@ -125,7 +125,7 @@ public static partial class KeycloakSecurity
             {
                 var verifiedResolution = await ResolveAlpineAsync(resolution.Seed, resolution.Update, resolution.State,
                     inputs, baseline!, id => Material(verified, id), stop.Token).ConfigureAwait(false);
-                Require(Hash(verifiedResolution.Write()) == trustPolicy.MaterialSha256ByIdentity["runtime-resolution"],
+                Require(Hash(verifiedResolution.Write()) == trustPolicy.MaterialSha256ByIdentity[RuntimePackageResolution.MaterialId],
                     "Verified inputs do not reproduce the authorized resolution.");
                 resolution = verifiedResolution;
             }

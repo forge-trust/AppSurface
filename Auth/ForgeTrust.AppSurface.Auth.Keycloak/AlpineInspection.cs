@@ -13,16 +13,12 @@ public static partial class KeycloakSecurity
             "Alpine image does not retain the verified base.");
         var database = Target(image, RuntimeUpdatePolicy.Installed);
         var actual = new Dictionary<string, AlpinePackage>(StringComparer.Ordinal);
-        foreach (var record in AlpineRepository.Inventory(database, true, token))
+        foreach (var record in AlpineRepository.Inventory(database, installed: true, token))
             Require(actual.TryAdd(record.Name, record), "Duplicate installed Alpine package.");
         Require(actual.Count == resolution.Inventory.Length, "Unexpected installed Alpine package count.");
         foreach (var expected in resolution.Inventory)
         {
-            Require(actual.TryGetValue(expected.Name, out var installed)
-                && installed.Size == expected.Size && installed.Version == expected.Version && installed.Architecture == expected.Architecture
-                && installed.Origin == expected.Origin && installed.Checksum == expected.Checksum
-                && installed.Dependencies.Order(StringComparer.Ordinal).SequenceEqual(expected.Dependencies.Order(StringComparer.Ordinal))
-                && installed.Provides.Order(StringComparer.Ordinal).SequenceEqual(expected.Provides.Order(StringComparer.Ordinal)),
+            Require(actual.TryGetValue(expected.Name, out var installed) && installed.MatchesRecord(expected),
                 "Installed Alpine package differs from verified inventory.");
             checks.Add(new("package:" + expected.Name + ":" + expected.Architecture, expected.Version, installed!.Version));
         }
@@ -30,7 +26,7 @@ public static partial class KeycloakSecurity
         var original = baseline.Entries.ToDictionary(x => x.Path, StringComparer.Ordinal);
         var files = image.Entries.ToDictionary(x => x.Path, StringComparer.Ordinal);
         var packages = new Dictionary<string, AlpineRepository.VerifiedPackage>(StringComparer.Ordinal);
-        var key = Target(baseline, "etc/apk/keys/" + resolution.Update.SigningKeyName);
+        var key = Target(baseline, resolution.Update.SigningKeyPath);
         foreach (var package in Profile(resolution.Recipe).RequiredPackages)
         {
             var bytes = File.ReadAllBytes(Material(inputs, package.MaterialId!));
@@ -41,7 +37,7 @@ public static partial class KeycloakSecurity
         }
 
         var retained = Target(baseline, RuntimeUpdatePolicy.Installed);
-        var prior = AlpineRepository.Inventory(retained, true, token).ToDictionary(x => x.Name, StringComparer.Ordinal);
+        var prior = AlpineRepository.Inventory(retained, installed: true, token).ToDictionary(x => x.Name, StringComparer.Ordinal);
         var retired = AlpineInstallMetadata.Verify(original, files, prior, actual, packages, resolution.Recipe.ResourceLimits, token);
         VerifyAlpineTree(original, files, packages.Values, retired, checks, token);
 

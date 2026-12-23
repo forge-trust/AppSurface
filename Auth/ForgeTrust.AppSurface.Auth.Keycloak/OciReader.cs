@@ -56,7 +56,7 @@ internal sealed class OciReader
             throw new InvalidDataException("Runtime does not belong to the reviewed seed.");
         OciLayout.VerifyUpstreamIndex(KeycloakSecurity.Material(directory, runtime.IndexMaterialId!),
             runtime.Digest, runtime.PlatformManifestDigest!, runtime.Platform!);
-        var measure = seed is { Mode: KeycloakRecipeMode.Security, KeycloakVersion: "26.8.2" }
+        var measure = seed is { Mode: KeycloakRecipeMode.Security, KeycloakVersion: RuntimeUpdatePolicy.KeycloakVersion }
             && profile is { TemplateName: RuntimeUpdatePolicy.Template, Version: "1" }
             && update.Platform == "linux/arm64"
             && runtime is { Platform: "linux/arm64", Reference: "docker.io/library/amazoncorretto" };

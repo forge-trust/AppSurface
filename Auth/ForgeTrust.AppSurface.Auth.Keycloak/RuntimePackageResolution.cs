@@ -18,8 +18,23 @@ internal sealed record RuntimeUpdatePolicy(int SchemaVersion, string OwnerApprov
 {
     internal const string MaterialId = "runtime-update-policy";
     internal const string Template = "corretto-alpine";
+    /// <summary>The only Keycloak source version supported by this runtime template.</summary>
+    internal const string KeycloakVersion = "26.8.2";
+    /// <summary>Stable material binding for the signed index across snapshot changes.</summary>
+    internal const string IndexMaterialId = "apk-index";
+    /// <summary>Exact index name in both the recipe snapshot and the approved repository.</summary>
+    internal const string IndexFileName = "APKINDEX.tar.gz";
     internal const string Installed = "lib/apk/db/installed";
     internal static readonly ImmutableArray<string> Names = ["busybox", "busybox-binsh", "libcrypto3", "libssl3", "ssl_client", "zlib"];
+
+    /// <summary>Derive the exact receipt URI from the approved repository including its trailing slash.</summary>
+    internal string IndexUri => Repository + IndexFileName;
+
+    /// <summary>Image-relative key location in the pinned runtime, independent of the host filesystem.</summary>
+    internal string SigningKeyPath => "etc/apk/keys/" + SigningKeyName;
+
+    /// <summary>Stable local material binding for a managed APK, independent of its selected revision.</summary>
+    internal static string PackageMaterialId(string name) => "apk-" + name;
 
     /// <summary>Translate only the two supported Linux targets to their APK repository architecture.</summary>
     internal static string Architecture(string platform) => platform switch
@@ -89,6 +104,9 @@ internal sealed record RuntimePackageResolution(KeycloakSecurityRecipe Seed, Run
     RuntimeUpdateState State, KeycloakSecurityRecipe Recipe, KeycloakCaptureInputs Bindings,
     ImmutableArray<AlpinePackage> Inventory)
 {
+    /// <summary>Reserved trust identity for the preview receipt reproduced from private copies during capture.</summary>
+    internal const string MaterialId = "runtime-resolution";
+
     /// <summary>Produce a path-free receipt. Supply the plan digest only after a successful capture.</summary>
     internal byte[] Write(string? planDigest = null)
     {
@@ -199,7 +217,7 @@ public static partial class KeycloakSecurity
     }
 
     private static HashSet<string> RollingIds(KeycloakSecurityRecipe seed) =>
-        Profile(seed).RequiredPackages.Select(x => x.MaterialId!).Append("apk-index").ToHashSet(StringComparer.Ordinal);
+        Profile(seed).RequiredPackages.Select(x => x.MaterialId!).Append(RuntimeUpdatePolicy.IndexMaterialId).ToHashSet(StringComparer.Ordinal);
 
     /// <summary>Verify host authority again and repeat resolution on private copies before publishing a snapshot.</summary>
     internal static async Task<CapturedKeycloakPlan> CaptureAsync(RuntimePackageResolution candidate,
@@ -214,8 +232,8 @@ public static partial class KeycloakSecurity
             var digests = trust.MaterialSha256ByIdentity.ToBuilder();
             foreach (var package in Profile(candidate.Recipe).RequiredPackages)
                 digests[package.MaterialId!] = package.Sha256;
-            digests["apk-index"] = candidate.State.SnapshotDigest;
-            digests["runtime-resolution"] = Hash(candidate.Write());
+            digests[RuntimeUpdatePolicy.IndexMaterialId] = candidate.State.SnapshotDigest;
+            digests[RuntimePackageResolution.MaterialId] = Hash(candidate.Write());
             return await CaptureCoreAsync(candidate.Recipe, trust with { MaterialSha256ByIdentity = digests.ToImmutable() },
                 candidate.Bindings, ownedDirectory, candidate, cancellationToken).ConfigureAwait(false);
         }
@@ -229,7 +247,7 @@ public static partial class KeycloakSecurity
         recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
 
     private static HashSet<string> AlpinePaths(RuntimeUpdatePolicy update) =>
-        [RuntimeUpdatePolicy.Installed, "etc/apk/keys/" + update.SigningKeyName];
+        [RuntimeUpdatePolicy.Installed, update.SigningKeyPath];
 
     private static void Authorize(KeycloakSecurityRecipe seed, KeycloakMaterialTrustPolicy trust, RuntimeUpdatePolicy update,
         RuntimeUpdateState state)
@@ -238,15 +256,15 @@ public static partial class KeycloakSecurity
         KeycloakRecipeValidation.Validate(trust);
         var now = DateTimeOffset.UtcNow;
         var policyDigest = Hash(update.Write());
-        if (seed.KeycloakVersion != "26.8.2" || update.Platform != seed.SourceImage.Platform
+        if (seed.KeycloakVersion != RuntimeUpdatePolicy.KeycloakVersion || update.Platform != seed.SourceImage.Platform
             || update.SeedRecipeSha256 != Hash(KeycloakCanonicalJson.Write(seed))
             || update.OwnerApprovalReference != trust.OwnerApprovalReference
             || trust.MaterialSha256ByIdentity.GetValueOrDefault(RuntimeUpdatePolicy.MaterialId) != policyDigest
             || !trust.SigningFingerprints.Contains(update.SigningFingerprint) || trust.WithdrawnKeys.Contains(update.SigningFingerprint)
             || !trust.SigningAlgorithms.Contains(update.Algorithm)
             || Profile(seed).RepositorySnapshots.Single().SigningFingerprint != update.SigningFingerprint
-            || Profile(seed).RepositorySnapshots.Single().ExactHttpsUri != update.Repository + "APKINDEX.tar.gz"
-            || state is null || state.IndexUri != update.Repository + "APKINDEX.tar.gz"
+            || Profile(seed).RepositorySnapshots.Single().ExactHttpsUri != update.IndexUri
+            || state is null || state.IndexUri != update.IndexUri
             || !RuntimeUpdatePolicy.Digest(state.SnapshotDigest) || state.AcquiredUtc.Offset != TimeSpan.Zero
             || state.AcquiredUtc > now || now - state.AcquiredUtc > TimeSpan.FromSeconds(update.MaxAgeSeconds))
             throw KeycloakDiagnostics.Failure(KeycloakFailureCode.ProvenanceRejected, KeycloakSafePhase.Acquisition,
@@ -273,7 +291,7 @@ public static partial class KeycloakSecurity
 
         var rolling = RollingIds(seed);
         foreach (var item in seed.MaterialReferences)
-            if (!item.CapturedHostInput || item.Id is "runtime-resolution" or RuntimeUpdatePolicy.MaterialId
+            if (!item.CapturedHostInput || item.Id is RuntimePackageResolution.MaterialId or RuntimeUpdatePolicy.MaterialId
                 || (!rolling.Contains(item.Id) && trust.MaterialSha256ByIdentity.GetValueOrDefault(item.Id) != item.Sha256))
                 throw KeycloakDiagnostics.Failure(KeycloakFailureCode.ProvenanceRejected, KeycloakSafePhase.Acquisition,
                     RuntimeUpdatePolicy.Template, KeycloakEffectState.None,
@@ -286,9 +304,9 @@ public static partial class KeycloakSecurity
     {
         var limits = seed.ResourceLimits;
         var profile = Profile(seed);
-        var key = Target(baseline, "etc/apk/keys/" + update.SigningKeyName);
-        var installed = AlpineRepository.Inventory(Target(baseline, RuntimeUpdatePolicy.Installed), true, token);
-        var index = await ReadAsync("apk-index", AlpineRepository.IndexLimit).ConfigureAwait(false);
+        var key = Target(baseline, update.SigningKeyPath);
+        var installed = AlpineRepository.Inventory(Target(baseline, RuntimeUpdatePolicy.Installed), installed: true, token);
+        var index = await ReadAsync(RuntimeUpdatePolicy.IndexMaterialId, AlpineRepository.IndexLimit).ConfigureAwait(false);
         Require(Hash(index) == state.SnapshotDigest, "Acquired snapshot differs.");
         var candidates = AlpineRepository.Index(index, key, update, limits, token);
         var architecture = RuntimeUpdatePolicy.Architecture(update.Platform);
@@ -297,13 +315,13 @@ public static partial class KeycloakSecurity
         if (selected.Any(item => item.Architecture != architecture))
             throw KeycloakDiagnostics.Failure(KeycloakFailureCode.Unsupported, KeycloakSafePhase.Acquisition,
                 RuntimeUpdatePolicy.Template, KeycloakEffectState.None, "Use target-specific Alpine index records for all six packages.");
-        var hashes = new Dictionary<string, string>(StringComparer.Ordinal) { ["apk-index"] = state.SnapshotDigest };
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal) { [RuntimeUpdatePolicy.IndexMaterialId] = state.SnapshotDigest };
         var portableBinsh = installed.SingleOrDefault(p => p.IsPortableBinsh);
         var installedSelection = new List<AlpinePackage>();
         var packages = ImmutableArray.CreateBuilder<RuntimePackageSpec>();
         foreach (var item in selected.OrderBy(x => x.Name, StringComparer.Ordinal))
         {
-            var id = "apk-" + item.Name;
+            var id = RuntimeUpdatePolicy.PackageMaterialId(item.Name);
             var bytes = await ReadAsync(id, AlpineRepository.PackageLimit).ConfigureAwait(false);
             var hash = Hash(bytes);
             var rule = update.Packages.Single(x => x.Name == item.Name);
@@ -335,7 +353,7 @@ public static partial class KeycloakSecurity
             ReviewedRecipeId = Hash(KeycloakCanonicalJson.Write(recipe)),
             LocalInputs = [.. bindings.LocalInputs.Select(b => b with { Sha256 = hashes.GetValueOrDefault(b.MaterialId, b.Sha256) })]
         };
-        var inventory = installed.Where(x => !hashes.ContainsKey("apk-" + x.Name)).Concat(installedSelection);
+        var inventory = installed.Where(x => !hashes.ContainsKey(RuntimeUpdatePolicy.PackageMaterialId(x.Name))).Concat(installedSelection);
         return new(seed, update, state, recipe, inputs, [.. inventory.OrderBy(x => x.Name, StringComparer.Ordinal)]);
 
         async Task<byte[]> ReadAsync(string id, int ceiling)

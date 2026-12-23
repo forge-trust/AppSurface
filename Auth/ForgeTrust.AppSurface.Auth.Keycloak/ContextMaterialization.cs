@@ -252,7 +252,7 @@ internal static class ContextMaterialization
         Require(limits.MaxFileBytes is > 0 and <= 1024L * 1024 * 1024 && limits.MaxAggregateBytes is > 0 and <= 1024L * 1024 * 1024 && limits.MaxFiles is > 0 and <= 65536 && limits.EffectiveDeadline > TimeSpan.Zero && limits.EffectiveDeadline <= TimeSpan.FromSeconds(300), "Context bounds are unsupported.");
         Require(input.Platform is ContextPlatform.LinuxArm64 or ContextPlatform.LinuxAmd64, "Unsupported platform.");
         Require(input.CapturedApks.IsEmpty ? input.KeycloakVersion == "26.7.2"
-            : input.KeycloakVersion == "26.8.2" && !input.ThemeOnly && input.CapturedDebs.IsEmpty
+            : input.KeycloakVersion == RuntimeUpdatePolicy.KeycloakVersion && !input.ThemeOnly && input.CapturedDebs.IsEmpty
                 && input.CapturedApks.Select(x => x.Name).Order(StringComparer.Ordinal)
                     .SequenceEqual(RuntimeUpdatePolicy.Names.Select(x => x + ".apk").Order(StringComparer.Ordinal)), "Unsupported Keycloak runtime packages.");
         Require(input.Source.Files.Length <= limits.MaxFiles && input.Source.Files.Length > 0, "Source file count exceeds bound.");
