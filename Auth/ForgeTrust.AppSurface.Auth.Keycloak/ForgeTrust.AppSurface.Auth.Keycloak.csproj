@@ -3,10 +3,13 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <DefineConstants>$(DefineConstants);APPSURFACE_EMBEDDED_PATH_UTILS</DefineConstants>
     <PackageDescription>Captured, verified Keycloak security recipes, deterministic archive transformation, and exact-image inspection without Aspire dependencies.</PackageDescription>
     <PackageTags>appsurface;dotnet;authentication;keycloak;oci</PackageTags>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Link only the lexical helper so the standalone package keeps its existing runtime dependencies. -->
+    <Compile Include="../../ForgeTrust.AppSurface.Core/PathUtils.Lexical.cs" Link="PathUtils.Lexical.cs" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Keycloak.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Aspire.Keycloak" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker" />
