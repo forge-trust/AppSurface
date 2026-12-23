@@ -149,6 +149,8 @@ public sealed class CoverageArtifactStoreDeletedRunTests
     {
         using var fixture = new Fixture();
         var seed = await fixture.RegisterAsync("deleted");
+        // Create both outputs while their file IDs must be distinct, or the new run can supersede every copy.
+        var refused = fixture.CreateRun("refused");
         Directory.Delete(seed.OutputPath, recursive: true);
         fixture.ChangeRegistry(registry =>
         {
@@ -161,7 +163,6 @@ public sealed class CoverageArtifactStoreDeletedRunTests
                 registrations.Add(copy);
             }
         });
-        var refused = fixture.CreateRun("refused");
         await Assert.ThrowsAsync<InvalidDataException>(() => fixture.Store.RegisterAsync(refused, CancellationToken.None));
         Assert.False(fixture.Store.GetStatus().IsComplete);
 
