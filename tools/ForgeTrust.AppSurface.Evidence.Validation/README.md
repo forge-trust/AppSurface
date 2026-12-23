@@ -738,7 +738,8 @@ On Ubuntu, a separate comparison measured Python's ZIP behavior against the .NET
 `ZipArchive` reader. Python accepts stored, deflate, BZIP2 and LZMA, while `ZipArchive` rejects BZIP2 and
 LZMA and accepts method 9, which Python rejects. The production file app's sole ZIP reader is the
 [SharpCompress implementation](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/CoverageHistoryData.cs),
-using the approved [exact SharpCompress 0.50.11 pin](https://github.com/forge-trust/AppSurface/blob/main/Directory.Packages.props).
+using the [exact SharpCompress 0.50.12 pin](https://github.com/forge-trust/AppSurface/blob/main/Directory.Packages.props)
+to address the [Zip64 reader advisory](https://github.com/adamhathcock/sharpcompress/security/advisories/GHSA-5rmx-wmjg-v3rg).
 Its resolved [file-app package graph](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/packages.lock.json)
 contains no `net10.0` transitive package entries. The SharpCompress reader explicitly limits ZIP methods
 to the Python-supported set before decoding, so method 9 remains invalid. Stored and deflate archives remain

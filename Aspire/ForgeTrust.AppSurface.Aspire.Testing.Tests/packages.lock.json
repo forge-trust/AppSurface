@@ -163,8 +163,8 @@
       },
       "MessagePack.Annotations": {
         "type": "Transitive",
-        "resolved": "2.5.307",
-        "contentHash": "kIGiwydfCKWRim1ZoFbZ1qVHDHrQfXdJ+FEFVPEqse/XzvPT7lVUjIb1LOuocP3Tx1+PtFEdEandRhxB64Xd4A=="
+        "resolved": "2.5.315",
+        "contentHash": "FNR3qhgH7Xi7Rl5CMu5wqOyGGk7GX+BlT8fxQyRB5UhzsKfMsESsEpIdgh89/uQ+G6YLS8dW9L6TazPbmM7uxw=="
       },
       "Microsoft.CodeCoverage": {
         "type": "Transitive",
@@ -755,7 +755,7 @@
       "forgetrust.appsurface.core": {
         "type": "Project",
         "dependencies": {
-          "CliWrap": "[3.10.1, )",
+          "CliWrap": "[3.12.0, )",
           "Microsoft.Extensions.Hosting": "[10.0.16, )",
           "Microsoft.Extensions.Logging.Console": "[10.0.16, )"
         }
@@ -897,9 +897,9 @@
       },
       "CliWrap": {
         "type": "CentralTransitive",
-        "requested": "[3.10.1, )",
-        "resolved": "3.10.1",
-        "contentHash": "C+WzXwzpQsJVNqvuh19ZO/bw/vR43L+DC/CmvK+PATUBkail2AWYE6an17dOGgWaVGzF9sU28YwRwfNfkPrQdg=="
+        "requested": "[3.12.0, )",
+        "resolved": "3.12.0",
+        "contentHash": "1nP3DbZV71dsmwEICkv4B+JVaXIcWKba82RDT4/zmYQw5887anaYv4elXwqQUgjvaz+dFimsao0suJRSpqk3qw=="
       },
       "KubernetesClient": {
         "type": "CentralTransitive",
@@ -913,11 +913,11 @@
       },
       "MessagePack": {
         "type": "CentralTransitive",
-        "requested": "[2.5.307, )",
-        "resolved": "2.5.307",
-        "contentHash": "P9LNJ2bz/wx8J5W0EQW4Bh7G5BiEikXiiDqGvw/WOMRyRI0QcxVvRM4XkqhidGJG6uzMT7iF89o0uYGLwmGifQ==",
+        "requested": "[2.5.315, )",
+        "resolved": "2.5.315",
+        "contentHash": "KMJWYQ1uEOX3wImblmwSgzbDHmn2/CuM3wBNjJpA2KMpo0+MRx/NCdGWbHU6Il9ZJ/JB2XOpH4jWJ8+MQNYhQw==",
         "dependencies": {
-          "MessagePack.Annotations": "2.5.307",
+          "MessagePack.Annotations": "2.5.315",
           "Microsoft.NET.StringTools": "17.6.3"
         }
       },

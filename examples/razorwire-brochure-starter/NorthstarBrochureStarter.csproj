@@ -12,6 +12,8 @@
 
   <ItemGroup>
     <PackageReference Include="ForgeTrust.RazorWire" Version="$(RazorWirePackageVersion)" />
+    <!-- RazorWire 0.1.0 otherwise resolves CliWrap 3.10.1, affected by GHSA-jv6r-pvrw-6pw4. -->
+    <PackageReference Include="CliWrap" Version="3.12.0" />
   </ItemGroup>
 
 </Project>
