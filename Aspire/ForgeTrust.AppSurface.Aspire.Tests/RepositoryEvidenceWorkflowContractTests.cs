@@ -1975,10 +1975,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
     }
 
     /// <summary>
-    /// The pnpm and Node.js setup steps are repeated across the repository's ordinary workflows. Pins the pnpm version to
-    /// <c>Web/package.json</c>'s <c>packageManager</c> and every Node.js major to one value, so a toolchain bump that misses
-    /// a copy fails here instead of running that workflow's web build on a different toolchain. The evidence-profile
-    /// study workflows take their versions as inputs on purpose and are excluded.
+    /// Checks each pnpm setup against the checkout it builds. Ordinary workflows use the current Web manifest.
+    /// The untimed replay must check out the recorded fixture and use the pnpm version from its receipt.
+    /// All fixed Node.js majors must agree. The paired study workflows take their versions as inputs.
     /// </summary>
     [Fact]
     public void WorkflowWebToolchainPinsMatchThePackageManagerDeclaration()
@@ -1989,7 +1988,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.StartsWith("pnpm@", packageManager, StringComparison.Ordinal);
         var pnpmVersion = packageManager["pnpm@".Length..];
         var pnpmPins = new List<string>();
+        var replayPnpmPins = new List<string>();
         var nodePins = new List<string>();
+        const string replayFile = "evidence-profile-replay.yml";
         foreach (var file in Directory.EnumerateFiles(TestPathUtils.PathUnder(repository, ".github", "workflows"), "*.yml")
             .Where(file => !Path.GetFileName(file).StartsWith("evidence-profile-study", StringComparison.Ordinal)))
         {
@@ -2005,7 +2006,13 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
                     var name = step.Children.TryGetValue(new YamlScalarNode("name"), out var named) ? named.AsScalar() : uses.AsScalar();
                     var location = $"{Path.GetFileName(file)} step '{name}'";
                     if (uses.AsScalar().StartsWith("pnpm/action-setup@", StringComparison.Ordinal))
-                        pnpmPins.Add(location + " pnpm " + with["version"].AsScalar());
+                    {
+                        var version = with["version"].AsScalar();
+                        if (Path.GetFileName(file) == replayFile)
+                            replayPnpmPins.Add(version);
+                        else
+                            pnpmPins.Add(location + " pnpm " + version);
+                    }
                     else if (uses.AsScalar().StartsWith("actions/setup-node@", StringComparison.Ordinal))
                         nodePins.Add(location + " node " + with["node-version"].AsScalar());
                 }
@@ -2014,6 +2021,14 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
 
         Assert.NotEmpty(pnpmPins);
         Assert.All(pnpmPins, pin => Assert.EndsWith(" pnpm " + pnpmVersion, pin, StringComparison.Ordinal));
+        using var receipt = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(
+            repository, ".github", "studies", "issue-780", "untimed-replay-parity.json")));
+        var replay = LoadWorkflow(repository, replayFile);
+        var replaySteps = replay["jobs"].AsMapping()["package-gate"].AsMapping()["steps"].AsSequence();
+        Assert.Equal("${{ env.FIXTURE_HEAD }}", FindStep(replaySteps, "Checkout code")["with"].AsMapping()["ref"].AsScalar());
+        Assert.Equal(receipt.RootElement.GetProperty("fixtureHead").GetString(), replay["env"].AsMapping()["FIXTURE_HEAD"].AsScalar());
+        var toolchain = receipt.RootElement.GetProperty("runnerFacts").GetProperty("replay").GetProperty("toolchain");
+        Assert.Equal(toolchain.GetProperty("pnpm").GetString(), Assert.Single(replayPnpmPins));
         Assert.NotEmpty(nodePins);
         Assert.Single(nodePins.Select(pin => pin[(pin.LastIndexOf(" node ", StringComparison.Ordinal) + 6)..]).Distinct(StringComparer.Ordinal));
     }
