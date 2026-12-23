@@ -339,18 +339,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         var store = TestPathUtils.PathUnder(repository.Root, "audit-fallback-store");
         var artifacts = TestPathUtils.PathUnder(repository.Root, "audit-fallback-artifacts");
         var registrations = Registrations(producer);
-        string key;
-        await using (var seed = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
-            new Dictionary<string, string>(), ReuseOptions(repository.Root, store), _ => artifacts, CancellationToken.None))
-        {
-            key = Assert.IsType<string>(Assert.Single(seed.Decisions).ProducerKey);
-            Assert.True(await seed.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration, TimeProvider.System,
-                seed.GetWriter(declaration)), CancellationToken.None);
-            Assert.True(await seed.BeforeCleanupAsync(true, CancellationToken.None));
-            Assert.Equal(EvidenceExecutionVerdict.Passed, (await seed.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None)).ExecutionVerdict);
-        }
+        var key = await SeedReceiptAsync(plan, registrations, ReuseOptions(repository.Root, store), artifacts);
 
         var identity = await BuildIdentityAsync(repository.Root, plan, declaration);
         var prior = Assert.IsType<EvidenceReceiptState>(EvidenceReceiptQuota.ReadAuthority(store, identity.RepositoryNamespace, key));
@@ -754,12 +743,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         await repository.WriteAsync("src/input.txt", "child acknowledgement failure input");
         await repository.CommitAsync();
         var producer = new PublishingProbeProducer();
-        var declaration = ArtifactDeclaration(producer.Id) with
-        {
-            Kind = "coverage",
-            CoverageGate = new EvidenceCoverageGateRequirements(95, 85),
-            CoverageExecution = new EvidenceCoverageExecutionOptions { CooperativeChildLifetime = true },
-        };
+        var declaration = CooperativeChildDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
         var store = TestPathUtils.PathUnder(repository.Root, "child-ack-fault-store");
         var artifacts = TestPathUtils.PathUnder(repository.Root, "child-ack-fault-artifacts");
@@ -1014,18 +998,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         var artifacts = TestPathUtils.PathUnder(repository.Root, "audit-publication-artifacts");
         var registrations = Registrations(producer);
         var options = ReuseOptions(repository.Root, store);
-        string key;
-        await using (var seed = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
-            new Dictionary<string, string>(), options, _ => artifacts, CancellationToken.None))
-        {
-            key = Assert.IsType<string>(Assert.Single(seed.Decisions).ProducerKey);
-            Assert.True(await seed.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration,
-                TimeProvider.System, seed.GetWriter(declaration)), CancellationToken.None);
-            Assert.True(await seed.BeforeCleanupAsync(true, CancellationToken.None));
-            Assert.Equal(EvidenceExecutionVerdict.Passed, (await seed.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None)).ExecutionVerdict);
-        }
+        var key = await SeedReceiptAsync(plan, registrations, options, artifacts);
 
         var identity = await BuildIdentityAsync(repository.Root, plan, declaration);
         var auditOptions = options with { VerifyReuse = true };
@@ -1114,12 +1087,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         await repository.WriteAsync("src/input.txt", "child settlement timeout input");
         await repository.CommitAsync();
         var producer = new PublishingProbeProducer();
-        var declaration = ArtifactDeclaration(producer.Id) with
-        {
-            Kind = "coverage",
-            CoverageGate = new EvidenceCoverageGateRequirements(95, 85),
-            CoverageExecution = new EvidenceCoverageExecutionOptions { CooperativeChildLifetime = true },
-        };
+        var declaration = CooperativeChildDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
         var store = TestPathUtils.PathUnder(repository.Root, "child-settlement-timeout-store");
         var artifacts = TestPathUtils.PathUnder(repository.Root, "child-settlement-timeout-artifacts");
@@ -1181,13 +1149,8 @@ public sealed class EvidenceReuseSessionCoverageTests
         var store = TestPathUtils.PathUnder(repository.Root, "receipt-store");
         var artifacts = TestPathUtils.PathUnder(repository.Root, "artifacts");
         Directory.CreateDirectory(artifacts);
-        var options = new EvidenceProducerReuseOptions(true, repository.Root, store, TimeSpan.FromSeconds(2),
-            TimeSpan.FromMilliseconds(100), false, false, ReadOnlyMemory<byte>.Empty, TimeProvider.System)
-        { GetEnvironmentVariable = static _ => null };
-        var registrations = new Dictionary<string, EvidenceReuseProducerRegistration>(StringComparer.Ordinal)
-        {
-            [producer.Id] = new(producer, "implementation-v1", new Dictionary<string, string>()),
-        };
+        var options = ReuseOptions(repository.Root, store);
+        var registrations = RegistrationsWithoutTools(producer);
 
         await using var session = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
             new Dictionary<string, string>(), options, _ => artifacts, CancellationToken.None);
@@ -1209,19 +1172,13 @@ public sealed class EvidenceReuseSessionCoverageTests
         await repository.WriteAsync("src/input.txt", "valid declared input");
         await repository.CommitAsync();
         var producer = new PreparationProbeProducer();
-        var declaration = new EvidenceProducerDeclaration(producer.Id, "check", "1", [], ["assertion"], [], 10)
-        { Inputs = new EvidenceProducerInputs(["src/**"], []) };
+        var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
         var store = TestPathUtils.PathUnder(repository.Root, "receipt-store");
         var artifacts = TestPathUtils.PathUnder(repository.Root, "artifacts");
         Directory.CreateDirectory(artifacts);
-        var options = new EvidenceProducerReuseOptions(true, repository.Root, store, TimeSpan.FromSeconds(2),
-            TimeSpan.FromMilliseconds(100), false, false, ReadOnlyMemory<byte>.Empty, TimeProvider.System)
-        { GetEnvironmentVariable = static _ => null };
-        var registrations = new Dictionary<string, EvidenceReuseProducerRegistration>(StringComparer.Ordinal)
-        {
-            [producer.Id] = new(producer, "implementation-v1", new Dictionary<string, string> { ["tool"] = "tool-v1" }),
-        };
+        var options = ReuseOptions(repository.Root, store);
+        var registrations = Registrations(producer);
 
         await using var session = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
             new Dictionary<string, string>(), options, _ => artifacts, CancellationToken.None);
@@ -1254,19 +1211,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         var originalArtifacts = TestPathUtils.PathUnder(repository.Root, "original-artifacts");
         var restoredArtifacts = TestPathUtils.PathUnder(repository.Root, "refused-artifacts");
         var options = ReuseOptions(repository.Root, store);
-        string key;
-        await using (var seed = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
-            new Dictionary<string, string>(), options, _ => originalArtifacts, CancellationToken.None))
-        {
-            key = Assert.IsType<string>(Assert.Single(seed.Decisions).ProducerKey);
-            Assert.True(await seed.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration,
-                TimeProvider.System, seed.GetWriter(declaration)), CancellationToken.None);
-            Assert.True(await seed.BeforeCleanupAsync(true, CancellationToken.None));
-            var completed = await seed.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None);
-            Assert.Equal(EvidenceExecutionVerdict.Passed, completed.ExecutionVerdict);
-        }
+        var key = await SeedReceiptAsync(plan, registrations, options, originalArtifacts);
         var identity = await BuildIdentityAsync(repository.Root, plan, declaration);
         var authority = Assert.IsType<EvidenceReceiptState>(EvidenceReceiptQuota.ReadAuthority(
             store, identity.RepositoryNamespace, key));
@@ -1303,34 +1248,17 @@ public sealed class EvidenceReuseSessionCoverageTests
         await repository.WriteAsync("src/input.txt", "receipt input");
         await repository.CommitAsync();
         var producer = new PublishingProbeProducer();
-        var declaration = new EvidenceProducerDeclaration(producer.Id, "check", "1", [], ["assertion"],
-            [new EvidenceArtifactSlot("report", "reports", "text/plain", true, 1024)], 10)
-        { Inputs = new EvidenceProducerInputs(["src/**"], []) };
+        var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
         var store = TestPathUtils.PathUnder(repository.Root, "receipt-store");
         var firstArtifacts = TestPathUtils.PathUnder(repository.Root, "first-artifacts");
         var restoredArtifacts = TestPathUtils.PathUnder(repository.Root, "restored-artifacts");
         Directory.CreateDirectory(firstArtifacts);
         Directory.CreateDirectory(restoredArtifacts);
-        var registration = new EvidenceReuseProducerRegistration(producer, "implementation-v1", new Dictionary<string, string>());
-        var registrations = new Dictionary<string, EvidenceReuseProducerRegistration>(StringComparer.Ordinal) { [producer.Id] = registration };
-        var options = new EvidenceProducerReuseOptions(true, repository.Root, store, TimeSpan.FromSeconds(2),
-            TimeSpan.FromMilliseconds(100), false, false, ReadOnlyMemory<byte>.Empty, TimeProvider.System)
-        { GetEnvironmentVariable = static _ => null };
+        var registrations = RegistrationsWithoutTools(producer);
+        var options = ReuseOptions(repository.Root, store);
 
-        await using (var fresh = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
-            new Dictionary<string, string>(), options, _ => firstArtifacts, CancellationToken.None))
-        {
-            Assert.Equal(EvidenceProducerReuseStatus.Miss, Assert.Single(fresh.Decisions).Status);
-            Assert.True(await fresh.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration,
-                TimeProvider.System, fresh.GetWriter(declaration)), CancellationToken.None);
-            Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
-            Assert.True(await fresh.BeforeCleanupAsync(true, CancellationToken.None));
-            var completed = await fresh.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None);
-            Assert.Equal(EvidenceExecutionVerdict.Passed, completed.ExecutionVerdict);
-        }
+        await SeedReceiptAsync(plan, registrations, options, firstArtifacts);
 
         await using (var restored = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
             new Dictionary<string, string>(), options, _ => restoredArtifacts, CancellationToken.None))
@@ -1378,33 +1306,17 @@ public sealed class EvidenceReuseSessionCoverageTests
         await repository.WriteAsync("src/input.txt", "receipt input");
         await repository.CommitAsync();
         var producer = new PublishingProbeProducer();
-        var declaration = new EvidenceProducerDeclaration(producer.Id, "check", "1", [], ["assertion"],
-            [new EvidenceArtifactSlot("report", "reports", "text/plain", true, 1024)], 10)
-        { Inputs = new EvidenceProducerInputs(["src/**"], []) };
+        var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
         var store = TestPathUtils.PathUnder(repository.Root, "receipt-store");
         var firstArtifacts = TestPathUtils.PathUnder(repository.Root, "first-artifacts");
         var rejectedRestore = TestPathUtils.PathUnder(repository.Root, "rejected-restore");
         Directory.CreateDirectory(firstArtifacts);
         Directory.CreateDirectory(rejectedRestore);
-        var registration = new EvidenceReuseProducerRegistration(producer, "implementation-v1", new Dictionary<string, string>());
-        var registrations = new Dictionary<string, EvidenceReuseProducerRegistration>(StringComparer.Ordinal) { [producer.Id] = registration };
-        var options = new EvidenceProducerReuseOptions(true, repository.Root, store, TimeSpan.FromSeconds(2),
-            TimeSpan.FromMilliseconds(100), false, false, ReadOnlyMemory<byte>.Empty, TimeProvider.System)
-        { GetEnvironmentVariable = static _ => null };
-        string key;
+        var registrations = RegistrationsWithoutTools(producer);
+        var options = ReuseOptions(repository.Root, store);
 
-        await using (var fresh = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
-            new Dictionary<string, string>(), options, _ => firstArtifacts, CancellationToken.None))
-        {
-            key = Assert.Single(fresh.Decisions).ProducerKey!;
-            Assert.True(await fresh.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration,
-                TimeProvider.System, fresh.GetWriter(declaration)), CancellationToken.None);
-            Assert.True(await fresh.BeforeCleanupAsync(true, CancellationToken.None));
-            Assert.Equal(EvidenceExecutionVerdict.Passed, (await fresh.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None)).ExecutionVerdict);
-        }
+        var key = await SeedReceiptAsync(plan, registrations, options, firstArtifacts);
 
         var identity = await EvidenceProducerIdentityBuilder.BuildAsync(new EvidenceProducerIdentityRequest(repository.Root,
             plan, declaration, "implementation-v1", new Dictionary<string, string>(), new Dictionary<string, string>(),
@@ -1496,17 +1408,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         var restore = TestPathUtils.PathUnder(repository.Root, "readonly-hit-restore");
         var registrations = Registrations(producer);
         var writable = ReuseOptions(repository.Root, store);
-        await using (var seed = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
-            new Dictionary<string, string>(), writable, _ => published, CancellationToken.None))
-        {
-            Assert.Equal(EvidenceProducerReuseStatus.Miss, Assert.Single(seed.Decisions).Status);
-            Assert.True(await seed.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration,
-                TimeProvider.System, seed.GetWriter(declaration)), CancellationToken.None);
-            Assert.True(await seed.BeforeCleanupAsync(true, CancellationToken.None));
-            Assert.Equal(EvidenceExecutionVerdict.Passed, (await seed.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None)).ExecutionVerdict);
-        }
+        await SeedReceiptAsync(plan, registrations, writable, published);
 
         var before = SnapshotStore(store);
         await using var readOnly = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
@@ -1583,18 +1485,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         await File.WriteAllTextAsync(sentinel, "outside sentinel");
         var registrations = Registrations(producer);
         var options = ReuseOptions(repository.Root, store);
-        string key;
-        await using (var seed = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
-            new Dictionary<string, string>(), options, _ => published, CancellationToken.None))
-        {
-            key = Assert.IsType<string>(Assert.Single(seed.Decisions).ProducerKey);
-            Assert.True(await seed.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration,
-                TimeProvider.System, seed.GetWriter(declaration)), CancellationToken.None);
-            Assert.True(await seed.BeforeCleanupAsync(true, CancellationToken.None));
-            Assert.Equal(EvidenceExecutionVerdict.Passed, (await seed.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None)).ExecutionVerdict);
-        }
+        var key = await SeedReceiptAsync(plan, registrations, options, published);
 
         var identity = await BuildIdentityAsync(repository.Root, plan, declaration);
         var authorityBefore = EvidenceReceiptQuota.ReadAuthority(store, identity.RepositoryNamespace, key);
@@ -1633,12 +1524,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         await repository.CommitAsync();
         const string secretMarker = "private-channel-start-marker";
         var producer = new PublishingProbeProducer();
-        var declaration = ArtifactDeclaration(producer.Id) with
-        {
-            Kind = "coverage",
-            CoverageGate = new EvidenceCoverageGateRequirements(95, 85),
-            CoverageExecution = new EvidenceCoverageExecutionOptions { CooperativeChildLifetime = true },
-        };
+        var declaration = CooperativeChildDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
         var store = TestPathUtils.PathUnder(repository.Root, "channel-failure-store");
         var artifacts = TestPathUtils.PathUnder(repository.Root, "channel-failure-artifacts");
@@ -1661,6 +1547,40 @@ public sealed class EvidenceReuseSessionCoverageTests
         Assert.Null(EvidenceReceiptQuota.ReadAuthority(store, identity.RepositoryNamespace, key)?.InFlightExecutionId);
     }
 
+    // Finish and dispose the initial session before the test inspects or modifies its receipt.
+    private static async Task<string> SeedReceiptAsync(
+        EvidencePlan plan,
+        IReadOnlyDictionary<string, EvidenceReuseProducerRegistration> registrations,
+        EvidenceProducerReuseOptions options,
+        string artifactDirectory)
+    {
+        var declaration = Assert.Single(plan.Profile.Producers);
+        var producer = registrations[declaration.Id].Producer;
+        await using var session = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
+            new Dictionary<string, string>(), options, _ => artifactDirectory, CancellationToken.None);
+        var decision = Assert.Single(session.Decisions);
+        Assert.Equal(EvidenceProducerReuseStatus.Miss, decision.Status);
+        var key = Assert.IsType<string>(decision.ProducerKey);
+
+        Assert.True(await session.BeginExecutionAsync(CancellationToken.None));
+        var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration,
+            TimeProvider.System, session.GetWriter(declaration)), CancellationToken.None);
+        Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
+        Assert.True(await session.BeforeCleanupAsync(true, CancellationToken.None));
+        var completed = await session.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
+            metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None);
+        Assert.Equal(EvidenceExecutionVerdict.Passed, completed.ExecutionVerdict);
+        return key;
+    }
+
+    private static EvidenceProducerDeclaration CooperativeChildDeclaration(string producerId)
+        => ArtifactDeclaration(producerId) with
+        {
+            Kind = "coverage",
+            CoverageGate = new EvidenceCoverageGateRequirements(95, 85),
+            CoverageExecution = new EvidenceCoverageExecutionOptions { CooperativeChildLifetime = true },
+        };
+
     private static EvidenceProducerDeclaration ArtifactDeclaration(string producerId)
         => new(producerId, "check", "1", [], ["assertion"],
             [new EvidenceArtifactSlot("report", "reports", "text/plain", true, 1024)], 10)
@@ -1670,6 +1590,12 @@ public sealed class EvidenceReuseSessionCoverageTests
         => producers.ToDictionary(producer => producer.Id,
             producer => new EvidenceReuseProducerRegistration(producer, "implementation-v1",
                 new Dictionary<string, string> { ["tool"] = "tool-v1" }), StringComparer.Ordinal);
+
+    private static Dictionary<string, EvidenceReuseProducerRegistration> RegistrationsWithoutTools(IEvidenceProducer producer)
+        => new(StringComparer.Ordinal)
+        {
+            [producer.Id] = new(producer, "implementation-v1", new Dictionary<string, string>()),
+        };
 
     private static EvidenceProducerDeclaration ProbeDeclaration(string producerId, string assertionId)
         => new(producerId, "check", "1", [], [assertionId], [], 10)
@@ -1955,22 +1881,10 @@ public sealed class EvidenceReuseSessionCoverageTests
         var firstPatch = Encoding.UTF8.GetBytes("diff --git a/src/input.txt b/src/input.txt\n--- a/src/input.txt\n+++ b/src/input.txt\n@@ -1 +1 @@\n-old\n+first\n");
         var changedPatch = Encoding.UTF8.GetBytes("diff --git a/src/input.txt b/src/input.txt\n--- a/src/input.txt\n+++ b/src/input.txt\n@@ -1 +1 @@\n-old\n+second\n");
         var firstPlan = WithCapturedPatch(initialPlan, firstPatch);
-        string firstKey;
         var firstIdentity = await BuildIdentityAsync(repository.Root, firstPlan, declaration, firstPlan.PatchSha256);
 
-        await using (var fresh = await EvidenceProducerReuseSession.PrepareAsync(firstPlan, Registrations(producer),
-            new Dictionary<string, string>(), ReuseOptions(repository.Root, store) with
-            { CapturedPatch = firstPatch }, _ => artifacts, CancellationToken.None))
-        {
-            firstKey = Assert.IsType<string>(Assert.Single(fresh.Decisions).ProducerKey);
-            Assert.True(await fresh.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(firstPlan, declaration,
-                TimeProvider.System, fresh.GetWriter(declaration)), CancellationToken.None);
-            Assert.True(await fresh.BeforeCleanupAsync(true, CancellationToken.None));
-            var completed = await fresh.CompleteAsync(EvidenceManifestBuilder.Build(firstPlan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None);
-            Assert.Equal(EvidenceExecutionVerdict.Passed, completed.ExecutionVerdict);
-        }
+        var firstKey = await SeedReceiptAsync(firstPlan, Registrations(producer),
+            ReuseOptions(repository.Root, store) with { CapturedPatch = firstPatch }, artifacts);
 
         var changedPlan = WithCapturedPatch(initialPlan, changedPatch);
         await using var changed = await EvidenceProducerReuseSession.PrepareAsync(changedPlan, Registrations(producer),
@@ -2001,18 +1915,7 @@ public sealed class EvidenceReuseSessionCoverageTests
         var store = TestPathUtils.PathUnder(repository.Root, "audit-intent-custody-store");
         var artifacts = TestPathUtils.PathUnder(repository.Root, "audit-intent-custody-artifacts");
         var registrations = Registrations(producer);
-        string key;
-        await using (var seed = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
-            new Dictionary<string, string>(), ReuseOptions(repository.Root, store), _ => artifacts, CancellationToken.None))
-        {
-            key = Assert.IsType<string>(Assert.Single(seed.Decisions).ProducerKey);
-            Assert.True(await seed.BeginExecutionAsync(CancellationToken.None));
-            var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration,
-                TimeProvider.System, seed.GetWriter(declaration)), CancellationToken.None);
-            Assert.True(await seed.BeforeCleanupAsync(true, CancellationToken.None));
-            Assert.Equal(EvidenceExecutionVerdict.Passed, (await seed.CompleteAsync(EvidenceManifestBuilder.Build(plan, [result],
-                metrics: new EvidenceExecutionMetrics { CleanupCompleted = true }), CancellationToken.None)).ExecutionVerdict);
-        }
+        var key = await SeedReceiptAsync(plan, registrations, ReuseOptions(repository.Root, store), artifacts);
 
         var identity = await BuildIdentityAsync(repository.Root, plan, declaration);
         await using var audit = await EvidenceProducerReuseSession.PrepareAsync(plan, registrations,
