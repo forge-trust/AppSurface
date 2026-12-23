@@ -197,11 +197,12 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         return true;
     }
 
-    private static bool MountSourceMatches(OwnedMount declared, string? observed) =>
+    /// <summary>Accepts Docker Desktop's VM prefix only for the read-only theme or isolated database reader bind.</summary>
+    internal static bool MountSourceMatches(OwnedMount declared, string? observed) =>
         observed == declared.Source
-        // Docker Desktop can report a translated VM path for the read-only live theme mount.
         || !declared.Volume && !declared.Writable
-            && declared.Target.StartsWith(AppSurfaceKeycloakThemeRegistrationState.ContainerDirectoryPrefix, StringComparison.Ordinal)
+            && (declared.Target == SupervisedPostgresDependency.ReaderTarget
+                || declared.Target.StartsWith(AppSurfaceKeycloakThemeRegistrationState.ContainerDirectoryPrefix, StringComparison.Ordinal))
             && observed == "/host_mnt" + declared.Source;
 
     internal static string UserId() => getuid().ToString(CultureInfo.InvariantCulture);

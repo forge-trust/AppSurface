@@ -48,6 +48,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     private volatile string? _terminalCode;
     private IResourceBuilder<KeycloakResource> _keycloak = null!;
     private bool _sealed;
+    private SupervisedPostgresDependency? _postgres;
     private readonly string _workerSource;
     private ImmutableDictionary<string, string> _publicInputs = ImmutableDictionary<string, string>.Empty;
 
@@ -219,6 +220,18 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     /// <exception cref="AppSurfaceKeycloakException">The workload is invalid or its name is already in use or reserved for the package.</exception>
     public IResourceBuilder<ExecutableResource> WithWeb(AppSurfaceKeycloakSupervisedWorkload workload) => AddWorkload(workload, web: true);
 
+    /// <summary>Opts the friend fixture into one host-owned PostgreSQL dependency after registering all four workloads.</summary>
+    /// <remarks>The order is migration, identity seed, database mapping and web. No extra workload or arbitrary host handle is accepted.</remarks>
+    internal void ComposePostgres()
+    {
+        if (_sealed || _postgres is not null || _options.PersistentVolumeName is not { } volume
+            || _clientMode != KeycloakClientMode.Confidential
+            || _workloads is not [var migration, _, var mapping, { Plan.IsWeb: true } web]
+            || !SupervisedPostgresDependency.HasDatabaseBindings(migration.Plan.Declaration, mapping.Plan.Declaration))
+            throw InvalidRegistration("Invalid database composition.", "Register migration, identity seed, mapping and web in order.");
+        _postgres = new(_builder, OwnerId, RunDirectory, volume, migration.Handle, mapping.Handle.Resource, web.Handle.Resource);
+    }
+
     private IResourceBuilder<ExecutableResource> AddWorkload(AppSurfaceKeycloakSupervisedWorkload workload, bool web)
     {
         ArgumentNullException.ThrowIfNull(workload);
@@ -342,6 +355,8 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         RealmReconciliation,
         RequiredSeed,
         WebStartup,
+        DatabaseReadiness,
+        DatabaseMigration,
         Monitoring,
         Shutdown
     }
@@ -365,9 +380,11 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     {
         var stop = deadline.Token;
         await ownership.VerifyStoppedAsync(stop);
+        if (_postgres is not null) await _postgres.VerifyDetachedAsync(_docker, stop);
         if (InjectUnverifiedStop) throw new IOException();
         if (BeforeCleanObservation is not null) await BeforeCleanObservation(stop);
         await ownership.VerifyStoppedAsync(stop);
+        if (_postgres is not null) await _postgres.VerifyDetachedAsync(_docker, stop);
         await ownership.RemoveStoppedAsync(stop);
         deadline.ThrowIfExpired();
         if (_stager.HasVerifiedRunDirectoryForCleanup())
@@ -388,6 +405,11 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         ValidatePublicWebOrigin(_options, _publicInputs);
         var allowed = new HashSet<IResource>(ReferenceEqualityComparer.Instance) { _keycloak.Resource, RealmReady.Resource.Resource };
         foreach (var item in _workloads) allowed.Add(item.Handle.Resource);
+        if (_postgres is not null)
+        {
+            if (!_builder.Resources.Contains(_postgres.Resource)) throw ForSupervisedExecution(OwnershipUnavailable);
+            allowed.Add(_postgres.Resource);
+        }
         if (_builder.Resources.Any(r => (r is ContainerResource or ExecutableResource or ProjectResource) && !allowed.Contains(r)))
             throw ForSupervisedExecution(OwnershipUnavailable);
         if (_workloads.Count == 0 || _workloads.All(w => w.Plan.IsWeb) || _workloads.Count(w => w.Plan.IsWeb) != 1)
@@ -409,6 +431,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             throw LegacyVolumeUnavailable();
         _lease = SupervisedVolumeLease.Acquire(_execution.LeaseRoot, daemon, volume ?? "disposable-" + OwnerId);
         if (_lease.HasActive) throw ForSupervisedExecution(OwnershipConflict);
+        if (_postgres is not null) await _postgres.PreflightAsync(_docker, ct);
         var existing = volume is not null ? await _docker.VolumeAsync(volume, ct) : null;
         if (legacyNamedVolume && existing is null) throw LegacyVolumeUnavailable();
         using var self = Process.GetCurrentProcess();
@@ -427,7 +450,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         }
         _privateValues = await _stager.StageInputsAsync(
             _bindings, _workloads.Select(item => item.Plan), publicConfiguration, _useHistoricalServerUser,
-            LifecycleObservation is { } observe ? token => observe("public-input-rejected", token) : null, ct);
+            LifecycleObservation is { } observe ? token => observe("public-input-rejected", token) : null, _postgres, ct);
         ct.ThrowIfCancellationRequested();
         ownership.MarkStagingComplete();
         await ObserveLifecycleAsync("staged", ct);
@@ -453,10 +476,17 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         if (!await RunPhaseAsync(FailurePhase.RealmReconciliation,
             () => CompleteRealmWorkerAsync(ownership, anchor.Id, ct))) return;
 
+        if (_postgres is not null && !await RunPhaseAsync(FailurePhase.DatabaseReadiness, async () =>
+            {
+                await _postgres.WaitAsync(_notifications!, _docker, ct);
+                await ObserveLifecycleAsync("postgres-ready", ct);
+            })) return;
+
         var runningContainers = new List<StartedContainer> { anchor, server };
         foreach (var workload in _workloads)
         {
-            var phase = workload.Plan.IsWeb ? FailurePhase.WebStartup : FailurePhase.RequiredSeed;
+            var phase = workload.Plan.IsWeb ? FailurePhase.WebStartup
+                : workload.Handle.Resource == _postgres?.Migration ? FailurePhase.DatabaseMigration : FailurePhase.RequiredSeed;
             if (!await RunPhaseAsync(phase, () => StartWorkloadAsync(ownership, anchor.Id, workload, runningContainers, ct)))
                 return;
         }
@@ -474,6 +504,11 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         }
         catch (OperationCanceledException) when (_work.IsCancellationRequested)
         {
+            return default;
+        }
+        catch (OperationCanceledException) when (phase is FailurePhase.DatabaseReadiness or FailurePhase.DatabaseMigration)
+        {
+            _failure.TrySetResult(new(OperationTimedOut, phase));
             return default;
         }
         catch
@@ -604,6 +639,11 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         var mounts = new List<OwnedMount>
             { Mount(plan.Payload), Mount(Public), Mount(State, writable: plan.StateWritable), Mount(EmptyNuGet) };
         if (plan.PrivateInput is { } privateInput) mounts.Add(Mount(privateInput.Mount));
+        if (_postgres is not null)
+        {
+            await _postgres.RequireHealthyAsync(_docker, ct);
+            _postgres.AddMounts(item.Handle.Resource, mounts);
+        }
         var container = await ownership.StartMemberAsync(anchorId, workload.Name, mounts,
             [plan.Payload.ContainerFile(workload.AssemblyName), .. workload.Arguments],
             _privateValues, ct, workload.Environment);
@@ -622,6 +662,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         // Unexpected exit of any long-lived container latches a host failure.
         while (!ct.IsCancellationRequested)
         {
+            if (_postgres is not null) await _postgres.RequireHealthyAsync(_docker, ct);
             foreach (var container in runningContainers)
             {
                 var observed = await _docker.ContainerStateAsync(container.Name, container.Id, OwnerId, ct);

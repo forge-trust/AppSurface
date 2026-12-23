@@ -1,5 +1,7 @@
 # Keycloak extracted-package replay
 
+The separate [PostgreSQL composition experiment](mixed-resource/README.md) runs from source and exercises host-owned database startup with supervised migration, identity and web workloads.
+
 The [#888 evidence summary](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) records the qualified profile, historical results, and retained concerns. These standalone fixture sources support local verification of a candidate package pair. Run the full repository gate separately.
 
 The measured setup used macOS ARM64, Linux ARM64 Docker, .NET SDK 10.0.402, Aspire 13.6.5, pinned Keycloak 26.7.2, and Playwright Chromium headless shell 1254. To prepare a new offline replay from this checkout, use host SDK 10.0.405 as pinned in [global.json](../../global.json) and keep the other inputs unchanged. The shared host fixture pin for the Keycloak release is in [replay_environment.py](replay_environment.py). The worker image pin remains in the [AppHost fixture](normal-supervised-apphost/Program.cs). The runner derives its tagged and digest-only forms from that shared pin and passes the tagged reference only for the tunnel theme.
