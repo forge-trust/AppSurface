@@ -159,7 +159,7 @@ internal static class ValidationProof
     internal static bool Equal(IReadOnlyDictionary<string, string> first, IReadOnlyDictionary<string, string> second) =>
         first.Count == second.Count && first.All(pair => second.TryGetValue(pair.Key, out var digest) && digest == pair.Value);
 
-    /// <summary>Reads exactly one bounded top-level JUnit report per project and checks the suite counts.</summary>
+    /// <summary>Reads one bounded JUnit report per project. Every retained case must belong to a counted suite.</summary>
     internal static IReadOnlyList<XElement> ReadJUnitReports(string output, int expectedProjectCount, CancellationToken cancellationToken)
     {
         const long maximumReportBytes = 16L * 1024 * 1024;
@@ -190,6 +190,8 @@ internal static class ValidationProof
             foreach (var testCase in reportCases)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (testCase.Parent!.Name.LocalName != "testsuite")
+                    throw new InvalidDataException("JUnit testcase must belong to a testsuite.");
                 // Retain assertion inputs only; testcase output and parent links must not retain every document.
                 cases.Add(new XElement("testcase", testCase.Attributes(),
                     testCase.Elements().Where(child => child.Name.LocalName is "failure" or "error" or "skipped")
@@ -203,8 +205,7 @@ internal static class ValidationProof
     /// <param name="root">A testsuite, or a testsuites container. Each suite owns its counters and descendant cases.</param>
     internal static void ValidateJUnitCounts(XElement root)
     {
-        IReadOnlyList<XElement> suites = root.Name.LocalName == "testsuite" ? [root] : root.Descendants().Where(node => node.Name.LocalName == "testsuite").ToArray();
-        foreach (var suite in suites)
+        foreach (var suite in root.DescendantsAndSelf().Where(node => node.Name.LocalName == "testsuite"))
         {
             var cases = suite.Descendants().Where(node => node.Name.LocalName == "testcase").ToArray();
             if (ReadCount(suite, "tests") != cases.Length

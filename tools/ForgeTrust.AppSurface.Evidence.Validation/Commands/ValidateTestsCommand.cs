@@ -48,9 +48,7 @@ internal sealed partial class ValidateTestsCommand(EvidenceValidationInvocation 
         Directory.CreateDirectory(root);
         await File.WriteAllBytesAsync(PathUtils.PathUnder(root, RepositoryEvidenceOutputLayout.PlanFileName),
             EvidenceCanonicalJson.Serialize(plan), token);
-        await using var host = EvidenceHostBootstrap.Create(plan, registration =>
-            registration.AddProducer(new RepositoryTestProducer(suite, settings, command)),
-            new EvidenceHostOptions(ArtifactDirectory: artifacts));
+        await using var host = RepositoryEvidenceWorkflow.CreateHost(plan, artifacts, settings, candidate: null, command);
         var manifest = await host.RunAsync(cancellationToken: token);
         await File.WriteAllBytesAsync(PathUtils.PathUnder(root, RepositoryEvidenceOutputLayout.ManifestFileName),
             EvidenceCanonicalJson.Serialize(manifest), CancellationToken.None);

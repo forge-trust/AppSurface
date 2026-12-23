@@ -319,11 +319,11 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         List<string> runArgs = installedCli is null
             ? [
                 "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                "--configuration", "Release", "--", "coverage", "run", "--solution", RepositorySolution.PathIn(root),
-                "--output", coverage, "--configuration", "Release",
+                "--configuration", "Release", "--",
             ]
-            : ["coverage", "run", "--solution", RepositorySolution.PathIn(root),
-                "--output", coverage, "--configuration", "Release"];
+            : [];
+        runArgs.AddRange(["coverage", "run", "--solution", RepositorySolution.PathIn(root),
+            "--output", coverage, "--configuration", "Release"]);
         // An exclusive or sole project uses its own host budget instead of the shared project budget.
         var slots = RepositoryCheckSettings.CoverageParallelism.ToString(CultureInfo.InvariantCulture);
         runArgs.AddRange(["--parallelism", slots, "--test-host-parallelism", slots]);
@@ -333,11 +333,11 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         runArgs.AddRange(["--exclusive-test-project-file", PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath)]);
         // Keep both slots busy even on a cold run. Only request priorities present in this checkout,
         // since the CLI rejects unmatched hints. The inventory is sorted by repository path.
-        foreach (var project in expectedProjects)
+        var priorityProjects = expectedProjects.Where(project => Path.GetFileName(project) is
+            "ForgeTrust.AppSurface.Aspire.Tests.csproj" or "ForgeTrust.AppSurface.Cli.Tests.csproj" or "ForgeTrust.AppSurface.Docs.Tests.csproj");
+        foreach (var project in priorityProjects)
         {
-            if (Path.GetFileName(project) is "ForgeTrust.AppSurface.Aspire.Tests.csproj"
-                or "ForgeTrust.AppSurface.Cli.Tests.csproj" or "ForgeTrust.AppSurface.Docs.Tests.csproj")
-                runArgs.AddRange(["--priority-test-project", project]);
+            runArgs.AddRange(["--priority-test-project", project]);
         }
 
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);

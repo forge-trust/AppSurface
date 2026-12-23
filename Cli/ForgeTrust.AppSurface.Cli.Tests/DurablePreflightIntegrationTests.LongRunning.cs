@@ -45,7 +45,15 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
 
         internal int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
         internal Task StartupBytesObserved => _startupBytesObserved.Task;
-        internal Task ClientClosed => _clientClosed.Task;
+
+        /// <summary>Waits for the physical close within the original preflight deadline, including time already spent opening.</summary>
+        /// <param name="elapsed">Time since the test began measuring the operation or caller cancellation.</param>
+        /// <exception cref="TimeoutException">The connection is still open when the budget expires.</exception>
+        internal Task WaitForClientCloseAsync(TimeSpan elapsed)
+        {
+            var remaining = DurableSchemaPreflightVerifier.TotalTimeout - elapsed;
+            return _clientClosed.Task.WaitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero);
+        }
 
         private async Task ServeAsync()
         {
@@ -96,11 +104,13 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
                 return;
             }
 
-            _stop.Cancel();
-            _listener.Stop();
-            _client?.Dispose();
-            try { await _server; }
-            finally { _stop.Dispose(); }
+            using (_stop)
+            {
+                _stop.Cancel();
+                _listener.Stop();
+                _client?.Dispose();
+                await _server;
+            }
         }
     }
     /// <summary>Groups deadline, connection, backend-exit, and expensive role-flag scenarios for parallel scheduling.</summary>
@@ -206,6 +216,14 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
         }
 
         [Fact]
+        public async Task An_unclosed_client_cannot_extend_an_expired_preflight_deadline()
+        {
+            await using var peer = new SilentPostgresPeer();
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                peer.WaitForClientCloseAsync(DurableSchemaPreflightVerifier.TotalTimeout + TimeSpan.FromSeconds(1)));
+        }
+
+        [Fact]
         public async Task Stalled_real_socket_open_is_inside_the_28_second_work_and_30_second_total_budget()
         {
             await using var peer = new SilentPostgresPeer();
@@ -217,7 +235,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
             {
                 await peer.StartupBytesObserved.WaitAsync(TimeSpan.FromSeconds(5));
                 var error = await Record.ExceptionAsync(async () => await verify);
-                await peer.ClientClosed;
+                await peer.WaitForClientCloseAsync(elapsed.Elapsed);
                 elapsed.Stop();
                 Assert.NotNull(error);
                 Assert.True(elapsed.Elapsed >= TimeSpan.FromSeconds(20),
@@ -249,7 +267,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
                 var elapsed = Stopwatch.StartNew();
                 cancellation.Cancel();
                 var error = await Record.ExceptionAsync(async () => await verify);
-                await peer.ClientClosed;
+                await peer.WaitForClientCloseAsync(elapsed.Elapsed);
                 elapsed.Stop();
                 Assert.NotNull(error);
                 Assert.True(elapsed.Elapsed < DurableSchemaPreflightVerifier.TotalTimeout,

@@ -1,10 +1,35 @@
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Validation;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed class NativeJUnitReaderTests
 {
+    [Fact]
+    public void Read_RejectsCasesOutsideTheCountedSuiteEvenBesideAValidSuite() => WithReports(root =>
+    {
+        var report = TestPathUtils.PathUnder(root, "junit-one.xml");
+        const string suite = "<testsuite tests='1' failures='0' errors='0' skipped='0'><testcase name='ok'/></testsuite>";
+        File.WriteAllText(report, $"<testsuites>{suite}</testsuites>");
+        var test = Assert.Single(ValidationProof.ReadJUnitReports(root, 1, CancellationToken.None));
+        Assert.Equal("ok", test.Attribute("name")!.Value);
+
+        File.WriteAllText(report, $"<testsuites>{suite}<testcase name='uncounted'/></testsuites>");
+        Assert.Throws<InvalidDataException>(() => ValidationProof.ReadJUnitReports(root, 1, CancellationToken.None));
+    });
+
+    [Fact]
+    public void Read_ChecksNestedSuiteCountersEvenWhenTheRootTotalsMatch() => WithReports(root =>
+    {
+        File.WriteAllText(TestPathUtils.PathUnder(root, "junit-one.xml"), """
+            <testsuite tests="1" failures="0" errors="0" skipped="0">
+              <testsuite tests="0" failures="0" errors="0" skipped="0"><testcase name="uncounted"/></testsuite>
+            </testsuite>
+            """);
+        Assert.Throws<InvalidDataException>(() => ValidationProof.ReadJUnitReports(root, 1, CancellationToken.None));
+    });
+
     [Fact]
     public void Read_RetainsAssertionInputsWithoutRetainingReportOutputOrParentDocuments()
     {

@@ -50,6 +50,7 @@ public sealed class RepositoryTestProducerTests : IDisposable
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(
             await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output, "evidence-plan.json")));
         Assert.Equal(id, plan.RequestedProfileId);
+        Assert.All(_requests, request => Assert.DoesNotContain("APPSURFACE_TAMPER_TEST_PACKAGE", request.Environment.Keys));
         var manifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(
             await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output, "evidence-manifest.json")));
         Assert.True(EvidenceManifestBuilder.Verify(plan, manifest));
@@ -82,6 +83,29 @@ public sealed class RepositoryTestProducerTests : IDisposable
         Assert.All(all[1].Filter.Split('|'), term =>
             Assert.Contains(native, candidate => term.Contains(candidate.Split('~')[1], StringComparison.OrdinalIgnoreCase)));
         Assert.Throws<ArgumentException>(() => RepositoryTestProducer.Suites("unknown"));
+        Assert.Throws<ArgumentException>(() => NativeCoverageTestInventory.ReadFilter("unknown"));
+    }
+
+    [Theory]
+    [InlineData("native")]
+    [InlineData("other\tFullyQualifiedName~Test")]
+    [InlineData("native\tName~Test")]
+    [InlineData("native\tFullyQualifiedName~")]
+    [InlineData("native\tFullyQualifiedName~Test|Other")]
+    public void Selectors_RejectMalformedRowsEvenOutsideTheSelectedLane(string row)
+    {
+        using var reader = new StringReader("lifecycle-aspire\tFullyQualifiedName~Valid\n" + row);
+        Assert.Throws<InvalidDataException>(() => NativeCoverageTestInventory.ReadSelectors(reader, "lifecycle-aspire"));
+    }
+
+    [Fact]
+    public void Selectors_PreserveSharedCliOrderAndRejectAnEmptyAspireSelection()
+    {
+        const string rows = "native\tFullyQualifiedName~Tests.My_Test1\nshared-cli\tFullyQualifiedName~Shared";
+        using var native = new StringReader(rows);
+        Assert.Equal(["Tests.My_Test1", "Shared"], NativeCoverageTestInventory.ReadSelectors(native, "native"));
+        using var aspire = new StringReader(rows);
+        Assert.Throws<InvalidDataException>(() => NativeCoverageTestInventory.ReadSelectors(aspire, "lifecycle-aspire"));
     }
 
     [Theory]
@@ -137,7 +161,13 @@ public sealed class RepositoryTestProducerTests : IDisposable
         Assert.Equal(EvidenceExecutionVerdict.Passed, manifest.ExecutionVerdict);
         Assert.Equal(Enumerable.Repeat(new[] { "restore", "build" }, count).SelectMany(pair => pair)
             .Concat(Enumerable.Repeat("test", count)), _requests.Select(request => request.Arguments[0]));
-        Assert.All(_requests, request => Assert.Equal("candidate.nupkg", request.Environment["APPSURFACE_TAMPER_TEST_PACKAGE"]));
+        var producer = Assert.Single(plan.Profile.Producers);
+        Assert.Equal(2400, producer.TimeoutSeconds);
+        Assert.All(_requests, request =>
+        {
+            Assert.Equal("candidate.nupkg", request.Environment["APPSURFACE_TAMPER_TEST_PACKAGE"]);
+            Assert.Equal(TimeSpan.FromSeconds(producer.TimeoutSeconds), request.Timeout);
+        });
         foreach (var suite in RepositoryTestProducer.Suites(id))
         {
             var commands = _requests.Where(request => request.Arguments[1] == suite.Project).ToArray();
@@ -170,9 +200,11 @@ public sealed class RepositoryTestProducerTests : IDisposable
     [InlineData("Cli")]
     [InlineData("empty")]
     [InlineData("missing")]
+    [InlineData("failure")]
     [InlineData("error")]
     [InlineData("skip")]
     [InlineData("unexpected-skip")]
+    [InlineData("wrong-skip-class")]
     [InlineData("bad-count")]
     public async Task Host_DoesNotAcceptFailedOrIncompleteRuns(string fault)
     {
@@ -214,18 +246,19 @@ public sealed class RepositoryTestProducerTests : IDisposable
                 var path = args.Single(a => a.StartsWith("--logger:", StringComparison.Ordinal)).Split('=', 2)[1];
                 var suite = new XElement("testsuite",
                     new XAttribute("tests", fault switch { "empty" => 0, "bad-count" => 3, _ => 1 }),
-                    new XAttribute("skipped", fault == "skip" ? 1 : 0), new XAttribute("failures", 0),
+                    new XAttribute("skipped", fault == "skip" ? 1 : 0), new XAttribute("failures", fault == "failure" ? 1 : 0),
                     new XAttribute("errors", fault == "error" ? 1 : 0));
                 if (fault != "empty")
                     suite.Add(new XElement("testcase", new XAttribute("name", "test"),
-                        fault switch { "skip" => new XElement("skipped"), "error" => new XElement("error"), _ => null }));
-                if (project == "Cli" && fault is "windows" or "unexpected-skip")
+                        fault switch { "skip" => new XElement("skipped"), "error" or "failure" => new XElement(fault), _ => null }));
+                if (project == "Cli" && fault is "windows" or "unexpected-skip" or "wrong-skip-class")
                 {
                     suite.SetAttributeValue("tests", 3);
                     suite.SetAttributeValue("skipped", 2);
-                    suite.Add(Skip("EvidenceProducerIdentityTests", "GitFixtureCleanup_RetriesAWindowsSharingViolation"),
-                        Skip("EvidenceReceiptSettlementProcessTests", fault == "windows" ?
-                            "WaitForJsonAsync_WaitsForExclusiveWindowsHandleToRelease" : "UnexpectedSkip"));
+                    suite.Add(Skip(fault == "wrong-skip-class" ? "AnotherClass" : "EvidenceProducerIdentityTests",
+                            "GitFixtureCleanup_RetriesAWindowsSharingViolation"),
+                        Skip("EvidenceReceiptSettlementProcessTests", fault == "unexpected-skip" ?
+                            "UnexpectedSkip" : "WaitForJsonAsync_WaitsForExclusiveWindowsHandleToRelease"));
                 }
                 await File.WriteAllTextAsync(path, suite.ToString(), token);
 
@@ -236,9 +269,8 @@ public sealed class RepositoryTestProducerTests : IDisposable
             return new(0, "", "", 1);
         }
 
-        await using var host = EvidenceHostBootstrap.Create(plan, registration =>
-            registration.AddProducer(new RepositoryTestProducer(id, new RepositoryCheckSettings(_root, "dotnet", _root), RunCommand, settings)),
-            new EvidenceHostOptions(ArtifactDirectory: artifacts));
+        await using var host = RepositoryEvidenceWorkflow.CreateHost(plan, artifacts,
+            new RepositoryCheckSettings(_root, "dotnet", _root), settings, RunCommand);
         return (plan, await host.RunAsync(cancellationToken: cancellation.Token), artifacts);
     }
 }

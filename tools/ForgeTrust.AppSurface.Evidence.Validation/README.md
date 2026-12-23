@@ -794,8 +794,14 @@ keep [second-pair drift](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePrefli
 and [long-running scenarios](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.LongRunning.cs)
 in separate nested test classes. Partial files preserve their xUnit names and access to the private
 [fixture](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.Fixture.cs).
-Each database scenario starts a fresh container with disposable in-memory data and `initdb --no-sync`.
-These settings apply only to fixture initialization. Crash recovery tests would require durable storage. The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
+Database scenarios share one [PostgreSQL container](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableTestContainer.cs)
+per test process. Each fixture gets a [fresh database clone](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableTemplateDatabase.cs)
+from the migrated template. Fixtures take turns because roles belong to the whole server. Cleanup drops
+the clone and its roles before releasing the next fixture. A failed reset discards the server. Tests that
+change server settings need their own container. Socket tests count disconnect time against the same
+30-second preflight budget.
+
+The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
 uses private build outputs, package cache and feed. Its candidate build produces the Release
 dependency binaries. The dependency pack steps use `--no-build` against those same private outputs
 and the same candidate version. The installed package and dependency byte checks still apply.

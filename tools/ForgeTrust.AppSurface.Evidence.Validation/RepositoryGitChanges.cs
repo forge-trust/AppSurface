@@ -588,30 +588,29 @@ internal sealed class RepositoryGitChanges
             AppendPathIdentity(hash, p);
             foreach (var path in p.PreviousPath is null ? new[] { p.Path } : new[] { p.PreviousPath, p.Path })
             {
-                var full = Path.GetFullPath(Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)));
-                if (!full.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal)) { Add(hash, "outside-root"); continue; }
+                // Check each component before descending. PathUnder bounds the name lexically,
+                // while LinkTarget keeps a directory link from redirecting the content read.
                 var cursor = root;
-                var symlink = false;
+                var hashContent = true;
                 foreach (var component in path.Split('/'))
                 {
-                    cursor = Path.Combine(cursor, component);
+                    cursor = PathUtils.PathUnder(cursor, component);
                     var linkTarget = new FileInfo(cursor).LinkTarget;
                     if (linkTarget is not null)
                     {
                         Add(hash, "symlink");
                         Add(hash, linkTarget);
-                        symlink = true;
+                        hashContent = false;
                         break;
                     }
                     if (!File.Exists(cursor) && !Directory.Exists(cursor))
                     {
                         Add(hash, "missing");
-                        symlink = true;
+                        hashContent = false;
                         break;
                     }
                 }
-                if (symlink) continue;
-                Add(hash, Convert.ToHexString(await HashFile(full, ct)));
+                if (hashContent) Add(hash, Convert.ToHexString(await HashFile(cursor, ct)));
             }
         }
     }

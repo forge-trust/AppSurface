@@ -69,6 +69,16 @@ internal static class NativeCoverageTestInventory
             throw new ArgumentException("Unknown native test filter.", nameof(lane));
 
         using var reader = OpenInventory("selectors");
+        return ReadSelectors(reader, lane);
+    }
+
+    /// <summary>Validates the entire selector inventory and returns the requested terms in file order.</summary>
+    /// <param name="reader">Caller-owned, tab-separated selector rows without a header.</param>
+    /// <param name="lane">A validated lane. The Aspire lifecycle lane excludes shared CLI selectors.</param>
+    /// <returns>Nonempty filter terms without their VSTest prefixes.</returns>
+    /// <exception cref="InvalidDataException">A row is invalid, even in another lane, or the requested selection is empty.</exception>
+    internal static List<string> ReadSelectors(TextReader reader, string lane)
+    {
         var selectors = new List<string>();
         string? line;
         while ((line = reader.ReadLine()) is not null)

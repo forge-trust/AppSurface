@@ -255,24 +255,7 @@ internal static class RepositoryEvidenceWorkflow
         var runner = new EvidenceCommandRunner();
         var command = managedRun?.Settlement.Track(runner.RunAsync) ?? runner.RunAsync;
         var artifactRoot = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName);
-        await using var host = EvidenceHostBootstrap.Create(plan, registration =>
-        {
-            foreach (var declaration in plan.Profile.Producers)
-            {
-                IEvidenceProducer producer = declaration.Id switch
-                {
-                    RepositoryTestProducer.AllId or RepositoryTestProducer.RemainingId =>
-                        new RepositoryTestProducer(declaration.Id, checks!, command, settings!),
-                    EvidenceProducerCatalog.PackedStorageId => new PackedStorageProducer(settings!, command),
-                    EvidenceProducerCatalog.InstalledConsumerId => new InstalledConsumerProducer(settings!, command),
-                    EvidenceProducerCatalog.SolutionCoverageId => new SolutionCoverageProducer(checks!, command),
-                    EvidenceProducerCatalog.PackageChecksId => new PackageChecksProducer(checks!, command),
-                    _ when ScopedCoverageProducer.IsScoped(declaration) => new ScopedCoverageProducer(declaration.Id, checks!, command),
-                    _ => throw new InvalidOperationException("Unsupported repository evidence producer."),
-                };
-                registration.AddProducer(producer);
-            }
-        }, new EvidenceHostOptions(ArtifactDirectory: artifactRoot));
+        await using var host = CreateHost(plan, artifactRoot, checks, settings, command);
         managedRun?.BeginHostExecution();
         var result = await host.RunAsync(cancellationToken: cancellationToken);
         managedRun?.RecordHostCleanup(result.Metrics.CleanupCompleted);
@@ -292,6 +275,35 @@ internal static class RepositoryEvidenceWorkflow
         await VerifyAsync(plan, result, artifactRoot, cancellationToken);
         return null;
     }
+
+    /// <summary>Registers the producers of a validated repository plan with their shared command runner.</summary>
+    /// <param name="plan">The resolved repository plan or a validated standalone test profile.</param>
+    /// <param name="artifactRoot">Directory where the host owns and verifies producer artifacts.</param>
+    /// <param name="checks">Execution settings for repository checks. An empty plan needs none.</param>
+    /// <param name="candidate">Verified candidate inputs for native journeys and their lifecycle tests, otherwise null.</param>
+    /// <param name="command">Runs commands with the current execution's cancellation and cleanup tracking.</param>
+    /// <returns>A host owned by the caller. Dispose it after all producers settle.</returns>
+    internal static EvidenceHostBootstrap CreateHost(EvidencePlan plan, string artifactRoot,
+        RepositoryCheckSettings? checks, ValidationSettings? candidate,
+        Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> command) =>
+        EvidenceHostBootstrap.Create(plan, registration =>
+        {
+            foreach (var declaration in plan.Profile.Producers)
+            {
+                IEvidenceProducer producer = declaration.Id switch
+                {
+                    _ when RepositoryTestProducer.IsProjectedTest(declaration.Id) =>
+                        new RepositoryTestProducer(declaration.Id, checks!, command, candidate),
+                    EvidenceProducerCatalog.PackedStorageId => new PackedStorageProducer(candidate!, command),
+                    EvidenceProducerCatalog.InstalledConsumerId => new InstalledConsumerProducer(candidate!, command),
+                    EvidenceProducerCatalog.SolutionCoverageId => new SolutionCoverageProducer(checks!, command),
+                    EvidenceProducerCatalog.PackageChecksId => new PackageChecksProducer(checks!, command),
+                    _ when ScopedCoverageProducer.IsScoped(declaration) => new ScopedCoverageProducer(declaration.Id, checks!, command),
+                    _ => throw new InvalidOperationException("Unsupported repository evidence producer."),
+                };
+                registration.AddProducer(producer);
+            }
+        }, new EvidenceHostOptions(ArtifactDirectory: artifactRoot));
 
     /// <summary>Persists a local candidate as ObservationOnly until cleanup, artifacts and pinned source are verified.</summary>
     /// <remarks>The local output publisher records the final claim or publication failure in the retained summary.</remarks>
@@ -572,18 +584,10 @@ internal static class RepositoryEvidenceWorkflow
             }
             // Lifecycle is projected only for CI's native package journeys. Local full coverage
             // already executes the two projects, so adding the producer to the root would double-run them.
-            if (lifecycle is not null && RequiresPackage(selected))
+            if (lifecycle is not null && RequiresPackage(selected) && LifecycleProducerId(lifecycle) is { } id)
             {
-                if (lifecycle == "solution" && (!_hasSolutionCoverage || !OperatingSystem.IsLinux()))
-                    throw new ValidationUsageException("Solution lifecycle ownership requires Linux solution coverage.");
-                if (lifecycle == "remaining" && (!_requiresNativeCoverage || OperatingSystem.IsLinux()))
-                    throw new ValidationUsageException("Remaining lifecycle tests require a Windows or macOS native coverage selection.");
-                if (lifecycle != "solution")
-                {
-                    var id = lifecycle == "all" ? RepositoryTestProducer.AllId : RepositoryTestProducer.RemainingId;
-                    selected = RepositoryTestProducer.AddTo(selected, id);
-                    fallback = RepositoryTestProducer.AddTo(fallback, id);
-                }
+                selected = RepositoryTestProducer.AddTo(selected, id);
+                fallback = RepositoryTestProducer.AddTo(fallback, id);
             }
             var profiles = selected.Id == fallback.Id ? new[] { fallback } : new[] { selected, fallback };
             // Every path has already participated in the shared decision. Bind the actual inventory
@@ -594,6 +598,17 @@ internal static class RepositoryEvidenceWorkflow
                 policy.Version, fallback.Id, profiles, rules);
             return new EvidencePlanner().Resolve(derived, root.ChangedPaths);
         }
+
+        /// <summary>Returns the native journey's test producer, or null when Linux solution coverage owns all cases.</summary>
+        private string? LifecycleProducerId(string lifecycle) => lifecycle switch
+        {
+            "all" => RepositoryTestProducer.AllId,
+            "solution" when _hasSolutionCoverage && OperatingSystem.IsLinux() => null,
+            "solution" => throw new ValidationUsageException("Solution lifecycle ownership requires Linux solution coverage."),
+            "remaining" when _requiresNativeCoverage && !OperatingSystem.IsLinux() => RepositoryTestProducer.RemainingId,
+            "remaining" => throw new ValidationUsageException("Remaining lifecycle tests require a Windows or macOS native coverage selection."),
+            _ => throw new ValidationUsageException("Unknown native lifecycle selection."),
+        };
     }
 
     private static EvidenceProfile Project(EvidenceProfile profile, Func<EvidenceProducerDeclaration, bool> includes)

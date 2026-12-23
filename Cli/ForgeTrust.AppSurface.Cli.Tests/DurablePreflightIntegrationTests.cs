@@ -1196,9 +1196,19 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
 
     private static DurablePreflightRequest CreateRequest()
     {
-        const string json = "{\"version\":1,\"pairs\":[{\"dispatcher\":\"preflight_dispatcher_a\",\"runtime\":\"preflight_runtime_a\",\"dispatcher_profile\":\"full\"},{\"dispatcher\":\"preflight_dispatcher_b\",\"runtime\":\"preflight_runtime_b\",\"dispatcher_profile\":\"work_only\"}]}";
+        var json = SerializeRolePairs([RuntimeA, RuntimeB]);
         return new DurablePreflightRequest(DurableRoleManifest.Parse(Encoding.UTF8.GetBytes(json)), Owner);
     }
 
-
+    /// <summary>Builds the same ordered role manifest for the SQL recipe, file inputs and in-memory requests.</summary>
+    private static string SerializeRolePairs(IEnumerable<string> runtimeRoles)
+    {
+        var pairs = runtimeRoles.Select((runtime, index) => new
+        {
+            dispatcher = Fixture.DispatcherRole(index + 1),
+            runtime,
+            dispatcher_profile = index == 0 ? "full" : "work_only",
+        });
+        return System.Text.Json.JsonSerializer.Serialize(new { version = 1, pairs });
+    }
 }

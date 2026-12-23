@@ -579,9 +579,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("${{ matrix.os == 'ubuntu-latest' && inputs.solution_coverage && 'solution' || matrix.os != 'ubuntu-latest' && inputs.native_coverage && 'remaining' || 'all' }}",
             NativeJob["env"].AsMapping()["NATIVE_LIFECYCLE"].AsScalar());
         var steps = NativeJob["steps"].AsSequence();
-        foreach (var name in new[] { "Plan changed-path evidence", "Run selected evidence producers", "Verify retained evidence manifest" })
+        var lifecycleSteps = new[] { "Plan changed-path evidence", "Run selected evidence producers", "Verify retained evidence manifest" };
+        foreach (var command in lifecycleSteps.Select(name => FindStep(steps, name)["run"].AsScalar()))
         {
-            var command = FindStep(steps, name)["run"].AsScalar();
             Assert.Contains("--lifecycle", command);
             Assert.Contains("$env:NATIVE_LIFECYCLE", command);
         }
