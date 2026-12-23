@@ -5,9 +5,21 @@ using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+/// <summary>
+/// Keeps real Git probes, factory callbacks and child pipe handshakes from competing with
+/// other Aspire test collections during the prepared run's bounded waits.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class EvidencePreparedRunCollection
+{
+    internal const string Name = "Evidence prepared run";
+}
+
+[Collection(EvidencePreparedRunCollection.Name)]
 public sealed class EvidencePreparedRunTests
 {
     [Fact]
@@ -57,7 +69,7 @@ public sealed class EvidencePreparedRunTests
         Assert.NotNull(result.OriginManifestDigest);
         Assert.Equal(decision.OriginCompletedAt, result.OriginCompletedAt);
         Assert.All(reused.ResourceResults, resource => Assert.Equal(EvidenceResourceOutcome.NotRequiredForExecution, resource.Outcome));
-        Assert.True(File.Exists(Path.Join(second.ArtifactDirectories["a"], "reports", "result.txt")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(second.ArtifactDirectories["a"], "reports", "result.txt")));
     }
 
     [Fact]
@@ -68,7 +80,7 @@ public sealed class EvidencePreparedRunTests
         await using (var first = await fixture.PrepareAsync(plan, new Producer("a"), new Producer("b")))
             Assert.Equal(EvidenceExecutionVerdict.Passed,
                 (await first.RunAsync((ids, _) => ValueTask.FromResult(fixture.Scope(ids, new Owner())))).ExecutionVerdict);
-        File.WriteAllText(Path.Join(fixture.Repository, "b.txt"), "changed b");
+        File.WriteAllText(TestPathUtils.PathUnder(fixture.Repository, "b.txt"), "changed b");
         var a = new Producer("a");
         var b = new Producer("b");
         var owner = new Owner();
@@ -620,18 +632,18 @@ public sealed class EvidencePreparedRunTests
         private readonly string _root;
         private int _run;
         internal string Repository { get; }
-        internal string ReceiptStore => Path.Join(_root, "store");
+        internal string ReceiptStore => TestPathUtils.PathUnder(_root, "store");
         internal Fixture()
         {
             _root = Directory.CreateTempSubdirectory("appsurface-prepared-917-").FullName;
             if (OperatingSystem.IsMacOS() && _root.StartsWith("/var/", StringComparison.Ordinal)) _root = "/private" + _root;
-            Repository = Path.Join(_root, "repo");
+            Repository = TestPathUtils.PathUnder(_root, "repo");
             Directory.CreateDirectory(Repository);
             Git("init", "-q");
             Git("config", "commit.gpgsign", "false");
-            Git("config", "core.hooksPath", Path.Join(_root, "unused-hooks"));
-            File.WriteAllText(Path.Join(Repository, "a.txt"), "a input");
-            File.WriteAllText(Path.Join(Repository, "b.txt"), "b input");
+            Git("config", "core.hooksPath", TestPathUtils.PathUnder(_root, "unused-hooks"));
+            File.WriteAllText(TestPathUtils.PathUnder(Repository, "a.txt"), "a input");
+            File.WriteAllText(TestPathUtils.PathUnder(Repository, "b.txt"), "b input");
             Git("add", ".");
             Git("-c", "user.name=Evidence tests", "-c", "user.email=evidence@example.invalid", "commit", "-qm", "fixture");
         }
@@ -642,7 +654,7 @@ public sealed class EvidencePreparedRunTests
             ReceiptStore = ReceiptStore,
             ReceiptWaitTimeout = TimeSpan.FromSeconds(10),
             ProducerCleanupTimeout = TimeSpan.FromMilliseconds(100),
-            ArtifactDirectory = Path.Join(_root, "run-" + Interlocked.Increment(ref _run)),
+            ArtifactDirectory = TestPathUtils.PathUnder(_root, "run-" + Interlocked.Increment(ref _run)),
             EnvironmentReader = _ => null,
         };
         internal EvidenceProducerDeclaration Declaration(string id, string input, params string[] resources) => new(id, "custom", "1",
@@ -750,7 +762,7 @@ public sealed class EvidencePreparedRunTests
             using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false,
                 bufferSize: 1024, leaveOpen: true);
             Assert.StartsWith("ACK|", await reader.ReadLineAsync(cancellationToken), StringComparison.Ordinal);
-            ChildTask = Task.Run(() => ReleaseChild.Task);
+            ChildTask = ReleaseChild.Task;
             if (fatalProducer) throw Failure;
             await context.Artifacts!.WriteAsync("report", "reports/result.txt", Encoding.UTF8.GetBytes("bounded report"), cancellationToken);
             return new(id, EvidenceProducerOutcome.Passed, ["ok"], Artifacts: context.Artifacts.WrittenArtifacts);
