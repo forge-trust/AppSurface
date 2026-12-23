@@ -53,13 +53,9 @@ internal sealed class LoopbackWebApp : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         Client.Dispose();
-        try
+        using (_host)
         {
             await _host.StopAsync();
-        }
-        finally
-        {
-            _host.Dispose();
         }
     }
 }
