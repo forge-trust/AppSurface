@@ -676,6 +676,93 @@ The v1 contract assumes selected test projects use VSTest and are already instru
 
 Exclusive projects always run first, in stable input order, so resource-sensitive suites do not wait for an ordinary parallel batch to drain. The remaining projects use input order by default. For repositories with enough projects for long-tail timing to matter, pass `--schedule longest-first` so non-exclusive projects with longer prior durations start first after exclusive projects complete. The first run usually has no timing history and keeps unknown projects in input order; later runs can reuse the previous output directory's `timings.json` automatically.
 
+#### Resource capacities for shared test environments
+
+Use resource capacities when selected projects or test hosts share a bounded external service such as one database or browser pool. A capacity applies across all applicable workloads in one `coverage run` invocation. Separate invocations have separate budgets and do not coordinate with one another. An unsplit project is one workload, regardless of its test count.
+
+Declare resources at the scope that uses them. An xUnit v2 `TestResource` trait on a method, class, base class, or collection definition adds that requirement to the assigned test host. Collection membership is inherited. An override can inherit a fact or theory. The nearest method in that chain with traits supplies the method traits. When virtual overloads cannot be distinguished, the scheduler reserves the project union. A trait does not create a host. For custom trait discovery, declare runtime-only requirements project-wide. Enforcement rejects an explicit custom trait discoverer with no project-wide declaration. An evaluated MSBuild `TestHostResource` item declares a resource by its `Include` value. Without `Host`, it applies to every host. With `Host`, it applies only to that named host or `default`.
+
+Declare both [test hosts](../../guides/test-sharding.md#how-it-works) in the test project. Assign browser tests with `[Trait("TestHost", "browser-tests")]` and database tests as shown below. The project item reserves PostgreSQL for every host. Remove that item if only hosts containing tests that declare PostgreSQL need a slot.
+
+```xml
+<PropertyGroup>
+  <TestHosts>database;browser-tests</TestHosts>
+</PropertyGroup>
+<ItemGroup>
+  <TestHostResource Include="postgres" />
+  <TestHostResource Include="browser" Host="browser-tests" />
+</ItemGroup>
+```
+
+```csharp
+[Trait("TestHost", "database")]
+[Trait("TestResource", "postgres")]
+public sealed class PostgresRepositoryTests
+{
+    [Fact]
+    public void ReadsFromPostgres() { /* test body */ }
+}
+```
+
+Pass one or more `--resource-capacity id=limit` options to define the run's budgets.
+
+```bash
+appsurface coverage run \
+  --solution ./MyApp.slnx \
+  --parallelism 4 \
+  --resource-capacity postgres=2 \
+  --resource-capacity browser=1
+```
+
+Resource IDs contain 1–64 ASCII letters, digits, dots, underscores, or hyphens. IDs compare with ordinal case-insensitive equality. A capacity is a positive decimal integer from `1` through `2147483647`. Duplicate IDs are invalid, including duplicates that differ only by case. Declarations for the same ID are counted once per workload.
+
+With configured capacities, the scheduler admits a listing or test command only when all of its configured resources and applicable process and host slots fit together. A waiting command holds no partial reservation, so unrelated eligible work can proceed. `--parallelism` limits non-exclusive project processes in a multi-project run, including host listings. Exclusive projects and a run with one project bypass that global process budget. `--test-host-parallelism` still bounds the commands of each split project, and resource capacities apply to every run.
+
+The resource plan prints configured limits, discovery requirements, per-host requirements, and any fallback reason. `--dry-run` leaves outputs untouched and does not build or start tests. If an inline build has not produced assemblies for static metadata inspection, the plan marks those requirements unresolved. Treat an unresolved set as unknown, even when no IDs are printed.
+
+Resource reservations last for the scheduled command through cleanup. A start that wins the race with cancellation registers the process before the dispatcher admits another command. The watchdog cannot interrupt a stalled operating system call to create that process. Reservations limit scheduled commands. They do not limit test cases or connections inside a host process. xUnit collections can overlap within an admitted host. A short database test can therefore keep its host's reservation for the duration of a much longer command. Place tests with different resource needs in separate hosts when that shortens the reservation window, while following the [host isolation rules](../../guides/test-sharding.md#when-to-add-or-change-a-host).
+
+Discovery has a narrower rule for standard theory providers. In an eligible split project, the combined effective requirements of tests using identifiable xUnit v2 `MemberData` or `ClassData` apply to every listing and execution, including filtered listings. Each execution also reserves its own host's requirements. Put provider I/O requirements on the provider test, its applicable class or collection, a matching host item, or the project item when the provider's needs are uncertain. A plain provider does not spread an unrelated database requirement to its listings. For example, suppose a project has four hosts, one database fact, and an unrelated `MemberData` theory that lists colors. Only the fact's host reserves PostgreSQL. All five listings can run without it. If the provider declares a browser requirement, all four host executions and all five listings reserve the browser. When host splitting is unavailable, the project uses the union of its applicable requirements. Custom or unknown discovery also uses that project union.
+
+The [scheduling design](../../docs/designs/coverage-resource-dispatcher.md) explains how the shared coverage engine resolves declarations, admits hosts, and measures waits.
+
+An EvidenceHost command wrapper that invokes `coverage run` can forward the same `--resource-capacity` arguments. The wrapped invocation owns its own budget. The built-in in-process Evidence coverage producer continues to create a request with an empty resource-capacity map by default. Its producer settings do not add resource limits. See the [EvidenceHost guide](../../start-here/evidencehost.md), the [Evidence producer contract](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md), and the [shared coverage engine reference](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/README.md#run-scoped-resource-dispatch).
+
+| Diagnostic | Meaning | Operator action |
+| --- | --- | --- |
+| `ASCOV149` | A declared resource ID has no configured capacity. One warning reports that ID and the number of affected workloads, including when no capacity options were supplied. The ID remains unrestricted. | Add `--resource-capacity <id>=<limit>` when the shared service needs a bound, or leave it uncapped intentionally. |
+| `ASCOV148` | A limit or declaration is invalid, a `Host` target is unknown, or the runner cannot verify a required assembly at the selected output path. | Check `id=limit`, traits and MSBuild items. For a missing or changed binary, rebuild the selected target and its dependencies before retrying. |
+
+When any capacity is configured, the runner validates declarations and test metadata before admitting the affected project. For explicit projects that normally build inline, it builds separately and passes `--no-build` to the test command. An explicit `--no-build` still skips the build. A solution run with projected build switches or environment overrides builds the selected test projects individually so a framework, runtime or output option stays scoped to those projects. Set a distinct output directory for each project. Enforced runs reject projects whose evaluated targets share a directory. Keep project inputs and binaries stable throughout the run. A digest check cannot protect against another process rebuilding files after the check. The SDK passes `dotnet test -e` values to MSBuild, so the same overrides reach evaluation and build. Keep secrets out of command arguments and diagnostic build logs. Forwarded build properties, configuration, framework, runtime, and output paths must identify a consistent output. Ambiguous options can fail validation. Target assemblies and required dependencies are checked again before each listing and execution. An invalid declaration, unknown host target, unreadable required assembly, or changed dependency is reported with `ASCOV148` before an affected workload starts. A project with a project-scoped metadata failure has no current coverage report. Independent projects can continue where the failure is scoped to one project, and the run cannot report a passing gate. Without capacities, the ordinary scheduler and build behavior remain in effect. The runner still inspects available declarations for uncapped-resource warnings, and invalid declarations found during preflight can fail validation. For an unrestricted inline build, the runner validates MSBuild items before launch and reads traits from the assembly after the build. An old DLL cannot block a rebuild with stale traits. Invalid traits found after the build produce a warning and preserve the test outcome. Dry runs and runs that skip the build still inspect the existing assembly.
+
+When forwarding build options through `--test-argument`, use separate tokens or attach the value with
+`=` or `:` (for example, `--framework:net10.0`). With a capacity configured, the runner forwards
+`--self-contained` (also `--sc`, optionally followed by `true` or `false`), `--no-self-contained`
+and `--version-suffix` to the build and uses the equivalent
+`SelfContained` and `VersionSuffix` MSBuild properties for discovery and test execution. Conflicting
+values, including a different value supplied through `-p:`, fail before the build with `ASCOV148`.
+Version suffixes cannot contain commas or semicolons because MSBuild treats them as property separators.
+The build receives `--use-current-runtime` (also `--ucr`). Discovery and execution use the resolved
+`RuntimeIdentifier` property. For `--arch amd64`, restore and evaluation use the SDK's `x64` runtime
+suffix. Only the build receives `--no-incremental` and `--no-dependencies`. These flags have no effect
+when the build is skipped. In [MSBuild mode](#coverage-driver-selection), projection stops at `--`.
+Collector mode reserves that separator for runsettings.
+
+#### Resource data in `timings.json`
+
+Resource timing fields are additive. Existing project fields remain present, including `hosts: null` for an unsplit project. Older timing files without these fields remain readable.
+
+| Location | Fields and meaning |
+| --- | --- |
+| Root object | `resourceCapacities` maps each configured ID to its limit. `peakResourceUsage` maps each ID to the highest simultaneous reservation count during the run. |
+| Unsplit `projects[]`, split `hosts[]`, and `project.listings[]` rows | `requiredResources` and `uncappedResources` are string arrays. `launchOrdinal` is the 1-based actual launch order. On a project row it is the first actual test launch for that project. `startMs` and `finishMs` are monotonic offsets from run start, and are null when the event did not occur. |
+| Listing rows | `host` is null for the whole-project listing and contains the host name for a per-host listing. |
+| Unsplit project, host, and listing rows | `resourceWaitMs` counts elapsed intervals when at least one required capped resource was saturated. It includes intervals that also wait for a process or host slot, and overlapping resource blocks count once. Pure slot waits add no resource wait. `blockingResources` is the union of resource IDs that blocked the workload. A cancelled waiter retains its elapsed resource wait, while work that never became ready has a null wait. |
+
+`executionIndex` continues to mean planned schedule rank. It does not indicate which command started first when a higher-ranked workload waits. Use `launchOrdinal` for observed launch order. Existing project `seconds` continues to include scheduling waits, including host and resource waits.
+
+To roll back the limits, remove the `--resource-capacity` options from the CLI command or its wrapper and keep the same build, selection, and other run options. The ordinary scheduler resumes without a resource budget. Resource declarations may remain for later adoption and can produce `ASCOV149` warnings while uncapped. For a parity check, use a fresh output directory and compare case multiplicities, outcomes, JUnit inventory, covered line and branch-arm sets, and gate verdicts as described by [#997](https://github.com/forge-trust/AppSurface/issues/997).
+
 #### Already Has Coverlet
 
 ```bash
@@ -855,9 +942,10 @@ Options:
 - `--exclude-test-project`: Repeatable normalized segment glob that excludes matching solution-discovered test projects from coverage execution. It cannot be combined with `--test-project`, and every pattern must match at least one discovered test project.
 - `--output`: Coverage output directory. Defaults to `TestResults/coverage-merged`.
 - `--configuration`: Build/test configuration. Defaults to `Debug`.
-- `--parallelism`: Positive integer for how many non-exclusive test processes run at once. A project that runs in one host is one process; each [test host](#coverage-run-test-hosts) of a project is one process. Defaults to `2`. Exclusive projects and a run of exactly one project are not bound by it.
+- `--parallelism`: Positive integer for how many non-exclusive test processes run at once. A project that runs in one host is one process; each [test host](#coverage-run-test-hosts) of a project is one process. Defaults to `2`. Exclusive projects and a run of exactly one project bypass this global process budget. Any configured resource capacities and the applicable host limit still apply.
+- `--resource-capacity`: Repeatable `id=limit` pair for the maximum number of admitted workloads claiming a resource. Defaults to no configured capacities. See [resource capacities for shared test environments](#resource-capacities-for-shared-test-environments) for ID constraints, declaration rules, warnings, and timing fields.
 - `--no-test-hosts`: Runs every project in one test host, even when it declares `TestHosts`. See [test hosts](#coverage-run-test-hosts).
-- `--test-host-parallelism`: Most test hosts of one project that run at once. `0` (the default) uses half the logical processors, and never more than the project has hosts. On a machine with 3 or fewer logical processors that is 1, so projects run in one host and the run log says so; set the option explicitly on small CI runners that should still split. A non-exclusive project in a run of several projects is also bound by `--parallelism`.
+- `--test-host-parallelism`: Most test hosts of one project that run at once. `0` (the default) uses half the logical processors, and never more than the project has hosts. On a machine with 3 or fewer logical processors that is 1, so projects run in one host and the run log says so; set the option explicitly on small CI runners that should still split. A non-exclusive project in a run of several projects is also bound by `--parallelism`. Configured resource capacities apply to each host in every run.
 - `--schedule`: Project scheduling mode. Use `input-order` for stable input order or `longest-first` to start longer non-exclusive projects first. Defaults to `input-order`.
 - `--schedule-timings`: Explicit `timings.json` file for `--schedule longest-first`. When omitted, longest-first reads the previous `timings.json` from the current output directory before cleanup.
 - `--priority-test-project`: Repeatable non-exclusive project path or file name to schedule before duration-sorted projects when `--schedule longest-first` is used.
@@ -937,7 +1025,7 @@ Artifacts are local and private by default:
 
 - `coverage.cobertura.xml`: Merged Cobertura file consumed by `coverage gate`.
 - `summary.txt`: Human-readable merged line and branch coverage summary.
-- `timings.json`: Machine-readable build, test, merge, schedule, managed test-result, diagnostics, artifact, log, and exit-code data. Per-project entries include both `originalIndex` for stable artifact naming and `executionIndex` for the actual launch order. `executionStatus` is `pending`, `running`, `completed`, `terminated`, or `skipped-after-terminal`; `coverageArtifactStatus` is `produced`, `missing`, `multiple`, `unreadable`, `escaping`, `malformed`, or `skipped-after-terminal`. `coverageCleanupLog` and `coverageCleanupDiagnostic` record a non-fatal staged-file cleanup warning and its dedicated log-append result; the path is `null` if the log append failed. `coverageFile` is non-null only when the current invocation produced and normalized that artifact, so `--no-clean` cannot make a retained stale file look current. Optional per-project `hangDiagnostics` is described in [Coverage Run Hang Diagnostics](#coverage-run-hang-diagnostics); unknown versions of that object do not change the base timings contract. Terminal failures write a best-effort snapshot after launched projects are drained so automation can distinguish work that failed from work that never started.
+- `timings.json`: Machine-readable build, test, merge, schedule, managed test-result, diagnostics, artifact, log, and exit-code data. Per-project entries include `originalIndex` for stable artifact naming and `executionIndex` for planned schedule rank. `launchOrdinal` records actual launch order, with the project row using its first actual test launch. `executionStatus` is `pending`, `running`, `completed`, `terminated`, or `skipped-after-terminal`; `coverageArtifactStatus` is `produced`, `missing`, `multiple`, `unreadable`, `escaping`, `malformed`, or `skipped-after-terminal`. `coverageCleanupLog` and `coverageCleanupDiagnostic` record a non-fatal staged-file cleanup warning and its dedicated log-append result; the path is `null` if the log append failed. `coverageFile` is non-null only when the current invocation produced and normalized that artifact, so `--no-clean` cannot make a retained stale file look current. Optional per-project `hangDiagnostics` is described in [Coverage Run Hang Diagnostics](#coverage-run-hang-diagnostics); unknown versions of that object do not change the base timings contract. Resource capacities, peak usage, per-workload requirements, launch times and resource waits are described in [resource data in `timings.json`](#resource-data-in-timingsjson). Terminal failures write a best-effort snapshot after launched projects are drained so automation can distinguish work that failed from work that never started.
 - `reportgenerator-summary.txt`: Text summary from the package-owned ReportGenerator merge when available.
 - `junit-coverage-<index>-<project-name-hash>.xml`: AppSurface-managed JUnit test results when `--test-results junit` or `--slow-test-diagnostics` is used.
 - `slow-test-diagnostics.md` and `slow-test-diagnostics.json`: A bounded failure-first test-result summary, slow-test evidence, parser warnings, metadata completeness, and diagnostic overhead when `--slow-test-diagnostics` is used. The Markdown summary caps failed-test detail and total size for GitHub Actions; use the managed JUnit XML and project logs for complete evidence. The command writes these files through private same-directory staging files; a later normal clean run removes only GUID-named staging or backup remnants from an interrupted publication, while `--no-clean` preserves existing output.
@@ -1026,22 +1114,22 @@ What `coverage run` does for a project with hosts:
 2. **Gives each host its own copy of the build output.** Coverlet rewrites assemblies in place, so two collecting hosts must never share a directory. The copy renames the first directory of the output path under the project (`bin.host-<name>-<id>/Debug/net10.0/`), so it keeps its depth and its configuration and framework directory names. Tests that walk up from their base directory, or read those names to find a sibling project's output, behave as before. Add `*.host-*/` to `.gitignore`, and add `<DefaultItemExcludes>$(DefaultItemExcludes);*.host-*/**</DefaultItemExcludes>` to the project (or a `Directory.Build.props`) so a copy a killed run left behind is never picked up by the SDK's default `Compile`, `None` or `Content` globs. It is deleted when the host ends. On file systems with copy-on-write clones (APFS, Btrfs, XFS with reflink) a copy uses almost no extra disk; elsewhere it costs the size of the output per running host.
 3. **Runs the hosts side by side.** Each host collects Coverlet JSON and Cobertura. How many run at once depends on the project:
    - A **non-exclusive** project draws from the `--parallelism` budget. That option bounds test processes, and a host counts as one, the same as a project that runs in one host. With `--parallelism 4`, a project with six hosts and two one-host projects never have more than four test processes between them. This is what lets a project with serialized test collections use the parallel slots without being marked exclusive.
-   - An **exclusive** project, or the **only project** of a run (for example `--test-project X`), runs with nothing else, so only `--test-host-parallelism` bounds its hosts.
+   - An **exclusive** project, or the **only project** of a run (for example `--test-project X`), bypasses the global `--parallelism` budget. `--test-host-parallelism` bounds its hosts, and configured resource capacities still apply.
 4. **Combines the hosts' coverage into one project report.** Line hits are summed. Branch coverage is combined per branch arm from the JSON reports, because Cobertura records only a covered count per line and cannot say which arms two hosts took. Rates are recomputed with Coverlet's rounding. The result is the report a one-host run would write, apart from hit counts that differ from run to run anyway. If two hosts report different methods, lines or arms the project fails with `ASCOV145`; nothing is guessed.
 5. **Publishes the same per-project files as before**: one `coverage.cobertura.xml`, one `coverage-project.json`, one `dotnet-test.log`, one JUnit file and one row in `timings.json`. The row gains a `hosts` array with each host's `host`, `seconds`, `exitCode`, `log` and `listedTests`; it is `null` for a project that ran in one host. The project's exit code is the first failing host's.
 
 Hosts are used only when all of the following hold. Otherwise the project runs in one host exactly as it always has, and the run log says why (`Test hosts: <project> runs in one host (<reason>).`):
 
-- **At least two of its hosts may run at once.** A non-exclusive project is bound by `--parallelism` and `--test-host-parallelism`; an [exclusive](#exclusive-project-policy-file) project, and the only project of a run, by `--test-host-parallelism` alone. With a limit of one, hosts would only run one after another, so the project stays in one host.
+- **At least two of its hosts may run at once.** A non-exclusive project is bound by `--parallelism` and `--test-host-parallelism`; an [exclusive](#exclusive-project-policy-file) project, and the only project of a run, bypass the global process budget and remain bound by `--test-host-parallelism`. Configured resource capacities also apply. With a process or host limit of one, hosts would only run one after another, so the project stays in one host. Resource capacities can still serialize hosts in an otherwise eligible split project.
 - **The collector driver is selected.** The `msbuild` driver stays single-host.
-- **Tests run with `--no-build`**: a solution run, `--build`, or `--no-build`. A host needs finished output to copy.
+- **Hosts need finished output to copy.** Use a solution run, `--build`, or `--no-build` to allow splitting. An explicit project that would normally build inline stays in one host and reserves the project union, even when a resource capacity moves its build ahead of test execution.
 - **No test argument selects or lists tests** (`--filter`, `--list-tests`, a `TestCaseFilter` setting) or moves the output (`OutDir`, `--output`, `-o`). A caller's filter is honored as given and is not combined with host filters. The partition check lists the default build output, so a run whose tests read another output would check the wrong build.
 - **No logger writes one fixed file.** A `--logger` value, or a `--test-argument` logger, with `LogFilePath=` would be written by every host, and the file would end up holding one host's results. Loggers that write per run, such as `trx;LogFileName=`, go to each host's own results directory and keep hosts on.
 - **`--no-test-hosts` is not passed.** Under `--no-test-hosts` the `TestHosts` list is not checked either, so an invalid list does not stop the run.
 
 A project that sets `TargetFrameworks` always runs in one host under `coverage run`, and the run log has no line for it, because `coverage run` reads one build output per project. Plain `dotnet test` still splits each framework's run into its hosts; see [test sharding](../../guides/test-sharding.md#when-sharding-steps-aside).
 
-The host names are checked before the run: each is 1 to 64 letters, digits, `.`, `_` or `-`, starts with a letter or digit, is not `default` in any case, and is listed once. An invalid list fails with `ASCOV143`. The partition check runs its listings with `DOTNET_CLI_UI_LANGUAGE=en`, because it reads the English header that `dotnet test --list-tests` prints, so a machine set to another language still uses hosts.
+The host names are checked before the run. Each is 1 to 64 ASCII letters, digits, `.`, `_` or `-` and starts with a letter or digit. Names cannot end in a period or name a Windows device such as `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or `LPT1`–`LPT9`, even with an extension. `default` and duplicates are rejected without regard to case. An invalid list fails with `ASCOV143`. The partition check runs its listings with `DOTNET_CLI_UI_LANGUAGE=en`, because it reads the English header that `dotnet test --list-tests` prints, so a machine set to another language still uses hosts.
 
 Pitfalls:
 
@@ -1052,7 +1140,7 @@ Pitfalls:
 - **The project's JUnit file is removed when the hosts' files cannot be combined**, for example when one is not JUnit XML. The run prints `Test hosts: Junit results for <project> could not be combined` and publishes no JUnit file for that project, so `--no-clean` cannot leave an earlier run's file in its place.
 - **Automatic hang diagnostics read one results directory.** When a host fails, the last-started-test summary comes from the first failing host whose tests started. A host that stopped with `ASCOV146` before its tests started is skipped, unless every failing host did.
 - **A crash can leave a `bin.host-<name>-<id>` directory in the project directory.** It is safe to delete when no coverage run is active.
-- **A project's `seconds` in `timings.json` includes time its hosts waited for a slot.** In a parallel run that is longer than the same project would take alone, and `--schedule longest-first` reads that value on the next run.
+- **A project's `seconds` in `timings.json` includes scheduling waits, including host and resource waits.** In a parallel run that is longer than the same project would take alone, and `--schedule longest-first` reads that value on the next run.
 - **A test that depends on the literal directory name `bin` in its own base path sees `bin.host-<name>-<id>` instead.** Read the name from the path, or keep that test out of hosted projects.
 - **More hosts is not always faster.** Each host is a full test process with its own children. Measure before raising `--test-host-parallelism` above the default.
 
@@ -1238,6 +1326,8 @@ Every `ASCOV###` diagnostic includes the problem, likely cause, exact fix, docs 
 | `ASCOV145` | The coverage reports of a project's test hosts could not be combined, because two hosts report different methods, lines or branch arms, or a report is unreadable. The project publishes no report. | Rebuild so every host copies the same output, inspect `projects/<project-name-hash>/hosts/<host>/collector-results/`, or pass `--no-test-hosts`. |
 | `ASCOV146` | A [test host](#coverage-run-test-hosts) could not prepare its files: it could not copy the project's build output, or could not remove an earlier `--no-clean` run's test results from `hosts/<host>/`. The usual causes are a full disk, a locked file or a read-only directory. That host's tests did not run, so the project fails like one whose tests fail (`ASCOV120`); other projects still run. | Free disk space, close the program holding the file or make the directory writable, then rerun; or pass `--no-test-hosts`. |
 | `ASCOV147` | Warning. After a [hosted project](#coverage-run-test-hosts) published its report, a host's own `coverage.cobertura.xml` could not be removed. The project still succeeds, but its directory holds more than one Cobertura report, which the evidence validator refuses. | Remove the named file, or rerun once the program holding it has closed it. |
+| `ASCOV148` | A resource capacity option or declaration is invalid, a host target is unknown, or a required assembly cannot be verified. | Check the option, traits and MSBuild items. Rebuild missing or changed binaries, then rerun. |
+| `ASCOV149` | A declared resource ID has no configured capacity. One warning reports the ID and affected workload count. | Add `--resource-capacity <id>=<limit>` to bound the shared resource, or leave it unrestricted intentionally. |
 
 ### `appsurface coverage gate`
 

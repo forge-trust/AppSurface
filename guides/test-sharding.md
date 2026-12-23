@@ -77,11 +77,23 @@ project's unfiltered listing, test by test.
 
 A host takes one `--parallelism` slot, the same slot a one-host project takes, so a non-exclusive
 project's hosts share the parallel budget with the other projects. The hosts of an exclusive
-project, and of the only project in a run, are bound by `--test-host-parallelism` alone. Hosts are used with the collector driver, when at least
-two may run at once, and never when the caller passes a test filter. The
-[CLI reference](../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) has the full
-list of conditions, the files written per host, the `timings.json` fields and the five diagnostics
+project, and of the only project in a run, bypass that global process budget and are bound by
+`--test-host-parallelism`. Hosts are used with the collector driver, when at least two are permitted
+by the process and host limits, and never when the caller passes a test filter. Configured resource
+capacities can still serialize an eligible set of hosts. The
+[CLI reference](../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) has the full list
+of conditions, the files written per host, the `timings.json` fields and the five host diagnostics
 (`ASCOV143` to `ASCOV147`). `--no-test-hosts` turns hosts off for a run.
+
+A configured [resource capacity](../Cli/ForgeTrust.AppSurface.Cli/README.md#resource-capacities-for-shared-test-environments)
+also applies to each host, including in exclusive and one-project runs. Resource IDs can be declared
+with xUnit `TestResource` traits or evaluated MSBuild `TestHostResource` items. A trait adds a
+requirement to the assigned host and does not create one. Resource capacity counts admitted listing
+and test commands through cleanup. It does not limit the number of tests or connections inside a host,
+and overlapping xUnit collections keep their existing behavior. A resource wait holds no partial
+capacity, so a host that needs both a database and browser waits until both fit. Other eligible hosts
+can use free capacity. The [resource timing reference](../Cli/ForgeTrust.AppSurface.Cli/README.md#resource-data-in-timingsjson)
+explains how to distinguish resource waits from process or host-slot waits.
 
 ## When to add or change a host
 
@@ -103,6 +115,10 @@ before and after.
 - Hosts of one project run at the same time, so tests in different hosts must not share fixed
   ports, fixed file paths or other machine-wide resources. Tests that already tolerate other test
   projects running beside them meet this bar.
+- A host reserves every capped resource required by any assigned test for the scheduled command's
+  lifetime. A brief resource-using test can therefore keep a reservation while a longer test in the
+  same host runs. Put tests with different resource needs in separate hosts when that shortens the
+  reservation, while keeping process-local collections together.
 - Leave ordinary parallel-safe classes untagged. They already run concurrently in the `default`
   host.
 
