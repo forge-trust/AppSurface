@@ -50,17 +50,31 @@ internal sealed class RepositoryGitChanges
         if (indexEntries.Any(entry => entry.Length > 0 && (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')))
             throw new InvalidOperationException("Local evidence cannot bind tracked source with assume-unchanged or skip-worktree flags. Clear those flags explicitly before collecting evidence.");
         var head = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
-        var baseSha = await ResolveCommitAsync(root, baseRevision, ct);
-        var merge = await GitText(root, ct, "merge-base", baseSha, head);
+        // Source rechecks use a pinned comparison commit. An exact match has already been resolved
+        // by the HEAD probe above. Always resolve symbolic revisions afresh so a moved ref is visible.
+        var baseSha = baseRevision == head ? head : await ResolveCommitAsync(root, baseRevision, ct);
+        var merge = baseSha == head ? head : await GitText(root, ct, "merge-base", baseSha, head);
         var paths = new List<NormalizedDiffPath>();
-        paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", merge, head, "--")));
-        paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", "--cached", head, "--")));
-        paths.AddRange(ParseNameStatus(await GitBytes(root, ct, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", "--")));
+        if (merge != head)
+            paths.AddRange(await ReadNameStatusAsync(root, ct, [merge, head]));
+        var staged = await ReadLocalDiffAsync(root, ["--cached", head], ct);
+        var unstaged = await ReadLocalDiffAsync(root, [], ct);
+        paths.AddRange(staged.Paths);
+        paths.AddRange(unstaged.Paths);
         var untracked = await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z");
         foreach (var path in ParsePathList(untracked)) paths.Add(new NormalizedDiffPath(path, "added"));
         var normalized = Canonicalize(paths);
-        var digest = await ComputeLocalDigest(root, head, merge, normalized, ct);
-        return new(head, merge, normalized, digest) { ComparisonCommit = baseSha };
+
+        // Retained proofs bind the comparison and patch digests in this exact order.
+        // Hash the same NUL-delimited inventory that supplied this observation's paths.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Add(hash, head);
+        Add(hash, merge);
+        Add(hash, staged.PatchDigest);
+        Add(hash, unstaged.PatchDigest);
+        Add(hash, EvidenceDigest.Sha256(untracked));
+        await AppendLocalPathsAsync(hash, root, normalized, ct);
+        return new(head, merge, normalized, Convert.ToHexStringLower(hash.GetHashAndReset())) { ComparisonCommit = baseSha };
     }
 
     /// <summary>Resolves the requested comparison revision independently of its merge base with HEAD.</summary>
@@ -538,8 +552,15 @@ internal sealed class RepositoryGitChanges
         var actual = await GitText(root, ct, [.. gitOptions, "rev-parse", "--verify", head + "^{commit}"]);
         if (!actual.Equals(head, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Event head cannot be resolved to the requested commit.");
         await GitText(root, ct, [.. gitOptions, "cat-file", "-e", @base + "^{commit}"]);
-        return ParseNameStatus(await GitBytes(root, ct, [.. gitOptions, "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", @base, head, "--"]));
+        return await ReadNameStatusAsync(root, ct, [@base, head], gitOptions: gitOptions);
     }
+
+    // Use the same rename and copy detection for committed, staged and unstaged files.
+    // Global Git options precede the subcommand, while comparison arguments belong after it.
+    private static async Task<IReadOnlyList<NormalizedDiffPath>> ReadNameStatusAsync(
+        string root, CancellationToken ct, string[] comparison, params string[] gitOptions) =>
+        ParseNameStatus(await GitBytes(root, ct, [.. gitOptions, "diff", "--no-ext-diff", "--no-textconv",
+            "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", .. comparison, "--"]));
 
     private static async Task<IReadOnlyList<NormalizedDiffPath>> Inventory(string root, string head, CancellationToken ct)
     {
@@ -547,50 +568,51 @@ internal sealed class RepositoryGitChanges
         return ParsePathList(await GitBytes(root, ct, "ls-tree", "-r", "--name-only", "-z", head)).Select(path => new NormalizedDiffPath(path, "added")).ToArray();
     }
 
-    private static async Task<string> ComputeLocalDigest(string root, string head, string @base, IReadOnlyList<NormalizedDiffPath> paths, CancellationToken ct)
+    // Each comparison has its own patch, even when staging changes no working-file bytes.
+    // An empty name-status inventory already tells us that this comparison's patch is empty.
+    private static async Task<(IReadOnlyList<NormalizedDiffPath> Paths, string PatchDigest)> ReadLocalDiffAsync(
+        string root, string[] comparison, CancellationToken ct)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        Add(hash, head);
-        Add(hash, @base);
-        // Include the complete staged and unstaged patch bytes so mode-only and index-only
-        // state changes remain visible even when the checked-out file content is identical.
-        Add(hash, EvidenceDigest.Sha256(await GitBytes(root, ct, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--cached", head, "--")));
-        Add(hash, EvidenceDigest.Sha256(await GitBytes(root, ct, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--")));
-        Add(hash, EvidenceDigest.Sha256(await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z")));
+        var paths = await ReadNameStatusAsync(root, ct, comparison);
+        byte[] patch = paths.Count == 0 ? [] : await GitBytes(root, ct,
+            ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", .. comparison, "--"]);
+        return (paths, EvidenceDigest.Sha256(patch));
+    }
+
+    /// <summary>Appends each canonical path followed by the current state of its previous and current names.</summary>
+    private static async Task AppendLocalPathsAsync(IncrementalHash hash, string root,
+        IReadOnlyList<NormalizedDiffPath> paths, CancellationToken ct)
+    {
         foreach (var p in paths)
         {
-            Add(hash, p.Kind);
-            Add(hash, p.Path);
-            Add(hash, p.PreviousPath ?? string.Empty);
+            AppendPathIdentity(hash, p);
             foreach (var path in p.PreviousPath is null ? new[] { p.Path } : new[] { p.PreviousPath, p.Path })
             {
-                var full = Path.GetFullPath(Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar)));
-                if (!full.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal)) { Add(hash, "outside-root"); continue; }
+                // Bound each prefix from the root. A whitespace-only interior component is a valid
+                // Git name but cannot stand alone as a PathUnder argument. Check links before descent.
                 var cursor = root;
-                var symlink = false;
-                foreach (var component in path.Split('/'))
+                var hashContent = true;
+                foreach (var component in path.AsSpan().Split('/'))
                 {
-                    cursor = Path.Combine(cursor, component);
+                    cursor = PathUtils.PathUnder(root, path[..component.End]);
                     var linkTarget = new FileInfo(cursor).LinkTarget;
                     if (linkTarget is not null)
                     {
                         Add(hash, "symlink");
                         Add(hash, linkTarget);
-                        symlink = true;
+                        hashContent = false;
                         break;
                     }
                     if (!File.Exists(cursor) && !Directory.Exists(cursor))
                     {
                         Add(hash, "missing");
-                        symlink = true;
+                        hashContent = false;
                         break;
                     }
                 }
-                if (symlink) continue;
-                Add(hash, Convert.ToHexString(await HashFile(full, ct)));
+                if (hashContent) Add(hash, Convert.ToHexString(await HashFile(cursor, ct)));
             }
         }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 
     private static async Task<byte[]> HashFile(string path, CancellationToken ct)
@@ -604,13 +626,16 @@ internal sealed class RepositoryGitChanges
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Add(hash, head);
         Add(hash, @base);
-        foreach (var path in paths)
-        {
-            Add(hash, path.Kind);
-            Add(hash, path.Path);
-            Add(hash, path.PreviousPath ?? string.Empty);
-        }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        foreach (var path in paths) AppendPathIdentity(hash, path);
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    /// <summary>Encodes the shared path fields in the order used by both event and local digests.</summary>
+    private static void AppendPathIdentity(IncrementalHash hash, NormalizedDiffPath path)
+    {
+        Add(hash, path.Kind);
+        Add(hash, path.Path);
+        Add(hash, path.PreviousPath ?? string.Empty);
     }
 
     private static void Add(IncrementalHash hash, string text)

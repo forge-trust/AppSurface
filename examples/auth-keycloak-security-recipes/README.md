@@ -1,5 +1,7 @@
 # Keycloak security recipe harness
 
+For the [Alpine runtime experiment](../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/alpine-runtime.md), run the signed fixture tests. This host still accepts only the existing exact workflow.
+
 This checkout example is a small host entry point for the repository-held schema and API. It references the package project directly so it can be compiled against the reviewed source while publication remains held. It does not claim package availability or a published consumer.
 
 The host supplies three complete JSON files, an absent snapshot directory, and a host image reference:
