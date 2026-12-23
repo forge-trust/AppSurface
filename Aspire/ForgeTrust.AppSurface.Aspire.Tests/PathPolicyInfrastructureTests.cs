@@ -40,13 +40,36 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         var incomplete = report with { Sources = new() { ["src/Clean.cs"] = null! } };
         Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(Diagnostic(incomplete)), request));
         Assert.Throws<JsonException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(Diagnostic(new { })), request));
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(Diagnostic(null)), request));
+        var missingPayload = new { ruleId = "ASPATH001", properties = new { customProperties = new { pathPolicy = (string?)null } } };
+        Assert.Throws<JsonException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(missingPayload), request));
 
         static JsonElement Log(params object[] results) => JsonSerializer.SerializeToElement(new { runs = new[] { new { results } } });
-        static object Diagnostic(object payload) => new
+        static object Diagnostic(object? payload) => new
         {
             ruleId = "ASPATH001",
             properties = new { customProperties = new { pathPolicy = JsonSerializer.Serialize(payload, PathPolicyVerifier.ReportOptions) } }
         };
+    }
+
+    [Fact]
+    public async Task StagedConfigWithoutDomainPreservesTheOwnerAndRejectsAnUncapturedSource()
+    {
+        var directory = TestPathUtils.PathUnder(_root, "tests", "config-package-consumer");
+        var missing = TestPathUtils.PathUnder(directory, "Program.cs");
+        var compilation = CSharpCompilation.Create("Owner");
+        var owner = new LoadedProjectContext(new("src/Owner.csproj", "net10.0", "Release"), false, compilation,
+            new Dictionary<string, Microsoft.CodeAnalysis.SyntaxTree>(), new HashSet<string>(),
+            CSharpCommandLineParser.Default.Parse([], _root, sdkDirectory: null));
+        var models = new PathPolicyModelBuilder(_root, TestPathUtils.PathUnder(_root, "scratch"));
+
+        var bound = await PathPolicyStagedPrograms.BindConfigAsync(_root, directory, owner, models, CancellationToken.None);
+
+        Assert.Same(compilation, bound);
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            owner.Source(missing, "tests/config-package-consumer/Program.cs", expanded: false));
+        Assert.Contains("omitted selected source", error.Message, StringComparison.Ordinal);
+        Assert.Contains(missing, error.Message, StringComparison.Ordinal);
     }
 
     [Theory]

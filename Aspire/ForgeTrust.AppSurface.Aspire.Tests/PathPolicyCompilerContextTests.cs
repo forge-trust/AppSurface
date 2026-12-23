@@ -1193,6 +1193,66 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LoadAsync_FilteredSolutionKeepsResponseFileOwnersIndependentOfProgress(bool observeProgress)
+    {
+        using var scratch = new ScratchDirectory();
+        var root = scratch.Snapshot;
+        WriteFile(root, "ForgeTrust.AppSurface.slnx", """
+            <Solution>
+              <Project Path="Hosted/Hosted.csproj" />
+              <Project Path="Project/Project.csproj" />
+              <Project Path="Subtree/Child/Child.csproj" />
+            </Solution>
+            """);
+        foreach (var (directory, project) in new[] { ("Hosted", "Hosted.csproj"), ("Project", "Project.csproj"), ("Subtree/Child", "Child.csproj") })
+        {
+            var projectRoot = TestPathUtils.PathUnder(root, directory.Split('/'));
+            WriteFile(projectRoot, project, MinimalSdkProject);
+            WriteFile(projectRoot, "packages.lock.json", """{"version":1,"dependencies":{"net10.0":{}}}""");
+        }
+        WriteFile(root, "Hosted/Source.cs", """
+            #warning Fixture diagnostic from hosted compilation
+            public class Hosted { }
+            """);
+        WriteFile(root, "Project/MSBuild.rsp", "-p:DefineConstants=PROJECT");
+        WriteFile(root, "Subtree/Directory.Build.rsp", "-p:DefineConstants=SUBTREE");
+        WriteFile(root, "Project/Source.cs", """
+            #if PROJECT
+            public class ProjectInput { }
+            #endif
+            """);
+        WriteFile(root, "Subtree/Child/Source.cs", """
+            #if SUBTREE
+            public class SubtreeInput { }
+            #endif
+            """);
+        var messages = new List<string>();
+        var options = new PathPolicyCompilationOptions(ReportProgress: observeProgress ? messages.Add : null)
+        {
+            SolutionRoot = root,
+        };
+
+        var sources = await PathPolicyCompilation.LoadAsync(root,
+            ["Hosted/Source.cs", "Project/Source.cs", "Subtree/Child/Source.cs"], TestDotnetHost.ResolveExisting(),
+            scratch.CompilerScratch, CancellationToken.None, options);
+
+        Assert.Equal(3, sources.Count);
+        Assert.NotNull(sources[0].HostedFindings);
+        Assert.Empty(sources[0].HostedFindings!);
+        Assert.Equal("ProjectInput", GetDeclaredTypeName(sources[1]));
+        Assert.Equal("SubtreeInput", GetDeclaredTypeName(sources[2]));
+        if (observeProgress)
+        {
+            Assert.Contains("merge-base solution filter selected 1 project roots", messages);
+            Assert.Contains(messages, line => line.Contains("Fixture diagnostic from hosted compilation", StringComparison.Ordinal));
+        }
+        else
+            Assert.Empty(messages);
+    }
+
+    [Theory]
     [InlineData("First/Directory.Build.rsp")]
     [InlineData("First/MSBuild.rsp")]
     public async Task LoadAsync_PreservesResponseFileSymbolsWhileOtherOwnersBatch(string responseFile)

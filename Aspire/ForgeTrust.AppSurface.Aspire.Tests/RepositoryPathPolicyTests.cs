@@ -419,6 +419,52 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
     [Fact]
     [Trait("TestHost", "path-policy-b")]
+    public async Task Operation_ReleaseSelfComparisonChecksTheHeadOnceAndPairsExistingFindings()
+    {
+        var files = SolutionFixtureFiles();
+        files["app/Existing.cs"] = PathPolicyRepository.LegacyProductionSource;
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.RestoreSolutionLockedAsync();
+
+        var result = await repository.RunBuildSolutionAsync("HEAD");
+
+        AssertExitCode(result, 0);
+        Assert.Contains("head Release: scanning 1 compiler contexts, 1 distinct files", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("comparison completed with 0 violations", result.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("materializing base snapshot", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("PathPolicyRules.cs", true)]
+    [InlineData("PathPolicyRules.md", false)]
+    [Trait("TestHost", "path-policy-b")]
+    public async Task Operation_VerifierSourceChangeRechecksUnchangedProjects(string fileName, bool expectScan)
+    {
+        var files = SolutionFixtureFiles();
+        files["app/Existing.cs"] = PathPolicyRepository.LegacyProductionSource;
+        const string project = "tools/ForgeTrust.AppSurface.Evidence.Validation/";
+        files[project + "Verifier.csproj"] = PathPolicyRepository.ClassLibraryProject();
+        files[project + fileName] = "// Before";
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.CreateBranchAsync("rules", new Dictionary<string, string> { [project + fileName] = "// After" });
+
+        using var console = new CliFx.Infrastructure.FakeInMemoryConsole();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var code = await Program.RunAsync(repository.OperationArguments("--base", "main"), timeout.Token, console: console);
+
+        Assert.True(code == 0, console.ReadErrorString());
+        var messages = console.ReadOutputString();
+        if (expectScan)
+        {
+            Assert.Contains("head Release: scanning 2 compiler contexts, 2 distinct files", messages, StringComparison.Ordinal);
+            Assert.Contains("materializing base snapshot for 1 paths", messages, StringComparison.Ordinal);
+        }
+        else
+            Assert.Contains("no affected source", messages, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("TestHost", "path-policy-b")]
     public async Task Operation_BuildSolutionRequiresAnOwnerForEveryTrackedSource()
     {
         var files = SolutionFixtureFiles();
