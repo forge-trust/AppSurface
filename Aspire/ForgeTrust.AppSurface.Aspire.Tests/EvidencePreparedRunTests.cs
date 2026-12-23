@@ -8,6 +8,17 @@ using ForgeTrust.AppSurface.Evidence.Planner;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+/// <summary>
+/// Keeps real Git probes, factory callbacks and child pipe handshakes from competing with
+/// other Aspire test collections during the prepared run's bounded waits.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class EvidencePreparedRunCollection
+{
+    internal const string Name = "Evidence prepared run";
+}
+
+[Collection(EvidencePreparedRunCollection.Name)]
 public sealed class EvidencePreparedRunTests
 {
     [Fact]

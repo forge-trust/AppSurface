@@ -7,6 +7,8 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
+// Reuse sessions enroll real children under the same pipe deadlines as the protocol tests.
+[Collection(EvidenceChildProtocolTransportCollection.Name)]
 public sealed class EvidenceReuseSessionCoverageTests
 {
     [Theory]
