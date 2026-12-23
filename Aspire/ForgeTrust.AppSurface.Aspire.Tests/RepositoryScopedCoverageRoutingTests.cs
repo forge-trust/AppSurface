@@ -81,13 +81,30 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         Assert.Equal(expected, selection.GetProperty("scopedCoverageIncludesTransport").GetBoolean());
     }
 
-    [Fact]
-    public async Task ConsoleExampleRoute_RunsTheConfigTestsThatLaunchTheExample()
+    [Theory]
+    [InlineData("examples/console-app/Program.cs", "scoped-example-console", new string[]
     {
-        var (plan, _) = await PlanAsync(["examples/console-app/Program.cs"], "coverage");
+        "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj",
+        "Console/ForgeTrust.AppSurface.Console.Tests/ForgeTrust.AppSurface.Console.Tests.csproj",
+    })]
+    [InlineData("Config/ForgeTrust.AppSurface.Config.Testing/ConfigProviderContract.cs", "scoped-config-testing", new string[]
+    {
+        "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests.csproj",
+        "Config/ForgeTrust.AppSurface.Config.LocalSecrets.Tests/ForgeTrust.AppSurface.Config.LocalSecrets.Tests.csproj",
+        "Config/ForgeTrust.AppSurface.Config.Testing.Tests/ForgeTrust.AppSurface.Config.Testing.Tests.csproj",
+        "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj",
+    })]
+    public async Task ConfigRoutes_RunTheirProjectsWithTwoParallelSlots(string path, string route, string[] expectedProjects)
+    {
+        var (plan, _) = await PlanAsync([path], "coverage");
+        var producer = Assert.Single(plan.Profile.Producers);
 
-        Assert.Contains("Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj",
-            Assert.Single(plan.Profile.Producers).CoverageScope!.Projects);
+        Assert.Equal(route, producer.Id);
+        Assert.Equal(expectedProjects.Order(StringComparer.Ordinal), producer.CoverageScope!.Projects.Order(StringComparer.Ordinal));
+
+        var nestedPolicy = ScopedCoverageProducer.NestedPolicy(producer, _repository);
+        var nestedProducer = Assert.Single(Assert.Single(nestedPolicy.Profiles).Producers);
+        Assert.Equal(2, nestedProducer.CoverageExecution!.Parallelism);
     }
 
     [Theory]
