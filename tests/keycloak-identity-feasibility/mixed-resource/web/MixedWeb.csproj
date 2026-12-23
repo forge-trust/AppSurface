@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>MixedWeb</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <UseAppHost>false</UseAppHost>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <DefineConstants>$(DefineConstants);MIXED_RESOURCE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="checks/**/*.cs" />
+    <Compile Include="../../supervised-web/Program.cs" Link="Program.cs" />
+    <Compile Include="../../SeedReceipt.cs" Link="SeedReceipt.cs" />
+    <Compile Include="../../SupervisedFixtureTransport.cs" Link="SupervisedFixtureTransport.cs" />
+    <ProjectReference Include="../../../../Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc.csproj" />
+    <ProjectReference Include="../../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/ForgeTrust.AppSurface.Auth.Keycloak.csproj" />
+    <PackageReference Include="Npgsql" />
+  </ItemGroup>
+</Project>

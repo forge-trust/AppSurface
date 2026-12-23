@@ -44,6 +44,20 @@ public sealed class MessagePackDependencyTests
     }
 
     [Theory]
+    [InlineData("Name", "value")]
+    [InlineData("Name\0", null)]
+    [InlineData("Name\0\0", null)]
+    public void ObjectDeserialization_MatchesTheFullStringKey(string key, string? expected)
+    {
+        var payload = MessagePackSerializer.Serialize(new Dictionary<string, string> { [key] = "value" });
+        var options = MessagePackSerializerOptions.Standard.WithSecurity(MessagePackSecurity.UntrustedData);
+
+        var result = MessagePackSerializer.Deserialize<NamedValue>(payload, options);
+
+        Assert.Equal(expected, result.Name);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, true)]
     [InlineData(false, true)]
@@ -96,5 +110,12 @@ public sealed class MessagePackDependencyTests
         {
             Assert.Equal(4, reader.ReadArrayHeader());
         }
+    }
+
+    [MessagePackObject]
+    public sealed class NamedValue
+    {
+        [Key("Name")]
+        public string? Name { get; set; }
     }
 }
