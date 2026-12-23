@@ -298,6 +298,7 @@ public static partial class KeycloakSecurity
             throw KeycloakDiagnostics.Failure(KeycloakFailureCode.Unsupported, KeycloakSafePhase.Acquisition,
                 RuntimeUpdatePolicy.Template, KeycloakEffectState.None, "Use target-specific Alpine index records for all six packages.");
         var hashes = new Dictionary<string, string>(StringComparer.Ordinal) { ["apk-index"] = state.SnapshotDigest };
+        var portableBinsh = installed.SingleOrDefault(p => p.IsPortableBinsh);
         var installedSelection = new List<AlpinePackage>();
         var packages = ImmutableArray.CreateBuilder<RuntimePackageSpec>();
         foreach (var item in selected.OrderBy(x => x.Name, StringComparer.Ordinal))
@@ -308,6 +309,11 @@ public static partial class KeycloakSecurity
             var rule = update.Packages.Single(x => x.Name == item.Name);
             Require(rule.Sha256 is null || hash == rule.Sha256, "Exact APK digest differs.");
             var verified = AlpineRepository.Package(bytes, item, key, update, limits, token);
+            if (portableBinsh is not null && item.Name == portableBinsh.Name && item.Version == portableBinsh.Version
+                && verified.Architecture != portableBinsh.Architecture)
+                throw KeycloakDiagnostics.Failure(KeycloakFailureCode.Conflict, KeycloakSafePhase.Acquisition,
+                    RuntimeUpdatePolicy.Template, KeycloakEffectState.None,
+                    "Check the retained busybox-binsh architecture against the signed APK control.");
             installedSelection.Add(item with { Architecture = verified.Architecture });
             hashes.Add(id, hash);
             packages.Add(new(item.Name, item.Version, hash, item.Architecture) { MaterialId = id });

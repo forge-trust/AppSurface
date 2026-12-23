@@ -33,17 +33,21 @@ internal sealed class AlpineFixture : IDisposable
         Key = Encoding.ASCII.GetBytes(signingKey.ExportSubjectPublicKeyInfoPem() + "\n");
     }
 
+    /// <summary>The raw records let a fixture seed an installed database with the exact signed package identities.</summary>
+    internal sealed record SignedSnapshot(byte[] Index, Dictionary<string, byte[]> Packages, byte[] Records);
+
     /// <summary>
     /// Builds a signed index and packages keyed by their APK filenames. An alternate BusyBox version
     /// adds its three origin-related packages to the index for candidate-selection tests. The
-    /// noarch index override changes only the binsh record, leaving its portable control intact.
+    /// index and control architecture overrides for binsh are independent.
     /// </summary>
-    internal (byte[] Index, Dictionary<string, byte[]> Packages) Snapshot(
+    internal SignedSnapshot Snapshot(
         string architecture = "x86_64",
         string busyboxVersion = "1.37.0-r34",
         string? alternateBusybox = null,
         bool busyboxUpgrade = false,
-        bool noarchBinshIndex = false)
+        bool noarchBinshIndex = false,
+        string binshControlArchitecture = "noarch")
     {
         var definitions = new List<PackageDefinition>
         {
@@ -66,7 +70,7 @@ internal sealed class AlpineFixture : IDisposable
                      .ThenBy(x => x.Version, StringComparer.Ordinal))
         {
             var data = Archive(writer => WriteFile(writer, $"usr/share/fixture/{definition.Name}", Encoding.UTF8.GetBytes(definition.Version)));
-            var control = Control(definition, definition.Name == "busybox-binsh" ? "noarch" : architecture, data,
+            var control = Control(definition, definition.Name == "busybox-binsh" ? binshControlArchitecture : architecture, data,
                 busyboxUpgrade && definition.Name == "busybox");
             var package = Sign(control).Concat(data).ToArray();
             packages.Add($"{definition.Name}-{definition.Version}.apk", package);
@@ -74,8 +78,9 @@ internal sealed class AlpineFixture : IDisposable
             AppendIndex(index, definition, indexArch, control, package.Length);
         }
 
-        var indexMember = Archive(writer => WriteFile(writer, "APKINDEX", Encoding.UTF8.GetBytes(index.ToString())));
-        return (Sign(indexMember), packages);
+        var records = Encoding.UTF8.GetBytes(index.ToString());
+        var indexMember = Archive(writer => WriteFile(writer, "APKINDEX", records));
+        return new(Sign(indexMember), packages, records);
     }
 
     /// <inheritdoc />

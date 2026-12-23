@@ -137,13 +137,15 @@ public sealed partial class AlpineResolutionTests
     }
 
     /// <summary>The signed binsh control can be portable, but the selected index entry must name the target.</summary>
-    [Fact]
-    public async Task PreviewRejectsNoarchIndexBeforeOpeningAnyApk()
+    [Theory]
+    [InlineData("amd64", "x86_64")]
+    [InlineData("arm64", "aarch64")]
+    public async Task PreviewRejectsNoarchIndexBeforeOpeningAnyApk(string architecture, string target)
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(architecture);
         var candidate = await fixture.Resolve();
         var runtime = candidate.Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
-        Assert.Equal("x86_64", runtime.RequiredPackages.Single(p => p.Name == "busybox-binsh").Architecture);
+        Assert.Equal(target, runtime.RequiredPackages.Single(p => p.Name == "busybox-binsh").Architecture);
         Assert.Equal("noarch", candidate.Inventory.Single(p => p.Name == "busybox-binsh").Architecture);
         KeycloakRecipeValidation.Validate(candidate.Recipe);
 
@@ -151,6 +153,40 @@ public sealed partial class AlpineResolutionTests
         File.Delete(fixture.Path("apk-busybox"));
         var error = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
         Assert.Equal(KeycloakFailureCode.Unsupported, error.Code);
+    }
+
+    /// <summary>Retain portable binsh through signed preview, capture and inspection when only zlib changes.</summary>
+    [Theory]
+    [InlineData("amd64", "x86_64")]
+    [InlineData("arm64", "aarch64")]
+    public async Task ZlibOnlyUpgradeRetainsPortableBinsh(string architecture, string target)
+    {
+        using var fixture = new Candidate(architecture, retainedBinshControl: "noarch");
+        var candidate = await fixture.Resolve();
+        var profile = candidate.Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
+        Assert.Equal(target, profile.RequiredPackages.Single(p => p.Name == "busybox-binsh").Architecture);
+        Assert.Equal("noarch", candidate.Inventory.Single(p => p.Name == "busybox-binsh").Architecture);
+        Assert.Equal("1.4-r0", candidate.Inventory.Single(p => p.Name == "zlib").Version);
+
+        using var plan = await KeycloakSecurity.CaptureAsync(candidate, fixture.Trust, fixture.Path("snapshot"));
+        using var final = FinalImage(candidate, architecture, "", fixture.RuntimeLayers, files =>
+            files["var/log/apk.log"] = Encoding.UTF8.GetBytes(InstallHeader(target).Insert(0, "initial\n")
+                .Append("(1/1) Upgrading zlib (1.3.2-r1 -> 1.4-r0)\nOK: 1.0 MiB in 7 packages\n").ToString()));
+        var evidence = await KeycloakSecurity.InspectCoreAsync(plan, final.InspectionImage, default, Command(final));
+        Assert.Contains(evidence.Checks, x => x.Id == "package:busybox-binsh:noarch");
+    }
+
+    /// <summary>A matching Q1 and target-specific index cannot turn a native control into a portable installed record.</summary>
+    [Theory]
+    [InlineData("amd64", "x86_64")]
+    [InlineData("arm64", "aarch64")]
+    public async Task RetainedPortableBinshRequiresPortableSignedControl(string architecture, string target)
+    {
+        using var fixture = new Candidate(architecture, retainedBinshControl: target);
+        var error = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
+        Assert.Equal(KeycloakFailureCode.Conflict, error.Code);
+        Assert.Equal(KeycloakSafePhase.Acquisition, error.Phase);
+        Assert.Equal(KeycloakEffectState.None, error.Effect);
     }
 
     /// <summary>Default and empty immutable arrays must both produce a typed Alpine validation error.</summary>
@@ -499,16 +535,18 @@ public sealed partial class AlpineResolutionTests
         internal IReadOnlyList<TinyImageFixture.Layer> RuntimeLayers { get; } = [];
 
         internal Candidate(string architecture = "amd64", TinyImageFixture.Layer? modules = null,
-            string reference = "docker.io/library/amazoncorretto", Action<Dictionary<string, byte[]>>? configureBase = null)
+            string reference = "docker.io/library/amazoncorretto", Action<Dictionary<string, byte[]>>? configureBase = null,
+            string? retainedBinshControl = null)
         {
             arch = RuntimeUpdatePolicy.Architecture("linux/" + architecture);
-            var initial = RuntimeFiles(arch, signer.Key);
+            var snapshot = signer.Snapshot(arch, binshControlArchitecture: retainedBinshControl ?? "noarch");
+            var initial = RuntimeFiles(arch, signer.Key, retainedBinshControl is null ? null : snapshot.Records);
             configureBase?.Invoke(initial);
             Image = TinyImageFixture.Create(runtimeFiles: initial, architecture: architecture, runtimeDirectories: true);
             RuntimeLayers = Image.Layers;
             var repository = $"https://fixtures.example/alpine/v3.24/main/{arch}/";
             State = new(repository + "APKINDEX.tar.gz", "", DateTimeOffset.UtcNow, true, null, ImmutableDictionary<string, string>.Empty);
-            Replace("1.37.0-r34");
+            WriteSnapshot(snapshot, "1.37.0-r34");
             var key = KeycloakSecurity.Hash(signer.Key);
             var image = Image.Recipe.RuntimeFrontendOciIdentities.Single() with { Id = "runtime" };
             var fixedMaterials = Image.Recipe.MaterialReferences
@@ -582,16 +620,18 @@ public sealed partial class AlpineResolutionTests
                 .Add(RuntimeUpdatePolicy.MaterialId, KeycloakSecurity.Hash(update.Write()))
         };
 
-        internal void Replace(string version, bool busyboxUpgrade = false, bool noarchBinshIndex = false)
+        internal void Replace(string version, bool busyboxUpgrade = false, bool noarchBinshIndex = false) =>
+            WriteSnapshot(signer.Snapshot(arch, version, busyboxUpgrade: busyboxUpgrade, noarchBinshIndex: noarchBinshIndex), version);
+
+        private void WriteSnapshot(AlpineFixture.SignedSnapshot snapshot, string version)
         {
-            var (index, apks) = signer.Snapshot(arch, version, busyboxUpgrade: busyboxUpgrade, noarchBinshIndex: noarchBinshIndex);
-            File.WriteAllBytes(Path("apk-index"), index);
+            File.WriteAllBytes(Path("apk-index"), snapshot.Index);
             foreach (var name in RuntimeUpdatePolicy.Names)
             {
                 var selected = name switch { "libssl3" or "libcrypto3" => "3.5.10-r0", "zlib" => "1.4-r0", _ => version };
-                File.WriteAllBytes(Path("apk-" + name), apks[$"{name}-{selected}.apk"]);
+                File.WriteAllBytes(Path("apk-" + name), snapshot.Packages[$"{name}-{selected}.apk"]);
             }
-            State = State with { SnapshotDigest = KeycloakSecurity.Hash(index) };
+            State = State with { SnapshotDigest = KeycloakSecurity.Hash(snapshot.Index) };
         }
 
         internal RuntimeUpdateState AcceptedState(RuntimePackageResolution candidate, CapturedKeycloakPlan plan) =>

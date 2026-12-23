@@ -263,6 +263,45 @@ public sealed class AlpinePackageSelectionTests
         ExpectConflict(() => Select([Rule("p", "1-r0")], [original], [original with { Checksum = "different" }]));
     }
 
+    /// <summary>Only the installed binsh architecture may differ. Signed identities remain unambiguous.</summary>
+    [Theory]
+    [InlineData("x86_64", "aarch64")]
+    [InlineData("aarch64", "x86_64")]
+    public void PortableBinshIsOnlyAnInstalledToTargetException(string target, string foreign)
+    {
+        var rule = Rule("busybox-binsh", "1-r0", origin: "busybox");
+        var indexed = Package("busybox-binsh", "1-r0", "busybox", target);
+        var installed = indexed with { Architecture = "noarch" };
+        var selected = Select([rule], [indexed], [installed], architecture: target);
+        Assert.Equal(target, Assert.Single(selected).Architecture);
+
+        ExpectConflict(() => Select([rule], [installed], [indexed], architecture: target));
+        ExpectConflict(() => Select([rule], [installed, indexed], architecture: target));
+        ExpectConflict(() => Select([rule], [indexed, installed], architecture: target));
+        ExpectConflict(() => Select([rule], [indexed with { Architecture = foreign }], [installed], architecture: target));
+        var other = Package("busybox", "1-r0", arch: target);
+        ExpectConflict(() => Select([Rule("busybox", "1-r0")], [other], [other with { Architecture = "noarch" }], architecture: target));
+    }
+
+    /// <summary>The portable label cannot mask a changed record, even for an otherwise eligible package.</summary>
+    [Theory]
+    [InlineData("x86_64")]
+    [InlineData("aarch64")]
+    public void PortableBinshRetainsAllIdentityChecks(string target)
+    {
+        var rule = Rule("busybox-binsh", "1-r0", origin: "busybox");
+        var indexed = Package("busybox-binsh", "1-r0", "busybox", target);
+        var installed = indexed with { Architecture = "noarch" };
+        Reject(installed with { Checksum = "different" });
+        Reject(installed with { Size = installed.Size + 1 });
+        Reject(installed with { Origin = "other" });
+        Reject(installed with { Dependencies = ["busybox"] });
+        Reject(installed with { Provides = ["cmd:sh=1"] });
+
+        void Reject(AlpinePackage changed) =>
+            ExpectConflict(() => Select([rule], [indexed], [changed], architecture: target));
+    }
+
     // Protects rejection of equal APK versions with distinct identities. Rejects arbitrary tie-breaking.
     // Synthetic spellings do not establish that a public repository contains such a tie.
     [Fact]

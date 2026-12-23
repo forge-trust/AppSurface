@@ -206,7 +206,7 @@ public sealed partial class AlpineResolutionTests
         files[path] = Encoding.UTF8.GetBytes(text.Replace(from, to, StringComparison.Ordinal));
     }
 
-    private static Dictionary<string, byte[]> RuntimeFiles(string arch, byte[] key)
+    private static Dictionary<string, byte[]> RuntimeFiles(string arch, byte[] key, byte[]? retainedIndex = null)
     {
         var files = new Dictionary<string, byte[]>
         {
@@ -223,10 +223,16 @@ public sealed partial class AlpineResolutionTests
             ["usr/bin/java"] = [3],
             ["usr/share/fixture/zlib-old"] = [4]
         };
+        // For a zlib-only upgrade, retain every other signed identity. The installed binsh
+        // record always claims portability, even in the negative fixture with a native control.
+        var retained = retainedIndex is null ? null : AlpineRepository.Inventory(retainedIndex, false, default)
+            .Where(p => p.Name != "zlib").ToDictionary(p => p.Name);
         var db = new StringBuilder();
         foreach (var name in RuntimeUpdatePolicy.Names.Append("apk-tools").Order(StringComparer.Ordinal))
         {
-            var package = BasePackage(name, arch);
+            var package = retained?.GetValueOrDefault(name) ?? BasePackage(name, arch);
+            if (retained is not null && name == "busybox-binsh")
+                package = package with { Architecture = "noarch" };
             db.Append(InstalledRecord(package));
             files["usr/share/fixture/" + name] = Encoding.UTF8.GetBytes(package.Version);
         }

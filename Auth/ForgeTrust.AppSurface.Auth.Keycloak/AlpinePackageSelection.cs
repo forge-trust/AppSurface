@@ -5,7 +5,11 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak;
 /// <summary>One authenticated APKINDEX or installed-database record.</summary>
 /// <remarks><see cref="Checksum"/> is the opaque APKINDEX C: value. Capture must independently verify the complete APK SHA-256.</remarks>
 internal sealed record AlpinePackage(string Name, string Version, string Origin, string Architecture, string Checksum,
-    long Size, string[] Dependencies, string[] Provides);
+    long Size, string[] Dependencies, string[] Provides)
+{
+    /// <summary>The installed binsh record can reflect a portable control under a target-specific BusyBox index.</summary>
+    internal bool IsPortableBinsh => Name == "busybox-binsh" && Origin == "busybox" && Architecture == "noarch";
+}
 
 /// <summary>Selects a closed, deterministic set of explicitly authorized Alpine package changes.</summary>
 /// <remarks>
@@ -13,7 +17,8 @@ internal sealed record AlpinePackage(string Name, string Version, string Origin,
 /// selected APK bytes against the approved or derived SHA-256. This selector never downloads or installs packages.
 /// It supports APK version components, letters, named suffixes and numeric revisions, and rejects unsupported
 /// forms. Install-if rules are outside the record contract. The offline installer must prohibit unlisted changes
-/// and verify the complete resulting inventory.
+/// and verify the complete resulting inventory. For same-version portable busybox-binsh, the caller must
+/// confirm the signed control declares noarch before accepting the target-specific selection.
 /// </remarks>
 internal static class AlpinePackageSelection
 {
@@ -123,7 +128,7 @@ internal static class AlpinePackageSelection
             if (fact.Package.Origin != managed.Rule.Origin)
                 throw Conflict(target, managed.Rule.Name, managed.Rule.Mode, "Review the signed origin against the approved policy.");
             if (installed.TryGetValue(fact.Package.Name, out var baseFact) && baseFact.Package.Version == fact.Package.Version
-                && !SameRecord(baseFact.Package, fact.Package))
+                && !MatchesInstalledRecord(baseFact.Package, fact.Package, target))
                 throw Conflict(target, managed.Rule.Name, managed.Rule.Mode, "Resolve the conflicting base and index identities with the package owner.");
             if (!available[fact.Package.Name].TryAdd(fact.Package.Version, fact)
                 && !SameRecord(available[fact.Package.Name][fact.Package.Version].Package, fact.Package))
@@ -359,6 +364,14 @@ internal static class AlpinePackageSelection
             ">=" or ">~" => comparison >= 0,
             _ => false
         };
+    }
+
+    // APKINDEX expands portable binsh to the target. Never normalize two signed index entries.
+    private static bool MatchesInstalledRecord(AlpinePackage installed, AlpinePackage indexed, string target)
+    {
+        if (installed.IsPortableBinsh && indexed.Architecture == target)
+            installed = installed with { Architecture = target };
+        return SameRecord(installed, indexed);
     }
 
     private static bool SameRecord(AlpinePackage a, AlpinePackage b) =>
