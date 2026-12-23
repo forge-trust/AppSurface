@@ -230,9 +230,18 @@ public sealed partial class CoverageRunTests
                 TestArguments: value is null ? [option] : [option, value]), console, CancellationToken.None);
 
         Assert.True(result.Success);
-        Assert.Equal(3, runner.Commands.Count);
-        Assert.Contains("-property:TargetFramework=" + selected, runner.Commands[1].Arguments);
-        Assert.Equal(selected == "net10.0", runner.Commands[2].Arguments.Contains(CoverageReloadPlan.InlineDefault));
+        var evaluations = runner.Commands.Where(command => command.Arguments[0] == "msbuild").ToArray();
+        var capabilities = evaluations.Where(command => command.Arguments.Contains("-getItem:PackageReference")).ToArray();
+        Assert.Equal(2, capabilities.Length);
+        var selector = "-property:TargetFramework=" + selected;
+        Assert.Contains(selector, capabilities[1].Arguments);
+        // Resource discovery can refresh metadata before and after an inline build.
+        Assert.All(evaluations.SelectMany(command => command.Arguments)
+            .Where(argument => argument.StartsWith("-property:TargetFramework=", StringComparison.Ordinal)),
+            argument => Assert.Equal(selector, argument));
+        var test = Assert.Single(runner.Commands, command => command.Arguments[0] != "msbuild");
+        Assert.Equal("test", test.Arguments[0]);
+        Assert.Equal(selected == "net10.0", test.Arguments.Contains(CoverageReloadPlan.InlineDefault));
     }
 
     [CoverageUnixFact]

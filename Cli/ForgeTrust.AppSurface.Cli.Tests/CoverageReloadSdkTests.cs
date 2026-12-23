@@ -485,7 +485,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 request with { EnvironmentOverrides = environment }, cancellationToken);
             // Resource refreshes also query net10.0, but only capability evaluations request the settings.
             if (request.Arguments[0] == "msbuild" && request.Arguments.Contains("-property:TargetFramework=net10.0")
-                && request.Arguments.Any(argument => argument.Contains("VSTestSetting", StringComparison.Ordinal))
+                && request.Arguments.Any(argument => argument.StartsWith("-getProperty:", StringComparison.Ordinal)
+                    && argument.Contains("VSTestSetting", StringComparison.Ordinal))
                 && result.StandardOutput is { } output)
                 _evaluations.Enqueue(output);
             return result;
