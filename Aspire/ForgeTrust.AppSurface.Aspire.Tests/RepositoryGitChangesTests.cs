@@ -98,6 +98,29 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task LocalInventory_PreservesUntrackedBytesAndIndexGuardsAcrossTheCombinedLimit()
+    {
+        Initialize();
+        Write(".gitignore", "*.ignored\n");
+        Write("tracked.cs", "tracked");
+        CommitAll("base");
+        Write("nested/H literal prefix.cs", "new");
+        Write("café file.txt", "new");
+        Write("other.ignored", "excluded");
+        Write("staged.cs", "in index");
+        Git("add", "staged.cs");
+
+        var expected = Encoding.UTF8.GetBytes(Git("ls-files", "--others", "--exclude-standard", "-z"));
+        Assert.NotEmpty(expected);
+        Assert.Equal(expected, await RepositoryGitChanges.ReadLocalInventoryAsync(_root, CancellationToken.None));
+        Assert.Equal(expected, await RepositoryGitChanges.ReadLocalInventoryAsync(_root, CancellationToken.None, combinedLimit: 1));
+
+        Git("update-index", "--assume-unchanged", "tracked.cs");
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RepositoryGitChanges.ReadLocalInventoryAsync(_root, CancellationToken.None, combinedLimit: 1));
+    }
+
+    [Fact]
     public async Task LocalSourceRechecks_BindOneUntrackedInventoryAndResolveMovingComparisonRefs()
     {
         Initialize();

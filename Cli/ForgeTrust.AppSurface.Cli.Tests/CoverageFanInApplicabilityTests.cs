@@ -12,7 +12,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
 [Trait("TestHost", "coverage-native")]
-public sealed class CoverageFanInApplicabilityTests
+public sealed class CoverageFanInApplicabilityTests(CoverageFanInApplicabilityTests.SourcePatch sourcePatch)
+    : IClassFixture<CoverageFanInApplicabilityTests.SourcePatch>
 {
     [Fact]
     public async Task V2ManifestOnlyDiffRefusesWhenPrimaryAndComposedHaveNoChangedLineMeasurements()
@@ -48,8 +49,7 @@ public sealed class CoverageFanInApplicabilityTests
     {
         // Hand-authored v3 oracle: primary line/branch are N/A; composed line is 1/1 and
         // branch is 2/2. Primary aggregate points remain valid and nonzero.
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         // The label and report are synthetic; they do not claim a Linux execution occurred.
         var supplement = new CoverageSupplement("native-synthetic", Fixture.CurrentPlatform, "Category=applicability");
         fixture.SetSupplements([supplement]);
@@ -82,8 +82,7 @@ public sealed class CoverageFanInApplicabilityTests
     [Fact]
     public async Task V2BranchlessChangedLinePassesWithTheExistingZeroBranchHundredPercentConvention()
     {
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         await fixture.CapturePrimaryAsync(Report(aggregate: true, changedSource: true, branchlessChangedLine: true));
         await fixture.ComposeAsync([]);
         var diff = await fixture.ReadDiffAsync();
@@ -151,8 +150,7 @@ public sealed class CoverageFanInApplicabilityTests
     public async Task V3SyntheticNativeCaptureAddsComposedMeasurementsWhilePrimaryRemainsNotApplicable()
     {
         // Synthetic Linux labeling proves report semantics only; it makes no native-execution claim.
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         var supplement = new CoverageSupplement("native-synthetic", Fixture.CurrentPlatform, "Category=applicability");
         fixture.SetSupplements([supplement]);
@@ -177,8 +175,7 @@ public sealed class CoverageFanInApplicabilityTests
     [Fact]
     public async Task V3BranchlessChangedLineIsMeasuredWhileBranchesAreNotApplicable()
     {
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregate: true, changedSource: true, branchlessChangedLine: true));
         await fixture.ComposeAsync([]);
@@ -227,8 +224,7 @@ public sealed class CoverageFanInApplicabilityTests
     [InlineData("codecov", false)]
     public async Task V3PartiallyCoveredReportedBranchKeepsVersionedPatchLineMode(string mode, bool accepted)
     {
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         fixture.UsePatchLineMode(mode);
         var report = XDocument.Parse(Report(aggregate: true, aggregateClasses: 20, changedSource: true));
@@ -357,8 +353,7 @@ public sealed class CoverageFanInApplicabilityTests
     [Fact]
     public async Task V3ReadOnlyVerifyRejectsFullyRehashedForgedNotApplicableMetric()
     {
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregate: true, changedSource: true, branchlessChangedLine: true));
         await fixture.ComposeAsync([]);
@@ -384,8 +379,7 @@ public sealed class CoverageFanInApplicabilityTests
     [Fact]
     public async Task V3UncoveredReportedPointIsMeasuredAndRetainedAsNumericGateRejection()
     {
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregate: true, changedSource: true,
             changedSourceHit: false, aggregateClasses: 20));
@@ -432,7 +426,7 @@ public sealed class CoverageFanInApplicabilityTests
     [Fact]
     public async Task V3DetectedPathCaseAliasReturnsTypedUnverifiedAndPublishesSafeRejection()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         var input = await fixture.PreparePathCaseAliasAsync();
 
         var result = await fixture.AcceptV3Async([], input);
@@ -475,7 +469,7 @@ public sealed class CoverageFanInApplicabilityTests
     [Fact]
     public async Task V3DetectedPathCaseAliasWithForeignOutputReturnsTypedResultWithoutReplacingIt()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         var input = await fixture.PreparePathCaseAliasAsync();
         Directory.CreateDirectory(fixture.Accepted);
         var foreign = fixture.Temp.WriteFile("accepted/foreign.txt", "preserve caller-owned output\n");
@@ -538,8 +532,7 @@ public sealed class CoverageFanInApplicabilityTests
     [InlineData(3)]
     public async Task ContractVersionPreservesItsAcceptanceToNumericRejectionRetentionPurpose(int contractVersion)
     {
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         if (contractVersion == 3) fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregate: true, changedSource: true));
         await fixture.ComposeAsync([]);
@@ -777,7 +770,20 @@ public sealed class CoverageFanInApplicabilityTests
         .Select(path => Path.GetRelativePath(directory, path) + ":" + Hash(File.ReadAllBytes(path)))
         .Order(StringComparer.Ordinal).ToArray();
 
-    private sealed class Fixture : CoverageFanInFixture
+    private static (string Path, string Content)[] BaselineFiles =>
+    [
+        ("checks/Verification.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"),
+        ("src/Aggregate.cs", "public sealed class Aggregate { }\n"),
+        ("src/Example.cs", "public sealed class Example { }\n"),
+        ("coverage.manifest", "version=1\n")
+    ];
+
+    /// <summary>One committed two-revision history for cases that only read the same source change.</summary>
+    public sealed class SourcePatch() : CoverageFanInTestRepository(
+        BaselineFiles, ("src/Example.cs", "public sealed class Example { public int Value => 1; }\n"));
+
+    private sealed class Fixture(string? repository = null) : CoverageFanInFixture(repository)
     {
         internal string PrimaryReport => Path.Join(Temp.Path, "producer", "primary.xml");
         internal string NativeReport => Path.Join(Temp.Path, "producer", "native.xml");
@@ -789,24 +795,36 @@ public sealed class CoverageFanInApplicabilityTests
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
         internal string BaseCommit { get; private set; } = null!;
 
+        /// <summary>Shares only the checkout. Each case owns its policy, store, reports and outputs.</summary>
+        internal static Task<Fixture> CreateAsync(SourcePatch source) =>
+            PrepareAsync(new Fixture(source.Repository), async fixture =>
+            {
+                var identity = await source.IdentityAsync();
+                fixture.InitializePolicy(identity, Assert.IsType<string>(source.BaseCommit));
+            });
+
+        /// <summary>Uses a private Git repository for a different patch shape or an explicit object format.</summary>
         internal static Task<Fixture> CreateAsync(string objectFormat = "sha1") =>
             PrepareAsync(new Fixture(), fixture => fixture.InitializeAsync(objectFormat));
 
         private async Task InitializeAsync(string objectFormat)
         {
-            Temp.WriteFile("repo/checks/Verification.csproj",
-                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
-            Temp.WriteFile("repo/src/Aggregate.cs", "public sealed class Aggregate { }\n");
-            Temp.WriteFile("repo/src/Example.cs", "public sealed class Example { }\n");
-            Temp.WriteFile("repo/coverage.manifest", "version=1\n");
+            foreach (var (path, content) in BaselineFiles)
+                Temp.WriteFile(TestPathUtils.RelativePath("repo", path), content);
             await GitAsync("init", $"--object-format={objectFormat}");
             await GitAsync("add", ".");
             await CommitAsync("applicability fixture baseline");
-            var identity = await CoverageFanInFixtureSource.ReadAsync(Repository);
-            BaseCommit = identity.Commit;
+            InitializePolicy(await CoverageFanInFixtureSource.ReadAsync(Repository));
+        }
+
+        private void InitializePolicy(CoverageSourceIdentity identity, string? parent = null)
+        {
+            BaseCommit = parent ?? identity.Commit;
             Policy = new(identity,
                 new("local", "workflow-tests", Guid.NewGuid().ToString("N"), 1),
-                ["checks/Verification.csproj"], [], new(CoverageGateMode.AggregateOnly));
+                ["checks/Verification.csproj"], [], parent is null
+                    ? new(CoverageGateMode.AggregateOnly)
+                    : new(CoverageGateMode.AggregateAndPatch, DiffBase: "HEAD^"));
         }
 
         internal void SetSupplements(IReadOnlyList<CoverageSupplement> supplements) =>
@@ -837,13 +855,6 @@ public sealed class CoverageFanInApplicabilityTests
             await CommitPatchAsync();
         }
 
-        internal async Task SelectSourcePatchAsync()
-        {
-            File.WriteAllText(Path.Join(Repository, "src/Example.cs"),
-                "public sealed class Example { public int Value => 1; }\n");
-            await CommitPatchAsync();
-        }
-
         internal async Task SelectExcludedPatchAsync(bool addReportedPoint)
         {
             File.WriteAllText(Path.Join(Repository, "src/Example.cs"),
@@ -856,7 +867,6 @@ public sealed class CoverageFanInApplicabilityTests
 
         internal async Task<CoverageFanInDiffInput> PreparePathCaseAliasAsync()
         {
-            await SelectSourcePatchAsync();
             UseV3Contract();
             await CapturePrimaryAsync(Report(aggregate: true, changedSource: true, changedSourceFile: "src/example.cs"));
             await ComposeAsync([]);

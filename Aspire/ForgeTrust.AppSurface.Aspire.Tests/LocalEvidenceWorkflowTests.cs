@@ -12,7 +12,7 @@ using Xunit.Abstractions;
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 [Collection("Native evidence program")]
-[Trait("TestHost", "packed-reuse")]
+[Trait("TestHost", "native-consumer")]
 public sealed class LocalEvidenceWorkflowTests(
     ITestOutputHelper testOutput,
     LocalEvidenceWorkflowTests.RepositoryTemplate repositoryTemplate)
@@ -677,6 +677,16 @@ public sealed class LocalEvidenceWorkflowTests(
         Directory.CreateSymbolicLink(alias, first);
         Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "another-alias"), first);
 
+        // Two distinct one-byte files must fit exactly, even when their contents are identical.
+        // Following an alias twice would exhaust this budget. Deduplicating by digest would fit in one.
+        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var files = new Dictionary<string, string>(StringComparer.Ordinal);
+        await LocalEvidenceInputFingerprint.CaptureIgnoredFilesAsync(fixture.Root, files, ignored, 2, CancellationToken.None);
+        Assert.Equal(files[TestPathUtils.PathUnder(alias, "dependency")],
+            files[TestPathUtils.PathUnder(modules, "another-alias", "dependency")]);
+        await Assert.ThrowsAnyAsync<IOException>(() => LocalEvidenceInputFingerprint.CaptureIgnoredFilesAsync(
+            fixture.Root, new Dictionary<string, string>(), ignored, 1, CancellationToken.None));
+
         var options = ManagedOptions(fixture, scope: "coverage");
         var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await CreateInitialPassAsync(workflow, options);
@@ -689,8 +699,7 @@ public sealed class LocalEvidenceWorkflowTests(
         string CreatePackage(string name)
         {
             var directory = Directory.CreateDirectory(TestPathUtils.PathUnder(modules, ".pnpm", name)).FullName;
-            using var file = File.Create(TestPathUtils.PathUnder(directory, "large-dependency"));
-            file.SetLength(40 * 1024 * 1024);
+            File.WriteAllBytes(TestPathUtils.PathUnder(directory, "dependency"), [1]);
             return directory;
         }
     }

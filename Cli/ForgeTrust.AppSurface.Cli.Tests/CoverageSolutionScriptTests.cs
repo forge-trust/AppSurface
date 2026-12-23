@@ -788,6 +788,12 @@ public sealed class CoverageSolutionScriptTests
         Assert.True(policyArgumentIndex >= 0);
         Assert.EndsWith($"/scripts/{ExclusiveProjectListName}", arguments[policyArgumentIndex + 1], StringComparison.Ordinal);
         Assert.DoesNotContain("--exclusive-test-project", arguments);
+        Assert.Contains("--parallelism\n2\n--test-host-parallelism\n2\n", result.DotnetInvocations, StringComparison.Ordinal);
+        Assert.Contains("--schedule\nlongest-first\n--priority-test-project\nForgeTrust.AppSurface.Cli.Tests.csproj\n",
+            result.DotnetInvocations, StringComparison.Ordinal);
+        var capacity = Array.IndexOf(arguments, "--resource-capacity");
+        Assert.True(capacity >= 0);
+        Assert.Equal("postgres=1", arguments[capacity + 1]);
         Assert.True(result.DotnetInvoked);
     }
 
@@ -906,6 +912,7 @@ public sealed class CoverageSolutionScriptTests
         startInfo.Environment.Remove("COVERAGE_FANIN_NATIVE");
         startInfo.Environment.Remove("COVERAGE_DIRECTORY");
         startInfo.Environment.Remove("COVERAGE_CLI_PATH");
+        startInfo.Environment.Remove("COVERAGE_PARALLELISM");
 
         startInfo.Environment["DOTNET_INVOCATION_MARKER"] = dotnetInvocationMarker;
         startInfo.Environment["DOTNET_STUB_EXIT_CODE"] = dotnetExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture);

@@ -85,6 +85,7 @@ public sealed class ScopedCoverageProducerTests : IDisposable
     [Theory]
     [InlineData("Independent.Tests.csproj", 2)]
     [InlineData("EXCLUSIVE.Tests.csproj", 1)]
+    [InlineData("ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj", 1)]
     public void NestedPolicy_PreservesScopeAndGatesWhileBoundingConcurrencyAndTime(string secondProject, int parallelism)
     {
         var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope with

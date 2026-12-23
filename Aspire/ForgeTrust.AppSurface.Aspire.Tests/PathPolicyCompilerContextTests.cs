@@ -9,7 +9,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 [Collection(AspireTestCollectionOrderer.PathPolicyCompilerContextCollectionName)]
-[Trait("TestHost", "packed-reuse")]
+[Trait("TestHost", "path-policy")]
 public sealed class PathPolicyCompilerContextTests
 {
     private const string MinimalSdkProject = """
@@ -246,10 +246,12 @@ public sealed class PathPolicyCompilerContextTests
         throw new InvalidOperationException("The Docs feed should not be prepared for this project.");
 
     [Fact]
-    public async Task LoadAsync_ResolvesDocsConsumerPackagesThroughATransitiveProjectReference()
+    public async Task LoadAsync_ResolvesTransitiveDocsAndLikeC4ConsumersFromOneSourceBuiltFeed()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
+        const string likeC4 = "examples/appsurface-likec4-package-consumer/Fixture.cs";
+        WriteLikeC4Consumer(snapshot, likeC4);
         WriteDocsPackageProjects(snapshot);
         WriteFile(snapshot, "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -281,10 +283,50 @@ public sealed class PathPolicyCompilerContextTests
         const string consumer = fixture + "Transitive/Fixture.cs";
         WriteFile(snapshot, consumer, "public sealed class Fixture { public DocsFixtureApi Value { get; } = new(); }");
 
-        var context = Assert.Single(await scratch.LoadAsync([consumer]));
+        // Both owners use the same source-built family. Keep their project graphs and lock paths distinct.
+        var contexts = await scratch.LoadAsync([consumer, likeC4]);
+        Assert.Equal(2, contexts.Count);
+        Assert.Equal(1, scratch.Stages.Inventory);
 
-        Assert.Equal(fixture + "Transitive/DocsNativeTransitive.csproj", context.Owner.EntryPath);
-        AssertTypeFromAssembly(context, "DocsFixtureApi", "ForgeTrust.AppSurface.Docs");
+        var docs = Assert.Single(contexts, context => context.Path == consumer);
+        Assert.Equal("tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj", docs.Owner.EntryPath);
+        AssertTypeFromAssembly(docs, "DocsFixtureApi", "ForgeTrust.AppSurface.Docs");
+        var module = Assert.Single(contexts, context => context.Path == likeC4);
+        Assert.Equal("examples/appsurface-likec4-package-consumer/Consumer.csproj", module.Owner.EntryPath);
+        AssertTypeFromAssembly(module, "LikeC4FixtureApi", "ForgeTrust.AppSurface.Docs.LikeC4");
+    }
+
+    private static void WriteLikeC4Consumer(string snapshot, string consumer)
+    {
+        WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4FixtureApi.cs",
+            "public sealed class LikeC4FixtureApi { }");
+        const string fixture = "examples/appsurface-likec4-package-consumer/";
+        WriteFile(snapshot, fixture + "Consumer.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="ForgeTrust.AppSurface.Docs.LikeC4" Version="[$(AppSurfacePackageVersion)]" />
+              </ItemGroup>
+              <Target Name="VerifyCompileOnlyCapture" BeforeTargets="CoreCompile">
+                <Error Condition="'$(AppSurfaceDocsLikeC4Enabled)' != 'false'" Text="The C# compiler capture must not generate viewer assets." />
+              </Target>
+            </Project>
+            """);
+        WriteFile(snapshot, consumer, "public sealed class Consumer { public LikeC4FixtureApi Value { get; } = new(); }");
+    }
+
+    [Fact]
+    public void DocsFeed_OnlyAddsTheOptionalModuleWhenItsConsumerIsPresent()
+    {
+        using var scratch = new ScratchDirectory();
+        WriteFile(scratch.Snapshot, "tests/fixtures/docs-native-consumer/Bridge/DocsNativeBridge.csproj", MinimalSdkProject);
+        var core = PathPolicyFixtureFeed.GetDocsPackagesToPack(scratch.Snapshot).ToArray();
+        WriteFile(scratch.Snapshot, "examples/appsurface-likec4-package-consumer/Consumer.csproj", MinimalSdkProject);
+        var withModule = PathPolicyFixtureFeed.GetDocsPackagesToPack(scratch.Snapshot).ToArray();
+        Assert.Contains(core, package => package.Id == "ForgeTrust.AppSurface.Docs");
+        Assert.DoesNotContain(core, package => package.Id == "ForgeTrust.AppSurface.Docs.LikeC4");
+        Assert.Equal(core, withModule[..^1]);
+        Assert.Equal("ForgeTrust.AppSurface.Docs.LikeC4", withModule[^1].Id);
     }
 
     [Fact]
@@ -306,39 +348,9 @@ public sealed class PathPolicyCompilerContextTests
         AssertTypeFromAssembly(context, "CliWrap.Cli", "CliWrap");
     }
 
-    [Fact]
-    public async Task LoadAsync_BindsTheLikeC4FixtureToTheSourceBuiltPackage()
+    private static void WriteDocsPackageProjects(string root)
     {
-        using var scratch = new ScratchDirectory();
-        var snapshot = scratch.Snapshot;
-        WriteDocsPackageProjects(snapshot, includeLikeC4: true);
-        WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs.LikeC4/LikeC4FixtureApi.cs",
-            "public sealed class LikeC4FixtureApi { }");
-        WriteFile(snapshot, "Directory.Packages.props", CentralPackageManagementProps);
-        const string fixture = "examples/appsurface-likec4-package-consumer/";
-        WriteFile(snapshot, fixture + "Consumer.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup>
-                <PackageReference Include="ForgeTrust.AppSurface.Docs.LikeC4" Version="[$(AppSurfacePackageVersion)]" />
-              </ItemGroup>
-              <Target Name="VerifyCompileOnlyCapture" BeforeTargets="CoreCompile">
-                <Error Condition="'$(AppSurfaceDocsLikeC4Enabled)' != 'false'" Text="The C# compiler capture must not generate viewer assets." />
-              </Target>
-            </Project>
-            """);
-        const string consumer = fixture + "Fixture.cs";
-        WriteFile(snapshot, consumer, "public sealed class Consumer { public LikeC4FixtureApi Value { get; } = new(); }");
-
-        var context = Assert.Single(await scratch.LoadAsync([consumer]));
-
-        Assert.Equal(fixture + "Consumer.csproj", context.Owner.EntryPath);
-        AssertTypeFromAssembly(context, "LikeC4FixtureApi", "ForgeTrust.AppSurface.Docs.LikeC4");
-    }
-
-    private static void WriteDocsPackageProjects(string root, bool includeLikeC4 = false)
-    {
-        foreach (var (id, projectPath) in PathPolicyFixtureFeed.GetDocsPackagesToPack(includeLikeC4))
+        foreach (var (id, projectPath) in PathPolicyFixtureFeed.GetDocsPackagesToPack(root))
         {
             var packageProject = $"""
                 <Project Sdk="Microsoft.NET.Sdk">
@@ -390,10 +402,9 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Theory]
-    [InlineData("candidate-bootstrap/CandidateBootstrap.csproj", CandidatePackageVersion)]
-    [InlineData("previous-consumer/PreviousConsumer.csproj", PreviousPackageVersion)]
-    [InlineData("previous-provider-plugin/PreviousProviderPlugin.csproj", PreviousPackageVersion)]
-    public async Task LoadAsync_UsesVerifiedPackageInputsForCompatibilityCompilerCapture(string fixtureProject, string version)
+    [InlineData(CandidatePackageVersion)]
+    [InlineData(PreviousPackageVersion)]
+    public async Task LoadAsync_UsesVerifiedPackageInputsForCompatibilityCompilerCapture(string version)
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
@@ -403,11 +414,10 @@ public sealed class PathPolicyCompilerContextTests
         var configPackage = await PackConfigCompilerFixtureAsync(TestPathUtils.PathUnder(scratch.Root, "package"), version, typeName);
         WriteCompatibilityPackages(packageInputs, configPackage: configPackage);
         var inputs = PathPolicyCompatibilityInputs.Load(packageInputs, CompatibilitySnapshot, "Release", CompatibilityPackageInventory);
-        var project = "tests/config-key-compatibility/" + fixtureProject;
-        Assert.True(PathPolicyCompatibilityInputs.AppliesTo(project));
-        var fixture = project[..project.LastIndexOf('/')];
-        var source = fixture + "/Input.cs";
-        var lockFile = fixture + "/packages.lock.json";
+        string[] projects = isCandidate
+            ? ["tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj"]
+            : ["tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj",
+               "tests/config-key-compatibility/previous-provider-plugin/PreviousProviderPlugin.csproj"];
         using var inventoryReader = File.OpenText(CompatibilityPackageInventory);
         var inventory = ConfigCompatibilityPackageInventory.Read(inventoryReader);
         var versionProperty = isCandidate
@@ -416,29 +426,38 @@ public sealed class PathPolicyCompilerContextTests
         var condition = isCandidate
             ? string.Join(" Or ", inventory.Select(package => $"'$({package.VersionProperty})' != '[{version}]'"))
             : $"'$(AppSurfacePackageVersion)' != '[{version}]'";
-        WriteFile(snapshot, project, $"""
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFramework>net10.0</TargetFramework>
-                <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
-                <NuGetAudit>false</NuGetAudit>
-              </PropertyGroup>
-              <ItemGroup>
-                <PackageReference Include="ForgeTrust.AppSurface.Config" Version="$({versionProperty})" />
-              </ItemGroup>
-              <Target Name="RequireCoherentCompilerReferences" BeforeTargets="CoreCompile">
-                <Error Condition="{condition}"
-                  Text="Compatibility compiler acquisition needs one exact package set." />
-                <Error Condition="'$(RestoreConfigFile)' == '' Or '$(RestorePackagesPath)' == ''"
-                  Text="Compatibility compiler acquisition needs an isolated restore." />
-                <Error Condition="'$(NuGetLockFilePath)' == '' Or '$(RestoreLockedMode)' != 'false'"
-                  Text="Compatibility compiler acquisition needs a fresh lock path." />
-              </Target>
-            </Project>
-            """);
         const string authoredLock = """{"version":1,"dependencies":{"net10.0":{}}}""";
-        WriteFile(snapshot, lockFile, authoredLock);
-        WriteFile(snapshot, source, $"public sealed class BootstrapCompilerInput {{ public {typeName} Config {{ get; }} = new(); }}");
+        var sources = new Dictionary<string, (string Project, string LockFile)>(StringComparer.Ordinal);
+        foreach (var project in projects)
+        {
+            Assert.True(PathPolicyCompatibilityInputs.AppliesTo(project));
+            var fixture = Path.GetDirectoryName(project)!;
+            var source = TestPathUtils.RelativePath(fixture, "Input.cs").Replace('\\', '/');
+            var lockFile = TestPathUtils.PathUnder(snapshot, fixture, "packages.lock.json");
+            sources.Add(source, (project, lockFile));
+            WriteFile(snapshot, project, $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+                    <NuGetAudit>false</NuGetAudit>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="ForgeTrust.AppSurface.Config" Version="$({versionProperty})" />
+                  </ItemGroup>
+                  <Target Name="RequireCoherentCompilerReferences" BeforeTargets="CoreCompile">
+                    <Error Condition="{condition}"
+                      Text="Compatibility compiler acquisition needs one exact package set." />
+                    <Error Condition="'$(RestoreConfigFile)' == '' Or '$(RestorePackagesPath)' == ''"
+                      Text="Compatibility compiler acquisition needs an isolated restore." />
+                    <Error Condition="'$(NuGetLockFilePath)' == '' Or '$(RestoreLockedMode)' != 'false'"
+                      Text="Compatibility compiler acquisition needs a fresh lock path." />
+                  </Target>
+                </Project>
+                """);
+            File.WriteAllText(lockFile, authoredLock);
+            WriteFile(snapshot, source, $"public sealed class BootstrapCompilerInput {{ public {typeName} Config {{ get; }} = new(); }}");
+        }
 
         var preparations = 0;
         var settings = new PathPolicyProjectSettings(compatibilityInputs: _ =>
@@ -447,17 +466,21 @@ public sealed class PathPolicyCompilerContextTests
             return Task.FromResult(inputs);
         });
         var progress = new List<string>();
-        var context = Assert.Single(await scratch.LoadAsync([source], reportProgress: progress.Add, projectSettings: settings));
-
-        Assert.Equal(source, context.Path);
-        Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
-        AssertTypeFromAssembly(context, typeName, "ForgeTrust.AppSurface.Config");
-        Assert.Equal(project, context.Owner.EntryPath);
+        var contexts = await scratch.LoadAsync(sources.Keys, reportProgress: progress.Add, projectSettings: settings);
         Assert.Equal(1, preparations);
+        Assert.Equal(1, scratch.Stages.Inventory);
         Assert.Contains("checking fixture and fallback source ownership", progress);
         Assert.Contains("captured project context 1", progress);
-        Assert.Equal(authoredLock, File.ReadAllText(TestPathUtils.PathUnder(snapshot, lockFile.Split('/'))));
-        Assert.True(File.Exists(TestPathUtils.PathUnder(packageInputs, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json")));
+        Assert.Equal(sources.Count, contexts.Count);
+        foreach (var (source, (project, lockFile)) in sources)
+        {
+            var context = Assert.Single(contexts, item => item.Path == source);
+            Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
+            AssertTypeFromAssembly(context, typeName, "ForgeTrust.AppSurface.Config");
+            Assert.Equal(project, context.Owner.EntryPath);
+            Assert.Equal(authoredLock, File.ReadAllText(lockFile));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(packageInputs, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json")));
+        }
     }
 
     [Theory]

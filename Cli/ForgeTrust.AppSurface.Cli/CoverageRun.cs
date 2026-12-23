@@ -4947,13 +4947,32 @@ internal interface ICoverageRunReportGenerator
     /// <summary>
     /// Merges coverage with a supervisor-owned process lease and progress observer.
     /// </summary>
-    Task<CoverageRunMergeResult> MergeSupervisedAsync(
+    /// <remarks>
+    /// The default adapter runs in process and releases the unused reservation even on cancellation.
+    /// Generators that start a child must override this method and pass the lease to the process runner.
+    /// </remarks>
+    /// <param name="coverageFiles">Cobertura reports to merge.</param>
+    /// <param name="outputDirectory">Destination for the merged outputs.</param>
+    /// <param name="lease">Process reservation owned by this merge until completion.</param>
+    /// <param name="outputObserver">Reports child output bytes for process-backed implementations.</param>
+    /// <param name="cancellationToken">Cancels the merge.</param>
+    /// <returns>The result from the merge implementation.</returns>
+    async Task<CoverageRunMergeResult> MergeSupervisedAsync(
         IReadOnlyList<string> coverageFiles,
         string outputDirectory,
         CoverageRunProcessLease lease,
         Action<int> outputObserver,
         CancellationToken cancellationToken)
-        => MergeAsync(coverageFiles, outputDirectory, cancellationToken);
+    {
+        try
+        {
+            return await MergeAsync(coverageFiles, outputDirectory, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lease.Complete();
+        }
+    }
 }
 
 /// <summary>

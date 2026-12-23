@@ -182,6 +182,9 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         var projects = producer.CoverageScope!.Projects;
         var exclusive = File.ReadLines(PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // Scoped coverage uses the in-process producer without resource capacities. Preserve
+        // the existing isolation for the Durable suite when its dependencies are also selected.
+        exclusive.Add("ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj");
         var nested = producer with
         {
             TimeoutSeconds = NestedTimeoutSeconds,

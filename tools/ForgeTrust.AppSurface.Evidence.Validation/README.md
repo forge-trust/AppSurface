@@ -229,7 +229,8 @@ A repeated identity section, conflicting identity values, missing core runtime e
 or invalid SDK, host, or runtime version makes the toolchain identity unavailable, so validation runs fresh.
 
 The bounded reuse inventory includes files and in-worktree link targets in ignored `.gstack/` and `node_modules/` trees.
-Each resolved file counts once toward the byte limit, and each link path and target still contributes to the identity.
+Each resolved file counts once toward the 128 MiB limit per snapshot, and each link path and target still contributes to the identity.
+Separate files with identical bytes each consume their own share of that budget.
 When a package manager links to a source workspace, its Git-ignored build directories stay excluded through that link.
 Installed dependency files, including executables, still count as inputs. On Unix,
 an execute-permission change also invalidates a retained pass. In the managed output directory, the
@@ -275,7 +276,10 @@ once without fetching; fetch explicitly when an updated remote comparison is nee
 fails with no claim. An empty local inventory exits successfully without creating an evidence manifest;
 this is distinct from a reviewed documentation change selecting `NoEvidenceRequired`.
 Each local source observation uses the same NUL-delimited untracked inventory for path selection and
-digest calculation. An exact comparison commit equal to HEAD needs no second lookup or merge-base
+digest calculation. One tagged Git listing checks index visibility and collects untracked names.
+If the combined output exceeds 16 MiB, the collector repeats the two listings separately under
+their individual limits. Each check reads the current worktree, including updates between checks.
+An exact comparison commit equal to HEAD needs no second lookup or merge-base
 query. When the merge base is HEAD, the committed diff is empty. Named comparisons still resolve
 on each collection. Staged, unstaged and untracked changes are checked afresh even on the same commit.
 The [Git collector](./RepositoryGitChanges.cs) hashes staged and unstaged patches separately. Each
@@ -514,8 +518,10 @@ The policy has two kinds of route:
 Each route is a `coverage` producer whose ID starts with `scoped-` and that declares a `coverageScope`.
 `ScopedCoverageProducer` runs it. The producer writes a one-rule nested policy holding that
 declaration with a deadline five minutes shorter than its own. It sets `coverageExecution.parallelism` to
-two for independent projects. If any selected project appears on the [exclusive list](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt),
-the entire scoped run uses one slot because the nested command accepts only one concurrency limit.
+two for independent projects. A selection that includes a project on the [exclusive list](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt)
+or the [Durable PostgreSQL tests](../../Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj)
+still uses one slot. The nested producer accepts a single concurrency limit and cannot apply
+the [solution's PostgreSQL reservation](../../guides/test-sharding.md#postgresql-in-solution-coverage).
 The producer pins the patch (`--diff-file` locally, `git diff <base>...HEAD` on CI), and runs
 `appsurface evidence run` then `evidence verify --for-gate` with the installed candidate CLI on CI, or the
 repository CLI project locally. It then republishes the verified `scoped-coverage-receipt.json`. Logs for
@@ -758,8 +764,12 @@ basename that must match exactly one discovered solution test project. Invalid f
 fail with `ASCOV101` before test suites launch. Repeated `--exclusive-test-project` options remain supported
 for external callers.
 The validator builds once, then runs exclusive suites in solution order. It uses two slots on the
-same runner for the remaining projects, starting Aspire and CLI first and Docs as soon as a slot
-opens. These priorities apply only to discovered projects, including runs without timing history.
+same runner for the remaining projects. It prioritizes CLI and Durable PostgreSQL first, then
+Aspire and Docs. Starting CLI discovery early lets other hosts overlap the database queue
+even without timing history. The validator and shell wrapper pass `--resource-capacity postgres=1`.
+When a command waits for [PostgreSQL](../../guides/test-sharding.md#postgresql-in-solution-coverage),
+other eligible commands can start. Check actual launch order and waits in
+[`timings.json`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#resource-data-in-timingsjson).
 Each test host uses `--no-build` with its own results directory. Both solution and native runs use
 `--parallelism 2 --test-host-parallelism 2`. Regular projects share the two slots. A sole or exclusive
 project uses the second option to limit its own [test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run).
@@ -768,10 +778,10 @@ The number of xUnit collections inside a process is independent of those limits.
 The [Aspire collection orderer](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AspireTestCollectionOrderer.cs)
 queues the independent path-policy collections and candidate packaging first.
 [Repository path-policy tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
-create a separate Git repository and compiler scratch tree for each scan. Their collection orders
-work inside each process, so the [host contract](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/TestHostContractTests.cs)
-permits the default host and both path-policy hosts to run those cases independently. Keep any
-fixture that needs a shared file or fixed port in one host. The
+use private Git repositories and scratch trees. They share the `path-policy` host with
+[compiler context tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPolicyCompilerContextTests.cs)
+so both collections can run together after one discovery and instrumentation pass.
+Keep any fixture that needs a shared file or fixed port in one host. The
 [Aspire test assembly](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AssemblyInfo.cs) limits xUnit
 to two concurrent collections. Tests that change the process environment, current directory,
 exit code, or console streams use non-parallel collections. The

@@ -331,13 +331,21 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);
         runArgs.AddRange(["--exclusive-test-project-file", PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath)]);
-        // Keep both slots busy even on a cold run. Only request priorities present in this checkout,
-        // since the CLI rejects unmatched hints. The inventory is sorted by repository path.
-        var priorityProjects = expectedProjects.Where(project => Path.GetFileName(project) is
-            "ForgeTrust.AppSurface.Aspire.Tests.csproj" or "ForgeTrust.AppSurface.Cli.Tests.csproj" or "ForgeTrust.AppSurface.Docs.Tests.csproj");
-        foreach (var project in priorityProjects)
+        runArgs.AddRange(["--resource-capacity", "postgres=1"]);
+        // Custom discovery reserves PostgreSQL for every CLI listing and host. Queue that serial
+        // work first so Aspire and Docs can fill the other slot instead of leaving a database tail.
+        string[] priority =
+        [
+            "ForgeTrust.AppSurface.Cli.Tests.csproj",
+            "ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj",
+            "ForgeTrust.AppSurface.Aspire.Tests.csproj",
+            "ForgeTrust.AppSurface.Docs.Tests.csproj"
+        ];
+        foreach (var name in priority)
         {
-            runArgs.AddRange(["--priority-test-project", project]);
+            // The CLI rejects unmatched hints, including in reduced solution fixtures.
+            foreach (var project in expectedProjects.Where(path => Path.GetFileName(path) == name))
+                runArgs.AddRange(["--priority-test-project", project]);
         }
 
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
