@@ -25,6 +25,19 @@ for current release risk, migration guidance, and readiness.
 dotnet add package ForgeTrust.AppSurface.Observability
 ```
 
+If you manage dependencies centrally, keep `OpenTelemetry`, `OpenTelemetry.Extensions.Hosting` and
+`OpenTelemetry.Exporter.OpenTelemetryProtocol` together at 1.22.0 or later. A lower central pin can
+cause `NU1109` when [central transitive pinning](https://learn.microsoft.com/nuget/consume-packages/central-package-management#transitive-pinning) is enabled.
+On .NET 10, [OpenTelemetry.Api 1.22.0](https://www.nuget.org/packages/OpenTelemetry.Api/1.22.0#dependencies-body-tab)
+requires `System.Diagnostics.DiagnosticSource` 11.0.0 or later. Check any existing override for that package.
+For existing [Durable workers](../../releases/durable-worker-template-shape-v1.md), update the generated project's own pins.
+
+When upgrading from 1.17.0, review the [OpenTelemetry 1.22 changes](https://github.com/open-telemetry/opentelemetry-dotnet/blob/core-1.22.0/RELEASENOTES.md#1220)
+if you customize context propagation or exporting. With the default context carrier, child execution contexts
+receive a snapshot of `Baggage.Current`. Return any updates that the caller needs and assign them in the caller.
+If you opt into OTLP's `ExportProcessorType.Simple`, ending a span can return before export completes.
+Call `ForceFlush` and check its result when you need to wait for pending exports.
+
 ## Module Activation
 
 Register the module from your root AppSurface module:
