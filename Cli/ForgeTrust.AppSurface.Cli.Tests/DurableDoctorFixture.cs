@@ -47,7 +47,7 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
     private static readonly TimeSpan ExternalProcessShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly SemaphoreSlim SharedServerGate = new(1, 1);
     private static readonly SemaphoreSlim CliEnvironmentGate = new(1, 1);
-    private static readonly PostgreSqlFixture TemplateDatabases = new();
+    private static readonly PostgreSqlFixture TemplateDatabases = new(DurableTemplateDatabase.CatalogLockKey);
     private static Task<PostgreSqlTestServer>? _sharedServer;
     private readonly string _databaseName;
     private readonly string _ownerRole;

@@ -9,11 +9,38 @@ namespace ForgeTrust.AppSurface.PostgreSql.Testing;
 /// </summary>
 public sealed class PostgreSqlFixture
 {
+    private readonly long databaseCatalogLockKey;
     private readonly object gate = new();
     private readonly Dictionary<(string Connection, string Prefix), Template> templates = new();
 
     private readonly HashSet<PostgreSqlDatabaseLease> failedFreshDrops = [];
     private bool watchingProcessExit;
+
+    /// <summary>Serializes database DDL with other default fixtures and leases on this server.</summary>
+    public PostgreSqlFixture() : this(PostgreSqlCatalog.DatabaseCatalogLockKey)
+    {
+    }
+
+    /// <summary>
+    /// Uses one stable advisory key for every database create, clone, drop and retry in this fixture.
+    /// Give all hosts of a project the same key. Use separate keys only for independent workloads.
+    /// </summary>
+    /// <param name="databaseCatalogLockKey">A signed 64-bit key in the postgres maintenance database. The default is 5300219492281001.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The key 5300219492281002 is reserved for cluster initialization and readers.</exception>
+    public PostgreSqlFixture(long databaseCatalogLockKey)
+    {
+        ArgumentOutOfRangeException.ThrowIfEqual(databaseCatalogLockKey, PostgreSqlCatalog.ClusterInitializationLockKey);
+        this.databaseCatalogLockKey = databaseCatalogLockKey;
+    }
+
+    /// <summary>
+    /// Creates an empty database using this fixture's catalog key for hosts with separate setup and teardown hooks.
+    /// The caller owns the lease and must dispose it explicitly. Fixture cleanup only manages callback operations.
+    /// </summary>
+    public Task<PostgreSqlDatabaseLease> CreateLeaseAsync(string connectionString, string databaseNamePrefix,
+        CancellationToken cancellationToken = default) =>
+        PostgreSqlDatabaseLease.CreateNamedAsync(connectionString, PostgreSqlDatabaseLease.NewName(databaseNamePrefix),
+            null, cancellationToken, databaseCatalogLockKey);
 
     /// <summary>Creates an empty database for the callback and drops it even when the callback fails or is canceled.</summary>
     public Task RunFreshAsync(string connectionString, string databaseNamePrefix, Func<string, CancellationToken, Task> action,
@@ -73,12 +100,28 @@ public sealed class PostgreSqlFixture
         }
     }
 
-    /// <summary>Serializes cluster-wide bootstrap such as role creation on a dedicated PostgreSQL session with a five-minute deadline.</summary>
+    /// <summary>
+    /// Serializes cluster-wide bootstrap such as role creation on a dedicated session with a five-minute deadline.
+    /// All participants must use the same single server. Never nest cluster locks.
+    /// </summary>
     public static Task WithClusterInitializationLockAsync(string connectionString, Func<CancellationToken, Task> action)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         ArgumentNullException.ThrowIfNull(action);
-        return PostgreSqlCatalog.WithClusterInitializationLockAsync(connectionString, action);
+        return PostgreSqlCatalog.WithClusterLockAsync(connectionString, action, shared: false, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Allows concurrent readers of cluster state while excluding cooperating <see cref="WithClusterInitializationLockAsync"/> writers.
+    /// Acquisition waits up to five minutes or until caller cancellation. The callback receives the original caller token.
+    /// Use the same single server for every reader and writer. Even nested readers can stall behind a queued writer.
+    /// </summary>
+    public static Task WithClusterReadLockAsync(string connectionString, Func<CancellationToken, Task> action,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        ArgumentNullException.ThrowIfNull(action);
+        return PostgreSqlCatalog.WithClusterLockAsync(connectionString, action, shared: true, cancellationToken);
     }
 
     /// <summary>Retries failed fresh database drops and cleans every template registered to this instance. Inspect <see cref="TemplateCleanupException.Result"/> on partial failure.</summary>
@@ -112,7 +155,7 @@ public sealed class PostgreSqlFixture
         try
         {
             database = template == null
-                ? await PostgreSqlDatabaseLease.CreateAsync(connectionString, prefix, token)
+                ? await CreateLeaseAsync(connectionString, prefix, token)
                 : await template.Database!.CloneAsync(prefix, null, token, disconnectTemplateSessions: true);
         }
         catch (PostgreSqlDatabaseCleanupException failure)
@@ -159,7 +202,8 @@ public sealed class PostgreSqlFixture
         using var deadline = new CancellationTokenSource(PostgreSqlCatalog.Timeout);
         try
         {
-            template.Database = await PostgreSqlDatabaseLease.CreateNamedAsync(template.Connection, template.Name, null, deadline.Token);
+            template.Database = await PostgreSqlDatabaseLease.CreateNamedAsync(template.Connection, template.Name, null,
+                deadline.Token, databaseCatalogLockKey);
             await initialize(PostgreSqlCatalog.Target(template.Connection, template.Name, disablePooling: true), deadline.Token);
         }
         catch (PostgreSqlDatabaseCleanupException failure) when (template.Database is null)

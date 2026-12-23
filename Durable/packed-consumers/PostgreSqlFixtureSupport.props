@@ -1,5 +1,5 @@
 <Project>
-  <!-- The packed consumers exercise runtime packages with the same source-only test fixture as the example. -->
+  <!-- Keep test support source-linked so these consumers measure only the runtime packages under test. -->
   <ItemGroup>
     <Compile Include="$(MSBuildThisFileDirectory)../ForgeTrust.AppSurface.Durable.PostgreSql.Tests/PostgreSqlIntegrationTestDatabase.cs"
              Link="PackedSupport/PostgreSqlIntegrationTestDatabase.cs" />
