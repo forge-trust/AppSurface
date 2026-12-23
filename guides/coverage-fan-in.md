@@ -79,7 +79,9 @@ For #1019 the PR diff used merge base [`45f124e0`](https://github.com/forge-trus
 
 To reproduce, open `coverage-gate-reports/coverage-fanin/accepted/` and compare `primary-gate.json` and `composed-gate.json` against the same `diff-metadata.json`. For the squash, check the Codecov report's parent and intersect the added lines from `git diff --unified=0 <parent> <squash>` with its line map. Count partial lines separately from full hits. Compare that range with the push's `before` and `after` before attributing a miss to the latest commit.
 
-The workflow pins the push range from the event and rejects a missing, zero or mismatched base. Codecov can select a wider range independently. A fixture-only patch can yield `notApplicable` while its freshly verified full report still contains native hits on earlier changes. A measured new branch left uncovered by every producer still counts against the patch thresholds and can reject acceptance with `ASCOV307`. The [fan-in regression tests](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInApplicabilityTests.cs) exercise both cases with synthetic collector reports.
+The workflow pins the push range from the event and rejects a missing, zero or mismatched base. For native fan-in, Git must also confirm that the push's `before` commit is an ancestor of its head. Otherwise, after a force push, scoring from the merge base could omit changes that the collector saw between the two event commits.
+
+Codecov can select a wider range independently. A fixture-only patch can yield `notApplicable` while its freshly verified full report still contains native hits on earlier changes. A measured new branch left uncovered by every producer still counts against the patch thresholds and can reject acceptance with `ASCOV307`. The [fan-in regression tests](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInApplicabilityTests.cs) exercise both cases with synthetic collector reports.
 
 ### Rollout qualification
 

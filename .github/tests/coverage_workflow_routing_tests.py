@@ -87,6 +87,7 @@ def stage_coverage_routing(root: Path) -> None:
 def run_coverage_plan(
     selection: dict, *, event: str = "pull_request", pr_base: str = PR_BASE,
     source_base: str = DIRECT_BASE, source_head: str = "c" * 40, push_before: str = DIRECT_BASE,
+    ancestry_exit: int = 0,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[list[str]]]:
     plan_script = workflow_step_script(WORKFLOW.read_text(encoding="utf-8"), "Collect and plan solution coverage")
     with tempfile.TemporaryDirectory(prefix="coverage plan ") as temporary:
@@ -95,6 +96,14 @@ def run_coverage_plan(
         dotnet = root / "dotnet"
         dotnet.write_text(DOTNET_STUB, encoding="utf-8")
         dotnet.chmod(0o700)
+        git = root / "git"
+        git.write_text(
+            "#!/bin/sh\n"
+            '[ "$*" = "--no-replace-objects merge-base --is-ancestor $GITHUB_PUSH_BEFORE $GITHUB_SHA" ] || exit 129\n'
+            f"exit {ancestry_exit}\n",
+            encoding="utf-8",
+        )
+        git.chmod(0o700)
         output = root / "outputs"
         calls = root / "validator-calls.jsonl"
         env = dict(
@@ -242,7 +251,7 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
 
     def test_planner_rejects_an_invalid_pr_sha_before_publishing_the_selected_base(self) -> None:
         for use_v3 in (False, True):
-            for pr_base in ("", "HEAD", "a" * 39, "A" * 40, "g" * 40):
+            for pr_base in ("", "HEAD", "0" * 40, "a" * 39, "A" * 40, "g" * 40):
                 with self.subTest(use_v3=use_v3, pr_base=pr_base):
                     result, outputs, _ = run_coverage_plan(
                         coverage_selection(use_v3_fan_in=use_v3), pr_base=pr_base,
@@ -263,6 +272,18 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 result, outputs, _ = run_coverage_plan(selection, event="push", **changes)
                 self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("selected_diff_base", outputs)
+                self.assertNotIn("v3_diff_base", outputs)
+
+    def test_keycloak_push_rejects_divergent_or_unverifiable_history(self) -> None:
+        selection = coverage_selection(
+            requires_native_coverage=True, use_v3_fan_in=True, include_keycloak_native_coverage=True,
+        )
+        for ancestry_exit in (1, 128):
+            with self.subTest(ancestry_exit=ancestry_exit):
+                result, outputs, _ = run_coverage_plan(selection, event="push", ancestry_exit=ancestry_exit)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ancestor", result.stderr)
                 self.assertNotIn("selected_diff_base", outputs)
                 self.assertNotIn("v3_diff_base", outputs)
 

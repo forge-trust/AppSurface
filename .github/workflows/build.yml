@@ -221,6 +221,13 @@ jobs:
               ($v3DiffBase -cnotmatch '^[0-9a-f]{40}$' -or $v3DiffBase -eq ('0' * 40))) {
             throw 'Native v3 coverage requires the full immutable event base SHA-1 commit ID.'
           }
+          # Fan-in scores from the merge base. It must match the collector's direct push comparison.
+          if (-not $isPullRequest -and $selection.useV3FanIn) {
+            git --no-replace-objects merge-base --is-ancestor $v3DiffBase $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Native v3 push coverage requires the event base to be an ancestor of the head.'
+            }
+          }
           # Direct PR gates use the collected merge base. Other baseline runs have no patch gate.
           $selectedDiffBase = if ($selection.useV3FanIn) { $v3DiffBase } elseif ($isPullRequest) { $source.baseCommit } else { '' }
           "v3_diff_base=$v3DiffBase" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
