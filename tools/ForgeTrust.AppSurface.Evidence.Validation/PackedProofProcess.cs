@@ -11,8 +11,9 @@ internal static class PackedProofProcess
 {
     private const int DefaultMaximumCharactersPerStream = 4 * 1024 * 1024;
 
-    /// <summary>Builds a command with SDK build servers, shared compilation and background workload updates disabled.</summary>
-    /// <remarks>Scope these settings to proof children. Background processes can keep redirected pipes open past command exit.</remarks>
+    /// <summary>Creates a redirected command with MSBuild node reuse and the CLI build server disabled.</summary>
+    /// <remarks>Compiler capture inherits the caller's shared compilation policy across its project graph.
+    /// Use <see cref="CreatePackedStartInfo"/> for isolated package proofs.</remarks>
     internal static ProcessStartInfo CreateStartInfo(string executable, IReadOnlyList<string> arguments, string workingDirectory)
     {
         var start = new ProcessStartInfo(executable)
@@ -25,6 +26,19 @@ internal static class PackedProofProcess
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
         start.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
+        return start;
+    }
+
+    /// <summary>Creates a packed-proof command without background SDK work that can keep its pipes open.</summary>
+    /// <param name="executable">The tool or SDK executable to launch.</param>
+    /// <param name="arguments">Ordered arguments passed without shell expansion.</param>
+    /// <param name="workingDirectory">The proof stage's working directory.</param>
+    /// <returns>A child-only environment with shared compilation and workload notifications disabled.</returns>
+    /// <remarks>Apply these settings to packing and the installed tool's descendants. Repository-wide
+    /// compiler capture needs the original SDK defaults to amortize compilation across projects.</remarks>
+    internal static ProcessStartInfo CreatePackedStartInfo(string executable, IReadOnlyList<string> arguments, string workingDirectory)
+    {
+        var start = CreateStartInfo(executable, arguments, workingDirectory);
         start.Environment["UseSharedCompilation"] = "false";
         start.Environment["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] = "1";
         return start;

@@ -108,7 +108,7 @@ internal static class PackedCandidateFeed
             "-p:SourceRevisionId=" + request.SourceCommit,
         };
         if (request.NoRestore) arguments.Add("--no-restore");
-        var start = PackedProofProcess.CreateStartInfo(request.Dotnet, arguments, request.Repository);
+        var start = PackedProofProcess.CreatePackedStartInfo(request.Dotnet, arguments, request.Repository);
         var result = await PackedProofProcess.RunAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
             cancellationToken).ConfigureAwait(false);
         if (result.ExitCode != 0)

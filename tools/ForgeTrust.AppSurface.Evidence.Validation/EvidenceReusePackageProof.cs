@@ -905,7 +905,7 @@ internal static class EvidenceReusePackageProof
             string workingDirectory, CancellationToken cancellationToken, bool syntheticLocal, TimeSpan? stageTimeout = null,
             Action<IDictionary<string, string?>>? configureEnvironment = null)
         {
-            var start = PackedProofProcess.CreateStartInfo(executable, arguments, workingDirectory);
+            var start = PackedProofProcess.CreatePackedStartInfo(executable, arguments, workingDirectory);
             var environment = start.Environment;
             environment["NUGET_PACKAGES"] = Packages;
             environment["NUGET_HTTP_CACHE_PATH"] = PathUtils.PathUnder(root, "http-cache");

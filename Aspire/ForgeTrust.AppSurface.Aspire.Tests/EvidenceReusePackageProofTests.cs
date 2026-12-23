@@ -983,7 +983,7 @@ public sealed class EvidenceReusePackageProofTests
     [Fact]
     public void PackedProofDisablesBackgroundSdkWorkForRedirectedCommands()
     {
-        var start = PackedProofProcess.CreateStartInfo("dotnet", ["build"], Environment.CurrentDirectory);
+        var start = PackedProofProcess.CreatePackedStartInfo("dotnet", ["build"], Environment.CurrentDirectory);
 
         Assert.True(start.RedirectStandardOutput);
         Assert.True(start.RedirectStandardError);
@@ -991,6 +991,17 @@ public sealed class EvidenceReusePackageProofTests
         Assert.Equal("0", start.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"]);
         Assert.Equal("false", start.Environment["UseSharedCompilation"]);
         Assert.Equal("1", start.Environment["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"]);
+    }
+
+    [Fact]
+    public void CompilerCaptureInheritsCallerSettingsWithoutPackedProofOverrides()
+    {
+        var start = PackedProofProcess.CreateStartInfo("dotnet", ["msbuild"], Environment.CurrentDirectory);
+
+        Assert.Equal("1", start.Environment["MSBUILDDISABLENODEREUSE"]);
+        Assert.Equal("0", start.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"]);
+        foreach (var name in new[] { "UseSharedCompilation", "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE" })
+            Assert.Equal(Environment.GetEnvironmentVariable(name), start.Environment.TryGetValue(name, out var value) ? value : null);
     }
 
     [Theory]

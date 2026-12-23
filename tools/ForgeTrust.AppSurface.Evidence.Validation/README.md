@@ -1203,6 +1203,10 @@ writes a startup marker or launches a child process.
 shared compilation and background workload update checks in the child environment. This reduces the
 chance that an SDK helper keeps a redirected pipe open after the command exits. The proof still
 requires both streams to reach EOF within the stage deadline, even when the exit code is zero.
+Only candidate packing and the installed package proof use `CreatePackedStartInfo`.
+The [path-policy compiler](PathPolicyCompilerBatch.cs) uses `CreateStartInfo` to retain the caller's
+shared compilation settings when capturing a batch of projects. Both launchers disable MSBuild node
+reuse and the CLI build server.
 
 The runner captures up to 4 Mi characters per stream and caps the final redacted transcript at the combined
 8 Mi-character budget. Redaction matches values in the original output and writes one marker for each
