@@ -30,11 +30,11 @@ fixture root for another attempt. The scripts retain the root and rejection
 logs for inspection. The old executable is the `appsurface` tool installed from
 `ForgeTrust.AppSurface.Cli` version `0.2.0-preview.15`.
 
-The [host-side observer](./observe-docker.sh) forwards calls to the real Docker executable.
+The [host-side observer](https://github.com/forge-trust/AppSurface/blob/main/scripts/ci/prebuilt-tests/observe-docker.sh) forwards calls to the real Docker executable.
 It records only the project command names and checks the test flags. After teardown it reads
 the synthetic markers from the completed phase before the controller removes scratch.
 This instrumentation stays outside the packaged product. For a protected rehearsal, use
-the [manual workflow](../../../.github/workflows/prebuilt-test-pilot.yml) from protected main.
+the [manual workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/prebuilt-test-pilot.yml) from protected main.
 
 The exercise checks the baseline gate, the four private case markers and unchanged
 build outputs after execution. It clones the sealed source at the same path while
@@ -42,7 +42,7 @@ retaining the original record, pins, result and expected plan. The clone must pa
 before the observer confirms a single changed native library. Both verification
 and a new run must reject the substitution.
 
-With the pristine files in place, the [handoff control](./handoff.py) starts a retry
+With the pristine files in place, the [handoff control](https://github.com/forge-trust/AppSurface/blob/main/scripts/ci/prebuilt-tests/handoff.py) starts a retry
 and pauses its host observer after discovery. A second CLI process must fail to
 acquire the same worker for the same output. The control interrupts only its own
 child and checks teardown, absence of execution and rejection of the old gate.

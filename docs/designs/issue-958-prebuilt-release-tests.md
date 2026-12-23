@@ -174,7 +174,7 @@ Target `docs/designs/issue-958-prebuilt-release-tests.md` at `1621897d`, with th
 | Resolution | Pinned ARM64 runtime and native closure fit the real project | Design lines 36–37 | Unverified |
 | Economics | Total protected wall time decreases | Design lines 20 and 62 | Unverified |
 
-**[Layer 1]** Adopt the existing [project-mode VSTest options](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-test-vstest). Local SDK 10.0.405 help confirms that `--no-build` implies `--no-restore`. [global.json:3–4](../../global.json#L3) permits roll-forward. Bind the selected version and actual image. **[Layer 2]** Installed `Microsoft.TestPlatform.targets:45–49,81–86` gates BuildProject and passes `TestFileFullPath="$(TargetPath)"` to VSTestTask2 or VSTestTask. Observe the actual task. A diagnostic message alone proves too little. Check [terminal logger listing behavior](https://github.com/microsoft/vstest/issues/4914) against the pinned SDK. The open PR search for ListTests and filter found no dependency to adopt. Keep [sensitive build logs](https://github.com/dotnet/msbuild/blob/main/documentation/wiki/Providing-Binary-Logs.md) private and ephemeral.
+**[Layer 1]** Adopt the existing [project-mode VSTest options](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-test-vstest). Local SDK 10.0.405 help confirms that `--no-build` implies `--no-restore`. [global.json:3–4](https://github.com/forge-trust/AppSurface/blob/main/global.json#L3) permits roll-forward. Bind the selected version and actual image. **[Layer 2]** Installed `Microsoft.TestPlatform.targets:45–49,81–86` gates BuildProject and passes `TestFileFullPath="$(TargetPath)"` to VSTestTask2 or VSTestTask. Observe the actual task. A diagnostic message alone proves too little. Check [terminal logger listing behavior](https://github.com/microsoft/vstest/issues/4914) against the pinned SDK. The open PR search for ListTests and filter found no dependency to adopt. Keep [sensitive build logs](https://github.com/dotnet/msbuild/blob/main/documentation/wiki/Providing-Binary-Logs.md) private and ephemeral.
 
 **[Layer 3]** Before moving to implementation, recheck the effective flags and task variants on that image, the independent [workflow identity](https://docs.github.com/en/actions/reference/workflows-and-actions/variables) on retry, and [recursive bind protection](https://docs.docker.com/engine/storage/bind-mounts/) on the actual host. An installed daemon proves none of these. Reject unknown variants. No fork or dependency patch.
 
@@ -223,7 +223,7 @@ protected CI identity + clean checkout           candidate build (separate)
 | Importable internals | Keep worker types internal. Public proof through typed CLI inputs and versioned contracts only. |
 | Hand-maintained copies | Derive plan and receipt from validated facts. Recompute against the files and compare at verification. |
 
-The worker is a single failure boundary. A lost daemon, missing pinned image or unavailable offline feed prevents preparation. Never grant a test process the host socket, raw environment, or writable evidence. Retain only bounded diagnostic reasons. Publish the existing [appsurface tool](../../Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj#L10) and matching Evidence packages via the [prerelease workflow](../../.github/workflows/nuget-prerelease-publish.yml#L127). Validate the installed package on Linux ARM64. No new distribution channel or additional platform promise.
+The worker is a single failure boundary. A lost daemon, missing pinned image or unavailable offline feed prevents preparation. Never grant a test process the host socket, raw environment, or writable evidence. Retain only bounded diagnostic reasons. Publish the existing [appsurface tool](../../Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj#L10) and matching Evidence packages via the [prerelease workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/nuget-prerelease-publish.yml#L127). Validate the installed package on Linux ARM64. No new distribution channel or additional platform promise.
 
 ### 2. Code quality
 
@@ -329,7 +329,7 @@ Finding: 11. [INFORMATIONAL] (confidence: 9/10) Design lines 61–62, Claude Cod
 
 Plan baseline: D7, steps 3 and 4 in that order. The operational gate stays in place until parity and savings.
 
-Runtime evidence: The [publish workflow](../../.github/workflows/nuget-prerelease-publish.yml#L127) consumes a package version. No pilot cost data exists. Public use of the proposed version is unverified.
+Runtime evidence: The [publish workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/nuget-prerelease-publish.yml#L127) consumes a package version. No pilot cost data exists. Public use of the proposed version is unverified.
 
 | Choice | Current | A | B | C | D |
 | --- | --- | --- | --- | --- | --- |

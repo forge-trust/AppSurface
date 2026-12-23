@@ -4,12 +4,12 @@
 
 Start with the [EvidenceHost guide](https://github.com/forge-trust/AppSurface/blob/main/start-here/evidencehost.md) before installing a package. Use this package directly only when you are authoring a consumer-owned producer, policy tool, or gate integration. It starts no process, discovers no test code, provisions no resources, and sends no telemetry.
 
-Canonical emitted plan and manifest snapshots are described by the versioned [1.0 JSON Schema](https://github.com/forge-trust/AppSurface/blob/2a6e1f33a14de95cf09a6e17bb3097fa9621583b/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.0.schema.json), [1.1 JSON Schema](https://github.com/forge-trust/AppSurface/blob/2a6e1f33a14de95cf09a6e17bb3097fa9621583b/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.1.schema.json), [1.2 JSON Schema](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.2.schema.json), and [1.3 JSON Schema](./schemas/evidence-contracts-1.3.schema.json). Use the matching file under `schemas/` inside the package for the exact shipped bytes. These schemas use canonical PascalCase property names and are reference shape checks. `EvidenceCanonicalJson.Deserialize` checks supported versions and contract read rules, but does not verify the manifest digest, plan binding, or artifact declarations. Use `EvidenceManifestBuilder.Verify` for integrity and `VerifyForGate` for gate admission, and obtain both the plan and manifest through a trusted channel; neither operation provides attestation. Policy authoring readers may accept case-insensitive property names, while these schemas intentionally describe canonical output only.
+Canonical emitted plan and manifest snapshots are described by the versioned [1.0 JSON Schema](https://github.com/forge-trust/AppSurface/blob/2a6e1f33a14de95cf09a6e17bb3097fa9621583b/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.0.schema.json), [1.1 JSON Schema](https://github.com/forge-trust/AppSurface/blob/2a6e1f33a14de95cf09a6e17bb3097fa9621583b/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.1.schema.json), [1.2 JSON Schema](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.2.schema.json), and [1.3 JSON Schema](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.3.schema.json). Use the matching file under `schemas/` inside the package for the exact shipped bytes. These schemas use canonical PascalCase property names and are reference shape checks. `EvidenceCanonicalJson.Deserialize` checks supported versions and contract read rules, but does not verify the manifest digest, plan binding, or artifact declarations. Use `EvidenceManifestBuilder.Verify` for integrity and `VerifyForGate` for gate admission, and obtain both the plan and manifest through a trusted channel; neither operation provides attestation. Policy authoring readers may accept case-insensitive property names, while these schemas intentionally describe canonical output only.
 
 ## Maintaining the JSON Schemas
 
-The [1.3 schema](./schemas/evidence-contracts-1.3.schema.json) builds on the 1.1 schema
-using the [1.3 overlay](./schema-generation/evidence-contracts-1.3.overlay.json). Append `--contract-version 1.3`
+The [1.3 schema](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.3.schema.json) builds on the 1.1 schema
+using the [1.3 overlay](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schema-generation/evidence-contracts-1.3.overlay.json). Append `--contract-version 1.3`
 to each command below to regenerate and verify it. The default remains 1.2. Verify both outputs
 whenever the base changes.
 
@@ -51,7 +51,7 @@ The three members are required exactly once. Unknown members, nulls and alternat
 The typed `EvidenceTestProject.Prebuilt` flag defaults to false. The converter writes an object for true
 so a legacy reader expecting a string refuses the policy. The string form keeps its existing behavior and bytes.
 
-The [1.3 schema](./schemas/evidence-contracts-1.3.schema.json) supersedes the version rules below whenever
+The [1.3 schema](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.3.schema.json) supersedes the version rules below whenever
 the policy includes this form, even outside the selected profile. Only a selected prebuilt project requires
 `EvidencePlan.TestBuild`. Its `EvidenceTestBuildBinding` contains `RecordSha256` and `InventorySha256`,
 two lowercase SHA-256 digests included in the plan digest. The protected CLI binds these after validating

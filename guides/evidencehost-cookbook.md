@@ -332,10 +332,10 @@ observation blocks admission. Recover with a new preparation. A failed run may s
 
 ### Check the worker before rollout
 
-Run the [six-case fixture](../scripts/ci/prebuilt-tests/run.sh) using the installed candidate tool and
+Run the [six-case fixture](https://github.com/forge-trust/AppSurface/blob/main/scripts/ci/prebuilt-tests/run.sh) using the installed candidate tool and
 the previous package in a disposable rehearsal. Require four distinct execution markers, no excluded marker,
 a passing gate and rejection after replacing one dependency with the original pins intact. The
-[PR smoke workflow](../.github/workflows/prebuilt-test-pilot.yml) runs candidate code. Repeat this exercise
+[PR smoke workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/prebuilt-test-pilot.yml) runs candidate code. Repeat this exercise
 under protected control before trusting the worker.
 
 Keep the current gate until the protected proof succeeds and the same 64-case selection shows parity

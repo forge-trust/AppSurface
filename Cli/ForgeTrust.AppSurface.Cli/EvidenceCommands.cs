@@ -469,12 +469,13 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
                 DiagnosticsDirectory = build is null ? PathUtils.PathUnder(OutputDirectory, "diagnostics") : null,
                 Progress = console.Error,
             });
+        var producerRoot = PathUtils.PathUnder(artifactRoot, declaration.Id);
         var result = await producer.ProduceAsync(
-            new EvidenceProducerContext(plan, declaration, TimeProvider.System, new EvidenceArtifactWriter(declaration, Path.Join(artifactRoot, declaration.Id))),
+            new EvidenceProducerContext(plan, declaration, TimeProvider.System, new EvidenceArtifactWriter(declaration, producerRoot)),
             cancellationToken);
 
         // The table is read back from the receipt that was just written, so the console shows exactly what a gate will read.
-        var receiptPath = Path.Join(artifactRoot, declaration.Id, TestEvidenceProducer.ReceiptRelativePath);
+        var receiptPath = PathUtils.PathUnder(producerRoot, TestEvidenceProducer.ReceiptRelativePath);
         reports.Add(TestEvidenceRunSupport.FormatCountsTable(
             declaration.Id,
             TestEvidenceRunSupport.TryReadReceipt(receiptPath, out var rows) ? rows : null));
