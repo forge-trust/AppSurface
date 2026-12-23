@@ -518,6 +518,31 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task CollectLocalAsync_DoesNotReadTrackedChildrenThroughAReplacementDirectoryLink()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Initialize();
+        Write("nested/file.txt", "tracked");
+        var baseline = CommitAll("baseline");
+        var nested = TestPathUtils.PathUnder(_root, "nested");
+        var outside = Directory.CreateTempSubdirectory("repository-git-external-").FullName;
+        try
+        {
+            var target = TestPathUtils.PathUnder(outside, "file.txt");
+            await File.WriteAllTextAsync(target, "first");
+            Directory.Delete(nested, recursive: true);
+            Directory.CreateSymbolicLink(nested, outside);
+
+            var first = await _collector.CollectLocalAsync(_root, baseline, CancellationToken.None);
+            Assert.Contains(first.Paths, p => p.Path == "nested/file.txt" && p.Kind == "deleted");
+            await File.WriteAllTextAsync(target, "second");
+            var second = await _collector.CollectLocalAsync(_root, baseline, CancellationToken.None);
+            Assert.Equal(first.SourceDigest, second.SourceDigest);
+        }
+        finally { Directory.Delete(outside, recursive: true); }
+    }
+
+    [Fact]
     public async Task SymlinkTargets_AreHashedWithoutReadingExternalContents()
     {
         if (OperatingSystem.IsWindows()) return;

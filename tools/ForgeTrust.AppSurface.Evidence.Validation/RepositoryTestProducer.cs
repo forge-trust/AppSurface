@@ -8,17 +8,20 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 /// <summary>Runs the fixed test selections owned by repository CI under EvidenceHost.</summary>
 /// <remarks>
-/// Standalone validation owns both projects. When a sibling job runs native coverage, only the difference
+/// Independent native acceptance owns both projects. When a sibling job runs native coverage, only the difference
 /// between the two filters belongs here. The caller must require both jobs. This producer never asserts
 /// coverage or imports results from another run. Linux solution coverage already tests both projects.
 /// </remarks>
-/// <param name="id">The selected full or supplemental declaration.</param>
+/// <param name="id">The selected standalone, full or supplemental declaration.</param>
 /// <param name="settings">The selected SDK, checkout and fresh output directory.</param>
 /// <param name="command">The host's bounded command runner.</param>
 /// <param name="candidate">The verified native package for lifecycle tests. Focused build checks do not need it.</param>
 internal sealed class RepositoryTestProducer(string id, RepositoryCheckSettings settings,
     Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> command, ValidationSettings? candidate = null) : IEvidenceProducer
 {
+    // The host owns the overall deadline. No individual SDK command can outlive that budget.
+    private const int TimeoutSeconds = 40 * 60;
+
     /// <summary>Independent acceptance owns all lifecycle cases.</summary>
     internal const string AllId = "native-lifecycle";
 
@@ -67,7 +70,7 @@ internal sealed class RepositoryTestProducer(string id, RepositoryCheckSettings 
     /// <summary>Binds the immutable project and filter inventory to a distinct assertion for each selection.</summary>
     internal static EvidenceProducerDeclaration Declaration(string id) =>
         new(id, "native-validation", "1.0.0+" + EvidenceDigest.CanonicalSha256(Suites(id)), [],
-            [$"lifecycle/{id}@1"], [new("result", "proof", "application/json", true, 1024 * 1024)], 2400);
+            [$"lifecycle/{id}@1"], [new("result", "proof", "application/json", true, 1024 * 1024)], TimeoutSeconds);
 
     /// <summary>Resolves the exact ordered project and filter pairs used for both planning and execution.</summary>
     /// <param name="id">A standalone suite, all lifecycle tests, or those remaining after native coverage.</param>
@@ -152,7 +155,7 @@ internal sealed class RepositoryTestProducer(string id, RepositoryCheckSettings 
             ["MSBUILDDISABLENODEREUSE"] = "1",
         };
         if (candidate is not null) environment["APPSURFACE_TAMPER_TEST_PACKAGE"] = candidate.PackagePath;
-        var request = new EvidenceCommandRequest(settings.DotnetPath, arguments, settings.RepositoryRoot, TimeSpan.FromMinutes(40))
+        var request = new EvidenceCommandRequest(settings.DotnetPath, arguments, settings.RepositoryRoot, TimeSpan.FromSeconds(TimeoutSeconds))
         { Environment = environment };
         var result = await command(request, cancellationToken);
         if (result.ExitCode != 0)

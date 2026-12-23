@@ -1,11 +1,11 @@
-// .NET SDK 10.0.402 file-based app. Run with: dotnet run --file Program.cs -- --help
+// .NET SDK 10.0.405 file-based app. Run with: dotnet run --file Program.cs -- --help
 // Package versions are intentionally pinned for this package-consumer sample.
 #:property PublishAot=false
 #:property PublishTrimmed=false
 #:property JsonSerializerIsReflectionEnabledByDefault=true
 #:package ForgeTrust.AppSurface.Console@0.2.0-preview.14
 #:package ForgeTrust.AppSurface.Config@0.2.0-preview.14
-#:package Microsoft.Extensions.Hosting@10.0.14
+#:package Microsoft.Extensions.Hosting@10.0.16
 
 using System.ComponentModel.DataAnnotations;
 using System.Reflection;

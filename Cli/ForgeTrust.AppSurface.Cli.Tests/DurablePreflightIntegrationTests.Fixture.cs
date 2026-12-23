@@ -90,13 +90,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
 
         internal async Task<DurablePreflightRequest> ReadRequestAsync(params string[] runtimeRoles)
         {
-            var pairs = runtimeRoles.Select((runtime, index) => new
-            {
-                dispatcher = DispatcherRole(index + 1),
-                runtime,
-                dispatcher_profile = index == 0 ? "full" : "work_only",
-            });
-            var json = System.Text.Json.JsonSerializer.Serialize(new { version = 1, pairs });
+            var json = SerializeRolePairs(runtimeRoles);
             var path = TestPathUtils.PathUnder(_manifestDirectory.Path, "renamed-runtime-role-pairs.json");
             await File.WriteAllTextAsync(path, json, new UTF8Encoding(false));
             var manifest = await DurableRoleManifest.ReadAsync(path, CancellationToken.None);
@@ -115,6 +109,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
             PostgreSqlContainer? container = null;
             DurableTemplateDatabase? database = null;
             NpgsqlDataSource? dataSource = null;
+            TestDirectory? temp = null;
             long[]? rolesBefore = null;
             try
             {
@@ -141,9 +136,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
                     await command.ExecuteNonQueryAsync();
                 }
 
-                var pairJson = Enumerable.Range(1, pairCount)
-                    .Select(index => $"{{\"dispatcher\":\"{DispatcherRole(index)}\",\"runtime\":\"{RuntimeRole(index)}\",\"dispatcher_profile\":\"{(index == 1 ? "full" : "work_only")}\"}}");
-                var json = $"{{\"version\":1,\"pairs\":[{string.Join(',', pairJson)}]}}";
+                var json = SerializeRolePairs(Enumerable.Range(1, pairCount).Select(RuntimeRole));
                 if (unrelatedRoleCount > 0)
                 {
                     var noiseRoles = Enumerable.Range(1, unrelatedRoleCount)
@@ -166,35 +159,21 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
                     await unrelated.ExecuteNonQueryAsync();
                 }
 
-                var temp = TestDirectory.Create();
+                temp = TestDirectory.Create();
                 var manifestPath = TestPathUtils.PathUnder(temp.Path, "role-pairs.json");
                 await File.WriteAllTextAsync(manifestPath, json, new UTF8Encoding(false));
                 var manifest = await DurableRoleManifest.ReadAsync(manifestPath, CancellationToken.None);
                 return new Fixture(container, database, rolesBefore, dataSource, temp, manifestPath, new DurablePreflightRequest(manifest, Owner));
             }
-            catch
+            catch (Exception setupFailure)
             {
                 try
                 {
-                    if (dataSource is not null)
-                    {
-                        await dataSource.DisposeAsync();
-                    }
-
-                    if (container is not null && rolesBefore is not null && database is null)
-                    {
-                        // The clone failed. CREATE DATABASE may have committed without the lease learning its name,
-                        // so nothing can drop it; the server is not reused.
-                        await DiscardServerAsync(container, "the clone failed, and a database it created may be left");
-                    }
-                    else if (container is not null)
-                    {
-                        await ResetServerAsync(container, database, rolesBefore);
-                    }
+                    await ReleaseAsync(container, database, rolesBefore, dataSource, temp);
                 }
-                finally
+                catch (Exception cleanupFailure) when (ExceptionFilters.IsNonFatal(cleanupFailure))
                 {
-                    ServerGate.Release();
+                    throw new AggregateException("Preflight setup and cleanup both failed.", setupFailure, cleanupFailure);
                 }
 
                 throw;
@@ -232,12 +211,16 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
                 return;
             }
 
+            if (database is null)
+            {
+                // A failed clone may have committed before its lease learned the database name.
+                await DiscardServerAsync(container, "the clone failed, and a database it created may be left");
+                return;
+            }
+
             try
             {
-                if (database is not null)
-                {
-                    await database.DropAsync();
-                }
+                await database.DropAsync();
 
                 await using var connection = new NpgsqlConnection(container.GetConnectionString());
                 await connection.OpenAsync();
@@ -264,19 +247,24 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
             {
                 await DiscardServerAsync(container, $"{error.GetType().Name}: {error.Message}");
             }
+            catch
+            {
+                await DiscardServerAsync(container, "unexpected failure resetting the database or roles");
+                throw;
+            }
         }
 
         /// <summary>Stops sharing <paramref name="container"/> and disposes it, saying why on standard error.</summary>
         /// <remarks>A test that keeps forcing this turns the suite back into one container per test.</remarks>
         private static async Task DiscardServerAsync(PostgreSqlContainer container, string cause)
         {
-            await System.Console.Error.WriteLineAsync(
-                $"Durable preflight fixture discarded its shared PostgreSQL server; the next fixture starts a new one. Cause: {cause}");
             if (ReferenceEquals(_sharedContainer, container))
             {
                 _sharedContainer = null;
             }
 
+            await System.Console.Error.WriteLineAsync(
+                $"Durable preflight fixture discarded its shared PostgreSQL server; the next fixture starts a new one. Cause: {cause}");
             await container.DisposeAsync();
         }
 
@@ -534,8 +522,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
         {
             await using var getDefinition = _ownerDataSource.CreateCommand("SELECT pg_catalog.pg_get_functiondef(@identity::regprocedure)");
             getDefinition.Parameters.AddWithValue("identity", regprocedure);
-            var definition = await getDefinition.ExecuteScalarAsync() as string;
-            Assert.NotNull(definition);
+            var definition = Assert.IsType<string>(await getDefinition.ExecuteScalarAsync());
             Assert.Contains("CREATE OR REPLACE FUNCTION ", definition, StringComparison.Ordinal);
             var create = definition.Replace("CREATE OR REPLACE FUNCTION ", "CREATE FUNCTION ", StringComparison.Ordinal);
             var qualifiedName = regprocedure[..regprocedure.IndexOf('(')];
@@ -670,23 +657,25 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
         /// an earlier one throws: a skipped reset would leave the fixed-name roles behind, and every later fixture in
         /// the process would then fail to create them.
         /// </summary>
-        public async ValueTask DisposeAsync()
+        public ValueTask DisposeAsync() =>
+            ReleaseAsync(_container, _database, _rolesBefore, _ownerDataSource, _manifestDirectory);
+
+        /// <summary>Releases resources in the same order after partial setup and normal completion.</summary>
+        /// <remarks>The gate is held until cleanup finishes. A null resource was never acquired.</remarks>
+        private static async ValueTask ReleaseAsync(PostgreSqlContainer? container, DurableTemplateDatabase? database,
+            long[]? rolesBefore, NpgsqlDataSource? dataSource, TestDirectory? manifestDirectory)
         {
             try
             {
-                try
-                {
-                    await _ownerDataSource.DisposeAsync();
-                }
-                finally
+                using (manifestDirectory)
                 {
                     try
                     {
-                        await ResetServerAsync(_container, _database, _rolesBefore);
+                        if (dataSource is not null) await dataSource.DisposeAsync();
                     }
                     finally
                     {
-                        _manifestDirectory.Dispose();
+                        if (container is not null) await ResetServerAsync(container, database, rolesBefore);
                     }
                 }
             }

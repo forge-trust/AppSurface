@@ -106,6 +106,8 @@ The [MSBuild driver](./PathPolicyCompilerBatch.cs) uses [escaped paths](./PathPo
 
 For [response-file inventory](./PathPolicyBuildSettings.cs), quote the filename inside `-getResultOutputFile:"…"`. MSBuild treats percent escapes literally in this switch. An unquoted comma or semicolon can redirect the JSON to a shorter filename outside the scratch directory even when MSBuild reports success.
 
+[Individual compiler captures](./PathPolicyCompilation.cs) keep NuGet restore warnings in the SDK log. Each build, including a forced retry, writes compiler JSON to a fresh file inside the isolated snapshot. The validator reads it only after a successful build and removes it after the attempt. Use a simple filename because `dotnet build` can strip quotes from an absolute path. Project builds resolve it from the snapshot root and file-based builds resolve it beside the entry file.
+
 Before admitting an owner the filter verifies that its effective `CustomAfterMicrosoftCommonTargets` points to the injected file and that the file defines the active `PathPolicyCapture` target. The [SDK drivers and filter](./PathPolicyBuildSettings.cs) share these names. A project using `TreatAsLocalProperty` can replace the hook with an optional import that never loads. The validator captures such owners individually. A compiler error in an admitted batch fails the check immediately.
 
 The [project graph](./PathPolicyProjectGraph.cs) checks for projects that write to the same evaluated `ProjectAssetsFile`, `MSBuildProjectExtensionsPath` or `IntermediateOutputPath`. This can happen when two projects share a directory or redirect their intermediate outputs. The validator keeps those projects and their transitive callers out of shared restore and compilation. The [filter](./PathPolicyInventoryTask.cs) repeats the check before compilation because restored imports can change these paths.
@@ -675,7 +677,7 @@ and Cobertura report hash. On a [rerun](#rerunning-failed-coverage-jobs), the co
 The replay must match that attempt even when `--evidence-attempt` selects an earlier attempt for the collection
 receipt. The receipt, replay result and each case reject duplicate, missing or unexpected fields.
 The result must list N01, N02, and N03 exactly once, in order, with successful case records. The SDK is
-`10.0.402`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
+`10.0.405`. Intake is accepted only on a GitHub Linux runner whose `GITHUB_WORKSPACE` is the selected checkout.
 Replay input, collection output and temporary merge staging must be disjoint. A trailing directory
 separator does not change that check. Directories with a shared name prefix may be siblings.
 The bounded XML reader rejects DTDs, processing instructions, external references, source paths outside the
@@ -799,8 +801,14 @@ keep [second-pair drift](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePrefli
 and [long-running scenarios](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.LongRunning.cs)
 in separate nested test classes. Partial files preserve their xUnit names and access to the private
 [fixture](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.Fixture.cs).
-Each database scenario starts a fresh container with disposable in-memory data and `initdb --no-sync`.
-These settings apply only to fixture initialization. Crash recovery tests would require durable storage. The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
+Database scenarios share one [PostgreSQL container](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableTestContainer.cs)
+per test process. Each fixture gets a [fresh database clone](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableTemplateDatabase.cs)
+from the migrated template. Fixtures take turns because roles belong to the whole server. Cleanup drops
+the clone and its roles before releasing the next fixture. A failed reset discards the server. Tests that
+change server settings need their own container. Socket tests count disconnect time against the same
+30-second preflight budget.
+
+The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
 uses private build outputs, package cache and feed. Its candidate build produces the Release
 dependency binaries. The dependency pack steps use `--no-build` against those same private outputs
 and the same candidate version. The installed package and dependency byte checks still apply.
@@ -877,7 +885,7 @@ size. The helper checks the decoded bytes against the directory entry's CRC befo
 
 Run the offline [contracts](https://github.com/forge-trust/AppSurface/blob/main/tests/coverage-schedule-history/contracts.cs)
 from the repository root with the SDK pinned by
-[`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), currently `10.0.402` or a newer .NET 10 SDK.
+[`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), currently `10.0.405` or a newer .NET 10 SDK.
 
 ```sh
 dotnet run --file tests/coverage-schedule-history/contracts.cs

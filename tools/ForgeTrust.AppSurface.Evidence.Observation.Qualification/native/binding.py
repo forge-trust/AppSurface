@@ -21,7 +21,7 @@ import time
 from typing import NamedTuple
 
 
-SDK_VERSION = "10.0.402"
+SDK_VERSION = "10.0.405"
 SELECTORS = ("None",)
 CASES = ("N01", "N02", "N03")
 CASE_SETS = {"None": CASES}
