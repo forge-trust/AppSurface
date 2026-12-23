@@ -161,7 +161,18 @@ internal static class SupervisedDockerInspectDecoder
 
         return new SupervisedContainerProfileProof(execution, capAdd, capDrop, securityOptions,
             RequiredProperty(host, "PidsLimit").GetInt64(), RequiredProperty(host, "Memory").GetInt64(),
-            RequiredProperty(host, "Devices").GetArrayLength(), mounts, portBindings);
+            RequiredProperty(host, "Devices").GetArrayLength(), mounts, portBindings)
+        {
+            BrandedLaunchDigest = AppSurfaceKeycloakImageReference.IsLocalManifest(execution.Image)
+                ? ReadBrandedLaunch(RequiredObject(item, "Config")) : null
+        };
+    }
+
+    private static string ReadBrandedLaunch(JsonElement configuration)
+    {
+        var entrypoint = RequiredStringArray(configuration, "Entrypoint");
+        var environment = RequiredStringArray(configuration, "Env");
+        return SupervisedKeycloakBrandedImage.LaunchDigest(entrypoint, environment) ?? throw Failure();
     }
 
     private static string?[] RequiredStringArray(JsonElement parent, string name) =>
