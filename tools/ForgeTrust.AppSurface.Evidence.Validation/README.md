@@ -583,7 +583,8 @@ metadata must name `appsurface-visual-baseline-png-v1` and carry the hash of the
 `notApplicable` is valid only when the accepted collector reported no patch points for that dimension; it
 does not certify that changed code is non-executable or allow a narrower producer inventory. The 95/85 thresholds, 0.5-point tolerance, Codecov mode and instrumentation apply on both routes.
 On a selected Keycloak push, planning checks the collected head and base against the event SHA and `before`.
-A missing or inconsistent range fails planning. Other pushes and manual runs keep the primary aggregate gate alone. The reusable installed [schema-v2-default, v3-opt-in fan-in
+A missing or inconsistent range fails planning. The `before` commit must also be an ancestor of the head so
+the v3 merge-base diff matches the push range. Other pushes and manual runs keep the primary aggregate gate alone. The reusable installed [schema-v2-default, v3-opt-in fan-in
 commands](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-fan-in) and the repository
 [Dogfood adapter](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md) retain their v2 defaults and
 historical behavior. See the [v3 rollout section](../../guides/coverage-fan-in.md#rollout-qualification) for deployment qualification requirements and status.
@@ -1033,7 +1034,7 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 plan. It is true for Keycloak coverage or for solution coverage with another non-scoped producer outside
 the [tool-manifest exception](#tool-manifest-coverage-selection). `--full-coverage` alone never selects the matrix.
 `useV3FanIn` is true for PRs requiring native coverage and for pushes requiring Keycloak coverage.
-`includeKeycloakNativeCoverage` selects the two ARM64 captures and primary symbols for the latter profile.
+`includeKeycloakNativeCoverage` selects the two ARM64 captures and primary symbols for Keycloak PRs and pushes.
 The [Keycloak route](../../guides/coverage-fan-in.md#keycloak-native-coverage) checks both sides of renames.
 It includes `tests/keycloak-identity-feasibility/` on pushes so that an older Codecov comparison base still
 sees fresh native measurements. An absent event name or manual dispatch does not select v3.
