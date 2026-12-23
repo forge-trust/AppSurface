@@ -1239,7 +1239,7 @@ internal sealed partial class CoverageRunWorkflow
             await CoverageRunDriverPreflight.ValidateAsync(request.CoverageDriver, request.Configuration, resolution, _dependencies.ProcessRunner, supervisor, supervisedCancellationToken,
                 observeCapabilities: (project, framework, json) =>
                 {
-                    statesByPath[project.FullPath].TargetEvaluations.Add(json);
+                    statesByPath[project.FullPath].RecordTargetEvaluation(framework, json);
                     if (framework is null && ReadTestHostPlan(project, json, rejectInvalid: request.TestHosts) is { } testHostPlan)
                     {
                         testHostPlans[project.FullPath] = testHostPlan;
@@ -1291,10 +1291,10 @@ internal sealed partial class CoverageRunWorkflow
             terminalRunStarted = runStarted;
             var build = await BuildIfNeededAsync(request, resolution, supervisor, runConsole, supervisedCancellationToken);
             terminalBuildSeconds = build.Seconds;
-            var dispatcher = new CoverageResourceDispatcher(request.Parallelism, request.ResourceCapacities,
-                _dependencies.TimeProvider, runStarted, supervisedCancellationToken, supervisor.DispatchSync);
-            supervisor.CloseAdmission = dispatcher.Close;
-            request = request with { Dispatcher = dispatcher };
+            request = request with
+            {
+                Dispatcher = supervisor.CreateDispatcher(request.Parallelism, request.ResourceCapacities, runStarted),
+            };
             await ResolveResourcesAsync(request, resolution, testHostState, executionStates, supervisor, runConsole, supervisedCancellationToken);
             var projectResults = await RunScheduledProjectsAsync(request, resolution, schedulePlan, executionStates, outputDirectory, build.TestsShouldSkipBuild, testHostState, supervisor, runConsole, supervisedCancellationToken);
             if (request.InlineBuild && request.ResourceInputs is null)
@@ -1598,8 +1598,7 @@ internal sealed partial class CoverageRunWorkflow
         }
         finally
         {
-            supervisor.CloseAdmission = null;
-            request.Dispatcher?.Dispose();
+            supervisor.DisposeDispatcher();
             if (artifactSession is not null && terminalOutputPrepared)
             {
                 await artifactSession.CompleteAsync(artifactOutcome, CoverageArtifactInventory.Provenance(
@@ -3974,21 +3973,37 @@ internal sealed record CoverageRunScheduleEntry(
 /// </summary>
 internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry entry)
 {
+    private string? _projectEvaluation;
+    private readonly List<string> _frameworkEvaluations = [];
+
     /// <summary>
     /// Gets the immutable schedule entry represented by this state.
     /// </summary>
     public CoverageRunScheduleEntry Entry { get; } = entry;
 
-    /// <summary>Evaluated capabilities for this project's selected targets, retained until metadata resolution.</summary>
-    internal List<string> TargetEvaluations { get; } = [];
-
     /// <summary>
-    /// Evaluations that describe test outputs. When preflight supplies inner framework builds,
-    /// its first evaluation describes project selection only.
+    /// Gets selected framework outputs in preflight order. The project evaluation describes the
+    /// output only when there are no inner builds, regardless of when the callback delivered it.
     /// </summary>
-    internal IReadOnlyList<string> ResourceEvaluations => TargetEvaluations.Count > 1
-        ? TargetEvaluations.GetRange(1, TargetEvaluations.Count - 1)
-        : TargetEvaluations;
+    internal IReadOnlyList<string> ResourceEvaluations => _frameworkEvaluations.Count == 0 && _projectEvaluation is not null
+        ? [_projectEvaluation]
+        : _frameworkEvaluations;
+
+    /// <summary>Records one successful capability evaluation for resource discovery.</summary>
+    /// <param name="framework">The inner build's target framework, or null for the project evaluation.</param>
+    /// <param name="json">The original MSBuild capability response.</param>
+    internal void RecordTargetEvaluation(string? framework, string json)
+    {
+        if (framework is null) _projectEvaluation = json;
+        else _frameworkEvaluations.Add(json);
+    }
+
+    /// <summary>Releases the retained MSBuild responses after the final resource discovery pass.</summary>
+    internal void ClearTargetEvaluations()
+    {
+        _projectEvaluation = null;
+        _frameworkEvaluations.Clear();
+    }
 
     /// <summary>Effective command demands and launch identities, including commands without results.</summary>
     internal CoverageProjectResources? Resources { get; set; }

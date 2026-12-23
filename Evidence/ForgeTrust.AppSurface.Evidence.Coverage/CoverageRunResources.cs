@@ -162,8 +162,14 @@ internal sealed partial class CoverageRunWorkflow
         CancellationToken token,
         bool afterInlineBuild = false)
     {
-        var inline = request.InlineBuild && request.ResourceInputs is null;
-        var outputs = request.ResourceInputs is not null
+        var enforced = request.ResourceInputs is not null;
+        var awaitingInlineResults = request.InlineBuild && !enforced && !afterInlineBuild;
+        var reportNow = !awaitingInlineResults || request.DryRun;
+        // An unrestricted inline build can replace an old assembly. Validate current MSBuild items now
+        // and inspect traits only after that build, unless the caller will use the existing output.
+        var deferAssemblyRead = !reportNow &&
+            !request.TestArguments.TakeWhile(argument => argument != "--").Contains("--no-build", StringComparer.OrdinalIgnoreCase);
+        var outputs = enforced
             ? new Dictionary<string, string>(ResourcePathComparer)
             : null;
         foreach (var state in states)
@@ -175,7 +181,7 @@ internal sealed partial class CoverageRunWorkflow
             var plan = testHosts.Plans.GetValueOrDefault(project.FullPath);
             var reason = plan is null ? null : CoverageRunTestHosts.StepAsideReason(request, testHosts, project, !request.InlineBuild);
             if (reason is not null) plan = null;
-            var discovery = new ProjectResourceDiscovery(requireItems: request.ResourceInputs is not null, ignoreInvalidHosts: !request.TestHosts);
+            var discovery = new ProjectResourceDiscovery(requireItems: enforced, ignoreInvalidHosts: !request.TestHosts);
             string? failure = null;
             try
             {
@@ -184,19 +190,19 @@ internal sealed partial class CoverageRunWorkflow
                 if (evaluations.Count == 0) throw new InvalidDataException("Missing target evaluation.");
                 foreach (var json in evaluations)
                 {
-                    discovery.ReadTarget(json, project, outputs, token);
+                    discovery.ReadTarget(json, project, outputs, deferAssemblyRead, token);
                 }
 
                 if (discovery.Incomplete && !request.DryRun)
                 {
                     const string message = "The selected TargetPath is missing or is not an absolute built assembly path.";
-                    if (request.ResourceInputs is not null)
+                    if (enforced)
                         failure = message;
-                    else if (discovery.MissingOutput && (!inline || afterInlineBuild))
+                    else if (discovery.MissingOutput && reportNow)
                         await WarnAsync(message);
                 }
             }
-            catch (FormatException exception) when (!afterInlineBuild && (request.ResourceInputs is null || request.DryRun))
+            catch (FormatException exception) when (!afterInlineBuild && (!enforced || request.DryRun))
             {
                 throw InvalidResource($"{project.RelativePath}: {exception.Message}");
             }
@@ -204,11 +210,11 @@ internal sealed partial class CoverageRunWorkflow
             {
                 discovery.Incomplete = true;
                 var detail = MetadataError(exception);
-                if (request.ResourceInputs is not null && !request.DryRun)
+                if (enforced && !request.DryRun)
                 {
                     failure = detail;
                 }
-                else if (!inline || afterInlineBuild || request.DryRun)
+                else if (reportNow)
                 {
                     await WarnAsync(detail);
                 }
@@ -218,7 +224,7 @@ internal sealed partial class CoverageRunWorkflow
                 await console.WriteErrorAsync($"Coverage warning: {project.RelativePath} resource metadata is incomplete. {detail}", token);
 
             if (evaluations.Count > 1) reason ??= "multiple target frameworks";
-            if (!inline || afterInlineBuild) state.TargetEvaluations.Clear();
+            if (!awaitingInlineResults) state.ClearTargetEvaluations();
             state.Resources = discovery.CreatePlan(request, testHosts, state.Entry, plan, reason, failure);
             if (afterInlineBuild && previous is not null)
             {
@@ -227,7 +233,7 @@ internal sealed partial class CoverageRunWorkflow
             }
         }
 
-        if (!inline || request.DryRun || afterInlineBuild)
+        if (reportNow)
         {
             await PrintResourcePlanAsync(request, states, console, token);
         }
@@ -298,8 +304,12 @@ internal sealed partial class CoverageRunWorkflow
         /// <summary>A declared path or resource has no usable assembly for passive diagnostics.</summary>
         internal bool MissingOutput { get; private set; }
 
-        /// <summary>Reads one target and checks output isolation when the run supplies an enforced directory map.</summary>
-        internal void ReadTarget(string json, CoverageRunProject project, Dictionary<string, string>? outputs, CancellationToken token)
+        /// <summary>
+        /// Validates current declarations and checks output isolation for enforced runs.
+        /// When <paramref name="deferAssemblyRead"/> is set, the next inline build supplies the assembly.
+        /// </summary>
+        internal void ReadTarget(
+            string json, CoverageRunProject project, Dictionary<string, string>? outputs, bool deferAssemblyRead, CancellationToken token)
         {
             using var document = JsonDocument.Parse(json);
             if (!document.RootElement.TryGetProperty("Properties", out var properties)
@@ -311,6 +321,8 @@ internal sealed partial class CoverageRunWorkflow
             var items = ReadResourceItems(document.RootElement, required: requireItems);
             CoverageResourceResolver.ValidateItems(hosts, items);
             _known.AddRange(items);
+            if (deferAssemblyRead) return;
+
             var path = ReadProperty(properties, "TargetPath");
             if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || !File.Exists(path))
             {

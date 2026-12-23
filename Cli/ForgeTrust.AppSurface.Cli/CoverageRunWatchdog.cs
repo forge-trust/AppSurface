@@ -349,6 +349,7 @@ internal sealed class CoverageRunProcessLease
 {
     private readonly CoverageRunWatchdogSupervisor? _owner;
     private readonly Action<Process> _killProcess;
+    private readonly Func<Process, bool> _hasExited;
     private readonly object _sync = new();
     private readonly TaskCompletionSource<Process?> _resolution = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Process? _process;
@@ -368,10 +369,13 @@ internal sealed class CoverageRunProcessLease
     /// exceptions are logged and do not turn watchdog cleanup into a failure. Production callers must use the
     /// default so process-tree cleanup behavior remains consistent.
     /// </param>
-    internal CoverageRunProcessLease(CoverageRunWatchdogSupervisor? owner, Action<Process>? processKiller = null)
+    /// <param name="hasExited">Test hook for interleaving a status read with the exit callback. Defaults to a best-effort process query.</param>
+    internal CoverageRunProcessLease(
+        CoverageRunWatchdogSupervisor? owner, Action<Process>? processKiller = null, Func<Process, bool>? hasExited = null)
     {
         _owner = owner;
         _killProcess = processKiller ?? TryKill;
+        _hasExited = hasExited ?? HasExited;
     }
 
     internal static CoverageRunProcessLease Detached() => new(null);
@@ -382,70 +386,75 @@ internal sealed class CoverageRunProcessLease
     /// <summary>
     /// Attaches the root process delivered by CliWrap's start callback.
     /// </summary>
+    /// <remarks>
+    /// Process members can raise Exited while holding a process lock. Publish the child before
+    /// subscribing so a concurrent exit is recorded, and never enter Process while holding _sync.
+    /// </remarks>
     public void Attach(Process process)
     {
-        var terminate = false;
+        bool terminate;
         lock (_sync)
         {
-            if (_completed)
-            {
-                terminate = true;
-            }
-            else
-            {
-                _process = process;
-                var exitHandler = new EventHandler((_, _) => MarkProcessExited(process));
-                _exitHandler = exitHandler;
-                try
-                {
-                    process.Exited += exitHandler;
-                    process.EnableRaisingEvents = true;
-                    _processExited = HasExited(process);
-                }
-                catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException
-                    or System.ComponentModel.Win32Exception)
-                {
-                    // Exit observation is best effort. If it cannot be established, keep the lease until a
-                    // later process-status check or terminal drain confirms that the child has exited.
-                }
-
-                _resolution.TrySetResult(process);
-            }
+            terminate = _completed;
+            if (!terminate) _process = process;
         }
 
         if (terminate)
         {
             KillProcess(process);
+            return;
         }
+
+        var exitHandler = new EventHandler((_, _) => MarkProcessExited(process));
+        try
+        {
+            process.Exited += exitHandler;
+            process.EnableRaisingEvents = true;
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // If notifications are unavailable, the status checks or terminal drain can still confirm exit.
+        }
+
+        if (_hasExited(process)) MarkProcessExited(process);
+
+        bool attached;
+        lock (_sync)
+        {
+            attached = ReferenceEquals(_process, process);
+            if (attached) _exitHandler = exitHandler;
+            _resolution.TrySetResult(process);
+        }
+
+        // Completion may have released the child while the handler was being installed.
+        if (!attached) DetachExitHandler(process, exitHandler);
     }
 
     /// <summary>
-    /// Marks the command complete and unregisters the lease.
+    /// Marks the command complete. The lease remains registered until the attached process exits.
     /// </summary>
     /// <param name="processExited">Whether the command runner confirmed that the attached process exited before disposing it.</param>
     public void Complete(bool processExited = false)
     {
-        var release = false;
-        Process? processToDetach = null;
-        EventHandler? exitHandler = null;
+        Process? process;
+        bool exitConfirmed;
         lock (_sync)
         {
             _completed = true;
-            _resolution.TrySetResult(_process);
-            if (_process is null || processExited || _processExited || HasExited(_process))
-            {
-                processToDetach = _process;
-                exitHandler = TakeExitHandler();
-                _process = null;
-                _processExited = true;
-                release = true;
-            }
+            process = _process;
+            // Publish a confirmed exit before a waiting terminal drain can resume.
+            _processExited |= processExited;
+            exitConfirmed = _processExited;
+            _resolution.TrySetResult(process);
         }
 
-        DetachExitHandler(processToDetach, exitHandler);
-        if (release)
+        if (process is null)
         {
             ReleaseOwnerOnce();
+        }
+        else if (exitConfirmed || _hasExited(process))
+        {
+            MarkProcessExited(process);
         }
     }
 
@@ -588,17 +597,6 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
     private const string ArtifactName = "coverage-watchdog.json";
     /// <summary>Gets the artifact writer callback bound to the participating output inventory.</summary>
     internal Action<string>? ArtifactPublished { get; set; }
-    /// <summary>
-    /// Gets the synchronization object shared with the run's resource dispatcher so guarded process starts and
-    /// terminal admission closure have one ordering point.
-    /// </summary>
-    internal object DispatchSync => _sync;
-
-    /// <summary>
-    /// Gets or sets the callback that closes run admission. The supervisor invokes it while holding
-    /// <see cref="DispatchSync"/> when terminal publication or process draining begins.
-    /// </summary>
-    internal Action? CloseAdmission { get; set; }
 
     private const int MaximumConcurrentArtifactOperations = 32;
     private const int MaximumArtifactTextLength = 1024;
@@ -629,6 +627,7 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
     private readonly TimeSpan _processCleanupTimeout;
     private readonly List<OperationState> _operations = [];
     private readonly HashSet<CoverageRunProcessLease> _processLeases = [];
+    private CoverageResourceDispatcher? _dispatcher;
     private readonly TaskCompletionSource _terminalCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task<CoverageRunProcessDrainResult>? _processDrain;
     private readonly long _runStarted;
@@ -714,6 +713,45 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
     /// </summary>
     public CancellationToken CancellationToken => _linkedCancellation.Token;
 
+    /// <summary>Creates the run's dispatcher under the same lock as process starts and terminal publication.</summary>
+    /// <param name="parallelism">Maximum simultaneous commands using shared process slots.</param>
+    /// <param name="capacities">Per-resource limits. An empty map preserves ordinary scheduling.</param>
+    /// <param name="started">Run start timestamp from the supervisor's clock, before the build.</param>
+    /// <returns>The dispatcher owned by this supervisor until <see cref="DisposeDispatcher"/> or supervisor disposal.</returns>
+    /// <exception cref="InvalidOperationException">A dispatcher is already attached.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation or process cleanup has started.</exception>
+    internal CoverageResourceDispatcher CreateDispatcher(
+        int parallelism, IReadOnlyDictionary<string, int> capacities, long started)
+    {
+        lock (_sync)
+        {
+            EnsureAdmissionOpen();
+            if (_dispatcher is not null)
+                throw new InvalidOperationException("A coverage dispatcher is already active for this run.");
+
+            _dispatcher = new CoverageResourceDispatcher(parallelism, capacities, _timeProvider, started, CancellationToken, _sync);
+            return _dispatcher;
+        }
+    }
+
+    /// <summary>Closes admission before artifact completion and releases the dispatcher's cancellation registration.</summary>
+    internal void DisposeDispatcher()
+    {
+        CoverageResourceDispatcher? dispatcher;
+        lock (_sync)
+        {
+            dispatcher = _dispatcher;
+            dispatcher?.Close();
+            _dispatcher = null;
+        }
+
+        // Disposing the registration may wait for a cancellation callback that needs this lock.
+        dispatcher?.Dispose();
+    }
+
+    /// <summary>Reports lock ownership for tests of the guarded start and terminal ordering contract.</summary>
+    internal bool IsAdmissionLockHeld => Monitor.IsEntered(_sync);
+
     /// <summary>The initiating fault, preserved across sibling cancellation and cleanup.</summary>
     internal ExceptionDispatchInfo? ResourceFailure { get; private set; }
 
@@ -731,7 +769,7 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
             abort = !_linkedCancellation.IsCancellationRequested && ResourceFailure is null
                 && (error is not OperationCanceledException || grant is { IsRevoked: false });
             if (abort) ResourceFailure = ExceptionDispatchInfo.Capture(error);
-            CloseAdmission?.Invoke();
+            _dispatcher?.Close();
         }
         if (abort)
         {
@@ -750,7 +788,7 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
         Task<CoverageRunProcessDrainResult> drain;
         lock (_sync)
         {
-            CloseAdmission?.Invoke();
+            _dispatcher?.Close();
             if (_processDrain is null)
             {
                 completion = new TaskCompletionSource<CoverageRunProcessDrainResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1040,7 +1078,7 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
                     incident = CreateIncident(confirmed, _mode == CoverageRunWatchdogMode.Fail);
                     if (_mode == CoverageRunWatchdogMode.Fail)
                     {
-                        CloseAdmission?.Invoke();
+                        _dispatcher?.Close();
                         _terminalIncident ??= incident;
                     }
                 }
@@ -1589,10 +1627,7 @@ internal sealed class CoverageRunWatchdogSupervisor : IAsyncDisposable
     /// <returns>Completion of monitor shutdown and bounded artifact draining; deferred cleanup may still be pending.</returns>
     public async ValueTask DisposeAsync()
     {
-        lock (_sync)
-        {
-            CloseAdmission?.Invoke();
-        }
+        DisposeDispatcher();
 
         _stop.Cancel();
         try

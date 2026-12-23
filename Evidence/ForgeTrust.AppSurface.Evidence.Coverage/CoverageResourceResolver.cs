@@ -305,7 +305,7 @@ internal static class CoverageResourceResolver
         /// Relative file locations are preserved when verifying a copy.
         /// </param>
         /// <param name="cancellationToken">Cancels file reads and hashing.</param>
-        /// <exception cref="InvalidDataException">A required file is missing, redirected or changed.</exception>
+        /// <exception cref="InvalidDataException">A required file is missing, redirected, malformed or changed.</exception>
         /// <exception cref="IOException">A required file cannot be read.</exception>
         public void Verify(string? copyDirectory, CancellationToken cancellationToken)
         {
@@ -1077,15 +1077,7 @@ internal static class CoverageResourceResolver
 
         private MetadataImage ReadImage(string path, string? expectedAssemblyName, string relativePath, bool requireAssembly)
         {
-            MetadataImage image;
-            try
-            {
-                image = MetadataImage.Read(path, expectedAssemblyName, relativePath, _cancellationToken);
-            }
-            catch (BadImageFormatException exception)
-            {
-                throw new InvalidDataException("A required coverage metadata file has an unsupported or malformed format.", exception);
-            }
+            var image = MetadataImage.Read(path, expectedAssemblyName, relativePath, _cancellationToken);
 
             if (requireAssembly != image.IsAssembly)
             {
@@ -1200,14 +1192,21 @@ internal static class CoverageResourceResolver
             using var stream = File.OpenRead(path);
             var digest = Convert.ToHexString(SHA256.HashData(stream));
             stream.Position = 0;
-            var reader = new PEReader(stream, PEStreamOptions.PrefetchMetadata);
+            PEReader? reader = null;
             try
             {
+                reader = new PEReader(stream, PEStreamOptions.PrefetchMetadata);
                 return new MetadataImage(relativePath, digest, expectedAssemblyName, reader);
+            }
+            catch (BadImageFormatException exception)
+            {
+                reader?.Dispose();
+                throw new InvalidDataException(
+                    $"The required coverage metadata file '{relativePath}' has an unsupported or malformed format.", exception);
             }
             catch
             {
-                reader.Dispose();
+                reader?.Dispose();
                 throw;
             }
         }

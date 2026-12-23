@@ -613,8 +613,7 @@ public sealed class CoverageRunProcessContractTests
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
-        using var dispatcher = CreateDispatcher(supervisor);
-        supervisor.CloseAdmission = dispatcher.Close;
+        var dispatcher = CreateDispatcher(supervisor);
 
         var readyFile = TestPathUtils.PathUnder(directory.Path, "child-ready.txt");
         var outputFile = TestPathUtils.PathUnder(directory.Path, "process.log");
@@ -637,7 +636,6 @@ public sealed class CoverageRunProcessContractTests
 
         Assert.False(File.Exists(readyFile));
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
-        supervisor.CloseAdmission = null;
     }
 
     [Theory]
@@ -648,8 +646,7 @@ public sealed class CoverageRunProcessContractTests
         using var directory = TestDirectory.Create();
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
-        using var dispatcher = CreateDispatcher(supervisor);
-        supervisor.CloseAdmission = dispatcher.Close;
+        var dispatcher = CreateDispatcher(supervisor);
         var outputFile = TestPathUtils.PathUnder(directory.Path, "failed-process.log");
         var grants = dispatcher.Enqueue([
             new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]),
@@ -675,7 +672,6 @@ public sealed class CoverageRunProcessContractTests
         Assert.Contains("ASCOV110", failure.Message, StringComparison.Ordinal);
         Assert.True(grants[1].IsCanceled);
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
-        supervisor.CloseAdmission = null;
     }
 
     [Theory]
@@ -687,8 +683,7 @@ public sealed class CoverageRunProcessContractTests
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console);
         using var cancellation = new CancellationTokenSource();
-        using var dispatcher = CreateDispatcher(supervisor);
-        supervisor.CloseAdmission = dispatcher.Close;
+        var dispatcher = CreateDispatcher(supervisor);
 
         var readyFile = TestPathUtils.PathUnder(directory.Path, "child-ready.txt");
         var outputFile = TestPathUtils.PathUnder(directory.Path, "process.log");
@@ -717,7 +712,6 @@ public sealed class CoverageRunProcessContractTests
         grant.Dispose();
         using var nextGrant = await grants[1].WaitAsync(TimeSpan.FromSeconds(5));
         nextGrant.Dispose();
-        supervisor.CloseAdmission = null;
     }
 
     [Fact]
@@ -872,13 +866,10 @@ internal static class CoverageProcessTestSetup
             TimeProvider.System,
             CancellationToken.None);
 
-    /// <summary>Creates a dispatcher sharing the supervisor's admission lock. The caller owns its disposal.</summary>
+    /// <summary>Creates a supervisor-owned dispatcher with one shared slot and one database slot.</summary>
     internal static CoverageResourceDispatcher CreateDispatcher(CoverageRunWatchdogSupervisor supervisor)
-        => new(
+        => supervisor.CreateDispatcher(
             1,
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["database"] = 1 },
-            TimeProvider.System,
-            TimeProvider.System.GetTimestamp(),
-            CancellationToken.None,
-            supervisor.DispatchSync);
+            TimeProvider.System.GetTimestamp());
 }

@@ -47,6 +47,48 @@ public sealed class CoverageResourceBuildTests
     }
 
     [Fact]
+    public void Create_UsesTheSdkArchitectureAliasForRestoreAndEvaluation()
+    {
+        string[] arguments = ["--os", "linux", "--arch", "amd64"];
+        var inputs = CoverageResourceBuildInputs.Create(arguments, "Debug");
+
+        Assert.Equal("linux-x64", inputs.RuntimeIdentifier);
+        Assert.Contains("-property:RuntimeIdentifier=linux-x64", inputs.RestoreArguments);
+        Assert.Contains("-property:RuntimeIdentifier=linux-x64", inputs.EvaluationArguments);
+        Assert.Equal(arguments, inputs.BuildArguments);
+        Assert.Equal(arguments, inputs.ListingArguments);
+        Assert.Equal(arguments, inputs.ExecutionArguments);
+    }
+
+    [Theory]
+    [InlineData("--ucr")]
+    [InlineData("--use-current-runtime")]
+    public void Create_ResolvesCurrentRuntimeAndKeepsBuildActionsOffTestCommands(string option)
+    {
+        var inputs = CoverageResourceBuildInputs.Create(
+            ["--nologo", "--no-incremental", option, "--no-dependencies", "-f", "net10.0", "--", "--ucr", "--no-incremental"],
+            "Release");
+
+        var property = $"-property:RuntimeIdentifier={RuntimeInformation.RuntimeIdentifier}";
+        Assert.Equal(["--no-incremental", option, "--no-dependencies", "-f", "net10.0"], inputs.BuildArguments);
+        Assert.Equal(["--nologo", property, "-f", "net10.0", "--", "--ucr", "--no-incremental"], inputs.ExecutionArguments);
+        Assert.Equal(["-f", "net10.0", property], inputs.ListingArguments);
+        Assert.Contains(property, inputs.RestoreArguments);
+        Assert.Contains(property, inputs.EvaluationArguments);
+    }
+
+    [Fact]
+    public void Create_KeepsAnExplicitCurrentRuntimeOnlyOnceWhenBuildIsSkipped()
+    {
+        var current = RuntimeInformation.RuntimeIdentifier;
+        var inputs = CoverageResourceBuildInputs.Create(
+            ["--no-build", "--ucr", "-r", current, "--no-dependencies"], "Debug");
+
+        Assert.Equal(["--no-build", "-r", current], inputs.ExecutionArguments);
+        Assert.Equal(["-r", current], inputs.ListingArguments);
+    }
+
+    [Fact]
     public void Create_ProjectsColonOptionsWithoutRepeatingTheirValues()
     {
         string[] options = ["--framework:net10.0", "-r:linux-arm64", "-o:out=custom"];
@@ -112,6 +154,30 @@ public sealed class CoverageResourceBuildTests
 
         Assert.Throws<FormatException>(() => CoverageResourceBuildInputs.Create(
             ["--runtime", differentRuntime, "--arch", "arm64"], "Debug"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ResourceEvaluations_PreferInnerBuildsRegardlessOfProjectEvaluationOrder(bool projectFirst)
+    {
+        using var directory = TestDirectory.Create();
+        var entry = new CoverageRunScheduleEntry(0, 0, Project(directory.Path), null, "none", "input order");
+        var state = new CoverageRunProjectExecutionState(entry);
+        if (projectFirst)
+        {
+            state.RecordTargetEvaluation(null, "project");
+            Assert.Equal(["project"], state.ResourceEvaluations);
+        }
+
+        state.RecordTargetEvaluation("net8.0", "first");
+        if (!projectFirst) state.RecordTargetEvaluation(null, "project");
+        Assert.Equal(["first"], state.ResourceEvaluations);
+        state.RecordTargetEvaluation("net10.0", "second");
+        Assert.Equal(["first", "second"], state.ResourceEvaluations);
+
+        state.ClearTargetEvaluations();
+        Assert.Empty(state.ResourceEvaluations);
     }
 
     [Fact]

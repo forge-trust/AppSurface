@@ -128,8 +128,7 @@ public sealed class CoverageRunCancellationDrainTests
         using var console = new FakeInMemoryConsole();
         using var caller = new CancellationTokenSource();
         await using var supervisor = CreateSupervisor(console, caller.Token, TimeSpan.FromMilliseconds(40), _ => { });
-        using var dispatcher = CoverageProcessTestSetup.CreateDispatcher(supervisor);
-        supervisor.CloseAdmission = dispatcher.Close;
+        var dispatcher = CoverageProcessTestSetup.CreateDispatcher(supervisor);
         var firstJob = new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]);
         var secondJob = new CoverageResourceJob(1, 0, 1, Shared: true, ["database"]);
         var grants = dispatcher.Enqueue([
@@ -158,7 +157,20 @@ public sealed class CoverageRunCancellationDrainTests
         Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
         grant.Dispose();
         Assert.NotNull(dispatcher.Snapshot(firstJob)!.FinishMs);
-        supervisor.CloseAdmission = null;
+    }
+
+    [Fact]
+    public async Task SupervisorKeepsOneDispatcherAndSharesItsStartLock()
+    {
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = CreateSupervisor(console, CancellationToken.None);
+        var dispatcher = CoverageProcessTestSetup.CreateDispatcher(supervisor);
+        Assert.Throws<InvalidOperationException>(() => CoverageProcessTestSetup.CreateDispatcher(supervisor));
+
+        var job = new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]);
+        using var grant = await dispatcher.Enqueue([job])[0].WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(grant.Start(() => supervisor.IsAdmissionLockHeld));
+        Assert.False(supervisor.IsAdmissionLockHeld);
     }
 
     [Fact]
@@ -166,12 +178,7 @@ public sealed class CoverageRunCancellationDrainTests
     {
         using var console = new FakeInMemoryConsole();
         await using var supervisor = CreateSupervisor(console, CancellationToken.None);
-        using var dispatcher = CoverageProcessTestSetup.CreateDispatcher(supervisor);
-        supervisor.CloseAdmission = () =>
-        {
-            Assert.True(Monitor.IsEntered(supervisor.DispatchSync));
-            dispatcher.Close();
-        };
+        var dispatcher = CoverageProcessTestSetup.CreateDispatcher(supervisor);
         var grants = dispatcher.Enqueue([
             new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]),
             new CoverageResourceJob(1, 0, 1, Shared: true, ["database"]),
@@ -186,7 +193,7 @@ public sealed class CoverageRunCancellationDrainTests
         Assert.ThrowsAny<OperationCanceledException>(() => grant.Start(() => Interlocked.Increment(ref starts)));
         Assert.Equal(0, Volatile.Read(ref starts));
         Assert.True(grants[1].IsCanceled);
-        supervisor.CloseAdmission = null;
+        Assert.ThrowsAny<OperationCanceledException>(() => CoverageProcessTestSetup.CreateDispatcher(supervisor));
     }
 
     [Fact]
@@ -200,30 +207,23 @@ public sealed class CoverageRunCancellationDrainTests
             CoverageTextWriters.Create(console.Output, console.Error),
             TimeProvider.System,
             CancellationToken.None);
-        var closed = 0;
-        var callbackObservedClosed = 0;
-        supervisor.CloseAdmission = () =>
-        {
-            if (Monitor.IsEntered(supervisor.DispatchSync))
-            {
-                Interlocked.Exchange(ref closed, 1);
-            }
-        };
-        var cancellationNotified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatcher = CoverageProcessTestSetup.CreateDispatcher(supervisor);
+        var grants = dispatcher.Enqueue([
+            new CoverageResourceJob(0, 0, 1, Shared: true, ["database"]),
+            new CoverageResourceJob(1, 0, 1, Shared: true, ["database"]),
+        ]);
+        using var grant = await grants[0].WaitAsync(TimeSpan.FromSeconds(5));
+        // Register last so cancellation alone cannot close the queue before this observation.
+        var admissionClosed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancellationCallback = supervisor.CancellationToken.Register(() =>
-        {
-            Interlocked.Exchange(ref callbackObservedClosed, Volatile.Read(ref closed));
-            cancellationNotified.TrySetResult();
-        });
+            admissionClosed.TrySetResult(grants[1].IsCanceled));
         using var operation = supervisor.Start("watchdog terminal publication");
 
-        await cancellationNotified.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(await admissionClosed.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.ThrowsAny<OperationCanceledException>(() => grant.Start(() => true));
         var failure = Assert.Throws<CoverageExecutionException>(supervisor.ThrowIfFailed);
 
         Assert.Contains("ASCOV121", failure.Message, StringComparison.Ordinal);
-        Assert.Equal(1, Volatile.Read(ref closed));
-        Assert.Equal(1, Volatile.Read(ref callbackObservedClosed));
-        supervisor.CloseAdmission = null;
     }
 
     [Fact]

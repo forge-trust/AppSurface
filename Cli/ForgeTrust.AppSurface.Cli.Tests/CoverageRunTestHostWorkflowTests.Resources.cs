@@ -187,6 +187,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
     [InlineData("--version-suffix:preview", null)]
     public async Task ResourceQueue_ProjectsBuildOnlyOptionsIntoEachTestCommand(string suffix, string? value)
     {
+        string[] suffixArguments = value is null ? [suffix] : [suffix, value];
         using var fixture = Fixture.Create();
         using var console = new FakeInMemoryConsole();
         var runner = fixture.ResourceRunner();
@@ -194,7 +195,8 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         {
             Build = true,
             NoBuild = false,
-            TestArguments = value is null ? [suffix, "--no-self-contained"] : [suffix, value, "--no-self-contained"],
+            TestArguments = [.. suffixArguments,
+                "--no-self-contained", "--no-incremental", "--no-dependencies", "--ucr"],
             ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 2 },
         }, console, CancellationToken.None);
 
@@ -202,6 +204,9 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         var build = Assert.Single(runner.Commands, args => args[0] == "build");
         Assert.Contains(suffix, build);
         Assert.Contains("--no-self-contained", build);
+        Assert.Contains("--no-incremental", build);
+        Assert.Contains("--no-dependencies", build);
+        Assert.Contains("--ucr", build);
         var tests = runner.Commands.Where(args => args[0] == "test").ToArray();
         Assert.Contains(tests, args => args.Contains("--list-tests"));
         Assert.Contains(tests, args => !args.Contains("--list-tests"));
@@ -212,6 +217,10 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             Assert.DoesNotContain(suffix, args);
             Assert.DoesNotContain("preview", args);
             Assert.DoesNotContain("--no-self-contained", args);
+            Assert.DoesNotContain("--no-incremental", args);
+            Assert.DoesNotContain("--no-dependencies", args);
+            Assert.DoesNotContain("--ucr", args);
+            Assert.Contains($"-property:RuntimeIdentifier={System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier}", args);
         });
     }
 
@@ -831,6 +840,47 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         var row = timings.RootElement.GetProperty("projects")[0];
         Assert.True(row.GetProperty("resourcesUnresolved").GetBoolean());
         Assert.Equal(exitCode, row.GetProperty("exitCode").GetInt32());
+    }
+
+    [Theory]
+    [InlineData("inline")]
+    [InlineData("settings")]
+    [InlineData("no-build")]
+    [InlineData("forwarded")]
+    [InlineData("dry-run")]
+    public async Task ResourceQueue_InlineBuildIgnoresStaleTraitsOnlyWhenItWillRebuild(string mode)
+    {
+        using var fixture = Fixture.Create();
+        using var console = new FakeInMemoryConsole();
+        var runner = fixture.ResourceRunner();
+        File.WriteAllBytes(runner.TargetPath!, CompileTests("[Xunit.Trait(\"TestResource\", \"bad id\")]"));
+        runner.OnStarted = (_, token) => File.WriteAllBytesAsync(runner.TargetPath!, StaticFacts.Value, token);
+        var request = fixture.Request() with
+        {
+            NoBuild = mode == "no-build",
+            DryRun = mode == "dry-run",
+            CoverageDriver = mode == "settings" ? CoverageRunDriver.Msbuild : CoverageRunDriver.Collector,
+            TestArguments = mode switch
+            {
+                "forwarded" => ["--no-build"],
+                "settings" => ["--", "--no-build"],
+                _ => [],
+            },
+        };
+
+        if (mode is "no-build" or "forwarded" or "dry-run")
+        {
+            var error = await Assert.ThrowsAsync<CoverageExecutionException>(() =>
+                fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None));
+            Assert.Contains("ASCOV148", error.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(runner.Commands, command => command[0] == "test");
+            return;
+        }
+
+        var result = await fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None);
+        Assert.True(result.Success);
+        Assert.Single(runner.Commands, command => command[0] == "test");
+        Assert.DoesNotContain("metadata is incomplete", console.ReadErrorString(), StringComparison.Ordinal);
     }
 
     [Theory]

@@ -67,7 +67,8 @@ internal sealed record CoverageRunDriverNormalization(
 /// </summary>
 /// <remarks>
 /// Response files before <c>--</c> are rejected because this token-only API cannot resolve their contents.
-/// Build-only switches become MSBuild properties for listing and execution. Other execution tokens retain
+/// Build identity switches become MSBuild properties when the test command lacks an equivalent switch.
+/// Actions that only control the separate build stay on that command. Other execution tokens retain
 /// their original spelling and order. Environment values are kept in memory and never included in diagnostics.
 /// </remarks>
 internal sealed record CoverageResourceBuildInputs
@@ -96,7 +97,7 @@ internal sealed record CoverageResourceBuildInputs
         NoRestore = noRestore;
     }
 
-    /// <summary>Caller tokens for <c>dotnet test</c> with build-only switches translated to properties.</summary>
+    /// <summary>Test tokens with build identity preserved and build-only actions omitted.</summary>
     internal IReadOnlyList<string> ExecutionArguments { get; }
 
     /// <summary>Build-affecting tokens accepted by <c>dotnet build</c>, in caller order.</summary>
@@ -151,7 +152,6 @@ internal sealed record CoverageResourceBuildInputs
         }
 
         var projection = new ArgumentProjection(configuration, workingDirectory);
-        var execution = new List<string>(testArguments.Count);
         for (var index = 0; index < testArguments.Count; index++)
         {
             var argument = testArguments[index];
@@ -162,7 +162,7 @@ internal sealed record CoverageResourceBuildInputs
 
             if (argument == "--")
             {
-                execution.AddRange(testArguments.Skip(index));
+                projection.KeepExecutionTokens(testArguments, index, testArguments.Count - 1);
                 break;
             }
 
@@ -171,26 +171,17 @@ internal sealed record CoverageResourceBuildInputs
                 throw new FormatException("Response files before '--' make the build identity ambiguous.");
             }
 
-            var start = index;
-            if (ProjectArgument(projection, testArguments, ref index) is { } replacement)
-            {
-                execution.Add(replacement);
-            }
-            else
-            {
-                // Preserve the original spelling, including a separate operand if one was consumed.
-                for (var i = start; i <= index; i++) execution.Add(testArguments[i]);
-            }
+            ProjectArgument(projection, testArguments, ref index);
         }
 
-        return projection.Complete(execution.ToArray());
+        return projection.Complete();
     }
 
     /// <summary>
-    /// Projects one SDK switch and advances the index to its last token. Only build-only switches
-    /// need a replacement for execution. All other tokens pass through to the test command unchanged.
+    /// Projects one SDK switch and advances the index to its last token. Build-only switches
+    /// return early after recording any equivalent test property. Other tokens pass through unchanged.
     /// </summary>
-    private static string? ProjectArgument(ArgumentProjection projection, IReadOnlyList<string> arguments, ref int index)
+    private static void ProjectArgument(ArgumentProjection projection, IReadOnlyList<string> arguments, ref int index)
     {
         var start = index;
         var argument = arguments[start];
@@ -245,12 +236,18 @@ internal sealed record CoverageResourceBuildInputs
         else if (IsFlag(argument, "--use-current-runtime", "--ucr"))
         {
             projection.SelectCurrentRuntime(argument);
+            return;
         }
         else if (ReadOption(arguments, ref index, argument, "-v", "-verbosity", "--verbosity") is { } verbosity)
         {
             projection.AddBuildOption(argument, verbosity);
         }
-        else if (IsFlag(argument, "--no-incremental", "--no-dependencies", "--disable-build-servers", "--interactive"))
+        else if (IsFlag(argument, "--no-incremental", "--no-dependencies"))
+        {
+            projection.AddBuildFlag(argument);
+            return;
+        }
+        else if (IsFlag(argument, "--disable-build-servers", "--interactive"))
         {
             projection.AddBuildFlag(argument);
         }
@@ -258,7 +255,8 @@ internal sealed record CoverageResourceBuildInputs
         {
             if (index == start) projection.AddBuildFlag(argument);
             else projection.AddBuildOption(argument, arguments[index]);
-            return projection.ProjectBuildProperty("SelfContained", enabled ? "true" : "false");
+            projection.ProjectBuildProperty("SelfContained", enabled ? "true" : "false");
+            return;
         }
         else if (ReadOption(arguments, ref index, argument, "--version-suffix") is { } suffix)
         {
@@ -266,10 +264,11 @@ internal sealed record CoverageResourceBuildInputs
             if (suffix.AsSpan().IndexOfAny(';', ',') >= 0)
                 throw new FormatException("A version suffix cannot contain MSBuild property separators.");
             projection.AddBuildOption(argument, suffix);
-            return projection.ProjectBuildProperty("VersionSuffix", suffix);
+            projection.ProjectBuildProperty("VersionSuffix", suffix);
+            return;
         }
 
-        return null;
+        projection.KeepExecutionTokens(arguments, start, index);
     }
 
     /// <summary>
@@ -281,6 +280,7 @@ internal sealed record CoverageResourceBuildInputs
     /// </remarks>
     private sealed class ArgumentProjection
     {
+        private readonly List<string> _execution = [];
         private readonly List<string> _build = [];
         private readonly List<string> _listing = [];
         private readonly List<string> _evaluation = [];
@@ -297,7 +297,7 @@ internal sealed record CoverageResourceBuildInputs
         private string? _operatingSystem;
         private bool _noBuild;
         private bool _noRestore;
-        private bool _useCurrentRuntime;
+        private int? _currentRuntimeIndex;
 
         public ArgumentProjection(string configuration, string? workingDirectory)
         {
@@ -378,30 +378,38 @@ internal sealed record CoverageResourceBuildInputs
 
         public void SkipRestore() => _noRestore = true;
 
+        /// <summary>Copies an inclusive range verbatim, including any separate operand or runsettings separator.</summary>
+        public void KeepExecutionTokens(IReadOnlyList<string> arguments, int first, int last)
+        {
+            for (var i = first; i <= last; i++) _execution.Add(arguments[i]);
+        }
+
+        /// <summary>Reserves the first switch position until all runtime selectors have been read.</summary>
         public void SelectCurrentRuntime(string argument)
         {
-            _useCurrentRuntime = true;
+            _currentRuntimeIndex ??= _execution.Count;
             AddBuildFlag(argument);
         }
 
         /// <summary>Forwards one build-only option as the same property to every other command.</summary>
-        public string ProjectBuildProperty(string name, string value)
+        public void ProjectBuildProperty(string name, string value)
         {
             RecordIdentity(_identities, name, value);
             var property = $"-property:{name}={value}";
             AddSharedProperty(property);
             _listing.Add(property);
-            return property;
+            _execution.Add(property);
         }
 
-        public CoverageResourceBuildInputs Complete(IReadOnlyList<string> executionArguments)
+        /// <summary>Resolves the selected runtime and snapshots all five argument lists after the last token.</summary>
+        public CoverageResourceBuildInputs Complete()
         {
             if (_outputSelectors.Count > 1)
             {
                 throw new FormatException("Multiple output selectors make the evaluated build output ambiguous.");
             }
 
-            var runtimeFromHost = ResolveRuntimeIdentifier(_operatingSystem, _architecture, _useCurrentRuntime);
+            var runtimeFromHost = ResolveRuntimeIdentifier(_operatingSystem, _architecture, _currentRuntimeIndex.HasValue);
             var runtime = _runtime;
             if (runtime is not null && runtimeFromHost is not null
                 && !string.Equals(runtime, runtimeFromHost, StringComparison.OrdinalIgnoreCase))
@@ -413,21 +421,26 @@ internal sealed record CoverageResourceBuildInputs
             if (runtimeFromHost is not null && runtime is null)
             {
                 RecordIdentity(_identities, "RuntimeIdentifier", runtimeFromHost);
-                AddSharedProperty($"-property:RuntimeIdentifier={runtimeFromHost}");
-                if (_useCurrentRuntime) _listing.Add($"-property:RuntimeIdentifier={runtimeFromHost}");
+                var property = $"-property:RuntimeIdentifier={runtimeFromHost}";
+                AddSharedProperty(property);
+                if (_currentRuntimeIndex is { } index)
+                {
+                    _listing.Add(property);
+                    _execution.Insert(index, property);
+                }
             }
 
             return new CoverageResourceBuildInputs(
-                executionArguments,
-                _build.ToArray(),
-                _listing.ToArray(),
-                _evaluation.ToArray(),
-                _restore.ToArray(),
-                new System.Collections.ObjectModel.ReadOnlyDictionary<string, string?>(_environment),
-                _framework,
-                runtime ?? runtimeFromHost,
-                _noBuild,
-                _noRestore || _noBuild);
+                executionArguments: _execution.ToArray(),
+                buildArguments: _build.ToArray(),
+                listingArguments: _listing.ToArray(),
+                evaluationArguments: _evaluation.ToArray(),
+                restoreArguments: _restore.ToArray(),
+                environmentOverrides: new System.Collections.ObjectModel.ReadOnlyDictionary<string, string?>(_environment),
+                targetFramework: _framework,
+                runtimeIdentifier: runtime ?? runtimeFromHost,
+                noBuild: _noBuild,
+                noRestore: _noRestore || _noBuild);
         }
 
         private void AddBuildAndListingOption(string name, string argument, string value)
@@ -616,6 +629,8 @@ internal sealed record CoverageResourceBuildInputs
 
         var os = operatingSystem ?? currentRuntime[..separator];
         var arch = architecture ?? currentRuntime[(separator + 1)..];
+        // The SDK accepts amd64 on build and test but uses x64 in the output RID.
+        if (arch == "amd64") arch = "x64";
         return useCurrentRuntime || operatingSystem is not null || architecture is not null
             ? $"{os}-{arch}"
             : null;
@@ -685,21 +700,15 @@ internal static class CoverageRunDriverPreflight
 
             if (result.ExitCode != 0
                 || result.StandardOutput is null
-                || !TryReadCapabilities(
-                    result.StandardOutput,
-                    requiredPackage,
-                    out var hasPackage,
-                    out var hasDuplicatePackage,
-                    out var usesMtp,
-                    out var targetFrameworks,
-                    out var requiresPerFrameworkEvaluation))
+                || ReadCapabilities(result.StandardOutput, requiredPackage) is not { } capabilities)
             {
                 failures.Add($"{project.RelativePath}: capability evaluation failed");
                 continue;
             }
             observeCapabilities?.Invoke(project, null, result.StandardOutput);
 
-            if (requiresPerFrameworkEvaluation)
+            var targetFrameworks = capabilities.Properties.TargetFrameworks;
+            if (capabilities.Properties.DeclaresTargetFrameworks)
             {
                 if (!TrySelectInnerBuilds(targetFrameworks, resourceInputs?.TargetFramework, out targetFrameworks))
                 {
@@ -726,7 +735,7 @@ internal static class CoverageRunDriverPreflight
                 result.StandardOutput, null, requiredCollectorVersion, project.FullPath))
                 failures.Add($"{project.RelativePath}: restored coverlet.collector must be exactly {requiredCollectorVersion}");
 
-            if (hasDuplicatePackage)
+            if (capabilities.HasDuplicatePackage)
             {
                 failures.Add($"{project.RelativePath}: duplicate direct {requiredPackage}; fix: remove the duplicate PackageReference");
                 continue;
@@ -735,7 +744,7 @@ internal static class CoverageRunDriverPreflight
             if (targetFrameworks.Count == 0)
             {
                 var failureCount = failures.Count;
-                AddCapabilityFailure(project.RelativePath, hasPackage, usesMtp, driver, requiredPackage, failures);
+                AddCapabilityFailure(project.RelativePath, capabilities, driver, requiredPackage, failures);
                 if (failures.Count == failureCount)
                 {
                     failures.Add($"{project.RelativePath}: capability evaluation returned no TargetFramework or TargetFrameworks");
@@ -744,9 +753,9 @@ internal static class CoverageRunDriverPreflight
                 continue;
             }
 
-            if (!requiresPerFrameworkEvaluation)
+            if (!capabilities.Properties.DeclaresTargetFrameworks)
             {
-                AddCapabilityFailure(project.RelativePath, hasPackage, usesMtp, driver, requiredPackage, failures);
+                AddCapabilityFailure(project.RelativePath, capabilities, driver, requiredPackage, failures);
                 continue;
             }
 
@@ -755,7 +764,7 @@ internal static class CoverageRunDriverPreflight
                 var innerResult = await evaluation.EvaluateCapabilitiesAsync(targetFramework, includePackageVersions);
                 if (innerResult.ExitCode != 0
                     || innerResult.StandardOutput is null
-                    || !TryReadCapabilities(innerResult.StandardOutput, requiredPackage, out var innerHasPackage, out var innerHasDuplicatePackage, out var innerUsesMtp, out _, out _))
+                    || ReadCapabilities(innerResult.StandardOutput, requiredPackage) is not { } innerCapabilities)
                 {
                     failures.Add($"{project.RelativePath} [{targetFramework}]: capability evaluation failed");
                     continue;
@@ -774,13 +783,13 @@ internal static class CoverageRunDriverPreflight
                     failures.Add($"{project.RelativePath} [{targetFramework}]: coverlet.collector must be exactly {requiredCollectorVersion}");
                 }
 
-                if (innerHasDuplicatePackage)
+                if (innerCapabilities.HasDuplicatePackage)
                 {
                     failures.Add($"{project.RelativePath} [{targetFramework}]: duplicate direct {requiredPackage}; fix: remove the duplicate PackageReference");
                     continue;
                 }
 
-                AddCapabilityFailure($"{project.RelativePath} [{targetFramework}]", innerHasPackage, innerUsesMtp, driver, requiredPackage, failures);
+                AddCapabilityFailure($"{project.RelativePath} [{targetFramework}]", innerCapabilities, driver, requiredPackage, failures);
             }
         }
 
@@ -1021,17 +1030,16 @@ internal static class CoverageRunDriverPreflight
 
     private static void AddCapabilityFailure(
         string projectLabel,
-        bool hasPackage,
-        bool usesMtp,
+        DriverCapabilities capabilities,
         CoverageRunDriver driver,
         string requiredPackage,
         List<string> failures)
     {
-        if (usesMtp)
+        if (capabilities.Properties.UsesTestingPlatform)
         {
             failures.Add($"{projectLabel}: TestingPlatformDotnetTestSupport=true requires coverlet.MTP, not the VSTest {DriverName(driver)} driver");
         }
-        else if (!hasPackage)
+        else if (!capabilities.HasPackage)
         {
             failures.Add($"{projectLabel}: missing direct {requiredPackage}; fix: dotnet add {Quote(projectLabel.Split(" [", 2, StringSplitOptions.None)[0])} package {requiredPackage}");
         }
@@ -1054,55 +1062,45 @@ internal static class CoverageRunDriverPreflight
             "Use VSTest for collector or msbuild mode; native Microsoft Testing Platform coverage requires coverlet.MTP and is outside #672.",
             "Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-driver-selection");
 
-    private static bool TryReadCapabilities(
-        string json,
-        string requiredPackage,
-        out bool hasPackage,
-        out bool hasDuplicatePackage,
-        out bool usesMtp,
-        out IReadOnlyList<string> targetFrameworks,
-        out bool requiresPerFrameworkEvaluation)
+    /// <summary>Runner and package facts from the same project or target-framework evaluation.</summary>
+    /// <param name="Properties">Evaluated runner and framework selection.</param>
+    /// <param name="DirectPackageCount">Number of direct references matching the requested driver package.</param>
+    private sealed record DriverCapabilities(VsTestEvaluatedProperties Properties, int DirectPackageCount)
     {
-        hasPackage = false;
-        hasDuplicatePackage = false;
-        usesMtp = false;
-        targetFrameworks = [];
-        requiresPerFrameworkEvaluation = false;
+        /// <summary>True for exactly one direct reference to the selected driver package.</summary>
+        public bool HasPackage => DirectPackageCount == 1;
+
+        /// <summary>True when duplicate references require a separate diagnostic before driver validation.</summary>
+        public bool HasDuplicatePackage => DirectPackageCount > 1;
+    }
+
+    /// <summary>Returns null for malformed MSBuild output so the caller can identify the failed evaluation.</summary>
+    private static DriverCapabilities? ReadCapabilities(string json, string requiredPackage)
+    {
         try
         {
             using var document = JsonDocument.Parse(json);
             if (document.RootElement.ValueKind != JsonValueKind.Object
                 || !document.RootElement.TryGetProperty("Properties", out var properties)
+                || properties.ValueKind != JsonValueKind.Object
                 || !document.RootElement.TryGetProperty("Items", out var items)
                 || items.ValueKind != JsonValueKind.Object
                 || !items.TryGetProperty("PackageReference", out var packageReferences)
                 || packageReferences.ValueKind != JsonValueKind.Array)
             {
-                return false;
+                return null;
             }
-
-            if (properties.ValueKind != JsonValueKind.Object)
-            {
-                return false;
-            }
-
-            var evaluated = VsTestRunnerProbe.ReadEvaluatedProperties(properties);
-            usesMtp = evaluated.UsesTestingPlatform;
-            targetFrameworks = evaluated.TargetFrameworks;
-            requiresPerFrameworkEvaluation = evaluated.DeclaresTargetFrameworks;
 
             var matches = packageReferences.EnumerateArray()
                 .Count(item => item.ValueKind == JsonValueKind.Object
                     && item.TryGetProperty("Identity", out var identity)
                     && identity.ValueKind == JsonValueKind.String
                     && string.Equals(identity.GetString(), requiredPackage, StringComparison.OrdinalIgnoreCase));
-            hasPackage = matches == 1;
-            hasDuplicatePackage = matches > 1;
-            return true;
+            return new DriverCapabilities(VsTestRunnerProbe.ReadEvaluatedProperties(properties), matches);
         }
         catch (JsonException)
         {
-            return false;
+            return null;
         }
     }
 

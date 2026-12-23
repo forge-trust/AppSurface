@@ -595,6 +595,27 @@ public sealed class CoverageResourceDiscoveryTests
         requirements.Verify(null, CancellationToken.None);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Verify_ReportsTheMalformedFileInOriginalAndIsolatedOutputs(bool isolated)
+    {
+        using var source = new FixtureDirectory();
+        using var copy = new FixtureDirectory();
+        const string name = "VerifyTarget.dll";
+        var target = source.Compile(name, "public sealed class TestType { }");
+        var requirements = Resolve(target);
+        var root = isolated ? copy.Root : source.Root;
+        File.WriteAllText(TestPathUtils.PathUnder(root, name), "truncated");
+
+        var error = Assert.Throws<InvalidDataException>(() =>
+            requirements.Verify(isolated ? root : null, CancellationToken.None));
+
+        Assert.IsType<BadImageFormatException>(error.InnerException);
+        Assert.Contains(name, error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(root, error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Resolve_ObservesCancellationAndRejectsMalformedMetadata()
     {
@@ -605,7 +626,9 @@ public sealed class CoverageResourceDiscoveryTests
         cancelled.Cancel();
 
         Assert.Throws<OperationCanceledException>(() => Resolve(malformed, token: cancelled.Token));
-        Assert.Throws<InvalidDataException>(() => Resolve(malformed));
+        var error = Assert.Throws<InvalidDataException>(() => Resolve(malformed));
+        Assert.IsType<BadImageFormatException>(error.InnerException);
+        Assert.Contains("Malformed.dll", error.Message, StringComparison.Ordinal);
     }
 
     private static CoverageResourceResolver.CoverageResourceRequirements Resolve(
