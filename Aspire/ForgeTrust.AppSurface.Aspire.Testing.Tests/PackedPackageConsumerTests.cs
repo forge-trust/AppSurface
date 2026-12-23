@@ -12,7 +12,7 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
     private const string AspireOverrideVersion = "13.6.5";
     private const string AspireBaselineVersion = "13.6.5";
     private const string HostingBaselineVersion = "10.0.16";
-    private const string MessagePackVersion = "2.5.307";
+    private const string MessagePackVersion = "2.5.315";
     private const string AppSurfaceTestingPackageId = "ForgeTrust.AppSurface.Aspire.Testing";
     private const string SkoolitSourceCommit = "a589f164ef3346d4ecf8bf39b8a73ec71ea1cb1e";
     private static readonly string[] PackedPackageIds =
@@ -707,8 +707,8 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
         Assert.Equal("13.6.5", dependencies["Aspire.Hosting.AppHost"]);
         Assert.Equal("13.6.5", dependencies["Aspire.Hosting.Testing"]);
         Assert.Equal(expectedPackageVersion, dependencies["ForgeTrust.AppSurface.Aspire"]);
-        // Both NuGet spellings require inclusive 2.5.307 and allow later consumer-selected versions.
-        Assert.Contains(dependencies["MessagePack"], new[] { "2.5.307", "[2.5.307, )" });
+        // Both NuGet spellings require the inclusive security floor and allow later consumer-selected versions.
+        Assert.Contains(dependencies["MessagePack"], new[] { MessagePackVersion, $"[{MessagePackVersion}, )" });
     }
 
     /// <summary>Runs a shell-free, bounded dotnet command shared by packed proofs and version regressions.</summary>

@@ -62,9 +62,25 @@ public sealed class RepositoryTestProducerTests : IDisposable
     [InlineData(RepositoryTestProducer.RemainingId)]
     public async Task FocusedChecks_RejectNonStandaloneSelectionsBeforeStartingTheHost(string selection)
     {
-        var settings = new RepositoryCheckSettings(_root, "dotnet", _root);
+        var output = TestPathUtils.PathUnder(_root, "invalid");
         await Assert.ThrowsAsync<ValidationUsageException>(() =>
-            ValidateTestsCommand.RunAsync(selection, settings, (_, _) => throw new InvalidOperationException(), CancellationToken.None));
+            RepositoryEvidenceWorkflow.RunStandaloneAsync(new(selection, output),
+                (_, _) => throw new InvalidOperationException(), CancellationToken.None));
+        Assert.False(Directory.Exists(output));
+    }
+
+    [Fact]
+    public async Task StandaloneFailure_RetainsTheManifestBeforeVerificationRejectsIt()
+    {
+        var output = TestPathUtils.PathUnder(_root, "failed");
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RepositoryEvidenceWorkflow.RunStandaloneAsync(new(RepositoryTestProducer.ConfigId, output),
+                (_, _) => Task.FromResult(new EvidenceCommandResult(1, "", "", 10)), CancellationToken.None));
+
+        var manifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(await File.ReadAllBytesAsync(
+            TestPathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName)));
+        Assert.Equal(EvidenceProducerOutcome.Failed, Assert.Single(manifest.ProducerResults).Outcome);
+        Assert.True(manifest.Metrics.CleanupCompleted);
     }
 
     [Fact]
@@ -185,11 +201,28 @@ public sealed class RepositoryTestProducerTests : IDisposable
             RepositoryEvidenceWorkflow.VerifyAsync(plan, manifest, artifacts, CancellationToken.None));
     }
 
-    [Fact]
-    public async Task Lifecycle_AcceptsOnlyTheKnownWindowsSkipsOnOtherPlatforms()
+    [Theory]
+    [InlineData("EvidenceProducerIdentityTests", "BuildAsync_ShouldReadRepositoryPathsContainingEmbeddedNewlines", true)]
+    [InlineData("CoverageFanInSolutionCoverageProducerTests", "CollectAsync_RejectsLinkedCanonicalRawReport", true)]
+    [InlineData("CoverageFanInSolutionCoverageProducerTests", "CollectAsync_RejectsCanonicalReportThroughLinkedProjectDirectory", true)]
+    [InlineData("EvidenceProducerIdentityTests", "GitFixtureCleanup_RetriesAWindowsSharingViolation", false)]
+    [InlineData("EvidenceReceiptSettlementProcessTests", "WaitForJsonAsync_WaitsForExclusiveWindowsHandleToRelease", false)]
+    public void PlatformSkips_RequireTheExactTestAndOppositePlatform(string type, string name, bool skipOnWindows)
     {
-        var (_, manifest, _) = await RunAsync(RepositoryTestProducer.AllId, "windows");
-        Assert.Equal(!OperatingSystem.IsWindows(), manifest.ExecutionVerdict == EvidenceExecutionVerdict.Passed);
+        var className = "ForgeTrust.AppSurface.Cli.Tests." + type;
+        Assert.True(RepositoryTestProducer.IsExpectedPlatformSkip(className, name, skipOnWindows));
+        Assert.False(RepositoryTestProducer.IsExpectedPlatformSkip(className, name, !skipOnWindows));
+        Assert.False(RepositoryTestProducer.IsExpectedPlatformSkip(className + "Other", name, skipOnWindows));
+        Assert.False(RepositoryTestProducer.IsExpectedPlatformSkip(className, name + "Other", skipOnWindows));
+    }
+
+    [Theory]
+    [InlineData("windows", false)]
+    [InlineData("unix", true)]
+    public async Task Lifecycle_AcceptsOnlyTheKnownSkipsForTheCurrentPlatform(string facts, bool skipOnWindows)
+    {
+        var (_, manifest, _) = await RunAsync(RepositoryTestProducer.AllId, facts);
+        Assert.Equal(OperatingSystem.IsWindows() == skipOnWindows, manifest.ExecutionVerdict == EvidenceExecutionVerdict.Passed);
     }
 
     [Theory]
@@ -203,6 +236,7 @@ public sealed class RepositoryTestProducerTests : IDisposable
     [InlineData("failure")]
     [InlineData("error")]
     [InlineData("skip")]
+    [InlineData("wrong-skip-project")]
     [InlineData("unexpected-skip")]
     [InlineData("wrong-skip-class")]
     [InlineData("bad-count")]
@@ -259,6 +293,22 @@ public sealed class RepositoryTestProducerTests : IDisposable
                             "GitFixtureCleanup_RetriesAWindowsSharingViolation"),
                         Skip("EvidenceReceiptSettlementProcessTests", fault == "unexpected-skip" ?
                             "UnexpectedSkip" : "WaitForJsonAsync_WaitsForExclusiveWindowsHandleToRelease"));
+                }
+                if (project == "Cli" && fault == "unix")
+                {
+                    suite.SetAttributeValue("tests", 4);
+                    suite.SetAttributeValue("skipped", 3);
+                    suite.Add(Skip("EvidenceProducerIdentityTests", "BuildAsync_ShouldReadRepositoryPathsContainingEmbeddedNewlines"),
+                        Skip("CoverageFanInSolutionCoverageProducerTests", "CollectAsync_RejectsLinkedCanonicalRawReport"),
+                        Skip("CoverageFanInSolutionCoverageProducerTests", "CollectAsync_RejectsCanonicalReportThroughLinkedProjectDirectory"));
+                }
+                if (project == "Aspire" && fault == "wrong-skip-project")
+                {
+                    suite.SetAttributeValue("tests", 2);
+                    suite.SetAttributeValue("skipped", 1);
+                    suite.Add(Skip("EvidenceProducerIdentityTests", OperatingSystem.IsWindows()
+                        ? "BuildAsync_ShouldReadRepositoryPathsContainingEmbeddedNewlines"
+                        : "GitFixtureCleanup_RetriesAWindowsSharingViolation"));
                 }
                 await File.WriteAllTextAsync(path, suite.ToString(), token);
 

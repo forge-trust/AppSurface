@@ -181,6 +181,8 @@ function readThemeEdit(publicConfig) {
     const declaration = getCaseInsensitive(publicConfig, 'ThemeEdit');
     if (declaration === undefined) return null;
 
+    const brand = getCaseInsensitive(declaration, 'Brand');
+    if (brand !== undefined && brand !== 'orchard') fail('InvalidInput');
     const initialMarker = requiredString(declaration, 'InitialMarker');
     const editedMarker = requiredString(declaration, 'EditedMarker');
     const marker = /^[a-z0-9-]{1,64}$/u;
@@ -188,6 +190,7 @@ function readThemeEdit(publicConfig) {
 
     const cssPath = validateThemeCssPath(requiredString(declaration, 'CssPath'));
     return {
+        brand,
         cssPath,
         servedSuffix: path.posix.join('/css', path.basename(cssPath)),
         initialComment: `/* ${initialMarker} */`,
@@ -582,6 +585,15 @@ function isApprovedThemeResponse(response, origin, marker) {
 }
 
 async function proveLiveTheme(page, theme, origin, signal) {
+    if (theme.brand === 'orchard') {
+        // Read rendered destinations without navigating to them or expanding the proxy allowlist.
+        const links = await page.locator('.orchard-footer a:visible').evaluateAll(nodes =>
+            nodes.map(node => [node.textContent.trim(), node.href]));
+        check('orchard-rendered-public-links', links.length === 3
+            && links[0][0] === 'Privacy' && links[0][1] === 'https://orchard.example/privacy/'
+            && links[1][0] === 'Terms' && links[1][1] === 'https://orchard.example/terms/'
+            && links[2][0] === 'Support' && links[2][1] === 'https://help.orchard.example/support/');
+    }
     const sourceTheme = fs.readFileSync(theme.cssPath, 'utf8');
     check('theme-source-starts-with-first-marker', sourceTheme.startsWith(theme.initialComment));
     const stylesheets = await page.locator('link[rel=stylesheet]').evaluateAll(nodes => nodes.map(node => node.href));

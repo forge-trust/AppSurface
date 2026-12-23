@@ -7,7 +7,7 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
-public sealed class CoverageRunTestHostWorkflowTests
+public sealed partial class CoverageRunTestHostWorkflowTests
 {
     [Fact]
     public async Task RunAsync_RunsEachHostOnItsOwnOutputCopyAndPublishesOneProjectReport()
@@ -385,10 +385,14 @@ public sealed class CoverageRunTestHostWorkflowTests
         Assert.DoesNotContain(runner.Commands, command => command[0] == "test");
     }
 
-    [Fact]
-    public async Task RunAsync_IgnoresAnInvalidTestHostsListUnderNoTestHosts()
+    [Theory]
+    [InlineData("a;default")]
+    [InlineData("a;_bad")]
+    [InlineData("a;trailing.")]
+    [InlineData("a;CON.txt")]
+    public async Task RunAsync_IgnoresAnInvalidTestHostsListUnderNoTestHosts(string hosts)
     {
-        using var fixture = Fixture.Create(hosts: "a;default");
+        using var fixture = Fixture.Create(hosts);
         var runner = fixture.Runner();
         using var console = new FakeInMemoryConsole();
 
@@ -397,6 +401,42 @@ public sealed class CoverageRunTestHostWorkflowTests
         Assert.True(result.Success);
         Assert.DoesNotContain(runner.Commands, command => command.Contains("--list-tests"));
         Assert.Single(runner.Commands, command => command[0] == "test");
+    }
+
+    [Theory]
+    [InlineData("_a")]
+    [InlineData("-a")]
+    [InlineData(".a")]
+    [InlineData("éa")]
+    [InlineData("a.")]
+    [InlineData("CON")]
+    [InlineData("con.txt")]
+    [InlineData("PRN")]
+    [InlineData("AUX.log")]
+    [InlineData("NUL")]
+    [InlineData("COM1")]
+    [InlineData("lpt9.log")]
+    public async Task RunAsync_RejectsUnsafeHostNamesBeforeCreatingArtifacts(string host)
+    {
+        using var fixture = Fixture.Create(host);
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+
+        var exception = await Assert.ThrowsAsync<CoverageExecutionException>(
+            () => fixture.Workflow(runner).RunAsync(fixture.Request(), console, CancellationToken.None));
+
+        Assert.Contains("ASCOV143", exception.Message, StringComparison.Ordinal);
+        Assert.Contains(host, exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(runner.Commands, command => command[0] == "test");
+        Assert.False(Directory.Exists(fixture.Output));
+    }
+
+    [Fact]
+    public void ParseNames_AcceptsAsciiHostNamesWithInternalPeriods()
+    {
+        Assert.Equal(
+            ["A", "9", "a.b_c-9", "COM10", "a..b"],
+            CoverageRunTestHosts.ParseNames("A;9;a.b_c-9;COM10;a..b"));
     }
 
     [Theory]
@@ -652,12 +692,39 @@ public sealed class CoverageRunTestHostWorkflowTests
 
         public string Output { get; }
 
+        public JsonDocument ReadTimings() =>
+            JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(Output, "timings.json")));
+
         public static Fixture Create(string hosts = "a;b")
         {
             return new Fixture(TestDirectory.Create(), hosts);
         }
 
         public HostProcessRunner Runner() => new(Hosts, TargetDirectory);
+
+        public HostProcessRunner ResourceRunner()
+        {
+            var runner = Runner();
+            runner.TargetPath = TestPathUtils.PathUnder(TargetDirectory, "Sample.Tests.dll");
+            runner.SelectTarget = project =>
+            {
+                if (project == Project) return runner.TargetPath;
+                var directory = TestPathUtils.PathUnder(Root, Path.GetFileNameWithoutExtension(project));
+                Directory.CreateDirectory(directory);
+                var assembly = TestPathUtils.PathUnder(directory, "Sample.Tests.dll");
+                if (!File.Exists(assembly))
+                {
+                    File.Copy(runner.TargetPath!, assembly);
+                    File.Copy(typeof(FactAttribute).Assembly.Location, TestPathUtils.PathUnder(directory, "xunit.core.dll"));
+                }
+                return assembly;
+            };
+            // A real static fact keeps this fixture's listing phase independent of host resources.
+            File.WriteAllBytes(runner.TargetPath, StaticFacts.Value);
+            File.Copy(typeof(FactAttribute).Assembly.Location, TestPathUtils.PathUnder(TargetDirectory, "xunit.core.dll"));
+            runner.ResourceItems = [new { Identity = "postgres" }, new { Identity = "browser", Host = "a" }];
+            return runner;
+        }
 
         /// <summary>Creates the workflow. Six logical processors resolve automatic host parallelism to 3, one per host.</summary>
         public CoverageRunWorkflow Workflow(HostProcessRunner runner, int processorCount = 6) =>
@@ -736,6 +803,20 @@ public sealed class CoverageRunTestHostWorkflowTests
         /// <summary>When set, each test process waits for one release of this semaphore instead of a short delay.</summary>
         public SemaphoreSlim? HeldTests { get; set; }
 
+        public bool OmitResourceItems { get; set; }
+        public string? PostBuildItems { get; set; }
+        public string? TargetPath { get; set; }
+
+        public object[] ResourceItems { get; set; } = [];
+
+        public Func<string, string?>? SelectTarget { get; set; }
+
+        public Func<string, object[]>? SelectItems { get; set; }
+
+        public string? SolutionProject { get; set; }
+        public Func<CoverageRunProcessRequest, CancellationToken, Task>? BeforeStart { get; set; }
+        public Func<CoverageRunProcessRequest, CancellationToken, Task>? OnStarted { get; set; }
+
         public int MostTestProcessesAtOnce { get; private set; }
 
         public int TestsStarted
@@ -785,28 +866,38 @@ public sealed class CoverageRunTestHostWorkflowTests
 
         public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
         {
-            request.Lease.Complete();
+            try
+            {
+                if (request.ResourceGrant is not null && BeforeStart is not null)
+                {
+                    await BeforeStart(request, cancellationToken);
+                }
+
+                if (request.ResourceGrant is { } grant)
+                {
+                    grant.Start(static () => true);
+                }
+                else
+                {
+                    request.Lease.Start(static () => true);
+                }
+            }
+            finally
+            {
+                // The fake has no child process to attach to the lease.
+                request.Lease.Complete();
+            }
+
             var arguments = request.Arguments;
             lock (_sync)
             {
                 _commands.Add(arguments.ToArray());
             }
 
+            if (arguments[0] == "sln") return new CoverageRunProcessResult(0, SolutionProject!);
             if (arguments[0] == "msbuild")
             {
-                var json = JsonSerializer.Serialize(new
-                {
-                    Properties = new
-                    {
-                        TestingPlatformDotnetTestSupport = "false",
-                        TargetFramework = "net10.0",
-                        TargetFrameworks = "",
-                        TestHosts = ProjectsWithoutHosts.Contains(arguments[1]) ? string.Empty : hosts,
-                        TargetDir = targetDirectory,
-                    },
-                    Items = new { PackageReference = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } } },
-                });
-                return new CoverageRunProcessResult(0, json, StandardOutput: json);
+                return BuildMsbuildResponse(arguments);
             }
 
             if (arguments[0] != "test")
@@ -815,6 +906,7 @@ public sealed class CoverageRunTestHostWorkflowTests
             }
 
             var filter = Filter(arguments) ?? string.Empty;
+            if (OnStarted is not null) await OnStarted(request, cancellationToken);
             if (arguments.Contains("--list-tests"))
             {
                 lock (_sync)
@@ -887,6 +979,36 @@ public sealed class CoverageRunTestHostWorkflowTests
             }
 
             return new CoverageRunProcessResult(TestExitCodes.GetValueOrDefault(filter), string.Empty);
+        }
+
+        private CoverageRunProcessResult BuildMsbuildResponse(IReadOnlyList<string> arguments)
+        {
+            if (PostBuildItems is not null && !arguments.Contains("-getItem:PackageReference"))
+            {
+                var properties = new { TargetFramework = "net10.0", TargetFrameworks = "", TargetPath };
+                var refreshed = JsonSerializer.Serialize(new { Properties = properties, Items = JsonSerializer.Deserialize<JsonElement>(PostBuildItems) });
+                return new CoverageRunProcessResult(0, refreshed, StandardOutput: refreshed);
+            }
+            var items = new Dictionary<string, object>
+            {
+                ["PackageReference"] = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } },
+            };
+            if (!OmitResourceItems) items["TestHostResource"] = SelectItems?.Invoke(arguments[1]) ?? ResourceItems;
+            var json = JsonSerializer.Serialize(new
+            {
+                Properties = new
+                {
+                    TestingPlatformDotnetTestSupport = "false",
+                    TargetFramework = "net10.0",
+                    TargetFrameworks = "",
+                    TestHosts = ProjectsWithoutHosts.Contains(arguments[1]) ? string.Empty : hosts,
+                    TargetDir = arguments.FirstOrDefault(a => a.StartsWith("-property:OutputPath=", StringComparison.Ordinal))
+                        ?["-property:OutputPath=".Length..] ?? targetDirectory,
+                    TargetPath = SelectTarget is null ? TargetPath : SelectTarget(arguments[1]),
+                },
+                Items = items,
+            });
+            return new CoverageRunProcessResult(0, json, StandardOutput: json);
         }
 
         /// <summary>

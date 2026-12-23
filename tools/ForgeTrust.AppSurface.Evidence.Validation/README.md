@@ -281,6 +281,8 @@ on each collection. Staged, unstaged and untracked changes are checked afresh ev
 The [Git collector](./RepositoryGitChanges.cs) hashes staged and unstaged patches separately. Each
 empty name-status list contributes the digest of zero bytes without launching another Git process.
 A nonempty list still requires the full binary patch, including index-only and mode changes.
+The collector checks each path prefix for links before descending. This preserves valid interior
+directory names made entirely of whitespace on filesystems that support them, such as `assets/ /file.txt`.
 
 The initial policy digest and the policy used for planning come from the same byte snapshot. The
 snapshot applies the 20 MiB input limit while reading. Local execution hashes the current policy as
@@ -357,6 +359,11 @@ to bind projects and filters to the plan. The same validator build must produce 
 | `remaining` | Windows and macOS run only the cases outside the selected native coverage filter. A project wholly covered by that filter starts no additional host. |
 | `solution` | Linux runs the entire inventory in [solution collection](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection). Acceptance keeps its package proofs. |
 
+The [repository workflow](./RepositoryEvidenceWorkflow.cs) uses the same coverage decision for
+both lanes. When a scoped Keycloak route needs the solution collector for ARM64 supplements,
+Linux can use `solution` even if the original package journey did not include that collector.
+Selecting a package journey alone does not grant solution ownership.
+
 Use `remaining` and `solution` only when the calling workflow requires the corresponding coverage jobs
 for the same source. A supplemental manifest alone cannot prove that a companion job passed. A machine
 or policy mismatch fails planning for selected journeys. Native acceptance has 25 minutes on Ubuntu
@@ -385,14 +392,21 @@ output remains on the runner.
 The standalone suite map in [RepositoryTestProducer](./RepositoryTestProducer.cs) defines which checks
 `validate-tests` accepts. Lifecycle IDs require a [native plan](#lifecycle-selection). Verification
 recognizes both sets only after projection. Neither set extends the checked-in policy catalog.
+The [command](./Commands/ValidateTestsCommand.cs) passes a `StandaloneTestRequest` with the suite and
+output path to [`RepositoryEvidenceWorkflow.RunStandaloneAsync`](./RepositoryEvidenceWorkflow.cs).
+The workflow resolves the named profile, owns the host and saves the manifest before verification.
+A retained manifest can therefore describe failure. Check the verification result before using it.
 
 For both commands, EvidenceHost restores locked inputs, builds each selected project once and starts
 at most two test hosts together. Its SDK child uses `dotnet test --no-build` to run the xUnit adapter.
 [ValidationProof](./ValidationProof.cs) reads one bounded JUnit report per declared project and
 compares each suite’s counters to its descendant cases. A nonzero exit, missing or empty JUnit
 report, inconsistent counts, failure or error prevents a pass.
-Keycloak has architecture-specific facts. Other suites allow only the two named Windows-only CLI skips
-on other systems. Output includes the JUnit files and an artifact receipt with project, filter, counts,
+Keycloak has architecture-specific facts. The [CLI lifecycle allowlist](./RepositoryTestProducer.cs)
+matches exact class and test names. Windows permits the Unix-only newline-path test and two
+linked-report tests. Linux and macOS permit two Windows-only sharing and handle tests.
+Any other lifecycle skip fails verification, as does a report with no passing cases.
+Output includes the JUnit files and an artifact receipt with project, filter, counts,
 elapsed test milliseconds and the report digest. Each invocation requires fresh output.
 
 ### Native scratch directories
@@ -876,7 +890,8 @@ On Ubuntu, a separate comparison measured Python's ZIP behavior against the .NET
 `ZipArchive` reader. Python accepts stored, deflate, BZIP2 and LZMA, while `ZipArchive` rejects BZIP2 and
 LZMA and accepts method 9, which Python rejects. The production file app's sole ZIP reader is the
 [SharpCompress implementation](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/CoverageHistoryData.cs),
-using the approved [exact SharpCompress 0.50.11 pin](https://github.com/forge-trust/AppSurface/blob/main/Directory.Packages.props).
+using the [exact SharpCompress 0.50.12 pin](https://github.com/forge-trust/AppSurface/blob/main/Directory.Packages.props)
+to address the [Zip64 reader advisory](https://github.com/adamhathcock/sharpcompress/security/advisories/GHSA-5rmx-wmjg-v3rg).
 Its resolved [file-app package graph](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/packages.lock.json)
 contains no `net10.0` transitive package entries. The SharpCompress reader explicitly limits ZIP methods
 to the Python-supported set before decoding, so method 9 remains invalid. Stored and deflate archives remain

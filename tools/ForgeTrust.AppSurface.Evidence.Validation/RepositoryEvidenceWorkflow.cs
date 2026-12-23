@@ -22,6 +22,11 @@ internal enum RepositoryEvidenceOperation
     Verify,
 }
 
+/// <summary>Requests one fixed build suite without a changed-path policy or a candidate package.</summary>
+/// <param name="Suite">A standalone suite registered by <see cref="RepositoryTestProducer"/>.</param>
+/// <param name="Output">A fresh proof directory. The workflow resolves it before creating any artifacts.</param>
+internal sealed record StandaloneTestRequest(string Suite, string Output);
+
 /// <summary>Typed inputs for a repository evidence operation.</summary>
 /// <param name="Operation">Operation to perform.</param>
 /// <param name="Policy">Evidence policy JSON path.</param>
@@ -151,6 +156,35 @@ internal static class RepositoryEvidenceWorkflow
         /// <summary>Gets the cleanup state that execution and publication share.</summary>
         internal LocalEvidenceOutput.ManagedRun ManagedRun { get; } = managedRun
             ?? throw new ArgumentNullException(nameof(managedRun));
+    }
+
+    /// <summary>Runs a standalone build suite under EvidenceHost and verifies its retained proof.</summary>
+    /// <param name="request">Fixed suite and fresh output for the current trusted checkout.</param>
+    /// <param name="command">Bounded SDK runner used by the test producer.</param>
+    /// <param name="token">Cancels execution. A returned manifest is saved even if verification fails.</param>
+    /// <returns>The absolute output directory containing the verified plan, manifest and receipt.</returns>
+    /// <exception cref="ValidationUsageException">The suite is unknown or requires a native package journey.</exception>
+    internal static async Task<string> RunStandaloneAsync(StandaloneTestRequest request,
+        Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> command, CancellationToken token)
+    {
+        var suite = request.Suite;
+        if (!RepositoryTestProducer.IsStandalone(suite))
+            throw new ValidationUsageException("--suite must be config-contract, keycloak-theme or durable-transport.");
+        var root = ValidationInputs.FreshOutput(request.Output);
+        var settings = new RepositoryCheckSettings(Directory.GetCurrentDirectory(), DotnetHost.Resolve(null), root);
+        var profile = RepositoryTestProducer.AddTo(new(suite, EvidenceProfileScope.Targeted, [], [], []), suite);
+        var policy = new EvidencePolicy("appsurface-build-tests", "1", suite, [profile], []);
+        var plan = new EvidencePlanner().ResolveProfile(policy, suite);
+        var artifacts = PathUtils.PathUnder(root, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName);
+        Directory.CreateDirectory(root);
+        await File.WriteAllBytesAsync(PathUtils.PathUnder(root, RepositoryEvidenceOutputLayout.PlanFileName),
+            EvidenceCanonicalJson.Serialize(plan), token);
+        await using var host = CreateHost(plan, artifacts, settings, candidate: null, command);
+        var manifest = await host.RunAsync(cancellationToken: token);
+        await File.WriteAllBytesAsync(PathUtils.PathUnder(root, RepositoryEvidenceOutputLayout.ManifestFileName),
+            EvidenceCanonicalJson.Serialize(manifest), CancellationToken.None);
+        await VerifyAsync(plan, manifest, artifacts, token);
+        return root;
     }
 
     /// <summary>Runs one explicit repository planning, execution, or gate operation; incomplete evidence returns nonzero.</summary>
@@ -288,21 +322,20 @@ internal static class RepositoryEvidenceWorkflow
         Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> command) =>
         EvidenceHostBootstrap.Create(plan, registration =>
         {
-            foreach (var declaration in plan.Profile.Producers)
+            IEvidenceProducer CreateProducer(EvidenceProducerDeclaration declaration) => declaration.Id switch
             {
-                IEvidenceProducer producer = declaration.Id switch
-                {
-                    _ when RepositoryTestProducer.IsProjectedTest(declaration.Id) =>
-                        new RepositoryTestProducer(declaration.Id, checks!, command, candidate),
-                    EvidenceProducerCatalog.PackedStorageId => new PackedStorageProducer(candidate!, command),
-                    EvidenceProducerCatalog.InstalledConsumerId => new InstalledConsumerProducer(candidate!, command),
-                    EvidenceProducerCatalog.SolutionCoverageId => new SolutionCoverageProducer(checks!, command),
-                    EvidenceProducerCatalog.PackageChecksId => new PackageChecksProducer(checks!, command),
-                    _ when ScopedCoverageProducer.IsScoped(declaration) => new ScopedCoverageProducer(declaration.Id, checks!, command),
-                    _ => throw new InvalidOperationException("Unsupported repository evidence producer."),
-                };
+                _ when RepositoryTestProducer.IsProjectedTest(declaration.Id) =>
+                    new RepositoryTestProducer(declaration.Id, checks!, command, candidate),
+                EvidenceProducerCatalog.PackedStorageId => new PackedStorageProducer(candidate!, command),
+                EvidenceProducerCatalog.InstalledConsumerId => new InstalledConsumerProducer(candidate!, command),
+                EvidenceProducerCatalog.SolutionCoverageId => new SolutionCoverageProducer(checks!, command),
+                EvidenceProducerCatalog.PackageChecksId => new PackageChecksProducer(checks!, command),
+                _ when ScopedCoverageProducer.IsScoped(declaration) => new ScopedCoverageProducer(declaration.Id, checks!, command),
+                _ => throw new InvalidOperationException("Unsupported repository evidence producer."),
+            };
+
+            foreach (var producer in plan.Profile.Producers.Select(CreateProducer))
                 registration.AddProducer(producer);
-            }
         }, new EvidenceHostOptions(ArtifactDirectory: artifactRoot));
 
     /// <summary>Persists a local candidate as ObservationOnly until cleanup, artifacts and pinned source are verified.</summary>
@@ -520,6 +553,9 @@ internal static class RepositoryEvidenceWorkflow
             _useV3FanIn = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request" && _requiresNativeCoverage;
         }
 
+        // Native lifecycle ownership follows the effective coverage lane, including Keycloak promotion.
+        private bool UsesSolutionCoverage => _hasSolutionCoverage || _requiresKeycloakNativeCoverage;
+
         internal bool IncludesKeycloakForContract(int version) => version == 3 && _requiresKeycloakNativeCoverage;
 
         internal int ResolveExecutionContract(RepositoryEvidenceRequest request, EvidencePlan plan, bool hasLocalSourceVerification)
@@ -555,9 +591,8 @@ internal static class RepositoryEvidenceWorkflow
         internal EvidencePlan ProjectScope(EvidencePolicy policy, string scope, bool fullCoverage, string? lifecycle = null)
         {
             var root = _root;
-            var hasSolutionCoverage = _hasSolutionCoverage;
-            var promoteKeycloakCoverage = !hasSolutionCoverage && _requiresKeycloakNativeCoverage;
-            var redundantScoped = (hasSolutionCoverage || promoteKeycloakCoverage)
+            var promoteKeycloakCoverage = !_hasSolutionCoverage && _requiresKeycloakNativeCoverage;
+            var redundantScoped = UsesSolutionCoverage
                 && root.Profile.Producers.Any(ScopedCoverageProducer.IsScoped);
             if (scope == "all" && !redundantScoped) return root;
             bool Includes(EvidenceProducerDeclaration producer) => scope switch
@@ -603,7 +638,7 @@ internal static class RepositoryEvidenceWorkflow
         private string? LifecycleProducerId(string lifecycle) => lifecycle switch
         {
             "all" => RepositoryTestProducer.AllId,
-            "solution" when _hasSolutionCoverage && OperatingSystem.IsLinux() => null,
+            "solution" when UsesSolutionCoverage && OperatingSystem.IsLinux() => null,
             "solution" => throw new ValidationUsageException("Solution lifecycle ownership requires Linux solution coverage."),
             "remaining" when _requiresNativeCoverage && !OperatingSystem.IsLinux() => RepositoryTestProducer.RemainingId,
             "remaining" => throw new ValidationUsageException("Remaining lifecycle tests require a Windows or macOS native coverage selection."),

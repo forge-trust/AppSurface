@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Auth.Keycloak;
+using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests.Tests;
 
@@ -22,9 +23,11 @@ internal sealed class TinyImageFixture : IDisposable
         KeycloakMaterialTrustPolicy policy,
         KeycloakCaptureInputs bindings,
         KeycloakImageIdentity image,
-        ImmutableDictionary<string, string> materialPaths)
+        ImmutableDictionary<string, string> materialPaths,
+        ImmutableArray<Layer> layers)
     {
         (this.root, Recipe, Policy, Bindings, Image, MaterialPaths) = (root, recipe, policy, bindings, image, materialPaths);
+        Layers = layers;
     }
 
     internal string Root => root;
@@ -35,27 +38,38 @@ internal sealed class TinyImageFixture : IDisposable
     internal KeycloakInspectionImage InspectionImage => new(Image.PlatformManifest, Image.ConfigDigest!, Image.Platform, Image.DiffIds);
     internal string ArchivePath => MaterialPaths[Image.ArchiveMaterialId!];
     internal ImmutableDictionary<string, string> MaterialPaths { get; }
+    internal IReadOnlyList<Layer> Layers { get; }
 
-    internal static TinyImageFixture Create(bool includeOutside = false)
+    /// <summary>Creates a tiny OCI image, placing any supplied prefix layers before the generated test layer.</summary>
+    /// <param name="includeOutside">Whether to include the generated outside-application baseline files.</param>
+    /// <param name="runtimeFiles">Optional generated root-owned files for runtime database and payload checks.</param>
+    /// <param name="architecture">The OCI platform architecture.</param>
+    /// <param name="prefix">Optional ordered layers placed before the generated test layer.</param>
+    /// <param name="runtimeDirectories">Write each runtime parent as a real root-owned directory in the base.</param>
+    internal static TinyImageFixture Create(bool includeOutside = false,
+        IReadOnlyDictionary<string, byte[]>? runtimeFiles = null, string architecture = "amd64",
+        IReadOnlyList<Layer>? prefix = null, bool runtimeDirectories = false)
     {
-        var root = Path.Combine(KeycloakSecurity.PrivateTemporaryRoot(), "keycloak-tiny-image-" + Guid.NewGuid().ToString("N"));
+        var root = TestPathUtils.PathUnder(KeycloakSecurity.PrivateTemporaryRoot(), "keycloak-tiny-image-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
         {
-            var layerTar = LayerTar(includeOutside);
+            var layerTar = LayerTar(includeOutside, runtimeFiles, runtimeDirectories);
             var layerDiffId = Sha256(layerTar);
             var layerGzip = Gzip(layerTar);
-            var layerDigest = Sha256(layerGzip);
+            var layers = (prefix ?? Array.Empty<Layer>()).Append(new Layer(layerGzip, layerDiffId)).ToImmutableArray();
+            var layerDigests = layers.Select(layer => Sha256(layer.Compressed)).ToImmutableArray();
+            var layerDiffIds = layers.Select(layer => layer.DiffId).ToImmutableArray();
             var config = JsonBytes(writer =>
             {
                 writer.WriteStartObject();
-                writer.WriteString("architecture", "amd64"); writer.WriteString("os", "linux");
+                writer.WriteString("architecture", architecture); writer.WriteString("os", "linux");
                 writer.WritePropertyName("config"); writer.WriteStartObject();
                 writer.WriteString("User", "1000:0");
                 writer.WritePropertyName("Entrypoint"); writer.WriteStartArray(); writer.WriteStringValue("/opt/keycloak/bin/kc.sh"); writer.WriteEndArray();
                 writer.WritePropertyName("Env"); writer.WriteStartArray(); writer.WriteStringValue("KC_RUN_IN_CONTAINER=true"); writer.WriteEndArray();
                 writer.WriteEndObject();
-                writer.WritePropertyName("rootfs"); writer.WriteStartObject(); writer.WriteString("type", "layers"); writer.WritePropertyName("diff_ids"); writer.WriteStartArray(); writer.WriteStringValue(layerDiffId); writer.WriteEndArray(); writer.WriteEndObject();
+                writer.WritePropertyName("rootfs"); writer.WriteStartObject(); writer.WriteString("type", "layers"); writer.WritePropertyName("diff_ids"); writer.WriteStartArray(); foreach (var diffId in layerDiffIds) writer.WriteStringValue(diffId); writer.WriteEndArray(); writer.WriteEndObject();
                 writer.WritePropertyName("history"); writer.WriteStartArray(); writer.WriteEndArray();
                 writer.WriteEndObject();
             });
@@ -64,7 +78,10 @@ internal sealed class TinyImageFixture : IDisposable
             {
                 writer.WriteStartObject(); writer.WriteNumber("schemaVersion", 2); writer.WriteString("mediaType", "application/vnd.oci.image.manifest.v1+json");
                 writer.WritePropertyName("config"); Descriptor(writer, "application/vnd.oci.image.config.v1+json", configDigest, config.Length);
-                writer.WritePropertyName("layers"); writer.WriteStartArray(); Descriptor(writer, "application/vnd.oci.image.layer.v1.tar+gzip", layerDigest, layerGzip.Length); writer.WriteEndArray();
+                writer.WritePropertyName("layers"); writer.WriteStartArray();
+                for (var layerIndex = 0; layerIndex < layers.Length; layerIndex++)
+                    Descriptor(writer, "application/vnd.oci.image.layer.v1.tar+gzip", layerDigests[layerIndex], layers[layerIndex].Compressed.Length);
+                writer.WriteEndArray();
                 writer.WriteEndObject();
             });
             var manifestDigest = Sha256(manifest);
@@ -73,29 +90,29 @@ internal sealed class TinyImageFixture : IDisposable
                 writer.WriteStartObject(); writer.WriteNumber("schemaVersion", 2); writer.WriteString("mediaType", "application/vnd.oci.image.index.v1+json");
                 writer.WritePropertyName("manifests"); writer.WriteStartArray();
                 writer.WriteStartObject(); writer.WriteString("mediaType", "application/vnd.oci.image.manifest.v1+json"); writer.WriteString("digest", manifestDigest); writer.WriteNumber("size", manifest.Length);
-                writer.WritePropertyName("platform"); writer.WriteStartObject(); writer.WriteString("architecture", "amd64"); writer.WriteString("os", "linux"); writer.WriteEndObject(); writer.WriteEndObject();
+                writer.WritePropertyName("platform"); writer.WriteStartObject(); writer.WriteString("architecture", architecture); writer.WriteString("os", "linux"); writer.WriteEndObject(); writer.WriteEndObject();
                 writer.WriteEndArray(); writer.WriteEndObject();
             });
             var indexDigest = Sha256(index);
             var layout = Encoding.UTF8.GetBytes("{\"imageLayoutVersion\":\"1.0.0\"}");
-            var archive = OuterArchive(layout, index, manifest, config, layerGzip, configDigest, manifestDigest, layerDigest);
+            var archive = OuterArchive(layout, index, manifest, config, layers, layerDigests, configDigest, manifestDigest);
 
-            var image = KeycloakImageIdentity.Create(indexDigest, manifestDigest, "linux/amd64") with
+            var image = KeycloakImageIdentity.Create(indexDigest, manifestDigest, "linux/" + architecture) with
             {
                 IndexMaterialId = "index",
                 ArchiveMaterialId = "archive-bytes",
                 ConfigDigest = configDigest,
-                DiffIds = [layerDiffId]
+                DiffIds = layerDiffIds
             };
             var frontend = new OciIdentity("frontend", indexDigest) with
             {
                 Id = "frontend",
-                Platform = "linux/amd64",
+                Platform = "linux/" + architecture,
                 ArchiveMaterialId = "frontend-bytes",
                 PlatformManifestDigest = manifestDigest,
                 ConfigDigest = configDigest,
                 IndexMaterialId = "frontend-index",
-                DiffIds = [layerDiffId]
+                DiffIds = layerDiffIds
             };
             var baseRecipe = TestRecipes.Recipe(KeycloakRecipeMode.ThemeOnly, []) with
             {
@@ -123,7 +140,7 @@ internal sealed class TinyImageFixture : IDisposable
             };
             var materialPaths = bytesById.ToImmutableDictionary(
                 item => item.Key,
-                item => Path.Combine(root, item.Key), StringComparer.Ordinal);
+                item => TestPathUtils.PathUnder(root, item.Key), StringComparer.Ordinal);
             foreach (var item in bytesById) File.WriteAllBytes(materialPaths[item.Key], item.Value);
             var policy = TestRecipes.Policy(false) with
             {
@@ -132,18 +149,55 @@ internal sealed class TinyImageFixture : IDisposable
             var bindings = KeycloakCaptureInputs.Create(
                 KeycloakSecurity.Hash(KeycloakCanonicalJson.Write(recipe)),
                 recipe.MaterialReferences.Select(material => new KeycloakLocalInputBinding(material.Id, materialPaths[material.Id], material.Sha256, material.MaxBytes)));
-            return new(root, recipe, policy, bindings, image, materialPaths);
+            return new(root, recipe, policy, bindings, image, materialPaths, layers);
         }
         catch { try { Directory.Delete(root, true); } catch { } throw; }
     }
 
     public void Dispose() { try { Directory.Delete(root, true); } catch (DirectoryNotFoundException) { } }
 
-    private static byte[] LayerTar(bool includeOutside)
+    /// <summary>A compressed Ustar layer and its uncompressed OCI diff ID.</summary>
+    internal sealed record Layer(byte[] Compressed, string DiffId)
+    {
+        /// <summary>Writes a Ustar layer while computing its uncompressed SHA-256 diff ID as bytes stream through gzip.</summary>
+        internal static Layer Create(Action<TarWriter> write)
+        {
+            ArgumentNullException.ThrowIfNull(write);
+            using var compressed = new MemoryStream();
+            using var sha256 = SHA256.Create();
+            string diffId;
+            using (var gzip = new GZipStream(compressed, CompressionLevel.SmallestSize, leaveOpen: true))
+            {
+                using var hashingStream = new CryptoStream(gzip, sha256, CryptoStreamMode.Write, leaveOpen: true);
+                using (var writer = new TarWriter(hashingStream, TarEntryFormat.Ustar, leaveOpen: true)) write(writer);
+                hashingStream.FlushFinalBlock();
+                diffId = "sha256:" + Convert.ToHexStringLower(sha256.Hash!);
+            }
+            return new(compressed.ToArray(), diffId);
+        }
+    }
+
+    private static byte[] LayerTar(bool includeOutside, IReadOnlyDictionary<string, byte[]>? runtimeFiles, bool runtimeDirectories)
     {
         using var output = new MemoryStream();
         using (var writer = new TarWriter(output, TarEntryFormat.Pax, leaveOpen: true))
         {
+            if (runtimeDirectories && runtimeFiles is not null)
+                foreach (var directory in runtimeFiles.Keys.SelectMany(OciReader.Ancestors).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+                    writer.WriteEntry(new PaxTarEntry(TarEntryType.Directory, directory)
+                    {
+                        Mode = (UnixFileMode)493,
+                        ModificationTime = DateTimeOffset.UnixEpoch
+                    });
+            foreach (var file in runtimeFiles ?? new Dictionary<string, byte[]>())
+                writer.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, file.Key)
+                {
+                    DataStream = new MemoryStream(file.Value),
+                    ModificationTime = DateTimeOffset.UnixEpoch,
+                    Mode = (UnixFileMode)420,
+                    Uid = 0,
+                    Gid = 0
+                });
             if (includeOutside)
             {
                 DirectoryEntry(writer, "etc");
@@ -158,13 +212,18 @@ internal sealed class TinyImageFixture : IDisposable
         return output.ToArray();
     }
 
-    private static byte[] OuterArchive(byte[] layout, byte[] index, byte[] manifest, byte[] config, byte[] layer, string configDigest, string manifestDigest, string layerDigest)
+    private static byte[] OuterArchive(byte[] layout, byte[] index, byte[] manifest, byte[] config,
+        IReadOnlyList<Layer> layers, IReadOnlyList<string> layerDigests, string configDigest, string manifestDigest)
     {
         using var output = new MemoryStream();
         using (var writer = new TarWriter(output, TarEntryFormat.Pax, leaveOpen: true))
         {
             FileEntry(writer, "oci-layout", layout); FileEntry(writer, "index.json", index);
-            FileEntry(writer, "blobs/sha256/" + manifestDigest[7..], manifest); FileEntry(writer, "blobs/sha256/" + configDigest[7..], config); FileEntry(writer, "blobs/sha256/" + layerDigest[7..], layer);
+            FileEntry(writer, "blobs/sha256/" + manifestDigest[7..], manifest); FileEntry(writer, "blobs/sha256/" + configDigest[7..], config);
+            var writtenLayerDigests = new HashSet<string>(StringComparer.Ordinal);
+            for (var layerIndex = 0; layerIndex < layers.Count; layerIndex++)
+                if (writtenLayerDigests.Add(layerDigests[layerIndex]))
+                    FileEntry(writer, "blobs/sha256/" + layerDigests[layerIndex][7..], layers[layerIndex].Compressed);
         }
         return output.ToArray();
     }
