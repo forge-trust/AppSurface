@@ -15,8 +15,8 @@
     <PackageVersion Include="Aspire.Hosting.AppHost" Version="13.6.5" />
     <PackageVersion Include="Aspire.Hosting.Testing" Version="13.6.5" />
     <PackageVersion Include="Aspire.Hosting.Keycloak" Version="13.6.5-preview.1.26559.7" />
-    <!-- Acornima 1.6.2 is an intentional SemVer-stable NuGet pin for AppSurface Docs JavaScript API harvesting. -->
-    <PackageVersion Include="Acornima" Version="1.6.2" />
+    <!-- Acornima is an intentional SemVer-stable NuGet pin for AppSurface Docs JavaScript API harvesting. -->
+    <PackageVersion Include="Acornima" Version="1.9.6" />
     <!-- Stable Docs parser and sanitizer graph: exact pins enforced by StableDocsDependencyContract (ASPKG139). -->
     <PackageVersion Include="AngleSharp" Version="[1.11.3]" />
     <PackageVersion Include="AngleSharp.Css" Version="[1.6.1]" />
@@ -36,7 +36,7 @@
     <PackageVersion Include="JunitXml.TestLogger" Version="8.0.0" />
     <PackageVersion Include="KubernetesClient" Version="19.0.2" />
     <PackageVersion Include="Lib.Net.Http.WebPush" Version="3.3.1" />
-    <PackageVersion Include="Markdig" Version="1.2.0" />
+    <PackageVersion Include="Markdig" Version="1.8.0" />
     <!-- Security floor for Aspire's transitive StreamJsonRpc dependency:
          https://github.com/Cysharp/MessagePack-CSharp/releases/tag/v2.5.315 -->
     <PackageVersion Include="MessagePack" Version="2.5.315" />
