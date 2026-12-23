@@ -45,7 +45,8 @@ public sealed class SolutionCoverageReleaseBuildTests
         var collection = Assert.Single(commands, command => command.Arguments.Contains("--solution", StringComparer.Ordinal));
         Assert.Equal(installed ? fixture.Cli : fixture.Dotnet, collection.FileName);
         string[] commonArgs = ["coverage", "run", "--solution", RepositorySolution.PathIn(fixture.Root),
-            "--output", TestPathUtils.PathUnder(settings.OutputDirectory, "coverage"), "--configuration", "Release", "--parallelism", "2"];
+            "--output", TestPathUtils.PathUnder(settings.OutputDirectory, "coverage"), "--configuration", "Release",
+            "--parallelism", "2", "--test-host-parallelism", "2"];
         Assert.Equal(commonArgs, collection.Arguments.SkipWhile(argument => argument != "coverage").Take(commonArgs.Length));
         Assert.Equal(expectNoBuild, collection.Arguments.Contains("--no-build", StringComparer.Ordinal));
         Assert.True(File.Exists(TestPathUtils.PathUnder(settings.OutputDirectory, "coverage", "collection-receipt.json")));

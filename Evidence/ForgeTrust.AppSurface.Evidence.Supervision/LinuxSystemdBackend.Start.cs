@@ -78,7 +78,7 @@ internal sealed partial class LinuxSystemdBackend
     /// This method neither closes the caller's handles nor marks workload completion.
     /// Wire contract: <see href="https://github.com/systemd/systemd/blob/v255/man/org.freedesktop.systemd1.xml">systemd v255</see>
     /// StartTransientUnit(ssa(sv)a(sa(sv))), mode fail, no auxiliary units. ExecStart is a(sasb); descriptors are h via
-    /// <see href="https://github.com/tmds/Tmds.DBus/blob/rel/0.95.1/src/Tmds.DBus.Protocol/MessageWriter.Handle.cs">WriteVariantHandle</see>.
+    /// <see href="https://github.com/tmds/Tmds.DBus/blob/rel/0.95.2/src/Tmds.DBus.Protocol/MessageWriter.Handle.cs">WriteVariantHandle</see>.
     /// </remarks>
     internal async Task<string> StartWorkerAsync(LinuxWorkerUnit worker, CancellationToken token)
     {

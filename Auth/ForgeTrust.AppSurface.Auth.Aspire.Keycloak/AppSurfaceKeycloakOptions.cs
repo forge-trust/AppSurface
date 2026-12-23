@@ -174,6 +174,9 @@ public sealed class AppSurfaceKeycloakOptions
             ? LoginTheme?.CreateRegistration(AppContext.BaseDirectory)
             : LoginTheme?.CreateSupervisedRegistration(AppContext.BaseDirectory, execution);
 
+        if (execution?.BrandedImage is not null && theme is null)
+            throw Invalid(nameof(LoginTheme), "the inspected branded server requires its reviewed login theme.");
+
         if (string.IsNullOrWhiteSpace(RealmImportDirectory))
         {
             throw Invalid(nameof(RealmImportDirectory), "realm import directory cannot be blank.");

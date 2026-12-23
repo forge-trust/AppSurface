@@ -441,7 +441,11 @@ internal sealed record SupervisedContainerInventory(SupervisedContainerState Sta
 /// <summary>Typed Docker details used for recorded-profile verification.</summary>
 internal sealed record SupervisedContainerProfileProof(SupervisedContainerExecutionSettings Execution,
     string[]? CapAdd, string?[] CapDrop, string?[] SecurityOptions, long ProcessLimit, long MemoryBytes,
-    int DeviceCount, SupervisedObservedMount[] Mounts, SupervisedObservedPortBinding[] PortBindings);
+    int DeviceCount, SupervisedObservedMount[] Mounts, SupervisedObservedPortBinding[] PortBindings)
+{
+    /// <summary>Observed launch digest for a branded server. Raw environment variables never leave the decoder.</summary>
+    internal string? BrandedLaunchDigest { get; init; }
+}
 
 /// <summary>Typed details for one Docker mount.</summary>
 internal sealed record SupervisedObservedMount(string? Type, string? Source, string? Name, string? Destination, bool? Writable);

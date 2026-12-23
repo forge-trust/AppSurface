@@ -202,6 +202,14 @@ try
         var identityMatchesSeed = IsValidatedSeedIdentity(ticket, context.User, seed);
         var applicationSubjectMatched = expectedAppSubject is not null && identityMatchesSeed
             && ProjectedApplicationSubject(context.User) == expectedAppSubject;
+#if MIXED_RESOURCE
+        // The browser checks /state after code exchange. Refuse authenticated state without a live mapping.
+        if (context.User.Identity?.IsAuthenticated == true)
+        {
+            applicationSubjectMatched = identityMatchesSeed && await MixedResourceSubjectProof.MatchesAsync(ticket, context.RequestAborted);
+            if (!applicationSubjectMatched) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+#endif
         return Results.Json(ReadState(context.User, applicationSubjectMatched));
     });
     app.MapGet("/favicon.ico", () => Results.NoContent());
@@ -216,10 +224,16 @@ try
         var ticket = await context.AuthenticateAsync(AppSurfaceOidcAuthOptions.DefaultCookieScheme);
         if (!IsValidatedSeedIdentity(ticket, context.User, seed))
             return Results.StatusCode(StatusCodes.Status403Forbidden);
+#if MIXED_RESOURCE
+        var applicationSubjectMatched = await MixedResourceSubjectProof.MatchesAsync(ticket, context.RequestAborted);
+        if (!applicationSubjectMatched)
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+#else
         var applicationSubjectMatched = expectedAppSubject is not null
             && ProjectedApplicationSubject(context.User) == expectedAppSubject;
         if (expectedAppSubject is not null && !applicationSubjectMatched)
             return Results.StatusCode(StatusCodes.Status403Forbidden);
+#endif
         var state = ReadState(context.User, applicationSubjectMatched);
         return Results.Content(RenderProof(state), "text/html; charset=utf-8");
     }).RequireAuthorization();

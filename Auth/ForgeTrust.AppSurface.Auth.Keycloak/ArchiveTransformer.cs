@@ -10,7 +10,7 @@ internal sealed record ArchiveTransformSpec(string SourcePath, string OutputPath
 internal sealed record ArchiveModuleSpec(string Group, string Artifact, string OriginalVersion, string ReplacementVersion, string ClassPrefix, string ServiceName, string ReplacementExpectedSha256, string? Classifier = null, string? ReplacementPath = null);
 internal sealed record ArchiveBounds(long MaxInputBytes = 256L * 1024 * 1024, long MaxEntryBytes = 64L * 1024 * 1024, long MaxExpandedBytes = 1024L * 1024 * 1024, long MaxOutputBytes = 1024L * 1024 * 1024, int MaxEntries = 65536, int MaxMetadataBytes = 16 * 1024 * 1024, int MaxNameBytes = 1024);
 internal sealed record ArchiveResult(string SourceSha256, string OutputSha256, int EntryCount, long ExpandedBytes, bool ManifestPreserved, bool UnrelatedPayloadsPreserved);
-internal static class ArchiveTransformer
+internal static partial class ArchiveTransformer
 {
     private const int EocdMin = 22;
     private const int EocdSearch = 65557;
@@ -49,7 +49,7 @@ internal static class ArchiveTransformer
             try
             {
                 var manifest = ValidateManifest(sourceZip, spec.AllowMultiRelease, spec.Bounds, cancellationToken);
-                var selected = new Dictionary<string, (ZipArchive Archive, ZipArchiveEntry Entry)>(StringComparer.Ordinal);
+                var selected = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
                 var unrelated = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
                 foreach (var entry in sourceZip.Entries)
                 {
@@ -71,7 +71,7 @@ internal static class ArchiveTransformer
                         Require(entry.FullName.EndsWith('/') || Belongs(entry.FullName, module, spec.AllowMultiRelease) || IsPreservedReplacementMetadata(entry.FullName, module), "Undeclared replacement payload");
                         if (!entry.FullName.EndsWith('/') && Belongs(entry.FullName, module, spec.AllowMultiRelease))
                         {
-                            Require(selected.TryAdd(entry.FullName, (replacementZips[i], entry)), "Replacement entry collision");
+                            Require(selected.TryAdd(entry.FullName, entry), "Replacement entry collision");
                         }
                     }
 
@@ -79,28 +79,9 @@ internal static class ArchiveTransformer
                 }
 
                 Require(selected.Count > 0, "No selected replacement payload");
-                var entries = unrelated.Select(p => (p.Key, Archive: sourceZip, Entry: p.Value)).Concat(selected.Select(p => (p.Key, p.Value.Archive, p.Value.Entry))).OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
+                var entries = unrelated.Values.Concat(selected.Values);
                 temporary = CreateTemporaryPath(output);
-                long expanded = 0;
-                using (var destination = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.SequentialScan))
-                {
-                    using var boundedDestination = new BoundedSeekableWriteStream(destination, spec.Bounds.MaxOutputBytes);
-                    using (var archive = new ZipArchive(boundedDestination, ZipArchiveMode.Create, leaveOpen: true, entryNameEncoding: Encoding.UTF8))
-                    {
-                        foreach (var item in entries)
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            var created = archive.CreateEntry(item.Key, CompressionLevel.SmallestSize);
-                            created.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
-                            created.ExternalAttributes = unchecked((int)0x81a40000);
-                            (expanded, _) = await CopyEntryAsync(item.Entry, created, spec.Bounds, expanded, cancellationToken).ConfigureAwait(false);
-                        }
-                    }
-
-                    Require(destination.Length <= spec.Bounds.MaxOutputBytes, "Output budget exceeded");
-                    destination.Flush(flushToDisk: true);
-                }
-
+                var expanded = await WriteArchiveAsync(temporary, entries, spec.Bounds, CompressionLevel.SmallestSize, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 var written = Preflight(temporary, spec.Bounds, cancellationToken);
                 using var check = ZipFile.OpenRead(temporary);
@@ -113,7 +94,7 @@ internal static class ArchiveTransformer
                 cancellationToken.ThrowIfCancellationRequested();
                 AtomicFilePublication.Publish(temporary, output);
                 temporary = null;
-                return new ArchiveResult(sourceSha, verifiedOutputHash, entries.Length, expanded, true, true);
+                return new ArchiveResult(sourceSha, verifiedOutputHash, unrelated.Count + selected.Count, expanded, true, true);
             }
             finally
             {
@@ -128,6 +109,32 @@ internal static class ArchiveTransformer
             foreach (var path in privateInputs)
                 TryDelete(path);
         }
+    }
+
+    // Both closed transforms share byte ordering, timestamps, modes, write limits and CRC checks.
+    private static async Task<long> WriteArchiveAsync(string temporary, IEnumerable<ZipArchiveEntry> entries,
+        ArchiveBounds bounds, CompressionLevel compression, CancellationToken cancellationToken)
+    {
+        long expanded = 0;
+        using (var destination = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.SequentialScan))
+        {
+            using var boundedDestination = new BoundedSeekableWriteStream(destination, bounds.MaxOutputBytes);
+            using (var archive = new ZipArchive(boundedDestination, ZipArchiveMode.Create, leaveOpen: true, entryNameEncoding: Encoding.UTF8))
+            {
+                foreach (var item in entries.OrderBy(entry => entry.FullName, StringComparer.Ordinal))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var created = archive.CreateEntry(item.FullName, compression);
+                    created.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                    created.ExternalAttributes = item.FullName.EndsWith('/') ? 0x41ed0010 : unchecked((int)0x81a40000);
+                    (expanded, _) = await CopyEntryAsync(item, created, bounds, expanded, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            Require(destination.Length <= bounds.MaxOutputBytes, "Output budget exceeded");
+            destination.Flush(flushToDisk: true);
+        }
+        return expanded;
     }
 
     // The reviewed Jackson jars contain their own build manifest and licensing notices.

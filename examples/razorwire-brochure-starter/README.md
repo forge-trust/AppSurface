@@ -10,11 +10,15 @@ Plain ASP.NET Core MVC is enough when conventional server-rendered pages are all
 
 ## Package-first setup
 
-The application project has exactly one product package reference:
+The application uses one product package, [ForgeTrust.RazorWire](../../Web/ForgeTrust.RazorWire/README.md).
+Version 0.1.0 brings in CliWrap 3.10.1, so this standalone project also pins [CliWrap](https://www.nuget.org/packages/CliWrap/3.12.0)
+for the [Windows batch argument fix](https://github.com/Tyrrrz/CliWrap/security/advisories/GHSA-jv6r-pvrw-6pw4).
+Remove the extra reference once the selected RazorWire package requires the patched version or later.
 
 ```xml
 <RazorWirePackageVersion Condition="'$(RazorWirePackageVersion)' == ''">0.1.0</RazorWirePackageVersion>
 <PackageReference Include="ForgeTrust.RazorWire" Version="$(RazorWirePackageVersion)" />
+<PackageReference Include="CliWrap" Version="3.12.0" />
 ```
 
 Restore from the package feed selected by the host:

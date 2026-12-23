@@ -11,6 +11,7 @@ using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
+[Collection(AspireTestCollectionOrderer.RepositoryPathPolicyCollectionName)]
 public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 {
     [Fact]
@@ -1464,7 +1465,19 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     [Trait("TestHost", "path-policy-b")]
     public async Task Operation_UsesCompilerOwnershipForBroadChangesAndNewlyLinkedSources()
     {
-        await using var repository = await PathPolicyRepository.CreateWithAllSourceKindsAsync(includeUnownedSources: true);
+        // Only the production owner sees the alias. The all-source-kinds test separately
+        // exercises nested, test and file-based owners, each of which needs its own SDK work.
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(new Dictionary<string, string>
+        {
+            ["src/ForgeTrust.Production.csproj"] = PathPolicyRepository.ClassLibraryProject(
+                linkedSources: ["../shared/LinkedPaths.cs"]),
+            ["src/ExistingPaths.cs"] = PathPolicyRepository.LegacyProductionSource,
+            ["src/GlobalUsings.cs"] = PathPolicyRepository.GlobalUsingsSource,
+            ["src/ShadowedPath.cs"] = PathPolicyRepository.ShadowedPathSource,
+            ["shared/LinkedPaths.cs"] = PathPolicyRepository.LegacyLinkedSource,
+            ["unowned/LoosePaths.cs"] = PathPolicyRepository.UnownedSource,
+            ["unowned/NewlyLinkedPaths.cs"] = PathPolicyRepository.NewlyLinkedSource,
+        });
 
         await repository.CreateBranchAsync("root-props-change", new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -1492,7 +1505,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         await repository.CreateBranchAsync("new-project-owner", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["src/ForgeTrust.Production.csproj"] = PathPolicyRepository.ProductionProjectWithNewLink,
+            ["src/ForgeTrust.Production.csproj"] = PathPolicyRepository.ClassLibraryProject(
+                linkedSources: ["../shared/LinkedPaths.cs", "../unowned/NewlyLinkedPaths.cs"]),
         });
         var newlyLinked = await repository.RunPullRequestAsync();
         AssertExitCode(newlyLinked, 1);
@@ -2674,20 +2688,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             }
             """;
 
-        internal static string ProductionProjectWithNewLink => """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFramework>net10.0</TargetFramework>
-                <ImplicitUsings>enable</ImplicitUsings>
-                <Nullable>enable</Nullable>
-                <IsTestProject>false</IsTestProject>
-              </PropertyGroup>
-              <ItemGroup>
-                <Compile Include="../unowned/NewlyLinkedPaths.cs" Link="NewlyLinkedPaths.cs" />
-              </ItemGroup>
-            </Project>
-            """;
-
         internal static string ShadowedPathSource => """
             namespace Fixture.Shadowed;
 
@@ -2732,10 +2732,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         }
 
         /// <summary>
-        /// Exercises production, test, linked, nested and file-based sources together. Only the broad
-        /// ownership case adds loose sources that the compiler does not initially own.
+        /// Exercises production, test, linked, nested and file-based sources in the same Git snapshot.
         /// </summary>
-        internal static Task<PathPolicyRepository> CreateWithAllSourceKindsAsync(bool includeUnownedSources = false)
+        internal static Task<PathPolicyRepository> CreateWithAllSourceKindsAsync()
         {
             var files = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -2758,12 +2757,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                     """,
                 ["scripts/FileBased.cs"] = FileBasedSource,
             };
-            if (includeUnownedSources)
-            {
-                files["unowned/LoosePaths.cs"] = UnownedSource;
-                files["unowned/NewlyLinkedPaths.cs"] = NewlyLinkedSource;
-            }
-
             return CreateFromFilesAsync(files);
         }
 
@@ -2786,13 +2779,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             foreach (var (relativePath, content) in files)
                 await fixture.WriteAsync(relativePath, content);
 
-            await fixture.GitAsync("init", "--quiet");
-            await fixture.GitAsync("branch", "-M", "main");
-            await fixture.GitAsync("config", "user.name", "AppSurface path policy tests");
-            await fixture.GitAsync("config", "user.email", "appsurface-path-policy@example.invalid");
-            await fixture.GitAsync("config", "commit.gpgsign", "false");
+            await fixture.GitAsync("init", "--quiet", "--initial-branch=main");
             await fixture.GitAsync("add", "--all");
-            await fixture.GitAsync("commit", "--quiet", "-m", "base path-policy repository");
+            await fixture.GitCommitAsync("base path-policy repository");
             var baseCommit = await fixture.GitAsync("rev-parse", "HEAD");
 
             return new PathPolicyRepository(scratch, root, baseCommit);
@@ -2804,14 +2793,14 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             foreach (var (relativePath, content) in files)
                 await WriteAsync(relativePath, content, encoding);
             await GitAsync("add", "--all");
-            await GitAsync("commit", "--quiet", "-m", branch);
+            await GitCommitAsync(branch);
         }
 
         internal async Task RenameFileBranchAsync(string branch, string oldPath, string newPath)
         {
             await GitAsync("checkout", "--quiet", "-B", branch, "main");
             await GitAsync("mv", oldPath, newPath);
-            await GitAsync("commit", "--quiet", "-m", branch);
+            await GitCommitAsync(branch);
         }
 
         /// <summary>Branches from the fixture baseline and commits only the deletion of a tracked file.</summary>
@@ -2819,7 +2808,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         {
             await GitAsync("checkout", "--quiet", "-B", branch, "main");
             await GitAsync("rm", path);
-            await GitAsync("commit", "--quiet", "-m", branch);
+            await GitCommitAsync(branch);
         }
 
         internal Task<PathPolicyProcessResult> RunLocalAsync(string target) =>
@@ -2902,6 +2891,12 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             AssertExitCode(result, 0);
             return result.StandardOutput.Trim();
         }
+
+        private Task<string> GitCommitAsync(string message) => GitAsync(
+            "-c", "user.name=AppSurface path policy tests",
+            "-c", "user.email=appsurface-path-policy@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit", "--quiet", "-m", message);
 
         /// <summary>Creates a net10.0 SDK project with optional test classification and project-relative source links.</summary>
         internal static string ClassLibraryProject(bool isTestProject = false, params string[] linkedSources)

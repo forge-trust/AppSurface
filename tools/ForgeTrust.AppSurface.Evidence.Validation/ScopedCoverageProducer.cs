@@ -14,7 +14,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <remarks>
 /// <para>
 /// This adapter dogfoods the public scoped claim instead of reimplementing it. For each selected scoped producer it
-/// writes a one-profile policy that holds the identical declaration, captures the changed lines as a patch, runs
+/// writes a one-profile policy that preserves the source scope and gates, captures the changed lines as a patch, runs
 /// <c>evidence run</c> with <c>--diff-file</c>, and admits the nested manifest only after
 /// <c>evidence verify --for-gate</c> succeeds. The nested receipt bytes must match the digest the nested manifest
 /// recorded before they are written to this producer's own <c>scoped-coverage-receipt</c> slot.
@@ -138,7 +138,7 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
             await File.WriteAllBytesAsync(patch, await ReadPatchAsync(root, cancellationToken).ConfigureAwait(false), cancellationToken)
                 .ConfigureAwait(false);
             var policy = PathUtils.PathUnder(work, "evidence.policy.json");
-            await File.WriteAllBytesAsync(policy, EvidenceCanonicalJson.Serialize(NestedPolicy(context.Producer)), cancellationToken)
+            await File.WriteAllBytesAsync(policy, EvidenceCanonicalJson.Serialize(NestedPolicy(context.Producer, root)), cancellationToken)
                 .ConfigureAwait(false);
 
             stage = "evidence-run";
@@ -170,14 +170,25 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
     }
 
     /// <summary>
-    /// Builds the one-profile policy that routes every changed path to the scoped declaration, identical except for the
-    /// shorter <see cref="NestedTimeoutSeconds"/>.
+    /// Routes every changed path to the selected scope with the shorter <see cref="NestedTimeoutSeconds"/>.
+    /// The nested CLI accepts a single concurrency limit for its explicit project list, so a route that
+    /// includes an exclusive project stays serial. Other routes can use both slots after the build.
     /// </summary>
     /// <param name="producer">The selected scoped declaration.</param>
+    /// <param name="root">Checkout containing the repository's exclusive project list.</param>
     /// <returns>A policy whose plan the shipped CLI resolves to exactly this producer and its obligation.</returns>
-    internal static EvidencePolicy NestedPolicy(EvidenceProducerDeclaration producer)
+    internal static EvidencePolicy NestedPolicy(EvidenceProducerDeclaration producer, string root)
     {
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [], [producer with { TimeoutSeconds = NestedTimeoutSeconds }],
+        var projects = producer.CoverageScope!.Projects;
+        var exclusive = File.ReadLines(PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var nested = producer with
+        {
+            TimeoutSeconds = NestedTimeoutSeconds,
+            CoverageExecution = new(Parallelism: projects.Any(project => exclusive.Contains(Path.GetFileName(project)))
+                ? 1 : RepositoryCheckSettings.CoverageParallelism),
+        };
+        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [], [nested],
             [new(producer.Id + "-0", "repository-change",
                 "Require the declared affected test projects to pass and changed lines in the declared sources to meet the patch gates.",
                 [producer.Id], EvidenceScopedCoverageContract.AssertionId)]);

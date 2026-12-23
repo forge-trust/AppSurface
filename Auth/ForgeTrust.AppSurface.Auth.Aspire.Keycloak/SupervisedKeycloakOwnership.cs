@@ -83,15 +83,18 @@ internal sealed class SupervisedKeycloakOwnership(
     /// <param name="arguments">The Keycloak command and arguments.</param>
     /// <param name="historicalServerUser">Selects the historical UID only when the volume and pinned image qualify.</param>
     /// <param name="privateValues">Resolved values that must stay out of Docker arguments.</param>
+    /// <param name="brandedImage">Optional inspected server binding. Its public links use the same secret guard as workloads.</param>
     /// <param name="ct">Cancellation for the recorded launch.</param>
     internal Task<StartedContainer> StartServerAsync(
         string anchorId, string image, IReadOnlyList<OwnedMount> mounts, IReadOnlyList<string> arguments,
-        bool historicalServerUser, IReadOnlyList<string> privateValues, CancellationToken ct) =>
+        bool historicalServerUser, IReadOnlyList<string> privateValues,
+        SupervisedKeycloakBrandedImage? brandedImage, CancellationToken ct) =>
         StartContainerAsync(new(ServerRole, image, mounts.ToArray())
         {
             AnchorId = anchorId,
-            HistoricalServerUser = historicalServerUser
-        }, arguments, ct, privateValues: privateValues);
+            HistoricalServerUser = historicalServerUser,
+            BrandedImage = brandedImage
+        }, arguments, ct, brandedImage?.Environment, privateValues);
 
     /// <summary>Starts the realm worker or a registered consumer in the anchor namespace.</summary>
     /// <remarks>Members use the pinned runtime image and the ordinary runtime user.</remarks>
@@ -123,6 +126,7 @@ internal sealed class SupervisedKeycloakOwnership(
         internal int[] Ports { get; init; } = [];
         internal string? AnchorId { get; init; }
         internal bool HistoricalServerUser { get; init; }
+        internal SupervisedKeycloakBrandedImage? BrandedImage { get; init; }
     }
 
     /// <summary>Creates and starts a container after persisting intent and verifying the created profile.</summary>
@@ -131,6 +135,7 @@ internal sealed class SupervisedKeycloakOwnership(
         IReadOnlyDictionary<string, string>? environment = null, IReadOnlyList<string>? privateValues = null)
     {
         var imageId = await docker.ImageIdAsync(launch.Image, ct);
+        launch.BrandedImage?.VerifyLocalId(imageId);
         var role = launch.Role;
         var kind = ClassifyRole(role);
         var isAnchor = kind == ContainerRole.Anchor;
@@ -145,13 +150,18 @@ internal sealed class SupervisedKeycloakOwnership(
         var intent = new OwnedContainer(role, name, null, launch.Image, imageId, launch.AnchorId,
             init, server, launch.Mounts, launch.Ports)
         {
-            HistoricalServerUser = launch.HistoricalServerUser
+            HistoricalServerUser = launch.HistoricalServerUser,
+            BrandedLaunchDigest = launch.BrandedImage?.ExpectedLaunchDigest
         };
         var profile = new SupervisedKeycloakContainerProfile(intent);
         if (!profile.HasValidRole) throw UnverifiedInventory();
         var owner = Active;
         var intentIndex = owner.Containers.Length;
-        ReplaceMarker(owner with { Containers = [.. owner.Containers, intent] });
+        ReplaceMarker(owner with
+        {
+            Schema = launch.BrandedImage is null ? owner.Schema : ActiveRecord.BrandedSchemaVersion,
+            Containers = [.. owner.Containers, intent]
+        });
         await ObserveWorkloadAsync(profile, role + "-intent", ct);
         if (privateValues is not null
             && SupervisedKeycloakCredentialGuard.ContainsResolvedSecret(privateValues, arguments, environment))
@@ -472,6 +482,10 @@ internal sealed class SupervisedKeycloakOwnership(
     internal sealed record OwnedContainer(string Role, string Name, string? Id, string Image, string ImageId, string? AnchorId, bool Init, bool Server, OwnedMount[] Mounts, int[] Ports)
     {
         public bool HistoricalServerUser { get; init; }
+
+        /// <summary>Exact wrapper and public-link digest for a local manifest launch. Omitted on existing schema-3 roles.</summary>
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? BrandedLaunchDigest { get; init; }
     }
     internal sealed record VolumeIdentity(string Name, string CreatedAt, string Mountpoint, KeycloakVolumeIncarnation Root);
     internal sealed record ActiveRecord(
@@ -482,15 +496,20 @@ internal sealed class SupervisedKeycloakOwnership(
         /// <summary>The durable marker schema written at reservation and accepted by recovery.</summary>
         internal const int SchemaVersion = 3;
 
+        /// <summary>Only branded intents require schema 4. Older recovery readers must refuse them.</summary>
+        internal const int BrandedSchemaVersion = 4;
+
         /// <summary>The persisted role for the Aspire host process that owns the lease.</summary>
         internal const string AppHostRole = "apphost";
 
         /// <summary>Checks the persisted prerequisites for attempting guarded recovery.</summary>
         /// <remarks>The caller binds the record to the recovery request and verifies the live owner inventory.</remarks>
         internal bool IsEligibleForRecovery() =>
-            Schema == SchemaVersion && !LaunchUncertain && Volume is not null && StagingComplete
+            !LaunchUncertain && Volume is not null && StagingComplete
             && OwnerProcess is { Role: AppHostRole, Pid: > 1, StartTimeUtcTicks: > 0 }
             && Containers is not null
+            && Schema == (Containers.Any(container => container?.BrandedLaunchDigest is not null)
+                ? BrandedSchemaVersion : SchemaVersion)
             && Containers.All(container => container is { Mounts: not null, Ports: not null }
                 && new SupervisedKeycloakContainerProfile(container).HasValidRole
                 && (container.Role != AnchorRole || OwnerFenceEstablished));

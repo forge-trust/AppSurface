@@ -11,6 +11,12 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed record RepositoryCheckSettings(string RepositoryRoot, string DotnetPath, string OutputDirectory,
     string? DiffBase = null, string? NativeCoverageDirectory = null, string? DiffFile = null, string? CoverageCliPath = null)
 {
+    /// <summary>Maximum concurrent test hosts per runner, including hosts of a sole or exclusive project.</summary>
+    internal const int CoverageParallelism = 2;
+
+    /// <summary>Repository-relative list of test projects that must have the runner to themselves.</summary>
+    internal const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
+
     /// <summary>Native fan-in contract to require for both captures and acceptance. Defaults to v2 for explicit compatibility callers.</summary>
     internal int NativeCoverageContractVersion { get; init; } = 2;
 

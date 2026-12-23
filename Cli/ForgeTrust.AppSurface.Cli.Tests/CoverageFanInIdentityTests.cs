@@ -31,26 +31,20 @@ public sealed class CoverageFanInIdentityTests
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(3)]
-    [InlineData(4)]
-    [InlineData(5)]
     public async Task IdentityDeadlineCancelsAtEveryConcreteSourceCommandBeforeCapturePublication(int stallAt)
     {
         using var temp = TestDirectory.Create();
         var source = CoverageFanInPolicyTests.Policy().Source;
         var expected = new[]
         {
-            CoverageRunOutputLease.NormalizePlatformPath(Path.GetFullPath(temp.Path)),
-            source.Commit,
-            source.Tree,
+            $"{source.Commit}\r\n{source.Tree}\r\n{CoverageRunOutputLease.NormalizePlatformPath(Path.GetFullPath(temp.Path))}",
             source.Sdk,
             string.Empty,
             "H 100644 0123456789abcdef0123456789abcdef01234567 0\tTests.csproj\0"
         };
         var expectedCommands = new (string FileName, string Arguments)[]
         {
-            ("git", "--no-replace-objects -c core.fsmonitor=false rev-parse --show-toplevel"),
-            ("git", "--no-replace-objects -c core.fsmonitor=false rev-parse HEAD"),
-            ("git", "--no-replace-objects -c core.fsmonitor=false rev-parse HEAD^{tree}"),
+            ("git", "--no-replace-objects -c core.fsmonitor=false rev-parse HEAD HEAD^{tree} --show-toplevel"),
             ("dotnet", "--version"),
             ("git", "--no-replace-objects -c core.fsmonitor=false status --porcelain --untracked-files=all --ignore-submodules=none"),
             ("git", "--no-replace-objects -c core.fsmonitor=false ls-files --stage -v -z")
@@ -78,6 +72,44 @@ public sealed class CoverageFanInIdentityTests
         Assert.Equal(stallAt + 1, calls);
         Assert.Equal(expectedCommands.Take(stallAt + 1), commands.Select(command =>
             (command.FileName, string.Join(" ", command.Arguments))));
+        Assert.False(result.Created);
+        Assert.False(result.Committed);
+        Assert.False(Directory.Exists(request.OutputDirectory));
+    }
+
+    [Theory]
+    [InlineData("commit")]
+    [InlineData("tree")]
+    [InlineData("root")]
+    [InlineData("missing-root")]
+    [InlineData("extra-field")]
+    public async Task CombinedSourceIdentityRejectsInvalidFieldsBeforeStartingTheSdk(string mutation)
+    {
+        using var temp = TestDirectory.Create();
+        var source = CoverageFanInPolicyTests.Policy().Source;
+        var output = mutation switch
+        {
+            "commit" => $"wrong\n{source.Tree}\n{temp.Path}",
+            "tree" => $"{source.Commit}\nwrong\n{temp.Path}",
+            "root" => $"{source.Commit}\n{source.Tree}\n{temp.CreateDirectory("different")}",
+            "missing-root" => $"{source.Commit}\n{source.Tree}\n",
+            _ => $"{source.Commit}\n{source.Tree}\n{temp.Path}\nextra"
+        };
+        var calls = 0;
+        var request = Request(temp.Path) with
+        {
+            IdentityRunner = new IdentityRunner((_, _) =>
+            {
+                calls++;
+                return Task.FromResult(new CoverageRunProcessResult(0, output));
+            })
+        };
+
+        var result = await CoverageFanInEngine.ExecuteAsync("capture", request,
+            CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null), CancellationToken.None);
+
+        Assert.Equal("Rejected", result.Outcome);
+        Assert.Equal(1, calls);
         Assert.False(result.Created);
         Assert.False(result.Committed);
         Assert.False(Directory.Exists(request.OutputDirectory));

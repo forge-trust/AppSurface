@@ -21,8 +21,10 @@
     <ProjectReference Include="../ForgeTrust.AppSurface.Auth.Keycloak/ForgeTrust.AppSurface.Auth.Keycloak.csproj" />
     <ProjectReference Include="../../tests/ForgeTrust.AppSurface.Testing/ForgeTrust.AppSurface.Testing.csproj" />
     <Compile Include="*.cs;Tests/*.cs" />
+    <Compile Include="../../tests/Shared/PathUnderContractTests.cs" Link="PathUnderContractTests.cs" />
   </ItemGroup>
   <ItemGroup>
+    <Using Include="ForgeTrust.AppSurface.Core.Embedded.PathUtils" Alias="PathUtils" />
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

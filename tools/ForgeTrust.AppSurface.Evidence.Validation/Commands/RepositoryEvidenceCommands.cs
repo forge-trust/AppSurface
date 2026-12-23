@@ -19,6 +19,10 @@ internal abstract class RepositoryEvidenceCommandBase(EvidenceValidationInvocati
     [CommandOption("scope", Validators = [typeof(NonblankOptionValidator)], Description = "Producers to select: all, native, coverage or packages.")]
     public string Scope { get; set; } = "all";
 
+    /// <summary>Gets or sets the native lifecycle selection, agreed across plan, run and verify.</summary>
+    [CommandOption("lifecycle", Validators = [typeof(NonblankOptionValidator)], Description = "Native lifecycle tests: all, remaining after native coverage, or solution when Linux runs the full suite. Omit for package journeys alone.")]
+    public string? Lifecycle { get; set; }
+
     /// <summary>Gets or sets whether to force the repository-wide coverage gate.</summary>
     [CommandOption("full-coverage", Converter = typeof(FullCoverageConverter), Description = "Run the repository-wide coverage gate instead of scoped routes. Requires --scope coverage; use the same value for plan, run and verify.")]
     public bool FullCoverage { get; set; }
@@ -42,7 +46,7 @@ internal sealed partial class PlanCommand(EvidenceValidationInvocation invocatio
 
     /// <inheritdoc />
     internal override RepositoryEvidenceRequest CreateRequest() =>
-        new(RepositoryEvidenceOperation.Plan, Policy, ChangedPaths) { Scope = Scope, FullCoverage = FullCoverage, Output = Output };
+        new(RepositoryEvidenceOperation.Plan, Policy, ChangedPaths) { Scope = Scope, Lifecycle = Lifecycle, FullCoverage = FullCoverage, Output = Output };
 }
 
 /// <summary>Executes the producers in an existing plan.</summary>
@@ -116,6 +120,7 @@ internal sealed partial class RunCommand(EvidenceValidationInvocation invocation
         new(RepositoryEvidenceOperation.Run, Policy, ChangedPaths)
         {
             Scope = Scope,
+            Lifecycle = Lifecycle,
             FullCoverage = FullCoverage,
             Plan = Plan,
             Output = Output,
@@ -157,6 +162,7 @@ internal sealed partial class VerifyCommand(EvidenceValidationInvocation invocat
         new(RepositoryEvidenceOperation.Verify, Policy, ChangedPaths)
         {
             Scope = Scope,
+            Lifecycle = Lifecycle,
             FullCoverage = FullCoverage,
             Plan = Plan,
             Manifest = Manifest,
