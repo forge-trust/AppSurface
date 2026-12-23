@@ -16,7 +16,7 @@ function Resolve-NativeCoverageRoute {
     $adapterArguments = @('--contract-version', $contractVersion)
     if ($contractVersion -eq '3') {
         if ($diffBase -cnotmatch '^[0-9a-f]{40}$') {
-            throw 'Native v3 coverage requires the full immutable pull-request base SHA-1 commit ID.'
+            throw 'Native v3 coverage requires the full immutable event base SHA-1 commit ID.'
         }
         if ([string]::IsNullOrWhiteSpace($env:COVERAGE_V3_DIFF_POLICY_ID)) {
             throw 'Coverage planning did not publish a v3 diff policy.'

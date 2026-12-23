@@ -175,6 +175,63 @@ public sealed class CoverageFanInApplicabilityTests
         await AssertV3ReadOnlyVerifyAsync(fixture, [fixture.NativeCapture], result);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task V3FixtureOnlyPushRetainsNativeWorkerHitsForAnOlderComparison(bool compareToOlderBase)
+    {
+        using var fixture = await Fixture.CreateAsync();
+        await fixture.CommitWorkerAsync();
+        var workerCommit = fixture.Policy.Source.Commit;
+        await fixture.CommitReplayFixtureAsync();
+        var comparison = compareToOlderBase ? fixture.BaseCommit : workerCommit;
+        await fixture.ComposeWorkerAsync(comparison, nativeBranchesCovered: 2);
+        var input = await fixture.ReadV3DiffAsync();
+        Assert.Equal(comparison, input.RequestedBase);
+        Assert.Equal(comparison, input.MergeBase);
+        Assert.Equal(fixture.Policy.Source.Commit, input.Head);
+
+        var result = await fixture.AcceptV3Async([fixture.NativeCapture], input);
+
+        AssertV3Accepted(result);
+        var metrics = Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability);
+        if (compareToOlderBase)
+        {
+            AssertV3Measured(metrics.Primary.Line, changedLines: 2, measurable: 1, covered: 0, percent: 0m);
+            AssertV3Measured(metrics.Primary.Branch, changedLines: 2, measurable: 2, covered: 1, percent: 50m);
+            AssertV3Measured(metrics.Composed.Line, changedLines: 2, measurable: 1, covered: 1, percent: 100m);
+            AssertV3Measured(metrics.Composed.Branch, changedLines: 2, measurable: 2, covered: 2, percent: 100m);
+        }
+        else
+        {
+            AssertV3NotApplicable(metrics.Primary.Line, changedLines: 1);
+            AssertV3NotApplicable(metrics.Primary.Branch, changedLines: 1);
+            AssertV3NotApplicable(metrics.Composed.Line, changedLines: 1);
+            AssertV3NotApplicable(metrics.Composed.Branch, changedLines: 1);
+        }
+        AssertValidNonzeroPrimaryAggregate(fixture);
+        await AssertV3ReadOnlyVerifyAsync(fixture, [fixture.NativeCapture], result);
+    }
+
+    [Fact]
+    public async Task V3WorkerPatchRejectsABranchMissedByBothPrimaryAndNativeTests()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        await fixture.CommitWorkerAsync();
+        await fixture.ComposeWorkerAsync(fixture.BaseCommit, nativeBranchesCovered: 1);
+        var input = await fixture.ReadV3DiffAsync();
+
+        var result = await fixture.AcceptV3Async([fixture.NativeCapture], input);
+
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        Assert.False(result.Accepted);
+        Assert.Equal("ASCOV307", Assert.Single(result.Diagnostics).Code);
+        AssertValidNonzeroPrimaryAggregate(fixture);
+        var metrics = Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability);
+        AssertV3Measured(metrics.Composed.Line, changedLines: 1, measurable: 1, covered: 0, percent: 0m);
+        AssertV3Measured(metrics.Composed.Branch, changedLines: 1, measurable: 2, covered: 1, percent: 50m);
+    }
+
     [Fact]
     public async Task V3BranchlessChangedLineIsMeasuredWhileBranchesAreNotApplicable()
     {
@@ -232,13 +289,8 @@ public sealed class CoverageFanInApplicabilityTests
         await fixture.SelectSourcePatchAsync();
         fixture.UseV3Contract();
         fixture.UsePatchLineMode(mode);
-        var report = XDocument.Parse(Report(aggregate: true, aggregateClasses: 20, changedSource: true));
-        var point = report.Descendants("class").Single(item => item.Attribute("name")!.Value == "Example")
-            .Descendants("line").Single();
-        point.SetAttributeValue("condition-coverage", "50% (1/2)");
-        report.Root!.SetAttributeValue("branches-covered", 41);
-        report.Root.SetAttributeValue("branch-rate", Rate(41, 42));
-        await fixture.CapturePrimaryAsync(report.ToString(SaveOptions.DisableFormatting));
+        await fixture.CapturePrimaryAsync(Report(aggregate: true, aggregateClasses: 20,
+            changedSource: true, changedSourceBranchesCovered: 1));
         await fixture.ComposeAsync([]);
         var input = await fixture.ReadV3DiffAsync();
 
@@ -723,7 +775,8 @@ public sealed class CoverageFanInApplicabilityTests
 
     private static string Report(bool aggregate = false, bool changedSource = false,
         bool branchlessChangedLine = false, bool changedSourceHit = true, int aggregateClasses = 1,
-        bool aggregateAddedLine = false, string changedSourceFile = "src/Example.cs")
+        bool aggregateAddedLine = false, string changedSourceFile = "src/Example.cs",
+        int? changedSourceBranchesCovered = null)
     {
         var classes = new XElement("classes");
         var lineValid = 0;
@@ -753,7 +806,8 @@ public sealed class CoverageFanInApplicabilityTests
                 AddClass(index == 0 ? "Aggregate" : $"Aggregate{index}", "src/Aggregate.cs", branch: true);
         if (aggregateAddedLine) AddClass("AggregateAdded", "src/Aggregate.cs", branch: false, lineNumber: 2);
         if (changedSource)
-            AddClass("Example", changedSourceFile, branch: !branchlessChangedLine, hit: changedSourceHit);
+            AddClass("Example", changedSourceFile, branch: !branchlessChangedLine,
+                hit: changedSourceHit, coveredBranches: changedSourceBranchesCovered);
 
         var document = new XDocument(new XElement("coverage",
             new XAttribute("lines-covered", lineCovered),
@@ -856,6 +910,37 @@ public sealed class CoverageFanInApplicabilityTests
             File.WriteAllText(Path.Join(Repository, "src/Example.cs"),
                 "public sealed class Example { public int Value => 1; }\n");
             await CommitPatchAsync();
+        }
+
+        private const string WorkerPath = "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/WorkerCommands.cs";
+
+        internal async Task CommitWorkerAsync()
+        {
+            var worker = TestPathUtils.PathUnder(Repository, WorkerPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(worker)!);
+            File.WriteAllText(worker, "class Example { public int Run(bool ready) => ready ? 0 : 1; }\n");
+            await CommitPatchAsync();
+        }
+
+        internal async Task CommitReplayFixtureAsync()
+        {
+            var replay = TestPathUtils.PathUnder(Repository, "tests", "keycloak-identity-feasibility", "replay.py");
+            Directory.CreateDirectory(Path.GetDirectoryName(replay)!);
+            File.WriteAllText(replay, "assert run_worker() == 0\n");
+            await CommitPatchAsync();
+        }
+
+        internal async Task ComposeWorkerAsync(string comparison, int nativeBranchesCovered)
+        {
+            // Synthetic collector facts exercise composition only. Each case captures its own exact HEAD.
+            UseV3Contract(comparison);
+            var supplement = new CoverageSupplement("native-synthetic", CurrentPlatform, "Category=applicability");
+            SetSupplements([supplement]);
+            await CapturePrimaryAsync(Report(aggregate: true, aggregateClasses: 20, changedSource: true,
+                changedSourceFile: WorkerPath, changedSourceBranchesCovered: 1));
+            await CaptureSupplementAsync(supplement, Report(changedSource: true,
+                changedSourceFile: WorkerPath, changedSourceBranchesCovered: nativeBranchesCovered));
+            await ComposeAsync([NativeCapture]);
         }
 
         internal async Task SelectExcludedPatchAsync(bool addReportedPoint)
