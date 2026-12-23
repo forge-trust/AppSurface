@@ -155,6 +155,36 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     }
 
     [Fact]
+    public async Task NativeLifecycle_UsesPromotedKeycloakCoverageForAPackageOnlyJourney()
+    {
+        // The checked-in storage profile already owns solution coverage. Remove that explicit
+        // producer so only the scoped Keycloak change can trigger solution ownership.
+        var policy = ReadPolicy();
+        var edited = policy with
+        {
+            Profiles = policy.Profiles.Select(profile => profile.Id != "storage" ? profile : profile with
+            {
+                Producers = profile.Producers.Where(p => p.Id == "packed-storage").ToArray(),
+                Obligations = profile.Obligations.Where(o => o.RequiredProducerIds.Contains("packed-storage")).ToArray(),
+            }).ToArray(),
+        };
+        var policyPath = TestPathUtils.PathUnder(_temporaryRoot, "package-only.json");
+        await File.WriteAllBytesAsync(policyPath, EvidenceCanonicalJson.Serialize(edited));
+        const string storage = "tools/ForgeTrust.AppSurface.Evidence.Validation/PackedStorageProducer.cs";
+        string[] paths = [storage, "Auth/ForgeTrust.AppSurface.Auth.Keycloak/KeycloakVolumeIncarnation.cs"];
+        var (coverage, selection) = await PlanAsync(paths, "coverage", policyPath: policyPath);
+        Assert.Equal("solution-coverage", Assert.Single(coverage.Profile.Producers).Id);
+        Assert.True(selection.GetProperty("requiresKeycloakNativeCoverage").GetBoolean());
+
+        var mode = OperatingSystem.IsLinux() ? "solution" : "remaining";
+        var (native, _) = await PlanAsync(paths, "native", policyPath: policyPath, lifecycle: mode);
+        string[] expected = OperatingSystem.IsLinux() ? ["packed-storage"] : ["packed-storage", RepositoryTestProducer.RemainingId];
+        Assert.Equal(expected, native.Profile.Producers.Select(producer => producer.Id));
+        await Assert.ThrowsAsync<ValidationUsageException>(() =>
+            PlanAsync([storage], "native", policyPath: policyPath, lifecycle: mode));
+    }
+
+    [Fact]
     public async Task Plan_RejectsAScopedDeclarationThatWeakensTheFixedGate()
     {
         var policy = ReadPolicy();
@@ -190,7 +220,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         EvidenceCanonicalJson.Deserialize<EvidencePolicy>(File.ReadAllBytes(TestPathUtils.PathUnder(_repository, PolicyPath)));
 
     private async Task<(EvidencePlan Plan, JsonElement Selection)> PlanAsync(string[] paths, string? scope, bool fullCoverage = false,
-        string? policyPath = null)
+        string? policyPath = null, string? lifecycle = null)
     {
         var name = Guid.NewGuid().ToString("N");
         var pathsFile = TestPathUtils.PathUnder(_temporaryRoot, name + "-paths.json");
@@ -200,6 +230,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
             policyPath ?? TestPathUtils.PathUnder(_repository, PolicyPath), pathsFile)
         {
             Scope = scope ?? "all",
+            Lifecycle = lifecycle,
             FullCoverage = fullCoverage,
             Output = output,
         };

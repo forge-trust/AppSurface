@@ -1,9 +1,6 @@
 using CliFx.Binding;
 using CliFx.Infrastructure;
-using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
-using ForgeTrust.AppSurface.Evidence.Contracts;
-using ForgeTrust.AppSurface.Evidence.Planner;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation.Commands;
 
@@ -27,31 +24,8 @@ internal sealed partial class ValidateTestsCommand(EvidenceValidationInvocation 
     /// <inheritdoc />
     protected override async Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
     {
-        var settings = new RepositoryCheckSettings(Directory.GetCurrentDirectory(), DotnetHost.Resolve(null),
-            ValidationInputs.FreshOutput(Output));
-        await RunAsync(Suite, settings, RunCommand, cancellationToken);
-        console.Output.WriteLine($"Verified {Suite} evidence at {settings.OutputDirectory}.");
+        var output = await RepositoryEvidenceWorkflow.RunStandaloneAsync(new(Suite, Output), RunCommand, cancellationToken);
+        console.Output.WriteLine($"Verified {Suite} evidence at {output}.");
         return 0;
-    }
-
-    /// <summary>Resolves a named profile without fabricating a diff. Requires a fresh output and a trusted checkout.</summary>
-    internal static async Task RunAsync(string suite, RepositoryCheckSettings settings,
-        Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> command, CancellationToken token)
-    {
-        if (!RepositoryTestProducer.IsStandalone(suite))
-            throw new ValidationUsageException("--suite must be config-contract, keycloak-theme or durable-transport.");
-        var profile = RepositoryTestProducer.AddTo(new(suite, EvidenceProfileScope.Targeted, [], [], []), suite);
-        var policy = new EvidencePolicy("appsurface-build-tests", "1", suite, [profile], []);
-        var plan = new EvidencePlanner().ResolveProfile(policy, suite);
-        var root = settings.OutputDirectory;
-        var artifacts = PathUtils.PathUnder(root, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName);
-        Directory.CreateDirectory(root);
-        await File.WriteAllBytesAsync(PathUtils.PathUnder(root, RepositoryEvidenceOutputLayout.PlanFileName),
-            EvidenceCanonicalJson.Serialize(plan), token);
-        await using var host = RepositoryEvidenceWorkflow.CreateHost(plan, artifacts, settings, candidate: null, command);
-        var manifest = await host.RunAsync(cancellationToken: token);
-        await File.WriteAllBytesAsync(PathUtils.PathUnder(root, RepositoryEvidenceOutputLayout.ManifestFileName),
-            EvidenceCanonicalJson.Serialize(manifest), CancellationToken.None);
-        await RepositoryEvidenceWorkflow.VerifyAsync(plan, manifest, artifacts, token);
     }
 }

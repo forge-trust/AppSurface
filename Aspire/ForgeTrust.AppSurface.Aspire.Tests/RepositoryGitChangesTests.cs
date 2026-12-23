@@ -81,6 +81,23 @@ public sealed class RepositoryGitChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task CollectLocalAsync_HashesContentBelowWhitespaceOnlyDirectories()
+    {
+        Initialize();
+        Write("tracked.txt", "baseline");
+        var head = CommitAll("base");
+        // Win32 trims trailing ASCII spaces, so use an em space on that platform.
+        var path = OperatingSystem.IsWindows() ? "assets/\u2003/file.txt" : "assets/ /  /file.txt";
+        Write(path, "before");
+
+        var before = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.Equal(path, Assert.Single(before.Paths).Path);
+        Write(path, "after");
+        var after = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.NotEqual(before.SourceDigest, after.SourceDigest);
+    }
+
+    [Fact]
     public async Task LocalSourceRechecks_BindOneUntrackedInventoryAndResolveMovingComparisonRefs()
     {
         Initialize();

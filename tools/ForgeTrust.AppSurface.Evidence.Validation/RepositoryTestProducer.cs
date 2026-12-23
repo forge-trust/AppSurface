@@ -140,13 +140,33 @@ internal sealed class RepositoryTestProducer(string id, RepositoryCheckSettings 
         ValidationProof.Require(cases.Count > skipped.Length && cases.All(test =>
             test.Element("failure") is null && test.Element("error") is null), "nonempty passing lifecycle report");
         // The Keycloak project contains conditional facts for both macOS and Linux ARM64.
-        ValidationProof.Require(Id == KeycloakId || skipped.All(test => !OperatingSystem.IsWindows() &&
-            ((string?)test.Attribute("classname"), (string?)test.Attribute("name")) is
-                ("ForgeTrust.AppSurface.Cli.Tests.EvidenceProducerIdentityTests", "GitFixtureCleanup_RetriesAWindowsSharingViolation") or
-                ("ForgeTrust.AppSurface.Cli.Tests.EvidenceReceiptSettlementProcessTests", "WaitForJsonAsync_WaitsForExclusiveWindowsHandleToRelease")),
-            "unexpected skipped test");
+        if (Id != KeycloakId && skipped.Length > 0)
+        {
+            ValidationProof.Require(Path.GetFileName(suite.Project) == "ForgeTrust.AppSurface.Cli.Tests.csproj"
+                && skipped.All(test => IsExpectedPlatformSkip((string?)test.Attribute("classname"),
+                    (string?)test.Attribute("name"), OperatingSystem.IsWindows())), "unexpected skipped test");
+        }
         return new(suite, cases.Count - skipped.Length, skipped.Length, elapsed, await ValidationProof.HashAsync(report, cancellationToken));
     }
+
+    /// <summary>Recognizes only named CLI facts that cannot run on the current lifecycle platform.</summary>
+    /// <param name="className">Fully qualified JUnit class name.</param>
+    /// <param name="name">Exact JUnit case name. Missing or unfamiliar names must fail verification.</param>
+    /// <param name="isWindows">True for the Windows lane, false for Linux or macOS.</param>
+    internal static bool IsExpectedPlatformSkip(string? className, string? name, bool isWindows) =>
+        (className, name) switch
+        {
+            ("ForgeTrust.AppSurface.Cli.Tests.EvidenceProducerIdentityTests",
+                "GitFixtureCleanup_RetriesAWindowsSharingViolation") or
+            ("ForgeTrust.AppSurface.Cli.Tests.EvidenceReceiptSettlementProcessTests",
+                "WaitForJsonAsync_WaitsForExclusiveWindowsHandleToRelease") => !isWindows,
+            ("ForgeTrust.AppSurface.Cli.Tests.EvidenceProducerIdentityTests",
+                "BuildAsync_ShouldReadRepositoryPathsContainingEmbeddedNewlines") or
+            ("ForgeTrust.AppSurface.Cli.Tests.CoverageFanInSolutionCoverageProducerTests",
+                "CollectAsync_RejectsCanonicalReportThroughLinkedProjectDirectory" or
+                "CollectAsync_RejectsLinkedCanonicalRawReport") => isWindows,
+            _ => false,
+        };
 
     private async Task<long> RunAsync(string[] arguments, CancellationToken cancellationToken)
     {

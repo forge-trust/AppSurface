@@ -588,13 +588,13 @@ internal sealed class RepositoryGitChanges
             AppendPathIdentity(hash, p);
             foreach (var path in p.PreviousPath is null ? new[] { p.Path } : new[] { p.PreviousPath, p.Path })
             {
-                // Check each component before descending. PathUnder bounds the name lexically,
-                // while LinkTarget keeps a directory link from redirecting the content read.
+                // Bound each prefix from the root. A whitespace-only interior component is a valid
+                // Git name but cannot stand alone as a PathUnder argument. Check links before descent.
                 var cursor = root;
                 var hashContent = true;
-                foreach (var component in path.Split('/'))
+                foreach (var component in path.AsSpan().Split('/'))
                 {
-                    cursor = PathUtils.PathUnder(cursor, component);
+                    cursor = PathUtils.PathUnder(root, path[..component.End]);
                     var linkTarget = new FileInfo(cursor).LinkTarget;
                     if (linkTarget is not null)
                     {
