@@ -3,6 +3,12 @@
 # status to the real Docker binary. The isolated test never sees this wrapper.
 set -eu
 case "$1" in
+  info)
+    # This call is cancellable. Never block the independent teardown deadline.
+    if [[ "${APPSURFACE_FIXTURE_INTERRUPT:-}" == 1 ]]; then
+      python3 -I "$APPSURFACE_FIXTURE_CHECK" handoff "$APPSURFACE_TEST_STATE"
+    fi
+    ;;
   create)
     python3 -I "$APPSURFACE_FIXTURE_CHECK" phase "$APPSURFACE_TEST_STATE" "$@"
     ;;

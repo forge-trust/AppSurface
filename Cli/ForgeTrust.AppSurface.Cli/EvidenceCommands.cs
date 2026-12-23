@@ -368,7 +368,6 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
             await Workflow.WriteManifestAsync(manifest, outputDirectory, cancellationToken, reuseDecisions, plan);
             if (build is not null)
             {
-                await job!.PublishAsync(outputDirectory, ExpectedTestBuildSha256!, cancellationToken);
                 await console.Output.WriteLineAsync($"Protected checks {build.CheckMilliseconds} ms including isolation and inventory.");
             }
             await console.Output.WriteLineAsync(reuseDecisions is null
@@ -383,6 +382,12 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
                 EvidenceRunOutput.PlanFileName, EvidenceRunOutput.ManifestFileName, EvidenceRunOutput.SummaryFileName);
             await console.Output.WriteLineAsync($"Artifacts: {artifacts}");
             await WriteGitHubSummaryAsync(StepSummaryPathResolver(), manifest, testReports, cancellationToken);
+            // Publish only after all reporting succeeds. A complete failure receipt remains inspectable,
+            // but a cancelled command or failed summary write must not leave an admissible publication.
+            if (build is not null)
+            {
+                await job!.PublishAsync(outputDirectory, ExpectedTestBuildSha256!, cancellationToken);
+            }
             if (manifest.ClaimKind == EvidenceClaimKind.None)
             {
                 throw new CommandException(hasTestProducer

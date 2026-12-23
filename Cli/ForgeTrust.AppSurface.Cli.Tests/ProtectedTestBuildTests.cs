@@ -209,6 +209,53 @@ public sealed class ProtectedTestBuildTests
         Assert.Equal(["restore", "build"], worker.Phases);
     }
 
+    [Fact]
+    public async Task InterruptedBuildCannotSealOrPublish()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        using var worker = new Worker { InterruptAfter = "build" };
+        await worker.Reject(worker.Prepare(), "ASEVD223");
+        Assert.Equal(["restore", "build"], worker.Phases);
+        Assert.False(File.Exists(worker.Record));
+        Assert.False(File.Exists(PathUnder(worker.State, "build.pin")));
+        Assert.False(File.Exists(PathUnder(worker.State, "active-container")));
+    }
+
+    [Theory]
+    [InlineData("discover")]
+    [InlineData("summary")]
+    public async Task InterruptedRunCannotPublishAfterDiscoveryOrReporting(string stop)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        using var worker = new Worker();
+        await worker.Prepare();
+        await worker.Explain();
+        worker.InterruptAfter = stop;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.Run());
+        Assert.Equal(stop == "summary", File.Exists(worker.Manifest));
+        Assert.Equal(stop == "summary" ? "run" : "discover", worker.Phases[^1]);
+        Assert.True(File.Exists(PathUnder(worker.State, "build.pin")));
+        Assert.False(File.Exists(PathUnder(worker.State, "result.pin")));
+        Assert.False(File.Exists(PathUnder(worker.State, "active-container")));
+    }
+
+    [Fact]
+    public async Task SummaryWriteFailureLeavesTheCompletedBundleIneligible()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        using var worker = new Worker();
+        await worker.Prepare();
+        await worker.Explain();
+        await worker.Reject(worker.Run(summaryPath: worker.Root), "ASEVD223");
+        Assert.True(File.Exists(worker.Manifest));
+        Assert.False(File.Exists(PathUnder(worker.State, "result.pin")));
+        await worker.Reject(worker.Verify(), "ASEVD223");
+        Assert.Equal(["restore", "build", "discover", "run"], worker.Phases);
+    }
+
     [Theory]
     [InlineData(false, "tests", "--expected-test-build-sha256")]
     [InlineData(true, "tests", "ASEVD213")]
@@ -334,8 +381,12 @@ public sealed class ProtectedTestBuildTests
         await worker.Reject(worker.Verify(omitExpected: true), "use --plan");
         await worker.Reject(worker.Verify(expected: worker.ResultPlan), "ASEVD223");
         await worker.Reject(worker.Verify(relocate: true), "ASEVD223");
-        using var lease = worker.Open(ProtectedTestOperation.Read);
-        await worker.Reject(worker.Run("contended"), "ASEVD223");
+        using (worker.Open(ProtectedTestOperation.Read))
+        {
+            await worker.Reject(worker.Run("contended"), "worker state");
+        }
+        // A rejected contender never acquired ownership, so cannot revoke the owner's result.
+        await worker.Verify();
         Assert.Equal(["restore", "build", "discover", "run"], worker.Phases);
         Assert.False(Directory.Exists(PathUnder(worker.Root, "contended")));
     }
@@ -456,6 +507,7 @@ public sealed class ProtectedTestBuildTests
         internal string Attempt = "1";
         internal string Image = "sdk@sha256:" + new string('a', 64);
         internal string? Failure;
+        internal string? InterruptAfter;
         internal string? MissingSetting;
         internal bool LockedRestore;
         private string _pin = "";
@@ -504,7 +556,8 @@ public sealed class ProtectedTestBuildTests
             OutputDirectory = PathUnder(Root, "expected"),
         }.ExecuteAsync(Console).AsTask();
 
-        internal Task Run(string run = "result", string? pin = null, string? configuration = null) =>
+        internal Task Run(string run = "result", string? pin = null, string? configuration = null,
+            string? summaryPath = null) =>
             new EvidenceRunCommand(_workflow, CoverageEvidenceProducerTests.CreateUnusedProducer())
             {
                 ProtectedJobFactory = Open,
@@ -514,7 +567,12 @@ public sealed class ProtectedTestBuildTests
                 ExpectedTestBuildSha256 = pin ?? _pin,
                 OutputDirectory = PathUnder(Root, run),
                 Configuration = configuration,
-                StepSummaryPathResolver = () => null,
+                StepSummaryPathResolver = () =>
+                {
+                    if (InterruptAfter == "summary")
+                        Console.RequestCancellation();
+                    return summaryPath;
+                },
             }.ExecuteAsync(Console).AsTask();
 
         internal Task Verify(bool gate = true, string run = "result", bool omitExpected = false,
@@ -607,6 +665,8 @@ public sealed class ProtectedTestBuildTests
                 Directory.CreateDirectory(Output);
                 foreach (var file in Directory.GetFiles(_managed.Root))
                     File.Copy(file, PathUnder(Output, Path.GetFileName(file)));
+                if (InterruptAfter == phase)
+                    Console.RequestCancellation();
                 return Ok("");
             }
             if (phase == "run")
@@ -619,6 +679,8 @@ public sealed class ProtectedTestBuildTests
                 File.AppendAllText(PathUnder(Output, "Tests.dll"), "changed");
             var execution = await new PrebuiltTestProducerTests.ScriptedRunner(Failure ?? "pass")
                 .RunAsync(new ChildProcessRequest("dotnet", args, scratch), token);
+            if (InterruptAfter == phase)
+                Console.RequestCancellation();
             if (phase == "run" && Failure == "extra results")
                 File.WriteAllText(PathUnder(scratch, "results", "other.trx"), "extra");
             if (phase == "run" && Failure == "oversize results")

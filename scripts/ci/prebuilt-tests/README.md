@@ -36,10 +36,21 @@ the synthetic markers from the completed phase before the controller removes scr
 This instrumentation stays outside the packaged product. For a protected rehearsal, use
 the [manual workflow](../../../.github/workflows/prebuilt-test-pilot.yml) from protected main.
 
-The exercise checks the baseline gate, the four private case markers, unchanged
-build outputs after execution, a separate same-pin output replacement, rejection
-of the unsafe native control before discovery, old-reader compatibility and
-ordinary-policy rollback. The controller checks the MSBuild observation for each
+The exercise checks the baseline gate, the four private case markers and unchanged
+build outputs after execution. It clones the sealed source at the same path while
+retaining the original record, pins, result and expected plan. The clone must pass
+before the observer confirms a single changed native library. Both verification
+and a new run must reject the substitution.
+
+With the pristine files in place, the [handoff control](./handoff.py) starts a retry
+and pauses its host observer after discovery. A second CLI process must fail to
+acquire the same worker for the same output. The control interrupts only its own
+child and checks teardown, absence of execution and rejection of the old gate.
+Removing the controller directory from its original path must also block admission.
+These destructive controls use disposable fixture files only.
+
+The exercise also checks the unsafe native control before discovery, old-reader
+compatibility and ordinary-policy rollback. The controller checks the MSBuild observation for each
 phase. Stage timings are printed to the console. The protected workflow must
 retain independent pins and use a reviewed controller and protected revision.
 The pull-request workflow is untrusted candidate smoke and cannot supply trusted

@@ -1,14 +1,71 @@
 """Focused checks for the fixture's private marker and output observations."""
 
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import check
+import handoff
 
 
 class FixtureCheckTests(unittest.TestCase):
+    def test_single_substitution_requires_one_changed_file_with_the_expected_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pristine, clone = (pathlib.Path(directory) / name for name in ("original", "copy"))
+            for tree in (pristine, clone):
+                tree.mkdir()
+                (tree / "libpilot_native.so").write_bytes(b"native")
+            with self.assertRaises(ValueError):
+                check.substitution(clone, pristine, "libpilot_native.so")
+            (clone / "libpilot_native.so").write_bytes(b"changed")
+            check.substitution(clone, pristine, "libpilot_native.so")
+            (clone / "other").touch()
+            with self.assertRaises(ValueError):
+                check.substitution(clone, pristine, "libpilot_native.so")
+            (pristine / "other").write_bytes(b"another change")
+            with self.assertRaises(ValueError):
+                check.substitution(clone, pristine, "libpilot_native.so")
+
+    def test_handoff_signals_only_the_owner_after_competitor_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = pathlib.Path(directory)
+            (state / "commands").write_text("restore\nbuild\ndiscover\nrun\n")
+            (state / "result.pin").touch()
+            # Exercise the observer protocol without requiring a Docker daemon in the unit suite.
+            script = """
+import os, pathlib, signal, sys
+import check
+state = pathlib.Path(sys.argv[1])
+if os.environ.get("APPSURFACE_FIXTURE_INTERRUPT") != "1":
+    print("ASEVD223: Protected test build rejected (worker state)", file=sys.stderr)
+    sys.exit(1)
+def cancel(*args):
+    (state / "cancelled").touch()
+    sys.exit(1)
+signal.signal(signal.SIGINT, cancel)
+(state / "result.pin").unlink()
+with (state / "commands").open("a") as stream:
+    stream.write("discover\\n")
+check.handoff(state)
+sys.exit(0)
+"""
+            module = pathlib.Path(check.__file__).resolve().parent
+            with patch.dict(check.os.environ, {"PYTHONPATH": str(module)}):
+                handoff.interrupt(state, [sys.executable, "-c", script, str(state)])
+            self.assertTrue((state / "cancelled").exists())
+            self.assertFalse((state / "barrier-expired").exists())
+
+    def test_barrier_fails_closed_on_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = pathlib.Path(directory)
+            (state / "commands").write_text("discover\n")
+            with patch.object(check.time, "monotonic", side_effect=[0, 21]):
+                with self.assertRaises(TimeoutError):
+                    check.handoff(state)
+            self.assertTrue((state / "barrier-expired").exists())
+
     def test_phase_counts_real_commands_and_rejects_rebuild(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

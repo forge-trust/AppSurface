@@ -404,7 +404,10 @@ public sealed class TestBuildObserverTests
     {
         internal string Root { get; } = TestPathUtils.PathUnder(Path.GetTempPath(), "appsurface-observer-" + Guid.NewGuid().ToString("N"));
 
-        internal Scratch() => Directory.CreateDirectory(Root);
+        internal Scratch()
+        {
+            Directory.CreateDirectory(Root);
+        }
 
         internal string Write(string phase, string text)
         {

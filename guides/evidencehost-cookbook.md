@@ -312,9 +312,12 @@ Use `--locked-mode` only at preparation with committed lockfiles. For changed pa
 same `--path` arguments or exact external `--diff-file` in all three selection steps.
 Pass the pin independently to later steps. Never take it from the test receipt or recalculate it after
 handoff. Keep state, feed, build record, expected plan and original result directory under exclusive
-controller ownership. A new `evidence run` in the same controller state revokes the prior result before
-selection and reuse checks, even if the build options are missing. Unset `APPSURFACE_TEST_STATE` when
-leaving this job for an unrelated ordinary run.
+controller ownership. A new `evidence run` revokes the prior result as soon as it acquires the
+controller lock, before selection and reuse checks, even if the build options are missing.
+A competing invocation that cannot acquire the lock fails without changing the owner's publication.
+Stop the job on that error. Only verify the original output of the successful owning invocation.
+Publication follows console and GitHub summary output, so failure to write the summary leaves
+no result pin. Unset `APPSURFACE_TEST_STATE` when leaving this job for an unrelated ordinary run.
 
 If `active-container` remains in the controller directory after an interruption, treat the worker as lost.
 This private file holds the generated Docker container name. Isolate the worker and confirm the container

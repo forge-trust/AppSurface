@@ -85,14 +85,20 @@ timed "gate" bound verify "$root/run/evidence-manifest.json" --plan "$root/expec
 after=$(python3 "$here/check.py" inventory "$APPSURFACE_TEST_STATE/source")
 [[ "$before" == "$after" ]] || { echo "Build outputs changed after preparation" >&2; exit 1; }
 
-# Prepare a separate copy and establish a passing gate before changing one file.
-prepare replacement
-timed "replacement explain" bound explain --policy evidence.policy.json --profile pilot --output "$root/expected-replacement"
-timed "replacement run" bound run --policy evidence.policy.json --profile pilot --output "$root/run-replacement"
-python3 "$here/check.py" markers "$APPSURFACE_TEST_STATE"
-timed "replacement initial gate" bound verify "$root/run-replacement/evidence-manifest.json" \
-  --plan "$root/expected-replacement/evidence-plan.json" --for-gate
-python3 - "$APPSURFACE_TEST_STATE/source/tests/Pilot.Tests/bin/Release/net10.0/libpilot_native.so" <<'PY'
+# Clone the sealed source at the original logical path. The controller, record,
+# pins, checkout, result and expected plan stay in place throughout both gates.
+state="$APPSURFACE_TEST_STATE"
+source_tree="$state/source"
+native=tests/Pilot.Tests/bin/Release/net10.0/libpilot_native.so
+mv "$source_tree" "$root/pristine"
+cp -Rp "$root/pristine" "$source_tree"
+cmp "$root/pristine/$native" "$source_tree/$native"
+cp "$state/result.pin" "$root/original-result.pin"
+gate() {
+  bound verify "$root/run/evidence-manifest.json" --plan "$root/expected/evidence-plan.json" --for-gate
+}
+timed "unchanged clone gate" gate
+python3 - "$source_tree/$native" <<'PY'
 import os
 import pathlib
 import sys
@@ -106,10 +112,27 @@ with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as replacement:
 os.chmod(temporary, mode)
 os.replace(temporary, path)
 PY
-expect_rejection "changed gate" 'output inventory mismatch' bound verify "$root/run-replacement/evidence-manifest.json" \
-  --plan "$root/expected-replacement/evidence-plan.json" --for-gate
+python3 "$here/check.py" substitution "$state" "$root/pristine" "$native"
+expect_rejection "changed gate" 'output inventory mismatch' gate
+cmp "$state/result.pin" "$root/original-result.pin"
+[[ "$(pin_record "$record")" == "$pin" ]]
+# Return only the pristine build tree, without writing either pin. A second
+# command must lose the lease, and cancelling the owner must revoke success.
+mv "$source_tree" "$root/substituted"
+mv "$root/pristine" "$source_tree"
+(
+  cd "$checkout"
+  PATH="$root/observer:$PATH" python3 "$here/handoff.py" "$cli" evidence run \
+    --policy evidence.policy.json --profile pilot --output "$root/interrupted" \
+    --test-build "$record" --expected-test-build-sha256 "$pin"
+)
+expect_rejection "cancelled stale gate" 'ASEVD223:.*\(verification\)' gate
+mv "$source_tree" "$root/pristine"
+mv "$root/substituted" "$source_tree"
 expect_rejection "changed run" 'output inventory mismatch' bound run --policy evidence.policy.json \
   --profile pilot --output "$root/run-rejected"
+mv "$state" "$root/retired"
+expect_rejection "lost controller" 'ASEVD223:.*\(worker state\)' gate
 
 checkout="$root/unsafe-fixture"
 export APPSURFACE_TEST_STATE="$root/state-unsafe"

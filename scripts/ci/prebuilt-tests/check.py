@@ -6,6 +6,7 @@ import os
 import pathlib
 import stat
 import sys
+import time
 
 
 def phase(state, arguments):
@@ -71,14 +72,50 @@ def inventory(source):
     return digest.hexdigest()
 
 
+def substitution(source, pristine, expected):
+    """Attribute the inventory failure privately without exposing controller paths."""
+    def files(root):
+        result = {}
+        for path in root.rglob("*"):
+            if path.is_symlink():
+                raise ValueError("Unexpected linked entry")
+            if path.is_file():
+                result[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).digest()
+        return result
+
+    original, clone = files(pristine), files(source)
+    if original.keys() != clone.keys() or {name for name in original if original[name] != clone[name]} != {expected}:
+        raise ValueError("Expected only the selected native dependency to differ")
+    print("Single substitution verified for libpilot_native.so")
+
+
+def handoff(state):
+    """Block the next cancellable Docker call after discovery until the owner stops it."""
+    commands = state / "commands"
+    ready = state / "discovered"
+    if not commands.exists() or commands.read_text().splitlines()[-1:] != ["discover"] or ready.exists():
+        return
+    ready.touch(exist_ok=False)
+    deadline = time.monotonic() + 20
+    while True:
+        if time.monotonic() >= deadline:
+            (state / "barrier-expired").touch()
+            raise TimeoutError("Cancellation did not reach the handoff")
+        time.sleep(0.05)
+
+
 def main():
     action, root = sys.argv[1], pathlib.Path(sys.argv[2])
     if action == "phase":
         phase(root, sys.argv[3:])
+    elif action == "handoff":
+        handoff(root)
     elif action == "collect":
         collect(root)
     elif action == "inventory":
         print(inventory(root))
+    elif action == "substitution":
+        substitution(root / "source", pathlib.Path(sys.argv[3]), sys.argv[4])
     elif action == "markers":
         if (root / "commands").read_text().splitlines() != ["restore", "build", "discover", "run"]:
             raise SystemExit("Expected one restore, one build and two fresh test commands")

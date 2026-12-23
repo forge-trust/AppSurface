@@ -94,13 +94,13 @@ Coverage execution uses the same fail-mode [watchdog and no-dump VSTest hang pol
 
 The built-in `test` producer runs the test projects a policy declares and closes one assertion, `appsurface/test/discovery-complete@1`, only when **every test the declared projects and filters selected ran once and passed**. It makes no coverage claim.
 
-**Preview.** The kind `test`, the assertion id and receipt schema version 1 may change without a compatibility step until a real route has closed with them. See the [upgrade note](#upgrade-note-and-mixed-versions).
+**Preview.** The kind `test`, the assertion id and receipt schema versions 1 and 2 may change without a compatibility step until a real route has closed with them. See the [upgrade note](#upgrade-note-and-mixed-versions).
 
 **When to use it.** Use it for paths that have no production code to cover, such as workflows, scripts and release tooling, where the truthful evidence is that the tests exercising them ran. Use the `coverage` kind when a coverage threshold is the evidence. For resource-backed or browser tests, register your own producer in an [EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md); the `test` kind is not available through a resource-backed profile.
 
 ### Protected prebuilt tests
 
-Use this pilot when the protected job already builds a single VSTest project. Replace **that** build step with `appsurface evidence prepare-tests`. Keep the candidate solution build separate. An existing directory of binaries has no independent record of how it was produced. Use the [ordinary test workflow](#build-configuration-and-locked-restore) if the worker cannot enforce isolation.
+Use this pilot when the protected job already builds a single C# VSTest project. The observer requires a `Csc` task for that project, so F# and Visual Basic test projects cannot supply this proof. Replace **that** build step with `appsurface evidence prepare-tests`. Keep the candidate solution build separate. An existing directory of binaries has no independent record of how it was produced. Use the [ordinary test workflow](#build-configuration-and-locked-restore) if the worker cannot enforce isolation.
 
 Replace only the project's string path in the [first-run policy](#first-run) with the following object. Keep the filter or group and minimum. Upgrade readers before changing the policy. The [contract](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract) changes to 1.3 even for an unselected declaration.
 
@@ -341,7 +341,10 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 
 | Field | Meaning |
 | --- | --- |
-| `schemaVersion` | `1`. Preview: a reader must reject a version it does not know. A change to field meaning increments it. |
+| `schemaVersion` | `1` for ordinary execution or `2` for [protected prebuilt tests](#protected-prebuilt-tests). Readers must reject unknown versions. |
+| `producerId`, `recordSha256`, `inventorySha256` | Version 2 binds the selected producer and the [protected plan digests](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract). |
+| `configuration`, `framework` | Version 2 records `Release` and the verified target framework. |
+| `projects[].discoveryMilliseconds`, `projects[].executionMilliseconds`, `projects[].reconciliationMilliseconds` | Version 2 records time spent in each phase. Preparation records restore and build durations separately. |
 | `projects[]` | One entry per declared project, in declaration order. |
 | `projects[].path` | The declared project path. |
 | `projects[].filterSha256` | Lower-case SHA-256 of the UTF-8 filter text, or `null` without a filter. For a [group entry](#selecting-a-test-group) the text is `TestGroup=<id>`. It binds the receipt to the plan; it is not confidentiality. |
@@ -444,7 +447,7 @@ A [group entry](#selecting-a-test-group) is written as an object under `filter` 
 - `run` builds and executes repository code with the caller's environment, and writes build output into the working tree. Do not run it beside another build of the same project. Producers run one at a time.
 - See [reusing a run output directory](#reusing-a-run-output-directory) for artifact cleanup before reruns.
 - A resource-backed profile that selects a `test` producer is rejected with `ASEVD214`. Two artifact-writing producers whose ids differ only by case are rejected with `ASEVD215`.
-- The receipt slot must use `relativeRoot` `test`, and its `maximumBytes` must be at least 4096 plus, per project, 512 plus six bytes per character of the project path, plus 256 for each group entry. The planner checks both (`ASEVD146`, `ASEVD147`) so a run never finishes its tests and then fails to write the receipt.
+- The receipt slot must use `relativeRoot` `test`, and its `maximumBytes` must be at least 4096 plus, per project, 512 plus six bytes per character of the project path, plus 256 for each group entry and 1,024 for each [prebuilt project](#protected-prebuilt-tests). The planner checks both (`ASEVD146`, `ASEVD147`) so a run never finishes its tests and then fails to write the receipt.
 
 Profiles that select the preview test producer require a fresh CLI run (`ASEVD219`). Omit `--reuse` for these profiles.
 
