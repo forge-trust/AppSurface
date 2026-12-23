@@ -8,15 +8,19 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Composes and verifies the checked-in standalone Evidence Contracts schemas.</summary>
 internal static class EvidenceContractSchemaGenerator
 {
+    /// <summary>The default schema version maintained by the original commands.</summary>
+    internal const string DefaultVersion = "1.2";
+
     private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true, NewLine = "\n" };
     private static readonly JsonDocumentOptions UniquePropertyOptions = new() { AllowDuplicateProperties = false };
 
-    /// <summary>Writes the generated 1.2 schema from the 1.1 schema and its checked-in overlay.</summary>
+    /// <summary>Writes a generated schema from the 1.1 schema and the selected version's overlay.</summary>
     /// <param name="repositoryRoot">The AppSurface repository root.</param>
-    internal static void Generate(string repositoryRoot)
+    /// <param name="version">The maintained schema version, 1.2 or 1.3.</param>
+    internal static void Generate(string repositoryRoot, string version = DefaultVersion)
     {
-        var paths = GetPaths(repositoryRoot);
-        var generated = Compose(paths.BaseSchema, paths.Overlay);
+        var paths = GetPaths(repositoryRoot, version);
+        var generated = Compose(paths.BaseSchema, paths.Overlay, version);
         try
         {
             WriteAtomically(paths.GeneratedSchema, generated);
@@ -27,12 +31,13 @@ internal static class EvidenceContractSchemaGenerator
         }
     }
 
-    /// <summary>Returns whether the checked-in 1.2 schema matches the generated UTF-8 bytes.</summary>
+    /// <summary>Returns whether the selected checked-in schema matches the generated UTF-8 bytes.</summary>
     /// <param name="repositoryRoot">The AppSurface repository root.</param>
-    internal static bool IsCurrent(string repositoryRoot)
+    /// <param name="version">The maintained schema version, 1.2 or 1.3.</param>
+    internal static bool IsCurrent(string repositoryRoot, string version = DefaultVersion)
     {
-        var paths = GetPaths(repositoryRoot);
-        var generated = Compose(paths.BaseSchema, paths.Overlay);
+        var paths = GetPaths(repositoryRoot, version);
+        var generated = Compose(paths.BaseSchema, paths.Overlay, version);
         try
         {
             return generated.AsSpan().SequenceEqual(File.ReadAllBytes(paths.GeneratedSchema));
@@ -47,13 +52,13 @@ internal static class EvidenceContractSchemaGenerator
         }
     }
 
-    private static byte[] Compose(string baseSchemaPath, string overlayPath)
+    private static byte[] Compose(string baseSchemaPath, string overlayPath, string version)
     {
         var schema = ReadBaseSchema(ReadSchemaInput(baseSchemaPath));
-        var overlay = ReadJson(ReadSchemaInput(overlayPath), "1.2 overlay");
+        var overlay = ReadJson(ReadSchemaInput(overlayPath), version + " overlay");
         if (overlay.ValueKind != JsonValueKind.Array)
         {
-            throw new EvidenceContractSchemaException("The 1.2 overlay must be a JSON array.");
+            throw new EvidenceContractSchemaException($"The {version} overlay must be a JSON array.");
         }
 
         var operationNumber = 0;
@@ -284,14 +289,22 @@ internal static class EvidenceContractSchemaGenerator
         return current;
     }
 
-    private static (string BaseSchema, string Overlay, string GeneratedSchema) GetPaths(string repositoryRoot)
+    /// <summary>Checks whether the version has a maintained generation overlay.</summary>
+    internal static bool SupportsVersion(string? version) => version is DefaultVersion or "1.3";
+
+    private static (string BaseSchema, string Overlay, string GeneratedSchema) GetPaths(string repositoryRoot, string version)
     {
+        if (!SupportsVersion(version))
+        {
+            throw new ArgumentException("The maintained schema version must be 1.2 or 1.3.", nameof(version));
+        }
+
         var root = Path.GetFullPath(repositoryRoot);
         var contracts = PathUtils.PathUnder(root, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts");
         return (
             PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.1.schema.json"),
-            PathUtils.PathUnder(contracts, "schema-generation", "evidence-contracts-1.2.overlay.json"),
-            PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.2.schema.json"));
+            PathUtils.PathUnder(contracts, "schema-generation", $"evidence-contracts-{version}.overlay.json"),
+            PathUtils.PathUnder(contracts, "schemas", $"evidence-contracts-{version}.schema.json"));
     }
 
     private static void WriteAtomically(string destination, byte[] contents)

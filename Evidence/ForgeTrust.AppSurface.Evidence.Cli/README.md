@@ -40,14 +40,14 @@ For [changed-path planning](../ForgeTrust.AppSurface.Evidence.Planner/README.md#
 
 ### Named profile selector
 
-`explain` and `run` accept `--profile <id>` to select one declaration directly from the supplied trusted policy. The ID match is exact and case-sensitive, and the selected declaration is used as written. The selector does not read or infer a diff, evaluate path rules, apply fallback, or combine profiles. If `--profile` is absent, existing changed-path selection remains in effect.
+`prepare-tests`, `explain` and `run` accept `--profile <id>` to select one declaration directly from the supplied trusted policy. The ID match is exact and case-sensitive, and the selected declaration is used as written. The selector does not read or infer a diff, evaluate path rules, apply fallback, or combine profiles. If `--profile` is absent, existing changed-path selection remains in effect.
 
 ```bash
 appsurface evidence explain --policy .github/evidence.policy.json --profile full-suite --output "$EXPECTED_DIR"
 appsurface evidence run --policy .github/evidence.policy.json --profile full-suite --solution ForgeTrust.AppSurface.slnx --output "$RUN_DIR"
 ```
 
-`--profile` is supported only by `explain` and `run`. Supplying it with `--path` or `--diff-file`, including an explicitly empty value for either, is rejected as `ASEVD222` before the CLI reads diff inputs, writes plan artifacts, or starts producers. Supply `--profile` once. Repeated options use `ASEVD221`, including when one occurrence has no value or the command route is supplied as one argument. Option names are case-insensitive and profile IDs are exact and case-sensitive. Blank or malformed IDs use `ASEVD121`. An unknown exact ID uses `ASEVD162`. A selected profile that requires patch-bound coverage, including [scoped patch coverage](#scoped-patch-coverage), fails as `ASEVD163` during planning. Select an overall-only profile for an unchanged or docs-only full run. See the [planner selection contract](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection).
+`--profile` is supported only by `prepare-tests`, `explain` and `run`. Supplying it with `--path` or `--diff-file`, including an explicitly empty value for either, is rejected as `ASEVD222` before the CLI reads diff inputs, writes plan artifacts, or starts producers. Supply `--profile` once. Repeated options use `ASEVD221`, including when one occurrence has no value or the command route is supplied as one argument. Option names are case-insensitive and profile IDs are exact and case-sensitive. Blank or malformed IDs use `ASEVD121`. An unknown exact ID uses `ASEVD162`. A selected profile that requires patch-bound coverage, including [scoped patch coverage](#scoped-patch-coverage), fails as `ASEVD163` during planning. Select an overall-only profile for an unchanged or docs-only full run. See the [planner selection contract](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection).
 
 Named planning validates the built-in `coverage` kind case-insensitively in every profile. Invalid execution options report `ASEVD129` through `ASEVD131`, and invalid artifact retention reports `ASEVD132`. A built-in coverage declaration with neither a gate nor a scope reports `ASEVD164`. Correct the policy before generating the expected plan or starting a run.
 
@@ -98,9 +98,50 @@ The built-in `test` producer runs the test projects a policy declares and closes
 
 **When to use it.** Use it for paths that have no production code to cover, such as workflows, scripts and release tooling, where the truthful evidence is that the tests exercising them ran. Use the `coverage` kind when a coverage threshold is the evidence. For resource-backed or browser tests, register your own producer in an [EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md); the `test` kind is not available through a resource-backed profile.
 
+### Protected prebuilt tests
+
+Use this pilot when the protected job already builds a single VSTest project. Replace **that** build step with `appsurface evidence prepare-tests`. Keep the candidate solution build separate. An existing directory of binaries has no independent record of how it was produced. Use the [ordinary test workflow](#build-configuration-and-locked-restore) if the worker cannot enforce isolation.
+
+Replace only the project's string path in the [first-run policy](#first-run) with the following object. Keep the filter or group and minimum. Upgrade readers before changing the policy. The [contract](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract) changes to 1.3 even for an unselected declaration.
+
+```json
+{
+  "path": {
+    "project": "tests/Tooling.Tests/Tooling.Tests.csproj",
+    "build": "prebuilt",
+    "configuration": "Release"
+  },
+  "filter": { "group": "pilot" },
+  "minimumTests": 4
+}
+```
+
+| Command | Inputs and results |
+| --- | --- |
+| `prepare-tests` | Select one test producer and one single-target project by `--policy` and either `--profile` or changed paths/diff. Use `--locked-mode` here for a committed lock. A fresh external `--output` receives only `test-build.json`. Keep the printed SHA-256 in protected job state. No claim is issued. |
+| `explain` | Give the same selection, `--test-build <record>`, `--expected-test-build-sha256 <pin>` and a fresh external `--output`. Keep this plan separate for the gate. |
+| `run` | Repeat the selection and both build options with another fresh external output. The runner lists and executes against the same sealed Release target with build and restore disabled. Configuration overrides, restore flags and result reuse are invalid. |
+| `verify` | Supply the manifest and both build options while the original private state and files are available. Admission additionally requires `--for-gate --plan <expected-plan>`. Artifact relocation is unsupported. Ordinary integrity verification of a recorded failed run confers no admission. |
+
+The [protected worker recipe](../../guides/evidencehost-cookbook.md#protected-release-test-pilot) describes the required environment, file ownership, rollback and timing comparison. No build options are accepted for an ordinary selection. If preparation, custody or identity checks fail, `ASEVD223` identifies the rejected boundary. Repair the input or start with new job directories. Never repin altered files. The producer refuses incomplete phase observations and retains no raw build logs, TRX or test names. The pilot cannot certify arbitrary loading by custom test code.
+
+Allow time for the entire protected operation. The selected producer's `timeoutSeconds` applies independently
+to preparation, reopening the build for each command and producing the result. Include container startup,
+mount probes, restore, compilation and inventory in the preparation budget. Discovery and execution include
+repeated file checks. Use the end-to-end wall clock for comparison and keep a finite job timeout.
+
+Check compatibility before timing a consumer. The pilot uses a single MSBuild node and a private
+diagnostic log capped at 256 MiB per phase. A large graph may exceed that limit. Use a clean checkout
+with at most 256 projects and no existing `bin` or `obj` directories anywhere. Folders shared by
+multiple projects stay read-only and cannot participate in the selected graph. The pilot accepts
+framework-dependent outputs with standard managed assets and Linux ARM64 native libraries. It rejects
+`runtimeTargets` in the dependency manifest and foreign-architecture ELF files, even in unused runtime
+folders. Keep the [ordinary workflow](#build-configuration-and-locked-restore) for multi-platform
+asset layouts. Do not remove assets from a build to make it pass.
+
 ### Build configuration and locked restore
 
-The test producer defaults to `Release`. Use `appsurface evidence run --configuration Debug` for a project that needs Debug. The producer uses the same configuration for project evaluation, restore, build, discovery, and execution.
+With a string project path the test producer defaults to `Release`. Use `appsurface evidence run --configuration Debug` for a project that needs Debug. The producer uses the same configuration for project evaluation, restore, build, discovery, and execution.
 
 For CI with committed NuGet lockfiles, add `--locked-mode` to `evidence run`. The test producer uses `dotnet restore --locked-mode`, then builds with `--no-restore` and discovers and executes tests with `--no-build`. If the project dependencies and lockfile disagree, restore fails before the project builds or tests, and the producer cannot close its assertion. Prepare and commit the applicable lockfiles before opting in. These options require a selected built-in `test` producer and apply to that producer's projects. See [NuGet lockfile behavior](https://learn.microsoft.com/en-us/nuget/consume-packages/package-references-in-project-files#restore-behavior-with-lock-file).
 
@@ -249,7 +290,7 @@ public sealed class CoverageArtifactMetadataDurabilityTests
 - **Group ID.** 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` (`ASEVD167`). The same ID may be used in several projects; each entry is checked on its own.
 - **One selection per entry.** `filter` is either a string or the group object. An object with any other property, or with both, does not load (`ASEVD205`). A policy built in code with both `Filter` and `Group` set is rejected with `ASEVD166`. To combine a group with other terms, write the whole selection as a filter string, for example `TestGroup=lifecycle-cli|FullyQualifiedName~Shared`.
 - **Membership.** A test joins a group only by carrying the trait. `explain` starts no process and does not check membership; the run does, with the same `EmptyDiscovery` and `BelowMinimum` reasons as a filter. Set `minimumTests` so that a trait removed by mistake fails the run.
-- **Contract version.** A policy that selects a group in any profile plans as Evidence contract 1.2, whether the plan is selected by changed paths or by `--profile`. See [mixed versions](#test-groups-and-mixed-versions).
+- **Contract version.** A policy without prebuilt declarations that selects a group in any profile plans as Evidence contract 1.2, whether the plan is selected by changed paths or by `--profile`. See [mixed versions](#test-groups-and-mixed-versions).
 
 **When to use a group, and when a filter.** Use a group when the set is a list of classes that someone chose, so the choice lives beside the tests and a rename does not break it. Keep a filter when new tests should join by name, such as `FullyQualifiedName~CoverageFanIn`, because a new class in that family would not carry the trait. In this repository the [test hosts guide](../../guides/test-sharding.md#test-groups-are-a-separate-label) explains how groups sit beside test hosts.
 

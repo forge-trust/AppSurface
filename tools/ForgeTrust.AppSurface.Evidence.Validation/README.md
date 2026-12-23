@@ -16,7 +16,7 @@ The validator is built on [`ForgeTrust.AppSurface.Console`](../../Console/ForgeT
 | [`plan`, `run`, `verify`](#policy-backed-evidencehost-manifests-and-claims) | Resolve policy, execute its producers, and check the retained manifest in separate CI jobs. |
 | [`validate-tests`](#focused-build-checks) | Execute a named build suite and verify its EvidenceHost manifest. |
 | [`scoped-routes`](#scoped-patch-coverage-routes) | Check or regenerate the scoped coverage routes in the evidence policy. |
-| [`schema-generate`, `schema-verify`](#maintain-the-contract-schemas) | Regenerate the Evidence Contracts 1.2 schema or verify its checked-in bytes. |
+| [`schema-generate`, `schema-verify`](#maintain-the-contract-schemas) | Regenerate the Evidence Contracts 1.2 or 1.3 schema or verify its checked-in bytes. |
 | `collect-coverage`, `capture-native` | Produce coverage inputs for a later `run`. Neither closes an obligation. |
 | `native-coverage-inventory` | Print the native coverage producer matrix and evidence settings as JSON. Pass `--include-keycloak-native true` to add both Keycloak ARM64 lanes. |
 | `pack-candidate-feed` | Pack a source-bound candidate feed. |
@@ -42,7 +42,7 @@ Commands bind options and delegate to a workflow type. Add new options to the co
 
 ## Maintain the contract schemas
 
-Use `schema-generate` after editing the [Evidence Contracts 1.2 overlay](../../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#maintaining-the-json-schemas). It writes the standalone schema using the 1.1 schema and overlay. Use `schema-verify` in read-only checks. A missing generated file or different bytes exits `1` and leaves the checkout untouched.
+Use `schema-generate` after editing an [Evidence Contracts overlay](../../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#maintaining-the-json-schemas). Set `--contract-version 1.3` to apply the protected test overlay to 1.1. The default `1.2` applies its own overlay to the same base. Use the same option with `schema-verify` in read-only checks. A missing generated file or different bytes exits `1` and leaves the checkout untouched.
 
 Both commands accept `--repository PATH`. The default is the current directory, which must contain the schema inputs at their repository-relative paths. Invalid command options or a malformed repository path exit `2`. Unreadable or invalid schema inputs exit `1` before generation can replace the previous schema.
 

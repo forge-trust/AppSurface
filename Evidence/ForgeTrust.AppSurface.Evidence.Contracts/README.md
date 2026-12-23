@@ -8,6 +8,11 @@ Canonical emitted plan and manifest snapshots are described by the versioned [1.
 
 ## Maintaining the JSON Schemas
 
+The [1.3 schema](./schemas/evidence-contracts-1.3.schema.json) builds on the 1.1 schema
+using the [1.3 overlay](./schema-generation/evidence-contracts-1.3.overlay.json). Append `--contract-version 1.3`
+to each command below to regenerate and verify it. The default remains 1.2. Verify both outputs
+whenever the base changes.
+
 The 1.2 schema is a complete, standalone JSON document generated from the 1.1 schema and the checked-in overlay at `Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schema-generation/evidence-contracts-1.2.overlay.json`. The [repository validator](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#maintain-the-contract-schemas) composes it with `System.Text.Json.Nodes`. The published schema is suitable for offline consumers, and the overlay remains a repository maintenance input.
 
 Run these commands from the repository root to regenerate the 1.2 schema and verify its exact checked-in bytes:
@@ -36,6 +41,28 @@ for current release risk, migration guidance, and readiness.
 An `EvidencePolicy` resolves into an immutable `EvidencePlan`. A run records declared `EvidenceProducerResult` values and then uses `EvidenceManifestBuilder.Build(...)` to produce an `EvidenceManifest`. Both plan and manifest have canonical JSON and SHA-256 digests, so a gate can verify a result without rerunning the test suite.
 
 `EvidencePolicy.CombineProfiles` is an opt-in (`false` by default) policy property. When enabled, the planner unions distinct profiles selected by matched paths, requiring identical canonical declarations for repeated ids and a shared profile scope. Unknown paths continue to use `ConservativeProfileId`; see the [planner reference](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) for merge rules and diagnostics. The default property is omitted from canonical JSON, so existing policies retain their serialized bytes and positional constructor.
+
+### Protected test build contract
+
+Upgrade the CLI, planner, producers, hosts and verifiers together before enabling the [protected worker](../../guides/evidencehost-cookbook.md#protected-release-test-pilot).
+In a test project, replace the string value of `path` with
+`{"project":"tests/Suite/Suite.csproj","build":"prebuilt","configuration":"Release"}`.
+The three members are required exactly once. Unknown members, nulls and alternate build modes fail.
+The typed `EvidenceTestProject.Prebuilt` flag defaults to false. The converter writes an object for true
+so a legacy reader expecting a string refuses the policy. The string form keeps its existing behavior and bytes.
+
+The [1.3 schema](./schemas/evidence-contracts-1.3.schema.json) supersedes the version rules below whenever
+the policy includes this form, even outside the selected profile. Only a selected prebuilt project requires
+`EvidencePlan.TestBuild`. Its `EvidenceTestBuildBinding` contains `RecordSha256` and `InventorySha256`,
+two lowercase SHA-256 digests included in the plan digest. The protected CLI binds these after validating
+the build. The preparation record binds the selection before this step to avoid a circular digest.
+
+The [test receipt](../ForgeTrust.AppSurface.Evidence.Cli/README.md#protected-prebuilt-tests) uses version 2
+for this selection and reserves an extra 1,024 bytes per prebuilt project. Its counts, filter hash, minimum,
+configuration, framework, timings and build digests are checked against the run and independent inputs.
+The two-argument `EvidenceManifestBuilder.VerifyForGate` always declines a selected prebuilt project.
+Use the file-aware CLI with the expected plan, original files, record and trusted pin. A self-consistent
+manifest and plan alone cannot establish file identity or custody.
 
 ### Named profile plans in contract 1.2
 

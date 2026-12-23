@@ -1,0 +1,221 @@
+[
+  {
+    "op": "replace",
+    "path": "/$id",
+    "value": "urn:forgetrust:appsurface:evidence-contracts:1.3"
+  },
+  {
+    "op": "replace",
+    "path": "/title",
+    "value": "AppSurface Evidence canonical plan or manifest 1.3"
+  },
+  {
+    "op": "replace",
+    "path": "/description",
+    "value": "Canonical emitted JSON for plans and manifests whose policy declares prebuilt test projects. A selected prebuilt project requires a verified build binding before integrity or gate verification. Runtime validation checks selection, digests and policy replay."
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/CoverageExecution/properties/Parallelism/minimum"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/CoverageExecution/properties/Parallelism/maximum"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/Producer/properties/CoverageArtifactRetention/enum"
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Producer/allOf",
+    "value": [
+      {
+        "if": {
+          "properties": {
+            "Kind": {
+              "type": "string",
+              "pattern": "^[cC][oO][vV][eE][rR][aA][gG][eE]$"
+            }
+          },
+          "required": [
+            "Kind"
+          ]
+        },
+        "then": {
+          "properties": {
+            "CoverageExecution": {
+              "properties": {
+                "Parallelism": {
+                  "minimum": 1,
+                  "maximum": 32
+                }
+              }
+            },
+            "CoverageArtifactRetention": {
+              "enum": [
+                "managed",
+                "full"
+              ]
+            }
+          }
+        }
+      }
+    ]
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Plan/properties/ContractVersion/const",
+    "value": "1.3"
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Plan/properties/PolicySnapshot",
+    "value": {
+      "$ref": "#/$defs/Policy"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/properties/RequestedProfileId",
+    "value": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028-\\u2029\\u202F\\u205F\\u3000]",
+      "description": "Exact, case-sensitive profile identifier. The planner enforces a 128 UTF-16 code-unit limit. JSON Schema maxLength counts Unicode code points and is intentionally looser for supplementary-plane characters."
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/if",
+    "value": {
+      "required": [
+        "RequestedProfileId"
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/then",
+    "value": {
+      "properties": {
+        "DiffDigest": {
+          "const": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "ChangedPaths": {
+          "maxItems": 0
+        },
+        "MatchedRuleIds": {
+          "maxItems": 0
+        },
+        "PatchSha256": false
+      }
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/else",
+    "value": {
+      "properties": {
+        "ChangedPaths": {
+          "minItems": 1
+        }
+      }
+    }
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/TestProject/properties/Filter",
+    "value": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Group": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,64}$",
+              "description": "Test group identifier. The producer runs the tests that carry the trait TestGroup with this value."
+            }
+          },
+          "required": [
+            "Group"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/ArtifactResult/properties/Sha256/pattern",
+    "value": "^[0-9A-Fa-f]{64}$"
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Manifest/properties/ContractVersion/const",
+    "value": "1.3"
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/TestProject/properties/Path",
+    "value": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Project": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "Build": {
+              "const": "prebuilt"
+            },
+            "Configuration": {
+              "const": "Release"
+            }
+          },
+          "required": [
+            "Project",
+            "Build",
+            "Configuration"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/properties/TestBuild",
+    "value": {
+      "type": "object",
+      "properties": {
+        "RecordSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "InventorySha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "RecordSha256",
+        "InventorySha256"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

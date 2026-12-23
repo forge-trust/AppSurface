@@ -1,0 +1,46 @@
+# Protected test pilot smoke
+
+This fixture creates a standalone Git checkout with one Release VSTest project,
+a locked flat package feed and four selected cases out of six. The managed
+control is packaged before the checkout is committed. The native control and
+the unsafe transitive `RUNPATH` control are compiled outside the checkout.
+The source templates stay outside repository project discovery.
+
+## Local run
+
+Use a Linux ARM64 host with .NET 10, Python 3, Git, GCC and Docker access as a
+non-root user. Pull the pinned SDK image before running. The controller runs on
+the host and owns the Docker daemon; fixture containers receive no daemon socket.
+On an ARM64 Mac, `create-fixture.sh` uses a pinned GCC container to create the
+fixture. The protected gate still requires the Linux ARM64 worker proof.
+
+With absolute paths to the candidate CLI and the installed preview.15 CLI, run
+the following from the repository root. The root must be absent and its parent
+must already exist.
+
+```bash
+docker pull --platform linux/arm64 mcr.microsoft.com/dotnet/sdk@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e
+scripts/ci/prebuilt-tests/run.sh /absolute/fresh/pilot-root "$CANDIDATE_CLI" "$OLD_CLI"
+```
+
+To exercise a root already created by the fixture script, use
+`scripts/ci/prebuilt-tests/exercise.sh /absolute/pilot-root "$CANDIDATE_CLI" "$OLD_CLI"`.
+Each exercise needs fresh state and output directories, so use a newly created
+fixture root for another attempt. The scripts retain the root and rejection
+logs for inspection. The old executable is the `appsurface` tool installed from
+`ForgeTrust.AppSurface.Cli` version `0.2.0-preview.15`.
+
+The [host-side observer](./observe-docker.sh) forwards calls to the real Docker executable.
+It records only the project command names and checks the test flags. After teardown it reads
+the synthetic markers from the completed phase before the controller removes scratch.
+This instrumentation stays outside the packaged product. For a protected rehearsal, use
+the [manual workflow](../../../.github/workflows/prebuilt-test-pilot.yml) from protected main.
+
+The exercise checks the baseline gate, the four private case markers, unchanged
+build outputs after execution, a separate same-pin output replacement, rejection
+of the unsafe native control before discovery, old-reader compatibility and
+ordinary-policy rollback. The controller checks the MSBuild observation for each
+phase. Stage timings are printed to the console. The protected workflow must
+retain independent pins and use a reviewed controller and protected revision.
+The pull-request workflow is untrusted candidate smoke and cannot supply trusted
+rollout proof.

@@ -268,7 +268,7 @@ public sealed class EvidenceNamedPlanTests
         var changedPaths = new[] { new NormalizedDiffPath("src/a.cs") };
         var changed = change switch
         {
-            "version" => named with { ContractVersion = "1.3" },
+            "version" => named with { ContractVersion = "1.4" },
             "legacy1.0" => named with { ContractVersion = "1.0" },
             "legacy1.1" => named with { ContractVersion = "1.1" },
             "missing" => named with { RequestedProfileId = null },
@@ -341,7 +341,7 @@ public sealed class EvidenceNamedPlanTests
         Assert.True(EvidenceManifestBuilder.VerifyForGate(read.Plan, readManifest));
         Assert.False(EvidenceManifestBuilder.Verify(read.Plan, readManifest with { ContractVersion = "1.1" }));
         Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidenceManifest[]>(EvidenceCanonicalJson.Serialize(
-            new[] { readManifest with { ContractVersion = "1.3" } })));
+            new[] { readManifest with { ContractVersion = "1.4" } })));
     }
 
     [Theory]

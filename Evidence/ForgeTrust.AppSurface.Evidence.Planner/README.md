@@ -26,6 +26,15 @@ var plan = planner.Resolve(policy, [new NormalizedDiffPath("src/Orders/SubmitOrd
 
 Each [plan](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#contract-shape) owns read-only snapshots of its policy, selected declaration, and normalized paths. Call the planner again to capture edits to those inputs after resolution.
 
+### Protected Release selection
+
+A policy containing a [prebuilt project](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract)
+uses version 1.3 for every selection. Resolve the policy as usual. A selected prebuilt project requires a further
+step before its plan is usable. The [protected workflow](../../guides/evidencehost-cookbook.md#protected-release-test-pilot)
+validates the preparation record and inventory. The internal `BindTestBuild` method includes both digests when
+recomputing `PlanDigest`. Replay resolves the policy again, applies that binding exactly once and compares the
+digest, including any changed paths and patch. Replay alone cannot establish which binaries were used.
+
 ### Named profile selection
 
 Use `EvidencePlanner.ResolveProfile(EvidencePolicy policy, string profileId)` when a trusted caller already knows which declared profile must run, such as a protected scheduled or manually dispatched workflow. The method validates the whole policy and selects the declaration whose ID exactly and case-sensitively matches `profileId`. It accepts the declared conservative profile when explicitly named. It does not evaluate path rules, apply conservative fallback, or combine profiles.

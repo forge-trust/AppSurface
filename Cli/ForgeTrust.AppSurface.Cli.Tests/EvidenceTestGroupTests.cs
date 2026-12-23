@@ -118,7 +118,7 @@ public sealed class EvidenceTestGroupTests
         // EvidenceTestProjectJsonConverter writes the entry by hand, so a property it does not know is dropped from
         // policies, plans and their digests without an error. Extend the converter before updating this list.
         Assert.Equal(
-            ["Filter", "Group", "MinimumTests", "Path"],
+            ["Filter", "Group", "MinimumTests", "Path", "Prebuilt"],
             typeof(EvidenceTestProject).GetProperties().Select(property => property.Name).Order(StringComparer.Ordinal));
     }
 

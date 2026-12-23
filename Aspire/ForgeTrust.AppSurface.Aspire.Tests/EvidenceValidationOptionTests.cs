@@ -144,7 +144,9 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["scoped-routes --repository"] = AnyNonblank,
         ["scoped-routes --mode"] = "fix",
         ["schema-generate --repository"] = AnyNonblank,
+        ["schema-generate --contract-version"] = "1.4",
         ["schema-verify --repository"] = AnyNonblank,
+        ["schema-verify --contract-version"] = "1.4",
     };
 
     private readonly string _root = Directory.CreateTempSubdirectory("appsurface-validation-options-").FullName;

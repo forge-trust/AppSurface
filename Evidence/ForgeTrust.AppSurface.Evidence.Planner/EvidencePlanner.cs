@@ -90,7 +90,48 @@ public sealed class EvidencePlanner
         var replayedPlan = plan.RequestedProfileId is { } profileId
             ? ResolveProfile(plan.PolicySnapshot!, profileId)
             : ResolveCore(plan.PolicySnapshot!, plan.ChangedPaths, plan.PatchSha256);
+        if (plan.TestBuild is { } binding)
+        {
+            if (!replayedPlan.SelectsPrebuiltTests() || !binding.IsValid())
+            {
+                return false;
+            }
+
+            replayedPlan = BindTestBuild(replayedPlan, binding);
+        }
+
+        if (replayedPlan.SelectsPrebuiltTests() && plan.TestBuild is null)
+        {
+            return false;
+        }
+
         return string.Equals(replayedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal);
+    }
+
+    /// <summary>Binds a freshly resolved prebuilt draft to independently verified build identities.</summary>
+    /// <param name="plan">The unbound result of resolving a policy that selects prebuilt tests.</param>
+    /// <param name="binding">Canonical digests of the verified record and output inventory.</param>
+    /// <returns>A new plan with its canonical digest recomputed.</returns>
+    /// <exception cref="ArgumentNullException">The plan or binding is null.</exception>
+    /// <exception cref="ArgumentException">The draft or binding is invalid, or the plan is already bound.</exception>
+    internal static EvidencePlan BindTestBuild(EvidencePlan plan, EvidenceTestBuildBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(binding);
+        if (!plan.SelectsPrebuiltTests() || plan.TestBuild is not null || !binding.IsValid()
+            || !string.Equals(plan.PlanDigest, EvidenceDigest.CanonicalSha256(plan with { PlanDigest = string.Empty }), StringComparison.Ordinal))
+        {
+            throw new ArgumentException("A valid unbound prebuilt draft and canonical build digests are required.");
+        }
+
+        var bound = plan with { TestBuild = binding, PlanDigest = string.Empty };
+        bound = bound with { PlanDigest = EvidenceDigest.CanonicalSha256(bound) };
+        if (!EvidenceManifestBuilder.VerifyPlanIntegrity(bound))
+        {
+            throw new ArgumentException("The prebuilt draft is invalid.", nameof(plan));
+        }
+
+        return bound;
     }
 
     private static EvidencePlan ResolveCore(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> changedPaths,
@@ -159,7 +200,8 @@ public sealed class EvidencePlanner
             .Distinct(StringComparer.Ordinal)
             .OrderBy(static id => id, StringComparer.Ordinal)
             .ToArray());
-        var contractVersion = requestedProfileId is not null
+        var contractVersion = EvidenceContractVersions.RequiresVersion13(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V13
+            : requestedProfileId is not null
             || EvidenceContractVersions.RequiresVersion12(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V12
             : EvidenceContractVersions.RequiresVersion11(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V11
             : EvidencePlan.CurrentContractVersion;

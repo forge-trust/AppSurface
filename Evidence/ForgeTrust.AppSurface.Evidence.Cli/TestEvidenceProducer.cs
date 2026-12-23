@@ -7,6 +7,12 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Cli;
 
+/// <summary>Protected build identity and isolated execution channel for a prebuilt test selection.</summary>
+/// <param name="Binding">The independently pinned build record and output inventory digests.</param>
+/// <param name="Framework">The single target framework recorded by preparation.</param>
+/// <param name="Runner">The host-owned runner that checks the sealed inputs around each child.</param>
+internal sealed record PrebuiltTestExecution(EvidenceTestBuildBinding Binding, string Framework, IChildProcessRunner Runner);
+
 /// <summary>
 /// Options a host supplies to <see cref="TestEvidenceProducer"/>.
 /// </summary>
@@ -25,6 +31,9 @@ internal sealed record TestEvidenceProducerOptions(string RepositoryRoot)
 
     /// <summary>Gets whether NuGet restore uses locked mode. Defaults to <see langword="false"/>.</summary>
     public bool LockedMode { get; init; }
+
+    /// <summary>Gets the protected build execution channel, or null for an ordinary restore and build.</summary>
+    public PrebuiltTestExecution? Prebuilt { get; init; }
 
     /// <summary>Gets the <c>dotnet</c> host used for every child process. Defaults to <c>dotnet</c> on PATH.</summary>
     public string DotnetPath { get; init; } = "dotnet";
@@ -91,6 +100,11 @@ internal sealed record TestProjectOutcome(
 /// always:        write test-receipt.json, then delete scratch
 /// </code>
 /// <para>
+/// A prebuilt selection uses the host's isolated runner for evaluation, discovery and execution. It skips restore
+/// and build, requires a matching protected build binding, and writes a version 2 receipt. It never falls back to
+/// ordinary execution or exposes runner commands and details.
+/// </para>
+/// <para>
 /// The producer owns a deadline earlier than the declared timeout so it can still write the receipt: the declared
 /// timeout minus a reserve of one tenth, rounded up to whole seconds, at least 1 and at most 30 seconds. Every
 /// declared project is attempted even after an earlier one is incomplete, so the receipt is whole.
@@ -113,7 +127,9 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
     /// <param name="id">The producer declaration id this instance handles.</param>
     /// <param name="options">Host options.</param>
     public TestEvidenceProducer(string id, TestEvidenceProducerOptions options)
-        : this(id, options, new DotnetCliTestRunSource(new BoundedChildProcessRunner(), options.DotnetPath, options.Configuration, options.LockedMode))
+        : this(id, options, new DotnetCliTestRunSource(
+            options.Prebuilt?.Runner ?? new BoundedChildProcessRunner(),
+            options.DotnetPath, options.Configuration, options.LockedMode, options.Prebuilt?.Framework))
     {
     }
 
@@ -155,11 +171,18 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         var declared = context.Producer.Test?.Projects
             ?? throw new InvalidOperationException($"Producer '{context.Producer.Id}' has no test declaration.");
         var started = context.TimeProvider.GetTimestamp();
-        var scratch = _options.ScratchRoot ?? Path.Join(Path.GetTempPath(), "appsurface-test-evidence-" + Guid.NewGuid().ToString("N"));
-        var outcomes = new TestProjectOutcome?[declared.Count];
-        var discovered = new (int Count, string? SelectionSha256)[declared.Count];
         LastProjects = [];
         LastTracePath = null;
+        if (!MatchesBuildSelection(context, declared))
+        {
+            return new EvidenceProducerResult(context.Producer.Id, EvidenceProducerOutcome.Unavailable, [],
+                "The test producer selection does not match the protected build. No coverage claim was made.");
+        }
+
+        var scratch = _options.ScratchRoot ?? PathUtils.PathUnder(Path.GetTempPath(), "appsurface-test-evidence-" + Guid.NewGuid().ToString("N"));
+        var outcomes = new TestProjectOutcome?[declared.Count];
+        var discovered = new (int Count, string? SelectionSha256)[declared.Count];
+        var timings = _options.Prebuilt is null ? null : declared.Select(static _ => new TestPhaseTimings()).ToArray();
         try
         {
             CreateScratch(scratch);
@@ -168,7 +191,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             var inFlight = -1;
             try
             {
-                await RunProjectsAsync(declared, outcomes, discovered, scratch, index => inFlight = index, linked.Token).ConfigureAwait(false);
+                await RunProjectsAsync(declared, outcomes, discovered, scratch, timings, context.TimeProvider, index => inFlight = index, linked.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
@@ -186,9 +209,17 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
                 }
             }
 
-            var projects = outcomes.Select(static outcome => outcome!).ToArray();
+            var projects = outcomes.Select(outcome => _options.Prebuilt is null
+                ? outcome!
+                : outcome! with { Command = [], Detail = null }).ToArray();
             LastProjects = projects;
-            var artifacts = await WriteReceiptAsync(context, projects).ConfigureAwait(false);
+            var artifacts = await WriteReceiptAsync(context, projects, _options.Prebuilt, timings).ConfigureAwait(false);
+            if (_options.Prebuilt is not null && Directory.Exists(scratch))
+            {
+                // A successful protected run must not leave the private TRX behind.
+                Directory.Delete(scratch, recursive: true);
+            }
+
             var outcomeValue = TestRunReasons.Aggregate(projects.Select(static project => project.Reason));
             return new EvidenceProducerResult(
                 context.Producer.Id,
@@ -200,7 +231,8 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            LastTracePath = TryWriteTrace(exception);
+            // A protected runner may carry private host paths or container diagnostics in exceptions.
+            LastTracePath = _options.Prebuilt is null ? TryWriteTrace(exception) : null;
             return new EvidenceProducerResult(
                 context.Producer.Id,
                 EvidenceProducerOutcome.Unavailable,
@@ -215,11 +247,36 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         }
     }
 
+    private bool MatchesBuildSelection(EvidenceProducerContext context, IReadOnlyList<EvidenceTestProject> declared)
+    {
+        var build = context.Plan.TestBuild;
+        var execution = _options.Prebuilt;
+        if (build is null && execution is null)
+        {
+            return declared.All(static project => !project.Prebuilt)
+                && !context.Plan.Profile.Producers.Any(static producer => producer.Test?.Projects.Any(static project => project.Prebuilt) == true);
+        }
+
+        // The pilot binds exactly one selected producer and one single-target project.
+        var selected = context.Plan.Profile.Producers.Count == 1 ? context.Plan.Profile.Producers[0] : null;
+        var planned = selected?.Test?.Projects;
+        return build is not null && execution is not null && build == execution.Binding
+            && selected is not null && selected.Kind == EvidenceTestProducerContract.Kind
+            && selected.Id == context.Producer.Id && Id == context.Producer.Id
+            && planned?.Count == 1 && declared.Count == 1 && declared[0].Prebuilt && planned[0] == declared[0]
+            && !_options.LockedMode && _options.Configuration == TestEvidenceProducerOptions.DefaultConfiguration
+            && _options.DotnetPath == "dotnet" && execution.Runner is not null
+            && TestBuildReceipt.IsSha256(build.RecordSha256) && TestBuildReceipt.IsSha256(build.InventorySha256)
+            && TestBuildReceipt.IsFramework(execution.Framework);
+    }
+
     private async Task RunProjectsAsync(
         IReadOnlyList<EvidenceTestProject> declared,
         TestProjectOutcome?[] outcomes,
         (int Count, string? SelectionSha256)[] discovered,
         string scratch,
+        TestPhaseTimings[]? timings,
+        TimeProvider clock,
         Action<int> setInFlight,
         CancellationToken cancellationToken)
     {
@@ -263,7 +320,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             }
 
             setInFlight(index);
-            outcomes[index] = await RunProjectAsync(declared[index], project, index, declared.Count, discovered, scratch, cancellationToken).ConfigureAwait(false);
+            outcomes[index] = await RunProjectAsync(declared[index], project, index, declared.Count, discovered, scratch, timings?[index], clock, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -274,24 +331,30 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         int count,
         (int Count, string? SelectionSha256)[] discovered,
         string scratch,
+        TestPhaseTimings? timings,
+        TimeProvider clock,
         CancellationToken cancellationToken)
     {
-        Report(index, count, "restoring");
-        var restore = await _source.RestoreAsync(project, cancellationToken).ConfigureAwait(false);
-        if (restore.Failure is { } restoreFailure)
+        if (_options.Prebuilt is null)
         {
-            return Outcome(declared, restoreFailure, restore);
-        }
+            Report(index, count, "restoring");
+            var restore = await _source.RestoreAsync(project, cancellationToken).ConfigureAwait(false);
+            if (restore.Failure is { } restoreFailure)
+            {
+                return Outcome(declared, restoreFailure, restore);
+            }
 
-        Report(index, count, "building");
-        var build = await _source.BuildAsync(project, cancellationToken).ConfigureAwait(false);
-        if (build.Failure is { } buildFailure)
-        {
-            return Outcome(declared, buildFailure, build);
+            Report(index, count, "building");
+            var build = await _source.BuildAsync(project, cancellationToken).ConfigureAwait(false);
+            if (build.Failure is { } buildFailure)
+            {
+                return Outcome(declared, buildFailure, build);
+            }
         }
 
         Report(index, count, "discovering");
-        var inventory = await _source.DiscoverAsync(project, cancellationToken).ConfigureAwait(false);
+        var inventory = await MeasureAsync(() => _source.DiscoverAsync(project, cancellationToken), clock,
+            timings is null ? null : value => timings.DiscoveryMilliseconds = value).ConfigureAwait(false);
         if (inventory.Step.Failure is { } discoveryFailure)
         {
             return Outcome(declared, discoveryFailure, inventory.Step);
@@ -301,7 +364,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         // discovery did not finish.
         var selection = declared.Group is null ? null : ComputeSelectionSha256(inventory.Identities);
         discovered[index] = (inventory.Identities.Count, selection);
-        var outcome = await RunDiscoveredAsync(declared, project, inventory, index, count, scratch, cancellationToken).ConfigureAwait(false);
+        var outcome = await RunDiscoveredAsync(declared, project, inventory, index, count, scratch, timings, clock, cancellationToken).ConfigureAwait(false);
         return outcome with { SelectionSha256 = selection };
     }
 
@@ -312,6 +375,8 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         int index,
         int count,
         string scratch,
+        TestPhaseTimings? timings,
+        TimeProvider clock,
         CancellationToken cancellationToken)
     {
         if (inventory.Identities.Count == 0)
@@ -320,7 +385,9 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         }
 
         Report(index, count, $"running {inventory.Identities.Count} tests");
-        var results = await _source.RunAsync(project, PathUtils.PathUnder(scratch, $"results-{index}"), cancellationToken).ConfigureAwait(false);
+        var results = await MeasureAsync(
+            () => _source.RunAsync(project, PathUtils.PathUnder(scratch, $"results-{index}"), cancellationToken),
+            clock, timings is null ? null : value => timings.ExecutionMilliseconds = value).ConfigureAwait(false);
         if (results.Step.Failure is { } runFailure)
         {
             return Outcome(declared, runFailure, results.Step) with
@@ -329,12 +396,38 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             };
         }
 
+        var started = timings is null ? 0 : clock.GetTimestamp();
         var reconciliation = TestRunReconciler.Reconcile(inventory.Identities, results.Results, declared.MinimumTests ?? 1);
+        if (timings is not null)
+        {
+            timings.ReconciliationMilliseconds = ElapsedMilliseconds(clock, started);
+        }
         return Outcome(declared, reconciliation.Reason, results.Step with { Phase = "reconcile" }) with
         {
             Counts = reconciliation.Counts,
         };
     }
+
+    private static async Task<T> MeasureAsync<T>(Func<Task<T>> action, TimeProvider clock, Action<long>? record)
+    {
+        if (record is null)
+        {
+            return await action().ConfigureAwait(false);
+        }
+
+        var started = clock.GetTimestamp();
+        try
+        {
+            return await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            record(ElapsedMilliseconds(clock, started));
+        }
+    }
+
+    private static long ElapsedMilliseconds(TimeProvider clock, long started) =>
+        Math.Max(0, (long)clock.GetElapsedTime(started).TotalMilliseconds);
 
     /// <summary>Computes the selection digest recorded for a group entry.</summary>
     /// <remarks>
@@ -384,7 +477,9 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             Group = declared.Group,
         };
 
-    private static async Task<IReadOnlyList<EvidenceArtifactResult>?> WriteReceiptAsync(EvidenceProducerContext context, IReadOnlyList<TestProjectOutcome> projects)
+    private static async Task<IReadOnlyList<EvidenceArtifactResult>?> WriteReceiptAsync(
+        EvidenceProducerContext context, IReadOnlyList<TestProjectOutcome> projects,
+        PrebuiltTestExecution? prebuilt, TestPhaseTimings[]? timings)
     {
         if (context.Artifacts is null)
         {
@@ -395,7 +490,8 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         var artifact = await context.Artifacts.WriteAsync(
             EvidenceTestProducerContract.ReceiptSlotLogicalName,
             ReceiptRelativePath,
-            SerializeReceipt(projects),
+            prebuilt is null ? SerializeReceipt(projects)
+                : SerializeReceipt(projects, context.Producer.Id, prebuilt.Binding, prebuilt.Framework, timings!),
             CancellationToken.None).ConfigureAwait(false);
         return [artifact];
     }
@@ -411,16 +507,36 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
     /// </remarks>
     /// <param name="projects">Per-project outcomes in declaration order.</param>
     /// <returns>UTF-8 JSON bytes.</returns>
-    internal static byte[] SerializeReceipt(IReadOnlyList<TestProjectOutcome> projects)
+    internal static byte[] SerializeReceipt(IReadOnlyList<TestProjectOutcome> projects) => SerializeReceipt(projects, null, null, null, null);
+
+    /// <summary>Writes the canonical ordinary or protected receipt in declaration order.</summary>
+    /// <param name="projects">Per-project outcomes without test identities.</param>
+    /// <param name="producerId">The protected producer ID, or null for version 1.</param>
+    /// <param name="binding">The protected build binding, or null for version 1.</param>
+    /// <param name="framework">The protected target framework.</param>
+    /// <param name="timings">Per-project phase durations for version 2.</param>
+    /// <returns>Canonical UTF-8 JSON bytes.</returns>
+    internal static byte[] SerializeReceipt(
+        IReadOnlyList<TestProjectOutcome> projects, string? producerId, EvidenceTestBuildBinding? binding,
+        string? framework, TestPhaseTimings[]? timings)
     {
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
-            writer.WriteNumber("schemaVersion", 1);
-            writer.WriteStartArray("projects");
-            foreach (var project in projects)
+            writer.WriteNumber("schemaVersion", binding is null ? 1 : 2);
+            if (binding is not null)
             {
+                writer.WriteString("producerId", producerId);
+                writer.WriteString("recordSha256", binding.RecordSha256);
+                writer.WriteString("inventorySha256", binding.InventorySha256);
+                writer.WriteString("configuration", TestEvidenceProducerOptions.DefaultConfiguration);
+                writer.WriteString("framework", framework);
+            }
+            writer.WriteStartArray("projects");
+            for (var index = 0; index < projects.Count; index++)
+            {
+                var project = projects[index];
                 writer.WriteStartObject();
                 writer.WriteString("path", project.Path);
                 if (project.FilterSha256 is null)
@@ -461,6 +577,12 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
                     writer.WriteString("subReason", project.SubReason);
                 }
 
+                if (timings is not null)
+                {
+                    writer.WriteNumber("discoveryMilliseconds", timings[index].DiscoveryMilliseconds);
+                    writer.WriteNumber("executionMilliseconds", timings[index].ExecutionMilliseconds);
+                    writer.WriteNumber("reconciliationMilliseconds", timings[index].ReconciliationMilliseconds);
+                }
                 writer.WriteEndObject();
             }
 

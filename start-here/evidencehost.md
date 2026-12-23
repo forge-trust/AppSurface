@@ -1,5 +1,9 @@
 # EvidenceHost: risk-mediated CI without coverage theater
 
+Already building a test project in a protected job? The [Release test pilot](../guides/evidencehost-cookbook.md#protected-release-test-pilot)
+can use those binaries when AppSurface controls that build. Each run discovers and executes tests again.
+Keep your ordinary test gate until you have verified the worker and measured the full cost.
+
 For local producer reuse, complete public API reference, prepared-host recipe, recovery decisions, and pitfalls, continue to the [Evidence producer reuse guide](../guides/evidence-reuse.md). Reuse is opt-in and never upgrades local restored results into gate-eligible claims.
 
 EvidenceHost is AppSurface's contract-first approach to CI evidence. Its purpose is simple: make a meaningful change visibly prove the risk it introduces, while allowing an explicitly low-risk change to pass without someone inventing tests for incidental lines.
