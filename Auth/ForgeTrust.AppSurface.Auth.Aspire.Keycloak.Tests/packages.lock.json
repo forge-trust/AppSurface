@@ -718,7 +718,10 @@
       "forgetrust.appsurface.auth.aspire.keycloak.realmreadyworker": {
         "type": "Project",
         "dependencies": {
-          "ForgeTrust.AppSurface.Auth.Keycloak": "[0.1.0, )"
+          "CliFx": "[3.0.0, )",
+          "ForgeTrust.AppSurface.Auth.Keycloak": "[0.1.0, )",
+          "ForgeTrust.AppSurface.Console": "[0.1.0, )",
+          "ForgeTrust.AppSurface.Core": "[0.1.0, )"
         }
       },
       "forgetrust.appsurface.auth.aspnetcore": {

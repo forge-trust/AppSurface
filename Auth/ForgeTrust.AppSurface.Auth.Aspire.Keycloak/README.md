@@ -138,7 +138,12 @@ Keycloak healthy -> RealmReady -> identity-bootstrap -> candidate-fixture -> web
 ### Realm-ready worker package payload
 
 The [package build](ForgeTrust.AppSurface.Auth.Aspire.Keycloak.csproj) publishes the existing finite worker as a
-framework-dependent `net10.0` DLL, with no apphost, self-contained runtime or single-file bundling. Its project now references only the pure Keycloak library; the existing assembly name is retained for resolver compatibility. It packages the
+framework-dependent `net10.0` DLL, with no apphost, self-contained runtime or single-file bundling. The
+[worker project](realm-ready/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.RealmReadyWorker.csproj) references
+[Auth.Keycloak](../ForgeTrust.AppSurface.Auth.Keycloak/README.md), [Console](../../Console/ForgeTrust.AppSurface.Console/README.md),
+[Core](../../ForgeTrust.AppSurface.Core/README.md) and [CliFx](https://github.com/Tyrrrz/CliFx).
+Its assembly name retains `Aspire.Keycloak` for resolver compatibility. The worker has no dependency on the
+adapter or Aspire libraries. The adapter packages the
 complete publish directory under `tools/net10.0/any/realm-ready/`, including dependency assemblies, satellite
 resources and runtime-specific subdirectories. The worker host must provide a compatible `Microsoft.NETCore.App` 10 runtime; see [.NET framework-dependent deployment](https://learn.microsoft.com/en-us/dotnet/core/deploying/).
 The `any` directory describes the portable payload layout, and does not establish support on every platform.
@@ -183,14 +188,45 @@ copy of the shared muxer.
 `RestoreRealmReadyWorker` restores the worker during the adapter's explicit Restore phase. `BuildRealmReadyWorker`
 publishes into a fresh subdirectory of the SDK's intermediate output path for that pack. A `pack --no-restore` therefore
 uses the worker assets from an earlier restore and does not initiate another restore. The parent pack build supplies
-the pure-library output first; the nested worker publish disables project-reference builds to reuse that matching
+the referenced project outputs first. The nested worker publish disables project-reference builds to reuse that matching
 output. The worker no longer has a reference back to its adapter. Use a normal build-enabled pack after source changes.
 A `--no-build` pack requires matching, previously built project-reference outputs.
+
+The [native coverage jobs](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) set
+`AppSurfaceKeycloakWorkerBuildRoot` to keep worker build outputs outside the checkout. The worker maps the relocated
+intermediate directory to `realm-ready/obj/` in its debug symbols so [coverage fan-in](../../guides/coverage-fan-in.md)
+can resolve CliFx-generated sources under the repository root. The files stay in the external build directory.
 
 AppHosts that reference the adapter project get the same worker publish payload under
 `appsurface-keycloak-realm-ready/` through the SDK's project-reference output and publish copy steps.
 Supervised startup requires a dedicated worker directory so container staging copies only that payload.
 The flat worker-file lookup remains available for the legacy readiness command.
+
+### Internal worker protocol
+
+Use the AppHost APIs to launch the worker. The [entry point](realm-ready/Program.cs) translates the exact
+case-sensitive `--appsurface-keycloak-` prefix and mode into a [Console command](realm-ready/WorkerCommands.cs).
+The adapter passes the remaining arguments positionally. Even `--help` in a path position is a literal filename.
+The worker runs one command without starting a Generic Host. Only the two metadata commands write stdout,
+each as one JSON line. Safe diagnostics go to stderr. Unknown modes and wrong argument counts exit `1` silently.
+
+| Mode after the prefix | Positional arguments in order | Outcome |
+| --- | --- | --- |
+| `realm-ready` | None | Read environment inputs and verify the public baseline within 120 seconds. |
+| `reconcile` | Desired file, bindings file, receipt file | Report ready with exit `0`, a non-ready result with `20`, or a boundary failure with `70`. |
+| `memory-anchor` | Input file, ready file | Hold the [sealed reference](../../docs/sealed-client-credential-reference.md) until normal cancellation, then exit `0`. |
+| `fenced-memory-anchor` | Input file, ready file, port, owner ID | Hold the reference under the owner heartbeat. |
+| `owner-fence` | Ready path, port, owner ID | Publish the listening marker without creating a credential. |
+| `volume-incarnation` | None | Read the [root identity](../../docs/local-keycloak-volume-identity.md) at `/volume`. |
+| `volume-ownership` | None | Report the root identity and owner, plus the pinned database owner when present. |
+| `initialize-volume` | UID, optional root identity JSON | Initialize an empty mount for a nonzero UID below `uint.MaxValue`. Only legacy fixtures omit the identity. |
+
+Success exits `0` and ordinary failure exits `1`. Fenced modes exit `71` on owner loss or initial fence expiry.
+SIGTERM and Ctrl+C cancel asynchronous commands. Cancellation that reaches the entry point exits `124`.
+When reconciliation returns a cancellation result, it follows the usual non-ready receipt path.
+The [volume commands](realm-ready/AppSurfaceKeycloakVolumeCommands.cs) and the dispatcher's fallback report
+ordinary failures without printing exception messages or private paths. Out-of-memory, stack overflow and
+access violation exceptions bypass these handlers. A missing diagnostic alone never indicates success.
 
 The default `RealmReady()` gate verifies the read-only public-client baseline. Configured registration checks
 same-AppHost administrator, client, and enabled provider secret bindings before resolving any values.
@@ -205,7 +241,10 @@ unset, the worker uses platform TLS validation.
 Configured mode uses `--appsurface-keycloak-reconcile <desired.json> <private-bindings.json> <result.json>`
 internally. The private bindings carry administrator and provider credentials and, for confidential clients,
 a credential reference. Arguments identify files, and public OIDC configuration carries only nonsecret
-values. The worker qualifies the receipt destination before loading configuration. A
+values. The worker rejects directory destinations and probes the parent before loading configuration.
+It uses [PathUtils.PathUnder](../../ForgeTrust.AppSurface.Core/PathUtils.Lexical.cs) for exclusive temporary
+files in that directory. The existing receipt stays readable until the complete sibling replaces its directory
+entry, including when that entry is a symlink. A
 boundary failure returns exit `70` and reports `WorkerBoundaryFailure` on stderr, including the
 `receipt-publication` stage when publication fails. When the qualified destination accepts a failure receipt,
 it contains the code, stage, exception type, and timing. The command and receipt shape are internal.

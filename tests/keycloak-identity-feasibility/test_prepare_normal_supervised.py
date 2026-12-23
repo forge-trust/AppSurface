@@ -592,11 +592,13 @@ class PackedWorkerSmokeStagingTests(unittest.TestCase):
                         original.write_bytes(b"replacement input")
 
             with patch.object(smoke, "FIXTURE", fixture), patch.object(ZipFile, "read", new=replace_after_worker_read), \
+                    patch.object(smoke, "prove_worker_dispatch") as dispatch, \
                     patch.object(smoke, "prove_publish", side_effect=stage_layout):
                 upgrade_build_files = smoke.prove_archive_layouts(
                     root / "dotnet", "osx-arm64", candidate, core, worker_publish, root, sdk_pin=sdk_pin_bytes
                 )
 
+            dispatch.assert_called_once_with(root / "dotnet", expected_payload, root / "worker-dispatch")
             self.assertFalse(replacement.exists())
             self.assertCountEqual([f"buildTransitive/{name}" for name in build_names], build_reads)
             self.assertEqual(dict.fromkeys(build_names, b"original build file"), upgrade_build_files)
