@@ -3,7 +3,6 @@ using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Docs.ConsumerFixture;
 using ForgeTrust.AppSurface.Docs.Standalone;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -110,19 +109,9 @@ public sealed class AppSurfaceDocsInProcessHostTests
         AssertDefaultJsonReload(defaulted, expected: invocation.GetValue<bool>("hostBuilder:reloadConfigOnChange"));
     }
 
-    private static void AssertDefaultJsonReload(IHost host, bool expected)
-    {
-        var configuration = Assert.IsAssignableFrom<IConfigurationRoot>(
-            host.Services.GetRequiredService<IConfiguration>());
-        var providers = configuration.Providers.OfType<JsonConfigurationProvider>()
-            .Where(provider => provider.Source.Path is "appsettings.json" or "appsettings.Development.json")
-            .ToArray();
-
-        Assert.Equal(2, providers.Length);
-        Assert.Contains(providers, provider => provider.Source.Path == "appsettings.json");
-        Assert.Contains(providers, provider => provider.Source.Path == "appsettings.Development.json");
-        Assert.All(providers, provider => Assert.Equal(expected, provider.Source.ReloadOnChange));
-    }
+    private static void AssertDefaultJsonReload(IHost host, bool expected) =>
+        AppSurfaceDocsHostAssertions.AssertDefaultJsonReload(
+            host.Services.GetRequiredService<IConfiguration>(), "appsettings.Development.json", expected);
 
     [Fact]
     public void CreateHostArgs_ForwardsAdditionalArgumentsAfterDefaults()

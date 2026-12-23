@@ -8,6 +8,7 @@ using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using Xunit.Sdk;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageRunSettingsFixture;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -411,31 +412,16 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         {
             // The two files deliberately share a name and disagree on both the reload value and
             // a sibling variable, so a wrong base directory is visible at test-host startup.
-            foreach (var (path, value, marker) in new[]
-                     {
-                         ("probe.runsettings", "false", "invocation"),
-                         ("Probe/probe.runsettings", "true", "project")
-                     })
-            {
-                _directory.WriteFile(path, $$"""
-                    <RunSettings><RunConfiguration><EnvironmentVariables>
-                      <{{DotNetKey}}>{{value}}</{{DotNetKey}}><T5_SIBLING>{{marker}}</T5_SIBLING>
-                    </EnvironmentVariables></RunConfiguration></RunSettings>
-                    """);
-            }
-            foreach (var (name, key, value) in new[]
-                     {
-                         ("unset", "", ""), ("on", DotNetKey, "true"), ("off", DotNetKey, "false"),
-                         ("web", WebKey, "true")
-                     })
-            {
-                _directory.WriteFile("Probe/" + name + ".runsettings", $$"""
-                    <RunSettings><RunConfiguration><EnvironmentVariables>
-                      <T5_SIBLING>kept</T5_SIBLING>
-                      {{(key.Length == 0 ? "" : $"<{key}>{value}</{key}>")}}
-                    </EnvironmentVariables></RunConfiguration></RunSettings>
-                    """);
-            }
+            var probe = TestPathUtils.PathUnder(Root, "Probe");
+            WriteSettings(Root, "probe.runsettings", (DotNetKey, "false"), ("T5_SIBLING", "invocation"));
+            WriteSettings(probe, "probe.runsettings", (DotNetKey, "true"), ("T5_SIBLING", "project"));
+
+            var sibling = ("T5_SIBLING", "kept");
+            WriteSettings(probe, "unset.runsettings", sibling);
+            WriteSettings(probe, "on.runsettings", sibling, (DotNetKey, "true"));
+            WriteSettings(probe, "off.runsettings", sibling, (DotNetKey, "false"));
+            WriteSettings(probe, "web.runsettings", sibling, (WebKey, "true"));
+
             _directory.WriteFile("Probe/Probe.cs", """
                 using System;
                 using System.IO;

@@ -5276,11 +5276,9 @@ public sealed partial class CoverageRunTests
         };
         foreach (var framework in new[] { "net9.0", "net10.0" })
         {
-            runner.CapabilityOutputsByFramework[framework] = JsonSerializer.Serialize(new
-            {
-                Properties = new { Configuration = "Debug", TargetFramework = framework, TargetFrameworks = "net9.0;net10.0" },
-                Items = new { PackageReference = new[] { new { Identity = "coverlet.collector" } } },
-            });
+            runner.CapabilityOutputsByFramework[framework] = CoverageCapabilityFixture.WithPackageReferences(
+                new { Configuration = "Debug", TargetFramework = framework, TargetFrameworks = "net9.0;net10.0" },
+                "coverlet.collector");
         }
         return runner;
     }

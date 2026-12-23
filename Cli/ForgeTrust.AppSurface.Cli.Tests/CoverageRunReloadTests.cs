@@ -2,6 +2,7 @@ using System.Text.Json;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageRunSettingsFixture;
 using Reload = ForgeTrust.AppSurface.Evidence.Coverage.TestConfigurationReload;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -9,11 +10,10 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// <summary>Exercises both drivers from project selection through normalization with observable child requests.</summary>
 public sealed partial class CoverageRunTests
 {
-    private static string ReloadCapability(string framework, string? path) => JsonSerializer.Serialize(new
-    {
-        Properties = new { Configuration = "Debug", TargetFramework = framework, TargetFrameworks = "net9.0;net10.0", VSTestSetting = path ?? "" },
-        Items = new { PackageReference = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } } },
-    });
+    private static string ReloadCapability(string framework, string? path) =>
+        CoverageCapabilityFixture.WithPackageReferences(
+            new { Configuration = "Debug", TargetFramework = framework, TargetFrameworks = "net9.0;net10.0", VSTestSetting = path ?? "" },
+            "coverlet.collector", "coverlet.msbuild");
 
     private static RecordingCoverageRunProcessRunner ReloadRunner(TempDirectory repo, string? first, string? second)
     {
@@ -21,9 +21,8 @@ public sealed partial class CoverageRunTests
         foreach (var (framework, setting) in new[] { ("net9.0", first), ("net10.0", second) })
         {
             var key = setting == "web" ? Reload.AspNetCoreKey : Reload.DotNetKey;
-            var value = setting == "web" ? "true" : setting;
             var path = setting is null ? null : repo.WriteFile(framework + ".runsettings",
-                $"<RunSettings><RunConfiguration><EnvironmentVariables><{key}>{value}</{key}></EnvironmentVariables></RunConfiguration></RunSettings>");
+                Settings(key, setting == "web" ? "true" : setting));
             runner.CapabilityOutputsByFramework[framework] = ReloadCapability(framework, path);
         }
         return runner;
@@ -128,7 +127,7 @@ public sealed partial class CoverageRunTests
         if (explicitBuild) runner.CapabilityOutputsByFramework["net9.0"] = ReloadCapability("net9.0", path);
         runner.BuildExitCodeProvider = _ =>
         {
-            File.WriteAllText(path, $"<RunSettings><RunConfiguration><EnvironmentVariables><{Reload.DotNetKey}>true</{Reload.DotNetKey}></EnvironmentVariables></RunConfiguration></RunSettings>");
+            File.WriteAllText(path, Settings(Reload.DotNetKey, "true"));
             return Task.FromResult(0);
         };
 
@@ -245,8 +244,7 @@ public sealed partial class CoverageRunTests
         using var console = new FakeInMemoryConsole();
         var runner = ReloadRunner(repo, "true", null);
         var key = Reload.DotNetKey.ToLowerInvariant();
-        repo.WriteFile("net9.0.runsettings",
-            $"<RunSettings><RunConfiguration><EnvironmentVariables><{key}>true</{key}></EnvironmentVariables></RunConfiguration></RunSettings>");
+        repo.WriteFile("net9.0.runsettings", Settings(key, "true"));
         var error = await Assert.ThrowsAsync<CoverageExecutionException>(() => CreateWorkflow(runner, new RecordingReportGenerator())
             .RunAsync(CreateRequest(TestProjects: [project]), console, CancellationToken.None));
         Assert.Contains("isolated fallback", error.Message, StringComparison.Ordinal);

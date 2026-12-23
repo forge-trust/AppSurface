@@ -662,14 +662,7 @@ public class WebStartupTests
             o.MapEndpoints = endpoints => { endpoints.MapGet("/test-direct", () => "Direct"); };
         });
 
-        var context = new StartupContext([], root);
-        var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
-
-        // Configure a dynamic port to avoid "address already in use" conflicts
-        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0")).WithTestWebConfigurationDefaults();
-
-        // Using StartAsync triggers the actual WebHost initialization which calls InitializeWebApplication
-        using var host = builder.Build();
+        using var host = BuildLoopbackHost(startup, root);
         await host.StartAsync();
 
         // Verify we can access the host effectively
@@ -914,6 +907,13 @@ public class WebStartupTests
         Assert.NotNull(host);
     }
 
+    // Configure just the listener. FixtureWebStartup already installed the web host and its reload defaults.
+    private static IHost BuildLoopbackHost(IAppSurfaceStartup startup, IAppSurfaceWebModule root) =>
+        startup.CreateHostBuilder(new StartupContext([], root))
+            .ConfigureHostConfiguration(config =>
+                config.AddInMemoryCollection([new(WebHostDefaults.ServerUrlsKey, "http://127.0.0.1:0")]))
+            .Build();
+
     /// <summary>Applies the test choice after ASP.NET registers its own deferred host sources.</summary>
     private abstract class FixtureWebStartup<TModule> : WebStartup<TModule>
         where TModule : IAppSurfaceWebModule, new()
@@ -976,11 +976,7 @@ public class WebStartupTests
             TModule root)
             where TModule : IAppSurfaceWebModule, new()
         {
-            var context = new StartupContext([], root);
-            var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
-            builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0")).WithTestWebConfigurationDefaults();
-
-            var host = builder.Build();
+            var host = BuildLoopbackHost(startup, root);
             await host.StartAsync();
 
             var server = host.Services.GetRequiredService<IServer>();
@@ -1352,13 +1348,7 @@ public class WebStartupTests
             };
         });
 
-        var context = new StartupContext([], root);
-        var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
-
-        // Configure a dynamic port to avoid "address already in use" conflicts
-        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0")).WithTestWebConfigurationDefaults();
-
-        using var host = builder.Build();
+        using var host = BuildLoopbackHost(startup, root);
         await host.StartAsync();
 
         Assert.True(directMappingInvoked);

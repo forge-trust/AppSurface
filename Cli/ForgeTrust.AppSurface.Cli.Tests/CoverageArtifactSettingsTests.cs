@@ -1,9 +1,9 @@
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Configuration.EnvironmentVariables;
 using static ForgeTrust.AppSurface.Cli.Tests.CoverageCapabilityFixture;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageRunSettingsFixture;
 using CoverageArtifactSettingsResult = ForgeTrust.AppSurface.Evidence.Coverage.CoverageArtifactSettingsResult;
 using CoverageRunProject = ForgeTrust.AppSurface.Evidence.Coverage.CoverageRunProject;
 using ReloadSource = ForgeTrust.AppSurface.Evidence.Coverage.TestConfigurationReload.Source;
@@ -345,20 +345,11 @@ public sealed class CoverageArtifactSettingsTests
     [InlineData("-property=RunSettingsFilePath=a", "RunSettingsFilePath=a")]
     public void PropertyHelpers_IdentifyJoinedAndSplitOptions(string argument, string payload)
     {
-        Assert.True(CoverageArtifactSettings.TryGetPropertyPayload(argument, out var actual));
+        Assert.True(CoverageTestArgumentSyntax.TryGetPropertyPayload(argument, out var actual));
         Assert.Equal(payload, actual);
-        Assert.False(CoverageArtifactSettings.IsSplitPropertyOption(argument));
-        Assert.True(CoverageArtifactSettings.IsSplitPropertyOption("--property"));
-        Assert.False(CoverageArtifactSettings.TryGetPropertyPayload("--property", out _));
-    }
-
-    private static string WriteSettings(string root, string name, params (string Name, string Value)[] variables)
-    {
-        var path = TestPathUtils.PathUnder(root, name);
-        var xml = new XElement("RunSettings", new XElement("RunConfiguration",
-            new XElement("EnvironmentVariables", variables.Select(variable => new XElement(variable.Name, variable.Value)))));
-        File.WriteAllText(path, xml.ToString(SaveOptions.DisableFormatting));
-        return path;
+        Assert.False(CoverageTestArgumentSyntax.IsSplitPropertyOption(argument));
+        Assert.True(CoverageTestArgumentSyntax.IsSplitPropertyOption("--property"));
+        Assert.False(CoverageTestArgumentSyntax.TryGetPropertyPayload("--property", out _));
     }
 
     private static TestReloadSnapshot.Target Reload(

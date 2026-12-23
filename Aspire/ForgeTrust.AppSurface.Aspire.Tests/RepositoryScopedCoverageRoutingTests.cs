@@ -71,6 +71,131 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     }
 
     [Fact]
+    public async Task OversizedUnion_SelectsAllRepositoryChecksAndReplaysEveryLane()
+    {
+        var policy = ReadPolicy();
+        var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
+        var count = EvidenceProfileLimits.MaximumProducers - conservative.Producers.Count + 1;
+        string[] paths = [PolicyPath, .. TestRoutePaths(policy).Take(count)];
+        var changes = paths.Select(path => new NormalizedDiffPath(path)).ToArray();
+        var failure = Assert.Throws<EvidencePlanningException>(() => new EvidencePlanner().Resolve(policy, changes));
+        Assert.Equal("ASEVD122", failure.Code);
+
+        var (plan, selection) = await PlanAsync(paths, "all");
+        Assert.Equal(EvidenceDigest.CanonicalSha256(conservative), EvidenceDigest.CanonicalSha256(plan.Profile));
+        Assert.Contains("conservative:" + conservative.Id, plan.MatchedRuleIds);
+        Assert.True(selection.GetProperty("requiresNativeCoverage").GetBoolean());
+        Assert.False(selection.GetProperty("requiresScopedCoverage").GetBoolean());
+        Assert.Equal(plan.PlanDigest, RepositoryEvidenceWorkflow.ResolveScope(policy, changes.Reverse().ToArray(), "all").PlanDigest);
+        Assert.Equal(plan.PlanDigest, new EvidencePlanner().Resolve(plan.PolicySnapshot!, changes).PlanDigest);
+
+        foreach (var scope in new[] { "coverage", "native", "packages" })
+        {
+            var lane = RepositoryEvidenceWorkflow.ResolveScope(policy, changes, scope);
+            var expected = RepositoryEvidenceWorkflow.ResolveScope(policy, [new(PolicyPath)], scope);
+            Assert.Equal(EvidenceDigest.CanonicalSha256(expected.Profile), EvidenceDigest.CanonicalSha256(lane.Profile));
+            Assert.Equal(plan.DiffDigest, lane.DiffDigest);
+            Assert.Equal(lane.PlanDigest, new EvidencePlanner().Resolve(lane.PolicySnapshot!, changes).PlanDigest);
+        }
+    }
+
+    [Fact]
+    public void ScopedUnion_AtLimitStaysScopedAndOverflowRequiresACompleteFallback()
+    {
+        var policy = ReadPolicy();
+        var changes = TestRoutePaths(policy).Where(path => !path.Contains("Keycloak", StringComparison.Ordinal))
+            .Take(EvidenceProfileLimits.MaximumProducers + 1).Select(path => new NormalizedDiffPath(path)).ToArray();
+        var atLimit = RepositoryEvidenceWorkflow.ResolveScope(policy, changes[..^1], "all");
+        Assert.Equal(EvidenceProfileLimits.MaximumProducers, atLimit.Profile.Producers.Count);
+        Assert.All(atLimit.Profile.Producers, producer => Assert.True(ScopedCoverageProducer.IsScoped(producer)));
+
+        var overflow = RepositoryEvidenceWorkflow.ResolveScope(policy, changes, "all");
+        Assert.Equal(policy.ConservativeProfileId, overflow.Profile.Id);
+        var incomplete = policy with { ConservativeProfileId = "coverage" };
+        var failure = Assert.Throws<EvidencePlanningException>(() => RepositoryEvidenceWorkflow.ResolveScope(incomplete, changes, "all"));
+        Assert.Equal("ASEVD122", failure.Code);
+    }
+
+    [Fact]
+    public void OversizedUnion_OnlyReplacesTheGeneratedScopedObligation()
+    {
+        var policy = ReadPolicy();
+        var route = policy.Rules.First(rule => rule.ProfileId.StartsWith("scoped-tests-", StringComparison.Ordinal));
+        var profile = policy.Profiles.Single(candidate => candidate.Id == route.ProfileId);
+        var obligation = Assert.Single(profile.Obligations);
+        var edited = policy with
+        {
+            Profiles = policy.Profiles.Select(candidate => candidate.Id == profile.Id
+                ? profile with { Obligations = [obligation with { RiskClass = "additional-risk" }] }
+                : candidate).ToArray(),
+        };
+        var changes = TestRoutePaths(policy).Skip(1).Take(EvidenceProfileLimits.MaximumProducers + 1)
+            .Select(path => new NormalizedDiffPath(path)).ToArray();
+        Assert.Equal(policy.ConservativeProfileId, RepositoryEvidenceWorkflow.ResolveScope(edited, changes, "all").Profile.Id);
+
+        // An extra requirement on the old side of a rename still participates in the decision.
+        var moved = new NormalizedDiffPath("docs/moved.md", "renamed", TestRoutePaths(policy).First());
+        var failure = Assert.Throws<EvidencePlanningException>(() =>
+            RepositoryEvidenceWorkflow.ResolveScope(edited, [.. changes, moved], "coverage"));
+        Assert.Equal("ASEVD122", failure.Code);
+    }
+
+    [Theory]
+    [InlineData("producer")]
+    [InlineData("obligation")]
+    [InlineData("resource")]
+    [InlineData("obligation-limit")]
+    public void OversizedUnion_RejectsRequirementsOutsideTheFallback(string reason)
+    {
+        var policy = ReadPolicy();
+        var coverage = policy.Profiles.Single(profile => profile.Id == "coverage");
+        var requirement = coverage.Obligations[0];
+        var extra = reason switch
+        {
+            "producer" => coverage with
+            {
+                Producers = [coverage.Producers[0] with { Id = "another-producer" }],
+                Obligations = [requirement with { Id = "another-check", RequiredProducerIds = ["another-producer"] }],
+            },
+            "obligation" => coverage with { Obligations = [.. coverage.Obligations, requirement with { Id = "another-check" }] },
+            "resource" => coverage with { Resources = [new("another-resource", "completion", 60, [])] },
+            _ => coverage with
+            {
+                Obligations = Enumerable.Range(0, EvidenceProfileLimits.MaximumObligations)
+                    .Select(index => requirement with { Id = $"extra-{index}" }).ToArray(),
+            },
+        };
+        var edited = policy with
+        {
+            Profiles = [.. policy.Profiles, extra with { Id = "extra" }],
+            Rules = [.. policy.Rules, new("extra", "extra.bin", "extra")],
+        };
+        var routes = TestRoutePaths(policy).Take(EvidenceProfileLimits.MaximumProducers).Select(path => new NormalizedDiffPath(path));
+        var failure = Assert.Throws<EvidencePlanningException>(() =>
+            RepositoryEvidenceWorkflow.ResolveScope(edited, [.. routes, new("extra.bin")], "all"));
+        Assert.Equal("ASEVD122", failure.Code);
+    }
+
+    [Fact]
+    public void OversizedIndividualProfile_StillFailsPlanning()
+    {
+        var policy = ReadPolicy();
+        var producers = policy.Profiles.SelectMany(profile => profile.Producers).Where(ScopedCoverageProducer.IsScoped)
+            .DistinctBy(producer => producer.Id).Take(EvidenceProfileLimits.MaximumProducers + 1).ToArray();
+        var invalid = policy with
+        {
+            Profiles = policy.Profiles.Select(profile => profile.Id == "coverage" ? profile with { Producers = producers } : profile).ToArray(),
+        };
+
+        var failure = Assert.Throws<EvidencePlanningException>(() => RepositoryEvidenceWorkflow.ResolveScope(invalid, [new(PolicyPath)], "all"));
+        Assert.Equal("ASEVD122", failure.Code);
+    }
+
+    private static IEnumerable<string> TestRoutePaths(EvidencePolicy policy) => policy.Rules
+        .Where(rule => rule.ProfileId.StartsWith("scoped-tests-", StringComparison.Ordinal))
+        .Select(rule => rule.Pattern.Replace("**", "X.cs", StringComparison.Ordinal));
+
+    [Fact]
     public async Task ConsoleExampleRoute_RunsTheConfigTestsThatLaunchTheExample()
     {
         var (plan, _) = await PlanAsync(["examples/console-app/Program.cs"], "coverage");

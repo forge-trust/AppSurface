@@ -2751,8 +2751,6 @@ public class AppSurfaceDocsWebModuleTests
         _module.ConfigureHostBeforeServices(context, hostBuilder);
         _module.ConfigureHostAfterServices(context, hostBuilder);
         _module.ConfigureWebApplication(context, appBuilder);
-
-        Assert.True(true);
     }
 
     private static WebApplicationBuilder CreateDocsEndpointBuilder()

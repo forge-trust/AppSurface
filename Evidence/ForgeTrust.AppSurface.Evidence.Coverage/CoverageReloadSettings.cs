@@ -57,7 +57,7 @@ internal static class CoverageReloadSettings
         var unknown = new TestReloadSnapshot.Target(framework, null);
         if (string.IsNullOrWhiteSpace(framework) || framework != framework.Trim() || framework.Contains(';')
             || framework.Any(char.IsControl) || string.IsNullOrWhiteSpace(configuration)
-            || !CoverageArtifactSettings.AreArgumentsWithinLimits(testArguments)
+            || !CoverageTestArgumentSyntax.AreArgumentsWithinLimits(testArguments)
             || testArguments.Any(argument => argument.Contains('\0'))
             || !CoverageArtifactSettings.TryResolveSettings(project, framework, capabilityJson, configuration,
                 testArguments, out var settingsPath, out _))

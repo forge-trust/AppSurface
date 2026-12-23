@@ -501,22 +501,9 @@ internal static class VsTestRunnerProbe
         var usesTestingPlatform = string.Equals(ReadString(properties, "TestingPlatformDotnetTestSupport"), "true", StringComparison.OrdinalIgnoreCase);
         var runSettings = ReadString(properties, "RunSettingsFilePath");
         runSettings = string.IsNullOrWhiteSpace(runSettings) ? null : runSettings.Trim();
-        var targetFrameworks = ReadString(properties, "TargetFrameworks");
-        if (!string.IsNullOrWhiteSpace(targetFrameworks))
-        {
-            return new VsTestEvaluatedProperties(
-                usesTestingPlatform,
-                targetFrameworks.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-                true,
-                runSettings);
-        }
-
-        var targetFramework = ReadString(properties, "TargetFramework");
-        return new VsTestEvaluatedProperties(
-            usesTestingPlatform,
-            string.IsNullOrWhiteSpace(targetFramework) ? [] : [targetFramework.Trim()],
-            false,
-            runSettings);
+        var (frameworks, declaresTargetFrameworks) = CoverageArtifactSettings.SelectFrameworks(
+            ReadString(properties, "TargetFramework")?.Trim(), ReadString(properties, "TargetFrameworks"));
+        return new VsTestEvaluatedProperties(usesTestingPlatform, frameworks, declaresTargetFrameworks, runSettings);
     }
 
     private static string? ReadString(JsonElement properties, string name) =>
@@ -994,9 +981,9 @@ internal static class CoverageRunDriverStrategy
 
     private static bool IsOwnedMsbuildPropertyArgument(string value, string? next)
     {
-        if (!CoverageArtifactSettings.TryGetPropertyPayload(value, out var payload))
+        if (!CoverageTestArgumentSyntax.TryGetPropertyPayload(value, out var payload))
         {
-            if (next is null || !CoverageArtifactSettings.IsSplitPropertyOption(value)) return false;
+            if (next is null || !CoverageTestArgumentSyntax.IsSplitPropertyOption(value)) return false;
             payload = next;
         }
 
@@ -1023,7 +1010,7 @@ internal static class CoverageRunDriverStrategy
             "ThresholdType",
             "ThresholdStat",
         };
-        return CoverageArtifactSettings.PropertyAssignments(payload)
+        return CoverageTestArgumentSyntax.PropertyAssignments(payload)
             .Any(property => ownedProperties.Contains(property.Name, StringComparer.OrdinalIgnoreCase));
     }
 

@@ -26,9 +26,6 @@ internal static class CoverageArtifactSettings
         "Configuration,TargetFramework,TargetFrameworks,VSTestSetting,RunSettingsFilePath,VSTestCLIRunSettings";
 
     private const int MaximumCapabilityJsonCharacters = 1024 * 1024;
-    private const int MaximumArgumentCount = 1024;
-    private const int MaximumArgumentCharacters = 64 * 1024;
-    private const int MaximumSingleArgumentCharacters = 16 * 1024;
     private const int MaximumSettingsPathCharacters = 4096;
 
     // The SDK makes --settings absolute from the invocation directory. MSBuild properties
@@ -179,13 +176,26 @@ internal static class CoverageArtifactSettings
         static bool IsBlankPath(string? value) => value is { Length: > 0 } && string.IsNullOrWhiteSpace(value);
     }
 
+    /// <summary>Chooses the declared framework list or falls back to the single evaluated framework.</summary>
+    /// <param name="targetFramework">Single target as accepted by the caller, or null when checking only the list.</param>
+    /// <param name="targetFrameworks">Semicolon-separated MSBuild declaration, in project order.</param>
+    /// <returns>Selected frameworks and whether a nonblank list took precedence, even if it contained only separators.</returns>
+    /// <remarks>Only list entries are trimmed. Preflight trims its single target, while reuse requires a literal value.</remarks>
+    internal static (string[] Frameworks, bool DeclaresTargetFrameworks) SelectFrameworks(
+        string? targetFramework, string? targetFrameworks)
+    {
+        if (!string.IsNullOrWhiteSpace(targetFrameworks))
+            return (targetFrameworks.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), true);
+        return (string.IsNullOrWhiteSpace(targetFramework) ? [] : [targetFramework], false);
+    }
+
     private static bool TryValidateFramework(JsonElement properties, string? framework, out string cause)
     {
         cause = "framework-evaluation-unavailable";
         if (!TryReadUniqueString(properties, "TargetFrameworks", required: false, out var targetFrameworks))
             return false;
 
-        var declared = targetFrameworks?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+        var (declared, _) = SelectFrameworks(targetFramework: null, targetFrameworks);
         if (framework is null && declared.Length > 0)
         {
             // An outer default may apply to none of the selected inner frameworks.
@@ -242,23 +252,13 @@ internal static class CoverageArtifactSettings
         vstestOverrides = [];
         fileOverrides = [];
         cause = "settings-override-unusable";
-        if (arguments.Count > MaximumArgumentCount)
-        {
-            cause = "settings-arguments-over-limit";
-            return false;
-        }
+        if (arguments.Count > CoverageTestArgumentSyntax.MaximumArgumentCount) return OverLimit(out cause);
 
         var totalCharacters = 0;
         for (var index = 0; index < arguments.Count; index++)
         {
             var argument = arguments[index];
-            if (argument is null || argument.Length > MaximumSingleArgumentCharacters
-                || totalCharacters > MaximumArgumentCharacters - argument.Length)
-            {
-                cause = "settings-arguments-over-limit";
-                return false;
-            }
-            totalCharacters += argument.Length;
+            if (!CoverageTestArgumentSyntax.TryCountArgument(argument, ref totalCharacters)) return OverLimit(out cause);
 
             // After this delimiter tokens belong to the test host, not dotnet test/MSBuild.
             if (argument == "--") break;
@@ -267,7 +267,7 @@ internal static class CoverageArtifactSettings
             {
                 if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index]) || arguments[index].StartsWith('-'))
                     return false;
-                if (!TryCountArgument(arguments[index], ref totalCharacters, out cause)) return false;
+                if (!CoverageTestArgumentSyntax.TryCountArgument(arguments[index], ref totalCharacters)) return OverLimit(out cause);
                 if (!TryAddSettingsPath(arguments[index], vstestOverrides)) return false;
                 continue;
             }
@@ -280,24 +280,30 @@ internal static class CoverageArtifactSettings
 
             if (argument.StartsWith("--settings", StringComparison.OrdinalIgnoreCase)) return false;
 
-            if (TryGetPropertyPayload(argument, out var propertyPayload))
+            if (CoverageTestArgumentSyntax.TryGetPropertyPayload(argument, out var propertyPayload))
             {
                 if (!TryAddPropertyOverrides(propertyPayload, vstestOverrides, fileOverrides))
                     return false;
                 continue;
             }
 
-            if (IsSplitPropertyOption(argument))
+            if (CoverageTestArgumentSyntax.IsSplitPropertyOption(argument))
             {
                 if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index])
                     || arguments[index].StartsWith('-') || arguments[index].StartsWith('/')) return false;
-                if (!TryCountArgument(arguments[index], ref totalCharacters, out cause)) return false;
+                if (!CoverageTestArgumentSyntax.TryCountArgument(arguments[index], ref totalCharacters)) return OverLimit(out cause);
                 if (!TryAddPropertyOverrides(arguments[index], vstestOverrides, fileOverrides))
                     return false;
             }
         }
 
         return true;
+
+        static bool OverLimit(out string reason)
+        {
+            reason = "settings-arguments-over-limit";
+            return false;
+        }
     }
 
     private static bool IsSettingsSplitOption(string argument) => argument.Equals("--settings", StringComparison.OrdinalIgnoreCase)
@@ -316,66 +322,6 @@ internal static class CoverageArtifactSettings
         return false;
     }
 
-    private static bool TryCountArgument(string argument, ref int totalCharacters, out string cause)
-    {
-        cause = "settings-override-unusable";
-        if (argument.Length > MaximumSingleArgumentCharacters
-            || totalCharacters > MaximumArgumentCharacters - argument.Length)
-        {
-            cause = "settings-arguments-over-limit";
-            return false;
-        }
-        totalCharacters += argument.Length;
-        return true;
-    }
-
-    /// <summary>Checks the size of the complete argument vector, including test-host settings.</summary>
-    /// <param name="arguments">The original test arguments, in their supplied order.</param>
-    /// <returns>True when every argument and the complete vector fit the inspection limits.</returns>
-    /// <remarks>This check never modifies the argument list or includes argument values in diagnostics.</remarks>
-    internal static bool AreArgumentsWithinLimits(IReadOnlyList<string> arguments)
-    {
-        if (arguments.Count > MaximumArgumentCount) return false;
-        var total = 0;
-        foreach (var argument in arguments)
-        {
-            if (argument is null || !TryCountArgument(argument, ref total, out _)) return false;
-        }
-        return true;
-    }
-
-    /// <summary>Recognizes a joined MSBuild property option and extracts its literal payload.</summary>
-    /// <param name="argument">One unmodified test argument.</param>
-    /// <param name="payload">The text after the option separator, including any assignments.</param>
-    /// <returns>True when the argument is a supported joined property option.</returns>
-    /// <remarks>
-    /// This identifies the option shape only. Callers must validate the payload before projecting it
-    /// into another command. A separate value follows <see cref="IsSplitPropertyOption"/> instead.
-    /// </remarks>
-    internal static bool TryGetPropertyPayload(string argument, out string payload)
-    {
-        var separator = argument.IndexOfAny([':', '=']);
-        if (separator > 0 && IsSplitPropertyOption(argument[..separator]))
-        {
-            payload = argument[(separator + 1)..];
-            return true;
-        }
-
-        payload = string.Empty;
-        return false;
-    }
-
-    /// <summary>Identifies an MSBuild property option whose payload is the next argument.</summary>
-    /// <param name="argument">One unmodified test argument.</param>
-    /// <returns>True for a supported split property option.</returns>
-    /// <remarks>The caller must check that the following argument exists and contains valid assignments.</remarks>
-    internal static bool IsSplitPropertyOption(string argument) => argument.Equals("--property", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("--p", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("/property", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("-property", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("/p", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("-p", StringComparison.OrdinalIgnoreCase);
-
     private static bool TryAddSettingsPath(string value, List<SettingsOverride> overrides)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Length > MaximumSettingsPathCharacters) return false;
@@ -383,55 +329,11 @@ internal static class CoverageArtifactSettings
         return true;
     }
 
-    /// <summary>Splits literal SDK property assignments without splitting commas or semicolons inside quoted values.</summary>
-    /// <param name="payload">Property text after a split or joined option.</param>
-    /// <returns>Original text for MSBuild, trimmed name and unquoted value. A null value indicates invalid syntax.</returns>
-    /// <remarks>
-    /// Preserve a bare name so the driver can reject owned properties even if the caller omitted the equals sign.
-    /// An explicit empty value is valid and can clear a project default. Never log caller text or values.
-    /// </remarks>
-    internal static IEnumerable<(string Literal, string Name, string? Value)> PropertyAssignments(string payload)
-    {
-        var start = 0;
-        var quoted = false;
-        for (var i = 0; i < payload.Length; i++)
-        {
-            if (payload[i] == '"')
-            {
-                // Only whole values may be quoted. Reject embedded or escaped quotes instead of
-                // guessing where an assignment ends and potentially hiding a settings override.
-                var valid = quoted
-                    ? payload[i - 1] != '\\' && (i + 1 == payload.Length || payload[i + 1] is ';' or ',')
-                    : i > start && payload.IndexOf('=', start, i - start) == i - 1;
-                if (!valid)
-                {
-                    yield return (string.Empty, string.Empty, null);
-                    yield break;
-                }
-                quoted = !quoted;
-            }
-            else if (!quoted && payload[i] is ';' or ',')
-            {
-                yield return Parse(payload[start..i]);
-                start = i + 1;
-            }
-        }
-        yield return quoted ? (string.Empty, string.Empty, null) : Parse(payload[start..]);
-
-        static (string Literal, string Name, string? Value) Parse(string literal)
-        {
-            var equals = literal.IndexOf('=');
-            if (equals < 0) return (literal, literal.Trim(), null);
-            if (equals == 0) return (literal, string.Empty, null);
-            return (literal, literal[..equals].Trim(), literal[(equals + 1)..].Trim('"'));
-        }
-    }
-
     private static bool TryAddPropertyOverrides(string payload, List<SettingsOverride> vstestOverrides, List<SettingsOverride> fileOverrides)
     {
         if (string.IsNullOrWhiteSpace(payload)) return false;
         // MSBuild accepts both separators. Escaped or expanded values cannot be projected safely.
-        foreach (var (_, name, value) in PropertyAssignments(payload))
+        foreach (var (_, name, value) in CoverageTestArgumentSyntax.PropertyAssignments(payload))
         {
             if (value is null || name.Length == 0) return false;
             if (name.Equals("VSTestCLIRunSettings", StringComparison.OrdinalIgnoreCase)) return false;

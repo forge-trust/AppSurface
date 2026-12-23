@@ -542,7 +542,9 @@ Use separate worktrees for A (T3), B (T4) and C (T5 then T6) after T1 and T2. Co
 
 ### Unresolved decisions that may bite you later
 
-None. Runtime results are unknown. In particular, [the reuse contract](../../guides/evidence-reuse.md#input-declaration-and-key-boundary) needs a stable declared-input hit and an external-input miss without side effects in explain. Mixed execution must preserve per-target choices through a real run.
+No design decisions remained open at the December 19 planning review. At that point, the team still needed to verify mixed-framework execution and the [reuse contract](../../guides/evidence-reuse.md#input-declaration-and-key-boundary), including a hit for stable declared inputs and a read-only miss for external inputs.
+
+The [implementation results](#implementation-tasks) record how T5 verified per-framework settings, T6 checked receipt reuse and T7 tested installed packages and [measured registrations on macOS](./issue-998-reload-comparison.md). The multi-target probes verified host behavior. Their multiple coverage outputs still fail the [single-report requirement](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-driver-selection).
 
 ### Completion summary
 

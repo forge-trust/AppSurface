@@ -980,6 +980,19 @@ public sealed class EvidenceReusePackageProofTests
         finally { Directory.Delete(scratch.FullName, recursive: true); }
     }
 
+    [Fact]
+    public void PackedProofDisablesBackgroundSdkWorkForRedirectedCommands()
+    {
+        var start = PackedProofProcess.CreateStartInfo("dotnet", ["build"], Environment.CurrentDirectory);
+
+        Assert.True(start.RedirectStandardOutput);
+        Assert.True(start.RedirectStandardError);
+        Assert.Equal("1", start.Environment["MSBUILDDISABLENODEREUSE"]);
+        Assert.Equal("0", start.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"]);
+        Assert.Equal("false", start.Environment["UseSharedCompilation"]);
+        Assert.Equal("1", start.Environment["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"]);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

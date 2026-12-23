@@ -11,7 +11,8 @@ internal static class PackedProofProcess
 {
     private const int DefaultMaximumCharactersPerStream = 4 * 1024 * 1024;
 
-    /// <summary>Builds a command that uses the caller's environment with SDK build servers disabled.</summary>
+    /// <summary>Builds a command with SDK build servers, shared compilation and background workload updates disabled.</summary>
+    /// <remarks>Scope these settings to proof children. Background processes can keep redirected pipes open past command exit.</remarks>
     internal static ProcessStartInfo CreateStartInfo(string executable, IReadOnlyList<string> arguments, string workingDirectory)
     {
         var start = new ProcessStartInfo(executable)
@@ -24,6 +25,8 @@ internal static class PackedProofProcess
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
         start.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
+        start.Environment["UseSharedCompilation"] = "false";
+        start.Environment["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] = "1";
         return start;
     }
 

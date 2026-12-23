@@ -717,11 +717,7 @@ public sealed class EvidenceReuseCliCoverageTests
         const string project = "tests/Sample.Tests/Sample.Tests.csproj";
         const string settings = "tests/Sample.Tests/selected.runsettings";
         const string original = "<RunSettings />";
-        const string changed = """
-            <RunSettings><RunConfiguration><EnvironmentVariables>
-            <DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE>true</DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE>
-            </EnvironmentVariables></RunConfiguration></RunSettings>
-            """;
+        var changed = CoverageRunSettingsFixture.Settings("DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE", "true");
         await repository.WriteAsync(settings, original);
         await repository.WriteAsync(project, $"""
             <Project>
@@ -818,22 +814,7 @@ public sealed class EvidenceReuseCliCoverageTests
     public async Task ResolverRunsFreshThenRestoresInformationalReceiptAndSuccessfullyAuditsIt()
     {
         using var repository = await EvidenceTestRepository.CreateAsync();
-        TestSdkSelection.CopyTo(repository.Root);
-        await repository.WriteAsync("src/input.txt", "declared stable source");
-        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
-        await repository.CommitAsync();
-
-        var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
-            [CoverageEvidenceInventory.CreateSlot()], 60, new EvidenceCoverageGateRequirements(95, 85))
-        {
-            Inputs = new EvidenceProducerInputs(["global.json", "src/**", "sample.slnx", "tests/**"], []),
-            CoverageExecution = new EvidenceCoverageExecutionOptions(TestResults: EvidenceCoverageTestResultFormat.Junit)
-            { CooperativeChildLifetime = true },
-        };
-        var profile = new EvidenceProfile("targeted", EvidenceProfileScope.Targeted, [], [producer],
-            [new EvidenceObligation("coverage-check", "coverage", "coverage gate", [producer.Id], "coverage/assertion@1")]);
-        var plan = CreatePlan(profile);
-        var solution = TestPathUtils.PathUnder(repository.Root, "sample.slnx");
+        var (plan, solution) = await PrepareCoveragePlanAsync(repository, timeoutSeconds: 60);
         var store = TestPathUtils.PathUnder(repository.Root, "receipt-store");
         var runner = new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
@@ -1033,7 +1014,8 @@ public sealed class EvidenceReuseCliCoverageTests
             Assert.Equal("Ineligible", conflictDecision.Status);
             Assert.Equal("reuse.inventory-result-not-passed", conflictDecision.Reason);
             Assert.Equal("suppressed", conflictDecision.Publication);
-            var executionRoot = EvidenceReuseExecutionResolver.GetProducerRoots(reportConflictRoot, producer.Id,
+            var executionRoot = EvidenceReuseExecutionResolver.GetProducerRoots(
+                reportConflictRoot, Assert.Single(plan.Profile.Producers).Id,
                 useInvocationArtifactRoot: true).Execution;
             Assert.True(File.Exists(TestPathUtils.PathUnder(executionRoot, "coverage", "coverage-gate.json")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(executionRoot, "coverage", "coverage-gate.md")));
@@ -1048,22 +1030,7 @@ public sealed class EvidenceReuseCliCoverageTests
     public async Task ResolverCancellationDuringFreshProducerSettlesAuthorityAndAllowsAReadOnlyMiss()
     {
         using var repository = await EvidenceTestRepository.CreateAsync();
-        TestSdkSelection.CopyTo(repository.Root);
-        await repository.WriteAsync("src/input.txt", "declared stable source");
-        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
-        await repository.CommitAsync();
-
-        var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
-            [CoverageEvidenceInventory.CreateSlot()], 30, new EvidenceCoverageGateRequirements(95, 85))
-        {
-            Inputs = new EvidenceProducerInputs(["global.json", "src/**", "sample.slnx", "tests/**"], []),
-            CoverageExecution = new EvidenceCoverageExecutionOptions(TestResults: EvidenceCoverageTestResultFormat.Junit)
-            { CooperativeChildLifetime = true },
-        };
-        var profile = new EvidenceProfile("targeted", EvidenceProfileScope.Targeted, [], [producer],
-            [new EvidenceObligation("coverage-check", "coverage", "coverage gate", [producer.Id], "coverage/assertion@1")]);
-        var plan = CreatePlan(profile);
-        var solution = TestPathUtils.PathUnder(repository.Root, "sample.slnx");
+        var (plan, solution) = await PrepareCoveragePlanAsync(repository, timeoutSeconds: 30);
         var store = TestPathUtils.PathUnder(repository.Root, "cancelled-run-store");
         using var cancellation = new CancellationTokenSource();
         var runner = new CoverageEvidenceFixture.ProcessRunner(
@@ -1099,22 +1066,7 @@ public sealed class EvidenceReuseCliCoverageTests
     public async Task ResolverPreservesFreshReportsButWithholdsClaimWhenAdmittedChildDisconnects()
     {
         using var repository = await EvidenceTestRepository.CreateAsync();
-        TestSdkSelection.CopyTo(repository.Root);
-        await repository.WriteAsync("src/input.txt", "declared stable source");
-        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
-        await repository.CommitAsync();
-
-        var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
-            [CoverageEvidenceInventory.CreateSlot()], 30, new EvidenceCoverageGateRequirements(95, 85))
-        {
-            Inputs = new EvidenceProducerInputs(["global.json", "src/**", "sample.slnx", "tests/**"], []),
-            CoverageExecution = new EvidenceCoverageExecutionOptions(TestResults: EvidenceCoverageTestResultFormat.Junit)
-            { CooperativeChildLifetime = true },
-        };
-        var profile = new EvidenceProfile("targeted", EvidenceProfileScope.Targeted, [], [producer],
-            [new EvidenceObligation("coverage-check", "coverage", "coverage gate", [producer.Id], "coverage/assertion@1")]);
-        var plan = CreatePlan(profile);
-        var solution = TestPathUtils.PathUnder(repository.Root, "sample.slnx");
+        var (plan, solution) = await PrepareCoveragePlanAsync(repository, timeoutSeconds: 30);
         var outputRoot = TestPathUtils.PathUnder(repository.Root, "child-disconnect-output");
         var store = TestPathUtils.PathUnder(repository.Root, "child-disconnect-store");
         var processRunner = new DisconnectingFixtureRunner("tests/Sample.Tests/Sample.Tests.csproj");
@@ -1284,6 +1236,27 @@ public sealed class EvidenceReuseCliCoverageTests
     private static CoverageEvidenceProducer CreateCoverageProducer()
         => new(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
             new NoopRunner(), new NoopGenerator(), TimeProvider.System)));
+
+    private static async Task<(EvidencePlan Plan, string Solution)> PrepareCoveragePlanAsync(
+        EvidenceTestRepository repository, int timeoutSeconds)
+    {
+        const string solutionName = "sample.slnx";
+        TestSdkSelection.CopyTo(repository.Root);
+        await repository.WriteAsync("src/input.txt", "declared stable source");
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository, solutionName);
+        await repository.CommitAsync();
+
+        var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
+            [CoverageEvidenceInventory.CreateSlot()], timeoutSeconds, new EvidenceCoverageGateRequirements(95, 85))
+        {
+            Inputs = new EvidenceProducerInputs(["global.json", "src/**", solutionName, "tests/**"], []),
+            CoverageExecution = new EvidenceCoverageExecutionOptions(TestResults: EvidenceCoverageTestResultFormat.Junit)
+            { CooperativeChildLifetime = true },
+        };
+        var profile = new EvidenceProfile("targeted", EvidenceProfileScope.Targeted, [], [producer],
+            [new EvidenceObligation("coverage-check", "coverage", "coverage gate", [producer.Id], "coverage/assertion@1")]);
+        return (CreatePlan(profile), TestPathUtils.PathUnder(repository.Root, solutionName));
+    }
 
     private static EvidencePlan CreatePlan(EvidenceProfile profile)
     {

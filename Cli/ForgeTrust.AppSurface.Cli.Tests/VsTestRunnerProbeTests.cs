@@ -91,6 +91,15 @@ public sealed class VsTestRunnerProbeTests
     }
 
     [Fact]
+    public void ReadEvaluatedProperties_DoesNotFallBackForASeparatorOnlyList()
+    {
+        var evaluated = Read("""{ "TargetFrameworks": "; ;", "TargetFramework": "net10.0" }""");
+
+        Assert.True(evaluated.DeclaresTargetFrameworks);
+        Assert.Empty(evaluated.TargetFrameworks);
+    }
+
+    [Fact]
     public void ReadEvaluatedProperties_ShouldFallBackToTheSingleTargetFramework()
     {
         var evaluated = Read("""{ "TestingPlatformDotnetTestSupport": "", "TargetFrameworks": "  ", "TargetFramework": " net10.0 ", "RunSettingsFilePath": "" }""");

@@ -2,13 +2,9 @@ using System.Net;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using ForgeTrust.AppSurface.Core;
-using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Mvc;
@@ -469,20 +465,7 @@ public sealed class HealthEndpointTests
         }
 
         var context = new StartupContext(["--environment", Environments.Development], module);
-        var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
-        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
-
-        var host = builder.WithTestWebConfigurationDefaults().Build();
-        await host.StartAsync();
-
-        var addresses = host.Services
-            .GetRequiredService<IServer>()
-            .Features
-            .Get<IServerAddressesFeature>()
-            ?.Addresses
-            ?? [];
-        var baseUrl = Assert.Single(addresses);
-        return new RunningApp(host, new HttpClient { BaseAddress = new Uri(baseUrl) });
+        return new RunningApp(await LoopbackWebApp.StartAsync(startup, context));
     }
 
     private sealed class TestWebStartup(TestWebModule module) : WebStartup<TestWebModule>
@@ -546,24 +529,19 @@ public sealed class HealthEndpointTests
         }
     }
 
-    private sealed class RunningApp(IHost host, HttpClient client) : IAsyncDisposable
+    private sealed class RunningApp(LoopbackWebApp app) : IAsyncDisposable
     {
-        public IServiceProvider Services => host.Services;
+        public IServiceProvider Services => app.Services;
 
-        public HttpClient Client { get; } = client;
+        public HttpClient Client => app.Client;
 
         public IReadOnlyList<RouteEndpoint> RouteEndpoints { get; } =
-            host.Services.GetServices<EndpointDataSource>()
+            app.Services.GetServices<EndpointDataSource>()
                 .SelectMany(dataSource => dataSource.Endpoints)
                 .OfType<RouteEndpoint>()
                 .ToArray();
 
-        public async ValueTask DisposeAsync()
-        {
-            Client.Dispose();
-            await host.StopAsync();
-            host.Dispose();
-        }
+        public ValueTask DisposeAsync() => app.DisposeAsync();
     }
 
     private sealed record ProbeRegistration(

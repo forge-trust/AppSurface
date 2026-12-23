@@ -373,7 +373,16 @@ scratch selection.
 
 The [planner](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) considers both names in a
 rename. This policy opts into `combineProfiles`: mixed changes select the union of their required
-producers and obligations. Identical declarations are deduplicated; conflicting IDs fail planning.
+producers and obligations. Identical declarations are deduplicated. Conflicting IDs fail planning.
+If scoped routes push the union above the [32-producer limit](../../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceContracts.cs),
+the repository validator can select `native-acceptance` for the complete diff. For example, 29 scoped
+routes plus the four repository producers would exceed that limit. Solution coverage can replace only
+the [generated scoped obligations](ScopedCoverageRoutes.cs). The fallback must retain every other
+selected producer and obligation, including requirements matched by the old name of a renamed file.
+The validator checks this before projecting the coverage, package and native lanes. The root plan
+records the matched rules and conservative selection. Resources, an obligation overflow, an oversized
+individual profile or an incomplete fallback still fail planning.
+
 Documentation plus a test edit therefore requires coverage without unrelated package checks. Keycloak
 test-only coverage also selects native fan-in on CI pull requests; other test-only coverage selections do
 not. The source-code profile combines coverage and package checks and does select native fan-in on CI pull requests.
@@ -1039,6 +1048,11 @@ The output path must be fresh and outside both the checkout and candidate feed. 
 
 An already-cancelled caller or a deadline that truncates to zero milliseconds stops the stage before it
 writes a startup marker or launches a child process.
+
+[Packed proof commands](PackedProofProcess.cs) disable MSBuild node reuse, the MSBuild server,
+shared compilation and background workload update checks in the child environment. This reduces the
+chance that an SDK helper keeps a redirected pipe open after the command exits. The proof still
+requires both streams to reach EOF within the stage deadline, even when the exit code is zero.
 
 The runner captures up to 4 Mi characters per stream and caps the final redacted transcript at the combined
 8 Mi-character budget. Redaction matches values in the original output and writes one marker for each

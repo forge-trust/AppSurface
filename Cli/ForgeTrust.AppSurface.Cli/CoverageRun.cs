@@ -2576,9 +2576,9 @@ internal sealed partial class CoverageRunWorkflow
     // The project slot and producer deadline span both children. Build without the fallback,
     // then reserve a separate lease for the sole test invocation only after a successful build.
     private async Task<CoverageRunProcessResult> BuildBeforeReloadCheckAsync(
-        CoverageRunRequest request, CoverageProjectResolution resolution, CoverageRunProjectExecutionState state,
-        CoverageRunOperation operation, string logFile, CancellationToken cancellationToken)
+        ProjectRunContext context, CoverageRunProjectExecutionState state, CoverageRunOperation operation, string logFile)
     {
+        var (request, resolution, _, _, _, _, _, _, cancellationToken) = context;
         var inputs = state.Reload.Inputs;
         var project = state.Entry.Project;
         var args = new List<string> { "build", project.FullPath, "--configuration", request.Configuration, "-v", request.Verbosity };
@@ -2596,12 +2596,65 @@ internal sealed partial class CoverageRunWorkflow
         return result;
     }
 
+    // Charge any separate build against the deadline before computing the test's blame timeout.
+    private static (CoverageRunHangPlan HangPlan, CoverageRunDriverInvocation Invocation) BeginTestInvocation(
+        CoverageRunRequest request, string projectOutputDirectory, CoverageRunProjectExecutionState state)
+    {
+        var hangPlan = CoverageRunHangPolicy.Plan(request);
+        var invocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
+        var invocationDirectory = invocation.RawResultsDirectory;
+        if (invocationDirectory is not null)
+            request.ArtifactSession?.Inventory.RecordFreshTree(invocationDirectory);
+        state.InvocationId = Guid.NewGuid().ToString("N");
+        state.OwnedResultsDirectory = invocationDirectory;
+        state.HangPlan = hangPlan;
+        return (hangPlan, invocation);
+    }
+
+    private async Task<(int ExitCode, CoverageRunDriverNormalization Normalization, CoverageRunDriverInvocation? Invocation)> RunSingleHostAsync(
+        ProjectRunContext context, CoverageRunProjectExecutionState state, CoverageRunOperation operation,
+        string projectOutputDirectory, string logFile, IReadOnlyList<CoverageRunTestResultArtifact> testResults)
+    {
+        var (request, resolution, outputDirectory, skipBuildDuringTests, _, _, supervisor, _, cancellationToken) = context;
+        var project = state.Entry.Project;
+        var build = state.Reload.RequiresSeparateBuild && !skipBuildDuringTests && !state.Reload.Inputs.NoBuild
+            ? await BuildBeforeReloadCheckAsync(context, state, operation, logFile)
+            : null;
+        if (build is { ExitCode: not 0 })
+        {
+            // A failed implicit build has no test invocation or results. Other projects can still run.
+            return (build.ExitCode, new CoverageRunDriverNormalization("missing", null, "Project build failed before test execution."), null);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var reload = state.Reload;
+        if (build is not null)
+        {
+            var current = await RevalidateReloadAsync(request, resolution with { Projects = [project] }, supervisor, cancellationToken);
+            reload = current[project.FullPath];
+        }
+
+        var (hangPlan, driverInvocation) = BeginTestInvocation(request, projectOutputDirectory, state);
+        var args = CreateTestArguments(build is null ? request : request with { NoRestore = true },
+            project, driverInvocation, testResults, skipBuildDuringTests || build is not null, hangPlan, reload);
+        var processResult = await _dependencies.ProcessRunner.RunAsync(
+            new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
+            {
+                AppendOutput = build is not null,
+                EnvironmentOverrides = reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
+            },
+            cancellationToken);
+        InspectHangDiagnostics(state, outputDirectory);
+        operation.Transition("finalizing");
+        return (processResult.ExitCode, await NormalizeProjectAsync(request, driverInvocation, supervisor, cancellationToken), driverInvocation);
+    }
+
     private async Task<CoverageProjectRunResult> RunProjectAsync(
         ProjectRunContext context,
         CoverageRunScheduleEntry entry,
         CoverageRunProjectExecutionState state)
     {
-        var (request, resolution, outputDirectory, skipBuildDuringTests, _, _, supervisor, console, cancellationToken) = context;
+        var (request, resolution, outputDirectory, _, _, _, supervisor, console, cancellationToken) = context;
         var testProcessSlots = context.SlotsFor(entry.Project);
         var project = entry.Project;
         var index = entry.OriginalIndex;
@@ -2655,7 +2708,8 @@ internal sealed partial class CoverageRunWorkflow
         {
             (exitCode, normalization, cleanupLogPath, testHostResults) = await ObserveProducerAsync(async () =>
             {
-                var (hangPlan, driverInvocation) = BeginTestInvocation();
+                var (hangPlan, driverInvocation) = BeginTestInvocation(request, projectOutputDirectory, state);
+                invocationDirectory = driverInvocation.RawResultsDirectory;
                 var hosted = await new TestHostProjectRun(
                     workflow: this,
                     context: context,
@@ -2684,37 +2738,11 @@ internal sealed partial class CoverageRunWorkflow
                 commandOptions: ["test", "--configuration", "-v"]);
             (exitCode, normalization, cleanupLogPath, testHostResults) = await ObserveProducerAsync(async () =>
             {
-                var build = state.Reload.RequiresSeparateBuild && !skipBuildDuringTests && !state.Reload.Inputs.NoBuild
-                    ? await BuildBeforeReloadCheckAsync(request, resolution, state, operation, logFile, cancellationToken)
-                    : null;
-                if (build is { ExitCode: not 0 })
-                {
-                    // A failed implicit build has no test invocation or results. Other projects can still run.
-                    testResults = [];
-                    return (build.ExitCode, new CoverageRunDriverNormalization("missing", null, "Project build failed before test execution."), null);
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                var reload = state.Reload;
-                if (build is not null)
-                {
-                    var current = await RevalidateReloadAsync(request, resolution with { Projects = [project] }, supervisor, cancellationToken);
-                    reload = current[project.FullPath];
-                }
-
-                var (hangPlan, driverInvocation) = BeginTestInvocation();
-                var args = CreateTestArguments(build is null ? request : request with { NoRestore = true },
-                    project, driverInvocation, testResults, skipBuildDuringTests || build is not null, hangPlan, reload);
-                var processResult = await _dependencies.ProcessRunner.RunAsync(
-                    new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
-                    {
-                        AppendOutput = build is not null,
-                        EnvironmentOverrides = reload.IsMixed ? CoverageReloadPlan.WithFallback() : null,
-                    },
-                    cancellationToken);
-                InspectHangDiagnostics(state, outputDirectory);
-                operation.Transition("finalizing");
-                return (processResult.ExitCode, await NormalizeProjectAsync(request, driverInvocation, supervisor, cancellationToken), null);
+                var (code, result, invocation) = await RunSingleHostAsync(
+                    context, state, operation, projectOutputDirectory, logFile, testResults);
+                invocationDirectory = invocation?.RawResultsDirectory;
+                if (invocation is null) testResults = [];
+                return (code, result, null);
             });
         }
 
@@ -2752,20 +2780,6 @@ internal sealed partial class CoverageRunWorkflow
         {
             TestHosts = testHostResults,
         };
-
-        // Charge any separate build against the deadline before computing the test's blame timeout.
-        (CoverageRunHangPlan HangPlan, CoverageRunDriverInvocation Invocation) BeginTestInvocation()
-        {
-            var hangPlan = CoverageRunHangPolicy.Plan(request);
-            var invocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
-            invocationDirectory = invocation.RawResultsDirectory;
-            if (invocationDirectory is not null)
-                request.ArtifactSession?.Inventory.RecordFreshTree(invocationDirectory);
-            state.InvocationId = Guid.NewGuid().ToString("N");
-            state.OwnedResultsDirectory = invocationDirectory;
-            state.HangPlan = hangPlan;
-            return (hangPlan, invocation);
-        }
 
         // Both ways of running a project end the same way: the canonical report and any cleanup diagnostic are
         // recorded, a cancellation reports the watchdog's failure first, and every producer path is observed.

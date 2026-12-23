@@ -1,8 +1,8 @@
 using System.Security.Cryptography;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageRunSettingsFixture;
 using Launch = ForgeTrust.AppSurface.Evidence.Coverage.TestReloadSnapshot.LaunchKind;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -35,7 +35,7 @@ public sealed class CoverageReloadArgumentEdgeTests
     public void PropertyAliases_PreserveOptInAndQuotedSeparators(string option)
     {
         using var temp = TestDirectory.Create();
-        WriteSettings(temp.Path, "on.runsettings", DotNet, "true");
+        WriteSettings(temp.Path, "on.runsettings", (DotNet, "true"));
         const string warnings = "NoWarn=\"CS1591;CS1573,CS1574\"";
         const string file = "RunSettingsFilePath=\"on.runsettings\"";
         const string payload = warnings + ";" + file;
@@ -128,7 +128,7 @@ public sealed class CoverageReloadArgumentEdgeTests
     public void InlineSettings_TrimOnlyKeysAndIgnoreEmptyValues(string value, bool withFile, string origin, bool? enabled)
     {
         using var temp = TestDirectory.Create();
-        WriteSettings(temp.Path, "on.runsettings", DotNet, "true");
+        WriteSettings(temp.Path, "on.runsettings", (DotNet, "true"));
         var json = Capability("net10.0", file: withFile ? "on.runsettings" : null);
         string[] arguments = ["--", $" RunConfiguration.EnvironmentVariables.{DotNet}  ={value}"];
         var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0", json, "Debug", arguments, null, null);
@@ -344,7 +344,7 @@ public sealed class CoverageReloadArgumentEdgeTests
     public void MixedPlan_RefusesOnlyAnUnsplittableImplicitBuildAndCopiesFallback()
     {
         using var temp = TestDirectory.Create();
-        WriteSettings(temp.Path, "on.runsettings", DotNet, "true");
+        WriteSettings(temp.Path, "on.runsettings", (DotNet, "true"));
         var arguments = new[] { "--future-option", "--filter", "Name~Case" };
         var original = arguments.ToArray();
         var plan = Plan(temp.Path, "on.runsettings", null, arguments);
@@ -395,7 +395,7 @@ public sealed class CoverageReloadArgumentEdgeTests
     public void WebConflictAndUnreadableSettings_StopBeforeLaunch()
     {
         using var temp = TestDirectory.Create();
-        WriteSettings(temp.Path, "web.runsettings", Web, "false");
+        WriteSettings(temp.Path, "web.runsettings", (Web, "false"));
         var conflict = Plan(temp.Path, "web.runsettings", null, []);
         var unknown = Plan(temp.Path, "missing.runsettings", null, []);
 
@@ -514,7 +514,7 @@ public sealed class CoverageReloadArgumentEdgeTests
     {
         using var temp = TestDirectory.Create();
         var project = Project(temp.Path);
-        WriteSettings(temp.Path, "settings.runsettings", DotNet, "true");
+        WriteSettings(temp.Path, "settings.runsettings", (DotNet, "true"));
         var path = TestPathUtils.PathUnder(temp.Path, "settings.runsettings");
         var json = Capability("net10.0", file: "settings.runsettings");
         var expected = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
@@ -547,7 +547,7 @@ public sealed class CoverageReloadArgumentEdgeTests
         webProvider.TryGet(TestConfigurationReload.HostKey, out var web);
 
         using var temp = TestDirectory.Create();
-        WriteSettings(temp.Path, "off.runsettings", DotNet, "false");
+        WriteSettings(temp.Path, "off.runsettings", (DotNet, "false"));
         var target = CoverageReloadSettings.Resolve(Project(temp.Path), "net10.0",
             Capability("net10.0", file: "off.runsettings"), "Debug", [], dotNet, web);
 
@@ -611,13 +611,6 @@ public sealed class CoverageReloadArgumentEdgeTests
 
     private static string Capability(string framework, string? vstest = null, string? file = null) =>
         CoverageCapabilityFixture.Capability(file: file ?? "", vstest: vstest ?? "", framework: framework);
-
-    private static void WriteSettings(string root, string name, string key, string value)
-    {
-        var xml = new XElement("RunSettings", new XElement("RunConfiguration",
-            new XElement("EnvironmentVariables", new XElement(key, value))));
-        File.WriteAllText(TestPathUtils.PathUnder(root, name), xml.ToString(SaveOptions.DisableFormatting));
-    }
 
     private static CoverageReloadPlan Plan(string root, string? first, string? second, IReadOnlyList<string> arguments)
     {

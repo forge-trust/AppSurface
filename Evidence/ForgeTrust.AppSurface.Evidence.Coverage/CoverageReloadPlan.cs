@@ -152,7 +152,7 @@ internal sealed class CoverageReloadArguments
     /// <param name="invocationDirectory">Working directory of dotnet test for relative output paths. Defaults to the current directory.</param>
     internal CoverageReloadArguments(string project, IReadOnlyList<string> arguments, string? invocationDirectory = null)
     {
-        if (!CoverageArtifactSettings.AreArgumentsWithinLimits(arguments) || arguments.Any(value => value.Contains('\0')))
+        if (!CoverageTestArgumentSyntax.AreArgumentsWithinLimits(arguments) || arguments.Any(value => value.Contains('\0')))
             throw Invalid(project);
         var properties = ImmutableArray.CreateBuilder<string>();
         var callerProperties = ImmutableArray.CreateBuilder<string>();
@@ -172,13 +172,6 @@ internal sealed class CoverageReloadArguments
             var first = index;
             var delimiter = argument.IndexOfAny([':', '=']);
             var option = delimiter < 0 ? argument : argument[..delimiter];
-            string Value()
-            {
-                var value = delimiter >= 0 ? argument[(delimiter + 1)..] :
-                    ++index < arguments.Count ? arguments[index] : null;
-                return string.IsNullOrWhiteSpace(value) || value == "--" ? throw Invalid(project) : value;
-            }
-
             var environmentOption = ReadEnvironmentOption(arguments, ref index, out var name, out var value);
             if (environmentOption is EnvironmentOptionKind.Separate or EnvironmentOptionKind.Joined)
             {
@@ -188,35 +181,28 @@ internal sealed class CoverageReloadArguments
                 continue;
             }
 
+            if (TrySkipTestOption(project, arguments, option, ref index)) continue;
+
             switch (option)
             {
-                case var _ when CoverageArtifactSettings.IsSplitPropertyOption(option):
-                    AddCallerProperties(Value());
+                case var _ when CoverageTestArgumentSyntax.IsSplitPropertyOption(option):
+                    AddCallerProperties(callerProperties, project, ReadValue(project, arguments, ref index), ref selectedFramework);
                     break;
                 case "-f" or "--framework":
-                    Select(Value());
+                    selectedFramework = SelectFramework(project, selectedFramework, ReadValue(project, arguments, ref index));
                     break;
-                case "-r" or "--runtime": runtime = Value(); break;
-                case "-a" or "--arch": arch = Value(); break;
-                case "--os": os = Value(); break;
+                case "-r" or "--runtime": runtime = ReadValue(project, arguments, ref index); break;
+                case "-a" or "--arch": arch = ReadValue(project, arguments, ref index); break;
+                case "--os": os = ReadValue(project, arguments, ref index); break;
                 case "--no-build": NoBuild = true; continue;
                 case "--no-restore": NoRestore = true; continue;
-                case "--filter" or "--logger" or "-l" or "--settings" or "-s":
-                case "--collect" or "--results-directory" or "--test-adapter-path":
-                case "--diag" or "-d" or "--blame-hang-timeout" or "--blame-hang-dump-type":
-                case "--blame-crash-dump-type":
-                    _ = Value();
-                    continue;
-                case "--blame" or "--blame-hang" or "--blame-crash" or "--blame-crash-collect-always":
-                case "--list-tests" or "-t" or "--no-logo" or "--nologo":
-                    continue;
                 case "--disable-build-servers" or "--no-incremental" or "--no-dependencies":
                     break;
                 case "--output" or "-o" or "--artifacts-path":
-                    AddOutputProperties(properties, project, option, Value(), invocationDirectory);
+                    AddOutputProperties(properties, project, option, ReadValue(project, arguments, ref index), invocationDirectory);
                     break;
                 case "-v" or "--verbosity":
-                    _ = Value();
+                    _ = ReadValue(project, arguments, ref index);
                     break;
                 default:
                     if (argument.StartsWith('@')) throw Invalid(project);
@@ -239,29 +225,58 @@ internal sealed class CoverageReloadArguments
         BuildArguments = build.ToImmutable();
         ListingArguments = listing.ToImmutable();
         EnvironmentOverrides = environment.Count == 0 ? null : environment.ToImmutableDictionary(environment.Comparer);
+    }
 
-        void AddCallerProperties(string payload)
+    // Test-only options consume their values but contribute no build, evaluation or listing arguments.
+    private static bool TrySkipTestOption(string project, IReadOnlyList<string> arguments, string option, ref int index)
+    {
+        switch (option)
         {
-            foreach (var (literal, name, value) in CoverageArtifactSettings.PropertyAssignments(payload))
-            {
-                if (value is null) throw Invalid(project);
-                if (name.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase))
-                    Select(value);
-                else if (name.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("VSTestCLIRunSettings", StringComparison.OrdinalIgnoreCase))
-                    throw Invalid(project);
-                else
-                    callerProperties.Add("-property:" + literal);
-            }
+            case "--filter" or "--logger" or "-l" or "--settings" or "-s":
+            case "--collect" or "--results-directory" or "--test-adapter-path":
+            case "--diag" or "-d" or "--blame-hang-timeout" or "--blame-hang-dump-type":
+            case "--blame-crash-dump-type":
+                _ = ReadValue(project, arguments, ref index);
+                return true;
+            case "--blame" or "--blame-hang" or "--blame-crash" or "--blame-crash-collect-always":
+            case "--list-tests" or "-t" or "--no-logo" or "--nologo":
+                return true;
+            default:
+                return false;
         }
+    }
 
-        void Select(string framework)
+    private static string ReadValue(string project, IReadOnlyList<string> arguments, ref int index)
+    {
+        var argument = arguments[index];
+        var delimiter = argument.IndexOfAny([':', '=']);
+        var value = delimiter >= 0 ? argument[(delimiter + 1)..] :
+            ++index < arguments.Count ? arguments[index] : null;
+        return string.IsNullOrWhiteSpace(value) || value == "--" ? throw Invalid(project) : value;
+    }
+
+    private static void AddCallerProperties(ImmutableArray<string>.Builder callerProperties, string project,
+        string payload, ref string? selectedFramework)
+    {
+        foreach (var (literal, name, value) in CoverageTestArgumentSyntax.PropertyAssignments(payload))
         {
-            if (string.IsNullOrWhiteSpace(framework) || framework.Contains(';')
-                || selectedFramework is not null && !string.Equals(selectedFramework, framework, StringComparison.OrdinalIgnoreCase))
+            if (value is null) throw Invalid(project);
+            if (name.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase))
+                selectedFramework = SelectFramework(project, selectedFramework, value);
+            else if (name.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("VSTestCLIRunSettings", StringComparison.OrdinalIgnoreCase))
                 throw Invalid(project);
-            selectedFramework = framework;
+            else
+                callerProperties.Add("-property:" + literal);
         }
+    }
+
+    private static string SelectFramework(string project, string? selected, string framework)
+    {
+        if (string.IsNullOrWhiteSpace(framework) || framework.Contains(';')
+            || selected is not null && !string.Equals(selected, framework, StringComparison.OrdinalIgnoreCase))
+            throw Invalid(project);
+        return framework;
     }
 
     private static void AddOutputProperties(ImmutableArray<string>.Builder properties, string project,

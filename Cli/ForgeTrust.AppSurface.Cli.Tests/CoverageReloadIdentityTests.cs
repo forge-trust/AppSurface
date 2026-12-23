@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageRunSettingsFixture;
 using Source = ForgeTrust.AppSurface.Evidence.Coverage.TestConfigurationReload.Source;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -529,6 +530,16 @@ public sealed class CoverageReloadIdentityTests
     }
 
     [Fact]
+    public async Task Capture_RejectsWhitespaceAroundASingleFramework()
+    {
+        using var fixture = new ProbeFixture();
+        var result = await fixture.Capture((_, _, _) =>
+            Task.FromResult<string?>(Evaluation(framework: " net10.0 ")));
+
+        Assert.Null(result);
+    }
+
+    [Fact]
     public async Task Capture_PreservesLiteralConfigurationAndPlatformSpecificFramework()
     {
         using var fixture = new ProbeFixture();
@@ -591,9 +602,6 @@ public sealed class CoverageReloadIdentityTests
     private static string Evaluation(string configuration = "Debug", string framework = "net10.0", string frameworks = "",
         string vstest = "", string settings = "", string inline = "") =>
         JsonSerializer.Serialize(new { Properties = Values(configuration, framework, frameworks, vstest, settings, inline) });
-
-    private static string Settings(string key, string value, string suffix = "") =>
-        $"<RunSettings><RunConfiguration><EnvironmentVariables><{key}>{value}</{key}></EnvironmentVariables></RunConfiguration>{suffix}</RunSettings>";
 
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 

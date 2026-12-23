@@ -126,11 +126,7 @@ public sealed class CoverageRunTestHostWorkflowTests
         runner.AfterBuild = () =>
         {
             runner.ProjectsWithoutHosts.Clear();
-            File.WriteAllText(path, """
-                <RunSettings><RunConfiguration><EnvironmentVariables>
-                <DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE>true</DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE>
-                </EnvironmentVariables></RunConfiguration></RunSettings>
-                """);
+            File.WriteAllText(path, CoverageRunSettingsFixture.Settings("DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE", "true"));
         };
         var property = "--p:RunSettingsFilePath=" + path;
         var request = fixture.Request() with { Build = true, NoBuild = false, TestArguments = [property] };
@@ -862,19 +858,15 @@ public sealed class CoverageRunTestHostWorkflowTests
 
             if (arguments[0] == "msbuild")
             {
-                var json = JsonSerializer.Serialize(new
+                var json = CoverageCapabilityFixture.WithPackageReferences(new
                 {
-                    Properties = new
-                    {
-                        TestingPlatformDotnetTestSupport = "false",
-                        Configuration = "Debug",
-                        TargetFramework = "net10.0",
-                        TargetFrameworks = "",
-                        TestHosts = ProjectsWithoutHosts.Contains(arguments[1]) ? string.Empty : hosts,
-                        TargetDir = targetDirectory,
-                    },
-                    Items = new { PackageReference = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } } },
-                });
+                    TestingPlatformDotnetTestSupport = "false",
+                    Configuration = "Debug",
+                    TargetFramework = "net10.0",
+                    TargetFrameworks = "",
+                    TestHosts = ProjectsWithoutHosts.Contains(arguments[1]) ? string.Empty : hosts,
+                    TargetDir = targetDirectory,
+                }, "coverlet.collector", "coverlet.msbuild");
                 return new CoverageRunProcessResult(0, json, StandardOutput: json);
             }
 

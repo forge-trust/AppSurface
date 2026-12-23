@@ -153,9 +153,7 @@ internal sealed class CoverageReloadIdentity
         }
         if (!CoverageArtifactSettings.EvaluationProperties.Split(',').All(values.ContainsKey)
             || !configuration.Equals(values["Configuration"], StringComparison.OrdinalIgnoreCase)) return false;
-        multi = !string.IsNullOrWhiteSpace(values["TargetFrameworks"]);
-        frameworks = multi ? values["TargetFrameworks"].Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            : [values["TargetFramework"]];
+        (frameworks, multi) = CoverageArtifactSettings.SelectFrameworks(values["TargetFramework"], values["TargetFrameworks"]);
         return frameworks.Length is > 0 and <= 64 && frameworks.All(IsLiteral)
             && frameworks.Distinct(StringComparer.OrdinalIgnoreCase).Count() == frameworks.Length;
     }

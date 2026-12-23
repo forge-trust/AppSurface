@@ -58,10 +58,7 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
         DurableTemplateArtifactContract.ValidateArchive(Path.Join(input.Artifacts, template.ArtifactFileName), input.PackageVersion);
         var source = await Command("git", ["rev-parse", "HEAD"], input.RepositoryRoot, null, 5_000, cancellationToken);
         if (source.StandardOutput.Trim() != input.SourceCommit) throw new PackageIndexException("Timing source differs from the producer.");
-        var temporary = Path.GetFullPath(Path.GetTempPath());
-        if (OperatingSystem.IsMacOS() && temporary.StartsWith("/var/", StringComparison.Ordinal)) temporary = "/private" + temporary;
-        if (OperatingSystem.IsMacOS() && temporary.StartsWith("/tmp/", StringComparison.Ordinal)) temporary = "/private" + temporary;
-        var root = Path.Join(temporary, "appsurface-template-timing-" + Guid.NewGuid().ToString("N"));
+        var root = DurableTemplateStaging.TemporaryRoot("appsurface-template-timing-");
         DurableTemplateStaging.RequireRegularPath(root);
         Directory.CreateDirectory(root);
         var samples = new List<DurableTemplateTimingSample>();
@@ -116,7 +113,7 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
         }
         finally
         {
-            RequireTree(root);
+            DurableTemplateStaging.RequireCleanupTree(root);
             Directory.Delete(root, recursive: true);
         }
         var request = new DurableTemplateTimingProofRequest(series, mode, DurableTemplateTimingFeedKind.CandidateLocal,
@@ -225,7 +222,7 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
                 {
                     if (RemainingCleanupMilliseconds() == 0) cleanupDeadline.Cancel();
                     cleanupDeadline.Token.ThrowIfCancellationRequested();
-                    RequireTree(owned);
+                    DurableTemplateStaging.RequireCleanupTree(owned);
                     Directory.Delete(owned, recursive: true);
                 }
                 if (RemainingCleanupMilliseconds() == 0) throw new TimeoutException();
@@ -480,16 +477,6 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
     }
 
     private sealed record CacheTreeEntry(string FullPath, string RelativePath, bool IsDirectory, long Length);
-
-    private static void RequireTree(string root)
-    {
-        DurableTemplateStaging.RequireRegularPath(root);
-        foreach (var path in Directory.EnumerateFileSystemEntries(root))
-        {
-            DurableTemplateStaging.RequireRegularPath(path);
-            if (Directory.Exists(path)) RequireTree(path);
-        }
-    }
 
     /// <summary>Writes a bounded safe timing receipt; raw outputs and credential-bearing arguments are excluded.</summary>
     internal static void WriteReceipt(string path, DurableTemplateTimingProofReceipt receipt)

@@ -83,10 +83,12 @@ public sealed class CoverageArtifactCallerTests
     }
 
     [Theory]
-    [InlineData("<RunSettings><DataCollectionRunSettings><DataCollectors><DataCollector friendlyName=\"XPlat Code Coverage\" enabled=\"false\" /></DataCollectors></DataCollectionRunSettings></RunSettings>", null)]
-    [InlineData("<RunSettings><DataCollectionRunSettings><DataCollectors><DataCollector friendlyName=\"XPlat Code Coverage\" enabled=\"true\" /></DataCollectors></DataCollectionRunSettings></RunSettings>", "ASCOV209")]
-    [InlineData("<RunSettings><DataCollectionRunSettings><DataCollectors><DataCollector friendlyName=\"XPlat Code Coverage\" isEnabled=\"false\" /></DataCollectors></DataCollectionRunSettings></RunSettings>", "ASCOV211")]
-    public async Task RunAsync_Preflight_ShouldReportEffectiveSelectedSettingsWithoutChangingInvocation(string settingsXml, string? expectedDiagnostic)
+    [InlineData("<RunSettings><DataCollectionRunSettings><DataCollectors><DataCollector friendlyName=\"XPlat Code Coverage\" enabled=\"false\" /></DataCollectors></DataCollectionRunSettings></RunSettings>", null, "false")]
+    [InlineData(EnabledSettings, "ASCOV209", "false")]
+    [InlineData(EnabledSettings, "ASCOV209", null)]
+    [InlineData("<RunSettings><DataCollectionRunSettings><DataCollectors><DataCollector friendlyName=\"XPlat Code Coverage\" isEnabled=\"false\" /></DataCollectors></DataCollectionRunSettings></RunSettings>", "ASCOV211", "false")]
+    public async Task RunAsync_Preflight_ShouldReportEffectiveSelectedSettingsWithoutChangingInvocation(
+        string settingsXml, string? expectedDiagnostic, string? inheritedReload)
     {
         using var repo = TestDirectory.Create();
         var project = TestPathUtils.PathUnder(repo.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
@@ -101,7 +103,8 @@ public sealed class CoverageArtifactCallerTests
         };
         runner.CapabilityOutputsByFramework["net10.0"] = Capability(
             "net10.0", targetFrameworks: "net10.0", runSettingsFilePath: "inherited.runsettings");
-        var workflow = new CoverageRunWorkflow(runner, new PassingCoverageReportGenerator(), TimeProvider.System);
+        var workflow = new CoverageRunWorkflow(runner, new PassingCoverageReportGenerator(), TimeProvider.System,
+            getEnvironmentVariable: key => key == TestConfigurationReload.DotNetKey ? inheritedReload : null);
         using var console = new FakeInMemoryConsole();
         var effectiveSettingsPath = Path.Join(repo.Path, "effective.runsettings");
         var callerArguments = new[] { $"-property:RunSettingsFilePath={effectiveSettingsPath}", "--filter", "FullyQualifiedName~Smoke" };
@@ -114,9 +117,13 @@ public sealed class CoverageArtifactCallerTests
         Assert.True(result.Success);
         var testCommand = Assert.Single(runner.Commands, command => command[0] == "test");
         Assert.Equal("Release", testCommand[Array.IndexOf(testCommand, "--configuration") + 1]);
-        var capabilityCommands = runner.Commands.Where(command => command[0] == "msbuild").ToArray();
-        Assert.Equal(2, capabilityCommands.Length);
-        Assert.Contains(capabilityCommands, command => command.Contains("-property:TargetFramework=net10.0"));
+        // With no inherited choice, recheck the settings file after building before injecting the default.
+        string[] expectedCommands = inheritedReload is null
+            ? ["msbuild", "msbuild", "build", "msbuild", "msbuild", "test"]
+            : ["msbuild", "msbuild", "test"];
+        Assert.Equal(expectedCommands, runner.Commands.Select(command => command[0]));
+        Assert.Equal(inheritedReload is null, testCommand.Contains(CoverageReloadPlan.InlineDefault));
+        Assert.Contains(runner.Commands, command => command[0] == "msbuild" && command.Contains("-property:TargetFramework=net10.0"));
         Assert.Contains("-property:Configuration=Release", runner.Commands.SelectMany(command => command));
         AssertSubsequence(testCommand, callerArguments);
         var errors = console.ReadErrorString();
@@ -181,11 +188,7 @@ public sealed class CoverageArtifactCallerTests
         };
         if (!string.IsNullOrEmpty(framework)) properties["TargetFramework"] = framework;
         if (runSettingsFilePath is not null) properties["RunSettingsFilePath"] = runSettingsFilePath;
-        return System.Text.Json.JsonSerializer.Serialize(new
-        {
-            Properties = properties,
-            Items = new { PackageReference = new[] { new { Identity = "coverlet.collector" } } },
-        });
+        return CoverageCapabilityFixture.WithPackageReferences(properties, "coverlet.collector");
     }
 
     private static void AssertSubsequence(IReadOnlyList<string> actual, IReadOnlyList<string> expected)

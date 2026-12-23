@@ -57,15 +57,9 @@ internal static class LocalCoverageReloadIdentity
                 // Match coverage discovery through the selected SDK. Check the solution bytes around
                 // the listing so a replacement during discovery cannot authorize a receipt.
                 var before = ReadSolutionDigest(solution, token);
-                var listing = await run(new EvidenceCommandRequest(dotnet, ["sln", solution, "list"], root, EvaluationTimeout)
-                {
-                    MaximumOutputBytes = MaximumEvaluationOutputBytes,
-                    Environment = environment,
-                }, token);
-                if (listing.ExitCode != 0 || listing.OutputTruncated || !string.IsNullOrWhiteSpace(listing.StandardError)
-                    || before != ReadSolutionDigest(solution, token)) return null;
-                solutionProjects = CoverageReloadIdentity.ReadSolutionTestProjects(listing.StandardOutput);
-                if (solutionProjects is null) return null;
+                var listing = await QueryAsync(["sln", solution, "list"], token);
+                if (listing is null || before != ReadSolutionDigest(solution, token)) return null;
+                solutionProjects = CoverageReloadIdentity.ReadSolutionTestProjects(listing);
             }
 
             var selections = new List<(string Id, string Configuration, string[] Projects)>();
@@ -73,8 +67,8 @@ internal static class LocalCoverageReloadIdentity
             {
                 if (producer.Id == EvidenceProducerCatalog.SolutionCoverageId)
                 {
-                    selections.Add((producer.Id, SolutionCoverageProducer.TestConfiguration,
-                        solutionProjects!));
+                    if (solutionProjects is null) return null;
+                    selections.Add((producer.Id, SolutionCoverageProducer.TestConfiguration, solutionProjects));
                 }
                 else if (ScopedCoverageProducer.IsScoped(producer))
                 {
@@ -116,14 +110,17 @@ internal static class LocalCoverageReloadIdentity
                 var relative = Path.GetRelativePath(root, project).Replace(Path.DirectorySeparatorChar, '/');
                 if (!declared.Contains(relative)) return null;
                 using (LocalEvidenceInputFile.Open(RequirePlainFile(root, relative), out _)) { }
-                var request = new EvidenceCommandRequest(dotnet,
-                    CoverageReloadIdentity.QueryArguments(project, framework, configuration),
-                    root, EvaluationTimeout)
+                return await QueryAsync(CoverageReloadIdentity.QueryArguments(project, framework, configuration), evaluationToken);
+            }
+
+            async Task<string?> QueryAsync(IReadOnlyList<string> arguments, CancellationToken queryToken)
+            {
+                var request = new EvidenceCommandRequest(dotnet, arguments, root, EvaluationTimeout)
                 {
                     MaximumOutputBytes = MaximumEvaluationOutputBytes,
                     Environment = environment,
                 };
-                var result = await run(request, evaluationToken);
+                var result = await run(request, queryToken);
                 return result.ExitCode == 0 && !result.OutputTruncated && string.IsNullOrWhiteSpace(result.StandardError)
                     ? result.StandardOutput : null;
             }

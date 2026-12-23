@@ -32,6 +32,11 @@ when the previous digest was also null. Recapture and check for drift before acc
 
 [Driver preflight](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunDrivers.cs) queries the configuration, framework list and both settings properties. Only selected inner evaluations contribute to a cross-target decision. [CoverageReloadSettings](CoverageReloadSettings.cs) uses the [shared file resolver](../../Cli/ForgeTrust.AppSurface.Cli/CoverageArtifactSettings.cs) and reads at most 64 KiB of regular XML, rejecting DTDs, external entities and ambiguous settings. An oversized or unreadable file cannot establish absence. See the [CLI precedence and opt-in guide](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload).
 
+[Test argument parsing](CoverageTestArgumentSyntax.cs) limits a run to 1,024 forwarded tokens, 16,384
+characters per token and 65,536 characters overall. Reload planning counts the entire vector.
+Settings resolution stops at the VSTest separator. The driver and settings resolver use the same
+MSBuild assignment parser so a quoted comma or semicolon stays inside its property value.
+
 [CoverageReloadPlan](CoverageReloadPlan.cs) keeps the snapshot beside the caller's build inputs. For a mixed invocation, a supervised evaluation-only probe checks whether the private test environment changes the selected frameworks, settings or driver capabilities. It runs no restore, build or test target. Unknown or incompatible selections stop before artifact creation with `ASCOV117`. The [project workflow](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs) uses the original slot and deadline for any necessary build and test, with separate process leases. It computes blame time after building. A failed or cancelled build cannot start a test. Never add the fallback to the shared SDK process runner or to implicit build arguments.
 
 In addition to mixed launches, an unset selection with an existing settings file requires a separate build

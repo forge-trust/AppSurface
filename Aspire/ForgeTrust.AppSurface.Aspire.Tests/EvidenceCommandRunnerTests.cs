@@ -199,10 +199,7 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
     [InlineData(false)]
     public async Task Producer_RefusesUndeclaredOrTruncatedAssertions(bool truncate)
     {
-        var request = OperatingSystem.IsWindows()
-            ? new EvidenceCommandRequest("cmd.exe", ["/d", "/c", "echo complete-output"], Environment.CurrentDirectory, TimeSpan.FromSeconds(10))
-            : CreateShellRequest("printf 'complete-output'", "[Console]::Write('complete-output')");
-        request = request with { MaximumOutputBytes = truncate ? 3 : 1024 };
+        var request = CreateOutputRequest() with { MaximumOutputBytes = truncate ? 3 : 1024 };
         var declaration = new EvidenceProducerDeclaration("native-command", "command", "1.0", [], ["declared@1"], [], 10);
         var evaluated = false;
         var producer = new EvidenceCommandProducer("native-command", new EvidenceCommandRunner(), request,
@@ -236,6 +233,13 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
         }
         finally { parent.Delete(recursive: true); }
     }
+
+    // Use a shell built-in when the test needs only output and exit. Cold PowerShell startup
+    // can exhaust the command deadline before the runner reaches its final budget check.
+    private static EvidenceCommandRequest CreateOutputRequest() =>
+        OperatingSystem.IsWindows()
+            ? new EvidenceCommandRequest("cmd.exe", ["/d", "/c", "echo complete-output"], Environment.CurrentDirectory, TimeSpan.FromSeconds(10))
+            : new EvidenceCommandRequest("sh", ["-c", "printf complete-output"], Environment.CurrentDirectory, TimeSpan.FromSeconds(10));
 
     private static EvidenceCommandRequest CreateShellRequest(string command, string windowsCommand) =>
         OperatingSystem.IsWindows()
@@ -320,9 +324,11 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
         var capturesCompleted = 0;
         var afterRunner = new EvidenceCommandRunner(stream => new EofObservingStream(stream,
             () => Interlocked.Increment(ref capturesCompleted)));
-        var after = CreateShellRequest("true", "[Console]::Write('done')") with
+        var after = CreateOutputRequest() with
         {
-            CheckBudget = _ => Volatile.Read(ref capturesCompleted) == 2
+            // The monitor uses a linked token and can still run after both pipes reach EOF.
+            // Only the final check receives the caller's token after both captures complete.
+            CheckBudget = token => token == CancellationToken.None && Volatile.Read(ref capturesCompleted) == 2
                 ? ValueTask.FromException(new InvalidOperationException("synthetic"))
                 : ValueTask.CompletedTask,
         };
@@ -485,11 +491,11 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
         using var cancellation = new CancellationTokenSource();
         var runner = new EvidenceCommandRunner(stream => new EofObservingStream(stream,
             () => Interlocked.Increment(ref capturesCompleted)));
-        var request = CreateShellRequest("printf done", "[Console]::Write('done')") with
+        var request = CreateOutputRequest() with
         {
             CheckBudget = token =>
             {
-                if (Volatile.Read(ref capturesCompleted) == 2)
+                if (token == cancellation.Token && Volatile.Read(ref capturesCompleted) == 2)
                 {
                     cancellation.Cancel();
                     token.ThrowIfCancellationRequested();
@@ -666,11 +672,7 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             var count = await inner.ReadAsync(buffer, cancellationToken);
-            if (count == 0)
-            {
-                await Task.Delay(100, cancellationToken);
-                completed();
-            }
+            if (count == 0) completed();
             return count;
         }
         public override bool CanRead => true;
