@@ -199,10 +199,7 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
     [InlineData(false)]
     public async Task Producer_RefusesUndeclaredOrTruncatedAssertions(bool truncate)
     {
-        var request = OperatingSystem.IsWindows()
-            ? new EvidenceCommandRequest("cmd.exe", ["/d", "/c", "echo complete-output"], Environment.CurrentDirectory, TimeSpan.FromSeconds(10))
-            : CreateShellRequest("printf 'complete-output'", "[Console]::Write('complete-output')");
-        request = request with { MaximumOutputBytes = truncate ? 3 : 1024 };
+        var request = CreateShortOutputRequest() with { MaximumOutputBytes = truncate ? 3 : 1024 };
         var declaration = new EvidenceProducerDeclaration("native-command", "command", "1.0", [], ["declared@1"], [], 10);
         var evaluated = false;
         var producer = new EvidenceCommandProducer("native-command", new EvidenceCommandRunner(), request,
@@ -236,6 +233,12 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
         }
         finally { parent.Delete(recursive: true); }
     }
+
+    // Use a shell builtin when only output and EOF matter, without waiting for PowerShell startup.
+    private static EvidenceCommandRequest CreateShortOutputRequest() =>
+        OperatingSystem.IsWindows()
+            ? new EvidenceCommandRequest("cmd.exe", ["/d", "/c", "echo complete-output"], Environment.CurrentDirectory, TimeSpan.FromSeconds(10))
+            : new EvidenceCommandRequest("sh", ["-c", "printf 'complete-output'"], Environment.CurrentDirectory, TimeSpan.FromSeconds(10));
 
     private static EvidenceCommandRequest CreateShellRequest(string command, string windowsCommand) =>
         OperatingSystem.IsWindows()
@@ -299,10 +302,7 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
             CheckBudget = static _ => ValueTask.FromException(new InvalidOperationException("synthetic")),
         };
         var beforeException = await Assert.ThrowsAsync<EvidenceCommandException>(() => new EvidenceCommandRunner().RunAsync(before));
-        Assert.Equal("budget_check_failed", beforeException.Code);
-        Assert.Contains("before_start; HRESULT 0x80131509", beforeException.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("synthetic", beforeException.Message, StringComparison.Ordinal);
-        Assert.Null(beforeException.InnerException);
+        AssertBudgetFailure(beforeException, "before_start");
 
         var checks = 0;
         var during = CreateShellRequest("sleep 30", "Start-Sleep -Seconds 30") with
@@ -312,26 +312,29 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
                 : ValueTask.CompletedTask,
         };
         var duringException = await Assert.ThrowsAsync<EvidenceCommandException>(() => new EvidenceCommandRunner().RunAsync(during));
-        Assert.Equal("budget_check_failed", duringException.Code);
-        Assert.Contains("during_execution; HRESULT 0x80131509", duringException.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("synthetic", duringException.Message, StringComparison.Ordinal);
-        Assert.Null(duringException.InnerException);
+        AssertBudgetFailure(duringException, "during_execution");
 
         var capturesCompleted = 0;
         var afterRunner = new EvidenceCommandRunner(stream => new EofObservingStream(stream,
             () => Interlocked.Increment(ref capturesCompleted)));
-        var after = CreateShellRequest("true", "[Console]::Write('done')") with
+        var after = CreateShortOutputRequest() with
         {
-            CheckBudget = _ => Volatile.Read(ref capturesCompleted) == 2
+            // Both pipes can close before the monitor stops. Only the final check uses the caller token after EOF.
+            CheckBudget = token => token == CancellationToken.None && Volatile.Read(ref capturesCompleted) == 2
                 ? ValueTask.FromException(new InvalidOperationException("synthetic"))
                 : ValueTask.CompletedTask,
         };
         var afterException = await Assert.ThrowsAsync<EvidenceCommandException>(() => afterRunner.RunAsync(after));
         Assert.Equal(2, capturesCompleted);
-        Assert.Equal("budget_check_failed", afterException.Code);
-        Assert.Contains("after_execution; HRESULT 0x80131509", afterException.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("synthetic", afterException.Message, StringComparison.Ordinal);
-        Assert.Null(afterException.InnerException);
+        AssertBudgetFailure(afterException, "after_execution");
+
+        static void AssertBudgetFailure(EvidenceCommandException exception, string phase)
+        {
+            Assert.Equal("budget_check_failed", exception.Code);
+            Assert.Contains($"{phase}; HRESULT 0x80131509", exception.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("synthetic", exception.Message, StringComparison.Ordinal);
+            Assert.Null(exception.InnerException);
+        }
     }
 
     [Fact]
@@ -485,11 +488,11 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
         using var cancellation = new CancellationTokenSource();
         var runner = new EvidenceCommandRunner(stream => new EofObservingStream(stream,
             () => Interlocked.Increment(ref capturesCompleted)));
-        var request = CreateShellRequest("printf done", "[Console]::Write('done')") with
+        var request = CreateShortOutputRequest() with
         {
             CheckBudget = token =>
             {
-                if (Volatile.Read(ref capturesCompleted) == 2)
+                if (token == cancellation.Token && Volatile.Read(ref capturesCompleted) == 2)
                 {
                     cancellation.Cancel();
                     token.ThrowIfCancellationRequested();
@@ -668,7 +671,6 @@ public sealed class EvidenceCommandRunnerTests(ITestOutputHelper output)
             var count = await inner.ReadAsync(buffer, cancellationToken);
             if (count == 0)
             {
-                await Task.Delay(100, cancellationToken);
                 completed();
             }
             return count;

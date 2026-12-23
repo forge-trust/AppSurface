@@ -7,10 +7,9 @@ import subprocess
 import tempfile
 import time
 
-from procedures import dispatcher_source, retainer_source
 from procedures.slot import bridge
 
-from . import REPOSITORY, ROOT
+from . import REPOSITORY
 from .fixture_test_support import CapturedProcedures, peer_members, retained_archive, write_command_receipts
 from .slot_test_support import slot_identity
 
@@ -94,9 +93,12 @@ class SlotCollisionTests(CapturedProcedures):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp).resolve()
                 script, members, expected = self.members(case)
-                read = lambda name: (ROOT / name).read_bytes()
-                retainer = retainer_source.materialize(case, read)
-                for raw in (script, retainer, dispatcher_source.materialize(case, read)):
+                dispatch = bridge.dispatch_source(case, REPOSITORY, self.capture, deadline=self.deadline)
+                digest = bridge.install_retainer(case, REPOSITORY, self.capture, Path.write_bytes, path,
+                                                 deadline=self.deadline)
+                retainer = (path / "retain-native.sh").read_bytes()
+                self.assertEqual(digest, bridge.sha(retainer))
+                for raw in (script, retainer, dispatch):
                     subprocess.run(["bash", "-n"], input=raw, check=True, timeout=5)
                 self.assertIn(b"--selector " + case.encode() + b" ", script)
                 self.assertIn(b"if ((n01 != 1)); then", script)

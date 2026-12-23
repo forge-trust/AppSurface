@@ -68,7 +68,8 @@ public sealed class LinuxSlotNegativeObservationTests
         foreach (var sentinel in invalidSentinels)
             Assert.Throws<InvalidOperationException>(() =>
                 LinuxSlotNegativeObservation.EncodeInspection("N05", "setup", Parent, Slot, sentinel, new('a', 64)));
-        Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N06", "setup", Parent, Link, Sentinel with { Uid = 0, Gid = 0 }, "canary"));
+        Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection(
+            "N06", "setup", Parent, Link, Sentinel with { Uid = 0, Gid = 0 }, "canary", Target));
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N05", "setup", Parent, Slot, Sentinel, new('a', 64), Target));
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeInspection("N06", "setup", Parent, Link with { Length = 13 }, Sentinel with { Uid = 0, Gid = 0 }, new('a', 64), Target));
     }

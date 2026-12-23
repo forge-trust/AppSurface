@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 C1 = HERE.parents[1]
 CASES = ("N01", "N02", "N03")
 CASE_SETS = {"None": CASES, "N05": ("N05",), "N06": ("N06",)}
+QUALIFICATION_ENTRY = "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"
 N03_RESULT_PARSER = C1 / "procedures/parsers/check_n03_result.py"
 RETAINED_ARCHIVE_PARSER = C1 / "procedures/parsers/inspect_retained_archive.py"
 MAX_PROCEDURE = 131072
@@ -102,33 +103,28 @@ def load(path, capture, source_root, *, deadline):
     return module
 
 
-def checkpoint_source(case, source_root, capture, *, deadline):
-    """Rebuild the original fixture using only captured template, fragments and selector data."""
-    materializer = load(C1 / "procedures/fixture_source.py", capture, source_root, deadline=deadline)
-
+def _procedure_reader(source_root, capture, *, deadline):
     def source(rel):
         return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
 
-    return materializer.materialize(case, source)
+    return source
+
+
+def checkpoint_source(case, source_root, capture, *, deadline):
+    """Rebuild the original fixture using only captured template, fragments and selector data."""
+    materializer = load(C1 / "procedures/fixture_source.py", capture, source_root, deadline=deadline)
+    return materializer.materialize(case, _procedure_reader(source_root, capture, deadline=deadline))
 
 
 def dispatch_source(case, source_root, capture, *, deadline):
     materializer = load(C1 / "procedures/dispatcher_source.py", capture, source_root, deadline=deadline)
-
-    def source(rel):
-        return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
-
-    return materializer.materialize(case, source)
+    return materializer.materialize(case, _procedure_reader(source_root, capture, deadline=deadline))
 
 
 def install_retainer(case, source_root, capture, save, reviewed, *, deadline):
     """Install the original retainer bytes from the fixed, capture-bound sources."""
     materializer = load(C1 / "procedures/retainer_source.py", capture, source_root, deadline=deadline)
-
-    def source(rel):
-        return read_pinned_source(C1 / rel, capture, source_root, "installed-procedure", deadline=deadline)
-
-    return materializer.install(case, source, save, reviewed)
+    return materializer.install(case, _procedure_reader(source_root, capture, deadline=deadline), save, reviewed)
 
 
 def load_records(case, capture, source_root, *, deadline):
@@ -267,7 +263,7 @@ def validate_packet(context, packet, capture_raw, build_raw, raw_members, *, arc
     identity = dict(source=context["source"], base=packet["base_revision"], generation=context["generation"])
     if case != "None":
         identity.update(case=case, workflow=context["workflow_identity"],
-                        entry_sha256=build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"])
+                        entry_sha256=build["tool"]["files"][QUALIFICATION_ENTRY]["sha256"])
     records.validate(members, **identity)
     rows = [
         {"case": name, "passed": True, "skipped": False,
@@ -371,7 +367,7 @@ def execute_case(context, *, deadline):
         "--binding-validator", str(control / "binding.py"), "--binding-validator-sha256", context["binding_validator_sha256"],
         "--binding-deadline-monotonic", repr(deadline), "--os-audit", str(control / "os-audit.json"), "--os-audit-sha256", sha(audit),
         "--source-revision", context["source"], "--base-revision", base, "--workflow-identity", context["workflow_identity"],
-        "--entry", "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll", "--entry-sha256", build["tool"]["files"]["ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"]["sha256"],
+        "--entry", QUALIFICATION_ENTRY, "--entry-sha256", build["tool"]["files"][QUALIFICATION_ENTRY]["sha256"],
         "--runtime-host", "dotnet", "--n02-uid", str(uid), "--n02-gid", str(gid),
         "--n03-helper-root", str(peer["root"]), "--n03-helper-map", str(peer["map"]), "--n03-helper-map-sha256", peer["map_sha256"],
         "--n03-helper-nodes", str(peer["nodes"]), "--n03-helper-nodes-sha256", peer["nodes_sha256"],
