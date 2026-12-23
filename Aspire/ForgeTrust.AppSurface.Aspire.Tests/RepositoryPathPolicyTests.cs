@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -318,7 +319,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 public static string Read(string root, string child) => root + child;
             }
             """;
-        var files = SolutionFixtureFiles();
+        var files = SolutionFixtureFiles("lib/Lib.csproj");
         files["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../shared/Linked.cs"])
             .Replace("</Project>", """
                 <Target Name="AddLateSource" BeforeTargets="CoreCompile">
@@ -335,8 +336,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         files["lib/Existing.cs"] = PathPolicyRepository.LegacyProductionSource;
         files["lib/Lib.csproj"] = PathPolicyRepository.ClassLibraryProject();
         files["lib/packages.lock.json"] = EmptyPackageLock;
-        files["ForgeTrust.AppSurface.slnx"] = files["ForgeTrust.AppSurface.slnx"].Replace(
-            "</Solution>", """<Project Path="lib/Lib.csproj" /></Solution>""", StringComparison.Ordinal);
         files["outside/packages.lock.json"] = EmptyPackageLock;
         await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
 
@@ -379,7 +378,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     [Trait("TestHost", "path-policy-b")]
     public async Task Operation_BuildSolutionKeepsBaselineDependenciesAndSupplementalOwners(bool inSolution)
     {
-        var files = SolutionFixtureFiles();
+        var files = inSolution
+            ? SolutionFixtureFiles("types/Types.csproj", "consumer/Consumer.csproj")
+            : SolutionFixtureFiles("types/Types.csproj");
         // This unrelated project is repaired by the PR. It must build at the head, but supplies
         // no baseline finding and must not prevent comparison of the actual predecessor.
         files["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject().Replace("</Project>", """
@@ -399,9 +400,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         files["consumer/Paths.cs"] = """
             public static class Paths { public static string Read(string root) => Path.Combine(root, Values.Child); }
             """;
-        var consumer = inSolution ? """<Project Path="consumer/Consumer.csproj" />""" : "";
-        files["ForgeTrust.AppSurface.slnx"] = files["ForgeTrust.AppSurface.slnx"].Replace("</Solution>",
-            $"""<Project Path="types/Types.csproj" />{consumer}</Solution>""", StringComparison.Ordinal);
         await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
         await repository.CreateBranchAsync("repair", new Dictionary<string, string>
         {
@@ -496,9 +494,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         const string project = projectDirectory + "ForgeTrust.AppSurface.Config.Testing.csproj";
         const string domain = "tests/config-package-consumer/fixtures/domain/DomainConfigs.cs";
         const string consumer = "tests/config-package-consumer/Program.cs";
-        var files = SolutionFixtureFiles();
-        files["ForgeTrust.AppSurface.slnx"] = files["ForgeTrust.AppSurface.slnx"].Replace(
-            "</Solution>", $"<Project Path=\"{project}\" /></Solution>", StringComparison.Ordinal);
+        var files = SolutionFixtureFiles(project);
         files[project] = PathPolicyRepository.ClassLibraryProject();
         files[projectDirectory + "Source.cs"] = "public static class Source { }";
         files[projectDirectory + "packages.lock.json"] = EmptyPackageLock;
@@ -512,6 +508,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         await repository.RestoreSolutionLockedAsync();
         var result = await repository.RunBuildSolutionAsync("main");
         var violation = AssertSinglePathPolicyDiagnostic(result);
+        Assert.Contains($"head Release: compiler-hosted analyzer accepted 1 sources for {project}", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains(consumer + ":2:", violation, StringComparison.Ordinal);
         Assert.Contains("fixture:tests/config-package-consumer", violation, StringComparison.Ordinal);
 
@@ -548,15 +545,13 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         """;
 
     /// <summary>Creates a small solution with locked restores and ignored build outputs.</summary>
-    private static Dictionary<string, string> SolutionFixtureFiles() => new(StringComparer.Ordinal)
+    /// <param name="additionalProjects">Project paths to include alongside App. Other fixture projects stay outside the solution.</param>
+    private static Dictionary<string, string> SolutionFixtureFiles(params string[] additionalProjects) => new(StringComparer.Ordinal)
     {
         ["global.json"] = TestSdkSelection.ReadRepositoryConfiguration(),
         [".gitignore"] = "bin/\nobj/\n",
-        ["ForgeTrust.AppSurface.slnx"] = """
-            <Solution>
-              <Project Path="app/App.csproj" />
-            </Solution>
-            """,
+        [RepositorySolution.FileName] = new XElement("Solution",
+            additionalProjects.Prepend("app/App.csproj").Select(path => new XElement("Project", new XAttribute("Path", path)))).ToString(),
         ["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(),
         ["app/packages.lock.json"] = EmptyPackageLock,
     };
@@ -2728,7 +2723,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             // These tiny solutions need only one MSBuild node. A reusable Windows worker can
             // keep the buffered command's output pipes open past the end of the restore.
             var solution = await RunProcessAsync(TestDotnetHost.ResolveExisting(),
-                ["restore", "ForgeTrust.AppSurface.slnx", "--locked-mode", "--disable-build-servers", "-m:1"], Root);
+                ["restore", RepositorySolution.FileName, "--locked-mode", "--disable-build-servers", "-m:1"], Root);
             AssertExitCode(solution, 0);
             var status = await GitAsync("status", "--porcelain");
             Assert.Empty(status);

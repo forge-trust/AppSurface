@@ -18,8 +18,12 @@ internal static class PathPolicyStagedPrograms
 {
     private const string ConfigConsumer = "tests/config-package-consumer";
     private const string Domain = ConfigConsumer + "/fixtures/domain";
+    private const string DomainSource = Domain + "/DomainConfigs.cs";
     private const string DomainAssembly = "ConfigPackageConsumer.DomainFixture";
-    private const string CoverageExample = "tools/ForgeTrust.AppSurface.Coverage.Dogfood/examples/CoverageFanInApiExample.cs";
+    private const string CoverageDogfood = "tools/ForgeTrust.AppSurface.Coverage.Dogfood";
+    private const string CoverageExample = CoverageDogfood + "/examples/CoverageFanInApiExample.cs";
+    private const string Headless = CoverageDogfood + "/fixtures/headless";
+    private const string NegativePrograms = "Durable/packed-consumers/Negative";
 
     /// <summary>Groups the headless program with its API example and separates the two incompatible negative programs.</summary>
     /// <param name="root">Physical snapshot root.</param>
@@ -29,8 +33,8 @@ internal static class PathPolicyStagedPrograms
     {
         var relative = RelativePath(root, path);
         if (relative == CoverageExample)
-            return (PathUtils.PathUnder(root, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood", "fixtures", "headless"), null);
-        return (Path.GetDirectoryName(path)!, relative.StartsWith("Durable/packed-consumers/Negative/", StringComparison.Ordinal)
+            return (PathUtils.PathUnder(root, Headless.Split('/')), null);
+        return (Path.GetDirectoryName(path)!, relative.StartsWith(NegativePrograms + "/", StringComparison.Ordinal)
             ? Path.GetFileName(path) : null);
     }
 
@@ -48,7 +52,7 @@ internal static class PathPolicyStagedPrograms
                 tree.FilePath.EndsWith(".GlobalUsings.g.cs", StringComparison.OrdinalIgnoreCase)));
         if (entry == Domain)
             return domain;
-        var file = PathUtils.PathUnder(root, "tests", "config-package-consumer", "fixtures", "domain", "DomainConfigs.cs");
+        var file = PathUtils.PathUnder(root, DomainSource.Split('/'));
         if (!File.Exists(file))
             return owner.Compilation;
         var trees = await models.ParseSyntaxTreesAsync(string.Empty, [file], owner.Arguments, cancellationToken);
@@ -86,25 +90,28 @@ internal static class PathPolicyStagedPrograms
         // has its own entry point and only needs the base Durable contract.
         Add(["Durable", "ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests", "ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests.csproj"],
             "Durable/packed-consumers/CloudTasks/Program.cs");
-        Add(["Durable", "ForgeTrust.AppSurface.Durable", "ForgeTrust.AppSurface.Durable.csproj"],
-            "Durable/packed-consumers/CloudTasks/NeutralConsumer/Program.cs",
-            // Each positive control and intentionally invalid program must be bound independently.
-            "Durable/packed-consumers/Negative/non-class-executor/Positive.cs",
-            "Durable/packed-consumers/Negative/non-class-executor/Invalid.cs",
-            "Durable/packed-consumers/Negative/reconciler-on-exit-binding/Positive.cs",
-            "Durable/packed-consumers/Negative/reconciler-on-exit-binding/Invalid.cs",
-            "Durable/packed-consumers/Negative/wrong-exit-executor-result/Positive.cs",
-            "Durable/packed-consumers/Negative/wrong-exit-executor-result/Invalid.cs",
-            "Durable/packed-consumers/Negative/wrong-exit-executor-work/Positive.cs",
-            "Durable/packed-consumers/Negative/wrong-exit-executor-work/Invalid.cs",
-            "Durable/packed-consumers/Negative/wrong-ordinary-executor-result/Positive.cs",
-            "Durable/packed-consumers/Negative/wrong-ordinary-executor-result/Invalid.cs",
-            "Durable/packed-consumers/Negative/wrong-ordinary-executor-work/Positive.cs",
-            "Durable/packed-consumers/Negative/wrong-ordinary-executor-work/Invalid.cs",
-            "Durable/packed-consumers/Negative/wrong-reconciler-result/Positive.cs",
-            "Durable/packed-consumers/Negative/wrong-reconciler-result/Invalid.cs",
-            "Durable/packed-consumers/Negative/wrong-reconciler-work/Positive.cs",
-            "Durable/packed-consumers/Negative/wrong-reconciler-work/Invalid.cs");
+        string[] durable = ["Durable", "ForgeTrust.AppSurface.Durable", "ForgeTrust.AppSurface.Durable.csproj"];
+        Add(durable, "Durable/packed-consumers/CloudTasks/NeutralConsumer/Program.cs");
+
+        // Only these cases have independent positive and intentionally invalid programs.
+        string[] cases =
+        [
+            "non-class-executor",
+            "reconciler-on-exit-binding",
+            "wrong-exit-executor-result",
+            "wrong-exit-executor-work",
+            "wrong-ordinary-executor-result",
+            "wrong-ordinary-executor-work",
+            "wrong-reconciler-result",
+            "wrong-reconciler-work",
+        ];
+        var negativeRoot = PathUtils.PathUnder(snapshotRoot, NegativePrograms.Split('/'));
+        var durableProject = PathUtils.PathUnder(snapshotRoot, durable);
+        foreach (var name in cases)
+        {
+            fixtures.Add(PathUtils.PathUnder(negativeRoot, name, "Positive.cs"), durableProject);
+            fixtures.Add(PathUtils.PathUnder(negativeRoot, name, "Invalid.cs"), durableProject);
+        }
 
         // The PostgreSQL test project supplies Npgsql, Testcontainers and the native fixture helpers.
         // The packed files form one test assembly, including the partial test class and executor.
@@ -124,18 +131,18 @@ internal static class PathPolicyStagedPrograms
         // The Config testing library supplies the consumer's public Config and hosting references.
         // DomainConfigs is packed separately as ConfigPackageConsumer.DomainFixture.
         Add(["Config", "ForgeTrust.AppSurface.Config.Testing", "ForgeTrust.AppSurface.Config.Testing.csproj"],
-            "tests/config-package-consumer/Program.cs",
-            "tests/config-package-consumer/EnvironmentCandidateInspectionProof.cs",
-            "tests/config-package-consumer/ExplicitRegistrationExample.cs",
-            "tests/config-package-consumer/WorkerRootConfigs.cs",
-            "tests/config-package-consumer/WorkerStageProof.cs",
-            "tests/config-package-consumer/fixtures/domain/DomainConfigs.cs");
+            ConfigConsumer + "/Program.cs",
+            ConfigConsumer + "/EnvironmentCandidateInspectionProof.cs",
+            ConfigConsumer + "/ExplicitRegistrationExample.cs",
+            ConfigConsumer + "/WorkerRootConfigs.cs",
+            ConfigConsumer + "/WorkerStageProof.cs",
+            DomainSource);
 
         // The headless executable calls the copyable API example. Both need the Coverage facade
         // and must be included in the same staged compilation despite their different directories.
         Add(["Coverage", "ForgeTrust.AppSurface.Coverage", "ForgeTrust.AppSurface.Coverage.csproj"],
             CoverageExample,
-            "tools/ForgeTrust.AppSurface.Coverage.Dogfood/fixtures/headless/Program.cs");
+            Headless + "/Program.cs");
 
         void Add(string[] projectSegments, params string[] sources)
         {

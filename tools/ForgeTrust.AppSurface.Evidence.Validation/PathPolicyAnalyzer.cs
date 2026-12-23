@@ -84,9 +84,16 @@ internal sealed record PathPolicyAnalyzerReport(PathPolicyAnalyzerRequest Reques
     Dictionary<string, List<PathPolicyVerifier.Occurrence>> Sources);
 
 /// <summary>Reuses compiler findings only after the SDK's independent capture confirms the source list and identity.</summary>
-internal sealed record AnalyzedProject(PathPolicyAnalyzerReport Report, IReadOnlySet<string> CompilerSourcePaths)
+/// <param name="Report">Verified findings for the requested compiler inputs, including clean sources.</param>
+/// <param name="CompilerSourcePaths">Absolute source paths confirmed by the compiler command line.</param>
+/// <param name="Model">Retained only when staged programs need the owner's symbols.</param>
+internal sealed record AnalyzedProject(PathPolicyAnalyzerReport Report, IReadOnlySet<string> CompilerSourcePaths,
+    LoadedProjectContext? Model = null)
     : CapturedProject(Report.Request.Owner, Report.IsTest, CompilerSourcePaths)
 {
+    /// <inheritdoc />
+    internal override LoadedProjectContext? FixtureModel => Model;
+
     /// <inheritdoc />
     internal override PathPolicySourceContext Source(string fullPath, string relativePath, bool expanded) =>
         new(relativePath, Owner, IsTest, null, expanded) { HostedFindings = Report.Sources[relativePath] };

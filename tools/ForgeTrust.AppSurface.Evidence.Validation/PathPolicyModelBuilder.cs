@@ -17,12 +17,12 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
     /// <param name="projectPath">Absolute project or script path used to resolve SDK-relative inputs.</param>
     /// <param name="cancellationToken">Cancels source reads.</param>
     /// <param name="batchReferences">Optional cache for one completed batch. A later build can replace an assembly at the same path.</param>
-    /// <param name="analysis">Optional in-compiler result with the set of possible authored inputs. Missing evidence uses reconstruction.</param>
-    /// <returns>A compiler result validated against the SDK response or a complete reconstructed compilation.</returns>
+    /// <param name="analysis">Optional compiler report, possible authored inputs and whether staged fixtures require the owner's model.</param>
+    /// <returns>Verified compiler findings when complete, otherwise a reconstructed compilation. Fixture owners retain a model in either case.</returns>
     internal async Task<CapturedProject> BuildAsync(PathPolicyOwner owner,
         CompilerCapture output, string projectPath, CancellationToken cancellationToken,
         Dictionary<(string Path, MetadataReferenceProperties Properties), MetadataReference>? batchReferences = null,
-        (PathPolicyAnalyzerReport Report, IReadOnlySet<string> Candidates)? analysis = null)
+        (PathPolicyAnalyzerReport Report, IReadOnlySet<string> Candidates, bool NeedsFixtureModel)? analysis = null)
     {
         var ownerLabel = owner.ToString();
         if (output.CompilerArguments.Count == 0)
@@ -51,21 +51,28 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
             .Select(Path.GetFullPath)
             .OrderBy(path => path, PathComparer);
         var sourcePaths = compilerSourcePaths.Concat(generatedSources).Distinct(PathComparer).ToArray();
+        var compilerInputs = compilerSourcePaths.ToHashSet(PathComparer);
+        PathPolicyAnalyzerReport? accepted = null;
         if (analysis is { } hosted && hosted.Report.IsTest == output.IsTest && hosted.Report.Request.Owner == owner
             && compilerSourcePaths.Where(hosted.Candidates.Contains).All(path =>
                 hosted.Report.Sources.ContainsKey(RelativePath(snapshotRoot, path))))
         {
-            ValidateInputs(output.NuGetPackageRoot, sourcePaths);
-            return new AnalyzedProject(hosted.Report, compilerSourcePaths.ToHashSet(PathComparer));
+            if (!hosted.NeedsFixtureModel)
+            {
+                ValidateInputs(output.NuGetPackageRoot, sourcePaths);
+                return new AnalyzedProject(hosted.Report, compilerInputs);
+            }
+            accepted = hosted.Report;
         }
 
+        // Parsing validates the same inputs and supplies symbols to separately compiled fixtures.
         var trees = await ParseSyntaxTreesAsync(output.NuGetPackageRoot, sourcePaths,
             parsedArguments, cancellationToken).ConfigureAwait(false);
         var compilation = CSharpCompilation.Create(parsedArguments.CompilationName ?? Hash(ownerLabel), trees,
             references, (CSharpCompilationOptions)parsedArguments.CompilationOptions);
         var sourceTreeMap = trees.ToDictionary(tree => Path.GetFullPath(tree.FilePath), tree => tree, PathComparer);
-        return new LoadedProjectContext(owner, output.IsTest, compilation, sourceTreeMap,
-            compilerSourcePaths.ToHashSet(PathComparer), parsedArguments);
+        var model = new LoadedProjectContext(owner, output.IsTest, compilation, sourceTreeMap, compilerInputs, parsedArguments);
+        return accepted is null ? model : new AnalyzedProject(accepted, compilerInputs, model);
     }
 
     private static IReadOnlyList<MetadataReference> ResolveMetadataReferences(
@@ -201,6 +208,9 @@ internal sealed record CompilerCapture(string TargetFramework, bool IsTest,
 /// <summary>Compiler-confirmed ownership. All source selection uses the same command line regardless of scan mode.</summary>
 internal abstract record CapturedProject(PathPolicyOwner Owner, bool IsTest, IReadOnlySet<string> CompilerSourcePaths)
 {
+    /// <summary>Original owner compilation for binding staged sources. Report-only captures omit it.</summary>
+    internal abstract LoadedProjectContext? FixtureModel { get; }
+
     /// <summary>Returns the findings or the semantic model for one selected compiler input.</summary>
     internal abstract PathPolicySourceContext Source(string fullPath, string relativePath, bool expanded);
 }
@@ -217,6 +227,9 @@ internal sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,
     IReadOnlySet<string> CompilerSourcePaths, CSharpCommandLineArguments Arguments)
     : CapturedProject(Owner, IsTest, CompilerSourcePaths)
 {
+    /// <inheritdoc />
+    internal override LoadedProjectContext FixtureModel => this;
+
     /// <inheritdoc />
     internal override PathPolicySourceContext Source(string fullPath, string relativePath, bool expanded)
     {

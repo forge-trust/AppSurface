@@ -10,130 +10,161 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 
 internal static partial class PathPolicyCompilation
 {
-    // Inventory and supplemental builds always live in Git snapshots. Only the head solution writes to
-    // the coverage checkout. Keep fixture restores and versioned package builds away from those outputs.
-    private static async Task CaptureSolutionAsync(CompilerWorkspace workspace, string root, PathPolicyProjectGraph graph,
-        IReadOnlySet<ProjectCaptureKey> selected, IReadOnlyDictionary<string, string> requested, IReadOnlySet<string> fixtureOwners, CancellationToken cancellationToken)
+    /// <summary>Collects compiler inputs for one Release solution build and maps them back to inventory owners.</summary>
+    /// <param name="workspace">Isolated inventory and supplemental builds for this snapshot.</param>
+    /// <param name="root">The coverage checkout for the head, or the isolated snapshot for the merge base.</param>
+    /// <param name="requested">Absolute inventory paths mapped to their committed Git spelling.</param>
+    private sealed class SolutionCapture(CompilerWorkspace workspace, string root, IReadOnlyDictionary<string, string> requested)
     {
-        var directory = Directory.CreateDirectory(PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N"))).FullName;
-        var import = PathPolicyBatchRequest.CaptureTargets(directory);
-        var targets = new XElement("Project");
-        var owners = new Dictionary<ProjectCaptureKey, ProjectCaptureKey>();
-        foreach (var project in graph.Projects.Values)
+        private readonly string _directory = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N"));
+        private bool Shared => !PathComparer.Equals(root, workspace.SnapshotRoot);
+        private string Import => PathPolicyBatchRequest.CaptureTargets(_directory);
+
+        /// <summary>Captures selected owners, leaving missing responses for supplemental builds.</summary>
+        /// <remarks>Fixture owners also need the original compilation to bind their separately staged sources.</remarks>
+        internal async Task RunAsync(PathPolicyProjectGraph graph, IReadOnlySet<ProjectCaptureKey> selected,
+            IReadOnlySet<string> fixtureOwners, CancellationToken cancellationToken)
         {
-            // A solution build cannot supply a consumer's private package feed or entry response file.
-            if (PathPolicyFixtureFeed.GetPackageFamily(RelativePath(workspace.SnapshotRoot, project.ProjectPath)) is not null
-                || HasResponseFile(project.ProjectPath, workspace.SnapshotRoot))
-                continue;
-            foreach (var context in project.Contexts)
+            Directory.CreateDirectory(_directory);
+            var owners = await WriteTargetsAsync(graph, selected, cancellationToken);
+            var solution = RepositorySolution.PathIn(root);
+            if (!Shared)
             {
-                var key = new ProjectCaptureKey(project.ProjectPath, context.TargetFramework);
-                if (!selected.Contains(key))
-                    continue;
-                var owner = workspace.OwnerFor(key);
-                var buildKey = new ProjectCaptureKey(PathUtils.PathUnder(root, owner.EntryPath.Split('/')), key.TargetFramework);
-                owners.Add(buildKey, key);
-                var paths = context.CompilePaths.Where(requested.ContainsKey).Select(path => requested[path]).ToArray();
-                if (paths.Length == 0)
-                    continue;
-                var inputs = new PathPolicyAnalyzerInputs(new(root, owner, directory), paths);
-                var encoded = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs, PathPolicyVerifier.ReportOptions));
-                var match = $"'$(MSBuildProjectFullPath)' == '{PathPolicyMsBuild.EscapePath(buildKey.ProjectPath)}' " +
-                    $"and '$(TargetFramework)' == '{PathPolicyMsBuild.EscapePath(key.TargetFramework)}' and '$(ErrorLog)' == ''";
-                targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match),
-                    new XElement(PathPolicyAnalyzer.RequestProperty, encoded),
-                    new XElement("ErrorLog", PathPolicyMsBuild.EscapePath(AnalysisLog(directory, buildKey)) + ",version=2.1")));
+                var filter = await WriteBaselineFilterAsync(solution, owners.Values, cancellationToken);
+                if (filter is null)
+                    return;
+                solution = filter;
             }
+
+            await BuildAsync(solution, cancellationToken);
+            await RecordCapturesAsync(owners, fixtureOwners, cancellationToken);
         }
 
-        targets.Add(new XElement("ItemGroup",
-            new XAttribute("Condition", $"'$({PathPolicyAnalyzer.RequestProperty})' != ''"),
-            new XElement("CompilerVisibleProperty", new XAttribute("Include", PathPolicyAnalyzer.RequestProperty)),
-            new XElement("CompilerVisibleProperty", new XAttribute("Include", "IsTestProject")),
-            new XElement("Analyzer", new XAttribute("Include", PathPolicyMsBuild.EscapePath(typeof(PathPolicyAnalyzer).Assembly.Location)))));
-        // Always get a new response, including for projects already built to bootstrap the validator.
-        targets.Add(new XElement("ItemGroup",
-                new XElement("CustomAdditionalCompileInputs", new XAttribute("Include", PathPolicyMsBuild.EscapePath(import)))),
-            new XElement("UsingTask", new XAttribute("TaskName", typeof(PathPolicyCaptureTask).FullName!),
-                new XAttribute("AssemblyFile", PathPolicyMsBuild.ValidatorReference)),
-            new XElement("Target", new XAttribute("Name", PathPolicyMsBuild.CaptureTarget),
-                new XAttribute("AfterTargets", "CoreCompile"), new XAttribute("Condition", "'$(MSBuildProjectExtension)' == '.csproj'"),
-                new XElement(nameof(PathPolicyCaptureTask),
-                    new XAttribute(nameof(PathPolicyCaptureTask.ProjectPath), "$(MSBuildProjectFullPath)"),
-                    new XAttribute(nameof(PathPolicyCaptureTask.Directory), PathPolicyMsBuild.EscapePath(directory)),
-                    CaptureFields.TaskBindings())));
-        await File.WriteAllTextAsync(import, targets.ToString(), cancellationToken);
+        /// <summary>Leaves projects that need a private package feed or an entry response file to supplemental capture.</summary>
+        private bool CanUseSolutionBuild(ProjectInventory project) =>
+            PathPolicyFixtureFeed.GetPackageFamily(RelativePath(workspace.SnapshotRoot, project.ProjectPath)) is null
+            && !HasResponseFile(project.ProjectPath, workspace.SnapshotRoot);
 
-        var shared = !PathComparer.Equals(root, workspace.SnapshotRoot);
-        var solution = RepositorySolution.PathIn(root);
-        if (!shared)
+        /// <summary>Writes analyzer requests and returns the mapping from build keys to snapshot keys.</summary>
+        private async Task<Dictionary<ProjectCaptureKey, ProjectCaptureKey>> WriteTargetsAsync(
+            PathPolicyProjectGraph graph, IReadOnlySet<ProjectCaptureKey> selected, CancellationToken cancellationToken)
+        {
+            var targets = new XElement("Project");
+            var owners = new Dictionary<ProjectCaptureKey, ProjectCaptureKey>();
+            foreach (var project in graph.Projects.Values.Where(CanUseSolutionBuild))
+            {
+                foreach (var context in project.Contexts)
+                {
+                    var key = new ProjectCaptureKey(project.ProjectPath, context.TargetFramework);
+                    if (!selected.Contains(key))
+                        continue;
+                    var owner = workspace.OwnerFor(key);
+                    var buildKey = new ProjectCaptureKey(PathUtils.PathUnder(root, owner.EntryPath.Split('/')), key.TargetFramework);
+                    // Keep owners with only target-added inputs eligible for reconstruction.
+                    owners.Add(buildKey, key);
+                    var paths = context.CompilePaths.Where(requested.ContainsKey).Select(path => requested[path]).ToArray();
+                    if (paths.Length == 0)
+                        continue;
+                    var inputs = new PathPolicyAnalyzerInputs(new(root, owner, _directory), paths);
+                    var encoded = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs, PathPolicyVerifier.ReportOptions));
+                    var match = $"'$(MSBuildProjectFullPath)' == '{PathPolicyMsBuild.EscapePath(buildKey.ProjectPath)}' " +
+                        $"and '$(TargetFramework)' == '{PathPolicyMsBuild.EscapePath(key.TargetFramework)}' and '$(ErrorLog)' == ''";
+                    targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match),
+                        new XElement(PathPolicyAnalyzer.RequestProperty, encoded),
+                        new XElement("ErrorLog", PathPolicyMsBuild.EscapePath(AnalysisLog(_directory, buildKey)) + ",version=2.1")));
+                }
+            }
+
+            targets.Add(new XElement("ItemGroup",
+                new XAttribute("Condition", $"'$({PathPolicyAnalyzer.RequestProperty})' != ''"),
+                new XElement("CompilerVisibleProperty", new XAttribute("Include", PathPolicyAnalyzer.RequestProperty)),
+                new XElement("CompilerVisibleProperty", new XAttribute("Include", "IsTestProject")),
+                new XElement("Analyzer", new XAttribute("Include", PathPolicyMsBuild.EscapePath(typeof(PathPolicyAnalyzer).Assembly.Location)))));
+            // Always get a new response, including for projects already built to bootstrap the validator.
+            targets.Add(new XElement("ItemGroup",
+                new XElement("CustomAdditionalCompileInputs", new XAttribute("Include", PathPolicyMsBuild.EscapePath(Import)))));
+            AddCaptureTarget(targets, _directory, new XAttribute("AfterTargets", "CoreCompile"),
+                new XAttribute("Condition", "'$(MSBuildProjectExtension)' == '.csproj'"));
+            await File.WriteAllTextAsync(Import, targets.ToString(), cancellationToken);
+            return owners;
+        }
+
+        /// <summary>Selects baseline roots in the original solution, or skips the build if none belong to it.</summary>
+        private async Task<string?> WriteBaselineFilterAsync(string solution, IEnumerable<ProjectCaptureKey> owners,
+            CancellationToken cancellationToken)
         {
             // The SDK follows ProjectReferences from the selected roots using the original solution's
             // configuration. Owners outside the solution still go through supplemental capture below.
-            var entries = owners.Values.Select(key => workspace.OwnerFor(key).EntryPath).ToHashSet(PathComparer);
+            var entries = owners.Select(key => workspace.OwnerFor(key).EntryPath).ToHashSet(PathComparer);
             var projects = XDocument.Load(solution).Descendants("Project")
                 .Select(element => (string?)element.Attribute("Path")).OfType<string>()
                 .Where(path => entries.Contains(path.Replace('\\', '/'))).ToArray();
             workspace.ReportProgress?.Invoke($"merge-base solution filter selected {projects.Length} project roots");
             if (projects.Length == 0)
-                return;
+                return null;
 
-            var filter = PathUtils.PathUnder(directory, "merge-base.slnf");
+            var filter = PathUtils.PathUnder(_directory, "merge-base.slnf");
             var contents = JsonSerializer.Serialize(new { solution = new { path = solution, projects } });
             await File.WriteAllTextAsync(filter, contents, cancellationToken);
-            solution = filter;
+            return filter;
         }
-        var label = shared ? "shared solution build" : "merge-base solution build";
-        var stage = new SdkStage(PathPolicyStageKind.Batch, "solution", TimeSpan.FromMinutes(10), label, RepositorySolution.FileName);
-        var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet,
-            ["build", solution, "--configuration", workspace.Configuration, "-v:minimal",
-                shared ? "--no-restore" : "-p:RestoreLockedMode=true",
-                "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
-                $"-p:{PathPolicyMsBuild.CaptureImportProperty}={PathPolicyMsBuild.EscapePath(import)}"], root);
-        start.Environment[PathPolicyMsBuild.ValidatorProperty] = typeof(PathPolicyCompilation).Assembly.Location;
-        workspace.ReportProgress?.Invoke(label);
-        var elapsed = Stopwatch.StartNew();
-        var output = await RunSdkAsync(workspace, stage, start, cancellationToken);
-        workspace.ReportProgress?.Invoke(FormattableString.Invariant($"{label} completed in {elapsed.Elapsed.TotalSeconds:F1}s"));
-        foreach (var line in output.Split('\n').Where(line => line.Contains(": warning ", StringComparison.OrdinalIgnoreCase)).Distinct())
-            workspace.ReportProgress?.Invoke(PathPolicyVerifier.SafeText(line));
 
-        var builder = new PathPolicyModelBuilder(root, workspace.ScratchRoot);
-        var candidates = requested.Values.Select(path => PathUtils.PathUnder(root, path.Split('/'))).ToHashSet(PathComparer);
-        var references = new Dictionary<(string, MetadataReferenceProperties), MetadataReference>();
-        var solutionSources = new HashSet<string>(PathComparer);
-        var accepted = 0;
-        foreach (var (buildKey, key) in owners)
+        /// <summary>Builds the restored checkout or performs a locked restore of the filtered baseline.</summary>
+        private async Task BuildAsync(string solution, CancellationToken cancellationToken)
         {
-            var file = CaptureFile(directory, buildKey.ProjectPath, key.TargetFramework);
-            if (!File.Exists(file))
-                continue; // Not built by the solution. The normal per-owner route remains mandatory.
-            var capture = JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file, cancellationToken))!;
-            if (capture.CompilerArguments.Count == 0)
-                continue;
-
-            var owner = workspace.OwnerFor(key);
-            var analysis = await ReadAnalysisAsync(new(root, owner, directory), buildKey, cancellationToken);
-            var result = await builder.BuildAsync(owner, capture, buildKey.ProjectPath, cancellationToken, references,
-                analysis is null ? null : (analysis, candidates));
-            var model = result as LoadedProjectContext;
-            if (result is AnalyzedProject hosted)
-            {
-                accepted++;
-                workspace.ReportProgress?.Invoke($"compiler-hosted analyzer accepted {hosted.Report.Sources.Count} sources for {owner}");
-                // Staged fixtures need their owner's symbols in addition to its completed source analysis.
-                if (fixtureOwners.Contains(key.ProjectPath))
-                    model = (LoadedProjectContext)await builder.BuildAsync(owner, capture, buildKey.ProjectPath, cancellationToken, references);
-            }
-
-            var sources = result.CompilerSourcePaths.Where(candidates.Contains)
-                .Select(path => PathUtils.PathUnder(workspace.SnapshotRoot, RelativePath(root, path).Split('/'))).ToHashSet(PathComparer);
-            workspace.RecordCapture(key, new SolutionProject(result, root, sources, model));
-            solutionSources.UnionWith(sources);
+            var label = Shared ? "shared solution build" : "merge-base solution build";
+            var stage = new SdkStage(PathPolicyStageKind.Batch, "solution", TimeSpan.FromMinutes(10), label, RepositorySolution.FileName);
+            var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet,
+                ["build", solution, "--configuration", workspace.Configuration, "-v:minimal",
+                    Shared ? "--no-restore" : "-p:RestoreLockedMode=true",
+                    "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
+                    $"-p:{PathPolicyMsBuild.CaptureImportProperty}={PathPolicyMsBuild.EscapePath(Import)}"], root);
+            start.Environment[PathPolicyMsBuild.ValidatorProperty] = typeof(PathPolicyCompilation).Assembly.Location;
+            workspace.ReportProgress?.Invoke(label);
+            var elapsed = Stopwatch.StartNew();
+            var output = await RunSdkAsync(workspace, stage, start, cancellationToken);
+            workspace.ReportProgress?.Invoke(FormattableString.Invariant($"{label} completed in {elapsed.Elapsed.TotalSeconds:F1}s"));
+            foreach (var line in output.Split('\n').Where(line => line.Contains(": warning ", StringComparison.OrdinalIgnoreCase)).Distinct())
+                workspace.ReportProgress?.Invoke(PathPolicyVerifier.SafeText(line));
         }
-        workspace.ReportProgress?.Invoke($"accepted {accepted} compiler-hosted analyzer reports");
-        workspace.ReportProgress?.Invoke($"solution supplied {solutionSources.Count} distinct requested files; " +
-            $"{requested.Count - solutionSources.Count} remaining for supplemental analysis");
+
+        /// <summary>Accepts only captures with compiler arguments and reports distinct inventory paths across all owners.</summary>
+        private async Task RecordCapturesAsync(IReadOnlyDictionary<ProjectCaptureKey, ProjectCaptureKey> owners,
+            IReadOnlySet<string> fixtureOwners, CancellationToken cancellationToken)
+        {
+            var builder = new PathPolicyModelBuilder(root, workspace.ScratchRoot);
+            var candidates = requested.Values.Select(path => PathUtils.PathUnder(root, path.Split('/'))).ToHashSet(PathComparer);
+            var references = new Dictionary<(string, MetadataReferenceProperties), MetadataReference>();
+            var solutionSources = new HashSet<string>(PathComparer);
+            var accepted = 0;
+            foreach (var (buildKey, key) in owners)
+            {
+                var file = CaptureFile(_directory, buildKey.ProjectPath, key.TargetFramework);
+                if (!File.Exists(file))
+                    continue; // Not built by the solution. The normal per-owner route remains mandatory.
+                var capture = JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file, cancellationToken))!;
+                if (capture.CompilerArguments.Count == 0)
+                    continue;
+
+                var owner = workspace.OwnerFor(key);
+                var analysis = await ReadAnalysisAsync(new(root, owner, _directory), buildKey, cancellationToken);
+                var result = await builder.BuildAsync(owner, capture, buildKey.ProjectPath, cancellationToken, references,
+                    analysis is null ? null : (analysis, candidates, fixtureOwners.Contains(key.ProjectPath)));
+                if (result is AnalyzedProject hosted)
+                {
+                    accepted++;
+                    workspace.ReportProgress?.Invoke($"compiler-hosted analyzer accepted {hosted.Report.Sources.Count} sources for {owner}");
+                }
+
+                var sources = result.CompilerSourcePaths.Where(candidates.Contains)
+                    .Select(path => PathUtils.PathUnder(workspace.SnapshotRoot, RelativePath(root, path).Split('/'))).ToHashSet(PathComparer);
+                workspace.RecordCapture(key, new SolutionProject(result, root, sources));
+                solutionSources.UnionWith(sources);
+            }
+            workspace.ReportProgress?.Invoke($"accepted {accepted} compiler-hosted analyzer reports");
+            workspace.ReportProgress?.Invoke($"solution supplied {solutionSources.Count} distinct requested files; " +
+                $"{requested.Count - solutionSources.Count} remaining for supplemental analysis");
+        }
     }
 
     private static bool HasResponseFile(string project, string root)
@@ -155,10 +186,12 @@ internal static partial class PathPolicyCompilation
     /// <param name="Capture">Verified compiler findings or the reconstructed compilation.</param>
     /// <param name="Root">The actual compiler working tree.</param>
     /// <param name="Sources">Tracked inputs mapped back to the inventory snapshot.</param>
-    /// <param name="Model">Required only to bind separately staged fixtures or reconstruct missing diagnostics.</param>
-    private sealed record SolutionProject(CapturedProject Capture, string Root, IReadOnlySet<string> Sources,
-        LoadedProjectContext? Model) : CapturedProject(Capture.Owner, Capture.IsTest, Sources)
+    private sealed record SolutionProject(CapturedProject Capture, string Root, IReadOnlySet<string> Sources)
+        : CapturedProject(Capture.Owner, Capture.IsTest, Sources)
     {
+        /// <inheritdoc />
+        internal override LoadedProjectContext? FixtureModel => Capture.FixtureModel;
+
         /// <inheritdoc />
         internal override PathPolicySourceContext Source(string fullPath, string relativePath, bool expanded) =>
             Capture.Source(PathUtils.PathUnder(Root, relativePath.Split('/')), relativePath, expanded);

@@ -26,6 +26,7 @@ public sealed class PathPolicyStagedProgramsTests
         Assert.DoesNotContain(TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Adopter", "TypedWorkDefinitionProof.cs"), mappings.Keys);
         Assert.DoesNotContain(TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Adopter", "NewProgram.cs"), mappings.Keys);
         Assert.DoesNotContain(TestPathUtils.PathUnder(root, "tests", "config-package-consumer", "NewProof.cs"), mappings.Keys);
+        Assert.DoesNotContain(TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Negative", "unknown", "Positive.cs"), mappings.Keys);
     }
 
     [Theory]
@@ -45,7 +46,9 @@ public sealed class PathPolicyStagedProgramsTests
         PathPolicyStagedPrograms.AddMappings(root, mappings);
 
         var project = TestPathUtils.PathUnder(root, "Durable", "ForgeTrust.AppSurface.Durable", "ForgeTrust.AppSurface.Durable.csproj");
-        Assert.Equal(project, mappings[TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Negative", fixture, "Positive.cs")]);
+        var positive = TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Negative", fixture, "Positive.cs");
+        Assert.Equal(project, mappings[positive]);
+        Assert.Equal("Positive.cs", PathPolicyStagedPrograms.Group(root, positive).Variant);
         var invalid = TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Negative", fixture, "Invalid.cs");
         Assert.Equal(project, mappings[invalid]);
         Assert.Equal("Invalid.cs", PathPolicyStagedPrograms.Group(root, invalid).Variant);

@@ -145,7 +145,7 @@ internal static partial class PathPolicyCompilation
         // project is closer to the file. Order its capture before nested builds too.
         var stagedOwners = graph.Projects.Values.SelectMany(project => project.Contexts
             .Where(context => context.StagedSources.Any(source => requestedByFullPath.ContainsKey(source.Path)))
-            .Select(context => new ProjectCaptureKey(project.ProjectPath, context.TargetFramework)));
+            .Select(context => new ProjectCaptureKey(project.ProjectPath, context.TargetFramework))).ToArray();
         var selectedKeys = projectSelections.Select(item => item.Key).ToArray();
         var fallbackKeys = FallbackCaptureKeys(graph, fixtures, requestedByFullPath, unclaimed).Concat(stagedOwners).ToArray();
         options.ReportProgress?.Invoke($"capturing {selectedKeys.Length} selected project contexts and {scriptSelections.Count} file-based entries");
@@ -157,7 +157,7 @@ internal static partial class PathPolicyCompilation
             // Config packs its own Git archives with private caches. Join both operations before
             // supplemental restores consume those packages or scratch cleanup removes their inputs.
             await Task.WhenAll(
-                CaptureSolutionAsync(workspace, solutionRoot, graph, owners, requestedByFullPath, fixtureOwners, cancellationToken),
+                new SolutionCapture(workspace, solutionRoot, requestedByFullPath).RunAsync(graph, owners, fixtureOwners, cancellationToken),
                 workspace.ProjectSettings.PrepareCompatibilityAsync(
                     owners.Select(key => workspace.OwnerFor(key).EntryPath), cancellationToken)).ConfigureAwait(false);
         }
@@ -633,7 +633,7 @@ internal static partial class PathPolicyCompilation
             string? assemblyName, bool expanded)
         {
             var captured = await workspace.GetOrLoadAsync(new(project, framework), cancellationToken).ConfigureAwait(false);
-            var loaded = captured as LoadedProjectContext ?? (captured as SolutionProject)?.Model
+            var loaded = captured.FixtureModel
                 ?? throw new InvalidOperationException("Staged fixtures require the original owner compilation.");
             var compilePaths = fixturePaths.Where(captured.CompilerSourcePaths.Contains).ToArray();
             if (compilePaths.Length > 0)

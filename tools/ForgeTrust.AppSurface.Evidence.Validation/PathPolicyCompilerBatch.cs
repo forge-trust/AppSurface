@@ -165,17 +165,23 @@ internal static partial class PathPolicyCompilation
                 new XElement("MSBuild", new XAttribute("Projects", "@(_PathPolicyProjects)"),
                     new XAttribute("Targets", PathPolicyMsBuild.CaptureTarget), new XAttribute("BuildInParallel", "true"))));
         await File.WriteAllTextAsync(driver, traversal.ToString(), cancellationToken);
-        var capture = new XElement("Project",
-            new XElement("UsingTask", new XAttribute("TaskName", typeof(PathPolicyCaptureTask).FullName!),
-                new XAttribute("AssemblyFile", PathPolicyMsBuild.ValidatorReference)),
-            new XElement("Target", new XAttribute("Name", PathPolicyMsBuild.CaptureTarget), new XAttribute("DependsOnTargets", "Build"),
-                new XElement(nameof(PathPolicyCaptureTask),
-                    new XAttribute(nameof(PathPolicyCaptureTask.ProjectPath), "$(MSBuildProjectFullPath)"),
-                    new XAttribute(nameof(PathPolicyCaptureTask.Directory), escapedDirectory),
-                    CaptureFields.TaskBindings())));
+        var capture = new XElement("Project");
+        AddCaptureTarget(capture, directory, new XAttribute("DependsOnTargets", "Build"));
         await File.WriteAllTextAsync(targets, capture.ToString(), cancellationToken);
         return (directory, driver, targets);
     }
+
+    /// <summary>Adds the same compiler response task to both solution and batch imports.</summary>
+    /// <remarks>The caller supplies the trigger. A traversal invokes the target directly, while a solution hooks CoreCompile.</remarks>
+    private static void AddCaptureTarget(XElement project, string directory, params XAttribute[] trigger) =>
+        project.Add(
+            new XElement("UsingTask", new XAttribute("TaskName", typeof(PathPolicyCaptureTask).FullName!),
+                new XAttribute("AssemblyFile", PathPolicyMsBuild.ValidatorReference)),
+            new XElement("Target", new XAttribute("Name", PathPolicyMsBuild.CaptureTarget), trigger,
+                new XElement(nameof(PathPolicyCaptureTask),
+                    new XAttribute(nameof(PathPolicyCaptureTask.ProjectPath), "$(MSBuildProjectFullPath)"),
+                    new XAttribute(nameof(PathPolicyCaptureTask.Directory), PathPolicyMsBuild.EscapePath(directory)),
+                    CaptureFields.TaskBindings())));
 
     /// <summary>Loads responses for owners that remained compatible after restore. Empty arguments request individual recapture.</summary>
     private static async Task ReadBatchCapturesAsync(CompilerWorkspace workspace, string directory,
