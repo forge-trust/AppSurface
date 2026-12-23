@@ -164,7 +164,14 @@ observer. The proof measures state at those two points and does not grant author
 The acceptance fixtures exercise this ordering on loopback with a neutral public client and a confidential
 Skoolit configuration.
 
+The [branded image matrix](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md) tracks the separate 26.8.2 launch, theme and volume proof. The internal fixture does not expand the qualified image list.
+
 ## Legacy volume migration
+
+Reusing the volume preserves the database. Ordinary startup still rejects unmarked same-name mappers and
+brokers. See [existing local realm adoption](../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/realm-adoption.md)
+for the separate internal proof, review requirements and recovery procedure. The supervised worker has no
+automatic adoption mode.
 
 The supervised typed overload supports `UsePersistentDataVolume = true` with no explicit name only when the exact
 volume produced by Aspire's `WithDataVolume()` naming logic already exists. Aspire includes the AppHost path in
@@ -251,6 +258,9 @@ anchor while its marker update is pending. A pending anchor ID blocks cleanup un
 cleanup nor recovery clears a launch-uncertain reservation from an instantaneous absent/stopped census because the
 daemon-side operation may still commit later. Marker schema 3 also
 requires the established owner fence when an anchor is recorded; historical schemas are rejected conservatively.
+The internal [branded fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#image-and-launch-handoff)
+switches to schema 4 when it records a branded server intent. Recovery then requires the wrapper and public link
+digest. Stock runs stay on schema 3. Older readers cannot clear a schema 4 marker.
 Unknown in-flight operations and unsupported failure windows retain state for further investigation rather than
 granting a manual clear or replay. The no-reconnect heartbeat assumes the qualified host and daemon; it is not
 an authentication mechanism against either principal or protection from a frozen/failed Docker VM.

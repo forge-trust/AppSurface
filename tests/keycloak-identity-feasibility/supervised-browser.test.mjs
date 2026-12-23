@@ -115,6 +115,8 @@ for (const [name, fields, accepted] of inputCases) {
 
 for (const [name, override, linked, accepted] of [
     ['explicit edit for the staged stylesheet', {}, false, true],
+    ['unknown brand', { Brand: 'other' }, false, false],
+    ['ambiguous brand', { Brand: 'orchard', brand: 'orchard' }, false, false],
     ['missing edited marker', { EditedMarker: undefined }, false, false],
     ['matching markers', { EditedMarker: 'before-edit' }, false, false],
     ['marker with comment delimiters', { EditedMarker: 'after*/body' }, false, false],
@@ -575,7 +577,18 @@ module.exports.chromium = {
                                 throw new Error('unexpected fixture navigation');
                         }
                     },
+                    async evaluate(_, { href, revision }) {
+                        const edited = revision === '2' && !process.env.FIXTURE_STALE_STYLESHEET;
+                        const text = edited ? '/* after-edit */' : '/* before-edit */';
+                        return { ok: true, status: 200, url: href, text };
+                    },
                     locator(selector) {
+                        if (selector === 'link[rel=stylesheet]') return {
+                            evaluateAll: async fn => fn([{ href: new URL(config.Authority).origin + '/css/acceptance.css' }])
+                        };
+                        if (selector === '.orchard-footer a:visible') return {
+                            evaluateAll: async fn => fn(JSON.parse(process.env.FIXTURE_LINKS))
+                        };
                         return {
                             async waitFor() {},
                             async isVisible() { return true; },
@@ -645,7 +658,7 @@ module.exports.chromium.connect = async endpoint => {
 };
 `;
 
-async function writeThemeFixture(fixture, originalCss) {
+async function writeThemeFixture(fixture, originalCss, brand) {
     const theme = path.join(path.dirname(fixture.publicInput), 'theme');
     const resources = path.join(theme, 'login', 'resources', 'css');
     await mkdir(theme, { mode: 0o700 });
@@ -653,7 +666,7 @@ async function writeThemeFixture(fixture, originalCss) {
     const cssPath = path.join(resources, 'acceptance.css');
     await writeFile(cssPath, originalCss);
     const config = JSON.parse(await readFile(fixture.publicInput, 'utf8'));
-    config.ThemeEdit = { CssPath: cssPath, InitialMarker: 'before-edit', EditedMarker: 'after-edit' };
+    config.ThemeEdit = { CssPath: cssPath, InitialMarker: 'before-edit', EditedMarker: 'after-edit', Brand: brand };
     await writeFile(fixture.publicInput, JSON.stringify(config));
     return cssPath;
 }
@@ -807,4 +820,46 @@ for (const secondAuthorization of ['missing', 'background', 'navigation']) {
                 .filter(item => item.name === 'post-logout-keycloak-form-requires-login')
                 .map(item => item.passed), navigationObserved ? [true] : []);
         });
+}
+
+// protects: exact rendered public links and the no-navigation rule before live CSS edits or credential entry.
+// fails_when: a missing or changed link passes, the stylesheet changes on rejection, or a URL leaks into evidence.
+// no_claim: this is a synthetic browser and proxy, not a real Keycloak token or provider exchange.
+for (const variation of ['approved', 'missing', 'changed', 'stale-css']) {
+    test(`Orchard rendered links: ${variation}`, { timeout: 15_000 }, async t => {
+        const port = await startRouteTarget(t);
+        const fixture = await prepareDriver(t, routedLoginFlow, {
+            WebBaseAddress: `http://localhost:${port}/`, Authority: `https://localhost:${port}/realms/sample`
+        });
+        const originalCss = '/* before-edit */\n';
+        const cssPath = await writeThemeFixture(fixture, originalCss, 'orchard');
+        const links = [
+            { textContent: 'Privacy', href: 'https://orchard.example/privacy/' },
+            { textContent: 'Terms', href: 'https://orchard.example/terms/' },
+            { textContent: 'Support', href: 'https://help.orchard.example/support/' }
+        ];
+        if (variation === 'missing') links.pop();
+        if (variation === 'changed') links[1].href += '?sensitive';
+        const child = spawn(process.execPath, fixture.args, {
+            env: {
+                ...process.env, FIXTURE_SECOND_AUTHORIZATION: 'navigation', FIXTURE_LINKS: JSON.stringify(links),
+                FIXTURE_STALE_STYLESHEET: variation === 'stale-css' ? 'true' : ''
+            },
+            signal: AbortSignal.timeout(10_000), stdio: 'ignore'
+        });
+        const [code, signal] = await once(child, 'close');
+        const text = await readFile(fixture.receipt, 'utf8');
+        const approved = variation === 'approved';
+        assert.equal(signal, null);
+        assert.equal(code, approved ? 0 : 1, text);
+        assert.ok(!text.includes('sensitive'));
+        const receipt = JSON.parse(text);
+        const linksValid = approved || variation === 'stale-css';
+        assert.deepEqual(receipt.assertions.filter(entry => entry.name === 'orchard-rendered-public-links')
+            .map(entry => entry.passed), [linksValid]);
+        assert.deepEqual(receipt.assertions.filter(entry => entry.name === 'theme-edited-stylesheet-served-live-without-restart')
+            .map(entry => entry.passed), linksValid ? [approved] : []);
+        assert.equal(await readFile(cssPath, 'utf8'), linksValid ? '/* after-edit */\n' : originalCss);
+        assert.equal(receipt.resourcesClosed, true);
+    });
 }

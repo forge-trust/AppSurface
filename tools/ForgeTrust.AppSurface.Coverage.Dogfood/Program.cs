@@ -29,7 +29,7 @@ internal static class CoverageDogfood
     {
         if (args.Length == 1 && args[0] == "--help")
         {
-            Console.WriteLine("Print the ordered test filter with --print-test-filter native|shared-cli|lifecycle-cli.");
+            Console.WriteLine("Print the ordered test filter with --print-test-filter native|shared-cli|lifecycle-cli|lifecycle-aspire.");
             Console.WriteLine("Native inputs: --collection-root <coverage-run-output> (Windows|Darwin), --solution-collection-root <full-solution-coverage-run-output> (Linux), or --raw-index <project-to-original-json> --timings <json>.");
             Console.WriteLine($"AppSurface policy adapter: --operation native|fanin --repository <clean-root> --cli <installed-appsurface> --output <fresh-parent> --configuration Debug|Release [--contract-version 2|3 (default 2)] [--diff-policy-id {NativeCoverageProducerInventory.V3DiffPolicyId} (v3 only)] [--include-keycloak-native true (v3 only)] [--native-platform Linux|Windows|Darwin] [--primary <report> --timings <json> --native-inputs <directory> --diff-base <ref>] --run-scope <repository> --run-id <id> --attempt <positive-integer>");
             Console.WriteLine("Keycloak ARM64 captures require --native-producer <id> --collection <fresh-directory> and --include-keycloak-native true.");

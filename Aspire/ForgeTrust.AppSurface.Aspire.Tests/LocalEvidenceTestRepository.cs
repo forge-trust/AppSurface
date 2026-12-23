@@ -26,8 +26,6 @@ internal record LocalEvidenceTestRepository(string Root, string Head)
             "<Solution><Project Path=\"Tests/Fixture.Tests.csproj\" /></Solution>");
         addBaselineFiles?.Invoke();
         await GitAsync(root, "init", "-q");
-        await GitAsync(root, "config", "--local", "user.email", "evidence-tests@example.invalid");
-        await GitAsync(root, "config", "--local", "user.name", "Evidence Tests");
         await GitAsync(root, "add", ".");
         await GitAsync(root, "commit", "-qm", "baseline");
         var head = await GitAsync(root, "rev-parse", "HEAD");
@@ -117,8 +115,15 @@ internal record LocalEvidenceTestRepository(string Root, string Head)
     /// <exception cref="InvalidOperationException">Git returned a nonzero exit code.</exception>
     internal static async Task<string> GitAsync(string workingDirectory, params string[] arguments)
     {
+        // Supply the author and disable signing and hooks per commit without writing shared configuration.
+        IReadOnlyList<string> command = arguments is ["commit", ..]
+            ? ["-c", "user.email=evidence-tests@example.invalid", "-c", "user.name=Evidence Tests",
+                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + TestPathUtils.PathUnder(workingDirectory, "no-hooks"),
+                .. arguments]
+            : arguments;
         var result = await TestGitCommandRunner.RunAsync(
-            workingDirectory, arguments, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(4), createNoWindow: true);
+            workingDirectory, command, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(4),
+            isolateSystemAndGlobalConfig: true, createNoWindow: true);
         if (result.ExitCode != 0)
             throw new InvalidOperationException(
                 $"Git fixture command failed (exit code {result.ExitCode}).\nStandard output:\n{result.StandardOutput}\nStandard error:\n{result.StandardError}");

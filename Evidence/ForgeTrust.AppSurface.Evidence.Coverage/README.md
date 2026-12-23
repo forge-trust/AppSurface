@@ -2,6 +2,18 @@
 
 `ForgeTrust.AppSurface.Evidence.Coverage` is a private implementation package shared by the [Coverage facade](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md), the [AppSurface CLI](../../Cli/ForgeTrust.AppSurface.Cli/README.md), and the first-party [Evidence workflow](../ForgeTrust.AppSurface.Evidence.Cli/README.md). It ships only as a transitive support package; it is not a consumer extension point, direct-install package, or separately supported integration package.
 
+## Run-scoped resource dispatch
+
+The shared engine resolves declared test resources and admits listing or test commands against one dispatcher owned by each `coverage run` invocation. `CoverageRunRequest.ResourceCapacities` is an `IReadOnlyDictionary<string, int>` keyed by resource ID. It defaults to an empty map. The CLI binds repeatable `--resource-capacity id=limit` options into this request. Direct internal callers use the same request property. The full option and operator contract is in the [CLI resource-capacity reference](../../Cli/ForgeTrust.AppSurface.Cli/README.md#resource-capacities-for-shared-test-environments).
+
+The resolver combines evaluated MSBuild `TestHostResource` items and static xUnit v2 `TestResource` traits. Items use `Include` for the resource ID and optional `Host` metadata for a declared host or `default`. Traits on methods, classes, base classes, and collection definitions follow effective host assignment and inherited collection membership. A resource declaration does not create a host. IDs are 1–64 ASCII letters, digits, dots, underscores, or hyphens, with ordinal case-insensitive comparison. Each workload reserves a repeated ID once. Limits are positive integers through `2147483647`.
+
+The dispatcher grants applicable process, host, and resource capacity together. A blocked command holds no partial resource grant. Resource reservations remain through command cleanup. Exclusive projects and one-project invocations bypass the global `--parallelism` budget, while host and resource limits remain active. Separate invocations do not share capacity state.
+
+For eligible split projects, identifiable standard xUnit v2 `MemberData` and `ClassData` tests contribute their effective requirements to every listing and execution, including filtered listings. Each execution also takes its host's requirements. Declare provider I/O on the provider test or its applicable class, collection, host item, or project item when its needs are uncertain. Custom or unknown discovery, and single-host fallback, reserve the project union. Static listings without provider execution need no resource reservation. `ASCOV149` warns once for each uncapped declared ID with its affected workload count. `ASCOV148` reports invalid resource options or declarations.
+
+The built-in in-process Evidence producer creates its own request and retains the empty-map default. It does not inherit CLI arguments or producer-policy settings. An EvidenceHost wrapper that invokes the CLI can pass `--resource-capacity` through to that coverage command. The [Evidence producer guide](../ForgeTrust.AppSurface.Evidence.Cli/README.md) describes its independent configuration surface. This internal request property and dispatcher do not add a consumer API or an Evidence policy field.
+
 ## Test reload snapshots
 
 [Parallel test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) use the same snapshot for partition checks and collection. A solution or explicit project build can replace settings or change the host declarations. Both are evaluated again before discovery. Projects that declare multiple target frameworks continue to use one invocation.
@@ -46,6 +58,12 @@ queries without restoring, including driver and required collector checks. A cha
 the need for a fallback or make the launch unsafe. A refusal at this point stops scheduling, drains
 active siblings and preserves [terminal timings](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload). Even if the
 new plan is uniform, a separately built project still runs with `--no-build --no-restore`.
+
+When [resource capacities](#run-scoped-resource-dispatch) apply, preflight uses the scheduler's build
+inputs for restore and evaluation. Output and runtime switches carry their SDK markers so a conditional
+settings file resolves the same way during discovery and execution. The post-build check refreshes
+reload choices while retaining the original host plan for [output verification](CoverageRunResources.cs).
+Each listing and execution still requires its own grant.
 
 When an implicit build runs separately, it replaces any previous project log. The test child sets
 `CoverageRunProcessRequest.AppendOutput` only after that build succeeds. This keeps both streams in
@@ -94,6 +112,11 @@ The CLI workflow and [prepared EvidenceHost](../ForgeTrust.AppSurface.Evidence.A
 | `EvidenceReceiptPayload.VerifyExactTree` | Internal exact-path inventory verification over a caller-owned native root and immutable canonical relative paths. It owns only child leases, checks directory privacy by default, and separately requires callers to verify hashes and lengths. Its optional `maximumTreeEntries` accepts only stricter budgets from 1 through the unchanged production default of 1,024. Smaller per-call budgets support native limit tests without changing process file-descriptor limits. |
 | `EvidenceChildLifetimeSession` | Opens one current-user-only cooperative channel after durable admission. Close enrollment before declaring settlement, reject new clients before work, and join admitted handlers without forcibly disconnecting them. A disconnected admitted client permanently leaves settlement unknown. |
 
+[Producer identity](./EvidenceProducerIdentity.cs) asks Git for the worktree root and absolute common
+directory together on each observation. A multiline path makes that response ambiguous, so the reader
+requests each path individually. It retains the separate index and working-tree inventories and checks
+the inventory again after hashing. A linked worktree needs its own root and the correct common directory.
+
 The [receipt payload reader and writer](EvidenceReceiptPayload.cs) verify, restore, and stage immutable files. The key lease retains authority and quota decisions and closes all validation and restore handles before invalidating an owned payload. This ordering lets Windows retire the directory after the reader releases its handles. Invalidation clears only matching settled authority. If deletion cannot be confirmed, the retired payload and its quota charge remain.
 
 A failed partial admission joins its startup channels and compensates only this invocation's unstarted execution markers. Audit intent survives compensation. Listener unavailability prevents new enrollment but is distinct from an admitted client whose completion is unknown. The internal `EvidenceChildLifetimeSession.Start` has per-call listener-creation and native-wait fault seams; production omits them. An injected wait receives the session-owned pipe and cancellation token, returns its actual operation task, and must not dispose or retain the pipe after that task settles. Injected failures follow ordinary listener recovery and disposal.
@@ -115,6 +138,13 @@ The assembly owns one in-process implementation of coverage discovery, execution
 This package's coverage orchestration types are internal and visible only to first-party assemblies. Use the [public fan-in API](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md#request-and-result-reference) for C# integration, the [coverage commands](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run) for shell automation, or the [EvidenceHost workflow](../../start-here/evidencehost.md) when coverage is part of an evidence plan.
 
 The v3 [screenshot policy](../../guides/coverage-fan-in.md#screenshot-baseline-updates) reads committed PNG blobs through the buffered process runner. `CaptureBinaryStandardOutput` returns complete stdout in `BinaryStandardOutput` and keeps stderr available for diagnostics. This mode enforces the byte limit while the child runs. A truncated result has no blob. Callers must check the exit status, diagnostics and expected object length before interpreting the bytes.
+
+Each [fan-in source verification](./CoverageFanInEngine.cs) reads the main checkout commit, tree
+and top-level directory with one `git rev-parse HEAD HEAD^{tree} --show-toplevel` invocation.
+Only the first two line breaks delimit fields, since a directory name may contain a newline.
+An incomplete response, a mismatch or a failed command stops the operation. Source verification
+runs again after the operation with fresh Git and SDK observations. The status, index and submodule
+checks keep their own commands and deadlines.
 
 The shared [process runner](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs) starts stdout and stderr copying asynchronously on the default scheduler. Already-buffered output must not run one stream's synchronous byte-accounting callback before the other pipe can start. The internal `CreateFaultTerminatingTarget` test seam exercises that boundary with synchronously readable streams; it preserves mandatory per-byte charging, original fault identity, cancellation, drain bounds, output limits, and separate stderr capture. Callers should keep accounting callbacks short and thread-safe; the asynchronous handoff is not a separate timeout or a dedicated thread per stream.
 
@@ -220,6 +250,11 @@ For issue #899, six native lifecycle tests passed on macOS ARM64 for current-mou
 
 ### Native fan-in engine boundary
 
+[Diff verification](./CoverageFanInDiff.cs) reads the shallow flag, object format and common directory
+together at every metadata check. The directory is last so embedded newlines stay in the path.
+`VerifyMetadataAsync` returns the current format for the immediate diff read. Never reuse a prior
+observation across a proof boundary. Missing fields and shallow history prevent acceptance.
+
 The supported [Coverage facade](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md) maps frozen typed requests into internal `CoverageFanInEngineRequest`/`CoverageFanInExpected` snapshots. The engine returns an internal bounded result, not a CLI or Aspire object. The new facade has intentional friend access; consumers still cannot import orchestration, native filesystem, collector, gate or storage implementation types from this support package.
 
 `CoverageFanInIO` retains no-follow directory/file handles, admitted byte snapshots and bounded XML documents for one invocation. Readers require existing coordination for local v2 generations; trusted producer and portable transport reads grant no deletion authority. After preflight, `BindOutput` acquires the combined strongest input/output modes in physical-identity order and rechecks retained input identity and bytes. The publisher borrows that exact writer lease and never releases it. Partial acquisition unwinds in reverse order; no global lease spans collection.
@@ -239,6 +274,20 @@ V3 record-limit admission uses the closed `limit-exceeded` cause and `budget` ro
 `CoverageFanInNormalization` admits collector XML through the same bounded reader before invoking the pinned runtime, observes generated XML/text file growth against per-file and aggregate staging limits, cancels and drains the runtime on refusal, and rechecks retained source bindings. Final capture independently reopens and hashes completed output. `CoverageFanInIO.EncodeXml` enforces remaining byte/cancellation admission while serializing normalized and composed XML, before buffer growth. Neither path truncates a report into acceptable evidence.
 
 `CoverageFanInEngineRequest.IdentityRunner` is an internal per-invocation subprocess seam used by deadline, failure and source-change regressions. Public adapters leave it null and use the normal bounded runner. Every Git identity probe explicitly disables `core.fsmonitor` so inspecting source identity cannot execute a repository-configured monitor hook. The seam does not alter expected source checks or publication authority. The read-only `verify` branch rechecks source identity and clean state after accepted-evidence validation, then rechecks retained input bindings before setting `Verified`; source rejection changes no evidence. These observations do not make caller source immutable; use the [dedicated-checkout guidance](../../guides/coverage-fan-in.md#c-operations-and-ordering).
+
+The [fan-in test fixture](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixture.cs)
+owns a temporary tree and an artifact home in the nonparallel coverage collection. Use
+`PrepareAsync` to restore the active home and remove the new tree if setup fails. The checkout
+is private by default. A retained baseline can release the process setting early with
+`ReleaseArtifactHome` and lend its read-only checkout to a case with its own store.
+Checkout-local Git setup uses a 30-second deadline. The native SDK workflow retains its
+separate two-minute setup deadline.
+
+The [workflow fault cases](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInWorkflowTests.cs)
+share a read-only checkout and healthy payloads for each gate mode. Each case republishes only the
+stages it needs to a private store with new registrations and completion markers. Positive controls
+verify both modes before mutation. Tests that change source, exercise setup or check publication
+itself must create their own checkout and run the affected stages directly.
 
 `CoverageFanInEngineRequest.RawCoveragePaths` is the frozen native project-to-original-report transport for indexed inventories of one or more projects; supervised collection always uses this form, including for one project. The [native collection implementation](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageFanInNativeCollection.cs) binds attachments to successful timings invocations, preserves byte-exact originals with an explicit ordered index and independently verifies their canonical projection. The [capture reader](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageFanInCapture.cs) requires exact manifest/index/timings/file inventories during import and every subsequent operation. The legacy single-project `RawCoveragePath` form keeps its established filenames and is checked against the same raw-derived projection. `CoverageFanInBundle.AuxiliaryFiles` retains all validated auxiliary payloads so import preserves every original without granting transport-tree custody. Publication reserves the existing storage inventory limit, including its completion marker; native project inventories leave room for four metadata/coverage payloads. See the [public contract](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md#request-and-result-reference) for defaults, file names and API selectors.
 

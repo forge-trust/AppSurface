@@ -49,7 +49,7 @@ Materials must preserve the original source archive and exact retained runtime/f
 
 The validation ceiling is 1 GiB per material, 65,536 archive entries, 1 GiB expanded archive bytes, 1 GiB output bytes, and a 300-second operation deadline. The recipe may choose lower values. The bounded readers also apply their narrower format limits: release 1 MiB, keyring 8 MiB, compressed package index 8 MiB, expanded package index 32 MiB, Maven archive 256 MiB, and a manifest entry 16 MiB with a 64 KiB manifest main section. The engine keeps acquisition aggregate bounded and cleans owned staging/context scratch after failure.
 
-OCI regular members are capped at 256 MiB while verifying the original source image and at 128 MiB while inspecting the final image. Archive transformation retains its separate 64 MiB entry limit. The source-only allowance accommodates the verified upstream Java module member and does not expand final-image or repaired-archive limits.
+OCI regular members have a 128 MiB default ceiling. Original source verification retains its 256 MiB ceiling. The internal [ARM64 Corretto module rule](alpine-runtime.md#arm64-corretto-module-rule) permits one canonical regular member up to 160 MiB in a verified runtime base. A final image must preserve that exact base and file. All added layers retain the 128 MiB limit. Archive transformation retains its separate 64 MiB entry limit.
 
 These are finite input, archive, output, and deadline bounds, not a promise about process RSS. The implementation reserves metadata and uses bounded BCL streams/collections; the metadata reserve must not be described as a 512 MiB RSS guarantee. Callers should budget host memory for the selected material and Docker 29 build separately.
 

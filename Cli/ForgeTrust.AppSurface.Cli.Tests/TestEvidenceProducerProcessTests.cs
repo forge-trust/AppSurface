@@ -14,6 +14,9 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// <summary>
 /// Exercises the real child runner and one end-to-end producer run against a generated xunit fixture project.
 /// </summary>
+// Discovery and process-exit assertions exercise real pipes with a fixed drain deadline.
+// Keep them off the concurrent container and package-build workload.
+[Collection(EvidenceChildProtocolTransportCollection.Name)]
 public sealed class TestEvidenceProducerProcessTests
 {
     private const string HiddenTestName = "Fixture.Tests.Sample.Hidden_marker_case";

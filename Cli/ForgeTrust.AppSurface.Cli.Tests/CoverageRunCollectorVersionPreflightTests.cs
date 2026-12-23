@@ -4,6 +4,7 @@ using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using static ForgeTrust.AppSurface.Cli.Tests.CollectorPreflightTestData;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageProcessTestSetup;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -26,6 +27,8 @@ public sealed class CoverageRunCollectorVersionPreflightTests
 
         Assert.True(CoverageRunCollectorVersionPreflight.HasExactVersion(exactOverride, "net10.0", "10.0.1"));
         Assert.False(CoverageRunCollectorVersionPreflight.HasExactVersion(conflictingOverride, "net10.0", "10.0.1"));
+        Assert.False(CoverageRunCollectorVersionPreflight.HasExactVersion(
+            conflictingOverride.Replace("VersionOverride", "versionoverride", StringComparison.Ordinal), "net10.0", "10.0.1"));
     }
 
     [Fact]
@@ -421,15 +424,6 @@ public sealed class CoverageRunCollectorVersionPreflightTests
     {
         Assert.False(CoverageRunCollectorVersionPreflight.HasExactVersion(json, "net10.0", "10.0.1"));
     }
-
-    private static CoverageRunWatchdogSupervisor CreateSupervisor(FakeInMemoryConsole console)
-        => new(
-            CoverageRunWatchdogMode.Off,
-            TimeSpan.Zero,
-            TimeSpan.Zero,
-            CoverageTextWriters.Create(console.Output, console.Error),
-            TimeProvider.System,
-            CancellationToken.None);
 
     private sealed class CapabilityProcessRunner(
         Func<CoverageRunProcessRequest, string> outputFactory,

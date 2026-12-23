@@ -136,7 +136,7 @@ internal static class CoverageArtifactSettings
         {
             using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 32 });
             cause = "capability-properties-unavailable";
-            if (!CoverageJsonProperties.TryGetUniqueProperty(document.RootElement, "Properties", out var properties, ignoreCase: true)
+            if (!CoverageJsonProperties.TryGetUniqueProperty(document.RootElement, "Properties", out var properties, comparison: StringComparison.OrdinalIgnoreCase)
                 || properties.ValueKind != JsonValueKind.Object)
                 return false;
 
@@ -424,7 +424,7 @@ internal static class CoverageArtifactSettings
     private static bool TryReadUniqueString(JsonElement parent, string name, bool required, out string? value)
     {
         value = null;
-        if (!CoverageJsonProperties.TryGetUniqueProperty(parent, name, out var property, required, ignoreCase: true)) return false;
+        if (!CoverageJsonProperties.TryGetUniqueProperty(parent, name, out var property, required, comparison: StringComparison.OrdinalIgnoreCase)) return false;
         if (property.ValueKind == JsonValueKind.Undefined) return true;
         if (property.ValueKind != JsonValueKind.String) return false;
         value = property.GetString();

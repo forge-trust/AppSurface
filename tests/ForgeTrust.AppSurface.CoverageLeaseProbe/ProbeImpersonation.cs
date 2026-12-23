@@ -92,10 +92,25 @@ internal static class ProbeImpersonation
 
         var mode = Environment.GetEnvironmentVariable(GitModeVariable);
         if (await TryRunGitInventoryAsync(args, gitProbeRoot, mode) is { } inventoryResult) return inventoryResult;
+        if (mode is "paths-incomplete" or "paths-relative-root" or "paths-relative-common" or "paths-ambiguous")
+        {
+            if (args.Contains("--show-toplevel", StringComparer.Ordinal))
+                await Console.Out.WriteLineAsync(mode == "paths-relative-root" ? "." : gitProbeRoot);
+            if (mode != "paths-incomplete" && args.Contains("--git-common-dir", StringComparer.Ordinal))
+            {
+                if (mode == "paths-ambiguous" && args.Contains("--show-toplevel", StringComparer.Ordinal))
+                    await Console.Out.WriteLineAsync("extra line");
+                await Console.Out.WriteLineAsync(mode is "paths-relative-common" or "paths-ambiguous"
+                    ? ".git" : TestPathUtils.PathUnder(gitProbeRoot, ".git"));
+            }
+            return 0;
+        }
         if (mode is "namespace-missing" or "namespace-linked")
         {
-            await Console.Out.WriteLineAsync(args.Contains("--show-toplevel", StringComparer.Ordinal)
-                ? gitProbeRoot : TestPathUtils.PathUnder(gitProbeRoot, ".git"));
+            if (args.Contains("--show-toplevel", StringComparer.Ordinal))
+                await Console.Out.WriteLineAsync(gitProbeRoot);
+            if (args.Contains("--git-common-dir", StringComparer.Ordinal))
+                await Console.Out.WriteLineAsync(TestPathUtils.PathUnder(gitProbeRoot, ".git"));
             return 0;
         }
         if (mode == "cancel")
@@ -154,7 +169,7 @@ internal static class ProbeImpersonation
             if (args.Contains("--show-toplevel", StringComparer.Ordinal))
             {
                 await Console.Out.WriteLineAsync(gitProbeRoot);
-                return 0;
+                if (!args.Contains("--git-common-dir", StringComparer.Ordinal)) return 0;
             }
             if (args.Contains("--git-common-dir", StringComparer.Ordinal))
             {

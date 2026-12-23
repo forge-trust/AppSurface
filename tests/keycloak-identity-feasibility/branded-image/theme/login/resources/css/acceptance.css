@@ -1,0 +1,21 @@
+/* orchard-first */
+.orchard-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem 1.25rem;
+  margin: 1.5rem auto 0;
+  padding: 1rem;
+  border-top: 1px solid #b4c8b5;
+}
+
+.orchard-footer a {
+  color: #285b38;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.orchard-footer a:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}

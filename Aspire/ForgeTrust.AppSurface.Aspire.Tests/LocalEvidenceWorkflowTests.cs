@@ -14,11 +14,13 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 [Collection("Native evidence program")]
 [Trait("TestHost", "packed-reuse")]
-public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : IDisposable
+public sealed class LocalEvidenceWorkflowTests(
+    ITestOutputHelper testOutput,
+    LocalEvidenceWorkflowTests.RepositoryTemplate repositoryTemplate)
+    : IClassFixture<LocalEvidenceWorkflowTests.RepositoryTemplate>, IDisposable
 {
     private const string PolicyPath = ".github/evidence.policy.json";
     private const string StoragePath = "tools/ForgeTrust.AppSurface.Evidence.Validation/PackedStorageProducer.cs";
-    private readonly string _repo = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
     private readonly string _root = Directory.CreateTempSubdirectory("local-evidence-workflow-").FullName;
     private string? _lastOutput;
 
@@ -705,7 +707,7 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         {
             producerRuns++;
             return BuildCompleteProofAsync(runOptions, token);
-        });
+        }, probeEverySdkRead: true);
 
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
         Assert.Equal(1, producerRuns);
@@ -2181,15 +2183,20 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
     private async Task<Fixture> CreateFixtureAsync(string? parent = null)
     {
         var root = TestPathUtils.PathUnder(parent ?? _root, Guid.NewGuid().ToString("N"));
-        var repository = await LocalEvidenceTestRepository.CreateAsync(root, () =>
-        {
-            var policy = TestPathUtils.PathUnder(root, ".github", "evidence.policy.json");
-            Directory.CreateDirectory(Path.GetDirectoryName(policy)!);
-            File.Copy(TestPathUtils.PathUnder(_repo, ".github", "evidence.policy.json"), policy);
-        });
+        // Each case owns a copy of the committed seed, including its Git index and configuration.
+        CopyRepositoryTree(repositoryTemplate.Root, root);
         var nuGetConfigPath = TestPathUtils.PathUnder(root, ".git", "fixture-nuget.config");
         await File.WriteAllTextAsync(nuGetConfigPath, "<configuration />");
-        return new Fixture(root, repository.Head, nuGetConfigPath);
+        return new Fixture(root, repositoryTemplate.Head, nuGetConfigPath);
+    }
+
+    private static void CopyRepositoryTree(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var directory in Directory.EnumerateDirectories(source))
+            CopyRepositoryTree(directory, TestPathUtils.PathUnder(destination, Path.GetFileName(directory)));
+        foreach (var file in Directory.EnumerateFiles(source))
+            File.Copy(file, TestPathUtils.PathUnder(destination, Path.GetFileName(file)));
     }
 
     private async Task<bool> CreateExternalPackageDirectoryLinkAsync(Fixture fixture)
@@ -2268,19 +2275,31 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
 
     private sealed record Fixture(string Root, string Head, string NuGetConfigPath) : LocalEvidenceTestRepository(Root, Head)
     {
+        /// <summary>Uses one real SDK report for a fixed-host workflow and a fixture-local NuGet inventory.</summary>
+        /// <remarks>Tests that change SDK selection or intercept a probe must request every read.
+        /// Binary hashes, configuration, environment and source observations still run each time.</remarks>
         internal LocalEvidenceWorkflow CreateWorkflow(
             Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>> workflow,
-            Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null)
-            => new(workflow: workflow, probeCommand: (request, token) => ProbeAsync(request, token, evaluate));
+            Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null,
+            bool probeEverySdkRead = false)
+        {
+            var runner = new EvidenceCommandRunner();
+            Task<EvidenceCommandResult>? sdkReport = null;
+            return new(workflow: workflow, probeCommand: (request, token) => request.Arguments switch
+            {
+                ["--info"] when probeEverySdkRead => runner.RunAsync(request, token),
+                ["--info"] => (sdkReport ??= runner.RunAsync(request, token)).WaitAsync(token),
+                _ => ProbeAsync(request, token, evaluate),
+            });
+        }
 
+        /// <summary>Runs the SDK probe and simulates the fixture's solution and MSBuild evaluations.</summary>
         internal Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token,
             Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null)
         {
-            var runner = new EvidenceCommandRunner();
-            // Keep the real SDK identity probe and use a deterministic evaluation response for this fixture.
             return request.Arguments switch
             {
-                ["--info"] => runner.RunAsync(request, token),
+                ["--info"] => new EvidenceCommandRunner().RunAsync(request, token),
                 ["nuget", "config", "paths"] => Task.FromResult(new EvidenceCommandResult(0, NuGetConfigPath + "\n", string.Empty, 0)),
                 ["sln", _, "list"] => Task.FromResult(Evaluate(request)),
                 ["msbuild", ..] => evaluate is null ? Task.FromResult(Evaluate(request)) : evaluate(request, token),
@@ -2297,6 +2316,46 @@ public sealed class LocalEvidenceWorkflowTests(ITestOutputHelper testOutput) : I
         {
             base.WriteLine(value);
             afterWriteLine(value);
+        }
+    }
+
+    /// <summary>Commits the SDK, solution and policy once. Each case copies the private Git state.</summary>
+    public sealed class RepositoryTemplate : IAsyncLifetime
+    {
+        private string? _root;
+
+        /// <summary>Read-only baseline for fixture copies. Tests never run in this directory.</summary>
+        internal string Root => _root ?? throw new InvalidOperationException("Repository template was not initialized.");
+        /// <summary>Commit shared by the copies before each case changes its local inputs.</summary>
+        internal string Head { get; private set; } = string.Empty;
+
+        public async Task InitializeAsync()
+        {
+            var root = Directory.CreateTempSubdirectory("local-evidence-workflow-template-").FullName;
+            _root = root;
+            try
+            {
+                var repository = await LocalEvidenceTestRepository.CreateAsync(root, () =>
+                {
+                    var policy = TestPathUtils.PathUnder(root, ".github", "evidence.policy.json");
+                    Directory.CreateDirectory(Path.GetDirectoryName(policy)!);
+                    var checkout = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+                    File.Copy(TestPathUtils.PathUnder(checkout, ".github", "evidence.policy.json"), policy);
+                });
+                Head = repository.Head;
+            }
+            catch
+            {
+                NativeEvidenceTestDirectory.Delete(root);
+                _root = null;
+                throw;
+            }
+        }
+
+        public Task DisposeAsync()
+        {
+            if (_root is not null) NativeEvidenceTestDirectory.Delete(_root);
+            return Task.CompletedTask;
         }
     }
 }

@@ -48,6 +48,13 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
     private const string SourceFileName = "closure-proof.md";
     private const string DetailsPath = "/docs/closure-proof";
     private const string RazorFixturePath = "/_appsurface920/compiled-razor";
+    private static readonly string RepositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+    private static readonly string SourceRoot = TestPathUtils.PathUnder(
+        AppContext.BaseDirectory, "TestData", "AppSurfaceDocs920Closure");
+    private static readonly string RelativeDetailsViewPath = TestPathUtils.RelativePath(
+        "Web", "ForgeTrust.AppSurface.Docs", "Views", "Docs", "Details.cshtml");
+    private static readonly string RelativeFixtureViewPath = TestPathUtils.RelativePath(
+        "Web", "ForgeTrust.AppSurface.Docs.Tests", "TestData", "AppSurfaceDocs920Closure", "compiled-razor.cshtml");
 
     [Fact]
     public void DevelopmentLifecycle_UsesInvocationChoiceForDefaultJson()
@@ -377,7 +384,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             new AppSurfaceDocs920RootModule(variant),
             EnvironmentProvider: new DefaultEnvironmentProvider(args));
         var builder = ((IAppSurfaceStartup)new AppSurfaceDocs920Startup()).CreateHostBuilder(context);
-        builder.UseContentRoot(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory));
+        builder.UseContentRoot(RepositoryRoot);
         builder.ConfigureWebHost(webBuilder =>
         {
             webBuilder.UseEnvironment(Environments.Development);
@@ -389,11 +396,12 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
 
     private static string[] CreateHostArguments(HostVariant variant)
     {
-        var sourceRoot = TestPathUtils.PathUnder(AppContext.BaseDirectory, "TestData", "AppSurfaceDocs920Closure");
         var arguments = new List<string>
         {
             "--environment=Development",
-            $"--AppSurfaceDocs:Source:RepositoryRoot={sourceRoot}",
+            // Keep warnings and the per-cycle assertions without repeating request logs for all 385 hosts.
+            "--Logging:LogLevel:Default=Warning",
+            $"--AppSurfaceDocs:Source:RepositoryRoot={SourceRoot}",
             $"--AppSurfaceDocs:Harvest:Paths:IncludeGlobs:0={SourceFileName}"
         };
 
@@ -424,26 +432,8 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
     private static void AssertRuntimeCompilationSources(IServiceProvider services)
     {
         var options = services.GetRequiredService<IOptions<MvcRazorRuntimeCompilationOptions>>().Value;
-        var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var detailsView = TestPathUtils.PathUnder(
-            repoRoot,
-            "Web",
-            "ForgeTrust.AppSurface.Docs",
-            "Views",
-            "Docs",
-            "Details.cshtml");
-        var fixtureView = TestPathUtils.PathUnder(
-            repoRoot,
-            "Web",
-            "ForgeTrust.AppSurface.Docs.Tests",
-            "TestData",
-            "AppSurfaceDocs920Closure",
-            "compiled-razor.cshtml");
-        var relativeViewPath = Path.GetRelativePath(repoRoot, detailsView);
-        var relativeFixtureViewPath = Path.GetRelativePath(repoRoot, fixtureView);
-
-        Assert.Contains(options.FileProviders, provider => provider.GetFileInfo(relativeViewPath).Exists);
-        Assert.Contains(options.FileProviders, provider => provider.GetFileInfo(relativeFixtureViewPath).Exists);
+        Assert.Contains(options.FileProviders, provider => provider.GetFileInfo(RelativeDetailsViewPath).Exists);
+        Assert.Contains(options.FileProviders, provider => provider.GetFileInfo(RelativeFixtureViewPath).Exists);
     }
 #pragma warning restore ASPDEPR003
 

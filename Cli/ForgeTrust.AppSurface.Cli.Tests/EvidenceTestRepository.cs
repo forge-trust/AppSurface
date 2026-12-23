@@ -20,7 +20,7 @@ internal sealed class EvidenceTestRepository : IDisposable
     /// <summary>Physical path of the owned directory, checked against the top level reported by Git.</summary>
     internal string Root { get; }
 
-    /// <summary>Creates an empty checkout with local test identity, signing disabled and an unused hooks directory.</summary>
+    /// <summary>Creates an empty checkout with an isolated, process-local Git identity and hooks disabled.</summary>
     internal static async Task<EvidenceTestRepository> CreateAsync()
     {
         var created = Directory.CreateTempSubdirectory("evidence-identity-coverage-");
@@ -30,10 +30,6 @@ internal sealed class EvidenceTestRepository : IDisposable
             // Resolve the owned directory independently of Git, including macOS /var -> /private/var.
             var repository = new EvidenceTestRepository(TestPathUtils.ResolveDirectoryAliases(created.FullName), directory);
             await repository.GitAsync("init", "--quiet");
-            await repository.GitAsync("config", "user.email", "test@example.invalid");
-            await repository.GitAsync("config", "user.name", "Identity Coverage Test");
-            await repository.GitAsync("config", "commit.gpgsign", "false");
-            await repository.GitAsync("config", "core.hooksPath", TestPathUtils.PathUnder(repository.Root, "no-hooks"));
             var gitRoot = Path.GetFullPath((await repository.GitAsync("rev-parse", "--show-toplevel")).Trim());
             if (!string.Equals(repository.Root, gitRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 throw new InvalidOperationException("Git did not initialize the fixture-owned directory.");
@@ -63,7 +59,7 @@ internal sealed class EvidenceTestRepository : IDisposable
     }
 
     private Task<string> GitAsync(params string[] arguments)
-        => EvidenceGitTestRunner.RunAsync(Root, arguments);
+        => EvidenceGitTestRunner.RunIdentityFixtureAsync(Root, arguments);
 
     /// <summary>Removes only the directory allocated during creation.</summary>
     public void Dispose() => _directory.Dispose();

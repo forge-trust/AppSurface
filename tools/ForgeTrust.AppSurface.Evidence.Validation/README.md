@@ -14,6 +14,7 @@ The validator is built on [`ForgeTrust.AppSurface.Console`](../../Console/ForgeT
 | [`path-policy`](#repository-filesystem-path-policy) | Check filesystem paths in committed C# changes. |
 | `collect` | Snapshot a GitHub event's changed paths for `plan`. |
 | [`plan`, `run`, `verify`](#policy-backed-evidencehost-manifests-and-claims) | Resolve policy, execute its producers, and check the retained manifest in separate CI jobs. |
+| [`validate-tests`](#focused-build-checks) | Execute a named build suite and verify its EvidenceHost manifest. |
 | [`scoped-routes`](#scoped-patch-coverage-routes) | Check or regenerate the scoped coverage routes in the evidence policy. |
 | [`schema-generate`, `schema-verify`](#maintain-the-contract-schemas) | Regenerate the Evidence Contracts 1.2 schema or verify its checked-in bytes. |
 | `collect-coverage`, `capture-native` | Produce coverage inputs for a later `run`. Neither closes an obligation. |
@@ -286,6 +287,16 @@ merge conflicts first. Nothing needs to be committed to select evidence. The col
 once without fetching; fetch explicitly when an updated remote comparison is needed. Missing base history
 fails with no claim. An empty local inventory exits successfully without creating an evidence manifest;
 this is distinct from a reviewed documentation change selecting `NoEvidenceRequired`.
+Each local source observation uses the same NUL-delimited untracked inventory for path selection and
+digest calculation. An exact comparison commit equal to HEAD needs no second lookup or merge-base
+query. When the merge base is HEAD, the committed diff is empty. Named comparisons still resolve
+on each collection. Staged, unstaged and untracked changes are checked afresh even on the same commit.
+The [Git collector](./RepositoryGitChanges.cs) hashes staged and unstaged patches separately. Each
+empty name-status list contributes the digest of zero bytes without launching another Git process.
+A nonempty list still requires the full binary patch, including index-only and mode changes.
+The collector checks each path prefix for links before descending. This preserves valid interior
+directory names made entirely of whitespace on filesystems that support them, such as `assets/ /file.txt`.
+
 The initial policy digest and the policy used for planning come from the same byte snapshot. The
 snapshot applies the 20 MiB input limit while reading. Local execution hashes the current policy as
 a stream when it checks for drift against the initial digest.
@@ -339,16 +350,79 @@ retains HEAD and does not claim those edits were committed or independently atte
 
 ## Shared policy and CI
 
-The [native acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) uses the checked-in
-[evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) and real changed paths to decide which native journeys
-each Ubuntu, Windows and macOS lane must complete. Its final `Evidence manifest gate` requires successful
-verification in all three lanes. Configure that check as required in repository branch protection when
-adopting this workflow; a workflow file cannot configure branch protection itself.
+The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
+plans coverage and calls [native acceptance](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml)
+on Ubuntu, Windows and macOS. Both use the event source commit and the
+[evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
+The build's `Evidence manifest gate` requires success from both native acceptance and the coverage
+evidence gate. Cancellation, failure, or a skipped dependency blocks the gate. Keep this check required
+in branch protection. A standalone dispatch runs the complete selected native acceptance suite.
 
-Native EvidenceHost acceptance has 25 minutes on Ubuntu and 45 minutes on macOS and Windows for
-package proofs and the Aspire and CLI lifecycle suites. Coverage security contracts have 85 minutes
-on macOS and Windows, with a separate two-minute test hang detector. On Linux, the `coverage-collection`
-job runs those tests and publishes the [Linux capture](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection).
+### Lifecycle selection
+
+Use the same `--lifecycle` value with `plan`, `run` and `verify` under `--scope native`. Omission retains
+the package journeys alone for existing callers. A selection with no native package journey adds no tests.
+When a journey is selected, [RepositoryTestProducer](./RepositoryTestProducer.cs) uses the
+[ordered selectors](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md#linux-solution-collection)
+to bind projects and filters to the plan. The same validator build must produce and verify the proof.
+
+| Mode | Owner of the lifecycle tests |
+| --- | --- |
+| `all` | Standalone acceptance runs both Aspire and CLI selections. |
+| `remaining` | Windows and macOS run only the cases outside the selected native coverage filter. A project wholly covered by that filter starts no additional host. |
+| `solution` | Linux runs the entire inventory in [solution collection](../../guides/coverage-fan-in.md#linux-capture-from-solution-collection). Acceptance keeps its package proofs. |
+
+The [repository workflow](./RepositoryEvidenceWorkflow.cs) uses the same coverage decision for
+both lanes. When a scoped Keycloak route needs the solution collector for ARM64 supplements,
+Linux can use `solution` even if the original package journey did not include that collector.
+Selecting a package journey alone does not grant solution ownership.
+
+Use `remaining` and `solution` only when the calling workflow requires the corresponding coverage jobs
+for the same source. A supplemental manifest alone cannot prove that a companion job passed. A machine
+or policy mismatch fails planning for selected journeys. Native acceptance has 25 minutes on Ubuntu
+and 45 on Windows and macOS. Native coverage retains its 85-minute job limit and two-minute hang detector.
+
+### Focused build checks
+
+From the checkout root, run the validator with `validate-tests --suite config-contract --output <fresh-directory>`.
+The other accepted names are `keycloak-theme` and `durable-transport`. The first two run the complete
+Config.Testing and Auth.Aspire.Keycloak test projects respectively. The last runs only
+[Durable transport](../ForgeTrust.AppSurface.PackageIndex.Tests/DurableTemplateWorkflowTransportTests.cs).
+Each invocation creates one named profile without a diff or a package, resolves the SDK host,
+and verifies the retained plan, manifest and receipt. Use [local evidence](#local-development) for
+changed-path policy and patch coverage. A focused pass only covers that suite.
+
+The build retains merge-checkout checks on pull requests and the Windows Config run. Linux
+solution coverage owns the same checks on identical push source. Scoped coverage also owns Durable
+transport whenever its selected projects include PackageIndex.Tests. If that inclusion is absent,
+the focused check runs. Separate package, consumer and image checks still run independently.
+The [proof retention action](https://github.com/forge-trust/AppSurface/blob/main/.github/actions/retain-test-proof/action.yml)
+accepts the absolute output `directory` and an artifact `name` unique to the job and run attempt.
+Call it after checkout when the focused check ran, including on failure. It keeps only the plan,
+manifest and producer artifacts for seven days. Missing proof files produce a warning. Raw test
+output remains on the runner.
+
+The standalone suite map in [RepositoryTestProducer](./RepositoryTestProducer.cs) defines which checks
+`validate-tests` accepts. Lifecycle IDs require a [native plan](#lifecycle-selection). Verification
+recognizes both sets only after projection. Neither set extends the checked-in policy catalog.
+The [command](./Commands/ValidateTestsCommand.cs) passes a `StandaloneTestRequest` with the suite and
+output path to [`RepositoryEvidenceWorkflow.RunStandaloneAsync`](./RepositoryEvidenceWorkflow.cs).
+The workflow resolves the named profile, owns the host and saves the manifest before verification.
+A retained manifest can therefore describe failure. Check the verification result before using it.
+
+For both commands, EvidenceHost restores locked inputs, builds each selected project once and starts
+at most two test hosts together. Its SDK child uses `dotnet test --no-build` to run the xUnit adapter.
+[ValidationProof](./ValidationProof.cs) reads one bounded JUnit report per declared project and
+compares each suite’s counters to its descendant cases. A nonzero exit, missing or empty JUnit
+report, inconsistent counts, failure or error prevents a pass.
+Keycloak has architecture-specific facts. The [CLI lifecycle allowlist](./RepositoryTestProducer.cs)
+matches exact class and test names. Windows permits the Unix-only newline-path test and two
+linked-report tests. Linux and macOS permit two Windows-only sharing and handle tests.
+Any other lifecycle skip fails verification, as does a report with no passing cases.
+Output includes the JUnit files and an artifact receipt with project, filter, counts,
+elapsed test milliseconds and the report digest. Each invocation requires fresh output.
+
+### Native scratch directories
 
 The native acceptance and [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path) jobs
 select a fresh run-owned scratch root before building or testing. On Windows, they use the runner's
@@ -461,7 +535,10 @@ The policy has two kinds of route:
 
 Each route is a `coverage` producer whose ID starts with `scoped-` and that declares a `coverageScope`.
 `ScopedCoverageProducer` runs it. The producer writes a one-rule nested policy holding that
-declaration with a deadline five minutes shorter than its own, pins the patch (`--diff-file` locally, `git diff <base>...HEAD` on CI), and runs
+declaration with a deadline five minutes shorter than its own. It sets `coverageExecution.parallelism` to
+two for independent projects. If any selected project appears on the [exclusive list](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt),
+the entire scoped run uses one slot because the nested command accepts only one concurrency limit.
+The producer pins the patch (`--diff-file` locally, `git diff <base>...HEAD` on CI), and runs
 `appsurface evidence run` then `evidence verify --for-gate` with the installed candidate CLI on CI, or the
 repository CLI project locally. It then republishes the verified `scoped-coverage-receipt.json`. Logs for
 each nested command stay under `coverage-scoped/<producer-id>/`. A failure names its stage (`settings`,
@@ -567,8 +644,13 @@ use `local` to collect and verify a dirty working tree.
 ### CI collection overlap and scheduling
 
 The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
-starts full-solution collection after changed-path planning, alongside the native security matrix and
-packed Durable consumers. Docs export starts independently. The existing `build` job waits for collection,
+uses a single Ubuntu runner for solution collection once planning, CLI packaging and Observation
+qualification succeed. Windows and macOS start their native coverage as soon as the candidate is ready.
+Each native collector uses [`coverage run --build --parallelism 2 --test-host-parallelism 2`](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run).
+Building the selected projects before starting their test hosts prevents concurrent builds from writing
+shared outputs. The native step disables Tailwind during both build and test and keeps the same test filter.
+The [native inventory](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-coverage-test-projects.txt)
+puts Aspire and CLI first. Docs export starts independently. The existing `build` job waits for collection,
 packed consumers and every selected native lane before producing and verifying the final coverage manifest.
 The [coverage routing script](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/coverage-plan-routing.ps1) publishes six boolean decisions
 from `selection.json`. The `requires_coverage` output selects coverage. The `requires_solution_coverage` and
@@ -697,20 +779,83 @@ without a byte-order mark and LF or CRLF line endings. Each nonblank line contai
 basename that must match exactly one discovered solution test project. Invalid files and project selections
 fail with `ASCOV101` before test suites launch. Repeated `--exclusive-test-project` options remain supported
 for external callers.
-Exclusive suites run first in stable solution input order. Within the
-[Aspire test assembly](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AssemblyInfo.cs), xUnit can run two
-independent test collections at a time. Tests that change the process environment, current directory,
+The validator builds once, then runs exclusive suites in solution order. It uses two slots on the
+same runner for the remaining projects, starting Aspire and CLI first and Docs as soon as a slot
+opens. These priorities apply only to discovered projects, including runs without timing history.
+Each test host uses `--no-build` with its own results directory. Both solution and native runs use
+`--parallelism 2 --test-host-parallelism 2`. Regular projects share the two slots. A sole or exclusive
+project uses the second option to limit its own [test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run).
+The number of xUnit collections inside a process is independent of those limits.
+
+The [Aspire collection orderer](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AspireTestCollectionOrderer.cs)
+queues the independent path-policy collections and candidate packaging first.
+[Repository path-policy tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
+create a separate Git repository and compiler scratch tree for each scan. Their collection orders
+work inside each process, so the [host contract](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/TestHostContractTests.cs)
+permits the default host and both path-policy hosts to run those cases independently. Keep any
+fixture that needs a shared file or fixed port in one host. The
+[Aspire test assembly](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AssemblyInfo.cs) limits xUnit
+to two concurrent collections. Tests that change the process environment, current directory,
 exit code, or console streams use non-parallel collections. The
 [application builder collection](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/AppSurfaceDeploymentBuilderExtensionsTests.cs)
 restores its synthetic Aspire paths at collection teardown. Tests that build or read the same candidate
 package outputs share a [collection](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeEvidenceValidationTests.cs)
-so they run one at a time alongside independent tests. The CLI test project runs exclusively so
-its [isolated Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
-has the runner to itself while it prepares and installs a candidate. Optional
+so they run one at a time alongside independent tests. The Linux collector sets
+`APPSURFACE_TAMPER_TEST_PACKAGE` to the verified CLI archive so [tamper tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeConsumerTamperTests.cs)
+can install a private copy without repeating the pack step. Without a supplied archive, their class
+fixture packs a single candidate. Every mutation still has its own installation and scratch directory.
+The [Docs redirect tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsSourceRouteRedirectTests.cs),
+[consumer layout tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsConsumerLayoutPlaywrightTests.cs)
+and [light-theme tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsStyleTokenPlaywrightTests.cs)
+share a read-only host within each group. Client and browser state stay private to each case. Lifetime
+tests that measure startup and disposal continue to construct every host.
+
+[Local workflow tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
+copy a committed baseline, including the Git index, into a fresh directory per case. Each fixed-host
+test workflow reads one real SDK report. Cases that change the selected SDK or exercise a probe
+wrapper use `probeEverySdkRead`. Production always probes again. The
+[path-policy tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
+use the full nested, linked, file-based and test project fixture for cross-owner diagnostics.
+The broad-change case needs only the production owner, alias, linked source and unowned files.
+
+The [Tailwind source fixture](../ForgeTrust.AppSurface.PackageIndex.Tests/TailwindRepositorySeed.cs)
+owns one clean checkout per test class and verifies its commit and status. Each case creates its
+own producer bundles and outputs. Use an independent checkout for any test that changes source.
+
+[Fan-in fixtures](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureSource.cs) share only
+the expected SDK version for unpinned temporary projects. Every commit gets a new source identity.
+[Native workflow tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
+restore the consumer solution for builds and executions. Cases that require rejection before collection
+can omit the restore and check for rejection before a collector starts.
+
+The [CLI test assembly](../../Cli/ForgeTrust.AppSurface.Cli.Tests/AssemblyInfo.cs) limits xUnit to two
+concurrent collections. Its private `APPSURFACE_ARTIFACT_HOME` keeps synthetic runs out of the
+developer's [coverage history](../../guides/coverage-storage.md) and is removed at normal process exit.
+Tests overriding this variable must use an exclusive collection and restore the prior setting.
+The [PostgreSQL preflight tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.cs)
+keep [second-pair drift](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.SecondPairDrift.cs)
+and [long-running scenarios](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.LongRunning.cs)
+in separate nested test classes. Partial files preserve their xUnit names and access to the private
+[fixture](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.Fixture.cs).
+Database scenarios share one [PostgreSQL container](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableTestContainer.cs)
+per test process. Each fixture gets a [fresh database clone](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableTemplateDatabase.cs)
+from the migrated template. Fixtures take turns because roles belong to the whole server. Cleanup drops
+the clone and its roles before releasing the next fixture. A failed reset discards the server. Tests that
+change server settings need their own container. Socket tests count disconnect time against the same
+30-second preflight budget.
+
+The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
+uses private build outputs, package cache and feed. Its candidate build produces the Release
+dependency binaries. The dependency pack steps use `--no-build` against those same private outputs
+and the same candidate version. The installed package and dependency byte checks still apply.
+The [child protocol tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceChildProtocolCoverageTests.cs)
+serialize real process and pipe checks.
+
+Optional
 `--coverage-schedule-timings <timings.json>` forwards duration hints to `coverage run --schedule-timings`;
 both `run` and `collect-coverage` resolve relative hint paths against the caller's current directory before
 starting collection in the selected repository. Use an absolute path when invoking from automation.
-Without history, unknown projects keep input order.
+Without history, projects without a priority retain their input order.
 
 ### Rerunning failed coverage jobs
 
@@ -767,7 +912,8 @@ On Ubuntu, a separate comparison measured Python's ZIP behavior against the .NET
 `ZipArchive` reader. Python accepts stored, deflate, BZIP2 and LZMA, while `ZipArchive` rejects BZIP2 and
 LZMA and accepts method 9, which Python rejects. The production file app's sole ZIP reader is the
 [SharpCompress implementation](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/CoverageHistoryData.cs),
-using the approved [exact SharpCompress 0.50.11 pin](https://github.com/forge-trust/AppSurface/blob/main/Directory.Packages.props).
+using the [exact SharpCompress 0.50.12 pin](https://github.com/forge-trust/AppSurface/blob/main/Directory.Packages.props)
+to address the [Zip64 reader advisory](https://github.com/adamhathcock/sharpcompress/security/advisories/GHSA-5rmx-wmjg-v3rg).
 Its resolved [file-app package graph](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/packages.lock.json)
 contains no `net10.0` transitive package entries. The SharpCompress reader explicitly limits ZIP methods
 to the Python-supported set before decoding, so method 9 remains invalid. Stored and deflate archives remain
@@ -911,7 +1057,8 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 ```
 
 `plan` writes `evidence-plan.json`, `selection.json` (`profileId`, `requiresPackage`, `hasProducers`,
-`requiresCoverage`, `requiresNativeCoverage`, `requiresKeycloakNativeCoverage`, `useV3FanIn`,
+`requiresCoverage`, `requiresSolutionCoverage`, `requiresScopedCoverage`, `scopedCoverageIncludesTransport`,
+`requiresNativeCoverage`, `requiresKeycloakNativeCoverage`, `useV3FanIn`,
 `includeKeycloakNativeCoverage`, `requiresPackageChecks`, `producerIds`) and
 `evidence-summary.md` into a fresh directory. `requiresNativeCoverage` reflects the root policy selection:
 it is true when `solution-coverage` and at least one other producer are selected, except for the
@@ -961,7 +1108,10 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 for an empty CI diff. The [C# collector tests](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryGitChangesTests.cs)
 exercise real Git repositories and malformed inputs, and the
 [workflow contract tests](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryEvidenceWorkflowContractTests.cs)
-verify the CI integration using the existing .NET test project. This path requires only Git and .NET.
+verify the CI integration using the existing .NET test project. The
+[focused job checks](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryEvidenceWorkflowContractTests.FocusedTests.cs)
+share the contract class so native and lifecycle filters still select them. Each case loads only
+the workflow documents it reads and keeps mutable YAML nodes private. This path requires only Git and .NET.
 
 `LocalEvidenceWorkflow` has internal package-command and execution delegates for deterministic orchestration
 tests. The execution delegate replaces only the `run` operation: policy planning, source snapshots and the

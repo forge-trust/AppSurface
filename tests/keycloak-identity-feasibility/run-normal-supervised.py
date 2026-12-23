@@ -653,6 +653,24 @@ def observe_stopped_owner(
     }
 
 
+def check_google_broker(brokers: dict, check: Callable[[str, bool], None], *, phase: Literal['before', 'after']) -> None:
+    """Check the built-in provider at each pause and record only a bounded issuer category."""
+    google = brokers.get('google')
+    check('google-configured-local-readback', isinstance(google, dict) and len(brokers) == 1
+          and google.get('providerId') == 'google' and isinstance(google.get('enabled'), bool)
+          and (phase == 'after' or google['enabled'])
+          and isinstance(google.get('config'), dict) and google['config'].get('clientId') == 'synthetic-proof-client')
+    config = google['config']
+    issuer = config.get('googleIssuerState')
+    if issuer not in ('omitted', 'canonical'):
+        issuer = 'invalid'
+    check(f'google-issuer-{phase}-{issuer}', issuer != 'invalid')
+    overrides = config.get('managedEndpointOverridesSet')
+    check('google-managed-endpoint-overrides-absent', isinstance(overrides, dict)
+          and set(overrides) == set(readback.MANAGED_GOOGLE_ENDPOINTS)
+          and all(value is False for value in overrides.values()))
+
+
 def assert_acceptance_declaration(
     baseline: dict,
     *,
@@ -688,12 +706,7 @@ def assert_acceptance_declaration(
               and provider['config']['user.session.note'] == provider['config']['claim.name'] == 'identity_provider')
     brokers = baseline['brokers']
     if scenario == 'skoolit-google':
-        google = brokers['google']
-        check('google-configured-local-readback', google['providerId'] == 'google' and google['enabled']
-              and google['config']['clientId'] == 'synthetic-proof-client' and len(brokers) == 1)
-        overrides = google['config'].get('managedEndpointOverridesSet')
-        check('google-managed-endpoint-overrides-absent', isinstance(overrides, dict)
-              and all(overrides.get(key) is False for key in readback.MANAGED_GOOGLE_ENDPOINTS))
+        check_google_broker(brokers, check, phase='before')
     else:
         check('google-absent-or-explicitly-removed', not brokers)
 
@@ -719,6 +732,8 @@ def verify_post_seed_readback(
                   seed['applicationAttribute'] == [receipt.value['expectedAppSubject']]
                   and seed['applicationAttributeMultivalued'] is False
                   and seed['applicationAttributePermissions'] == {'view': ['admin'], 'edit': ['admin']})
+    if scenario == 'skoolit-google' or scenario in POST_SEED_CASES:
+        check_google_broker(managed_state['brokers'], check, phase='after')
     expected = readback.expected_after(baseline, scenario)
     check('single-declared-change' if drift else 'managed-state-unchanged',
           managed_state == expected and (managed_state != baseline) == drift)
@@ -1062,8 +1077,8 @@ class NormalReplay:
         if not self.acceptance:
             self.check('baseline-config', baseline['client']['publicClient'] is False
                   and baseline['client']['redirectUris'] == ['http://localhost:' + str(inputs['WebPort']) + '/signin-oidc']
-                  and baseline['mappers']['managed-role']['config']['claim.value'] == 'viewer'
-                  and baseline['brokers']['google']['enabled'] is True)
+                  and baseline['mappers']['managed-role']['config']['claim.value'] == 'viewer')
+            check_google_broker(baseline['brokers'], self.check, phase='before')
             return baseline, None, first_identity
 
         assert_acceptance_declaration(

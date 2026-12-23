@@ -428,9 +428,8 @@ public sealed class CoverageFanInApiValidationTests
                 0,
                 command.FileName == "dotnet" ? source.Sdk : string.Join(" ", command.Arguments) switch
                 {
-                    "--no-replace-objects -c core.fsmonitor=false rev-parse --show-toplevel" => temp.Path,
-                    "--no-replace-objects -c core.fsmonitor=false rev-parse HEAD" => source.Commit,
-                    "--no-replace-objects -c core.fsmonitor=false rev-parse HEAD^{tree}" => source.Tree,
+                    "--no-replace-objects -c core.fsmonitor=false rev-parse HEAD HEAD^{tree} --show-toplevel" =>
+                        $"{source.Commit}\n{source.Tree}\n{temp.Path}",
                     "--no-replace-objects -c core.fsmonitor=false ls-files --stage -v -z" => "H 100644 0123456789abcdef0123456789abcdef01234567 0\ttests/A.Tests.csproj\0",
                     "--no-replace-objects -c core.fsmonitor=false status --porcelain --untracked-files=all --ignore-submodules=none" => string.Empty,
                     _ => throw new InvalidOperationException("Unexpected source identity command.")
@@ -445,7 +444,7 @@ public sealed class CoverageFanInApiValidationTests
         Assert.Contains("unrecognized", Assert.Single(result.Diagnostics).Field);
         Assert.False(result.Created);
         Assert.False(result.Committed);
-        Assert.Equal(6, ((IdentityRunner)request.IdentityRunner).Calls);
+        Assert.Equal(4, ((IdentityRunner)request.IdentityRunner).Calls);
         Assert.False(Directory.Exists(request.OutputDirectory));
     }
 
@@ -519,9 +518,8 @@ public sealed class CoverageFanInApiValidationTests
         var output = command.FileName == "dotnet" ? source.Sdk
             : args.Contains("--version") ? "git version 2.46.0"
             : args.Contains("config") ? string.Empty
-            : args.Contains("--is-shallow-repository") ? "false"
-            : args.Contains("--git-common-dir") ? ".git"
-            : args.Contains("--show-toplevel") ? root
+            : args.Contains("--is-shallow-repository") ? "false\nsha1\n.git"
+            : args.Contains("--show-toplevel") ? $"{source.Commit}\n{source.Tree}\n{root}"
             : args.Contains("HEAD^{tree}") ? source.Tree
             : args.Contains("HEAD") ? source.Commit
             : args.Contains("status") ? string.Empty

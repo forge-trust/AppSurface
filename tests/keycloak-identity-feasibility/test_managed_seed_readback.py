@@ -1,5 +1,6 @@
 """Keep managed-state readback value-free and comparison-sensitive."""
 
+from functools import partial
 import importlib.util
 import json
 from pathlib import Path
@@ -7,12 +8,12 @@ import unittest
 from unittest.mock import patch
 
 
-def load_readback():
-    path = Path(__file__).with_name('managed-seed-readback.py')
-    spec = importlib.util.spec_from_file_location('managed_seed_readback_tested', path)
-    readback = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(readback)
-    return readback
+def load_fixture(filename):
+    path = Path(__file__).with_name(filename)
+    spec = importlib.util.spec_from_file_location(path.stem.replace('-', '_'), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class FakeTlsContext:
@@ -100,10 +101,68 @@ class FakeConnection:
 class ManagedSeedReadbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.readback = load_readback()
+        cls.readback = load_fixture('managed-seed-readback.py')
+
+    def observe_broker(self, config, *, provider='google'):
+        api = FakeAdminApi([{'alias': 'google', 'providerId': provider, 'enabled': True, 'config': config}])
+        with patch.object(self.readback.ssl, 'SSLContext', FakeTlsContext), patch.object(
+            self.readback.http.client, 'HTTPSConnection', api.connect
+        ):
+            return self.readback.observe(8443, Path('fake-certificate.pem'), 'fake-admin-password')
+
+    def test_only_exact_builtin_google_issuer_or_omission_qualifies(self):
+        """protects=ordinal issuer observation fails_when=invalid inputs normalize or leak no_claim=live provider"""
+        exact = 'https://accounts.google.com'
+        cases = [({}, 'omitted'), ({'issuer': exact}, 'canonical')]
+        cases.extend(({'issuer': value}, 'invalid') for value in (
+            None, '', ' ', 'accounts.google.com', 'http://accounts.google.com', 'HTTPS://accounts.google.com',
+            'https://Accounts.google.com', 'https://accounts.goog\u04cfe.com', exact + '/', exact + '.invalid',
+            exact + '@example.invalid', exact + '?query', exact + ':443', ' ' + exact, exact + '\n',
+            False, 0, [exact], {'value': exact},
+        ))
+        for index, (config, expected) in enumerate(cases):
+            with self.subTest(case=index):
+                state = self.observe_broker({**config, 'clientSecret': 'secret-must-not-appear'})
+                projection = state['brokers']['google']['config']
+                self.assertEqual(expected, projection['googleIssuerState'])
+                self.assertNotIn('issuer', projection)
+                self.assertNotIn('clientSecret', projection)
+                self.assertNotIn('secret-must-not-appear', json.dumps(state))
+                self.assertNotIn('accounts.', json.dumps(state))
+
+    def test_google_alias_does_not_grant_other_providers_google_evidence(self):
+        """protects=provider scope fails_when=alias qualifies a different provider no_claim=other provider policy"""
+        for provider in ('oidc', 'Google'):
+            with self.subTest(provider=provider):
+                state = self.observe_broker({'issuer': 'https://accounts.google.com'}, provider=provider)
+                config = state['brokers']['google']['config']
+                self.assertNotIn('googleIssuerState', config)
+                self.assertNotIn('managedEndpointOverridesSet', config)
+                self.assertNotIn('accounts.google.com', json.dumps(state))
+
+    def test_null_google_endpoints_block_both_replay_pauses(self):
+        """protects=endpoint absence fails_when=JSON null passes as an omitted key no_claim=live Keycloak"""
+        driver = load_fixture('run-normal-supervised.py')
+        for state, issuer in (('omitted', {}), ('canonical', {'issuer': 'https://accounts.google.com'})):
+            config = {'clientId': 'synthetic-proof-client', **issuer}
+            clean = self.observe_broker(config)
+            for phase in ('before', 'after'):
+                driver.check_google_broker(clean['brokers'], partial(driver.record_check, []), phase=phase)
+            for key in ('authorizationUrl', 'tokenUrl', 'userInfoUrl', 'logoutUrl'):
+                brokers = self.observe_broker({**config, key: None})['brokers']
+                projection = brokers['google']['config']
+                with self.subTest(issuer=state, key=key):
+                    self.assertEqual(state, projection['googleIssuerState'])
+                    self.assertIs(projection['managedEndpointOverridesSet'][key], True)
+                for phase in ('before', 'after'):
+                    with self.subTest(issuer=state, key=key, phase=phase), self.assertRaisesRegex(
+                        AssertionError, '^google-managed-endpoint-overrides-absent$'
+                    ):
+                        driver.check_google_broker(brokers, partial(driver.record_check, []), phase=phase)
 
     def test_restored_google_overrides_change_managed_comparison_without_exposing_values(self):
-        endpoints = ('authorizationUrl', 'tokenUrl', 'userInfoUrl', 'logoutUrl', 'issuer')
+        """protects=managed overrides fails_when=seed restores an endpoint undetected no_claim=secret validity"""
+        endpoints = ('authorizationUrl', 'tokenUrl', 'userInfoUrl', 'logoutUrl')
         self.assertEqual(endpoints, self.readback.MANAGED_GOOGLE_ENDPOINTS)
         override_values = {
             key: f'https://value-must-not-appear.invalid/{key}' for key in endpoints
@@ -113,27 +172,9 @@ class ManagedSeedReadbackTests(unittest.TestCase):
             'clientId': 'synthetic-google-client',
             'defaultScope': 'openid profile email',
             'syncMode': 'IMPORT',
-            'tokenUrl': None,
         }
-        restored_config = {**baseline_config, **override_values}
-
-        def google_broker(config):
-            return {
-                'alias': 'google',
-                'providerId': 'google',
-                'enabled': True,
-                'trustEmail': False,
-                'storeToken': False,
-                'linkOnly': False,
-                'config': config,
-            }
-
-        api = FakeAdminApi([google_broker(baseline_config), google_broker(restored_config)])
-        with patch.object(self.readback.ssl, 'SSLContext', FakeTlsContext), patch.object(
-            self.readback.http.client, 'HTTPSConnection', api.connect
-        ):
-            before = self.readback.observe(8443, Path('fake-certificate.pem'), 'fake-admin-password')
-            after = self.readback.observe(8443, Path('fake-certificate.pem'), 'fake-admin-password')
+        before = self.observe_broker(baseline_config)
+        after = self.observe_broker({**baseline_config, **override_values})
 
         before_overrides = before['brokers']['google']['config']['managedEndpointOverridesSet']
         after_overrides = after['brokers']['google']['config']['managedEndpointOverridesSet']

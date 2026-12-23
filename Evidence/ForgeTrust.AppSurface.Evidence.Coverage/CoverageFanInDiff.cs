@@ -72,7 +72,8 @@ internal sealed class CoverageFanInDiffContext(CoverageFanInEngineRequest reques
     }
 
     /// <summary>Refuses config/attribute/history changes and inputs whose effective semantics are outside this fixed policy.</summary>
-    internal async Task VerifyMetadataAsync(CancellationToken token)
+    /// <returns>The storage object format from this observation. Read it afresh at each verification boundary.</returns>
+    internal async Task<string> VerifyMetadataAsync(CancellationToken token)
     {
         var configuration = await RunAsync(["config", "--includes", "--name-only", "--get-regexp",
             "^(diff\\.|extensions\\.partialclone$|remote\\..*\\.(promisor|partialclonefilter)$)"], token, allowNoMatch: true).ConfigureAwait(false);
@@ -82,10 +83,15 @@ internal sealed class CoverageFanInDiffContext(CoverageFanInEngineRequest reques
         if (_configurationSnapshot is not null && _configurationSnapshot != configuration)
             throw Fail("identity-mismatch", "Repository configuration changed; reconcile source context and regenerate in a dedicated checkout.");
         _configurationSnapshot ??= configuration;
-        if ((await RunAsync(["rev-parse", "--is-shallow-repository"], token).ConfigureAwait(false)).TrimEnd('\r', '\n') != "false")
+        // Keep the variable-length path last. It can contain newlines in a linked worktree.
+        var metadata = await RunAsync(["rev-parse", "--is-shallow-repository", "--show-object-format", "--git-common-dir"], token)
+            .ConfigureAwait(false);
+        var fields = metadata.TrimEnd('\r', '\n').Split('\n', 3);
+        if (fields[0].TrimEnd('\r') != "false")
             throw Fail("merge-base-unavailable", "Provide complete pinned base/head history before regenerating; no automatic fetch is performed.");
-        var common = (await RunAsync(["rev-parse", "--git-common-dir"], token).ConfigureAwait(false)).TrimEnd('\r', '\n');
-        var commonPath = Path.GetFullPath(common, _root);
+        if (fields.Length != 3 || string.IsNullOrWhiteSpace(fields[1]) || string.IsNullOrWhiteSpace(fields[2]))
+            throw Fail("unsupported-diff", "Restore a complete Git repository metadata response before retrying.");
+        var commonPath = Path.GetFullPath(fields[2], _root);
         using var directory = CoverageRunOutputLease.AcquireArtifactDirectory(commonPath, false, false)
             ?? throw Fail("unsupported-diff", "Ask the maintainer to restore a supported local Git directory.");
         var info = Path.Join(commonPath, "info");
@@ -103,6 +109,7 @@ internal sealed class CoverageFanInDiffContext(CoverageFanInEngineRequest reques
             retained.VerifyArtifactBinding();
         }
         directory.VerifyArtifactBinding();
+        return fields[1].TrimEnd('\r');
     }
 
     /// <summary>Executes isolated, strictly decoded commands under the current operation token and per-probe deadline.</summary>
@@ -154,13 +161,12 @@ internal sealed class CoverageFanInDiffContext(CoverageFanInEngineRequest reques
     /// <summary>Reads both independent Git views after preflighting bounded blob work, without trusting a retained claim.</summary>
     internal async Task<CoverageFanInDiffInput> ReadAsync(CancellationToken token)
     {
-        await VerifyMetadataAsync(token).ConfigureAwait(false);
+        var format = await VerifyMetadataAsync(token).ConfigureAwait(false);
         var diffPolicyId = request.Expected.DiffPolicyId;
         if (diffPolicyId is not (PolicyId or VisualBaselinePngPolicyId))
             throw Fail("unsupported-diff", "Use a supported pinned Git diff policy before regenerating v3 evidence.");
         var head = request.Expected.Source.GetProperty("commit").GetString()!;
         var requestedBase = request.Expected.Gate.GetProperty("diffBase").GetString()!;
-        var format = (await RunAsync(["rev-parse", "--show-object-format"], token).ConfigureAwait(false)).TrimEnd('\r', '\n');
         var length = format switch { "sha1" => 40, "sha256" => 64, _ => throw Fail("unsupported-diff", "Use a qualified sha1 or sha256 Git object format.") };
         if (!IsOid(head, length) || !IsOid(requestedBase, length) || !IsOid(request.Expected.Source.GetProperty("tree").GetString()!, length))
             throw Fail("identity-mismatch", "Use full source/base object IDs from the matching repository object format.");

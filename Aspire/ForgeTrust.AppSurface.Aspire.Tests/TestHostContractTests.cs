@@ -20,6 +20,9 @@ public sealed class TestHostContractTests
     // several hosts at once. Check for shared files, ports and other machine-wide resources before adding one.
     private static readonly string[] ProcessLocalCollections =
     [
+        // The orderer prioritizes this collection inside each host. Each scan owns a private Git
+        // repository and SDK scratch tree, so the hosts share no fixture files or ports.
+        AspireTestCollectionOrderer.RepositoryPathPolicyCollectionName,
         // Guards PATH and artifact-home environment variables; every test uses its own temporary directory.
         "Evidence coverage fan-in producer",
         // Guards environment variables and the current directory around in-process validation program runs.

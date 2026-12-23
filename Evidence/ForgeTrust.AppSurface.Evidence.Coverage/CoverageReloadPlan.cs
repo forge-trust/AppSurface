@@ -199,7 +199,8 @@ internal sealed class CoverageReloadArguments
                 case "--disable-build-servers" or "--no-incremental" or "--no-dependencies":
                     break;
                 case "--output" or "-o" or "--artifacts-path":
-                    AddOutputProperties(properties, project, option, ReadValue(project, arguments, ref index), invocationDirectory);
+                    properties.AddRange(OutputProperties(project, option == "--artifacts-path",
+                        ReadValue(project, arguments, ref index), invocationDirectory));
                     break;
                 case "-v" or "--verbosity":
                     _ = ReadValue(project, arguments, ref index);
@@ -279,8 +280,13 @@ internal sealed class CoverageReloadArguments
         return framework;
     }
 
-    private static void AddOutputProperties(ImmutableArray<string>.Builder properties, string project,
-        string option, string output, string? invocationDirectory)
+    /// <summary>Projects an SDK output switch identically for reload and resource evaluation.</summary>
+    /// <param name="project">Label for redacted diagnostics.</param>
+    /// <param name="artifacts">True for --artifacts-path. Only --output and -o set the output marker.</param>
+    /// <param name="output">The caller's directory, including any trailing separator.</param>
+    /// <param name="invocationDirectory">SDK working directory. Defaults to the current directory.</param>
+    /// <returns>MSBuild arguments in SDK order, with quoting specific to the selected switch.</returns>
+    internal static string[] OutputProperties(string project, bool artifacts, string output, string? invocationDirectory)
     {
         // The SDK preserves a supplied trailing separator. Output can be absolute or outside the solution.
         if (output.Contains('"')) throw Invalid(project);
@@ -292,20 +298,17 @@ internal sealed class CoverageReloadArguments
         {
             throw Invalid(project);
         }
-        if (option == "--artifacts-path")
+        if (artifacts)
         {
             // Unlike OutputPath, this SDK property is unquoted. A delimiter would introduce
             // another MSBuild assignment outside the validated property options.
             if (output.IndexOfAny([';', ',']) >= 0) throw Invalid(project);
-            properties.Add("-property:ArtifactsPath=" + output);
+            return ["-property:ArtifactsPath=" + output];
         }
-        else
-        {
-            // As in the SDK, an odd run of trailing backslashes must not escape the closing quote.
-            if ((output.Length - output.TrimEnd('\\').Length) % 2 != 0) output += "\\";
-            properties.Add($"-property:OutputPath=\"{output}\"");
-            properties.Add("-property:_CommandLineDefinedOutputPath=true");
-        }
+
+        // As in the SDK, an odd run of trailing backslashes must not escape the closing quote.
+        if ((output.Length - output.TrimEnd('\\').Length) % 2 != 0) output += "\\";
+        return [$"-property:OutputPath=\"{output}\"", "-property:_CommandLineDefinedOutputPath=true"];
     }
 
     private static void AddRuntimeProperties(ImmutableArray<string>.Builder properties, string project,

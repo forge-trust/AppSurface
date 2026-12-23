@@ -996,6 +996,60 @@ public sealed class CoverageRunWatchdogTests
         Assert.Equal(1, error.WriteCount);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ProcessLease_ExitCallbackCanFinishDuringAttachOrCompletionProbe(int exitOnProbe)
+    {
+        using var process = new ExitSignalingProcess();
+        var probes = 0;
+        var killed = false;
+        var lease = new CoverageRunProcessLease(null, _ => killed = true, _ =>
+        {
+            if (++probes == exitOnProbe)
+            {
+                // A process thread may already own the process lock when HasExited is called.
+                var callback = new Thread(process.SignalExit) { IsBackground = true };
+                callback.Start();
+                Assert.True(callback.Join(SignalLimit), "The exit callback was blocked by the lease.");
+            }
+
+            // An earlier negative status read must never overwrite the callback's observation.
+            return false;
+        });
+
+        lease.Attach(process);
+        lease.Complete();
+
+        Assert.Equal(exitOnProbe, probes);
+        Assert.True(await lease.TerminateAsync().WaitAsync(SignalLimit));
+        Assert.False(killed);
+    }
+
+    private sealed class ExitSignalingProcess : Process
+    {
+        public void SignalExit() => OnExited();
+    }
+
+    [Fact]
+    public async Task ProcessLease_CompletionDuringAttachmentKeepsTheConfirmedExit()
+    {
+        using var process = new ExitSignalingProcess();
+        CoverageRunProcessLease? lease = null;
+        var killed = false;
+        lease = new CoverageRunProcessLease(null, _ => killed = true, _ =>
+        {
+            lease!.Complete(processExited: true);
+            return false;
+        });
+
+        lease.Attach(process);
+        process.SignalExit();
+
+        Assert.True(await lease.TerminateAsync().WaitAsync(SignalLimit));
+        Assert.False(killed);
+    }
+
     [Fact]
     public async Task ProcessLease_ShouldKillProcessAttachedAfterCompletion()
     {
