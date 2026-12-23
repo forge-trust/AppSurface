@@ -244,13 +244,12 @@ internal static partial class PathPolicyCompilation
     {
         var shared = new List<string>();
         var inventories = new List<ProjectInventory>(projectPaths.Count);
-        var directoryResponses = new Dictionary<string, bool>(PathComparer);
+        // The SDK can load a response file above the snapshot when invoked on a project directly.
+        var responses = new ResponseFileLookup();
         foreach (var project in projectPaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var directory = Path.GetDirectoryName(project)!;
-            if (HasDirectoryResponseFile(directory)
-                || File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile)))
+            if (responses.AppliesTo(project))
                 inventories.Add(await EvaluateResponseFileProjectAsync(workspace, project, cancellationToken).ConfigureAwait(false));
             else
                 shared.Add(project);
@@ -259,18 +258,31 @@ internal static partial class PathPolicyCompilation
         if (shared.Count > 0)
             inventories.AddRange(await EvaluateSharedProjectsAsync(workspace, shared, cancellationToken).ConfigureAwait(false));
         return new PathPolicyProjectGraph(inventories);
+    }
 
-        // The SDK searches beyond the snapshot. Probe each shared ancestor once per inventory.
-        bool HasDirectoryResponseFile(string? directory)
+    /// <summary>Finds automatic MSBuild response files, probing each shared ancestor once per pass.</summary>
+    /// <param name="root">Last directory to check, inclusive. Omit for SDK inventory. Solution capture checks only the snapshot.</param>
+    private sealed class ResponseFileLookup(string? root = null)
+    {
+        private readonly Dictionary<string, bool> _directoryResponses = new(PathComparer);
+
+        /// <summary>Checks the project's own MSBuild.rsp and the Directory.Build.rsp files in scope.</summary>
+        internal bool AppliesTo(string project)
         {
-            if (directory is null)
-                return false;
-            if (!directoryResponses.TryGetValue(directory, out var found))
-            {
-                found = File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile))
-                    || HasDirectoryResponseFile(Path.GetDirectoryName(directory));
-                directoryResponses.Add(directory, found);
-            }
+            var directory = Path.GetDirectoryName(project)!;
+            return File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile))
+                || HasDirectoryResponseFile(directory);
+        }
+
+        private bool HasDirectoryResponseFile(string directory)
+        {
+            if (_directoryResponses.TryGetValue(directory, out var found))
+                return found;
+
+            found = File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile))
+                || (!PathComparer.Equals(directory, root) && Path.GetDirectoryName(directory) is { } parent
+                    && HasDirectoryResponseFile(parent));
+            _directoryResponses.Add(directory, found);
             return found;
         }
     }

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Xml.Linq;
 using CliFx.Infrastructure;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -43,6 +44,9 @@ public sealed class SolutionCoverageReleaseBuildTests
 
         var collection = Assert.Single(commands, command => command.Arguments.Contains("--solution", StringComparer.Ordinal));
         Assert.Equal(installed ? fixture.Cli : fixture.Dotnet, collection.FileName);
+        string[] commonArgs = ["coverage", "run", "--solution", RepositorySolution.PathIn(fixture.Root),
+            "--output", TestPathUtils.PathUnder(settings.OutputDirectory, "coverage"), "--configuration", "Release", "--parallelism", "2"];
+        Assert.Equal(commonArgs, collection.Arguments.SkipWhile(argument => argument != "coverage").Take(commonArgs.Length));
         Assert.Equal(expectNoBuild, collection.Arguments.Contains("--no-build", StringComparer.Ordinal));
         Assert.True(File.Exists(TestPathUtils.PathUnder(settings.OutputDirectory, "coverage", "collection-receipt.json")));
         Assert.Equal(2, commands.Count(command => command.Arguments.Contains("status", StringComparer.Ordinal)));
@@ -177,6 +181,15 @@ public sealed class SolutionCoverageReleaseBuildTests
         Assert.Contains("--coverage-cli", console.ReadErrorString(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void FixtureRejectsUnknownGitQueries()
+    {
+        using var fixture = new Fixture();
+        var query = new EvidenceCommandRequest("git", ["rev-parse", "--verify", "HEAD^"], fixture.Root, TimeSpan.FromSeconds(1));
+        var error = Assert.Throws<Xunit.Sdk.XunitException>(() => fixture.Result(query));
+        Assert.Contains("git rev-parse --verify HEAD^", error.Message, StringComparison.Ordinal);
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly Dictionary<string, string?> _environment;
@@ -187,12 +200,7 @@ public sealed class SolutionCoverageReleaseBuildTests
 
         internal Fixture()
         {
-            var temp = Path.GetFullPath(Path.GetTempPath());
-            if (OperatingSystem.IsMacOS() && (temp.StartsWith("/var/", StringComparison.Ordinal)
-                || temp.StartsWith("/tmp/", StringComparison.Ordinal)))
-                temp = "/private" + temp;
-            Root = TestPathUtils.PathUnder(temp, "coverage-release-build-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(Root);
+            Root = PathUtils.ResolvePhysicalDirectory(Directory.CreateTempSubdirectory("coverage-release-build-"));
             Dotnet = TestPathUtils.PathUnder(Root, "dotnet");
             Cli = TestPathUtils.PathUnder(Root, "appsurface");
             File.WriteAllText(Dotnet, "fixture");
@@ -210,12 +218,20 @@ public sealed class SolutionCoverageReleaseBuildTests
             foreach (var (key, value) in run) Environment.SetEnvironmentVariable(key, value);
         }
 
+        /// <summary>Simulates only the checkout, SDK and collector commands exercised by the Release handoff.</summary>
         internal EvidenceCommandResult Result(EvidenceCommandRequest request)
         {
-            var value = request.Arguments.SequenceEqual(["--version"]) ? "10.0.100"
-                : request.Arguments.Contains("status", StringComparer.Ordinal) ? string.Empty
-                : request.Arguments.LastOrDefault() == "HEAD^{tree}" ? Tree
-                : request.Arguments.Contains("--solution", StringComparer.Ordinal) ? string.Empty : Commit;
+            var value = (request.FileName, request.Arguments) switch
+            {
+                ("git", ["rev-parse", "--verify", "HEAD^{commit}"]) => Commit,
+                ("git", ["rev-parse", "--verify", "HEAD^{tree}"]) => Tree,
+                ("git", ["status", "--porcelain=v1", "--untracked-files=all"]) => string.Empty,
+                (var file, ["--version"]) when file == Dotnet => "10.0.100",
+                (var file, ["coverage", "run", "--solution", ..]) when file == Cli => string.Empty,
+                (var file, ["run", "--project", _, "--configuration", "Release", "--", "coverage", "run", "--solution", ..])
+                    when file == Dotnet => string.Empty,
+                _ => throw new Xunit.Sdk.XunitException($"Unexpected command: {request.FileName} {string.Join(' ', request.Arguments)}"),
+            };
             return new EvidenceCommandResult(0, value, string.Empty, 1);
         }
 

@@ -9,7 +9,9 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Converts completed SDK captures into Roslyn models for one isolated snapshot.</summary>
 /// <param name="snapshotRoot">Absolute root containing the checked-out compiler inputs.</param>
 /// <param name="scratchRoot">Absolute root for this configuration's SDK outputs.</param>
-internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratchRoot)
+/// <param name="committedSources">For a shared head build only, maps every tracked checkout source to its committed copy.</param>
+internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratchRoot,
+    IReadOnlyDictionary<string, string>? committedSources = null)
 {
     /// <summary>Reconstructs one compilation after the SDK has finished writing its inputs.</summary>
     /// <param name="owner">Compiler entry point, framework and configuration for diagnostics and binding.</param>
@@ -52,6 +54,9 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
             .OrderBy(path => path, PathComparer);
         var sourcePaths = compilerSourcePaths.Concat(generatedSources).Distinct(PathComparer).ToArray();
         var compilerInputs = compilerSourcePaths.ToHashSet(PathComparer);
+        if (!MatchesCommittedInputs(output, compilerSourcePaths, cancellationToken))
+            analysis = null;
+
         PathPolicyAnalyzerReport? accepted = null;
         if (analysis is { } hosted && hosted.Report.IsTest == output.IsTest && hosted.Report.Request.Owner == owner
             && compilerSourcePaths.Where(hosted.Candidates.Contains).All(path =>
@@ -73,6 +78,35 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
         var sourceTreeMap = trees.ToDictionary(tree => Path.GetFullPath(tree.FilePath), tree => tree, PathComparer);
         var model = new LoadedProjectContext(owner, output.IsTest, compilation, sourceTreeMap, compilerInputs, parsedArguments);
         return accepted is null ? model : new AnalyzedProject(accepted, compilerInputs, model);
+    }
+
+    /// <summary>Rejects undeclared inputs and requests reconstruction when Git converted line endings.</summary>
+    /// <remarks>Check every compiler argument, including sources omitted from the analyzer request.
+    /// An ignored type can change symbol binding in a tracked file even if it has no path calls itself.</remarks>
+    private bool MatchesCommittedInputs(CompilerCapture output, IEnumerable<string> paths, CancellationToken cancellationToken)
+    {
+        if (committedSources is null)
+            return true;
+
+        var identical = true;
+        foreach (var path in paths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (committedSources.TryGetValue(path, out var committed))
+            {
+                var actual = File.ReadAllText(path);
+                var expected = File.ReadAllText(committed);
+                if (actual == expected)
+                    continue;
+                if (actual.Replace("\r\n", "\n", StringComparison.Ordinal) != expected.Replace("\r\n", "\n", StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Compiler source differs from committed text: '{RelativePath(snapshotRoot, path)}'.");
+                identical = false;
+            }
+            else if (IsContainedBy(snapshotRoot, path) && !output.GeneratedInputs.Contains(path, PathComparer)
+                && !(Path.IsPathFullyQualified(output.NuGetPackageRoot) && IsContainedBy(output.NuGetPackageRoot, path)))
+                throw new InvalidOperationException($"Compiler source is absent from the committed inventory and declared build outputs: '{RelativePath(snapshotRoot, path)}'.");
+        }
+        return identical;
     }
 
     private static IReadOnlyList<MetadataReference> ResolveMetadataReferences(
@@ -146,7 +180,10 @@ internal sealed class PathPolicyModelBuilder(string snapshotRoot, string scratch
         foreach (var path in compilePaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var source = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+            // Preserve the compiler path for owner lookup, but take spans and token text from the same
+            // Git blob as supplemental owners, including both ends of a source-to-sink finding.
+            var input = committedSources?.GetValueOrDefault(path) ?? path;
+            var source = await File.ReadAllTextAsync(input, cancellationToken).ConfigureAwait(false);
             var sourceText = SourceText.From(source, arguments.Encoding, arguments.ChecksumAlgorithm);
             trees.Add(CSharpSyntaxTree.ParseText(sourceText, arguments.ParseOptions, path));
         }
@@ -201,6 +238,9 @@ internal sealed record CompilerCapture(string TargetFramework, bool IsTest,
     IReadOnlyList<string> CompilerArguments,
     string CompilerGeneratedFilesOutputPath, string NuGetPackageRoot)
 {
+    /// <summary>Absolute C# outputs declared by MSBuild for validating shared checkout inputs.</summary>
+    public string[] GeneratedInputs { get; init; } = [];
+
     /// <summary>Only an explicit true SDK marker makes the owner a test project in either capture mode.</summary>
     internal static bool ParseTestFlag(string value) => bool.TryParse(value, out var test) && test;
 }

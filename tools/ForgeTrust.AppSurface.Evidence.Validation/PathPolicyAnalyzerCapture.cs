@@ -17,8 +17,13 @@ internal static partial class PathPolicyCompilation
     private sealed class SolutionCapture(CompilerWorkspace workspace, string root, IReadOnlyDictionary<string, string> requested)
     {
         private readonly string _directory = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N"));
+        private readonly ResponseFileLookup _responses = new(workspace.SnapshotRoot);
         private bool Shared => !PathComparer.Equals(root, workspace.SnapshotRoot);
         private string Import => PathPolicyBatchRequest.CaptureTargets(_directory);
+
+        // CoreCompile creates the directory but leaves any earlier generator outputs in place.
+        private string GeneratorOutput(ProjectCaptureKey key) =>
+            PathUtils.PathUnder(_directory, key.ArtifactStem);
 
         /// <summary>Captures selected owners, leaving missing responses for supplemental builds.</summary>
         /// <remarks>Fixture owners also need the original compilation to bind their separately staged sources.</remarks>
@@ -43,7 +48,7 @@ internal static partial class PathPolicyCompilation
         /// <summary>Leaves projects that need a private package feed or an entry response file to supplemental capture.</summary>
         private bool CanUseSolutionBuild(ProjectInventory project) =>
             PathPolicyFixtureFeed.GetPackageFamily(RelativePath(workspace.SnapshotRoot, project.ProjectPath)) is null
-            && !HasResponseFile(project.ProjectPath, workspace.SnapshotRoot);
+            && !_responses.AppliesTo(project.ProjectPath);
 
         /// <summary>Writes analyzer requests and returns the mapping from build keys to snapshot keys.</summary>
         private async Task<Dictionary<ProjectCaptureKey, ProjectCaptureKey>> WriteTargetsAsync(
@@ -62,14 +67,18 @@ internal static partial class PathPolicyCompilation
                     var buildKey = new ProjectCaptureKey(PathUtils.PathUnder(root, owner.EntryPath.Split('/')), key.TargetFramework);
                     // Keep owners with only target-added inputs eligible for reconstruction.
                     owners.Add(buildKey, key);
+                    var match = $"'$(MSBuildProjectFullPath)' == '{PathPolicyMsBuild.EscapePath(buildKey.ProjectPath)}' " +
+                        $"and '$(TargetFramework)' == '{PathPolicyMsBuild.EscapePath(key.TargetFramework)}'";
+                    if (Shared)
+                        targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match),
+                            new XElement(CaptureFields.Generated, PathPolicyMsBuild.EscapePath(GeneratorOutput(buildKey)))));
+
                     var paths = context.CompilePaths.Where(requested.ContainsKey).Select(path => requested[path]).ToArray();
                     if (paths.Length == 0)
                         continue;
                     var inputs = new PathPolicyAnalyzerInputs(new(root, owner, _directory), paths);
                     var encoded = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs, PathPolicyVerifier.ReportOptions));
-                    var match = $"'$(MSBuildProjectFullPath)' == '{PathPolicyMsBuild.EscapePath(buildKey.ProjectPath)}' " +
-                        $"and '$(TargetFramework)' == '{PathPolicyMsBuild.EscapePath(key.TargetFramework)}' and '$(ErrorLog)' == ''";
-                    targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match),
+                    targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match + " and '$(ErrorLog)' == ''"),
                         new XElement(PathPolicyAnalyzer.RequestProperty, encoded),
                         new XElement("ErrorLog", PathPolicyMsBuild.EscapePath(AnalysisLog(_directory, buildKey)) + ",version=2.1")));
                 }
@@ -132,14 +141,16 @@ internal static partial class PathPolicyCompilation
         private async Task RecordCapturesAsync(IReadOnlyDictionary<ProjectCaptureKey, ProjectCaptureKey> owners,
             IReadOnlySet<string> fixtureOwners, CancellationToken cancellationToken)
         {
-            var builder = new PathPolicyModelBuilder(root, workspace.ScratchRoot);
-            var candidates = requested.Values.Select(path => PathUtils.PathUnder(root, path.Split('/'))).ToHashSet(PathComparer);
+            var committed = requested.ToDictionary(pair => PathUtils.PathUnder(root, pair.Value.Split('/')), pair => pair.Key, PathComparer);
+            // Only the live head has a complete inventory. A filtered baseline already builds from committed files.
+            var builder = new PathPolicyModelBuilder(root, workspace.ScratchRoot, Shared ? committed : null);
+            var candidates = committed.Keys.ToHashSet(PathComparer);
             var references = new Dictionary<(string, MetadataReferenceProperties), MetadataReference>();
             var solutionSources = new HashSet<string>(PathComparer);
             var accepted = 0;
             foreach (var (buildKey, key) in owners)
             {
-                var file = CaptureFile(_directory, buildKey.ProjectPath, key.TargetFramework);
+                var file = buildKey.CaptureFile(_directory);
                 if (!File.Exists(file))
                     continue; // Not built by the solution. The normal per-owner route remains mandatory.
                 var capture = JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file, cancellationToken))!;
@@ -147,6 +158,8 @@ internal static partial class PathPolicyCompilation
                     continue;
 
                 var owner = workspace.OwnerFor(key);
+                if (Shared && !PathComparer.Equals(capture.CompilerGeneratedFilesOutputPath, GeneratorOutput(buildKey)))
+                    throw new InvalidOperationException($"Compiler generator output for '{owner}' must use its isolated capture directory.");
                 var analysis = await ReadAnalysisAsync(new(root, owner, _directory), buildKey, cancellationToken);
                 var result = await builder.BuildAsync(owner, capture, buildKey.ProjectPath, cancellationToken, references,
                     analysis is null ? null : (analysis, candidates, fixtureOwners.Contains(key.ProjectPath)));
@@ -156,29 +169,13 @@ internal static partial class PathPolicyCompilation
                     workspace.ReportProgress?.Invoke($"compiler-hosted analyzer accepted {hosted.Report.Sources.Count} sources for {owner}");
                 }
 
-                var sources = result.CompilerSourcePaths.Where(candidates.Contains)
-                    .Select(path => PathUtils.PathUnder(workspace.SnapshotRoot, RelativePath(root, path).Split('/'))).ToHashSet(PathComparer);
+                var sources = result.CompilerSourcePaths.Where(candidates.Contains).Select(path => committed[path]).ToHashSet(PathComparer);
                 workspace.RecordCapture(key, new SolutionProject(result, root, sources));
                 solutionSources.UnionWith(sources);
             }
             workspace.ReportProgress?.Invoke($"accepted {accepted} compiler-hosted analyzer reports");
             workspace.ReportProgress?.Invoke($"solution supplied {solutionSources.Count} distinct requested files; " +
                 $"{requested.Count - solutionSources.Count} remaining for supplemental analysis");
-        }
-    }
-
-    private static bool HasResponseFile(string project, string root)
-    {
-        var directory = Path.GetDirectoryName(project)!;
-        if (File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile)))
-            return true;
-        while (true)
-        {
-            if (File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile)))
-                return true;
-            if (PathComparer.Equals(directory, root))
-                return false;
-            directory = Path.GetDirectoryName(directory)!;
         }
     }
 
@@ -198,7 +195,7 @@ internal static partial class PathPolicyCompilation
     }
 
     private static string AnalysisLog(string directory, ProjectCaptureKey key) =>
-        PathUtils.PathUnder(directory, Hash(key.ProjectPath + "|" + key.TargetFramework) + ".sarif");
+        PathUtils.PathUnder(directory, key.ArtifactStem + ".sarif");
 
     private static async Task<PathPolicyAnalyzerReport?> ReadAnalysisAsync(PathPolicyAnalyzerRequest request,
         ProjectCaptureKey key, CancellationToken cancellationToken)

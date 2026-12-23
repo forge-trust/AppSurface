@@ -675,10 +675,11 @@ public sealed class RepositoryEvidenceWorkflowContractTests
     {
         var buildJobs = _buildWorkflow["jobs"].AsMapping();
         var coverageCollectionSteps = buildJobs["coverage-collection"].AsMapping()["steps"].AsSequence();
+        var collectionValidator = FindStep(coverageCollectionSteps, "Build validation tool");
         var buildSites = new[]
         {
             FindStep(buildJobs["coverage-evidence-plan"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
-            FindStep(coverageCollectionSteps, "Build validation tool"),
+            collectionValidator,
             FindStep(buildJobs["build"].AsMapping()["steps"].AsSequence(), "Build validation tool"),
             FindStep(NativeJob["steps"].AsSequence(), "Restore and build native validation"),
             FindStep(_packageWorkflow["jobs"].AsMapping()["package-gate"].AsMapping()["steps"].AsSequence(), "Build repository validation tool"),
@@ -691,7 +692,7 @@ public sealed class RepositoryEvidenceWorkflowContractTests
         });
         Assert.Equal(
             "${{ github.event_name == 'pull_request' || needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}",
-            buildSites[1]["if"].AsScalar());
+            collectionValidator["if"].AsScalar());
 
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         var script = File.ReadAllText(TestPathUtils.PathUnder(repository, ".github", "scripts", "build-locked-validator.ps1"));

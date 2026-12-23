@@ -285,7 +285,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         }
         Directory.CreateDirectory(coverage);
         var collectedOutputs = await CollectCoverageAsync(root, coverage, identity.Commit, expected, proof,
-            CollectionCommandTimeout, cancellationToken, replay, skipBuild: _settings.BuiltReleaseCommit is not null).ConfigureAwait(false);
+            CollectionCommandTimeout, cancellationToken, replay).ConfigureAwait(false);
         await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
         await SolutionCoverageHandoff.WriteAsync(coverage, identity, workflow.CollectionRun, cancellationToken,
             collectedOutputs.CompilerSymbols).ConfigureAwait(false);
@@ -305,10 +305,10 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// <remarks>Checks the source before staging symbols. Callers recheck the source before publishing a receipt or running gates.</remarks>
     private async Task<CollectedCoverage> CollectCoverageAsync(string root, string coverage, string commit,
         IReadOnlyList<string> expected, List<CommandProof> proof, TimeSpan commandTimeout, CancellationToken cancellationToken,
-        ObservationReplayRequest? replay = null, bool skipBuild = false)
+        ObservationReplayRequest? replay = null)
     {
         var collectionStart = Stopwatch.GetTimestamp();
-        await RunCoverageCollectorAsync(root, coverage, proof, expected, commandTimeout, cancellationToken, skipBuild).ConfigureAwait(false);
+        await RunCoverageCollectorAsync(root, coverage, proof, expected, commandTimeout, cancellationToken).ConfigureAwait(false);
         var collectedOutputs = ValidateCollectedOutputs(coverage, expected, cancellationToken, resolveCanonicalReports: replay is not null);
         if (_settings.IncludeKeycloakNativeCoverage)
         {
@@ -327,18 +327,18 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     }
 
     private async Task RunCoverageCollectorAsync(string root, string coverage, List<CommandProof> proof,
-        IReadOnlyList<string> expectedProjects, TimeSpan commandTimeout, CancellationToken cancellationToken, bool skipBuild)
+        IReadOnlyList<string> expectedProjects, TimeSpan commandTimeout, CancellationToken cancellationToken)
     {
         var installedCli = _settings.CoverageCliPath;
-        List<string> runArgs = installedCli is null
-            ? [
+        var runArgs = new List<string>();
+        if (installedCli is null)
+            runArgs.AddRange([
                 "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                "--configuration", "Release", "--", "coverage", "run", "--solution", RepositorySolution.PathIn(root),
-                "--output", coverage, "--configuration", "Release", "--parallelism", "2",
-            ]
-            : ["coverage", "run", "--solution", RepositorySolution.PathIn(root),
-                "--output", coverage, "--configuration", "Release", "--parallelism", "2"];
-        if (skipBuild)
+                "--configuration", "Release", "--",
+            ]);
+        runArgs.AddRange(["coverage", "run", "--solution", RepositorySolution.PathIn(root),
+            "--output", coverage, "--configuration", "Release", "--parallelism", "2"]);
+        if (_settings.BuiltReleaseCommit is not null)
         {
             if (installedCli is null)
                 throw new InvalidOperationException("A verified Release build requires the installed coverage CLI.");

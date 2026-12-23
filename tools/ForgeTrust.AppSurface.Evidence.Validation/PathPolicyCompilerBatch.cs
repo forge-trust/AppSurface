@@ -181,6 +181,9 @@ internal static partial class PathPolicyCompilation
                 new XElement(nameof(PathPolicyCaptureTask),
                     new XAttribute(nameof(PathPolicyCaptureTask.ProjectPath), "$(MSBuildProjectFullPath)"),
                     new XAttribute(nameof(PathPolicyCaptureTask.Directory), PathPolicyMsBuild.EscapePath(directory)),
+                    // The SDK deliberately omits global usings and framework attributes from FileWrites.
+                    new XAttribute(nameof(PathPolicyCaptureTask.BuildOutputs),
+                        "@(FileWrites);$(GeneratedGlobalUsingsFile);$(TargetFrameworkMonikerAssemblyAttributesPath)"),
                     CaptureFields.TaskBindings())));
 
     /// <summary>Loads responses for owners that remained compatible after restore. Empty arguments request individual recapture.</summary>
@@ -193,7 +196,7 @@ internal static partial class PathPolicyCompilation
         foreach (var key in group)
         {
             var owner = workspace.OwnerFor(key);
-            var file = CaptureFile(directory, key.ProjectPath, key.TargetFramework);
+            var file = key.CaptureFile(directory);
             if (!File.Exists(file))
                 throw new InvalidOperationException($"SDK returned no compiler response for '{owner}'.");
             var capture = JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file, cancellationToken))!;
@@ -204,10 +207,6 @@ internal static partial class PathPolicyCompilation
                     await workspace.Models.BuildAsync(owner, capture, key.ProjectPath, cancellationToken, references));
         }
     }
-
-    /// <summary>Names a compiler response by absolute project and framework within a configuration's batch.</summary>
-    internal static string CaptureFile(string directory, string project, string framework) =>
-        PathUtils.PathUnder(directory, Hash(project + "|" + framework) + ".json");
 }
 
 /// <summary>Records the completed SDK build's compiler command line for one selected project.</summary>
@@ -244,13 +243,20 @@ public sealed class PathPolicyCaptureTask : ITask
     /// <summary>Gets or sets the restored package root, when provided by the SDK.</summary>
     public string Packages { get; set; } = "";
 
+    /// <summary>Gets or sets outputs declared by this build. Only these generated inputs may supplement tracked checkout sources.</summary>
+    public ITaskItem[] BuildOutputs { get; set; } = [];
+
     /// <summary>Writes a single compiler response to the batch directory.</summary>
     /// <returns>True after the response has been written. Write errors fail the build.</returns>
     public bool Execute()
     {
-        var file = PathPolicyCompilation.CaptureFile(Directory, ProjectPath, Framework);
+        var file = new ProjectCaptureKey(ProjectPath, Framework).CaptureFile(Directory);
         var capture = new CompilerCapture(Framework, CompilerCapture.ParseTestFlag(IsTest),
-            Arguments.Select(item => item.ItemSpec).ToArray(), Generated, Packages);
+            Arguments.Select(item => item.ItemSpec).ToArray(), Generated, Packages)
+        {
+            GeneratedInputs = BuildOutputs.Where(item => item.ItemSpec.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                .Select(item => item.GetMetadata("FullPath")).ToArray(),
+        };
         File.WriteAllText(file, JsonSerializer.Serialize(capture));
         return true;
     }

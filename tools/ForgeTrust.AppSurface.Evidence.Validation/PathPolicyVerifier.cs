@@ -383,6 +383,7 @@ internal static partial class PathPolicyVerifier
     private static async Task VerifyCheckoutAsync(string repository, string head, CancellationToken cancellationToken)
     {
         await VerifyHeadAsync(repository, head, cancellationToken);
+        await RepositoryGitChanges.VerifyIndexFlagsAsync(repository, cancellationToken);
         var status = await RepositoryGitChanges.ReadIdentityAsync(repository, cancellationToken,
             "--no-replace-objects", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--untracked-files=all");
         if (status.Length != 0)

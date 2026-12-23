@@ -37,6 +37,16 @@ internal sealed class RepositoryGitChanges
     private static readonly TimeSpan GitShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
+    /// <summary>Rejects index flags that can hide tracked edits from Git while a build reads the working tree.</summary>
+    /// <param name="root">The checkout used by the build or local evidence collector.</param>
+    /// <param name="ct">Cancels the index query.</param>
+    internal static async Task VerifyIndexFlagsAsync(string root, CancellationToken ct)
+    {
+        var indexEntries = ParseFields(await GitBytes(root, ct, "ls-files", "-v", "-z"));
+        if (indexEntries.Any(entry => entry.Length > 0 && (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')))
+            throw new InvalidOperationException("Local evidence cannot bind tracked source with assume-unchanged or skip-worktree flags. Clear those flags explicitly before collecting evidence.");
+    }
+
     /// <summary>
     /// Binds committed, staged, unstaged and nonignored untracked changes to a local source digest.
     /// Git observes executable bits on Unix and uses its configured file-mode behavior on Windows.
@@ -45,10 +55,7 @@ internal sealed class RepositoryGitChanges
     {
         ValidationInputs.Revision(baseRevision, "--base");
         var root = Path.GetFullPath(repository);
-        // These flags can make diff/status omit tracked bytes that a local build still reads.
-        var indexEntries = ParseFields(await GitBytes(root, ct, "ls-files", "-v", "-z"));
-        if (indexEntries.Any(entry => entry.Length > 0 && (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')))
-            throw new InvalidOperationException("Local evidence cannot bind tracked source with assume-unchanged or skip-worktree flags. Clear those flags explicitly before collecting evidence.");
+        await VerifyIndexFlagsAsync(root, ct);
         var head = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
         var baseSha = await ResolveCommitAsync(root, baseRevision, ct);
         var merge = await GitText(root, ct, "merge-base", baseSha, head);

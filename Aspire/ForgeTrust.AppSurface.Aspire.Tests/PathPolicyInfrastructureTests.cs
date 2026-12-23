@@ -53,6 +53,37 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task SharedModelAdmitsDeclaredOutputsAndPackageInputsButRejectsChangedSourceText()
+    {
+        var checkout = Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "checkout")).FullName;
+        var generated = Directory.CreateDirectory(TestPathUtils.PathUnder(checkout, "generated")).FullName;
+        var packages = Directory.CreateDirectory(TestPathUtils.PathUnder(checkout, "packages")).FullName;
+        var source = TestPathUtils.PathUnder(checkout, "Source.cs");
+        var committed = TestPathUtils.PathUnder(_root, "committed.cs");
+        var package = TestPathUtils.PathUnder(packages, "Package.cs");
+        var output = TestPathUtils.PathUnder(checkout, "FromTarget.cs");
+        await File.WriteAllTextAsync(source, "class Source {}");
+        await File.WriteAllTextAsync(committed, "class Source {}");
+        await File.WriteAllTextAsync(package, "class Package {}");
+        await File.WriteAllTextAsync(output, "class FromTarget {}");
+        var models = new PathPolicyModelBuilder(checkout, _root, new Dictionary<string, string> { [source] = committed });
+        var capture = new CompilerCapture("net10.0", false, ["-target:library", source, package, output], generated, packages)
+        {
+            GeneratedInputs = [output],
+        };
+        var owner = new PathPolicyOwner("Owner.csproj", "net10.0", "Release");
+        var project = TestPathUtils.PathUnder(checkout, owner.EntryPath);
+
+        var model = await models.BuildAsync(owner, capture, project, CancellationToken.None);
+        Assert.Equal(3, model.CompilerSourcePaths.Count);
+
+        await File.WriteAllTextAsync(source, "class Other {}");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            models.BuildAsync(owner, capture, project, CancellationToken.None));
+        Assert.Contains("differs from committed text", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task StagedConfigWithoutDomainPreservesTheOwnerAndRejectsAnUncapturedSource()
     {
         var directory = TestPathUtils.PathUnder(_root, "tests", "config-package-consumer");
