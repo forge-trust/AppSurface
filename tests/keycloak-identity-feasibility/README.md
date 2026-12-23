@@ -4,6 +4,8 @@ The separate [PostgreSQL composition experiment](mixed-resource/README.md) runs 
 
 The [#888 evidence summary](../../docs/plans/issue-888-keycloak-identity-readiness.md#feasibility-results) records the qualified profile, historical results, and retained concerns. These standalone fixture sources support local verification of a candidate package pair. Run the full repository gate separately.
 
+Use the [combined acceptance checklist and clean NuGet consumer](package-consumer/README.md) to distinguish local rehearsals, exact-candidate replay and checks of the authorized release. The extraction steps below use a checkout-built bootstrap and cannot establish independent NuGet consumption.
+
 The measured setup used macOS ARM64, Linux ARM64 Docker, .NET SDK 10.0.402, Aspire 13.6.5, pinned Keycloak 26.7.2, and Playwright Chromium headless shell 1254. To prepare a new offline replay from this checkout, use host SDK 10.0.405 as pinned in [global.json](../../global.json) and keep the other inputs unchanged. The shared host fixture pin for the Keycloak release is in [replay_environment.py](replay_environment.py). The worker image pin remains in the [AppHost fixture](normal-supervised-apphost/Program.cs). The runner derives its tagged and digest-only forms from that shared pin and passes the tagged reference only for the tunnel theme.
 
 1. Pack the Keycloak and Aspire Keycloak projects at the exact candidate source commit and record the archive hashes. Build the [AppHost bootstrap project](acceptance-apphost/AcceptanceAppHost.csproj) in Release to produce the base Aspire host dependencies. Restore the OIDC project needed for the prepared fixtures.
@@ -25,7 +27,15 @@ The driver always sends a boolean `HoldForManagedReadback` in the AppHost fixtur
 
 Before releasing the worker pause in acceptance cases, the driver checks the loaded assembly paths, requires nonempty `workerReferences` and `pureReferences` lists, and rejects any reference name containing `Aspire.Hosting`.
 
-The Skoolit Google case requires all five managed endpoint overrides to be absent in the first observation before releasing the worker pause. The before-and-after comparison uses presence flags for those fields.
+### Built-in Google broker readback
+
+The #888 and [#1008](https://github.com/forge-trust/AppSurface/issues/1008) owner decision permits two issuer representations for the built-in `providerId=google` only. Stock Keycloak can supply its own issuer when a broker is created without an override. See the [26.7.2 provider factory](https://github.com/keycloak/keycloak/blob/26.7.2/services/src/main/java/org/keycloak/social/google/GoogleIdentityProviderFactory.java#L48-L51) and [26.8.2 configuration check](https://github.com/keycloak/keycloak/blob/26.8.2/services/src/main/java/org/keycloak/social/google/GoogleIdentityProviderConfig.java#L73-L76). This decision concerns broker configuration readback only. It leaves application issuer, token and external authentication checks unchanged.
+
+The [independent observer](managed-seed-readback.py) records `config.googleIssuerState` as `omitted` for a missing field, `canonical` for the exact string `https://accounts.google.com`, and `invalid` otherwise. It never records the raw issuer. Explicit null, non-strings, blank values, whitespace, casing changes, bare hosts, lookalikes and trailing slashes fail.
+
+The broker configuration must omit `authorizationUrl`, `tokenUrl`, `userInfoUrl` and `logoutUrl`. Any present key, including one with a JSON null value, sets its `managedEndpointOverridesSet` flag to true. Both replay pauses require all four flags to be present and false.
+
+Copy the [driver](run-normal-supervised.py) and observer together. In `skoolit-google` and all four `--post-seed` cases, both pauses require complete evidence. The receipt records the phase and issuer category. Missing or invalid evidence blocks release. Even a change between the two allowed categories counts as seed drift. The `drift-broker` control permits only the planned enabled-to-disabled transition and keeps web blocked. Old five-flag observations cannot establish this contract. Rerun the [combined checklist](package-consumer/README.md#combined-scenario-awaiting-handoffs) on the matched candidate. A masked secret or a redirect cannot establish human Google acceptance.
 
 The normal replay driver writes the public `Fixture` and `Scenario` fields in `input.json`. The AppHost resolves `sample`, `neutral`, or `skoolit` through the shared fixture profile table. It uses `Scenario` to select the requested action and exits with code 64 before recovery or graph construction if it differs from the launch argument. Rebuild the normal AppHost payload with the current driver. The `--fixture-credentials-stdin` argument makes older AppHost builds reject the new invocation before starting workloads.
 
