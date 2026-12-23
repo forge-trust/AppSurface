@@ -39,11 +39,11 @@ An `EvidencePolicy` resolves into an immutable `EvidencePlan`. A run records dec
 
 ### Named profile plans in contract 1.2
 
-`EvidencePlan.RequestedProfileId` is an init-only nullable property. It records the exact, case-sensitive profile ID supplied to `EvidencePlanner.ResolveProfile(EvidencePolicy, string)`. Named plans and their manifests use contract version `1.2`. Path-selected plans continue to use the existing `1.0` or `1.1` version rules, unless the policy selects a [test group](#test-groups-in-contract-12).
+`EvidencePlan.RequestedProfileId` is an init-only nullable property. It records the exact, case-sensitive profile ID supplied to `EvidencePlanner.ResolveProfile(EvidencePolicy, string)`. Named plans and their manifests use contract version `1.2`. Path-selected plans continue to use the existing `1.0` or `1.1` version rules, unless the policy selects a [test group](#test-groups-in-contract-12) or declares [scoped project isolation](#scoped-project-isolation).
 
 The plan records the request. The manifest refers to it through `PlanDigest`. Named plans have empty `ChangedPaths` and `MatchedRuleIds`, `DiffDigest` equal to the canonical SHA-256 of the empty JSON path list, and no `PatchSha256` property. The reader and manifest APIs require the policy ID and selected profile to match the recorded policy snapshot. The [planner](../ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection) validates the complete policy during selection and replay.
 
-The 1.2 schema keeps `CoverageExecution.TestResults` within its known string enum and `CooperativeChildLifetime` true-only for every producer kind. It applies the `Parallelism` range and retention enum only when `Kind` matches the built-in `coverage` dispatch case-insensitively. Artifact-result SHA-256 values allow either hexadecimal case, while plan, manifest, and reuse-binding digests remain lowercase. The requested profile ID is case-sensitive and must contain a non-whitespace character under .NET's whitespace rules. JSON Schema counts Unicode code points for `maxLength`, so the planner remains authoritative for its 128 UTF-16 code-unit limit.
+The 1.2 schema keeps `CoverageExecution.TestResults` within its known string enum and `CooperativeChildLifetime` true-only for every producer kind. It applies the scalar `Parallelism` range and retention enum only when `Kind` matches the built-in `coverage` dispatch case-insensitively. Structured `Parallelism` requires the exact scoped kind `coverage` and `CoverageScope`. Artifact-result SHA-256 values allow either hexadecimal case, while plan, manifest, and reuse-binding digests remain lowercase. The requested profile ID is case-sensitive and must contain a non-whitespace character under .NET's whitespace rules. JSON Schema counts Unicode code points for `maxLength`, so the planner remains authoritative for its 128 UTF-16 code-unit limit.
 
 The positional `EvidencePlan` constructor and deconstruction shape stay intact. The new init-only member is absent from legacy plans, so existing `1.0` and `1.1` canonical bytes remain unchanged. A 1.2 manifest inherits the 1.1 completion, artifact, resource, and reuse rules. Upgrade every reader, verifier, and prepared host before enabling a 1.2 writer. A reader limited to 1.0/1.1 cannot consume a named 1.2 bundle.
 
@@ -53,12 +53,12 @@ The positional `EvidencePlan` constructor and deconstruction shape stay intact. 
 
 So a 1.2 plan is one of two things, and the reader rejects anything else:
 
-| Plan | `RequestedProfileId` | Changed paths | Policy selects a group |
+| Plan | `RequestedProfileId` | Changed paths | Policy selects a group or declares [scoped project isolation](#scoped-project-isolation) |
 | --- | --- | --- | --- |
 | Named | required | none | optional |
 | Changed-path | absent | at least one | required |
 
-A plan that selects a group and is labelled `1.0` or `1.1` is rejected too. The 1.2 schema expresses the first two columns with `if`, `then` and `else` on `RequestedProfileId`; that a changed-path 1.2 plan selects a group is a runtime check.
+A plan that uses either feature and is labelled `1.0` or `1.1` is rejected too. The 1.2 schema uses `if`, `then` and `else` on `RequestedProfileId`. The reader checks for the required policy feature on changed-path plans.
 
 **Why a group is written inside `Filter`.** In canonical JSON a filter entry is `"Filter": "<expression>"` and a group entry is `"Filter": { "Group": "<id>" }`. Readers ignore unknown properties, so a new `Group` property beside `Path` would be dropped by an older reader, which would then run every test in the project and record that as the declared selection. An object where a string is expected fails to load instead. An entry without a group keeps its existing canonical bytes. The object is strict: exactly one property, `Group`, with a string value.
 
@@ -183,7 +183,7 @@ A producer of kind `coverage` may declare an optional `coverageScope` block inst
 | `EvidenceCoverageScope.TolerancePercent` | decimal, `0.5` | 0 to 100. |
 | `EvidenceScopedCoverageContract` | constants | The assertion id, the receipt slot name, `relativeRoot` (`coverage-scope`), file name and media type, the limits above, and `GetMinimumReceiptBytes(scope)`: 8192 bytes, plus 50 times (six bytes per character of a 512-character path plus 64), plus each project at 64 bytes and six per character, plus each source at 128 bytes and six per character of its pattern and assembly. |
 
-The [planner](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverage-diagnostics) enforces every constraint with `ASEVD150` through `ASEVD161`.
+The [planner](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverage-diagnostics) enforces the scope with `ASEVD150` through `ASEVD161` and explicit isolation with `ASEVD168`.
 
 **Why a separate block.** The repository-wide `coverageGate` keeps its overall thresholds required, so a policy cannot weaken the full gate by accident. A scoped claim has no overall thresholds because its block has no field for them, and it closes a different assertion id.
 
@@ -191,8 +191,23 @@ The [planner](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverag
 
 **Pitfalls.**
 
-- The compatibility boundary is execution, not planning. A reader that predates `coverageScope` drops the block while deserializing, plans the producer as an ordinary coverage producer with no gate, and then reports it `Invalid` at execution because it has no `coverageGate`. It never produces a passing claim, but it does not reject the policy up front. Upgrade every CLI that runs or verifies evidence before adding the block to a shared policy.
+- With integer parallelism, a reader that predates `coverageScope` drops the block while deserializing. It plans an ordinary coverage producer with no gate and reports `Invalid` at execution because `coverageGate` is missing. Upgrade every CLI that runs or verifies evidence before adding the block to a shared policy.
 - A scoped pass says nothing about overall coverage. Keep a repository-wide coverage producer on an unconditional route.
+
+### Scoped project isolation
+
+`EvidenceCoverageExecutionOptions.Parallelism` remains an integer budget of 1 to 32 ordinary test processes, defaulting to 1. For a scoped producer, use the init-only `IReadOnlyList<string>? ExclusiveTestProjects` to run specific projects alone. The default `null` keeps the existing integer wire format, canonical bytes and version rules.
+
+```csharp
+var execution = new EvidenceCoverageExecutionOptions(Parallelism: 2)
+{
+    ExclusiveTestProjects = ["tests/Database.Tests/Database.Tests.csproj"],
+};
+```
+
+Each of the 1 to 32 paths must be copied exactly from `CoverageScope.Projects`. Duplicates ignoring case are invalid. Omit the selection when there are no matches. The [planner](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverage-diagnostics) snapshots the list. Changing the subset or its order changes both digests. Execution follows scope order within each group.
+
+Canonical JSON puts `Limit` and `ExclusiveTestProjects` **inside** `CoverageExecution.Parallelism`. The dedicated converter rejects a sibling list and unknown members inside the object. A reader expecting an integer fails before launching tests. A sibling could be silently ignored by older readers. A structured parallelism object in the policy snapshot or resolved profile requires a 1.2 plan and manifest, including in an unselected profile. See [policy examples and upgrade order](../ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects).
 
 ## Pitfalls
 
@@ -203,7 +218,7 @@ The [planner](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverag
 
 Read next: the [planner README](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md), the [Aspire lifecycle README](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Aspire/README.md), and the [EvidenceHost cookbook](https://github.com/forge-trust/AppSurface/blob/main/guides/evidencehost-cookbook.md).
 
-Coverage declarations optionally include `coverageExecution`: `configuration` (default `Debug`, a simple identifier up to 32 characters), `parallelism` (1 through 32, default 1), and `testResults` (`none` or `junit`, default `none`). These settings control execution and report production; they do not alter coverage gates or source filters. Omitting the property preserves the previous canonical declaration bytes and legacy behavior. An explicitly supplied value participates in the policy and plan digests. See the [built-in coverage workflow](../ForgeTrust.AppSurface.Evidence.Cli/README.md) and [native consumer acceptance recipe](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md).
+Coverage declarations optionally include `coverageExecution`: `configuration` (default `Debug`, a simple identifier up to 32 characters), `parallelism` (1 through 32, default 1, or a [scoped schedule](#scoped-project-isolation)), and `testResults` (`none` or `junit`, default `none`). These settings control execution and report production; they do not alter coverage gates or source filters. Omitting the property preserves the previous canonical declaration bytes and legacy behavior. An explicitly supplied value participates in the policy and plan digests. See the [built-in coverage workflow](../ForgeTrust.AppSurface.Evidence.Cli/README.md) and [native consumer acceptance recipe](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md).
 
 ## Local producer reuse contract (candidate 1.1)
 

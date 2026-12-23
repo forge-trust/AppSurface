@@ -12,6 +12,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class EvidenceNamedPlanTests
 {
+    private const string FirstCoverageProject = "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj";
+    private const string SecondCoverageProject = "tests/Other/Other.csproj";
     private readonly EvidencePlanner _planner = new();
 
     [Fact]
@@ -246,6 +248,170 @@ public sealed class EvidenceNamedPlanTests
         Assert.NotNull(_planner.ResolvePatch(scopedPolicy, patch).PatchSha256);
     }
 
+    [Fact]
+    public void StructuredCoverageRequiresVersion12ForSelectedAndUnselectedPolicies()
+    {
+        var scoped = StructuredCoverageProfile([FirstCoverageProject]);
+        var full = FullProfile();
+        var grouped = new EvidenceProfile("grouped", EvidenceProfileScope.Targeted, [],
+            [new EvidenceProducerDeclaration("grouped-tests", EvidenceTestProducerContract.Kind, "1", [],
+                [EvidenceTestProducerContract.AssertionId], [TestProducerPolicyFixtures.ReceiptSlot(65536)], 60)
+            {
+                Test = new EvidenceTestDeclaration([new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli" }]),
+            }],
+            [new EvidenceObligation("grouped-complete", "tests", "Run the group.", ["grouped-tests"], EvidenceTestProducerContract.AssertionId)]);
+        var policy = CreatePolicy(full) with
+        {
+            Profiles = [full, scoped],
+            CombineProfiles = true,
+            Rules =
+            [
+                new EvidencePolicyRule("scoped", "src/**", scoped.Id),
+                new EvidencePolicyRule("docs", "docs/**", full.Id),
+            ],
+        };
+        var mixedPolicy = policy with
+        {
+            Profiles = [full, scoped, grouped],
+            Rules = [.. policy.Rules, new EvidencePolicyRule("grouped", "tests/**", grouped.Id)],
+        };
+        var plans = new[]
+        {
+            _planner.Resolve(policy, [new NormalizedDiffPath("src/a.cs")]),
+            _planner.Resolve(policy, [new NormalizedDiffPath("docs/readme.md")]),
+            _planner.Resolve(mixedPolicy, [new NormalizedDiffPath("src/a.cs"), new NormalizedDiffPath("tests/a.cs")]),
+            _planner.ResolveProfile(policy, full.Id),
+        };
+
+        foreach (var plan in plans)
+        {
+            var manifest = EvidenceManifestBuilder.Build(plan, []);
+            var readPlan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
+            var readManifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(EvidenceCanonicalJson.Serialize(manifest));
+            Assert.Equal("1.2", plan.ContractVersion);
+            Assert.Equal("1.2", manifest.ContractVersion);
+            Assert.True(EvidenceManifestBuilder.Verify(readPlan, readManifest));
+            var replayed = readPlan.RequestedProfileId is { } id
+                ? _planner.ResolveProfile(readPlan.PolicySnapshot!, id)
+                : _planner.Resolve(readPlan.PolicySnapshot!, readPlan.ChangedPaths);
+            Assert.Equal(readPlan.PlanDigest, replayed.PlanDigest);
+            foreach (var version in new[] { "1.0", "1.1" })
+            {
+                var downgraded = readPlan with { ContractVersion = version, PlanDigest = string.Empty };
+                downgraded = downgraded with { PlanDigest = EvidenceDigest.CanonicalSha256(downgraded) };
+                Assert.False(EvidenceManifestBuilder.VerifyPlanIntegrity(downgraded));
+                Assert.False(EvidenceManifestBuilder.Verify(downgraded, readManifest with { ContractVersion = version }));
+                Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(downgraded)));
+            }
+        }
+
+        Assert.Equal("full", plans[1].Profile.Id);
+        Assert.Null(plans[1].RequestedProfileId);
+        Assert.Equal(2, plans[2].Profile.Producers.Count);
+        Assert.Equal(full.Id, plans[3].RequestedProfileId);
+    }
+
+    [Fact]
+    public void StructuredCoverageSnapshotsAndDigestsBindTheOrderedExclusiveSelection()
+    {
+        var exclusive = new[] { FirstCoverageProject, SecondCoverageProject };
+        var profile = StructuredCoverageProfile(exclusive);
+        var policy = CreatePolicy(profile);
+        var paths = new[] { new NormalizedDiffPath("src/a.cs") };
+        var plan = _planner.Resolve(policy, paths);
+        var bytes = EvidenceCanonicalJson.Serialize(plan);
+        var snapshotProducer = Assert.Single(Assert.Single(plan.PolicySnapshot!.Profiles).Producers);
+        var profileProducer = Assert.Single(plan.Profile.Producers);
+        var snapshotExclusive = Assert.IsAssignableFrom<IReadOnlyList<string>>(snapshotProducer.CoverageExecution!.ExclusiveTestProjects);
+        var profileExclusive = Assert.IsAssignableFrom<IReadOnlyList<string>>(profileProducer.CoverageExecution!.ExclusiveTestProjects);
+        Assert.Equal(exclusive, snapshotExclusive);
+        Assert.Equal(exclusive, profileExclusive);
+        Assert.Throws<NotSupportedException>(() => ((IList<string>)snapshotExclusive).Add("late"));
+        Assert.Throws<NotSupportedException>(() => ((IList<string>)profileExclusive).Add("late"));
+
+        var reordered = _planner.Resolve(CreatePolicy(StructuredCoverageProfile([SecondCoverageProject, FirstCoverageProject])), paths);
+        var reduced = _planner.Resolve(CreatePolicy(StructuredCoverageProfile([FirstCoverageProject])), paths);
+        Assert.NotEqual(plan.PolicyDigest, reordered.PolicyDigest);
+        Assert.NotEqual(plan.PlanDigest, reordered.PlanDigest);
+        Assert.NotEqual(plan.PolicyDigest, reduced.PolicyDigest);
+        Assert.NotEqual(plan.PlanDigest, reduced.PlanDigest);
+        exclusive[0] = "tests/Late/Late.csproj";
+        Assert.Equal(bytes, EvidenceCanonicalJson.Serialize(plan));
+        Assert.Equal(FirstCoverageProject, snapshotExclusive[0]);
+        Assert.Equal(FirstCoverageProject, profileExclusive[0]);
+        Assert.Equal(plan.PlanDigest, _planner.Resolve(plan.PolicySnapshot!, paths).PlanDigest);
+        using var json = JsonDocument.Parse(bytes);
+        var parallelism = json.RootElement.GetProperty("Profile").GetProperty("Producers")[0]
+            .GetProperty("CoverageExecution").GetProperty("Parallelism");
+        Assert.Equal(2, parallelism.GetProperty("Limit").GetInt32());
+        Assert.Equal(new[] { FirstCoverageProject, SecondCoverageProject }, parallelism.GetProperty("ExclusiveTestProjects")
+            .EnumerateArray().Select(value => value.GetString()));
+    }
+
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 0)]
+    public void ScalarParallelismStillRoundTripsWithoutRequiringVersion12(bool custom, int parallelism)
+    {
+        var profile = custom ? FullProfile() : StructuredCoverageProfile([FirstCoverageProject]);
+        profile = profile with
+        {
+            Producers = [profile.Producers[0] with
+            {
+                CoverageExecution = new EvidenceCoverageExecutionOptions(Parallelism: parallelism),
+            }],
+        };
+        var plan = _planner.Resolve(CreatePolicy(profile), [new NormalizedDiffPath("src/a.cs")]);
+        var bytes = EvidenceCanonicalJson.Serialize(plan);
+        var restored = EvidenceCanonicalJson.Deserialize<EvidencePlan>(bytes);
+        Assert.Equal("1.0", restored.ContractVersion);
+        Assert.Equal(bytes, EvidenceCanonicalJson.Serialize(restored));
+        var execution = Assert.Single(restored.Profile.Producers).CoverageExecution!;
+        Assert.Equal(parallelism, execution.Parallelism);
+        Assert.Null(execution.ExclusiveTestProjects);
+        using var json = JsonDocument.Parse(bytes);
+        var executionJson = json.RootElement.GetProperty("Profile").GetProperty("Producers")[0].GetProperty("CoverageExecution");
+        Assert.Equal(parallelism, executionJson.GetProperty("Parallelism").GetInt32());
+        Assert.False(executionJson.TryGetProperty("ExclusiveTestProjects", out _));
+    }
+
+    [Fact]
+    public async Task StructuredCoverageReplayRejectsAnEditedNestedPolicy()
+    {
+        using var directory = TestDirectory.Create();
+        var plan = _planner.Resolve(CreatePolicy(StructuredCoverageProfile([FirstCoverageProject, SecondCoverageProject])),
+            [new NormalizedDiffPath("src/a.cs")]);
+        var manifest = EvidenceManifestBuilder.Build(plan, []);
+        var workflow = new EvidenceCliWorkflow(_planner);
+        var output = TestPathUtils.PathUnder(directory.Path, "output");
+        var planPath = TestPathUtils.PathUnder(output, "evidence-plan.json");
+        var manifestPath = TestPathUtils.PathUnder(output, "evidence-manifest.json");
+        await workflow.WritePlanAsync(plan, output, CancellationToken.None);
+        await workflow.WriteManifestAsync(manifest, output, CancellationToken.None);
+        var verified = await workflow.VerifyAsync(planPath, manifestPath, CancellationToken.None);
+        Assert.Equal(plan.PlanDigest, verified.Plan.PlanDigest);
+        Assert.Equal(manifest.ManifestDigest, verified.Manifest.ManifestDigest);
+
+        var snapshot = plan.PolicySnapshot!;
+        var profile = Assert.Single(snapshot.Profiles);
+        var producer = Assert.Single(profile.Producers);
+        var editedProducer = producer with
+        {
+            CoverageExecution = producer.CoverageExecution! with { ExclusiveTestProjects = [FirstCoverageProject] },
+        };
+        var editedSnapshot = snapshot with { Profiles = [profile with { Producers = [editedProducer] }] };
+        var edited = plan with { PolicySnapshot = editedSnapshot, PolicyDigest = EvidenceDigest.CanonicalSha256(editedSnapshot), PlanDigest = string.Empty };
+        edited = edited with { PlanDigest = EvidenceDigest.CanonicalSha256(edited) };
+        var editedManifest = EvidenceManifestBuilder.Build(edited, []);
+        Assert.True(EvidenceManifestBuilder.VerifyPlanIntegrity(edited));
+        Assert.NotEqual(edited.PlanDigest, _planner.Resolve(editedSnapshot, edited.ChangedPaths).PlanDigest);
+        Assert.False(EvidenceManifestBuilder.Verify(plan, editedManifest));
+        await workflow.WritePlanAsync(edited, output, CancellationToken.None);
+        await workflow.WriteManifestAsync(editedManifest, output, CancellationToken.None);
+        var exception = await Assert.ThrowsAsync<EvidenceCliException>(() => workflow.VerifyAsync(planPath, manifestPath, CancellationToken.None));
+        Assert.Equal("ASEVD203", exception.Code);
+    }
+
     [Theory]
     [InlineData("version")]
     [InlineData("legacy1.0")]
@@ -438,9 +604,10 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal("string", executionProperties.GetProperty("TestResults").GetProperty("type").GetString());
         Assert.Equal(new[] { "None", "Junit" }, executionProperties.GetProperty("TestResults").GetProperty("enum")
             .EnumerateArray().Select(value => value.GetString()));
-        Assert.Equal("integer", executionProperties.GetProperty("Parallelism").GetProperty("type").GetString());
-        Assert.False(executionProperties.GetProperty("Parallelism").TryGetProperty("minimum", out _));
-        Assert.False(executionProperties.GetProperty("Parallelism").TryGetProperty("maximum", out _));
+        var scalar = executionProperties.GetProperty("Parallelism").GetProperty("oneOf")[0];
+        Assert.Equal("integer", scalar.GetProperty("type").GetString());
+        Assert.False(scalar.TryGetProperty("minimum", out _));
+        Assert.False(scalar.TryGetProperty("maximum", out _));
         Assert.True(executionProperties.GetProperty("CooperativeChildLifetime").GetProperty("const").GetBoolean());
 
         var producerShape = definitions.GetProperty("Producer");
@@ -448,7 +615,9 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal("string", producerProperties.GetProperty("CoverageArtifactRetention").GetProperty("type").GetString());
         Assert.False(producerProperties.GetProperty("CoverageArtifactRetention").TryGetProperty("enum", out _));
 
-        var coverageCondition = Assert.Single(producerShape.GetProperty("allOf").EnumerateArray());
+        var coverageConditions = producerShape.GetProperty("allOf");
+        Assert.Equal(2, coverageConditions.GetArrayLength());
+        var coverageCondition = coverageConditions[0];
         var kindPattern = coverageCondition.GetProperty("if").GetProperty("properties").GetProperty("Kind")
             .GetProperty("pattern").GetString()!;
         Assert.Matches(kindPattern, "coverage");
@@ -481,6 +650,44 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal("None", emittedProducer.GetProperty("CoverageExecution").GetProperty("TestResults").GetString());
         Assert.Equal(0, emittedProducer.GetProperty("CoverageExecution").GetProperty("Parallelism").GetInt32());
         Assert.False(emittedProducer.GetProperty("CoverageExecution").TryGetProperty("CooperativeChildLifetime", out _));
+    }
+
+    [Fact]
+    public void Version12SchemaRestrictsStructuredParallelismToScopedCoverage()
+    {
+        using var schema = ReadSchema("1.2");
+        var definitions = schema.RootElement.GetProperty("$defs");
+        var parallelism = definitions.GetProperty("CoverageExecution").GetProperty("properties").GetProperty("Parallelism");
+        var forms = parallelism.GetProperty("oneOf");
+        Assert.Equal(2, forms.GetArrayLength());
+        var structured = forms[1];
+        Assert.Equal("object", structured.GetProperty("type").GetString());
+        Assert.False(structured.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(new[] { "Limit", "ExclusiveTestProjects" }, structured.GetProperty("required")
+            .EnumerateArray().Select(value => value.GetString()));
+        var properties = structured.GetProperty("properties");
+        Assert.Equal(2, properties.EnumerateObject().Count());
+        var limit = properties.GetProperty("Limit");
+        Assert.Equal("integer", limit.GetProperty("type").GetString());
+        Assert.Equal(1, limit.GetProperty("minimum").GetInt32());
+        Assert.Equal(32, limit.GetProperty("maximum").GetInt32());
+        var projects = properties.GetProperty("ExclusiveTestProjects");
+        Assert.Equal("array", projects.GetProperty("type").GetString());
+        Assert.Equal(1, projects.GetProperty("minItems").GetInt32());
+        Assert.Equal(32, projects.GetProperty("maxItems").GetInt32());
+        Assert.True(projects.GetProperty("uniqueItems").GetBoolean());
+        var path = projects.GetProperty("items");
+        Assert.Equal("string", path.GetProperty("type").GetString());
+        Assert.Equal(1, path.GetProperty("minLength").GetInt32());
+        Assert.Equal(512, path.GetProperty("maxLength").GetInt32());
+
+        var condition = definitions.GetProperty("Producer").GetProperty("allOf")[1];
+        Assert.Equal(new[] { "Kind", "CoverageScope" }, condition.GetProperty("if").GetProperty("required")
+            .EnumerateArray().Select(value => value.GetString()));
+        Assert.Equal(EvidenceScopedCoverageContract.Kind,
+            condition.GetProperty("if").GetProperty("properties").GetProperty("Kind").GetProperty("const").GetString());
+        Assert.Equal("integer", condition.GetProperty("else").GetProperty("properties").GetProperty("CoverageExecution")
+            .GetProperty("properties").GetProperty("Parallelism").GetProperty("type").GetString());
     }
 
     [Fact]
@@ -665,6 +872,17 @@ public sealed class EvidenceNamedPlanTests
     private static EvidenceProfile FullProfile() => new("full", EvidenceProfileScope.Targeted, [],
         [new EvidenceProducerDeclaration("runner", "custom", "1", [], ["complete"], [], 30)],
         [new EvidenceObligation("all-tests", "suite", "Run the entire suite.", ["runner"], "complete")]);
+
+    private static EvidenceProfile StructuredCoverageProfile(IReadOnlyList<string> exclusive)
+    {
+        var producer = EvidenceScopedCoveragePlannerTests.CreateProducer();
+        producer = producer with
+        {
+            CoverageScope = producer.CoverageScope! with { Projects = [FirstCoverageProject, SecondCoverageProject] },
+            CoverageExecution = new EvidenceCoverageExecutionOptions(Parallelism: 2) { ExclusiveTestProjects = exclusive },
+        };
+        return Assert.Single(EvidenceScopedCoveragePlannerTests.CreatePolicy(producer).Profiles);
+    }
 
     private static EvidencePolicy CreatePolicy(EvidenceProfile profile) =>
         new("nightly", "1", profile.Id, [profile], [new EvidencePolicyRule("source", "src/**", profile.Id)]);

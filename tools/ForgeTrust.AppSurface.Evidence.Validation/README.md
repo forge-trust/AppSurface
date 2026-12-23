@@ -506,9 +506,18 @@ The policy has two kinds of route:
 
 Each route is a `coverage` producer whose ID starts with `scoped-` and that declares a `coverageScope`.
 `ScopedCoverageProducer` runs it. The producer writes a one-rule nested policy holding that
-declaration with a deadline five minutes shorter than its own. It sets `coverageExecution.parallelism` to
-two for independent projects. If any selected project appears on the [exclusive list](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt),
-the entire scoped run uses one slot because the nested command accepts only one concurrency limit.
+declaration with a deadline five minutes shorter than its own. It matches selected filenames against
+[the exclusive list](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt) ignoring case.
+For any matches it writes the [scoped schedule](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects)
+with limit two and every matching repository-relative path in scope order. With no matches it writes integer `2`.
+Automatic isolation remains active. For example, `scoped-config-testing` runs Config.Tests alone and the other
+three projects share two slots. All four contribute to one report and one scoped claim.
+
+Only the nested policy and its plan bind the explicit selection. The outer route declaration stays fixed.
+Use a CLI that reads structured parallelism before enabling the updated adapter. To roll back, restore the adapter's
+integer `1` for routes with matches, rebuild it and rerun. The solution-wide exclusive policy file option
+requires solution discovery and cannot be combined with the scoped run's explicit project list.
+
 The producer pins the patch (`--diff-file` locally, `git diff <base>...HEAD` on CI), and runs
 `appsurface evidence run` then `evidence verify --for-gate` with the installed candidate CLI on CI, or the
 repository CLI project locally. It then republishes the verified `scoped-coverage-receipt.json`. Logs for

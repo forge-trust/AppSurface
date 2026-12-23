@@ -1,5 +1,7 @@
 using System.Text;
+using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -58,6 +60,179 @@ public sealed class EvidenceScopedCoveragePlannerTests
         var canonical = Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(producer));
         Assert.Contains("\"CoverageScope\":{", canonical, StringComparison.Ordinal);
         Assert.Contains("\"Assembly\":\"ForgeTrust.AppSurface.Config\"", canonical, StringComparison.Ordinal);
+    }
+
+    // Captured from the scoped producer at 1621897d, including its separate camelCase declaration key.
+    [Theory]
+    [InlineData(null, null, "1.0",
+        "b14610ab165905b77f9f0aedd5f457c573a25471f5531b47f28d53f149283a22",
+        "c82ac9e3a726da4f6b5c0f501175672f168177173d2469d58e1f1fa4aecd7903",
+        "7b82fe89d12f2ffb528b6ec665616102ae8ac3e5c4462ccb8d618444373c311b")]
+    [InlineData("{}", """{"Configuration":"Debug","Parallelism":1,"TestResults":"None"}""", "1.0",
+        "7ffd5252d29e061aa86764b017de56b081d9412b6139d4b2a2029c22e34c6112",
+        "e56a9a9deaf6a456aad53646d888653d40e75c3be0a65ed348d8561eab7e8faf",
+        "bb64de47ba4c482d2cb64c95c314e18f0da727238e1ed362be855f2974e1b39d")]
+    [InlineData("""{"configuration":"Release","testResults":"Junit","parallelism":32}""", """{"Configuration":"Release","Parallelism":32,"TestResults":"Junit"}""", "1.0",
+        "aaae51699e557b5db90d685e475c2b21b1d6002b3d187a49c9a027ac8dfd2082",
+        "f93cc789a036c4c217412e3b9c999a147f44ebceb8d7514170c54724dc22005b",
+        "bb8a369981a9a77f1455ab9413451f59562e842be7cd177dd116df9515a790e1")]
+    [InlineData("""{"cooperativeChildLifetime":true}""", """{"Configuration":"Debug","CooperativeChildLifetime":true,"Parallelism":1,"TestResults":"None"}""", "1.1",
+        "ff9f49b0a92d9d3bdad01ba44d860eac48511471c71feff9dee812c4ad0a78aa",
+        "f4d377a009e1dbd687fcb2986b36e279bdad4f4b88638f6be1cc0a99c0a828f8",
+        "edbb041d0a40d5210d103cbea009cfa083adff58dead020b77aa356dd11d0b2d")]
+    public void ScalarExecution_PreservesCanonicalBytesAndIdentity(string? input, string? canonical, string version,
+        string policyDigest, string planDigest, string declarationKey)
+    {
+        var execution = input is null ? null : EvidenceCanonicalJson.Deserialize<EvidenceCoverageExecutionOptions>(Encoding.UTF8.GetBytes(input));
+        var producer = CreateProducer() with { CoverageExecution = execution };
+        var plan = new EvidencePlanner().Resolve(CreatePolicy(producer), [new NormalizedDiffPath("Config/ForgeTrust.AppSurface.Config/Feature.cs")]);
+
+        Assert.Equal(canonical, execution is null ? null : Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(execution)));
+        Assert.Equal(version, plan.ContractVersion);
+        Assert.Equal(policyDigest, plan.PolicyDigest);
+        Assert.Equal(planDigest, plan.PlanDigest);
+        Assert.Equal(declarationKey, EvidenceProducerIdentityBuilder.CanonicalDeclarationHash(producer));
+    }
+
+    [Fact]
+    public void StructuredExecution_RoundTripsWithBothSerializers()
+    {
+        var options = EvidenceCanonicalJson.Deserialize<EvidenceCoverageExecutionOptions>("""
+            {"extension":{"items":[1]},"parallelism":{"exclusiveTestProjects":["tests/S/S.csproj"],"limit":2},
+             "testResults":"Junit","cooperativeChildLifetime":true}
+            """u8);
+
+        Assert.Equal("Debug", options.Configuration);
+        Assert.Equal(2, options.Parallelism);
+        Assert.Equal(["tests/S/S.csproj"], options.ExclusiveTestProjects);
+        Assert.Equal(EvidenceCoverageTestResultFormat.Junit, options.TestResults);
+        Assert.True(options.CooperativeChildLifetime);
+        var canonical = EvidenceCanonicalJson.Serialize(options);
+        Assert.Equal("""
+            {"Configuration":"Debug","CooperativeChildLifetime":true,"Parallelism":{"ExclusiveTestProjects":["tests/S/S.csproj"],"Limit":2},"TestResults":"Junit"}
+            """, Encoding.UTF8.GetString(canonical));
+        Assert.Equal(canonical, EvidenceCanonicalJson.Serialize(EvidenceCanonicalJson.Deserialize<EvidenceCoverageExecutionOptions>(canonical)));
+
+        var serializer = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        var json = JsonSerializer.Serialize(options, serializer);
+        Assert.Equal("""
+            {"configuration":"Debug","testResults":1,"parallelism":{"limit":2,"exclusiveTestProjects":["tests/S/S.csproj"]},"cooperativeChildLifetime":true}
+            """, json);
+        Assert.Equal(canonical, EvidenceCanonicalJson.Serialize(JsonSerializer.Deserialize<EvidenceCoverageExecutionOptions>(json, serializer)!));
+    }
+
+    [Theory]
+    [InlineData("""[]""")]
+    [InlineData("""{"configuration":null}""")]
+    [InlineData("""{"configuration":42}""")]
+    [InlineData("""{"testResults":1}""")]
+    [InlineData("""{"testResults":"unknown"}""")]
+    [InlineData("""{"cooperativeChildLifetime":null}""")]
+    [InlineData("""{"parallelism":null}""")]
+    [InlineData("""{"parallelism":"2"}""")]
+    [InlineData("""{"parallelism":1.5}""")]
+    [InlineData("""{"parallelism":1,"Parallelism":2}""")]
+    [InlineData("""{"parallelism":2,"exclusiveTestProjects":[]}""")]
+    [InlineData("""{"parallelism":{}}""")]
+    [InlineData("""{"parallelism":{"limit":2}}""")]
+    [InlineData("""{"parallelism":{"exclusiveTestProjects":[]}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusiveTestProjects":null}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusiveTestProjects":[null]}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusiveTestProjects":[42]}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusiveTestProjects":"file"}}""")]
+    [InlineData("""{"parallelism":{"limit":"2","exclusiveTestProjects":[]}}""")]
+    [InlineData("""{"parallelism":{"limit":null,"exclusiveTestProjects":[]}}""")]
+    [InlineData("""{"parallelism":{"limit":1.5,"exclusiveTestProjects":[]}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"Limit":3,"exclusiveTestProjects":[]}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusiveTestProjects":[],"unexpected":true}}""")]
+    public void MalformedExecution_RejectsInvalidShapes(string json) =>
+        Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidenceCoverageExecutionOptions>(Encoding.UTF8.GetBytes(json)));
+
+    [Theory]
+    [InlineData("""{"parallelism":1,"Parallelism":2}""")]
+    [InlineData("""{"parallelism":{"limit":2,"Limit":1,"exclusiveTestProjects":[]}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusiveTestProjects":[],"ExclusiveTestProjects":[]}}""")]
+    public void DirectSerializer_AlsoRejectsAmbiguousSchedules(string json) =>
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<EvidenceCoverageExecutionOptions>(json));
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(32)]
+    public void StructuredExecution_AcceptsExactScopeAtBounds(int count)
+    {
+        var paths = Enumerable.Range(0, count).Select(i => $"tests/P{i}/P{i}.csproj").ToArray();
+        var producer = CreateProducer() with
+        {
+            CoverageScope = CreateScope() with { Projects = paths },
+            CoverageExecution = new(Parallelism: count) { ExclusiveTestProjects = paths },
+        };
+
+        var policy = CreatePolicy(producer);
+        EvidencePlanner.ValidatePolicy(policy);
+        var roundTrip = EvidenceCanonicalJson.Deserialize<EvidencePolicy>(EvidenceCanonicalJson.Serialize(policy));
+        EvidencePlanner.ValidatePolicy(roundTrip);
+        var failure = Assert.Throws<EvidencePlanningException>(() => new EvidencePlanner().ResolveProfile(roundTrip, "config-scoped"));
+        Assert.Equal("ASEVD163", failure.Code);
+    }
+
+    public static TheoryData<string[]> InvalidExclusiveProjects => new()
+    {
+        Array.Empty<string>(),
+        Enumerable.Range(0, 33).Select(i => $"tests/P{i}/P{i}.csproj").ToArray(),
+        new[] { ProjectPath, ProjectPath },
+        new[] { ProjectPath, ProjectPath.ToUpperInvariant() },
+        new[] { ProjectPath.ToUpperInvariant() },
+        new[] { "./" + ProjectPath },
+        new[] { "../" + ProjectPath },
+        new[] { "/" + ProjectPath },
+        new[] { Path.GetFileName(ProjectPath) },
+        new[] { "other/Other.csproj" },
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidExclusiveProjects))]
+    public void InvalidExclusiveSubset_RejectsTypedAndSerializedPolicies(string[] exclusive)
+    {
+        var producer = CreateProducer() with
+        {
+            CoverageScope = CreateScope() with { Projects = [ProjectPath, "tests/Other/Other.csproj"] },
+            CoverageExecution = new() { ExclusiveTestProjects = exclusive },
+        };
+
+        AssertCode(producer, "ASEVD168", producer.Id);
+        var read = EvidenceCanonicalJson.Deserialize<EvidenceProducerDeclaration>(EvidenceCanonicalJson.Serialize(producer));
+        AssertCode(read, "ASEVD168", "coverageScope.projects");
+    }
+
+    [Fact]
+    public void StructuredExecution_RejectsWrongKindMissingScopeAndInvalidTypedPaths()
+    {
+        var producer = CreateProducer() with { CoverageExecution = new() { ExclusiveTestProjects = [ProjectPath] } };
+
+        AssertCode(producer with { Kind = "custom" }, "ASEVD168", producer.Id);
+        AssertCode(producer with { Kind = "custom", CoverageScope = null }, "ASEVD168", "integer");
+        AssertCode(producer with { CoverageScope = null }, "ASEVD168", "coverageScope");
+        AssertCode(producer with { CoverageScope = CreateScope() with { Projects = [] } }, "ASEVD153", "coverageScope.projects");
+        AssertCode(producer with { CoverageExecution = new() { ExclusiveTestProjects = [null!] } }, "ASEVD168", "coverageScope.projects");
+        foreach (var limit in new[] { 0, 33 })
+        {
+            AssertCode(producer with { CoverageExecution = producer.CoverageExecution with { Parallelism = limit } }, "ASEVD130", "parallelism");
+        }
+    }
+
+    [Fact]
+    public void StructuredExecution_ChecksUnselectedProfilesForBothSelectionModes()
+    {
+        var producer = CreateProducer() with { CoverageExecution = new(Parallelism: 2) { ExclusiveTestProjects = ["tests/Wrong.csproj"] } };
+        var policy = CreatePolicy(producer);
+        var docs = new EvidenceProfile("docs", EvidenceProfileScope.Targeted, [], [], []);
+        policy = policy with { Profiles = [.. policy.Profiles, docs], Rules = [new EvidencePolicyRule("docs-only", "docs/**", docs.Id)] };
+
+        var planner = new EvidencePlanner();
+        var pathError = Assert.Throws<EvidencePlanningException>(() => planner.Resolve(policy, [new NormalizedDiffPath("docs/guide.md")]));
+        var namedError = Assert.Throws<EvidencePlanningException>(() => planner.ResolveProfile(policy, docs.Id));
+        Assert.Equal("ASEVD168", pathError.Code);
+        Assert.Equal("ASEVD168", namedError.Code);
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Cli;
@@ -13,18 +14,22 @@ public sealed class EvidenceRunScopedCoverageTests
 {
     private const string ProducerId = "alpha-patch";
     private const string ProjectPath = "tests/Alpha.Tests/Alpha.Tests.csproj";
+    private const string OtherProject = "tests/Beta.Tests/Beta.Tests.csproj";
     private const string Changed = "src/Alpha/Feature.cs";
 
-    [Fact]
-    public async Task Run_ShouldCloseTheScopedObligationWriteTheReceiptAndVerify()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Run_ShouldCloseTheScopedObligationWriteTheReceiptAndVerify(bool structured)
     {
-        using var fixture = Fixture.Create();
+        using var fixture = Fixture.Create(structured ? ProjectPath : null);
 
         await fixture.RunAsync(CoverageEvidenceProducerTests.Cobertura(("Alpha", Changed, 1, 1)));
 
         Assert.Contains("Evidence result: TargetedComplete", fixture.Console.ReadOutputString(), StringComparison.Ordinal);
         Assert.True(File.Exists(fixture.ReceiptPath));
         var verified = await fixture.VerifyAsync();
+        Assert.Equal(structured ? "1.2" : "1.0", verified.ContractVersion);
         Assert.Equal(EvidenceClaimKind.TargetedComplete, verified.ClaimKind);
         Assert.Equal(["config-patch"], verified.ClosedObligationIds);
         Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage-scoped", ProducerId, "coverage.cobertura.xml")));
@@ -36,6 +41,49 @@ public sealed class EvidenceRunScopedCoverageTests
         Assert.Equal(ProjectPath, producer.GetProperty("projects")[0].GetString());
         Assert.Equal("Alpha", producer.GetProperty("sources")[0].GetProperty("assembly").GetString());
         Assert.False(producer.GetProperty("overallGateEvaluated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Gate_RequiresTheExclusiveSelectionFromTheExpectedPlan()
+    {
+        using var fixture = Fixture.Create(ProjectPath);
+        var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
+        var expected = TestPathUtils.PathUnder(fixture.Root, "expected.json");
+        var manifest = TestPathUtils.PathUnder(fixture.Output, "evidence-manifest.json");
+        var request = new EvidencePlanningRequest(fixture.PolicyPath, [], fixture.DiffPath);
+        var plan = await workflow.ExplainAsync(request, CancellationToken.None);
+        await File.WriteAllBytesAsync(expected, EvidenceCanonicalJson.Serialize(plan));
+
+        await fixture.RunAsync(CoverageEvidenceProducerTests.Cobertura(("Alpha", Changed, 1, 1)));
+        var verified = await workflow.VerifyExpectedPlanAsync(expected, manifest, null, CancellationToken.None, requireGateAdmission: true);
+        Assert.Equal(plan.PlanDigest, verified.Manifest.PlanDigest);
+        Assert.Single(Assert.Single(verified.Manifest.ProducerResults).Artifacts!);
+
+        await File.WriteAllBytesAsync(fixture.PolicyPath, EvidenceCanonicalJson.Serialize(Fixture.Policy(OtherProject)));
+        var changed = await workflow.ExplainAsync(request, CancellationToken.None);
+        await File.WriteAllBytesAsync(expected, EvidenceCanonicalJson.Serialize(changed));
+        var failure = await Assert.ThrowsAsync<EvidenceCliException>(() =>
+            workflow.VerifyExpectedPlanAsync(expected, manifest, null, CancellationToken.None, requireGateAdmission: true));
+        Assert.Equal("ASEVD203", failure.Code);
+        Assert.Contains(changed.PlanDigest, failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("""{"ExclusiveTestProjects":[]}""", "ASEVD205")]
+    [InlineData("""{"Parallelism":{"Limit":2}}""", "ASEVD205")]
+    [InlineData("""{"Parallelism":{"Limit":2,"ExclusiveTestProjects":["other/Unselected.csproj"]}}""", "ASEVD168")]
+    [InlineData("""{"Parallelism":{"Limit":0,"ExclusiveTestProjects":["tests/Alpha.Tests/Alpha.Tests.csproj"]}}""", "ASEVD130")]
+    public async Task Run_ShouldRejectInvalidSchedulingBeforeExecution(string execution, string code)
+    {
+        using var fixture = Fixture.Create();
+        var policy = JsonNode.Parse(await File.ReadAllBytesAsync(fixture.PolicyPath))!;
+        policy["Profiles"]![0]!["Producers"]![0]!["CoverageExecution"] = JsonNode.Parse(execution);
+        await File.WriteAllTextAsync(fixture.PolicyPath, policy.ToJsonString());
+
+        var failure = await Assert.ThrowsAsync<CommandException>(() => fixture.RunAsync(string.Empty));
+        Assert.StartsWith(code, failure.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(fixture.ReceiptPath));
+        Assert.False(Directory.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage-scoped")));
     }
 
     [Fact]
@@ -108,16 +156,21 @@ public sealed class EvidenceRunScopedCoverageTests
     {
         private readonly TestDirectory _directory;
 
-        private Fixture(TestDirectory directory)
+        private Fixture(TestDirectory directory, string? exclusive)
         {
             _directory = directory;
             Root = Path.GetFullPath(directory.Path);
             Output = TestPathUtils.PathUnder(Root, "evidence");
             PolicyPath = TestPathUtils.PathUnder(Root, "evidence.policy.json");
-            File.WriteAllBytes(PolicyPath, EvidenceCanonicalJson.Serialize(Policy()));
-            var project = TestPathUtils.PathUnder(Repository, ProjectPath);
-            Directory.CreateDirectory(Path.GetDirectoryName(project)!);
-            File.WriteAllText(project, "<Project />");
+            var policy = Policy(exclusive);
+            File.WriteAllBytes(PolicyPath, EvidenceCanonicalJson.Serialize(policy));
+            foreach (var path in policy.Profiles[0].Producers[0].CoverageScope!.Projects)
+            {
+                var project = TestPathUtils.PathUnder(Repository, path);
+                Directory.CreateDirectory(Path.GetDirectoryName(project)!);
+                File.WriteAllText(project, "<Project />");
+            }
+
             File.WriteAllText(TestPathUtils.PathUnder(Repository, "sample.slnx"), "{}");
             File.WriteAllText(DiffPath, $"diff --git a/{Changed} b/{Changed}\n--- a/{Changed}\n+++ b/{Changed}\n@@ -0,0 +1 @@\n+line\n");
         }
@@ -136,14 +189,16 @@ public sealed class EvidenceRunScopedCoverageTests
 
         public FakeInMemoryConsole Console { get; } = new();
 
-        public static Fixture Create() => new(TestDirectory.Create());
+        public static Fixture Create(string? exclusive = null) => new(TestDirectory.Create(), exclusive);
 
-        public static EvidencePolicy Policy()
+        public static EvidencePolicy Policy(string? exclusive = null)
         {
             var producer = EvidenceScopedCoveragePlannerTests.CreateProducer() with
             {
                 Id = ProducerId,
-                CoverageScope = new EvidenceCoverageScope([ProjectPath], [new EvidenceCoverageScopeSource("src/Alpha/**", "Alpha")], MinPatchLinePercent: 80, TolerancePercent: 0),
+                CoverageScope = new EvidenceCoverageScope(exclusive is null ? [ProjectPath] : [ProjectPath, OtherProject],
+                    [new EvidenceCoverageScopeSource("src/Alpha/**", "Alpha")], MinPatchLinePercent: 80, TolerancePercent: 0),
+                CoverageExecution = exclusive is null ? null : new(Parallelism: 2) { ExclusiveTestProjects = [exclusive] },
             };
             return EvidenceScopedCoveragePlannerTests.CreatePolicy(producer);
         }
