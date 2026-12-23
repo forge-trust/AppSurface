@@ -15,6 +15,47 @@ from .fixture_test_support import CapturedProcedures, peer_members, retained_arc
 from .slot_test_support import slot_identity
 
 
+MARKER = b"ASEVDOBS:Allocate:Io\n"
+FIX = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
+
+
+def worker_stderr():
+    allocation = dict(schema="evidence-allocation-failure-v1", phase="Allocation", operation="CreateSlot",
+                      stageOutcome="Failed", terminalCode="StageFailed", errorClass="Io", nativeErrno=17)
+    return bridge.canonical(allocation) + MARKER + b"ASEVD409: Fresh output allocation or activation failed." + FIX
+
+
+def inspection(case, data):
+    parent = data["parent"]
+    sentinel = b"issue779-owned-slot-sentinel\n"
+    setup = dict(phase="setup", sha256=bridge.sha(sentinel), parent=parent,
+                 sentinel=dict(parent, mode=0o100600, inode=93, length=len(sentinel), links=1))
+    if case == "N06":
+        _, _, subject, _, results = data["account_ids"]
+        setup["sentinel"].update(uid=0, gid=0)
+        setup.update(schema="issue779-n06-symlink-inspection-v1", target_sha256=bridge.sha(sentinel),
+                     link=dict(parent, inode=94, uid=0, gid=0, mode=0o120777, length=14, links=1),
+                     target=dict(parent, inode=95, uid=subject, gid=results, mode=0o40710))
+    else:
+        setup.update(schema="issue779-n05-slot-inspection-v1", slot=dict(parent, inode=94))
+    return setup
+
+
+def supervisor_stderr(case, data):
+    stderr = data["stderr"]
+    worker = dict(schema=f"issue779-{case.lower()}-joined-worker-raw-v1", stdout_bytes=0, stdout_base64="",
+                  stderr_bytes=len(stderr), stderr_base64=base64.b64encode(stderr).decode(), native_authority=False)
+    setup = inspection(case, data)
+    kernel = json.loads(data["kernel_raw"])
+    error = dict(schema="evidence-native-observation-failure-v4", phase="ServerRun", error_kind="Admission",
+                 diagnostic_code="ASEVD410", account_failure=None, custody_failure=None,
+                 control_failure=dict(stage="WorkerTerminalTaskCompleted", operation=None,
+                                      error_kind="Unknown", diagnostic_code=None))
+    frames = b"".join(map(bridge.canonical, (setup, dict(setup, phase="post_join"), kernel, worker)))
+    return frames + MARKER + bridge.canonical(error) + (
+        b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + FIX)
+
+
 class SlotCollisionTests(CapturedProcedures):
     def setUp(self):
         super().setUp()
@@ -22,14 +63,7 @@ class SlotCollisionTests(CapturedProcedures):
 
     def members(self, case):
         script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
-        allocation = dict(schema="evidence-allocation-failure-v1", phase="Allocation", operation="CreateSlot",
-                          stageOutcome="Failed", terminalCode="StageFailed", errorClass="Io", nativeErrno=17)
-        marker = b"ASEVDOBS:Allocate:Io\n"
-        fix = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
-        stderr = bridge.canonical(allocation) + marker + b"ASEVD409: Fresh output allocation or activation failed." + fix
-        worker = dict(schema=f"issue779-{case.lower()}-joined-worker-raw-v1", stdout_bytes=0, stdout_base64="",
-                      stderr_bytes=len(stderr), stderr_base64=base64.b64encode(stderr).decode(), native_authority=False)
-        data = slot_identity(stderr)
+        data = slot_identity(worker_stderr())
         descriptor = json.loads(data["descriptor_raw"])
         source = descriptor["subject_revision"]
         base = descriptor["base_revision"]
@@ -43,32 +77,13 @@ class SlotCollisionTests(CapturedProcedures):
                    n03_result_sha256=bridge.sha(peer["logs/n03/result.json"]),
                    owner=f"appsurface-evidence-owner-{gen}.service", worker=descriptor["unit"])
         result = subprocess.check_output(["bash", "-c", writer], env=env, timeout=5)
-        parent = data["parent"]
-        sentinel = b"issue779-owned-slot-sentinel\n"
-        setup = dict(phase="setup", sha256=bridge.sha(sentinel), parent=parent,
-                     sentinel=dict(parent, mode=0o100600, inode=93, length=len(sentinel), links=1))
-        if case == "N06":
-            _, _, subject, _, results = data["account_ids"]
-            setup["sentinel"].update(uid=0, gid=0)
-            setup.update(schema="issue779-n06-symlink-inspection-v1", target_sha256=bridge.sha(sentinel),
-                         link=dict(parent, inode=94, uid=0, gid=0, mode=0o120777, length=14, links=1),
-                         target=dict(parent, inode=95, uid=subject, gid=results, mode=0o40710))
-        else:
-            setup.update(schema="issue779-n05-slot-inspection-v1", slot=dict(parent, inode=94))
-        kernel = json.loads(data["kernel_raw"])
-        error = dict(schema="evidence-native-observation-failure-v4", phase="ServerRun", error_kind="Admission",
-                     diagnostic_code="ASEVD410", account_failure=None, custody_failure=None,
-                     control_failure=dict(stage="WorkerTerminalTaskCompleted", operation=None,
-                                          error_kind="Unknown", diagnostic_code=None))
-        frames = b"".join(map(bridge.canonical, (setup, dict(setup, phase="post_join"), kernel, worker)))
-        root = frames + marker + bridge.canonical(error) + (
-            b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + fix)
         policy_record = (f"{'5' * 64}  /run/appsurface-evidence-fixture/{gen}/request.json\n"
                          f"{data['policy_sha256']}  /var/lib/appsurface-evidence-fixture/{gen}/tool/fixture-policy.json\n")
         members = {**peer, "fixture-result.json": result, "worker-live.json": bridge.canonical(data["live"]),
                    "fixture-stdout.log": f"{case}_SLOT_COLLISION_TERMINAL\n".encode(),
                    "request-policy.sha256": policy_record.encode(),
-                   "logs/n01.stdout": b"", "logs/n01.stderr": root, "negative-descriptor.json": data["descriptor_raw"],
+                   "logs/n01.stdout": b"", "logs/n01.stderr": supervisor_stderr(case, data),
+                   "negative-descriptor.json": data["descriptor_raw"],
                    "negative-account-ids.tsv": ("\t".join(map(str, data["account_ids"])) + "\n").encode()}
         identity = dict(source=source, base=base, generation=env["n03_helper_generation"], case=case,
                         workflow=descriptor["workflow_identity"], entry_sha256=descriptor["entry_sha256"])

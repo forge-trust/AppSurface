@@ -154,6 +154,7 @@ public sealed class LinuxNegativeKernelObservationTests
             case "gid4": identity = identity with { Gids = identity.Gids with { FileSystem = 988 } }; break;
             case "group": identity = identity with { ControlGroup = "/private/group-canary" }; break;
             case "generation": data = data with { Generation = Guid.Empty }; break;
+            default: throw new ArgumentOutOfRangeException(nameof(field));
         }
         Reject(data with { Identity = identity });
     }
@@ -181,7 +182,8 @@ public sealed class LinuxNegativeKernelObservationTests
             "state" => data.Terminal with { ActiveState = "state-canary" },
             "unit" => data.Terminal with { Id = "unit-canary" },
             "user" => data.Terminal with { User = "user-canary" },
-            _ => data.Terminal with { KillMode = "kill-canary" },
+            "kill" => data.Terminal with { KillMode = "kill-canary" },
+            _ => throw new ArgumentOutOfRangeException(nameof(field)),
         };
         Reject(data with { Terminal = terminal });
     }
@@ -210,7 +212,8 @@ public sealed class LinuxNegativeKernelObservationTests
             "quota" => output with { QuotaExceeded = true },
             "counter" => output with { ReceivedBytes = output.ReceivedBytes + 1 },
             "limit" => output with { ReceivedByteLimit = 16L * 1024 * 1024 + 1 },
-            _ => output with { Stdout = null! },
+            "null" => output with { Stdout = null! },
+            _ => throw new ArgumentOutOfRangeException(nameof(field)),
         };
         Reject(data with { Output = output });
     }
@@ -262,7 +265,8 @@ public sealed class LinuxNegativeKernelObservationTests
             "populated" => data.Group with { Populated = true },
             "absent" => data.Group with { Exists = false },
             "inode" => data.Group with { KernelInode = 0 },
-            _ => data.Group with { Frozen = null },
+            "frozen" => data.Group with { Frozen = null },
+            _ => throw new ArgumentOutOfRangeException(nameof(field)),
         };
         Reject(data with { Group = group });
     }

@@ -62,23 +62,10 @@ internal sealed class LinuxNegativeKernelObservation
             if (identity.Stat.Pid is 0 or > int.MaxValue) throw Rejected();
             LinuxProcessData.RequireExpected(identity, identity.Stat.Pid, identity.Uids.Real,
                 identity.Gids.Real, unit, LinuxProcessSamplingRole.Worker);
-            if (terminal.Id != unit.Value || terminal.LoadState != "loaded" || terminal.MainPid != 0
-                || terminal.ExecMainPid != identity.Stat.Pid || terminal.ExecMainCode != 1
-                || terminal.ExecMainStatus is < 0 or > 255 || terminal.Type != "exec"
-                || terminal.KillMode != "control-group" || !terminal.RemainAfterExit
-                || terminal.User != identity.Uids.Real.ToString(CultureInfo.InvariantCulture)
-                || terminal.Group != identity.Gids.Real.ToString(CultureInfo.InvariantCulture)
-                || terminal.ControlGroup != string.Empty && terminal.ControlGroup != identity.ControlGroup
-                || !((terminal.ActiveState == "active" && terminal.SubState == "exited")
-                    || (terminal.ActiveState == "inactive" && terminal.SubState == "dead")
-                    || (terminal.ActiveState == "failed" && terminal.SubState == "failed"))) throw Rejected();
-            if (!LinuxAccountUtility.GroupEmpty(group) || output.Stdout is null || output.Stderr is null
-                || !output.Successful
-                || output.ReceivedByteLimit is <= 0 or > EvidenceRunBudgetLimits.MaximumProcessOutputBytes
-                || !output.Stdout.AllBytesRetained || !output.Stderr.AllBytesRetained
-                || output.Stdout.ReceivedBytes > EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream
-                || output.Stderr.ReceivedBytes > EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream)
-                throw Rejected();
+            RequireNormalExit(terminal, unit, identity);
+            if (!LinuxAccountUtility.GroupEmpty(group)) throw Rejected();
+            RequireRetainedOutput(output);
+
             token.ThrowIfCancellationRequested();
             var bytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
@@ -132,6 +119,31 @@ internal sealed class LinuxNegativeKernelObservation
         catch (Exception error) when (error is EvidenceAdmissionException or ArgumentException
             or InvalidOperationException or OverflowException or JsonException)
         { throw Rejected(); }
+    }
+
+    private static void RequireNormalExit(LinuxUnitProperties terminal, LinuxUnitName unit, LinuxProcessSample identity)
+    {
+        if (terminal.Id != unit.Value || terminal.LoadState != "loaded" || terminal.MainPid != 0
+            || terminal.ExecMainPid != identity.Stat.Pid || terminal.ExecMainCode != 1
+            || terminal.ExecMainStatus is < 0 or > 255 || terminal.Type != "exec"
+            || terminal.KillMode != "control-group" || !terminal.RemainAfterExit
+            || terminal.User != identity.Uids.Real.ToString(CultureInfo.InvariantCulture)
+            || terminal.Group != identity.Gids.Real.ToString(CultureInfo.InvariantCulture)
+            || terminal.ControlGroup != string.Empty && terminal.ControlGroup != identity.ControlGroup
+            || !((terminal.ActiveState == "active" && terminal.SubState == "exited")
+                || (terminal.ActiveState == "inactive" && terminal.SubState == "dead")
+                || (terminal.ActiveState == "failed" && terminal.SubState == "failed"))) throw Rejected();
+    }
+
+    private static void RequireRetainedOutput(SupervisionOutputReceipt output)
+    {
+        if (output.Stdout is null || output.Stderr is null
+            || !output.Successful
+            || output.ReceivedByteLimit is <= 0 or > EvidenceRunBudgetLimits.MaximumProcessOutputBytes
+            || !output.Stdout.AllBytesRetained || !output.Stderr.AllBytesRetained
+            || output.Stdout.ReceivedBytes > EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream
+            || output.Stderr.ReceivedBytes > EvidenceRunBudgetLimits.RetainedOutputPrefixBytesPerStream)
+            throw Rejected();
     }
 
     private static uint[] Ids(LinuxProcessIds value) =>

@@ -69,22 +69,8 @@ internal static class LinuxSlotNegativeObservation
             var newline = stderr.IndexOf((byte)'\n');
             if (newline is <= 0 or >= 1024 || stderr.Contains((byte)'\r')
                 || !stderr[(newline + 1)..].SequenceEqual(Encoding.UTF8.GetBytes(WorkerTerminal))) throw Rejected();
-            using var document = JsonDocument.Parse(stderr[..newline].ToArray());
-            var allocation = document.RootElement;
-            string[] names = ["schema", "phase", "operation", "stageOutcome", "terminalCode", "errorClass", "nativeErrno"];
-            var properties = allocation.ValueKind == JsonValueKind.Object ? allocation.EnumerateObject().ToArray() : [];
-            if (properties.Length != names.Length || properties.Select(static item => item.Name).Distinct(StringComparer.Ordinal).Count() != names.Length
-                || properties.Any(item => !names.Contains(item.Name, StringComparer.Ordinal))
-                || allocation.GetProperty("schema").GetString() != "evidence-allocation-failure-v1"
-                || allocation.GetProperty("phase").GetString() != "Allocation"
-                || allocation.GetProperty("operation").GetString() != "CreateSlot"
-                || allocation.GetProperty("stageOutcome").GetString() != "Failed"
-                || allocation.GetProperty("terminalCode").GetString() != "StageFailed"
-                || allocation.GetProperty("errorClass").GetString() != "Io") throw Rejected();
-            var errno = allocation.GetProperty("nativeErrno");
-            const int alreadyExists = 17; // Linux EEXIST
-            if (errno.ValueKind != JsonValueKind.Number || !errno.TryGetInt32(out var number) || number != alreadyExists)
-                throw Rejected();
+            RequireSlotCollision(stderr[..newline]);
+
             var prefix = "issue779-" + caseId.ToLowerInvariant();
             var raw = JsonSerializer.SerializeToUtf8Bytes(new
             {
@@ -101,6 +87,24 @@ internal static class LinuxSlotNegativeObservation
         catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException
             or KeyNotFoundException or FormatException or OverflowException)
         { throw Rejected(); }
+    }
+
+    private static void RequireSlotCollision(ReadOnlySpan<byte> diagnostic)
+    {
+        using var document = JsonDocument.Parse(diagnostic.ToArray(), new JsonDocumentOptions { AllowDuplicateProperties = false });
+        var allocation = document.RootElement;
+        // The seven required fields below exhaust the object, in any order.
+        if (allocation.ValueKind != JsonValueKind.Object || allocation.GetPropertyCount() != 7
+            || allocation.GetProperty("schema").GetString() != "evidence-allocation-failure-v1"
+            || allocation.GetProperty("phase").GetString() != "Allocation"
+            || allocation.GetProperty("operation").GetString() != "CreateSlot"
+            || allocation.GetProperty("stageOutcome").GetString() != "Failed"
+            || allocation.GetProperty("terminalCode").GetString() != "StageFailed"
+            || allocation.GetProperty("errorClass").GetString() != "Io") throw Rejected();
+        var errno = allocation.GetProperty("nativeErrno");
+        const int alreadyExists = 17; // Linux EEXIST
+        if (errno.ValueKind != JsonValueKind.Number || !errno.TryGetInt32(out var number) || number != alreadyExists)
+            throw Rejected();
     }
 
     private static object Identity(LinuxProtectedMetadata value) => new

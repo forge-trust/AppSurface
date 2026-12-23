@@ -207,6 +207,8 @@ public sealed class LinuxSlotNegativeObservationTests
     [Theory]
     [InlineData("wrong-operation")]
     [InlineData("duplicate")]
+    [InlineData("duplicate-replacing-field")]
+    [InlineData("unknown-replacing-field")]
     [InlineData("extra")]
     [InlineData("wrong-terminal")]
     [InlineData("malformed")]
@@ -220,7 +222,10 @@ public sealed class LinuxSlotNegativeObservationTests
             "extra" => Allocation.Replace("{", "{\"canary\":true,", StringComparison.Ordinal),
             "malformed" => "canary-private-path",
             "wrong-errno" => Allocation.Replace("17", "0", StringComparison.Ordinal),
-            _ => Allocation,
+            "duplicate-replacing-field" => Allocation.Replace("\"phase\"", "\"schema\"", StringComparison.Ordinal),
+            "unknown-replacing-field" => Allocation.Replace("\"phase\"", "\"other\"", StringComparison.Ordinal),
+            "wrong-terminal" => Allocation,
+            _ => throw new ArgumentOutOfRangeException(nameof(defect)),
         };
         var terminal = defect == "wrong-terminal" ? "ASEVD402: canary\n" : LinuxSlotNegativeObservation.WorkerTerminal;
         var error = Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N06", Output(allocation + "\n" + terminal)));
