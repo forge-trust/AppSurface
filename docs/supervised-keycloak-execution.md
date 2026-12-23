@@ -166,6 +166,11 @@ Skoolit configuration.
 
 ## Legacy volume migration
 
+Reusing the volume preserves the database. Ordinary startup still rejects unmarked same-name mappers and
+brokers. See [existing local realm adoption](../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/realm-adoption.md)
+for the separate internal proof, review requirements and recovery procedure. The supervised worker has no
+automatic adoption mode.
+
 The supervised typed overload supports `UsePersistentDataVolume = true` with no explicit name only when the exact
 volume produced by Aspire's `WithDataVolume()` naming logic already exists. Aspire includes the AppHost path in
 that name. Check the old app's exact volume before moving the AppHost. If the generated volume cannot be established,

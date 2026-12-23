@@ -29,6 +29,7 @@ Current production qualification passes all four retained recipe fixtures: neutr
 
 - [Auth adoption ladder](../../start-here/auth-adoption-ladder.md)
 - [Local identity declarations](../../docs/identity-configuration.md) — immutable, nonsecret client, mapper, origin and Google-provider configuration and validation
+- [Existing local realm adoption](docs/realm-adoption.md) — internal preflight, explicit ownership transfer and recovery for reviewed mappers and a Google broker
 - [Run-scoped client credential reference](../../docs/client-credential-reference.md) — identity-bound reads for the qualified macOS ARM64 custody profile
 - [Sealed client credentials](../../docs/sealed-client-credential-reference.md) — candidate Linux ARM64 memory custody and supervised namespace constraints
 - [API and JSON contract](docs/api-and-contracts.md)

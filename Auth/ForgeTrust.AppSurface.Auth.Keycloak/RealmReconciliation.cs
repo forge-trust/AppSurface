@@ -49,10 +49,15 @@ internal sealed record RealmReconcileResult(bool Ready, string Code, string Stag
 
 /// <summary>Internal finite generic reconciliation/readback core shared only with its coordinated worker.</summary>
 /// <remarks>Owns declared generic fields, never application users, volume ownership or downstream readiness.</remarks>
-internal static class RealmReconciler
+internal static partial class RealmReconciler
 {
-    internal static async Task<RealmReconcileResult> ReconcileAsync(HttpClient http, RealmReconcileDesired desired,
-        RealmReconcileCredentials credentials, CancellationToken cancellationToken)
+    internal static Task<RealmReconcileResult> ReconcileAsync(HttpClient http, RealmReconcileDesired desired,
+        RealmReconcileCredentials credentials, CancellationToken cancellationToken) =>
+        ExecuteAsync(http, desired, credentials, cancellationToken, static session => session.RunAsync());
+
+    /// <summary>Applies the shared timeout, input validation and sanitized diagnostics to each finite operation.</summary>
+    private static async Task<RealmReconcileResult> ExecuteAsync(HttpClient http, RealmReconcileDesired desired,
+        RealmReconcileCredentials credentials, CancellationToken cancellationToken, Func<Session, Task<RealmReconcileResult>> run)
     {
         using var deadline = new CancellationTokenSource(KeycloakWorkerProtocol.ReconciliationTimeout);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
@@ -60,7 +65,7 @@ internal static class RealmReconciler
         try
         {
             session.Validate();
-            return await session.RunAsync().ConfigureAwait(false);
+            return await run(session).ConfigureAwait(false);
         }
         catch (Failure error)
         {
@@ -76,7 +81,7 @@ internal static class RealmReconciler
         }
     }
 
-    private enum Completion { Ready, Rejected, Cancelled, Unexpected }
+    private enum Completion { Ready, Preview, Rejected, Cancelled, Unexpected }
 
     private sealed class Failure(string code, bool outcomeUnknown = false) : Exception
     {
@@ -84,7 +89,7 @@ internal static class RealmReconciler
         internal bool OutcomeUnknown { get; } = outcomeUnknown;
     }
 
-    private sealed class Session(HttpClient http, RealmReconcileDesired desired, RealmReconcileCredentials credentials, CancellationToken token)
+    private sealed partial class Session(HttpClient http, RealmReconcileDesired desired, RealmReconcileCredentials credentials, CancellationToken token)
     {
         private enum WriteReadback { Unresolved, Confirmed, RetryVerified }
 
@@ -99,6 +104,8 @@ internal static class RealmReconciler
             ("tokenUrl", "https://provider.invalid/token"),
             ("userInfoUrl", "https://provider.invalid/userinfo")
         ];
+        private static readonly string[] GoogleEndpointOverrides = [.. DisabledBrokerEndpoints.Select(pair => pair.Key), "logoutUrl"];
+        private const string GoogleIssuer = "https://accounts.google.com";
         private readonly AdminApi adminApi = new(http, credentials, token);
         private string stage = "validation";
         private string? realmId, clientInternalId;
@@ -117,7 +124,7 @@ internal static class RealmReconciler
             var recovery = completion switch
             {
                 Completion.Unexpected => "OwnerAction",
-                _ when unknown => "InspectBeforeRetry",
+                _ when unknown || adopting && !ready && adminApi.Writes > 0 => "InspectBeforeRetry",
                 Completion.Rejected => "CorrectInput",
                 _ => "NoRetry"
             };
@@ -209,6 +216,12 @@ internal static class RealmReconciler
                 || !await ClientMatchesAsync(verifiedClient, clientFields, selectedId).ConfigureAwait(false))
                 throw new Failure("ReadbackMismatch");
             await VerifyManagedAsync().ConfigureAwait(false);
+            return await ReadyAsync().ConfigureAwait(false);
+        }
+
+        /// <summary>Issues readiness only after effective readback and a successful issuer and login challenge.</summary>
+        private async Task<RealmReconcileResult> ReadyAsync()
+        {
             stage = "metadata-challenge";
             await VerifyChallengeAsync().ConfigureAwait(false);
             desiredDeclarationSha256 = Hash(JsonSerializer.SerializeToUtf8Bytes(desired with { AllowPublicDowngrade = false }));
@@ -393,10 +406,6 @@ internal static class RealmReconciler
             if (google)
             {
                 config["defaultScope"] = "openid profile email";
-                foreach (var (key, _) in DisabledBrokerEndpoints)
-                    config[key] = null;
-                config["logoutUrl"] = null;
-                config["issuer"] = null;
                 if (broker.DisplayName is { } name)
                     fields["displayName"] = name;
             }
@@ -408,9 +417,17 @@ internal static class RealmReconciler
             return fields;
         }
 
+        /// <summary>Accepts only the built-in Google defaults on readback. JSON null is distinct from omission.</summary>
+        private static bool GoogleEndpointsMatch(JsonObject config) =>
+            !GoogleEndpointOverrides.Any(config.ContainsKey)
+            && (!config.TryGetPropertyValue("issuer", out var issuer)
+                || issuer is JsonValue value && value.TryGetValue<string>(out var raw)
+                    && string.Equals(raw, GoogleIssuer, StringComparison.Ordinal));
+
         private bool BrokerMatches(JsonNode? node, RealmReconcileBroker broker, JsonObject fields) =>
             ManagedItemMatches(node, fields)
-                && (broker.ProviderId != "google" || CompareGoogleSecretReadback(node, broker) != SecretReadback.Mismatch);
+                && (broker.ProviderId != "google" || GoogleEndpointsMatch(node!["config"]!.AsObject())
+                    && CompareGoogleSecretReadback(node, broker) != SecretReadback.Mismatch);
 
         private bool GoogleSecretMatches(JsonNode? node, RealmReconcileBroker broker)
         {
@@ -458,13 +475,13 @@ internal static class RealmReconciler
         /// <remarks>For a create, only observed absence permits a repeat. For an update, readback must still name
         /// the same package-owned address before an unapplied update may be retried.</remarks>
         private static WriteReadback ConfirmManagedWrite(JsonNode? observed, JsonObject fields, ManagedCollection collection,
-            string? expectedAddress, Func<JsonNode, bool>? confirmCredential = null)
+            string? expectedAddress, Func<JsonNode, bool>? confirmProvider = null)
         {
             var address = Owned(observed) ? collection.AddressOf(observed) : null;
             if (!TryQualifyUpsertReadback(observed, address, expectedAddress, out var disposition))
                 return disposition;
 
-            var matches = ManagedFieldsMatch(observed, fields) && (confirmCredential?.Invoke(observed) ?? true);
+            var matches = ManagedFieldsMatch(observed, fields) && (confirmProvider?.Invoke(observed) ?? true);
             return ClassifyQualifiedWrite(matches, expectedAddress);
         }
 
@@ -528,11 +545,16 @@ internal static class RealmReconciler
                 {
                     if (broker.DisplayName is null && current?["displayName"] is { } existingDisplayName)
                         patch["displayName"] = existingDisplayName.DeepClone();
-                    patch["config"]![BrokerSecretField] = credentials.BrokerSecrets![broker.Alias];
+                    // Leave the provider defaults to Keycloak, even when the server reports a canonical issuer.
+                    var config = patch["config"]!.AsObject();
+                    foreach (var key in GoogleEndpointOverrides) config.Remove(key);
+                    config.Remove("issuer");
+                    config[BrokerSecretField] = credentials.BrokerSecrets![broker.Alias];
                 }
                 var expectedAlias = current is null ? null : collection.RequireAddress(current);
                 await WriteManagedItemAsync(collection, broker.Alias, expectedAlias, patch: patch, fields: fields,
-                    confirmCredential: google ? item => GoogleSecretMatches(item, broker) : null).ConfigureAwait(false);
+                    confirmProvider: google ? item => GoogleEndpointsMatch(item["config"]!.AsObject())
+                        && GoogleSecretMatches(item, broker) : null).ConfigureAwait(false);
             }
             await RemoveManagedItemsAsync(nodes, desired.RemoveBrokers, collection).ConfigureAwait(false);
         }
@@ -543,9 +565,9 @@ internal static class RealmReconciler
         /// <param name="expectedAddress">The qualified address of an existing item, or null for a create.</param>
         /// <param name="patch">The request body, including any per-item write-only fields.</param>
         /// <param name="fields">The managed fields that must match on readback.</param>
-        /// <param name="confirmCredential">An optional credential check after identity and managed fields match.</param>
+        /// <param name="confirmProvider">Optional provider endpoint and credential checks after identity and managed fields match.</param>
         private Task WriteManagedItemAsync(ManagedCollection collection, string lookupValue, string? expectedAddress,
-            JsonObject patch, JsonObject fields, Func<JsonNode, bool>? confirmCredential = null)
+            JsonObject patch, JsonObject fields, Func<JsonNode, bool>? confirmProvider = null)
         {
             var method = expectedAddress is null ? HttpMethod.Post : HttpMethod.Put;
             var path = expectedAddress is null ? collection.Path : collection.ItemPath(expectedAddress);
@@ -553,7 +575,7 @@ internal static class RealmReconciler
             {
                 var refreshed = (await adminApi.ReadAsync(collection.Path).ConfigureAwait(false))!.AsArray();
                 var observed = collection.Find(refreshed, lookupValue);
-                return ConfirmManagedWrite(observed, fields, collection, expectedAddress, confirmCredential);
+                return ConfirmManagedWrite(observed, fields, collection, expectedAddress, confirmProvider);
             });
         }
 
