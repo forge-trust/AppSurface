@@ -149,7 +149,7 @@ public sealed class CoverageArtifactStoreDeletedRunTests
     {
         using var fixture = new Fixture();
         var seed = await fixture.RegisterAsync("deleted");
-        // Create both outputs while their file IDs must be distinct, or the new run can supersede every copy.
+        // Keep both directories alive during creation so the refused run cannot reuse the seed's file ID.
         var refused = fixture.CreateRun("refused");
         Directory.Delete(seed.OutputPath, recursive: true);
         fixture.ChangeRegistry(registry =>

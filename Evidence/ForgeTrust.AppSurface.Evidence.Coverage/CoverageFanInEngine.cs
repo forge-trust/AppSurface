@@ -279,9 +279,15 @@ internal static partial class CoverageFanInEngine
         var root = Full(r.RepositoryRoot);
         using var directory = CoverageRunOutputLease.AcquireArtifactDirectory(root, false, false)
             ?? throw new IOException("Source context unavailable.");
-        if (Full(await IdentityAsync("git", ["rev-parse", "--show-toplevel"], r, token).ConfigureAwait(false)) != root
-            || await IdentityAsync("git", ["rev-parse", "HEAD"], r, token).ConfigureAwait(false) != r.Expected.Source.GetProperty("commit").GetString()
-            || await IdentityAsync("git", ["rev-parse", "HEAD^{tree}"], r, token).ConfigureAwait(false) != r.Expected.Source.GetProperty("tree").GetString()
+        // Read all three observations with one Git process on each pass. The path is last because
+        // it can contain newlines. Do not cache across passes: the source may change during a stage.
+        var identity = await IdentityAsync("git", ["rev-parse", "HEAD", "HEAD^{tree}", "--show-toplevel"], r, token)
+            .ConfigureAwait(false);
+        var fields = identity.Split('\n', 3);
+        if (fields.Length != 3
+            || fields[0].TrimEnd('\r') != r.Expected.Source.GetProperty("commit").GetString()
+            || fields[1].TrimEnd('\r') != r.Expected.Source.GetProperty("tree").GetString()
+            || Full(fields[2]) != root
             || await IdentityAsync("dotnet", ["--version"], r, token).ConfigureAwait(false) != r.Expected.Source.GetProperty("sdk").GetString())
             throw new InvalidDataException("Source or SDK differs from trusted expectations.");
         if ((await IdentityAsync("git", ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], r, token).ConfigureAwait(false)).Length != 0)

@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
@@ -157,4 +158,66 @@ internal static class ValidationProof
     /// <summary>Compares complete path and hash inventories.</summary>
     internal static bool Equal(IReadOnlyDictionary<string, string> first, IReadOnlyDictionary<string, string> second) =>
         first.Count == second.Count && first.All(pair => second.TryGetValue(pair.Key, out var digest) && digest == pair.Value);
+
+    /// <summary>Reads one bounded JUnit report per project. Every retained case must belong to a counted suite.</summary>
+    internal static IReadOnlyList<XElement> ReadJUnitReports(string output, int expectedProjectCount, CancellationToken cancellationToken)
+    {
+        const long maximumReportBytes = 16L * 1024 * 1024;
+        const long maximumTotalBytes = 64L * 1024 * 1024;
+        const int maximumTestCases = 100_000;
+        if (expectedProjectCount <= 0 || expectedProjectCount > maximumTestCases) throw new InvalidDataException("Invalid JUnit project inventory.");
+        var reports = Directory.EnumerateFiles(output, "junit-*.xml", SearchOption.TopDirectoryOnly).Take(expectedProjectCount + 1).ToArray();
+        if (reports.Length != expectedProjectCount) throw new InvalidDataException("JUnit project inventory differs from the declared scope.");
+        var cases = new List<XElement>();
+        var totalBytes = 0L;
+        foreach (var report in reports)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var stream = new FileStream(report, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (stream.Length == 0 || stream.Length > maximumReportBytes || (totalBytes += stream.Length) > maximumTotalBytes)
+                throw new InvalidDataException("JUnit evidence exceeds the report or aggregate byte limit.");
+            using var reader = System.Xml.XmlReader.Create(stream, new System.Xml.XmlReaderSettings
+            {
+                DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = maximumReportBytes,
+            });
+            var document = XDocument.Load(reader, LoadOptions.None);
+            if (document.Root?.Name.LocalName is not ("testsuite" or "testsuites")) throw new InvalidDataException("Invalid JUnit report root.");
+            var reportCases = document.Descendants().Where(node => node.Name.LocalName == "testcase").Take(maximumTestCases - cases.Count + 1).ToArray();
+            if (reportCases.Length > maximumTestCases - cases.Count) throw new InvalidDataException("JUnit evidence exceeds the testcase limit.");
+            ValidateJUnitCounts(document.Root);
+            foreach (var testCase in reportCases)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (testCase.Parent!.Name.LocalName != "testsuite")
+                    throw new InvalidDataException("JUnit testcase must belong to a testsuite.");
+                // Retain assertion inputs only; testcase output and parent links must not retain every document.
+                cases.Add(new XElement("testcase", testCase.Attributes(),
+                    testCase.Elements().Where(child => child.Name.LocalName is "failure" or "error" or "skipped")
+                        .Select(child => new XElement(child.Name.LocalName))));
+            }
+        }
+        return cases;
+    }
+
+    /// <summary>Rejects an inconsistency between declared JUnit counters and case outcomes.</summary>
+    /// <param name="root">A testsuite, or a testsuites container. Each suite owns its counters and descendant cases.</param>
+    internal static void ValidateJUnitCounts(XElement root)
+    {
+        foreach (var suite in root.DescendantsAndSelf().Where(node => node.Name.LocalName == "testsuite"))
+        {
+            var cases = suite.Descendants().Where(node => node.Name.LocalName == "testcase").ToArray();
+            if (ReadCount(suite, "tests") != cases.Length
+                || ReadCount(suite, "failures") != cases.Count(node => node.Elements().Any(child => child.Name.LocalName == "failure"))
+                || ReadCount(suite, "errors") != cases.Count(node => node.Elements().Any(child => child.Name.LocalName == "error"))
+                || ReadCount(suite, "skipped") != cases.Count(node => node.Elements().Any(child => child.Name.LocalName == "skipped")))
+            {
+                throw new InvalidDataException();
+            }
+        }
+
+        static int ReadCount(XElement element, string name) =>
+            int.TryParse(element.Attribute(name)?.Value, out var value) ? value : -1;
+    }
 }

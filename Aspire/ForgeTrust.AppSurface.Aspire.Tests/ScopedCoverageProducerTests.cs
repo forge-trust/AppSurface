@@ -27,6 +27,8 @@ public sealed class ScopedCoverageProducerTests : IDisposable
     public ScopedCoverageProducerTests()
     {
         Directory.CreateDirectory(Repository);
+        Directory.CreateDirectory(TestPathUtils.PathUnder(Repository, "scripts"));
+        File.WriteAllText(TestPathUtils.PathUnder(Repository, "scripts", "coverage-exclusive-projects.txt"), "Exclusive.Tests.csproj\n");
         File.WriteAllText(TestPathUtils.PathUnder(Repository, "ForgeTrust.AppSurface.slnx"), "<Solution />");
         Directory.CreateDirectory(Output);
     }
@@ -80,17 +82,22 @@ public sealed class ScopedCoverageProducerTests : IDisposable
     public void Constructor_RejectsMissingSettings() =>
         Assert.Throws<ArgumentNullException>(() => new ScopedCoverageProducer(ProducerId, null!));
 
-    [Fact]
-    public void NestedPolicy_RoutesEveryPathToTheSameDeclarationWithAnEarlierDeadline()
+    [Theory]
+    [InlineData("Independent.Tests.csproj", 2)]
+    [InlineData("EXCLUSIVE.Tests.csproj", 1)]
+    public void NestedPolicy_PreservesScopeAndGatesWhileBoundingConcurrencyAndTime(string secondProject, int parallelism)
     {
-        var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope);
+        var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope with
+        {
+            Projects = [.. Scope.Projects, $"Tests/{secondProject}"]
+        });
 
-        var policy = ScopedCoverageProducer.NestedPolicy(declaration);
+        var policy = ScopedCoverageProducer.NestedPolicy(declaration, Repository);
         var plan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("anything/at/all.cs")]);
 
         var producer = Assert.Single(plan.Profile.Producers);
         Assert.True(producer.TimeoutSeconds < declaration.TimeoutSeconds);
-        Assert.Equal(EvidenceDigest.CanonicalSha256(declaration),
+        Assert.Equal(EvidenceDigest.CanonicalSha256(declaration with { CoverageExecution = new(Parallelism: parallelism) }),
             EvidenceDigest.CanonicalSha256(producer with { TimeoutSeconds = declaration.TimeoutSeconds }));
         var obligation = Assert.Single(plan.Profile.Obligations);
         Assert.Equal(EvidenceScopedCoverageContract.AssertionId, obligation.RequiredAssertionId);
@@ -304,7 +311,7 @@ public sealed class ScopedCoverageProducerTests : IDisposable
     {
         var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope);
         var writer = new EvidenceArtifactWriter(declaration, TestPathUtils.PathUnder(_root, "artifacts"));
-        var plan = new EvidencePlanner().Resolve(ScopedCoverageProducer.NestedPolicy(declaration), [new NormalizedDiffPath("Web/x.cs")]);
+        var plan = new EvidencePlanner().Resolve(ScopedCoverageProducer.NestedPolicy(declaration, Repository), [new NormalizedDiffPath("Web/x.cs")]);
         return (new EvidenceProducerContext(plan, declaration, TimeProvider.System, writer), writer);
     }
 

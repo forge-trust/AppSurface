@@ -1,19 +1,24 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text.Json;
+using CliFx;
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Auth.Keycloak;
+using ForgeTrust.AppSurface.Console;
+using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Core.Defaults;
+using Microsoft.Extensions.DependencyInjection;
 using RealmReadyEnvironment = ForgeTrust.AppSurface.Auth.Keycloak.KeycloakWorkerProtocol.RealmReadyEnvironment;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
+/// <summary>Runs the package-owned command protocol without starting a host or changing process exit state.</summary>
 internal static class AppSurfaceKeycloakRealmReadyEntryPoint
 {
-    private static readonly TimeSpan LegacyReadinessTimeout = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan LegacyReadinessHttpTimeout = TimeSpan.FromSeconds(100);
 
     private static Task<int> Main(string[] args)
-        => RunAsync(args, Environment.GetEnvironmentVariable, Console.Out, Console.Error, CancellationToken.None);
+        => RunAsync(args, Environment.GetEnvironmentVariable, System.Console.Out, System.Console.Error, CancellationToken.None);
 
     /// <summary>Runs one worker, namespace fence, or volume metadata command and returns its process exit status.</summary>
     /// <param name="args">The exact mode and mode-specific file or network arguments.</param>
@@ -38,50 +43,25 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
         string volumeRoot = KeycloakVolumeIncarnation.VolumeRoot,
         Func<KeycloakClientCredentialReference, string>? readCredentialReference = null)
     {
-        if (AppSurfaceKeycloakVolumeCommands.TryRun(args, volumeRoot, standardOutput, standardError)
-            is { } volumeExitCode)
-            return volumeExitCode;
-
-        try
-        {
-            (Func<CancellationToken, Task<int>> Execute, TimeSpan? Timeout)? command = args switch
-            {
-                _ when KeycloakReconcileCommand.ParseArguments(args) is { } reconcileCommand
-                    => (token => RealmReconciliationCommand.RunAsync(reconcileCommand, getEnvironmentVariable,
-                        standardError, reconcile, readCredentialReference, token), KeycloakWorkerProtocol.ReconciliationTimeout),
-                ["--appsurface-keycloak-memory-anchor", var input, var ready]
-                    => (token => AppSurfaceKeycloakAnchorCommand.RunAsync(input, ready, token, null, standardError), null),
-                [KeycloakWorkerProtocol.RealmReady] => (RunBaselineAsync, LegacyReadinessTimeout),
-                _ when KeycloakOwnerFenceCommand.ParseArguments(args) is { } fence
-                    => (token => AppSurfaceKeycloakAnchorCommand.RunAsync(fence.InputPath, fence.ReadyPath, token,
-                        (fence.Port, fence.OwnerId), standardError), null),
-                _ => null
-            };
-            if (command is not { } selected) return 1;
-
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            if (selected.Timeout is { } timeout) stop.CancelAfter(timeout);
-            using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context => { context.Cancel = true; stop.Cancel(); });
-            ConsoleCancelEventHandler interrupt = (_, e) => { e.Cancel = true; stop.Cancel(); };
-            Console.CancelKeyPress += interrupt;
-            try { return await selected.Execute(stop.Token); }
-            finally { Console.CancelKeyPress -= interrupt; }
-        }
-        catch (OperationCanceledException)
-        {
-            standardError.WriteLine("AppSurface Keycloak realm-ready gate was cancelled.");
-            return 124;
-        }
-        catch (RealmBaselineException error)
-        {
-            standardError.WriteLine("AppSurface Keycloak realm-ready gate failed. Code: " + error.Code + ".");
+        const string prefix = "--appsurface-keycloak-";
+        var services = new ServiceCollection();
+        var commands = services.AddCommands(typeof(AppSurfaceKeycloakRealmReadyEntryPoint).Assembly);
+        // The wire flag is case-sensitive. Keep all remaining tokens positional, even paths named --help.
+        if (args.Length == 0 || !commands.Any(type => prefix + CommandDescriptorResolver.GetRequiredDescriptor(type).Name == args[0]))
             return 1;
-        }
-        catch (Exception)
-        {
-            standardError.WriteLine($"AppSurface Keycloak realm-ready gate failed. Code: {KeycloakBaselineDiagnosticCodes.InvalidOptions}.");
-            return 1;
-        }
+
+        var context = new StartupContext(
+            [args[0][prefix.Length..], .. args.Skip(1).Select(WorkerValueConverter.Encode)], new NoHostModule());
+        var invocation = new WorkerInvocation(volumeRoot, standardOutput, standardError, cancellationToken,
+            RunBaselineAsync, (inputs, token) => RealmReconciliationCommand.RunAsync(inputs, getEnvironmentVariable,
+                standardError, reconcile, readCredentialReference, token));
+        services.AddSingleton(invocation);
+        // Help, parser diagnostics and typo suggestions can include private inputs. Only workflows own the streams.
+        services.AddSingleton<IConsole>(_ => new FakeConsole(Stream.Null, Stream.Null, Stream.Null));
+        await using var provider = services.BuildServiceProvider();
+        var runtime = new CommandService(provider.GetServices<ICommand>(), context, new LevenshteinOptionSuggester());
+        await runtime.ExecuteCommandAsync(provider);
+        return invocation.ExitCode;
 
         async Task<int> RunBaselineAsync(CancellationToken token)
         {
@@ -238,9 +218,9 @@ internal static class AppSurfaceKeycloakRealmReadyEntryPoint
             }
         }
 
-        // Only a generated leaf is joined here, without adding AppSurface.Core to the standalone worker closure.
+        /// <summary>Places each exclusive probe or staging file beside the qualified receipt for atomic replacement.</summary>
         private static string ReceiptStagingPath(string directory) =>
-            Path.Combine(directory, ".receipt-" + Guid.NewGuid().ToString("N"));
+            PathUtils.PathUnder(directory, ".receipt-" + Guid.NewGuid().ToString("N"));
     }
 
     /// <summary>Reads the legacy nonsecret environment contract before contacting Keycloak.</summary>

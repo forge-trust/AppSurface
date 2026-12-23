@@ -4,9 +4,14 @@ namespace ForgeTrust.RazorWire.IntegrationTests;
 
 [Trait("TestHost", "docs-source-routes")]
 [Trait("Category", "Integration")]
-public sealed class AppSurfaceDocsSourceRouteRedirectTests
+public sealed class AppSurfaceDocsSourceRouteRedirectTests : IClassFixture<AppSurfaceDocsSourceRouteRedirectFixture>
 {
-    private static readonly TimeSpan HarvestReadyTimeout = TimeSpan.FromSeconds(90);
+    private readonly AppSurfaceDocsSourceRouteRedirectFixture _fixture;
+
+    public AppSurfaceDocsSourceRouteRedirectTests(AppSurfaceDocsSourceRouteRedirectFixture fixture)
+    {
+        _fixture = fixture;
+    }
 
     [Theory]
     [InlineData(
@@ -25,27 +30,59 @@ public sealed class AppSurfaceDocsSourceRouteRedirectTests
         string requestPath,
         string expectedLocation)
     {
+        using var handler = new HttpClientHandler
+        {
+            AllowAutoRedirect = false
+        };
+        using var client = new HttpClient(handler)
+        {
+            BaseAddress = new Uri(_fixture.BaseUrl)
+        };
+
+        using var response = await client.GetAsync(requestPath);
+
+        Assert.Equal(HttpStatusCode.MovedPermanently, response.StatusCode);
+        Assert.Equal(expectedLocation, response.Headers.Location?.ToString());
+    }
+}
+
+/// <summary>Starts and warms one standalone Docs host for the source-route redirect theory.</summary>
+public sealed class AppSurfaceDocsSourceRouteRedirectFixture : IAsyncLifetime
+{
+    private static readonly TimeSpan HarvestReadyTimeout = TimeSpan.FromSeconds(90);
+
+    private AppSurfaceDocsInProcessHost? _host;
+
+    /// <summary>Gets the loopback base URL after the initial harvest reports healthy.</summary>
+    public string BaseUrl => _host?.BaseUrl
+        ?? throw new InvalidOperationException("The source-route Docs host has not been initialized.");
+
+    /// <inheritdoc />
+    public async Task InitializeAsync()
+    {
         var host = await AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0");
+        _host = host;
 
         try
         {
-            using var handler = new HttpClientHandler
-            {
-                AllowAutoRedirect = false
-            };
-            using var client = new HttpClient(handler)
-            {
-                BaseAddress = new Uri(host.BaseUrl)
-            };
-
+            using var handler = new HttpClientHandler { AllowAutoRedirect = false };
+            using var client = new HttpClient(handler) { BaseAddress = new Uri(host.BaseUrl) };
             await WaitUntilHealthyAsync(client);
-
-            using var response = await client.GetAsync(requestPath);
-
-            Assert.Equal(HttpStatusCode.MovedPermanently, response.StatusCode);
-            Assert.Equal(expectedLocation, response.Headers.Location?.ToString());
         }
-        finally
+        catch
+        {
+            await host.DisposeAsync();
+            _host = null;
+            throw;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task DisposeAsync()
+    {
+        var host = _host;
+        _host = null;
+        if (host is not null)
         {
             await host.DisposeAsync();
         }

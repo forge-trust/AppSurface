@@ -12,6 +12,7 @@ import tempfile
 
 from replay_environment import (OfflineNuGetConfiguration, prepare_offline_nuget, run_consumer_sdk_step, sdk_pin_version,
                                 stage_and_verify_sdk_pin, verify_prepared_closure, verify_sdk_version)
+from worker_dispatch_proof import prove_worker_dispatch
 from worker_payload import (PURE_LIBRARY, WORKER_ENTRYPOINT_FILES, WORKER_OUTPUT_DIRECTORY, WORKER_PREFIX,
                             WORKER_RUNTIME_CONFIG, open_package_snapshot, read_worker_payload_entries,
                             require_worker_entrypoint, verify_staged_worker_payload, worker_payload_manifest,
@@ -138,6 +139,7 @@ def prove_archive_layouts(dotnet: Path, rid: str, archive: Path, core: Path, wor
     require_worker_entrypoint(payload)
     verify_staged_worker_payload(worker_publish, payload)
     print(f'All {len(payload)} worker files in package {package_sha256} match the isolated publish tree.', flush=True)
+    prove_worker_dispatch(dotnet, payload, root / 'worker-dispatch')
     print(f'Using Core from the adapter TargetDir: {core}', flush=True)
     prove_publish(dotnet, rid, payload, common_files, root / 'bundled', sdk_pin=sdk_pin, self_extract=False)
     prove_publish(dotnet, rid, payload, common_files, root / 'self-extract', sdk_pin=sdk_pin, self_extract=True)

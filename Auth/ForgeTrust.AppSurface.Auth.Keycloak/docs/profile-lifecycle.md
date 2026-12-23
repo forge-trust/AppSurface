@@ -4,6 +4,8 @@ The [reviewed fixture card](../../../docs/designs/issue-887-feasibility-card.md#
 
 ## Current supported shape
 
+The [Corretto and Alpine experiment](alpine-runtime.md) is internal and pending native qualification.
+
 Schema 1 uses source profile `keycloak-26.7.2`, runtime profile `temurin-ubuntu` version `1`, archive profile `jackson` version `1`, and deterministic transformer `managed-zip-v1`. Security recipes use the exact three-package OpenSSL closure and two curl/libcurl removals in the [contract reference](api-and-contracts.md). Source and runtime indexes, selected manifests/configs/diff IDs, package versions, Maven coordinates, and authority associations are explicit in the [neutral fixtures](../../../examples/auth-keycloak-security-recipes/fixtures/README.md). There is no floating default or automatic pin update. The retained frontend platform is explicitly arm64 even in the qualified amd64 target recipe; changing the builder host/frontend combination requires fresh proof.
 
 The supported adapter is Unix file modes and Docker 29-compatible containerd OCI storage. The [fixture card](../../../docs/designs/issue-887-feasibility-card.md#current-production-qualification--2026-10-24) separates target arm64/amd64 proof from native amd64 system CI. A .NET target does not establish Windows, another engine, or another host/frontend combination as supported.

@@ -15,11 +15,17 @@ internal sealed record ContextSourceRoot(string RootPath, ImmutableArray<Context
 internal sealed record ContextSourceFile(string RelativePath, string Sha256, long Length, UnixFileMode Mode);
 internal sealed record ContextSourceDirectory(string RelativePath, UnixFileMode Mode);
 internal sealed record ContextOciLayout(string Name, string RootPath, string ExpectedManifest, string ExpectedSha256);
+/// <summary>One exact, verified local package for the offline APK installer.</summary>
+internal sealed record ContextApk(string Name, string Path, string Sha256);
 internal sealed record ContextDeb(string Name, string Path, string Sha256);
 internal sealed record ContextReplacement(string Destination, string OriginalSha256, string ReplacementPrivatePath, string ReplacementSha256);
 internal sealed record ContextThemeInput(string ImagePath, string SourcePath, string Sha256, UnixFileMode Mode);
 internal sealed record ContextHostInput(string ImagePath, string SourcePath, string Sha256, UnixFileMode Mode);
-internal sealed record ContextMaterializationInput(ContextSourceRoot Source, ContextOciLayout Runtime, ContextOciLayout Frontend, ImmutableArray<ContextDeb> CapturedDebs, ImmutableArray<ContextReplacement> Replacements, ArchiveTransformSpec? Archive, ImmutableArray<ContextThemeInput> Themes, ContextHostInput? Entrypoint, ContextPlatform Platform, string KeycloakVersion = "26.7.2", string? ArchiveDestination = null, bool ThemeOnly = false, string? ExpectedRepairedCliSha256 = null);
+internal sealed record ContextMaterializationInput(ContextSourceRoot Source, ContextOciLayout Runtime, ContextOciLayout Frontend, ImmutableArray<ContextDeb> CapturedDebs, ImmutableArray<ContextReplacement> Replacements, ArchiveTransformSpec? Archive, ImmutableArray<ContextThemeInput> Themes, ContextHostInput? Entrypoint, ContextPlatform Platform, string KeycloakVersion = "26.7.2", string? ArchiveDestination = null, bool ThemeOnly = false, string? ExpectedRepairedCliSha256 = null)
+{
+    /// <summary>Only populated for the experimental Corretto profile. Never includes a repository or version range.</summary>
+    internal ImmutableArray<ContextApk> CapturedApks { get; init; } = [];
+}
 internal sealed record ContextMaterializationResult(string ContextPath, string ContextDigest, string ManifestDigest, int FileCount, long VerifiedBytes, string? RepairedCliSha256, string Entrypoint, ContextPlatform Platform, ImmutableDictionary<string, string> ExpectedFinalFiles, ImmutableArray<ContextSourceDirectory> FinalDirectories);
 internal sealed record ContextMaterializationLimits(long MaxFileBytes = 1024L * 1024 * 1024, long MaxAggregateBytes = 1024L * 1024 * 1024, int MaxFiles = 65536, TimeSpan Deadline = default)
 {
@@ -117,6 +123,9 @@ internal static class ContextMaterialization
 
             foreach (var deb in input.CapturedDebs.OrderBy(x => x.Name, StringComparer.Ordinal))
                 verified += await CopyVerifiedAsync(deb.Path, Rooted(stage, "debs/" + deb.Name), deb.Sha256, -1, FileMode644, limits, verified, token).ConfigureAwait(false);
+            foreach (var apk in input.CapturedApks.OrderBy(x => x.Name, StringComparer.Ordinal))
+                verified += await CopyVerifiedAsync(apk.Path, Rooted(stage, "apks/" + apk.Name), apk.Sha256, -1,
+                    FileMode644, limits, verified, token).ConfigureAwait(false);
             verified += await CopyLayoutAsync(input.Runtime, stage, limits, verified, token).ConfigureAwait(false);
             verified += await CopyLayoutAsync(input.Frontend, stage, limits, verified, token).ConfigureAwait(false);
             await WriteFixedFilesAsync(stage, input, entrypointPath, token).ConfigureAwait(false);
@@ -211,7 +220,10 @@ internal static class ContextMaterialization
 
     private static async Task WriteFixedFilesAsync(string stage, ContextMaterializationInput input, string entrypoint, CancellationToken token)
     {
-        var dockerfile = input.ThemeOnly ? $"# syntax=appsurface-frontend\nFROM appsurface-runtime\nCOPY --chown=1000:0 rootfs/opt/keycloak/ /opt/keycloak/\n" : $"# syntax=appsurface-frontend\nFROM appsurface-runtime\nCOPY debs/ /tmp/issue887-debs/\nRUN dpkg -i /tmp/issue887-debs/*.deb && dpkg --purge curl libcurl4t64 && rm -f /usr/bin/pebble && userdel ubuntu && useradd --uid 1000 --gid 0 --home-dir /opt/keycloak --shell /usr/sbin/nologin keycloak && rm -rf /tmp/issue887-debs\nCOPY --chown=1000:0 rootfs/opt/keycloak/ /opt/keycloak/\nENV KC_RUN_IN_CONTAINER=true\nEXPOSE 8080 8443 9000\nLABEL org.opencontainers.image.version=\"{input.KeycloakVersion}\"\nUSER 1000:0\nENTRYPOINT {JsonSerializer.Serialize(new[] { entrypoint })}\n";
+        var install = input.CapturedApks.IsEmpty
+            ? "COPY debs/ /tmp/issue887-debs/\nRUN dpkg -i /tmp/issue887-debs/*.deb && dpkg --purge curl libcurl4t64 && rm -f /usr/bin/pebble && userdel ubuntu && useradd --uid 1000 --gid 0 --home-dir /opt/keycloak --shell /usr/sbin/nologin keycloak && rm -rf /tmp/issue887-debs"
+            : "COPY apks/ /tmp/appsurface-apks/\nRUN apk --no-network --no-cache --repositories-file /dev/null add /tmp/appsurface-apks/*.apk && adduser -D -H -u 1000 -G root -h /opt/keycloak -s /sbin/nologin keycloak && rm -rf /tmp/appsurface-apks";
+        var dockerfile = input.ThemeOnly ? $"# syntax=appsurface-frontend\nFROM appsurface-runtime\nCOPY --chown=1000:0 rootfs/opt/keycloak/ /opt/keycloak/\n" : $"# syntax=appsurface-frontend\nFROM appsurface-runtime\n{install}\nCOPY --chown=1000:0 rootfs/opt/keycloak/ /opt/keycloak/\nENV KC_RUN_IN_CONTAINER=true\nEXPOSE 8080 8443 9000\nLABEL org.opencontainers.image.version=\"{input.KeycloakVersion}\"\nUSER 1000:0\nENTRYPOINT {JsonSerializer.Serialize(new[] { entrypoint })}\n";
         TemporaryDiskBudget.Account(Encoding.UTF8.GetByteCount(dockerfile) + 30);
         await File.WriteAllTextAsync(Path.Combine(stage, "Dockerfile"), dockerfile, new UTF8Encoding(false), token).ConfigureAwait(false);
         await File.WriteAllTextAsync(Path.Combine(stage, ".dockerignore"), "context-manifest.json\ninputs/\n", new UTF8Encoding(false), token).ConfigureAwait(false);
@@ -239,7 +251,10 @@ internal static class ContextMaterialization
     {
         Require(limits.MaxFileBytes is > 0 and <= 1024L * 1024 * 1024 && limits.MaxAggregateBytes is > 0 and <= 1024L * 1024 * 1024 && limits.MaxFiles is > 0 and <= 65536 && limits.EffectiveDeadline > TimeSpan.Zero && limits.EffectiveDeadline <= TimeSpan.FromSeconds(300), "Context bounds are unsupported.");
         Require(input.Platform is ContextPlatform.LinuxArm64 or ContextPlatform.LinuxAmd64, "Unsupported platform.");
-        Require(input.KeycloakVersion == "26.7.2", "Unsupported Keycloak version.");
+        Require(input.CapturedApks.IsEmpty ? input.KeycloakVersion == "26.7.2"
+            : input.KeycloakVersion == RuntimeUpdatePolicy.KeycloakVersion && !input.ThemeOnly && input.CapturedDebs.IsEmpty
+                && input.CapturedApks.Select(x => x.Name).Order(StringComparer.Ordinal)
+                    .SequenceEqual(RuntimeUpdatePolicy.Names.Select(x => x + ".apk").Order(StringComparer.Ordinal)), "Unsupported Keycloak runtime packages.");
         Require(input.Source.Files.Length <= limits.MaxFiles && input.Source.Files.Length > 0, "Source file count exceeds bound.");
         Require(input.Source.RootPath.Length > 0, "Source root is required.");
         if (input.Entrypoint is not null)

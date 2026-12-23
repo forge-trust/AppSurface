@@ -101,6 +101,10 @@ internal static partial class CoverageRunTestHosts
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
     private static partial Regex HostName();
 
+    // A Windows device name remains reserved even with a file extension.
+    [GeneratedRegex(@"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex WindowsDeviceName();
+
     /// <summary>
     /// Reads a project's host plan from the JSON printed by <c>dotnet msbuild -getProperty</c>.
     /// </summary>
@@ -139,13 +143,15 @@ internal static partial class CoverageRunTestHosts
     /// Splits a <c>TestHosts</c> property value into host names.
     /// </summary>
     /// <param name="value">A semicolon-separated list; white space is ignored, as the MSBuild override ignores it.</param>
+    /// <param name="ignoreInvalid">When splitting is explicitly disabled, keep valid names for resource item validation
+    /// and ignore invalid or duplicate entries. Never use this mode to construct a split plan.</param>
     /// <returns>The names in declared order; empty when the value is null or blank.</returns>
     /// <exception cref="FormatException">
-    /// A name does not start with a letter or digit, is not 1 to 64 characters of letters, digits, dot, underscore or
-    /// hyphen, is <see cref="DefaultHost"/>, or is listed twice (compared without regard to case, because VSTest
-    /// matches trait values that way).
+    /// In strict mode a name must start with a letter or digit and contain 1 to 64 letters, digits, dots,
+    /// underscores or hyphens. Trailing periods, Windows device names, <see cref="DefaultHost"/> and duplicates
+    /// are invalid. VSTest compares trait values without regard to case.
     /// </exception>
-    public static IReadOnlyList<string> ParseNames(string? value)
+    public static IReadOnlyList<string> ParseNames(string? value, bool ignoreInvalid = false)
     {
         var names = new List<string>();
         foreach (var raw in (value ?? string.Empty).Split(';'))
@@ -156,19 +162,22 @@ internal static partial class CoverageRunTestHosts
                 continue;
             }
 
-            if (!HostName().IsMatch(name))
+            string? problem = name switch
             {
-                throw new FormatException($"TestHosts name '{name}' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.");
-            }
-
-            if (string.Equals(name, DefaultHost, StringComparison.OrdinalIgnoreCase))
+                _ when !HostName().IsMatch(name) =>
+                    $"TestHosts name '{name}' must start with a letter or digit and be 1 to 64 letters, digits, '.', '_' or '-'.",
+                _ when name.EndsWith('.') || WindowsDeviceName().IsMatch(name) =>
+                    $"TestHosts name '{name}' cannot be a Windows device name or end in a period.",
+                _ when string.Equals(name, DefaultHost, StringComparison.OrdinalIgnoreCase) =>
+                    $"TestHosts must not list '{DefaultHost}'; that host always runs.",
+                _ when names.Contains(name, StringComparer.OrdinalIgnoreCase) =>
+                    $"TestHosts lists '{name}' more than once.",
+                _ => null,
+            };
+            if (problem is not null)
             {
-                throw new FormatException($"TestHosts must not list '{DefaultHost}'; that host always runs.");
-            }
-
-            if (names.Contains(name, StringComparer.OrdinalIgnoreCase))
-            {
-                throw new FormatException($"TestHosts lists '{name}' more than once.");
+                if (ignoreInvalid) continue;
+                throw new FormatException(problem);
             }
 
             names.Add(name);
@@ -244,6 +253,7 @@ internal static partial class CoverageRunTestHosts
             argument is "--filter" or "--list-tests" or "-t" or "--output" or "-o"
             || HasOptionValue(argument, "--filter")
             || HasOptionValue(argument, "--output")
+            || HasOptionValue(argument, "-o")
             || argument.Contains("TestCaseFilter", StringComparison.OrdinalIgnoreCase)
             || argument.Contains("OutDir=", StringComparison.OrdinalIgnoreCase)
             || WritesFixedFile(argument));
@@ -608,22 +618,6 @@ internal sealed partial class CoverageRunWorkflow
         }
     }
 
-    private static async Task<CoverageRunTestHostPlan?> SelectTestHostPlanAsync(ProjectRunContext context, CoverageRunProject project)
-    {
-        if (!context.TestHosts.Plans.TryGetValue(project.FullPath, out var plan))
-        {
-            return null;
-        }
-
-        if (CoverageRunTestHosts.StepAsideReason(context.Request, context.TestHosts, project, context.SkipBuildDuringTests) is not { } reason)
-        {
-            return plan;
-        }
-
-        await context.Console.WriteOutputAsync($"Test hosts: {project.RelativePath} runs in one host ({reason}).", context.CancellationToken);
-        return null;
-    }
-
     /// <summary>
     /// One project's run across its test hosts: list, check the partition, run each host, then combine what they wrote.
     /// </summary>
@@ -643,7 +637,6 @@ internal sealed partial class CoverageRunWorkflow
         CoverageRunHangPlan hangPlan,
         string logFile)
     {
-        private readonly SemaphoreSlim? _testProcessSlots = context.SlotsFor(entry.Project);
         private readonly CoverageRunScheduleEntry _entry = entry;
         private readonly CoverageRunProject _project = entry.Project;
         private readonly CoverageArtifactInventory? _inventory = context.Request.ArtifactSession?.Inventory;
@@ -667,8 +660,11 @@ internal sealed partial class CoverageRunWorkflow
                 return await ReportPartitionFailureAsync(planFailure);
             }
 
-            var runs = await Task.WhenAll(
-                plan.AllHosts.Select(host => GatedAsync(gate, () => RunHostAsync(host, hostListings[host].Count))));
+            var runs = await RunBatchAsync(gate, listings: false, (index, grant) =>
+            {
+                var host = plan.AllHosts[index];
+                return RunHostAsync(host, hostListings[host].Count, grant);
+            });
             await WriteCombinedLogAsync(runs);
             await CombineTestResultsAsync(runs);
 
@@ -713,18 +709,56 @@ internal sealed partial class CoverageRunWorkflow
             }
         }
 
-        /// <summary>Runs one listing or one host inside the project's host limit and, when shared, a test process slot.</summary>
-        private async Task<T> GatedAsync<T>(SemaphoreSlim gate, Func<Task<T>> work)
+        /// <summary>
+        /// Publish a ready batch as a unit. Waiting sibling commands consume no permits. With no
+        /// limits, retain the original host-then-process semaphore order and observe actual starts.
+        /// </summary>
+        private Task<T[]> RunBatchAsync<T>(
+            SemaphoreSlim gate, bool listings, Func<int, CoverageResourceGrant, Task<T>> work)
         {
-            await gate.WaitAsync(context.CancellationToken);
-            try
+            var dispatcher = context.Request.Dispatcher!;
+            // Listing grants were queued in project order. Executions become eligible only after partition validation.
+            var (jobs, grants) = listings
+                ? (context.Resources.Listings, context.State.ListingGrants)
+                : (context.Resources.Executions, context.Request.ResourceInputs is null
+                    ? null
+                    : dispatcher.Enqueue(context.Resources.Executions));
+            return Task.WhenAll(jobs.Select((job, index) => RunAsync(job, index)));
+
+            async Task<T> RunAsync(CoverageResourceJob job, int index)
             {
-                using var slot = await CoverageRunTestHosts.AcquireSlotAsync(_testProcessSlots, context.CancellationToken);
-                return await work();
-            }
-            finally
-            {
-                gate.Release();
+                if (grants is null)
+                {
+                    await gate.WaitAsync(context.CancellationToken);
+                    try
+                    {
+                        using var slot = await CoverageRunTestHosts.AcquireSlotAsync(context.TestProcessSlots, context.CancellationToken);
+                        using var observed = dispatcher.Observe(job);
+                        return await work(index, observed);
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }
+
+                using var grant = await grants[index];
+                context.State.Status = CoverageRunProjectExecutionStatus.Running;
+                try
+                {
+                    return await work(index, grant);
+                }
+                catch (ResourceMismatchException)
+                {
+                    // No command was launched against the changed output. The project fails
+                    // independently, without closing admission for unrelated projects.
+                    throw;
+                }
+                catch (Exception error)
+                {
+                    await context.Supervisor.AbortResourceRunAsync(error, grant);
+                    throw;
+                }
             }
         }
 
@@ -734,8 +768,8 @@ internal sealed partial class CoverageRunWorkflow
         /// <returns>Each host's listed tests, or the reason the hosts do not partition the project.</returns>
         private async Task<(Dictionary<string, IReadOnlyList<string>> Listings, string? Failure)> ListHostsAsync(SemaphoreSlim gate)
         {
-            var listings = await Task.WhenAll(
-                new string?[] { null }.Concat(plan.AllHosts).Select(host => GatedAsync(gate, () => ListAsync(host))));
+            var listings = await RunBatchAsync(gate, listings: true,
+                (index, grant) => ListAsync(index == 0 ? null : plan.AllHosts[index - 1], grant));
             var hostListings = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             if (listings[0] is not { } all)
             {
@@ -761,7 +795,7 @@ internal sealed partial class CoverageRunWorkflow
         /// The unfiltered listing is written under <c>hosts/_all</c>. A host name must start with a letter or digit, so
         /// no host's directory can take that name or the name of a file beside the host directories.
         /// </remarks>
-        private async Task<IReadOnlyList<string>?> ListAsync(string? host)
+        private async Task<IReadOnlyList<string>?> ListAsync(string? host, CoverageResourceGrant grant)
         {
             var directory = PathUtils.PathUnder(_hostsDirectory, host ?? "_all");
             Directory.CreateDirectory(directory);
@@ -773,6 +807,7 @@ internal sealed partial class CoverageRunWorkflow
                 {
                     "test", _project.FullPath, "--configuration", context.Request.Configuration, "--no-build", "--no-restore", "--nologo", "-tl:off", "--list-tests",
                 };
+                if (context.Request.ResourceInputs is { } inputs) args.AddRange(inputs.ListingArguments);
                 if (host is not null)
                 {
                     args.Add("--filter");
@@ -785,13 +820,9 @@ internal sealed partial class CoverageRunWorkflow
                     _entry.ExecutionIndex,
                     log: RelativeToOutput(listLog),
                     commandOptions: ["test", "--configuration", "--list-tests", "--filter"]);
-                var listed = await workflow._dependencies.ProcessRunner.RunAsync(
-                    new CoverageRunProcessRequest("dotnet", args, context.Resolution.SolutionDirectory, listLog, operation.ObserveBytes, operation.ReserveProcess())
-                    {
-                        // ParseListing reads the English header; this setting wins over VSLANG and the system language.
-                        EnvironmentOverrides = ListingEnvironment,
-                    },
-                    context.CancellationToken);
+                // ParseListing requires the English header even when a resource grant guards this listing.
+                var listed = await workflow.RunVerifiedCommandAsync(context, args, listLog, operation, grant,
+                    environmentOverrides: ListingEnvironment);
                 if (listed.ExitCode != 0 || !File.Exists(listLog))
                 {
                     return null;
@@ -814,7 +845,7 @@ internal sealed partial class CoverageRunWorkflow
         }
 
         /// <summary>Runs one host's tests on its own copy of the build output and normalizes its coverage.</summary>
-        private async Task<HostRun> RunHostAsync(string host, int listedTests)
+        private async Task<HostRun> RunHostAsync(string host, int listedTests, CoverageResourceGrant grant)
         {
             var hostDirectory = PathUtils.PathUnder(_hostsDirectory, host);
             var hostLog = PathUtils.PathUnder(hostDirectory, "dotnet-test.log");
@@ -874,9 +905,7 @@ internal sealed partial class CoverageRunWorkflow
                     skipBuildDuringTests: true,
                     hangPlan,
                     new CoverageRunTestHostArguments(CoverageRunTestHosts.Filter(host, plan.Hosts), copy));
-                var processResult = await workflow._dependencies.ProcessRunner.RunAsync(
-                    new CoverageRunProcessRequest("dotnet", args, context.Resolution.SolutionDirectory, hostLog, operation.ObserveBytes, operation.ReserveProcess()),
-                    context.CancellationToken);
+                var processResult = await workflow.RunVerifiedCommandAsync(context, args, hostLog, operation, grant, copy);
                 operation.Transition("finalizing");
                 var (normalization, json) = await NormalizeHostAsync(invocation);
                 return new HostRun(

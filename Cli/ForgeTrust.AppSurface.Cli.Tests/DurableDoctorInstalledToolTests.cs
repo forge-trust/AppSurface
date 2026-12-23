@@ -536,11 +536,13 @@ public sealed class DurableDoctorInstalledToolTests
                 throw new InvalidDataException($"The candidate CLI package depends on source package '{packageId}', but no matching project exists in its reference closure.");
             }
 
+            // The candidate pack already built the Release reference closure with this version
+            // in the private artifacts tree. Package those exact outputs without rebuilding them.
             var pack = CreateDotnetStartInfo(repositoryRoot, environment);
             AddArguments(pack,
                 "pack", project,
                 "--configuration", "Release",
-                "--no-restore",
+                "--no-build",
                 "--artifacts-path", artifactsPath,
                 "--output", feedPath,
                 "--verbosity", "quiet",

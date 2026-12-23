@@ -612,6 +612,7 @@ public sealed class CoverageDogfoodDiagnosticsTests
     [InlineData("native")]
     [InlineData("shared-cli")]
     [InlineData("lifecycle-cli")]
+    [InlineData("lifecycle-aspire")]
     public async Task PrintTestFilterWritesTheOrderedSelectionToStandardOutput(string lane)
     {
         var repositoryRoot = GitRepositoryRootResolver.FindRepositoryRoot(AppContext.BaseDirectory);
@@ -619,7 +620,7 @@ public sealed class CoverageDogfoodDiagnosticsTests
             ".github", "workflows", "native-coverage-test-selectors.txt");
         var selectors = File.ReadAllLines(selectorPath)
             .Select(line => line.Split('\t', 2))
-            .Where(entry => entry[0] == lane || entry[0] == "shared-cli")
+            .Where(entry => entry[0] == lane || (lane != "lifecycle-aspire" && entry[0] == "shared-cli"))
             .Select(entry => entry[1]);
 
         var (assembly, _) = FindDogfoodAssembly(repositoryRoot);

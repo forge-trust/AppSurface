@@ -121,12 +121,11 @@ internal static class EvidenceProducerIdentityBuilder
             ValidateRequest(request, deadline.Token);
             var root = CoverageRunOutputLease.NormalizePlatformPath(Path.GetFullPath(request.RepositoryRoot));
             stage = "repository";
-            var repositoryRoot = await GitAsync(root, ["rev-parse", "--show-toplevel"], deadline.Token).ConfigureAwait(false);
+            var (repositoryRoot, commonDirectoryPath) = await ReadRepositoryPathsAsync(root, deadline.Token).ConfigureAwait(false);
             repositoryRoot = CoverageRunOutputLease.NormalizePlatformPath(Path.GetFullPath(repositoryRoot));
             if (!string.Equals(repositoryRoot.TrimEnd(Path.DirectorySeparatorChar),
                     root.TrimEnd(Path.DirectorySeparatorChar), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 return Ineligible("reuse.identity.repository_mismatch", "The requested directory is not the repository root.");
-            var commonDirectoryPath = await GitAsync(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline.Token).ConfigureAwait(false);
             var commonPath = Path.GetFullPath(commonDirectoryPath);
             stage = "namespace";
             var commonInfo = new DirectoryInfo(commonPath);
@@ -465,6 +464,27 @@ internal static class EvidenceProducerIdentityBuilder
         // Windows has no Unix executable mode; its available read-only attribute still distinguishes file mode.
         if (OperatingSystem.IsWindows()) return (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0 ? 0x8124 : 0x81B6;
         return 0x8000 | (int)File.GetUnixFileMode(path);
+    }
+
+    /// <summary>Reads both repository paths in one Git invocation per identity observation.</summary>
+    /// <remarks>Git has no NUL delimiter for these fields. Resolve ambiguous multiline paths separately.</remarks>
+    private static async Task<(string RepositoryRoot, string CommonDirectory)> ReadRepositoryPathsAsync(
+        string root, CancellationToken token)
+    {
+        var paths = await GitAsync(root, ["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"], token)
+            .ConfigureAwait(false);
+        var fields = paths.Split('\n', 3);
+        if (fields.Length == 3)
+        {
+            fields =
+            [
+                await GitAsync(root, ["rev-parse", "--show-toplevel"], token).ConfigureAwait(false),
+                await GitAsync(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], token).ConfigureAwait(false),
+            ];
+        }
+        if (fields.Length != 2 || !Path.IsPathFullyQualified(fields[0]) || !Path.IsPathFullyQualified(fields[1]))
+            throw new InvalidOperationException("Git returned incomplete repository paths.");
+        return (fields[0].TrimEnd('\r'), fields[1]);
     }
 
     private static async Task<string[]> ReadExistingInventoryAsync(string root, CancellationToken token)
