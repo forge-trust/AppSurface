@@ -1545,8 +1545,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     private static string CallerWithCombine =>
         OriginalCaller.Replace("=> root;", "=> Path.Combine(root, \"child\");", StringComparison.Ordinal);
 
-    private static string LibraryWithConditionalPath(string condition) => $$"""
-        public class LibraryBase
+    private static string LibraryWithConditionalPath(string condition, string type = "LibraryBase") => $$"""
+        public class {{type}}
         {
         #if {{condition}}
             protected static class Path
@@ -1581,16 +1581,11 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(ReferenceOverrideSource.Metadata, "SHADOW", "Ordinary")]
-    [InlineData(ReferenceOverrideSource.Metadata, "!SHADOW", "Override")]
-    [InlineData(ReferenceOverrideSource.LocalTarget, "SHADOW", "Ordinary")]
-    [InlineData(ReferenceOverrideSource.LocalTarget, "!SHADOW", "Override")]
-    [InlineData(ReferenceOverrideSource.ImportedTarget, "SHADOW", "Ordinary")]
-    [InlineData(ReferenceOverrideSource.ImportedTarget, "!SHADOW", "Override")]
-    [InlineData(ReferenceOverrideSource.RestoredImport, "SHADOW", "Ordinary")]
-    [InlineData(ReferenceOverrideSource.RestoredImport, "!SHADOW", "Override")]
-    public async Task Operation_BindsEachCallerWithItsOwnReferenceProperties(
-        ReferenceOverrideSource source, string shadowCondition, string expectedCaller)
+    [InlineData(ReferenceOverrideSource.Metadata)]
+    [InlineData(ReferenceOverrideSource.LocalTarget)]
+    [InlineData(ReferenceOverrideSource.ImportedTarget)]
+    [InlineData(ReferenceOverrideSource.RestoredImport)]
+    public async Task Operation_BindsEachCallerWithItsOwnReferenceProperties(ReferenceOverrideSource source)
     {
         static string ConsumerProject(string metadata = "", string targets = "") => $"""
             <Project Sdk="Microsoft.NET.Sdk">
@@ -1610,7 +1605,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                   </PropertyGroup>
                 </Project>
                 """,
-            ["Library/LibraryBase.cs"] = LibraryWithConditionalPath(shadowCondition),
+            // Both polarities share one reference graph. Each caller must bind exactly one real Path.Combine.
+            ["Library/LibraryBase.cs"] = LibraryWithConditionalPath("SHADOW"),
+            ["Library/InverseBase.cs"] = LibraryWithConditionalPath("!SHADOW", "InverseBase"),
             ["Override/Variant.targets"] = $"<Project>{ChooseLibraryVariant}</Project>",
             ["Ordinary/Ordinary.csproj"] = ConsumerProject(),
             ["Override/Override.csproj"] = source switch
@@ -1623,26 +1620,36 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                     """),
                 _ => throw new ArgumentOutOfRangeException(nameof(source)),
             },
-            ["Ordinary/Caller.cs"] = OriginalCaller,
-            ["Override/Caller.cs"] = OriginalCaller,
         };
         await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
-        await repository.CreateBranchAsync("reference-properties", new Dictionary<string, string>(StringComparer.Ordinal)
+        // These calls are new. There is no prior occurrence to pair or baseline compiler context to load.
+        var callers = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var name in new[] { "Ordinary", "Override" })
         {
-            ["Ordinary/Caller.cs"] = CallerWithCombine,
-            ["Override/Caller.cs"] = CallerWithCombine,
-        });
+            callers[$"{name}/Caller.cs"] = CallerWithCombine;
+            callers[$"{name}/Inverse.cs"] = CallerWithCombine.Replace("Caller : LibraryBase", "Inverse : InverseBase", StringComparison.Ordinal);
+        }
+        await repository.CreateBranchAsync("reference-properties", callers);
         var result = await repository.RunPullRequestAsync();
 
-        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
+        AssertExitCode(result, 1);
+        var diagnostics = result.StandardError.ReplaceLineEndings("\n").Split('\n')
+            .Where(line => line.StartsWith("Path policy:", StringComparison.Ordinal));
+        Assert.Collection(diagnostics,
+            line => AssertBinding(line, "Ordinary", "Caller.cs"),
+            line => AssertBinding(line, "Override", "Inverse.cs"));
+        Assert.DoesNotContain("materializing base snapshots", result.StandardOutput, StringComparison.Ordinal);
         // Only the two consumers and their library belong to this matrix. Even an
         // unselected nested project or script adds SDK work in every configuration.
         Assert.Contains("head Release: evaluating 3 projects", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("head Release: evaluating 0 file-based entries", result.StandardOutput, StringComparison.Ordinal);
-        Assert.Contains($"{expectedCaller}/Caller.cs:", diagnostic, StringComparison.Ordinal);
-        Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
-        Assert.Contains($"{expectedCaller}/{expectedCaller}.csproj|net10.0|Debug", diagnostic, StringComparison.Ordinal);
-        Assert.Contains($"{expectedCaller}/{expectedCaller}.csproj|net10.0|Release", diagnostic, StringComparison.Ordinal);
+        static void AssertBinding(string diagnostic, string project, string file)
+        {
+            Assert.Contains($"{project}/{file}:", diagnostic, StringComparison.Ordinal);
+            Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
+            Assert.Contains($"{project}/{project}.csproj|net10.0|Debug", diagnostic, StringComparison.Ordinal);
+            Assert.Contains($"{project}/{project}.csproj|net10.0|Release", diagnostic, StringComparison.Ordinal);
+        }
     }
 
     [Theory]

@@ -2075,19 +2075,10 @@ public sealed class LocalEvidenceWorkflowTests(
     {
         var root = TestPathUtils.PathUnder(parent ?? _root, Guid.NewGuid().ToString("N"));
         // Copy the full repository so each case keeps a private, remote-free Git state.
-        CopyRepositoryTree(repositoryTemplate.Root, root);
+        TestGitCommandRunner.CopyFixtureRepository(repositoryTemplate.Root, root);
         var nuGetConfigPath = TestPathUtils.PathUnder(root, ".git", "fixture-nuget.config");
         await File.WriteAllTextAsync(nuGetConfigPath, "<configuration />");
         return new Fixture(root, repositoryTemplate.Head, nuGetConfigPath, repositoryTemplate.ProbeSdkAsync);
-    }
-
-    private static void CopyRepositoryTree(string source, string destination)
-    {
-        Directory.CreateDirectory(destination);
-        foreach (var directory in Directory.EnumerateDirectories(source))
-            CopyRepositoryTree(directory, TestPathUtils.PathUnder(destination, Path.GetFileName(directory)));
-        foreach (var file in Directory.EnumerateFiles(source))
-            File.Copy(file, TestPathUtils.PathUnder(destination, Path.GetFileName(file)));
     }
 
     private async Task<bool> CreateExternalPackageDirectoryLinkAsync(Fixture fixture)

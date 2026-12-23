@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -1183,11 +1184,16 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Theory]
-    [InlineData("First/Directory.Build.rsp")]
-    [InlineData("First/MSBuild.rsp")]
-    public async Task LoadAsync_PreservesResponseFileSymbolsWhileOtherOwnersBatch(string responseFile)
+    [InlineData("First/Directory.Build.rsp", "compiler,outputs")]
+    [InlineData("First/Directory.Build.rsp", "compiler;outputs")]
+    [InlineData("First/Directory.Build.rsp", "compiler%3Boutputs")]
+    [InlineData("First/MSBuild.rsp", "compiler,outputs")]
+    public async Task LoadAsync_IsolatesResponseFileAndBatchCapturesInEscapedScratch(string responseFile, string scratchName)
     {
-        using var scratch = new ScratchDirectory();
+        using var scratch = new ScratchDirectory(scratchName);
+        // Both paths must keep the entire scratch name. Truncation would replace this sibling.
+        var sibling = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        await File.WriteAllTextAsync(sibling, "preserve");
         var snapshot = scratch.Snapshot;
         const string source = "First/Source.cs";
         WriteFile(snapshot, responseFile, "-p:DefineConstants=FROM_RESPONSE");
@@ -1209,8 +1215,12 @@ public sealed class PathPolicyCompilerContextTests
             """);
         WriteFile(snapshot, "Third/Source.cs", "public class Third { }");
 
-        var contexts = await scratch.LoadAsync([source, "Second/Source.cs", "Third/Source.cs"]);
+        var progress = new List<string>();
+        var contexts = await scratch.LoadAsync([source, "Second/Source.cs", "Third/Source.cs"], reportProgress: progress.Add);
 
+        Assert.Equal("preserve", await File.ReadAllTextAsync(sibling));
+        Assert.Equal(["captured project context 1", "captured project context 2", "captured project context 3"],
+            progress.Where(message => message.StartsWith("captured project context ", StringComparison.Ordinal)));
         Assert.Equal(["First", "Second", "Third"], contexts.Select(GetDeclaredTypeName));
         var finding = Assert.Single(PathPolicyRules.Scan(contexts[0].Model, CancellationToken.None));
         Assert.Equal("Path.Combine", finding.Rule);
@@ -1512,14 +1522,28 @@ public sealed class PathPolicyCompilerContextTests
         WriteSelectedConsumer("WebProfileOnly", metadata: "GlobalPropertiesToRemove=\";WebPublishProfileFile\"");
         WriteSelectedConsumer("EmptyOverrides", metadata: "AdditionalProperties=\"\" SkipGetTargetFrameworkProperties=\"false\"");
         WriteSelectedConsumer("Replace", metadata: "Properties=\"Variant=Custom\"", dependencyType: "CustomLibrary");
-        WriteSelectedConsumer("Platform", metadata: "SetPlatform=\"Platform=AnyCPU\"");
-        WriteSelectedConsumer("Config", metadata: "SetConfiguration=\"Configuration=Release\"");
-        WriteSelectedConsumer("Remove", metadata: "GlobalPropertiesToRemove=\"WebPublishProfileFile;Variant\"");
-        WriteSelectedConsumer("Undefine", metadata: "UndefineProperties=\"Variant\"");
+        // These switches only change eligibility. Check the real SDK inventory for each one.
+        // Replace, the bridges and the restored references still compile both assembly variants.
+        var overrides = new Dictionary<string, string>
+        {
+            ["Platform"] = "SetPlatform=\"Platform=AnyCPU\"",
+            ["Config"] = "SetConfiguration=\"Configuration=Release\"",
+            ["Remove"] = "GlobalPropertiesToRemove=\"WebPublishProfileFile;Variant\"",
+            ["Undefine"] = "UndefineProperties=\"Variant\"",
+        };
+        foreach (var (name, metadata) in overrides)
+            WriteConsumer(name, "Library", metadata, "Library");
 
         selected.Sort(StringComparer.Ordinal);
         var contexts = await scratch.LoadAsync(selected.Select(name => $"{name}/Source.cs").ToArray());
 
+        var inventoryPath = Assert.Single(Directory.EnumerateFiles(scratch.CompilerScratch, "path-policy-items-*.result.json"));
+        var inventory = JsonSerializer.Deserialize<ProjectInventory[]>(await File.ReadAllTextAsync(inventoryPath))!;
+        foreach (var name in overrides.Keys)
+        {
+            var project = Assert.Single(inventory, item => Path.GetFileNameWithoutExtension(item.ProjectPath) == name);
+            Assert.False(project.CanBatch, name);
+        }
         Assert.Equal(selected, contexts.Select(GetDeclaredTypeName));
         Assert.All(contexts, context => Assert.DoesNotContain(context.Model.Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
@@ -1947,48 +1971,6 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Contains("Child restore failed", error.Message, StringComparison.Ordinal);
         Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 0, Individual: 0, ForcedCaptures: 0, Restores: 2),
             scratch.Stages);
-    }
-
-    [Theory]
-    [InlineData("compiler,outputs")]
-    [InlineData("compiler;outputs")]
-    [InlineData("compiler%3Boutputs")]
-    public async Task LoadAsync_WritesResponseFileInventoryOnlyInsideScratch(string scratchName)
-    {
-        using var scratch = new ScratchDirectory(scratchName);
-        WriteFile(scratch.Snapshot, "App/Directory.Build.rsp", "-p:DefineConstants=FROM_RESPONSE");
-        WriteFile(scratch.Snapshot, "App/App.csproj", MinimalSdkProject);
-        WriteFile(scratch.Snapshot, "App/A.cs", "public class A { }");
-        var sibling = TestPathUtils.PathUnder(scratch.Root, "compiler");
-        await File.WriteAllTextAsync(sibling, "preserve");
-
-        var contexts = await scratch.LoadAsync(["App/A.cs"]);
-
-        Assert.Equal("preserve", await File.ReadAllTextAsync(sibling));
-        Assert.Equal("A", GetDeclaredTypeName(Assert.Single(contexts)));
-        Assert.Equal(2, scratch.Stages.ResponseFileQueries);
-    }
-
-    [Theory]
-    [InlineData("compiler,outputs")]
-    [InlineData("compiler;outputs")]
-    [InlineData("compiler%3Boutputs")]
-    public async Task LoadAsync_PreservesPropertySeparatorsInBatchScratchPaths(string scratchName)
-    {
-        using var scratch = new ScratchDirectory(scratchName);
-        WriteFile(scratch.Snapshot, "First/First.csproj", MinimalSdkProject);
-        WriteFile(scratch.Snapshot, "First/A.cs", "public class A { }");
-        WriteFile(scratch.Snapshot, "Second/Second.csproj", MinimalSdkProject);
-        WriteFile(scratch.Snapshot, "Second/B.cs", "public class B { }");
-
-        var progress = new List<string>();
-        var contexts = await scratch.LoadAsync(["First/A.cs", "Second/B.cs"], reportProgress: progress.Add);
-
-        Assert.Equal(["captured project context 1", "captured project context 2"],
-            progress.Where(message => message.StartsWith("captured project context ", StringComparison.Ordinal)));
-        Assert.Equal(["A", "B"], contexts.Select(GetDeclaredTypeName));
-        Assert.Equal(1, scratch.Stages.Batches);
-        Assert.Equal(0, scratch.Stages.Individual);
     }
 
     [Fact]

@@ -128,16 +128,23 @@ choose a Git object format own their working copies.
 The [screenshot baseline tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselineGitFixtureTests.cs)
 copy their small committed tree, including its index and objects. Each case creates its own patch
 commit and verifies the resulting Git identity. Stage new paths explicitly for additions and renames.
-Tracked replacements can use a single `git commit --all`.
+Tracked replacements can use a single `git commit --all`. The
+[native workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
+commit their two revisions once and [copy the repository](../tests/ForgeTrust.AppSurface.Testing/README.md)
+before any restore. Copying `obj` would carry absolute paths into other cases. Each test still runs
+its own Git and SDK operations against the private tree when the scenario requires them.
 
 In [Aspire compiler tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPolicyCompilerContextTests.cs),
 consumers of the same source-built packages can share a compiler workspace. Verify each owner's
-assembly binding and keep its restore inputs separate from other versions.
+assembly binding and keep its restore inputs separate from other versions. Opposite preprocessor
+conditions can share a graph when distinct source files identify each expected diagnostic. Keep
+separate Git snapshots for tests that depend on which input changed.
 The `path-policy` host runs the compiler and [repository scan](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
 collections on the two existing xUnit threads. The `native-consumer` host runs
 [local evidence tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
 that need exclusive access to process state. Keep candidate packaging together because those
-tests share checkout outputs.
+tests share checkout outputs. The [native candidate fixture](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeCandidateFixture.cs)
+shares the archive and committed consumer across cases. Keep the install, proof and mutated files private.
 
 Add a host when a serial collection or one long serial class is the last thing running in a
 project that otherwise finishes much earlier. Check the per-host durations that `dotnet test` prints

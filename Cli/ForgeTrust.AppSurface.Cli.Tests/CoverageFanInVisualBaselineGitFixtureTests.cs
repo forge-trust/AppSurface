@@ -42,12 +42,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         internal async Task<CoverageSourceIdentity> CopyToAsync(string repository)
         {
             var source = await _source.Value;
-            foreach (var file in Directory.EnumerateFiles(Repository, "*", SearchOption.AllDirectories))
-            {
-                var target = TestPathUtils.PathUnder(repository, Path.GetRelativePath(Repository, file));
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Copy(file, target);
-            }
+            TestGitCommandRunner.CopyFixtureRepository(Repository, repository);
             return source;
         }
 

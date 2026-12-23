@@ -790,8 +790,11 @@ restores its synthetic Aspire paths at collection teardown. Tests that build or 
 package outputs share a [collection](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeEvidenceValidationTests.cs)
 so they run one at a time alongside independent tests. The Linux collector sets
 `APPSURFACE_TAMPER_TEST_PACKAGE` to the verified CLI archive so [tamper tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeConsumerTamperTests.cs)
-can install a private copy without repeating the pack step. Without a supplied archive, their class
-fixture packs a single candidate. Every mutation still has its own installation and scratch directory.
+can install a private copy without repeating the pack step. By default, a
+[collection fixture](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeCandidateFixture.cs)
+packs the checkout CLI once for both validation and tamper cases. An explicit tamper package or
+`APPSURFACE_TAMPER_TEST_REPOSITORY` applies only to tamper tests. The fixture copies the clean
+consumer history before mutations. Installations, proof output and scratch remain private to each case.
 The [Docs redirect tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsSourceRouteRedirectTests.cs),
 [consumer layout tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsConsumerLayoutPlaywrightTests.cs)
 and [light-theme tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsStyleTokenPlaywrightTests.cs)
@@ -813,8 +816,11 @@ own producer bundles and outputs. Use an independent checkout for any test that 
 [Fan-in fixtures](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureSource.cs) share only
 the expected SDK version for unpinned temporary projects. Every commit gets a new source identity.
 [Native workflow tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
-restore the consumer solution for builds and executions. Cases that require rejection before collection
-can omit the restore and check for rejection before a collector starts.
+copy a clean two-commit history and restore inside the copy for builds and executions. Cases that
+require rejection before collection can omit the restore. One primary capture covers both the single-
+and two-project native producers declared in its policy. Each producer still runs, projects the exact
+collector bytes and imports into a separate directory. The stale-binary test also checks that a failing
+rebuild leaves diagnostics without publishing a capture.
 
 The [CLI test assembly](../../Cli/ForgeTrust.AppSurface.Cli.Tests/AssemblyInfo.cs) limits xUnit to two
 concurrent collections. Its private `APPSURFACE_ARTIFACT_HOME` keeps synthetic runs out of the
@@ -834,8 +840,10 @@ change server settings need their own container. Socket tests count disconnect t
 
 The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
 uses private build outputs, package cache and feed. Its candidate build produces the Release
-dependency binaries. The dependency pack steps use `--no-build` against those same private outputs
-and the same candidate version. The installed package and dependency byte checks still apply.
+dependency binaries. The test packs the CLI's declared first-party dependencies transitively with
+`--no-build` against those same private outputs and version. When the CLI bundles PostgreSQL, only
+the provider archive is needed to check the bundled DLL against the build and installed tool.
+Its own dependencies enter the feed only when required by the CLI's install graph.
 The [child protocol tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceChildProtocolCoverageTests.cs)
 serialize real process and pipe checks.
 
@@ -1135,7 +1143,7 @@ The installed-consumer producer has a 1,800-second declared deadline. It install
 
 Use `reuse-package-proof` to validate a packed candidate CLI and an independent package-only prepared host. It checks candidate archive identity and dependency closure, installs the packed tool, and runs the host and CLI reuse assertions. The [local producer reuse guide](../../guides/evidence-reuse.md) explains the reuse contract, adoption choices, and pitfalls.
 
-The validator copies the [packed host fixture](./fixtures/packed-host/Program.cs) and its shared [PackedHostProof contract](./fixtures/packed-host/PackedHostProof.cs) into proof scratch and fills in the exact candidate version in its [project template](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-host/PackedHost.csproj.template). The contract keeps the five flat named-host fields aligned across the package-only writer, validator, and tests while preserving canonical plan and manifest JSON. For each built and published host run, the validator constructs the exact `host-proof.json` path beneath its proof root with `PathUtils.PathUnder` under the [filesystem path policy](../../CONTRIBUTING.md#filesystem-paths), then passes that file path followed by the expected assembly IDs. The package-only host derives its run root from the proof file's parent and writes the proof to that exact path. The validator reads that same file, derives the run root from its parent for retained-artifact checks, and verifies the reported assembly paths and hashes against the candidate archives.
+The validator copies the [packed host fixture](./fixtures/packed-host/Program.cs) and its shared [PackedHostProof contract](./fixtures/packed-host/PackedHostProof.cs) into proof scratch and fills in the exact candidate version in its [project template](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-host/PackedHost.csproj.template). The contract keeps the five flat named-host fields aligned across the package-only writer, validator, and tests while preserving canonical plan and manifest JSON. The validator builds the framework-dependent Release host once and uses `publish --no-build` with the same settings. Keep the build and publish properties aligned when changing this fixture. For each built and published host run, the validator constructs the exact `host-proof.json` path beneath its proof root with `PathUtils.PathUnder` under the [filesystem path policy](../../CONTRIBUTING.md#filesystem-paths), then passes that file path followed by the expected assembly IDs. The package-only host derives its run root from the proof file's parent and writes the proof to that exact path. The validator reads that same file, derives the run root from its parent for retained-artifact checks, and verifies the reported assembly paths and hashes against the candidate archives.
 
 For #966, the prepared-host journey executes a real fresh HTTP run from a named plan after canonical JSON round-trip. Its warm prepared run uses the legacy path-selected 1.1 plan and must restore the first run's receipt. The proof checks the first manifest against the named plan, checks the retained HTTP artifact, and checks that the warm manifest is 1.1 and names the first manifest digest as its receipt origin. This establishes that named selection changes plan identity while leaving producer reuse keys unchanged. The fixture remains package-only and uses explicit resource and producer registrations.
 
@@ -1151,6 +1159,8 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 Pass `--no-restore true` after restoring every candidate project with the locked graph. The build workflow uses this option to prepare the entire packed-journey feed on each native runner before starting coverage collection.
 
 The native acceptance workflow uses `neutral` to prepare the CLI and four coverage libraries (Core, Evidence.Contracts, Evidence.Coverage and Coverage), then `extend-neutral` to add four reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
+
+In a fresh `reuse` feed built from source, [feed preparation](./PackedCandidateFeed.cs) packs the CLI first. The six libraries bundled by the CLI use `pack --no-build` against that same Release build. Readiness and Aspire still build independently. Supplying a CLI archive or extending an existing feed provides no such build outputs. The [admission check](./EvidenceReusePackageAdmission.cs) compares the packaged DLLs with the bundled bytes before accepting a feed.
 
 Feed preparation checks the complete mode-specific archive inventory before writing. A missing neutral prerequisite or an existing reuse archive reports the affected package ID. Newly built packages are stamped with the supplied full commit. A pack command failure reports the stage and exit code and includes the redacted output retained under `pack-logs`.
 
