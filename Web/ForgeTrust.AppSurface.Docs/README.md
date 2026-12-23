@@ -3902,13 +3902,20 @@ trust:
 
 ## Dependency security boundary
 
-The coordinated response to [GHSA-pgww-w46g-26qg](https://github.com/advisories/GHSA-pgww-w46g-26qg) upgrades the HTML parsing and sanitization graph without changing the AppSurface Docs public API, registration sequence, configuration, or consumer usage. The package restores these exact versions from the repository's [central package version catalog](../../Directory.Packages.props):
+AppSurface Docs uses the patched HTML parser for the [duplicate attribute denial of service](https://github.com/AngleSharp/AngleSharp/security/advisories/GHSA-h5fx-ppwm-hhh5)
+and [mutation XSS](https://github.com/AngleSharp/AngleSharp/security/advisories/GHSA-cgp3-27rh-pcp2) advisories.
+The sanitizer update also covers [CSS class filtering](https://github.com/mganss/HtmlSanitizer/security/advisories/GHSA-8crh-89q9-8jfm)
+and [style element processing](https://github.com/mganss/HtmlSanitizer/security/advisories/GHSA-c6vv-7gh5-8942).
+The [Docs allowlist](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs/Services/AppSurfaceDocsHtmlSanitizer.cs) leaves both of those features disabled.
 
-- `AngleSharp` `[1.7.1]`
-- `HtmlSanitizer` `[9.2.995]`
-- `AngleSharp.Css` `[1.0.1]`
+The [central package catalog](../../Directory.Packages.props) pins all three dependencies together.
+Existing applications can keep their registration and configuration unchanged.
 
-The exact pins are intentional: `HtmlSanitizer` and `AngleSharp.Css` must be upgraded as a compatible pair, and the brackets prevent NuGet from silently selecting a different dependency graph. The [package artifact verification workflow](../../packages/README.md#maintainer-notes) requires every Docs dependency container in a stable package to contain all three exact identities once, rejecting missing, duplicate, versionless, prerelease, or ranged entries. It also restores the freshly packed Docs artifact in an independent locked consumer and records its mapped source configuration, lock file, assets graph, and SHA-512 evidence. [Issue #682](https://github.com/forge-trust/AppSurface/issues/682) landed this stable graph; it is not permission to loosen the pins.
+- `AngleSharp` `[1.11.3]`
+- `HtmlSanitizer` `[11.0.103]`
+- `AngleSharp.Css` `[1.6.1]`
+
+Upgrade `HtmlSanitizer`, `AngleSharp`, and `AngleSharp.Css` together. The brackets prevent NuGet from silently selecting a different dependency graph. The [package artifact verification workflow](../../packages/README.md#maintainer-notes) requires every Docs dependency container in a stable package to contain all three exact identities once, rejecting missing, duplicate, versionless, prerelease, or ranged entries. It also restores the freshly packed Docs artifact in an independent locked consumer and records its mapped source configuration, lock file, assets graph, and SHA-512 evidence. [Issue #682](https://github.com/forge-trust/AppSurface/issues/682) established the stable graph verification policy.
 
 If an adopter's central package policy conflicts with any of these versions, do not use `VersionOverride`, remove the equality brackets, or widen only one dependency. Align the application's entire trio to the exact graph above. A locally successful restore with a loosened range is not supported compatibility evidence. Maintainers proving the packed graph must follow the [#682 package-proof sequence](../../packages/README.md#issue-682-package-proof).
 

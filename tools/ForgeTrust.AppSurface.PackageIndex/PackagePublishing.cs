@@ -60,7 +60,7 @@ internal sealed class CliWrapCommandRunner : IExternalCommandRunner
             try
             {
                 var result = await capturedCommand.ExecuteAsync(
-                    configureStartInfo: null,
+                    configureProcessStartInfo: null,
                     configureProcess: process =>
                     {
                         if (!request.CapturePolicy.CompleteOnProcessExit) return;

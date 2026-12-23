@@ -3253,7 +3253,7 @@ public class AppSurfaceDocsViewsTests
 
         var heading = Assert.Single(headings);
         Assert.Equal("Quickstart", heading.TextContent.Trim());
-        Assert.Null(heading.Id);
+        Assert.False(heading.HasAttribute("id"));
         Assert.Contains("Start here.", html);
         Assert.DoesNotContain("id=\"quickstart\"", html);
     }
@@ -3290,7 +3290,7 @@ public class AppSurfaceDocsViewsTests
         var document = new AngleSharp.Html.Parser.HtmlParser().ParseDocument(html);
         var heading = Assert.Single(document.QuerySelectorAll("h1"));
 
-        Assert.Null(heading.Id);
+        Assert.False(heading.HasAttribute("id"));
         Assert.Equal("Example", heading.TextContent.Trim());
         Assert.Contains("Example body", html);
         Assert.DoesNotContain("id=\"example-api\"", html);
