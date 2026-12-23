@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -7,9 +6,16 @@ using System.Text.Json.Nodes;
 
 namespace ForgeTrust.AppSurface.PackageIndex.Tests;
 
-public sealed class TailwindNativeConsumerWorkflowTests : IDisposable
+public sealed class TailwindNativeConsumerWorkflowTests : IAsyncLifetime, IClassFixture<TailwindRepositorySeed>
 {
     private readonly string _root = TestPathUtils.PathUnder(TailwindTestPaths.TemporaryRoot, "tailwind-native-consumer-workflow", Guid.NewGuid().ToString("N"));
+    private readonly TailwindRepositorySeed _source;
+    private bool _usesSource;
+
+    public TailwindNativeConsumerWorkflowTests(TailwindRepositorySeed source)
+    {
+        _source = source;
+    }
 
     [Fact]
     public void ProducerClosure_MustMatchTheValidatedPackagePlan()
@@ -308,7 +314,7 @@ public sealed class TailwindNativeConsumerWorkflowTests : IDisposable
 
         var result = await TailwindNativeConsumerWorkflow.RunAsync(producer.Repository, producer.Bundle, producer.ManifestPath,
             ReleaseOptions(producer, CurrentRid(), "lock-closure", report), runner, CancellationToken.None,
-            ValidateFixtureProducerArtifactsAsync, TestPathUtils.PathUnder(FindRepositoryRoot(), TailwindConsumerLock.RelativeTemplatePath));
+            ValidateFixtureProducerArtifactsAsync, TestPathUtils.PathUnder(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), TailwindConsumerLock.RelativeTemplatePath));
 
         Assert.False(result.Succeeded);
         Assert.Empty(runner.Requests);
@@ -439,10 +445,8 @@ public sealed class TailwindNativeConsumerWorkflowTests : IDisposable
 
     private async Task<ProducerBundle> CreateProducerBundleAsync()
     {
-        var sourceRepository = FindRepositoryRoot();
-        var repository = TestPathUtils.PathUnder(_root, "clean-source-" + Guid.NewGuid().ToString("N"));
-        await CloneSourceAsync(sourceRepository, repository);
-        var commit = await RunGitAsync(repository, "rev-parse");
+        var (repository, commit) = await _source.CheckoutAsync();
+        _usesSource = true;
         var bundle = TestPathUtils.PathUnder(_root, "producer-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(bundle);
         var sourceManifest = CreateSyntheticReleaseManifest();
@@ -560,39 +564,6 @@ public sealed class TailwindNativeConsumerWorkflowTests : IDisposable
         var entry = archive.CreateEntry(name);
         using var stream = entry.Open();
         stream.Write(bytes);
-    }
-
-    private static string FindRepositoryRoot()
-    {
-        var current = new DirectoryInfo(AppContext.BaseDirectory);
-        while (current is not null && !File.Exists(Path.Combine(current.FullName, "packages", "package-index.yml")))
-            current = current.Parent;
-        return current?.FullName ?? throw new DirectoryNotFoundException("Could not locate the repository root.");
-    }
-
-    private static async Task<string> RunGitAsync(string directory, string argument)
-    {
-        var start = new ProcessStartInfo("git") { WorkingDirectory = directory, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        start.ArgumentList.Add(argument);
-        start.ArgumentList.Add("HEAD");
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start git.");
-        var output = await process.StandardOutput.ReadToEndAsync();
-        var error = await process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        if (process.ExitCode != 0) throw new InvalidOperationException(error);
-        return output.Trim();
-    }
-
-    private static async Task CloneSourceAsync(string source, string destination)
-    {
-        var start = new ProcessStartInfo("git") { WorkingDirectory = source, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        foreach (var argument in new[] { "clone", "--local", "--no-hardlinks", "--quiet", source, destination })
-            start.ArgumentList.Add(argument);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start git clone.");
-        var output = await process.StandardOutput.ReadToEndAsync();
-        var error = await process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        if (process.ExitCode != 0) throw new InvalidOperationException($"git clone failed: {error}{output}");
     }
 
     private sealed class RecordingExternalCommandRunner(ExternalCommandResult result) : IExternalCommandRunner
@@ -797,9 +768,18 @@ public sealed class TailwindNativeConsumerWorkflowTests : IDisposable
         return path;
     }
 
-    public void Dispose()
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
     {
-        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+        try
+        {
+            if (_usesSource) await _source.AssertCleanAsync();
+        }
+        finally
+        {
+            if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+        }
     }
 
     private sealed class LocalProofRunner(bool fail = false) : ICommandRunner

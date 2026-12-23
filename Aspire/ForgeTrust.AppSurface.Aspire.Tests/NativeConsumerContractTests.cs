@@ -158,18 +158,17 @@ public sealed class NativeConsumerContractTests
     public void JUnitContract_RequiresIndependentSuiteCounts()
     {
         var passing = XElement.Parse("<testsuite tests='2' failures='1' errors='1' skipped='0'><testcase name='failed'><failure /></testcase><testcase name='errored'><error /></testcase></testsuite>");
-        var cases = passing.Elements("testcase").ToArray();
-        InstalledConsumerProducer.ValidateJUnitCountsForTests(passing, cases);
+        ValidationProof.ValidateJUnitCounts(passing);
 
         foreach (var attribute in new[] { "tests", "failures", "errors", "skipped" })
         {
             var invalid = new XElement(passing);
             invalid.SetAttributeValue(attribute, attribute == "skipped" ? "1" : "0");
-            Assert.Throws<InvalidDataException>(() => InstalledConsumerProducer.ValidateJUnitCountsForTests(invalid, invalid.Elements("testcase").ToArray()));
+            Assert.Throws<InvalidDataException>(() => ValidationProof.ValidateJUnitCounts(invalid));
         }
 
         var suites = XElement.Parse("<testsuites><testsuite tests='1' failures='0' errors='0' skipped='0'><testcase name='ok' /></testsuite></testsuites>");
-        InstalledConsumerProducer.ValidateJUnitCountsForTests(suites, suites.Descendants("testcase").ToArray());
+        ValidationProof.ValidateJUnitCounts(suites);
     }
 
     [Fact]
@@ -178,10 +177,10 @@ public sealed class NativeConsumerContractTests
         var missingCounters = XElement.Parse("<testsuite><testcase name='missing counters' /></testsuite>");
         var zeroWithCase = XElement.Parse("<testsuite tests='0' failures='0' errors='0' skipped='0'><testcase name='unexpected case' /></testsuite>");
 
-        Assert.Throws<InvalidDataException>(() => InstalledConsumerProducer.ValidateJUnitCountsForTests(missingCounters, missingCounters.Elements("testcase").ToArray()));
-        Assert.Throws<InvalidDataException>(() => InstalledConsumerProducer.ValidateJUnitCountsForTests(zeroWithCase, zeroWithCase.Elements("testcase").ToArray()));
-        InstalledConsumerProducer.ValidateJUnitCountsForTests(
-            XElement.Parse("<testsuites><testsuite tests='0' failures='0' errors='0' skipped='0' /></testsuites>"), []);
+        Assert.Throws<InvalidDataException>(() => ValidationProof.ValidateJUnitCounts(missingCounters));
+        Assert.Throws<InvalidDataException>(() => ValidationProof.ValidateJUnitCounts(zeroWithCase));
+        ValidationProof.ValidateJUnitCounts(
+            XElement.Parse("<testsuites><testsuite tests='0' failures='0' errors='0' skipped='0' /></testsuites>"));
     }
 
     [Fact]
@@ -215,7 +214,7 @@ public sealed class NativeConsumerContractTests
         suite.SetAttributeValue(counter, "not-a-count");
 
         Assert.Throws<InvalidDataException>(() =>
-            InstalledConsumerProducer.ValidateJUnitCountsForTests(suite, suite.Elements("testcase").ToArray()));
+            ValidationProof.ValidateJUnitCounts(suite));
     }
 
     [Theory]

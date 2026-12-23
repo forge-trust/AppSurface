@@ -2,6 +2,9 @@ using System.Runtime.CompilerServices;
 using Xunit;
 
 [assembly: CollectionBehavior(MaxParallelThreads = 2)]
+[assembly: TestCollectionOrderer(
+    "ForgeTrust.AppSurface.Aspire.Tests.AspireTestCollectionOrderer",
+    "ForgeTrust.AppSurface.Aspire.Tests")]
 
 internal static class AspireTestAssemblyEnvironment
 {

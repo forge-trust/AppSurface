@@ -15,7 +15,6 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed class SolutionCoverageProducer : IEvidenceProducer
 {
     private const string ProducerId = EvidenceProducerCatalog.SolutionCoverageId;
-    private const string ExclusiveProjectPolicyPath = "scripts/coverage-exclusive-projects.txt";
     private const int MaxJson = 2 * 1024 * 1024;
     private const int MaxTimingsJson = 16 * 1024 * 1024;
     private static readonly string[] Assertions = ["coverage/solution-complete@1", "coverage/thresholds@1"];
@@ -320,15 +319,26 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         List<string> runArgs = installedCli is null
             ? [
                 "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                "--configuration", "Release", "--", "coverage", "run", "--solution", RepositorySolution.PathIn(root),
-                "--output", coverage, "--configuration", "Release", "--parallelism", "2",
+                "--configuration", "Release", "--",
             ]
-            : ["coverage", "run", "--solution", RepositorySolution.PathIn(root),
-                "--output", coverage, "--configuration", "Release", "--parallelism", "2"];
+            : [];
+        runArgs.AddRange(["coverage", "run", "--solution", RepositorySolution.PathIn(root),
+            "--output", coverage, "--configuration", "Release"]);
+        // An exclusive or sole project uses its own host budget instead of the shared project budget.
+        var slots = RepositoryCheckSettings.CoverageParallelism.ToString(CultureInfo.InvariantCulture);
+        runArgs.AddRange(["--parallelism", slots, "--test-host-parallelism", slots]);
         runArgs.AddRange(["--schedule", "longest-first"]);
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);
-        runArgs.AddRange(["--exclusive-test-project-file", PathUtils.PathUnder(root, ExclusiveProjectPolicyPath)]);
+        runArgs.AddRange(["--exclusive-test-project-file", PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath)]);
+        // Keep both slots busy even on a cold run. Only request priorities present in this checkout,
+        // since the CLI rejects unmatched hints. The inventory is sorted by repository path.
+        var priorityProjects = expectedProjects.Where(project => Path.GetFileName(project) is
+            "ForgeTrust.AppSurface.Aspire.Tests.csproj" or "ForgeTrust.AppSurface.Cli.Tests.csproj" or "ForgeTrust.AppSurface.Docs.Tests.csproj");
+        foreach (var project in priorityProjects)
+        {
+            runArgs.AddRange(["--priority-test-project", project]);
+        }
 
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,

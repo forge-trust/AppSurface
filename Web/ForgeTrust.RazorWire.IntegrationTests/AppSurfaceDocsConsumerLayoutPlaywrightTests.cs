@@ -5,17 +5,21 @@ namespace ForgeTrust.RazorWire.IntegrationTests;
 
 [Trait("TestHost", "docs-consumer-layout")]
 [Trait("Category", "Integration")]
-public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
+public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests : IClassFixture<AppSurfaceDocsConsumerLayoutFixture>
 {
     private const string ConsumerLayoutSentinel = "data-appsurface-docs-consumer-layout=\"host\"";
-    private static readonly TimeSpan ConsumerDocsReadyTimeout = TimeSpan.FromSeconds(90);
-    private static readonly TimeSpan ConsumerDocsReadyPollInterval = TimeSpan.FromMilliseconds(250);
+
+    private readonly AppSurfaceDocsConsumerLayoutFixture _fixture;
+
+    public AppSurfaceDocsConsumerLayoutPlaywrightTests(AppSurfaceDocsConsumerLayoutFixture fixture)
+    {
+        _fixture = fixture;
+    }
 
     [Fact]
     public async Task ConsumerGenericLayout_ShouldNotReplaceDocsShellOrLeaveSearchLoading()
     {
-        await using var appHost = await StartReadyConsumerAsync();
-        var docsSearchUrl = $"{appHost.BaseUrl}/docs/search";
+        var docsSearchUrl = _fixture.DocsSearchUrl;
 
         using var client = new HttpClient();
         using var response = await client.GetAsync(docsSearchUrl);
@@ -30,13 +34,7 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
         Assert.Matches("src=\"/docs/minisearch\\.min\\.js\\?v=[^\"]+\"", html);
         Assert.Matches("src=\"/docs/search-client\\.js\\?v=[^\"]+\"", html);
 
-        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
-        using var playwright = await Playwright.CreateAsync();
-        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
-        {
-            Headless = true
-        });
-        await using var context = await browser.NewContextAsync();
+        await using var context = await _fixture.Browser.NewContextAsync();
         var page = await context.NewPageAsync();
 
         var indexRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -85,13 +83,9 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
     [Fact]
     public async Task ConsumerFixture_ShouldApplyAndPersistAccessibleBrowserLocalThemePreferences()
     {
-        await using var appHost = await StartReadyConsumerAsync();
-        var docsSearchUrl = $"{appHost.BaseUrl}/docs/search";
+        var docsSearchUrl = _fixture.DocsSearchUrl;
 
-        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
-        using var playwright = await Playwright.CreateAsync();
-        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
-        await using var context = await browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Dark });
+        await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Dark });
         await context.AddInitScriptAsync(
             """
             (() => {
@@ -176,19 +170,14 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
     [InlineData("not-a-theme")]
     public async Task ConsumerFixture_ShouldFallbackToSystemForNonExplicitBrowserLocalThemeValues(string storedTheme)
     {
-        await using var appHost = await StartReadyConsumerAsync();
-
-        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
-        using var playwright = await Playwright.CreateAsync();
-        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
-        await using var context = await browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Light });
+        await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Light });
         await context.AddInitScriptAsync(
             $"""
             (() => localStorage.setItem("appsurface_docs_theme", "{storedTheme}"))();
             """);
         var page = await context.NewPageAsync();
 
-        await page.GotoAsync($"{appHost.BaseUrl}/docs/search");
+        await page.GotoAsync(_fixture.DocsSearchUrl);
         await page.WaitForFunctionAsync(
             "() => document.documentElement.dataset.asThemeMode === 'system' && document.querySelector('[data-as-theme-preference-control] input[value=system]')?.checked === true",
             null,
@@ -204,12 +193,7 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
     [Fact]
     public async Task ConsumerFixture_ShouldKeepSystemUsableAndReportSessionSelectionWhenStorageIsBlocked()
     {
-        await using var appHost = await StartReadyConsumerAsync();
-
-        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
-        using var playwright = await Playwright.CreateAsync();
-        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
-        await using var context = await browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Light });
+        await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions { ColorScheme = ColorScheme.Light });
         await context.AddInitScriptAsync(
             """
             (() => {
@@ -225,7 +209,7 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
             """);
         var page = await context.NewPageAsync();
 
-        await page.GotoAsync($"{appHost.BaseUrl}/docs/search");
+        await page.GotoAsync(_fixture.DocsSearchUrl);
         await page.WaitForFunctionAsync(
             "() => document.documentElement.dataset.asThemeMode === 'system' && document.querySelector('[data-as-theme-preference-control]')?.hidden === false",
             null,
@@ -234,13 +218,13 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
             "#f8fafc",
             await page.EvaluateAsync<string>("() => getComputedStyle(document.documentElement).getPropertyValue('--as-canvas').trim()"));
 
-        await page.GotoAsync($"{appHost.BaseUrl}/docs/start-here/appsurface-evaluator");
+        await page.GotoAsync($"{_fixture.DocsBaseUrl}/docs/start-here/appsurface-evaluator");
         await page.WaitForSelectorAsync(".docs-detail-title", new PageWaitForSelectorOptions { Timeout = 30_000 });
         Assert.Equal(
             "rgb(15, 23, 42)",
             await page.EvaluateAsync<string>("() => getComputedStyle(document.querySelector('.docs-detail-title')).color"));
 
-        await page.GotoAsync($"{appHost.BaseUrl}/docs/search");
+        await page.GotoAsync(_fixture.DocsSearchUrl);
         await page.WaitForFunctionAsync(
             "() => document.documentElement.dataset.asThemeMode === 'system' && document.querySelector('[data-as-theme-preference-control]')?.hidden === false",
             null,
@@ -255,15 +239,72 @@ public sealed class AppSurfaceDocsConsumerLayoutPlaywrightTests
 
         Assert.Equal(["dark", "session", "control"], change);
     }
+}
 
-    /// <summary>
-    /// Starts the real consumer fixture and waits for its initial source harvest to produce a search index.
-    /// </summary>
-    /// <remarks>
-    /// The consumer host returns from startup before its background source harvest finishes. Waiting for the index
-    /// prevents browser assertions from accidentally exercising the temporary Harvesting page when coverage
-    /// instrumentation makes the first harvest take longer than the request wait budget.
-    /// </remarks>
+/// <summary>Shares one ready consumer host and headless browser across isolated consumer-layout cases.</summary>
+public sealed class AppSurfaceDocsConsumerLayoutFixture : IAsyncLifetime
+{
+    private static readonly TimeSpan ConsumerDocsReadyTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan ConsumerDocsReadyPollInterval = TimeSpan.FromMilliseconds(250);
+
+    private AppSurfaceDocsInProcessHost? _appHost;
+    private IPlaywright? _playwright;
+
+    /// <summary>Gets the consumer Docs root URL after its initial harvest completes.</summary>
+    public string DocsBaseUrl => _appHost?.BaseUrl
+        ?? throw new InvalidOperationException("The consumer Docs host has not been initialized.");
+
+    /// <summary>Gets the search route used by consumer-layout cases.</summary>
+    public string DocsSearchUrl => $"{DocsBaseUrl}/docs/search";
+
+    /// <summary>Gets the shared Chromium process used with a fresh browser context for every test case.</summary>
+    public IBrowser Browser { get; private set; } = null!;
+
+    /// <inheritdoc />
+    public async Task InitializeAsync()
+    {
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
+
+        try
+        {
+            _appHost = await StartReadyConsumerAsync();
+            _playwright = await Playwright.CreateAsync();
+            Browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
+        }
+        catch
+        {
+            await DisposeAsync();
+            throw;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task DisposeAsync()
+    {
+        try
+        {
+            var browser = Browser;
+            Browser = null!;
+            if (browser is not null)
+            {
+                await browser.DisposeAsync();
+            }
+
+            var playwright = _playwright;
+            _playwright = null;
+            playwright?.Dispose();
+        }
+        finally
+        {
+            var appHost = _appHost;
+            _appHost = null;
+            if (appHost is not null)
+            {
+                await appHost.DisposeAsync();
+            }
+        }
+    }
+
     private static async Task<AppSurfaceDocsInProcessHost> StartReadyConsumerAsync()
     {
         var appHost = await AppSurfaceDocsInProcessHost.StartConsumerAsync("http://127.0.0.1:0");
