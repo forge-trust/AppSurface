@@ -6,6 +6,9 @@ import { test } from 'node:test';
 import { repoPath } from './load-search-core.mjs';
 
 const require = createRequire(import.meta.url);
+const workspace = require('../../../package.json');
+const docsAssets = require('../package.json');
+const miniSearchVersion = workspace.dependencies.minisearch;
 
 test('MiniSearch browser bundle is resolved from the pinned package distribution path', async () => {
   const entryPoint = require.resolve('minisearch');
@@ -13,7 +16,8 @@ test('MiniSearch browser bundle is resolved from the pinned package distribution
   const packageJson = JSON.parse(await readFile(packageJsonPath, 'utf8'));
   const bundlePath = path.join(path.dirname(packageJsonPath), 'dist', 'umd', 'index.js');
 
-  assert.equal(packageJson.version, '7.2.0');
+  assert.equal(docsAssets.devDependencies.minisearch, miniSearchVersion);
+  assert.equal(packageJson.version, miniSearchVersion);
   assert.equal(packageJson.license, 'MIT');
   await access(bundlePath);
 });
@@ -22,7 +26,7 @@ test('third-party notices document pinned MiniSearch provenance', async () => {
   const notices = await readFile(repoPath('Web', 'ForgeTrust.AppSurface.Docs', 'THIRD-PARTY-NOTICES.md'), 'utf8');
 
   assert.match(notices, /MiniSearch/);
-  assert.match(notices, /7\.2\.0/);
+  assert.ok(notices.includes(`- Version: \`${miniSearchVersion}\``));
   assert.match(notices, /MIT/);
   assert.match(notices, /dist\/umd\/index\.js/);
 });
