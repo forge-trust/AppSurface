@@ -854,7 +854,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     private static async Task RepublishFault(Fixture fixture, string directory, string stage, string artifact,
         string field, string value)
     {
-        var files = Payload(directory);
+        var files = CoverageFanInFixture.ReadPayloads(directory);
         var node = JsonNode.Parse(files[artifact])!;
         var path = field.Split('.');
         var parent = node;
@@ -862,23 +862,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
         if (parent is JsonArray) parent[int.Parse(path[^1])] = JsonNode.Parse(value);
         else parent[path[^1]] = JsonNode.Parse(value);
         files[artifact] = JsonSerializer.SerializeToUtf8Bytes(node);
-        await PublishAsync(fixture, directory, stage, files, replace: true);
-    }
-
-    private static Dictionary<string, byte[]> Payload(string directory) =>
-        Directory.EnumerateFiles(directory).Where(path => !Path.GetFileName(path).StartsWith('.')
-            && Path.GetFileName(path) != CoverageFanInIO.CompletionName)
-            .ToDictionary(path => Path.GetFileName(path), File.ReadAllBytes, StringComparer.Ordinal);
-
-    private static async Task PublishAsync(Fixture fixture, string directory, string stage,
-        Dictionary<string, byte[]> files, bool replace)
-    {
-        var limits = CoveragePolicyEncoding.Freeze(fixture.Policy).Limits!;
-        var bounds = new CoverageFanInBounds(limits.XmlBytes, limits.JsonBytes, limits.TotalBytes, limits.Depth,
-            limits.LineRecordsPerReport, limits.XmlElementsPerReport, limits.AttributesPerElement,
-            limits.TokenCharacters, limits.BranchRecordsPerReport, limits.TotalRecords);
-        await CoverageFanInPublication.PublishAsync(directory, fixture.Repository, stage,
-            Guid.NewGuid().ToString("N"), CoveragePolicyEncoding.Digest(fixture.Policy), files, replace, bounds, CancellationToken.None);
+        await fixture.PublishGenerationAsync(fixture.Policy, directory, stage, files, replace: true);
     }
 
     [Theory]
@@ -1074,11 +1058,14 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
 
             return await CoverageFanInFixture.PrepareAsync(new Fixture(baseline), async row =>
             {
-                await PublishAsync(row, row.Captured, "capture", Payload(baseline.Captured), replace: false);
+                await row.PublishGenerationAsync(row.Policy, row.Captured, "capture",
+                    CoverageFanInFixture.ReadPayloads(baseline.Captured), replace: false);
                 if (stage >= Through.Composition)
-                    await PublishAsync(row, row.Composed, "composition", Payload(baseline.Composed), replace: false);
+                    await row.PublishGenerationAsync(row.Policy, row.Composed, "composition",
+                        CoverageFanInFixture.ReadPayloads(baseline.Composed), replace: false);
                 if (stage >= Through.Acceptance)
-                    await PublishAsync(row, row.Accepted, "acceptance", Payload(baseline.Accepted), replace: false);
+                    await row.PublishGenerationAsync(row.Policy, row.Accepted, "acceptance",
+                        CoverageFanInFixture.ReadPayloads(baseline.Accepted), replace: false);
             });
         }
 

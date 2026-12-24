@@ -152,6 +152,12 @@ The shared [process runner](https://github.com/forge-trust/AppSurface/blob/main/
 
 The [coverage storage guide](../../guides/coverage-storage.md) documents the in-progress retention contract shared by CLI and Evidence coverage producers. Its `managed` default permits removal only of verified redundant collector XML after canonical publication; `full` retains it. A CLI run using `--no-clean` preserves prior artifacts in either mode, so retained output can include files from earlier invocations. The Evidence declaration's additive `coverageArtifactRetention` property defaults to `managed`; older JSON omitting it remains valid. The [domain identity validation record](../../docs/plans/issue-899-progress.md) records the installed CLI domain-lifecycle proof and its scope. No universal storage-saving percentage is promised.
 
+### Primary report reuse in v3
+
+During [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path), fresh v3 primary captures normalize class filenames once. The verifier resolves the original paths independently before the writer changes them. The captured report retains its original line and branch counters, including summary-only points.
+
+`CoverageFanInEngine` reuses a primary report only within the current invocation. Composition checks that the paths already match the portable projection. Acceptance and verification check the retained bytes against the capture after validating both generations. Different bytes require a separate XML admission and independent comparison. This preserves the [record and byte limits](../../guides/coverage-fan-in.md#budgets-diagnostics-and-maintainer-recovery), native collector inputs and v2 behavior.
+
 ### ReportGenerator runtime payload
 
 The private package carries the pinned ReportGenerator 5.5.10 `net10.0` runtime under `tools/net10.0/any/reportgenerator/5.5.10/net10.0/`. The package path is fixed even when a compatible consumer targets a platform such as `net10.0-windows`. Its build-transitive target copies the complete asset set, including `ReportGenerator.deps.json`, `ReportGenerator.runtimeconfig.json`, dependency assemblies, Windows sidecars, and the runtime manifest, beside the consuming assembly at `appsurface-coverage-runtime/reportgenerator/5.5.10/net10.0/`. Source project builds use the same restored package assets. The CLI tool package explicitly carries that same versioned payload at its own assembly-relative path.

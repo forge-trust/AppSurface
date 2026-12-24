@@ -113,6 +113,10 @@ For aggregate-and-patch acceptance, `patch-applicability.json` has exactly these
 
 The operation's `TotalRecords` limit applies across XML readers sharing its v3 invocation budget, before a further document is materialized. Reusing a reader's cached document adds no records; independently materialized documents in separate readers consume the shared allowance. Byte, per-report structure and deadline limits remain separate checks.
 
+Fresh v3 primary captures resolve class filenames relative to the producer's repository and independently check those paths before replacing the original source bases. Composition can then write the captured bytes directly to `primary-paths.cobertura.xml`. Acceptance and verification each read both files, validate their receipts and share the parsed primary only when the bytes match exactly. A different projection needs its own bounded parse and must still agree with the original measurements. Both files count toward byte limits.
+
+The [hosted v3 policy](../tools/shared/NativeCoverageProducerInventory.cs) allows 4,000,000 line and condition records per operation. If an older primary still needs path conversion and exceeds that budget, regenerate the capture from the trusted producer. Keep the original aggregate counters, every native report and the configured limits intact.
+
 ### Deterministic Git policy `appsurface-git-patch-v1`
 
 V3 requires Git 2.46 or later before reading objects. Numeric upstream versions and recognized Apple Git/Windows vendor suffixes are accepted; unknown or older output fails closed as `unsupported-git-version`. This floor enables enforced attribute-source and no-lazy-fetch behavior. The same corpus must run on the actual Linux, Windows and macOS Git versions before enablement; no byte-identity promise is made for untested future Git releases.
