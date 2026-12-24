@@ -212,6 +212,8 @@ across cooperating checkouts. All producer scopes, `--fresh true` and explicit `
 the limit. Each checkout keeps its own restore metadata, isolated feeds and worktree lock.
 Another writer in the same checkout still fails busy. Planning, zero-producer selections and
 a verified retained pass in another checkout can complete while all slots are occupied.
+See the [implementation status](../../docs/designs/issue-1017-local-validation-queue.md#implementation-status)
+for the eight-worktree rehearsal results and remaining rollout checks.
 
 A fifth caller waits automatically. An example status line is
 `Waiting for local validation ticket 5: 4/4 reserved, position 1. Elapsed 00:01:00.`

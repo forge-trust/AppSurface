@@ -13,7 +13,7 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 /// <summary>Exercises the real queue in separate processes with controlled producers in linked worktrees.</summary>
 [Collection("Native evidence program")]
-[Trait("TestHost", "packed-reuse")]
+[Trait("TestHost", "native-consumer")]
 public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
 {
     [Theory]
