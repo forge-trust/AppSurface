@@ -34,8 +34,9 @@ all 62 projects and the primary merge succeeded. The validator reached the Obser
 70 minutes and 24 seconds into collection, past its old 70-minute cutoff.
 
 The [collection limits](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
-now allow 90 minutes for collection and replay inside a 105-minute job. Setup, Linux capture and
-diagnostic uploads share the other 15 minutes. The Windows and macOS coverage jobs each retain 85 minutes.
+allow 90 minutes for collection and replay inside a 115-minute job. Setup, the PR's
+[shared Release build and path check](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#shared-release-build),
+Linux capture and diagnostic uploads share the other 25 minutes. The Windows and macOS coverage jobs each retain 85 minutes.
 
 If the Observation worker passed but collection failed, choose **Re-run all jobs** so both run in
 the same attempt. If only a downstream job failed, check the

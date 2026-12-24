@@ -39,8 +39,16 @@ jobs:
           PR_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          if [[ "$PATH_POLICY_OUTCOME" != success || ! "$PR_HEAD_COMMIT" =~ ^[0-9a-f]{40}$ || "$PATH_POLICY_COMMIT" != "$PR_HEAD_COMMIT" ]]; then
-            echo "The path-policy check must succeed for the pull request head." >&2
+          if [[ -z "$PATH_POLICY_OUTCOME" || "$PATH_POLICY_OUTCOME" == skipped ]]; then
+            echo "No path-policy result. Check the coverage-collection prerequisites and setup steps." >&2
+            exit 1
+          fi
+          if [[ "$PATH_POLICY_OUTCOME" != success ]]; then
+            echo "Path verification did not succeed. See 'Check pull request path policy' in coverage-collection." >&2
+            exit 1
+          fi
+          if [[ ! "$PR_HEAD_COMMIT" =~ ^[0-9a-f]{40}$ || "$PATH_POLICY_COMMIT" != "$PR_HEAD_COMMIT" ]]; then
+            echo "The verified commit does not match a valid pull request head." >&2
             exit 1
           fi
           echo "The pull request filesystem path policy passed."

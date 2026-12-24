@@ -1171,6 +1171,24 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public async Task LoadAsync_FileBasedQueryPreservesTheFileBeforeACommaInTheScratchPath()
+    {
+        using var scratch = new ScratchDirectory("compiler,outputs");
+        var sentinel = TestPathUtils.PathUnder(scratch.Root, "compiler");
+        await File.WriteAllTextAsync(sentinel, "keep");
+        const string script = "Scripts/App.cs";
+        WriteFile(scratch.Snapshot, script, """
+            #:property PublishAot=false
+            global::System.Console.WriteLine("fixture");
+            """);
+
+        var contexts = await scratch.LoadAsync([script]);
+
+        Assert.Equal(script, Assert.Single(contexts).Owner.EntryPath);
+        Assert.Equal("keep", await File.ReadAllTextAsync(sentinel));
+    }
+
+    [Fact]
     public async Task LoadAsync_KeepsRestoreWarningsOutOfIndividualCompilerResults()
     {
         using var scratch = new ScratchDirectory("compiler,outputs");

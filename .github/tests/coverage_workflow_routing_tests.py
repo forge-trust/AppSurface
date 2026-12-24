@@ -681,6 +681,14 @@ class PathPolicyWorkflowTests(unittest.TestCase):
                 result = subprocess.run(["bash", "-c", self.verdict], env=env, text=True,
                                         capture_output=True, timeout=30)
                 self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+                if outcome in ("", "skipped"):
+                    self.assertIn("coverage-collection prerequisites", result.stderr)
+                elif outcome != "success":
+                    self.assertIn("Check pull request path policy", result.stderr)
+                elif not succeeds:
+                    self.assertIn("verified commit", result.stderr)
+                else:
+                    self.assertEqual(result.stderr, "")
 
     def run_check(self, dotnet_status: str, git_status: str = "0") -> tuple[subprocess.CompletedProcess[str], list[str], str]:
         with tempfile.TemporaryDirectory(prefix="path policy ") as temporary:
@@ -741,6 +749,8 @@ class PathPolicyWorkflowTests(unittest.TestCase):
                            RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(root), GITHUB_EVENT_NAME=event,
                            VALIDATOR_DLL=str(root / "validator.dll"), COVERAGE_CLI_PATH=str(root / "appsurface"),
                            COVERAGE_COLLECTION_DIRECTORY_NAME=FIXTURE_COLLECTION_NAME, COVERAGE_RUN_ATTEMPT="1",
+                           COVERAGE_CLI_CANDIDATE_FEED_NAME="coverage-candidate-feed",
+                           COVERAGE_CLI_CANDIDATE_VERSION="1.0.0-ci.1",
                            COVERAGE_INCLUDE_KEYCLOAK="false", BUILT_RELEASE_COMMIT=commit, FIXTURE_ARGS=str(args))
                 result = subprocess.run(["bash", "-c", self.collect], env=env, text=True,
                                         capture_output=True, timeout=30)
@@ -750,6 +760,7 @@ class PathPolicyWorkflowTests(unittest.TestCase):
                 if reuse:
                     self.assertEqual(recorded[recorded.index("--built-release-commit") + 1], commit)
                 if not succeeds:
+                    self.assertIn("Pull request coverage requires the successful path-policy Release build", result.stderr)
                     self.assertEqual(recorded, [])
 
 
