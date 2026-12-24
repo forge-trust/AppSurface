@@ -92,6 +92,22 @@ public sealed class ScopedCoverageProducerTests : IDisposable
     }
 
     [Fact]
+    public void ConfigMeasurement_PrioritizesDocsAndKeepsTheCompleteSelection()
+    {
+        var root = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var outer = ReadCheckedInRoute(root, "scoped-config");
+        var policy = ScopedCoverageProducer.NestedPolicy(outer, root);
+        var nested = Assert.Single(Assert.Single(policy.Profiles).Producers);
+        var projects = nested.CoverageScope!.Projects;
+        Assert.Equal("ForgeTrust.AppSurface.Docs.Tests.csproj", Path.GetFileName(projects[0]));
+        Assert.Equal(outer.CoverageScope!.Projects.Order(StringComparer.Ordinal), projects.Order(StringComparer.Ordinal));
+        Assert.Equal("Release", nested.CoverageExecution!.Configuration);
+        Assert.Equal(2, nested.CoverageExecution.Parallelism);
+        Assert.Equal(["ForgeTrust.RazorWire.Cli.Tests.csproj", "AuthWebRazorWireProofExample.Tests.csproj"],
+            nested.CoverageExecution.ExclusiveTestProjects!.Select(project => Path.GetFileName(project)));
+    }
+
+    [Fact]
     public void NestedPolicy_IsolatesDurablePostgreSqlWithoutSerializingItsPeers()
     {
         var root = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);

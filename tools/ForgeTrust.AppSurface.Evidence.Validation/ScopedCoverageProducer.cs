@@ -174,13 +174,26 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
     /// The nested CLI runs the matching exclusive projects alone, then uses the configured concurrency
     /// for the remaining projects. Match the repository list and the Durable PostgreSQL suite
     /// by filename, preserving scope order. Scoped coverage has no PostgreSQL resource reservation.
+    /// The isolated #950 experiment runs both Config claims in Release. It starts the long, single-host
+    /// Docs project ahead of the split projects, keeping their individual hosts available to fill both slots.
     /// </summary>
     /// <param name="producer">The selected scoped declaration.</param>
     /// <param name="root">Checkout containing the repository's exclusive project list.</param>
     /// <returns>A policy whose plan the shipped CLI resolves to exactly this producer and its obligation.</returns>
     internal static EvidencePolicy NestedPolicy(EvidenceProducerDeclaration producer, string root)
     {
-        var projects = producer.CoverageScope!.Projects;
+        var scope = producer.CoverageScope!;
+        if (producer.Id == "scoped-config")
+        {
+            // Only change execution order. All declared projects still contribute to the same receipt.
+            scope = scope with
+            {
+                Projects = scope.Projects.OrderByDescending(project =>
+                    Path.GetFileName(project) == "ForgeTrust.AppSurface.Docs.Tests.csproj").ToArray(),
+            };
+        }
+
+        var projects = scope.Projects;
         var exclusive = File.ReadLines(PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         // The scoped producer cannot reserve the solution scheduler's PostgreSQL slot.
@@ -189,7 +202,10 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         var nested = producer with
         {
             TimeoutSeconds = NestedTimeoutSeconds,
-            CoverageExecution = new(Parallelism: RepositoryCheckSettings.CoverageParallelism)
+            CoverageScope = scope,
+            CoverageExecution = new(
+                Configuration: producer.Id is "scoped-config" or "scoped-tests-config-tests" ? "Release" : "Debug",
+                Parallelism: RepositoryCheckSettings.CoverageParallelism)
             {
                 ExclusiveTestProjects = matches.Length == 0 ? null : matches,
             },
