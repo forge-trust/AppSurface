@@ -994,6 +994,13 @@ internal sealed class PathPolicyProjectSettings(
     private string? OverlayFor(PathPolicyFixturePackages? family) =>
         family == PathPolicyFixturePackages.DocsCandidate ? DocsOverlayPath : null;
 
+    /// <summary>Uses the same feed selection for early preparation and the actual compiler restore.</summary>
+    /// <param name="family">Fixture family of a selected project, or null for an ordinary build.</param>
+    /// <returns>True for LikeC4 and for Docs consumers without the source overlay.</returns>
+    internal bool RequiresDocsFeed(PathPolicyFixturePackages? family) =>
+        family is (PathPolicyFixturePackages.DocsCandidate or PathPolicyFixturePackages.DocsLikeC4Candidate)
+        && OverlayFor(family) is null;
+
     /// <summary>Gets the MSBuild argument that binds Docs consumers to the source project in the snapshot.</summary>
     /// <param name="project">Normalized, repository-relative compiler entry project path.</param>
     /// <returns>The overlay argument for a Docs consumer, or null to use the regular compiler inputs.</returns>
@@ -1031,7 +1038,7 @@ internal sealed class PathPolicyProjectSettings(
             var inputs = await GetCompatibilityInputsAsync(project, cancellationToken).ConfigureAwait(false);
             resolved = inputs.GetRestoreArguments(project);
         }
-        else if (family is (PathPolicyFixturePackages.DocsCandidate or PathPolicyFixturePackages.DocsLikeC4Candidate) && overlay is null)
+        else if (RequiresDocsFeed(family))
         {
             var feed = await prepareDocsFeed(cancellationToken).ConfigureAwait(false);
             resolved = feed.GetRestoreArguments(project);

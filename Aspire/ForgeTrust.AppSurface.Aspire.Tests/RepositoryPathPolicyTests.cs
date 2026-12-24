@@ -1,3 +1,4 @@
+using System.Reflection.Metadata;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -560,6 +561,37 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         AssertExitCode(result, 2);
         Assert.Contains("app/Local.cs", result.StandardError, StringComparison.Ordinal);
         Assert.Contains("committed", result.StandardError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("TestHost", "path-policy-b")]
+    public async Task Operation_BuildSolutionKeepsGeneratedDebugDocumentsUnderTheOwningProject()
+    {
+        var files = SolutionFixtureFiles();
+        files["app/Patterns.cs"] = """
+            using System.Text.RegularExpressions;
+            public static partial class Patterns
+            {
+                [GeneratedRegex("abc")]
+                public static partial Regex MatchAbc();
+            }
+            """;
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.RestoreSolutionLockedAsync();
+
+        var result = await repository.RunBuildSolutionAsync("HEAD");
+
+        AssertExitCode(result, 0);
+        var pdb = TestPathUtils.PathUnder(repository.Root, "app", "bin", "Release", "net10.0", "App.pdb");
+        using var stream = File.OpenRead(pdb);
+        using var provider = MetadataReaderProvider.FromPortablePdbStream(stream);
+        var reader = provider.GetMetadataReader();
+        var documents = reader.Documents.Select(handle => reader.GetString(reader.GetDocument(handle).Name)).ToArray();
+        var source = Assert.Single(documents, path => Path.GetFileName(path) == "Patterns.cs");
+        var generated = Assert.Single(documents, path => Path.GetFileName(path) == "RegexGenerator.g.cs");
+        var obj = TestPathUtils.PathUnder(Path.GetDirectoryName(source)!, "obj");
+        Assert.StartsWith(obj + Path.DirectorySeparatorChar, generated, StringComparison.Ordinal);
+        Assert.True(File.Exists(generated), generated);
     }
 
     [Fact]

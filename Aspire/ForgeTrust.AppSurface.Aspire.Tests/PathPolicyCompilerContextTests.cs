@@ -45,8 +45,11 @@ public sealed class PathPolicyCompilerContextTests
     [InlineData("tests/unmapped/Consumer.csproj", null, false)]
     public void GetPackageFamily_SelectsTheMatchingFixture(string path, string? family, bool usesCompatibilityInputs)
     {
-        Assert.Equal(family, PathPolicyFixtureFeed.GetPackageFamily(path)?.ToString());
+        var selected = PathPolicyFixtureFeed.GetPackageFamily(path);
+        Assert.Equal(family, selected?.ToString());
         Assert.Equal(usesCompatibilityInputs, PathPolicyCompatibilityInputs.AppliesTo(path));
+        Assert.Equal(family is "DocsCandidate" or "DocsLikeC4Candidate", new PathPolicyProjectSettings().RequiresDocsFeed(selected));
+        Assert.Equal(family == "DocsLikeC4Candidate", new PathPolicyProjectSettings("overlay.targets").RequiresDocsFeed(selected));
     }
 
     [Theory]

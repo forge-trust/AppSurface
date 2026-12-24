@@ -21,9 +21,11 @@ internal static partial class PathPolicyCompilation
         private bool Shared => !PathComparer.Equals(root, workspace.SnapshotRoot);
         private string Import => PathPolicyBatchRequest.CaptureTargets(_directory);
 
-        // CoreCompile creates the directory but leaves any earlier generator outputs in place.
+        // Coverage reads these paths from the shared PDB after scratch cleanup. Keep them under
+        // the owning project's obj, with a fresh directory because CoreCompile leaves old files.
         private string GeneratorOutput(ProjectCaptureKey key) =>
-            PathUtils.PathUnder(_directory, key.ArtifactStem);
+            PathUtils.PathUnder(Path.GetDirectoryName(key.ProjectPath)!, "obj", "path-policy",
+                Path.GetFileName(_directory), key.ArtifactStem);
 
         /// <summary>Captures selected owners, leaving missing responses for supplemental builds.</summary>
         /// <remarks>Fixture owners also need the original compilation to bind their separately staged sources.</remarks>
@@ -41,7 +43,12 @@ internal static partial class PathPolicyCompilation
                 solution = filter;
             }
 
-            await BuildAsync(solution, cancellationToken);
+            // Docs packs write to the committed snapshot. Only the live checkout builds elsewhere.
+            // Join before supplemental restores, including when either operation fails.
+            var prepareDocs = Shared && selected.Any(key => workspace.ProjectSettings.RequiresDocsFeed(
+                PathPolicyFixtureFeed.GetPackageFamily(workspace.OwnerFor(key).EntryPath)));
+            await Task.WhenAll(BuildAsync(solution, cancellationToken),
+                prepareDocs ? workspace.GetDocsFeedAsync(cancellationToken) : Task.CompletedTask);
             await RecordCapturesAsync(owners, fixtureOwners, cancellationToken);
         }
 
