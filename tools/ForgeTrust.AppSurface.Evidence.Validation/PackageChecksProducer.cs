@@ -41,7 +41,6 @@ internal sealed class PackageChecksProducer : IEvidenceProducer
 
         var output = Path.GetFullPath(_settings.OutputDirectory);
         var packageOutput = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PackageChecksDirectoryName);
-        var cache = _settings.PackageRestoreCache ?? PathUtils.PathUnder(packageOutput, "nuget-packages");
         var artifacts = PathUtils.PathUnder(packageOutput, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName);
         var manifestPath = PathUtils.PathUnder(artifacts, RepositoryEvidenceOutputLayout.PackageArtifactManifestFileName);
         var reportPath = Path.Join(artifacts, "package-validation-report.md");
@@ -53,15 +52,24 @@ internal sealed class PackageChecksProducer : IEvidenceProducer
             ValidateSettings(output, packageOutput);
             Directory.CreateDirectory(packageOutput);
             Directory.CreateDirectory(artifacts);
-            Directory.CreateDirectory(cache);
-            var shared = SharedValidationCache.ForManagedRun(_settings);
-            var seeded = shared?.Seed(cancellationToken) ?? 0;
-            var environment = new Dictionary<string, string>(_settings.CommandEnvironment, StringComparer.Ordinal) { ["NUGET_PACKAGES"] = cache };
-            var project = Path.Join(_settings.RepositoryRoot, "tools", "ForgeTrust.AppSurface.PackageIndex", "ForgeTrust.AppSurface.PackageIndex.csproj");
+            var config = PathUtils.PathUnder(_settings.RepositoryRoot, "NuGet.package-gate.config");
+            var project = PathUtils.PathUnder(_settings.RepositoryRoot, "tools", "ForgeTrust.AppSurface.PackageIndex", "ForgeTrust.AppSurface.PackageIndex.csproj");
+            var environment = new Dictionary<string, string>(_settings.CommandEnvironment, StringComparer.Ordinal);
+            var gate = new List<string> { "run", "--project", project, "--configuration", "Release", "--property:RestoreConfigFile=" + config };
+            if (_settings.UseDeveloperPackages && HasPublicSourcePolicy(config))
+            {
+                // Inherit NuGet's package, HTTP and scratch settings together. The solution restore also runs locked.
+                gate.Add("--property:RestoreLockedMode=true");
+            }
+            else
+            {
+                var cache = PathUtils.PathUnder(packageOutput, "nuget-packages");
+                Directory.CreateDirectory(cache);
+                environment["NUGET_PACKAGES"] = cache;
+            }
 
             stage = RepositoryEvidenceOutputLayout.PackageGateStageName;
-            await RunAsync(stage, ["run", "--project", project, "--configuration", "Release",
-                "--property:RestoreConfigFile=" + Path.Join(_settings.RepositoryRoot, "NuGet.package-gate.config"), "--", "gate"], environment, commands, cancellationToken).ConfigureAwait(false);
+            await RunAsync(stage, [.. gate, "--", "gate"], environment, commands, cancellationToken).ConfigureAwait(false);
             stage = RepositoryEvidenceOutputLayout.PackageVerifyStageName;
             await RunAsync(stage, ["run", "--project", project, "--configuration", "Release", "--no-build", "--no-restore", "--", "verify"], environment, commands, cancellationToken).ConfigureAwait(false);
             stage = RepositoryEvidenceOutputLayout.PackageVerifyPackagesStageName;
@@ -89,12 +97,6 @@ internal sealed class PackageChecksProducer : IEvidenceProducer
             });
             await context.Artifacts.WriteAsync("transcript", "proof/transcript.json", JsonSerializer.SerializeToUtf8Bytes(commands), cancellationToken).ConfigureAwait(false);
             await context.Artifacts.WriteAsync("result", "proof/result.json", resultBytes, cancellationToken).ConfigureAwait(false);
-            if (shared is not null)
-            {
-                var published = shared.Publish(cancellationToken);
-                RepositoryEvidenceOutputMessages.AnnounceBestEffort(
-                    $"Shared validation cache seeded {seeded} and published {published} public package versions.");
-            }
             return new EvidenceProducerResult(Id, EvidenceProducerOutcome.Passed, AssertionIds);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -109,6 +111,22 @@ internal sealed class PackageChecksProducer : IEvidenceProducer
             }
             var commandDiagnostic = RepositoryCommandSettlement.IsUnconfirmedCleanup(exception) ? " cleanup_failed." : string.Empty;
             return Failure($"Package checks failed at {stage}." + commandDiagnostic + artifactDiagnostic);
+        }
+    }
+
+    // Only the reviewed NuGet.org-only config may use the developer cache. Normalize checkout line endings.
+    private static bool HasPublicSourcePolicy(string config)
+    {
+        const string publicPolicy = "aec93b5637ab6d62470979a008990a4a336a287ab83a3f2541849ae735674055";
+        try
+        {
+            using var input = LocalEvidenceInputFile.Open(config, out _);
+            using var reader = new StreamReader(input);
+            return input.Length <= 4096 && HashText(reader.ReadToEnd().ReplaceLineEndings("\n")) == publicPolicy;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

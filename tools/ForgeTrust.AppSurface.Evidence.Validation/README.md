@@ -197,54 +197,27 @@ A crash or unconfirmed cleanup leaves the marker in place and blocks execution e
 `--output`. After the prior validator exits, `local-plan` remains available and preserves any earlier
 marker. Remove the printed marker only after confirming all earlier validation processes have stopped,
 and keep any scratch needed for investigation. Run recovery
-planning with `--no-build --no-restore` to avoid rebuilding the validator during diagnosis. The private
-`.scratch/package-restore/` cache keeps package discovery out of restored fixtures and keeps the package-gate build warm and its worktree restore metadata usable
-between runs. Installed-consumer and cold-cache proofs still have their own isolated restores and feeds.
+planning with `--no-build --no-restore` to avoid rebuilding the validator during diagnosis.
 
 ### Shared validation cache
 
-On macOS, the managed [package checks](./PackageChecksProducer.cs) in [local verification](../../CONTRIBUTING.md#local-verification)
-share the storage of approved public dependencies between worktrees. No setup is required. The first successful
-package check can populate `~/.dotnet/ForgeTrust.AppSurface/validation-packages-v1/`. Before a later package
-check starts, the [validator](./SharedValidationCache.cs) seeds **absent versions only** in that checkout's
-`.scratch/package-restore/`. Each [APFS copy-on-write clone](./PackageSnapshotClone.cs) has an independent inode
-and private writes. Existing versions, evidence, feeds and restore metadata stay where they are. Updating a
-validator does not retrofit older caches or reclaim their private blocks.
-The success message reports newly seeded and newly published version counts. Both can be zero
-when the local directory and the shared cache are already warm.
+By default, [managed local package checks](./PackageChecksProducer.cs) reuse
+[NuGet's global packages folder](https://learn.microsoft.com/en-us/nuget/consume-packages/managing-the-global-packages-and-cache-folders)
+across worktrees. The [package tool](../ForgeTrust.AppSurface.PackageIndex/README.md) and its solution restore
+use locked dependencies and the checked-in [NuGet.org configuration](../../NuGet.package-gate.config).
+NuGet honors an inherited `NUGET_PACKAGES` path or its normal default. Processes sharing package or HTTP
+caches must use the same `NuGetScratch` directory for locking. Each checkout keeps its own build outputs,
+restore metadata and [evidence](../../CONTRIBUTING.md#local-verification).
 
-NuGet only sees the private checkout path. The shared directory is neither a NuGet feed nor a writable
-global packages directory for child processes. [NuGet can skip source mapping for cached packages](https://learn.microsoft.com/en-us/nuget/consume-packages/package-source-mapping#package-pattern-requirements).
-Both directions therefore require the exact [public source configuration](../../NuGet.package-gate.config),
-a reviewed [package pin](./public-packages.v1.txt) and a matching version and content hash in its named lockfile.
-The validator hashes the staged files before publishing the directory under its digest or local version.
-An exclusive rename prevents concurrent writers from replacing an entry. A mismatch, occupied path or
-unsupported filesystem leaves the normal private restore in control. Keep the same
-[NuGetScratch](https://learn.microsoft.com/en-us/nuget/consume-packages/managing-the-global-packages-and-cache-folders#temp)
-for shared HTTP access.
+Use a trusted package folder. [NuGet can reuse an installed version before checking sources](https://learn.microsoft.com/en-us/nuget/consume-packages/package-source-mapping#package-pattern-requirements).
+Locked restore checks the dependency graph. It does not independently verify every extracted file.
+Use [explicit output](#local-development) for a fresh package folder. CI and changes to the public feed
+configuration also select a run-specific package folder. The validator compares the configuration's SHA-256
+after normalizing line endings. Review the sources before updating that digest.
 
-Planning, verified reuse, explicit `--output`, CI and other operating systems skip this optimization.
-Local candidates, compatibility fixtures, installed consumers and cold-cache tests retain their own policies.
-Never point an isolated test at the shared directory. Old entries or interrupted `.stage-*` directories
-are outside the lookup for another digest. Investigate them separately when no validator is active.
-
-#### Reviewing new package pins
-
-The [catalog](./public-packages.v1.txt) is compiled into the validator. Each line contains a lowercase
-external ID, normalized version, uppercase tree SHA-256 and solution lockfile path, separated by spaces.
-Prioritize large public dependencies. An unlisted upgrade remains usable through the normal restore.
-Review source-policy changes separately before updating the exact configuration hash.
-
-1. Start with a clean macOS restore from NuGet.org. Run `dotnet nuget verify --all` on the archive,
-   require the NuGet.org repository signature and skip any signature errors or warnings. Verify the NuGet
-   content hash against the reviewed lock. The signed archive's raw SHA-512 can differ from that content hash.
-2. Compare every extracted payload with its archive entry, including the lowercased nuspec. Check the
-   NuGet metadata, source and archive checksum independently. Exclude local packages and unexplained files.
-3. Use [the snapshot digest](./PackageSnapshotClone.cs) on the approved extraction. In ordinal order by
-   relative path, append UTF-8 path, NUL, decimal Unix mode in UTF-8, NUL and the file's binary SHA-256
-   for every regular file, including the archive and both sidecars. Hash that stream with SHA-256.
-   Review the new pin, run the [cache tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/SharedValidationCacheTests.cs)
-   on APFS and verify two isolated restores. Never approve a digest just because a shared entry exists.
+[Package installation checks](../ForgeTrust.AppSurface.PackageIndex/README.md), compatibility fixtures and
+cold-cache tests keep their own package directories and feeds. Do not redirect them to the developer cache.
+Existing `.scratch/package-restore/` directories stay in place. Older worktrees may still reference them.
 
 ### Reusing a verified pass
 

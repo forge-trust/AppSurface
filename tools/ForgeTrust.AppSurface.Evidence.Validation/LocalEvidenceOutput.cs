@@ -10,14 +10,14 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal static class LocalEvidenceOutput
 {
     /// <summary>Tracks worktree cleanup and the callback's outcome for one execution or plan.</summary>
-    /// <param name="packageRestoreCache">The private restore cache, or null for explicit output.</param>
     /// <param name="reuse">The previous-pass receipt for managed execution, or null for planning or explicit output.</param>
-    internal sealed class ManagedRun(string? packageRestoreCache, LocalEvidenceReuse? reuse = null)
+    /// <param name="useDeveloperPackages">Allows the local package gate to inherit NuGet settings for public restores.</param>
+    internal sealed class ManagedRun(LocalEvidenceReuse? reuse, bool useDeveloperPackages = false)
     {
         private bool _hostCleanupUnconfirmed;
 
-        /// <summary>Gets the private package-gate restore cache when output is managed.</summary>
-        internal string? PackageRestoreCache { get; } = packageRestoreCache;
+        /// <summary>Only a managed local execution outside CI may use the developer's package folder.</summary>
+        internal bool UseDeveloperPackages { get; } = useDeveloperPackages;
 
         /// <summary>Gets the previous-pass receipt and archive when this is a managed execution.</summary>
         internal LocalEvidenceReuse? Reuse { get; } = reuse;
@@ -186,8 +186,6 @@ internal static class LocalEvidenceOutput
 
         // Package discovery excludes the validator-owned scratch directory.
         var scratch = RequireDirectory(PathUtils.PathUnder(root, RepositoryPackageProjectPaths.LocalEvidenceScratchName));
-        var packageCache = PathUtils.PathUnder(scratch, "package-restore");
-        RequirePlainPath(packageCache);
         var workspace = EvidenceWorkspace.Create(scratch, new(MinimumFreeBytes: 0));
         var output = workspace.GetPath("run");
         var archivePrefix = operation == "local-plan"
@@ -197,7 +195,9 @@ internal static class LocalEvidenceOutput
         var reuse = operation == "local"
             ? new LocalEvidenceReuse(control, publisher.SuccessfulArchivePath)
             : null;
-        var state = new ManagedRun(packageCache, reuse);
+        var state = new ManagedRun(reuse, useDeveloperPackages: operation == "local"
+            && Environment.GetEnvironmentVariable("CI") is null
+            && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") is null);
         var cleanup = false;
         var runFailed = false;
         var archivePublished = false;
