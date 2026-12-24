@@ -171,8 +171,9 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
 
     /// <summary>
     /// Routes every changed path to the selected scope with the shorter <see cref="NestedTimeoutSeconds"/>.
-    /// The nested CLI accepts a single concurrency limit for its explicit project list, so a route that
-    /// includes an exclusive project stays serial. Other routes can use both slots after the build.
+    /// The nested CLI runs the matching exclusive projects alone, then uses the configured concurrency
+    /// for the remaining projects. Match the repository list and the Durable PostgreSQL suite
+    /// by filename, preserving scope order. Scoped coverage has no PostgreSQL resource reservation.
     /// </summary>
     /// <param name="producer">The selected scoped declaration.</param>
     /// <param name="root">Checkout containing the repository's exclusive project list.</param>
@@ -182,14 +183,16 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         var projects = producer.CoverageScope!.Projects;
         var exclusive = File.ReadLines(PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        // Scoped coverage uses the in-process producer without resource capacities. Preserve
-        // the existing isolation for the Durable suite when its dependencies are also selected.
+        // The scoped producer cannot reserve the solution scheduler's PostgreSQL slot.
         exclusive.Add("ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj");
+        var matches = projects.Where(project => exclusive.Contains(Path.GetFileName(project))).ToArray();
         var nested = producer with
         {
             TimeoutSeconds = NestedTimeoutSeconds,
-            CoverageExecution = new(Parallelism: projects.Any(project => exclusive.Contains(Path.GetFileName(project)))
-                ? 1 : RepositoryCheckSettings.CoverageParallelism),
+            CoverageExecution = new(Parallelism: RepositoryCheckSettings.CoverageParallelism)
+            {
+                ExclusiveTestProjects = matches.Length == 0 ? null : matches,
+            },
         };
         var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [], [nested],
             [new(producer.Id + "-0", "repository-change",

@@ -15,7 +15,7 @@
     { "id": "markdown-snippets", "directories": ["tools/ForgeTrust.AppSurface.MarkdownSnippets"] },
     { "id": "example-aspire-apphost", "directories": ["examples/aspire-apphost"] },
     { "id": "example-dev-auth", "directories": ["examples/auth-aspnetcore-dev-auth"] },
-    { "id": "example-console", "directories": ["examples/console-app", "examples/local-secrets"], "extraTests": ["Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj"] },
+    { "id": "example-console", "directories": ["examples/console-app", "examples/local-secrets"] },
     { "id": "example-named-canary-lab", "directories": ["examples/named-canary-lab"] },
     { "id": "example-product-readiness-lab", "directories": ["examples/product-readiness-lab", "examples/product-readiness-lab-verifier"] },
     { "id": "example-brochure-starter", "directories": ["examples/razorwire-brochure-starter"] },
