@@ -203,24 +203,49 @@ internal static class EnvironmentCandidateInspectionProof
             || invalidOptionsEnvironment.Reads != 0 || invalidOptionsActivity.Total != 0 || invalidOptionsProvider.ResolveCalls != 0)
             throw new InvalidOperationException("candidate-inspection-performed-source-io");
 
-        return new { typed = typed.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsLegacyAlias, c.IsExplicitMapping }),
+        return new
+        {
+            typed = typed.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsLegacyAlias, c.IsExplicitMapping }),
             unmappedTyped = unmappedTyped.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsLegacyAlias, c.IsExplicitMapping }),
             strict = strict.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsLegacyAlias, c.IsExplicitMapping }),
             composition = composition.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsHierarchical }),
-            errors = new { syntax = "config-key-invalid", unencodable = "config-candidate-unencodable",
-                invalidOptions = "config-candidate-options-invalid", originalTypesPreserved = true,
-                nullDtos = "config-candidate-null", nullElements = "config-candidate-null",
-                sixFieldsAndHelpLink = true, safeFixes = true },
+            errors = new
+            {
+                syntax = "config-key-invalid",
+                unencodable = "config-candidate-unencodable",
+                invalidOptions = "config-candidate-options-invalid",
+                originalTypesPreserved = true,
+                nullDtos = "config-candidate-null",
+                nullElements = "config-candidate-null",
+                sixFieldsAndHelpLink = true,
+                safeFixes = true
+            },
             lifecycle = new { lateOptionsMutationIgnored = true, rebuildRequired },
-            callerPolicy = new { fileAllowedWithoutOverride, fileOverrideRejected, fileOrdinalMissesMixedCase,
-                fileIgnoreCaseRejectsMixedCase, approvedProviderConfigured, providerAllowedWithoutOverride,
-                providerOverrideRejected, providerOrdinalMissesMixedCase, providerIgnoreCaseRejectsMixedCase,
-                omittedAncestorMisses, restoredAncestorRejects }, environmentReads = environment.Reads,
-            sourceFactories = activity.ToEvidence(), invalidOptionsEnvironmentReads = invalidOptionsEnvironment.Reads,
-            providerResolveCalls = provider.ResolveCalls, invalidOptionsProviderResolveCalls = invalidOptionsProvider.ResolveCalls,
-            ancestorSourceFactories = ancestorActivity.ToEvidence(), invalidOptionsSourceFactories = invalidOptionsActivity.ToEvidence(),
-            rebuiltSourceFactories = rebuiltActivity.ToEvidence(), rebuiltEnvironmentReads = rebuiltEnvironment.Reads,
-            rebuiltProviderResolveCalls = rebuiltProvider.ResolveCalls };
+            callerPolicy = new
+            {
+                fileAllowedWithoutOverride,
+                fileOverrideRejected,
+                fileOrdinalMissesMixedCase,
+                fileIgnoreCaseRejectsMixedCase,
+                approvedProviderConfigured,
+                providerAllowedWithoutOverride,
+                providerOverrideRejected,
+                providerOrdinalMissesMixedCase,
+                providerIgnoreCaseRejectsMixedCase,
+                omittedAncestorMisses,
+                restoredAncestorRejects
+            },
+            environmentReads = environment.Reads,
+            sourceFactories = activity.ToEvidence(),
+            invalidOptionsEnvironmentReads = invalidOptionsEnvironment.Reads,
+            providerResolveCalls = provider.ResolveCalls,
+            invalidOptionsProviderResolveCalls = invalidOptionsProvider.ResolveCalls,
+            ancestorSourceFactories = ancestorActivity.ToEvidence(),
+            invalidOptionsSourceFactories = invalidOptionsActivity.ToEvidence(),
+            rebuiltSourceFactories = rebuiltActivity.ToEvidence(),
+            rebuiltEnvironmentReads = rebuiltEnvironment.Reads,
+            rebuiltProviderResolveCalls = rebuiltProvider.ResolveCalls
+        };
     }
 
     /// <summary>Builds an inspection host without resolving the guarded source services.</summary>
