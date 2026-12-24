@@ -1045,7 +1045,7 @@ public sealed class PostgreSqlSchemaIntegrationTests
             .WithDatabase(RoleRecipeDatabase)
             .WithUsername(RoleRecipeUsername)
             .WithPassword(RoleRecipePassword)
-            .WithResourceMapping(packagedRecipe, containerRecipePath)
+            .WithResourceMapping(packagedRecipe, FilePath.Of(containerRecipePath))
             .Build();
         _output.WriteLine("RoleRecipe unsafe-role test: starting PostgreSQL container.");
         await StartRoleRecipeContainerAsync(container, _output.WriteLine);
@@ -2639,7 +2639,7 @@ public sealed class PostgreSqlSchemaIntegrationTests
             .WithDatabase(RoleRecipeDatabase)
             .WithUsername(RoleRecipeUsername)
             .WithPassword(RoleRecipePassword)
-            .WithResourceMapping(packagedRecipe, containerRecipePath)
+            .WithResourceMapping(packagedRecipe, FilePath.Of(containerRecipePath))
             .Build();
         _output.WriteLine("RoleRecipe pair-reconciliation test: starting PostgreSQL container.");
         await StartRoleRecipeContainerAsync(container, _output.WriteLine);

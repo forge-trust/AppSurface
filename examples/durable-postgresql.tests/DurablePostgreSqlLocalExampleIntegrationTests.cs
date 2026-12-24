@@ -1,3 +1,4 @@
+using DotNet.Testcontainers.Builders;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
 using ForgeTrust.AppSurface.Durable.Provider;
 using ForgeTrust.AppSurface.Testing;
@@ -36,7 +37,7 @@ public sealed class DurablePostgreSqlLocalExampleIntegrationTests
             .WithDatabase(DatabaseName)
             .WithUsername(AdministratorUser)
             .WithPassword(AdministratorPassword)
-            .WithResourceMapping(File.ReadAllBytes(roleRecipePath), RoleRecipeContainerPath)
+            .WithResourceMapping(File.ReadAllBytes(roleRecipePath), FilePath.Of(RoleRecipeContainerPath))
             .Build();
         await container.StartAsync();
 
@@ -149,7 +150,7 @@ public sealed class DurablePostgreSqlLocalExampleIntegrationTests
                         TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
                         "Durable",
                         "configure-postgresql-roles.sql")),
-                RoleRecipeContainerPath)
+                FilePath.Of(RoleRecipeContainerPath))
             .Build();
         await container.StartAsync();
 
