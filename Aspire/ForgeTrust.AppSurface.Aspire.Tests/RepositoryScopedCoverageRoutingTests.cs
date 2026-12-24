@@ -94,7 +94,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         "Config/ForgeTrust.AppSurface.Config.Testing.Tests/ForgeTrust.AppSurface.Config.Testing.Tests.csproj",
         "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj",
     })]
-    public async Task ConfigRoutes_RunTheirProjectsWithTwoParallelSlots(string path, string route, string[] expectedProjects)
+    public async Task ConfigRoutes_UseTwoParallelSlotsWithoutExclusiveProjects(string path, string route, string[] expectedProjects)
     {
         var (plan, _) = await PlanAsync([path], "coverage");
         var producer = Assert.Single(plan.Profile.Producers);
@@ -104,7 +104,8 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
 
         var nestedPolicy = ScopedCoverageProducer.NestedPolicy(producer, _repository);
         var nestedProducer = Assert.Single(Assert.Single(nestedPolicy.Profiles).Producers);
-        Assert.Equal(2, nestedProducer.CoverageExecution!.Parallelism);
+        // A mixed schedule can also have two slots. Require the plain schedule with no exclusive projects.
+        Assert.Equal(new EvidenceCoverageExecutionOptions(Parallelism: 2), nestedProducer.CoverageExecution);
     }
 
     [Theory]
