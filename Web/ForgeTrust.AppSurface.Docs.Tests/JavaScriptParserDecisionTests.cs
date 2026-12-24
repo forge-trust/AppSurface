@@ -165,7 +165,7 @@ public sealed class JavaScriptParserDecisionTests
             ?? throw new InvalidOperationException("Acornima nuspec metadata was not found.");
         var license = metadata.Element(NuGetNuspecNamespace + "license");
 
-        Assert.Equal("1.6.2", packageVersion);
+        Assert.Equal("1.9.6", packageVersion);
         Assert.Equal("expression", license?.Attribute("type")?.Value);
         Assert.Equal("BSD-3-Clause", license?.Value);
 
@@ -189,7 +189,7 @@ public sealed class JavaScriptParserDecisionTests
             project => !project.StartsWith("Web/ForgeTrust.AppSurface.Docs", StringComparison.Ordinal));
 
         var notices = File.ReadAllText(PathUnder(repoRoot, "Web", "ForgeTrust.AppSurface.Docs", "THIRD-PARTY-NOTICES.md"));
-        Assert.Contains("Acornima", notices, StringComparison.Ordinal);
+        Assert.Contains($"- Package: `Acornima`\n- Version: `{packageVersion}`", notices.ReplaceLineEndings("\n"), StringComparison.Ordinal);
         Assert.Contains("BSD-3-Clause", notices, StringComparison.Ordinal);
         Assert.Contains("Copyright (c) Adam Simon", notices, StringComparison.Ordinal);
         Assert.Contains("Redistribution and use in source and binary forms", notices, StringComparison.Ordinal);
