@@ -18,6 +18,7 @@ WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "build.yml"
 ROUTING_SCRIPT = Path(".github/scripts/coverage-plan-routing.ps1")
 PR_BASE = "a" * 40
 DIRECT_BASE = "b" * 40
+EVENT_HEAD = "c" * 40
 ROUTE_MISMATCH = "The v3 fan-in decision does not match the coverage plan for this checkout."
 KEYCLOAK_MISMATCH = "The Keycloak native coverage decision does not match the coverage plan for this checkout."
 FIXTURE_COLLECTION_NAME = "fixture collection"
@@ -49,8 +50,8 @@ elif args[1] == "collect":
     output = Path(args[args.index("--output") + 1])
     output.mkdir(parents=True)
     (output / "source-state.json").write_text(json.dumps({
-        "baseCommit": os.environ.get("FIXTURE_SOURCE_BASE", "b" * 40),
-        "headCommit": os.environ.get("FIXTURE_SOURCE_HEAD", "c" * 40),
+        "baseCommit": os.environ["FIXTURE_SOURCE_BASE"],
+        "headCommit": os.environ["FIXTURE_SOURCE_HEAD"],
     }))
 elif args[1] == "native-coverage-inventory":
     print("{}")
@@ -86,7 +87,7 @@ def stage_coverage_routing(root: Path) -> None:
 
 def run_coverage_plan(
     selection: dict, *, event: str = "pull_request", pr_base: str = PR_BASE,
-    source_base: str = DIRECT_BASE, source_head: str = "c" * 40, push_before: str = DIRECT_BASE,
+    source_base: str = DIRECT_BASE, source_head: str = EVENT_HEAD, push_before: str = DIRECT_BASE,
     ancestry_exit: int = 0,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[list[str]]]:
     plan_script = workflow_step_script(WORKFLOW.read_text(encoding="utf-8"), "Collect and plan solution coverage")
@@ -109,7 +110,7 @@ def run_coverage_plan(
         env = dict(
             os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
             RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(root), GITHUB_EVENT_PATH=str(root / "event.json"),
-            GITHUB_EVENT_NAME=event, GITHUB_SHA="c" * 40, GITHUB_PULL_REQUEST_BASE_SHA=pr_base,
+            GITHUB_EVENT_NAME=event, GITHUB_SHA=EVENT_HEAD, GITHUB_PULL_REQUEST_BASE_SHA=pr_base,
             GITHUB_PUSH_BEFORE=push_before, FIXTURE_SOURCE_HEAD=source_head,
             GITHUB_RUN_ID="12345", GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT=str(output),
             VALIDATOR_DLL=str(root / "validator.dll"), FIXTURE_COVERAGE_CALLS=str(calls),
@@ -186,7 +187,7 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 GITHUB_WORKSPACE=str(root),
                 GITHUB_EVENT_PATH=str(root / "event.json"),
                 GITHUB_EVENT_NAME=event,
-                GITHUB_SHA="c" * 40,
+                GITHUB_SHA=EVENT_HEAD,
                 GITHUB_RUN_ID="12345",
                 GITHUB_RUN_ATTEMPT="2",
                 COVERAGE_RUN_ATTEMPT="1",
@@ -207,6 +208,8 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 COVERAGE_CLI_PATH=str(root / "appsurface"),
                 FIXTURE_COVERAGE_CALLS=str(calls),
                 FIXTURE_COVERAGE_SELECTION=json.dumps(selection),
+                FIXTURE_SOURCE_BASE=DIRECT_BASE,
+                FIXTURE_SOURCE_HEAD=EVENT_HEAD,
             )
             subprocess.run(
                 ["bash", "-c", self.initialize_native_input], cwd=root, env=env, check=True, timeout=30,
