@@ -76,8 +76,16 @@ remains authored content; after that, retain the markers exactly.
    It verifies that the packed `README.md` has exactly one managed marker pair and exactly one canonical chooser and
    release-hub URL inside that region.
 
-   The [Coverage CLI consumer proof](../../Cli/ForgeTrust.AppSurface.Cli/README.md#agent-actionable-patch-targets)
-   also passes its consumer fixture directory as `coverage gate --repository-root` when comparing synthetic diff
+   The [Coverage CLI consumer proof](./CoverageCliConsumerProof.cs) defers restore during smoke project
+   creation and package selection. Add projects and drivers through `SmokeProjectCommands` so both
+   setup steps keep `--no-restore` and the drivers use the same Coverlet version.
+   The first [coverage run](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-run)
+   restores and builds the complete smoke solution, including the excluded projects. The MSBuild driver
+   then runs its own tests with `--no-build` and separate output. Keep both commands in the same unchanged
+   checkout and configuration. A project-only build cannot supply the second driver's binaries.
+
+   The [patch target check](../../Cli/ForgeTrust.AppSurface.Cli/README.md#agent-actionable-patch-targets)
+   passes its consumer fixture directory as `coverage gate --repository-root` when comparing synthetic diff
    paths with Cobertura paths. A fixture nested inside this checkout must use that explicit root: the CLI's
    automatic Git-root detection otherwise selects the outer checkout and cannot match consumer-relative paths.
 
@@ -449,6 +457,12 @@ Native server identity accepts a numeric version with an optional complete paren
 On macOS, [template staging](./DurableTemplateStaging.cs) expands only the system temporary directory aliases
 `/tmp/` and `/var/` under `/private`. Other links remain visible to the checks. Each workflow owns its directory.
 Packing creates it atomically. Proof, replay and timing choose a unique name before creating their workspaces.
+
+The [consumer proof](./DurableTemplateConsumerProof.cs) builds the feed-installed worker and its
+sample replacement in separate trees. Each first-work check runs with `--no-build --no-restore`
+after that tree's build and ordinary tests. Keep the same project path and configuration so the
+PostgreSQL checks exercise the binaries that passed the build. The separate
+[timing workflow](./DurableTemplateTimingWorkflow.cs) measures a fresh consumer and includes its build.
 
 Before deletion, the [consumer proof](./DurableTemplateConsumerProof.cs), [public replay](./DurableTemplatePublicReplay.cs)
 and [timing samples](./DurableTemplateTimingWorkflow.cs)

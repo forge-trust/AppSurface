@@ -102,6 +102,14 @@ public sealed class DurableTemplateConsumerProofTests : IDisposable
         Assert.Equal(5, caches.Length);
         var feedBuild = Assert.Single(dotnetRequests, command => command.OperationName == "feed-build");
         var replacementBuild = Assert.Single(dotnetRequests, command => command.OperationName == "replacement-build");
+        foreach (var (build, phase) in new[] { (feedBuild, "first-work"), (replacementBuild, "replacement-first-work") })
+        {
+            var check = Assert.Single(dotnetRequests, command => command.OperationName == phase);
+            Assert.True(Array.IndexOf(dotnetRequests, build) < Array.IndexOf(dotnetRequests, check));
+            Assert.Equal(["test", build.Arguments[1], "--no-build", "--no-restore", "--filter",
+                "FullyQualifiedName~FirstDurableWork", "--logger", "console;verbosity=detailed"], check.Arguments.Take(8));
+            Assert.Equal(180_000, check.TimeoutMilliseconds);
+        }
         Assert.Equal(feedBuild.Environment!["DOTNET_CLI_HOME"], replacementBuild.Environment!["DOTNET_CLI_HOME"]);
         Assert.Equal(feedBuild.Environment["NUGET_PACKAGES"], replacementBuild.Environment["NUGET_PACKAGES"]);
         var proofRoot = Path.GetDirectoryName(cliHomes[0]);
