@@ -14,11 +14,15 @@ internal static class RepositoryEvidenceOutputMessages
     /// <summary>Appends a summary note and reports file errors without failing validation.</summary>
     /// <param name="summaryPath">The summary file to update.</param>
     /// <param name="text">The Markdown note to append.</param>
-    internal static async Task AppendSummaryBestEffortAsync(string summaryPath, string text)
+    /// <param name="claim">For explicit local output, use only the claimed proof summary. Other workflows use the supplied path.</param>
+    internal static async Task AppendSummaryBestEffortAsync(string summaryPath, string text, LocalEvidenceOutputClaim? claim = null)
     {
         try
         {
-            await File.AppendAllTextAsync(summaryPath, text, CancellationToken.None);
+            if (claim is not null)
+                await claim.AppendProofSummaryAsync(text);
+            else
+                await File.AppendAllTextAsync(summaryPath, text, CancellationToken.None);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

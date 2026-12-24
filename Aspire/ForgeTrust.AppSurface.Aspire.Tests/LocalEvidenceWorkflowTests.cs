@@ -130,6 +130,30 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.True(File.Exists(Path.Join(LastOutput, "proof", "artifacts", "solution-coverage", "proof", "result.json")));
     }
 
+    [Fact]
+    public async Task ExplicitOutput_FinalizationNeverWritesDiagnosticsToAReplacement()
+    {
+        if (OperatingSystem.IsWindows()) return; // The retained handle prevents renaming on Windows.
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
+        var request = Options(fixture, scope: "coverage");
+        var output = request.Output!;
+        var proof = TestPathUtils.PathUnder(output, "proof");
+        var summary = TestPathUtils.PathUnder(proof, "evidence-summary.md");
+        var workflow = new LocalEvidenceWorkflow(workflow: async (options, token, _) =>
+        {
+            var result = await BuildCompleteProofAsync(options, token);
+            Directory.Move(output, TestPathUtils.PathUnder(_root, "moved-output"));
+            Directory.CreateDirectory(proof);
+            await File.WriteAllTextAsync(summary, "caller data", token);
+            return result;
+        });
+
+        await Assert.ThrowsAnyAsync<IOException>(() => workflow.RunAsync(request, CancellationToken.None));
+        Assert.Equal("caller data", await File.ReadAllTextAsync(summary));
+        Assert.Equal(summary, Assert.Single(Directory.GetFileSystemEntries(proof)));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

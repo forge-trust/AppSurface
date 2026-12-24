@@ -385,7 +385,7 @@ internal static class LocalEvidenceOutput
             var summary = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName,
                 RepositoryEvidenceOutputLayout.SummaryFileName);
             await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summary,
-                RepositoryEvidenceOutputMessages.CompletedSummaryNote(manifest));
+                RepositoryEvidenceOutputMessages.CompletedSummaryNote(manifest), state.OutputClaim);
         }
         state.Settle();
         ReportGateSuccess(outcome);

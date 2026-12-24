@@ -322,6 +322,16 @@ internal sealed partial class CoverageRunOutputLease
     /// <param name="requirePrivate">Whether to enforce current-user private file access.</param>
     /// <returns>A caller-owned stream bound to the opened object.</returns>
     internal FileStream OpenArtifactFile(string name, bool createNew, bool requirePrivate = true)
+        => OpenArtifactFileCore(name, createNew, requirePrivate, createNew ? FileAccess.Write : FileAccess.Read);
+
+    /// <summary>Opens an existing, singly linked regular file for a diagnostic update without creating or truncating it.</summary>
+    /// <param name="name">Portable filename directly beneath this retained output directory.</param>
+    /// <returns>A caller-owned write stream. Seek to the end before appending.</returns>
+    /// <remarks>For caller-owned output only. Private metadata requires separate access checks and atomic publication.</remarks>
+    internal FileStream OpenExistingOutputForWrite(string name)
+        => OpenArtifactFileCore(name, createNew: false, requirePrivate: false, FileAccess.Write);
+
+    private FileStream OpenArtifactFileCore(string name, bool createNew, bool requirePrivate, FileAccess access)
     {
         ValidateArtifactComponent(name);
         VerifyBinding();
@@ -332,7 +342,7 @@ internal sealed partial class CoverageRunOutputLease
             {
                 handle = createNew
                     ? CreateArtifactWindowsFile(Path.Join(_outputPath, name))
-                    : OpenWindowsFile(Path.Join(_outputPath, name), WindowsGenericRead,
+                    : OpenWindowsFile(Path.Join(_outputPath, name), access == FileAccess.Write ? WindowsGenericWrite : WindowsGenericRead,
                         WindowsOpenExisting, shareMode: WindowsShareRead);
             }
             catch (IOException exception) when (!createNew && exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 })
@@ -351,7 +361,8 @@ internal sealed partial class CoverageRunOutputLease
         else
         {
             var flags = UnixNoFollow | UnixCloseOnExec | UnixNonBlocking
-                | (createNew ? UnixWriteOnly | UnixCreate | UnixExclusive : UnixReadOnly);
+                | (access == FileAccess.Write ? UnixWriteOnly : UnixReadOnly)
+                | (createNew ? UnixCreate | UnixExclusive : 0);
             var fd = UnixOpenAt(_outputHandle!.DangerousGetHandle().ToInt32(), name, flags, 0x180);
             if (fd < 0)
             {
@@ -372,7 +383,7 @@ internal sealed partial class CoverageRunOutputLease
         try
         {
             VerifyBinding();
-            return new FileStream(handle, createNew ? FileAccess.Write : FileAccess.Read, 81920, isAsync: false);
+            return new FileStream(handle, access, 81920, isAsync: false);
         }
         catch { handle.Dispose(); throw; }
     }

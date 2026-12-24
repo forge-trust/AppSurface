@@ -47,6 +47,24 @@ public sealed class LocalEvidenceOutputClaimTests : IDisposable
     }
 
     [Fact]
+    public async Task ProofSummary_RefusesMissingOrRedirectedOutput()
+    {
+        var output = PathUnder(_root, "claimed");
+        using var claim = LocalEvidenceOutputClaim.Create(output);
+        await Assert.ThrowsAnyAsync<IOException>(() => claim.AppendProofSummaryAsync("note"));
+        var proof = Directory.CreateDirectory(PathUnder(output, "proof"));
+        await Assert.ThrowsAnyAsync<IOException>(() => claim.AppendProofSummaryAsync("note"));
+        Assert.Empty(proof.EnumerateFileSystemInfos());
+        if (OperatingSystem.IsWindows()) return;
+
+        var target = PathUnder(_root, "caller-data");
+        await File.WriteAllTextAsync(target, "preserve");
+        File.CreateSymbolicLink(PathUnder(proof.FullName, "evidence-summary.md"), target);
+        await Assert.ThrowsAnyAsync<IOException>(() => claim.AppendProofSummaryAsync("note"));
+        Assert.Equal("preserve", await File.ReadAllTextAsync(target));
+    }
+
+    [Fact]
     public void Create_PreservesValidHostSpecificOutputNames()
     {
         if (OperatingSystem.IsWindows()) return;

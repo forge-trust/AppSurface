@@ -129,6 +129,21 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
         _parent.VerifyArtifactBinding();
     }
 
+    /// <summary>Appends a diagnostic only to an existing regular summary within the claimed proof directory.</summary>
+    /// <param name="note">The completed claim or verification failure to report.</param>
+    /// <remarks>Never recreate a missing file or follow a replacement path after a failed ownership check.</remarks>
+    internal async Task AppendProofSummaryAsync(string note)
+    {
+        VerifyIdentity();
+        using var proof = _directory.OpenArtifactChildDirectory(RepositoryEvidenceOutputLayout.ProofDirectoryName, requirePrivate: false)
+            ?? throw ChangedOutput();
+        await using var summary = proof.OpenExistingOutputForWrite(RepositoryEvidenceOutputLayout.SummaryFileName);
+        VerifyIdentity();
+        proof.VerifyArtifactBinding();
+        summary.Seek(0, SeekOrigin.End);
+        await summary.WriteAsync(System.Text.Encoding.UTF8.GetBytes(note), CancellationToken.None);
+    }
+
     /// <summary>Maps a native directory-creation error to the caller-facing collision or I/O failure.</summary>
     /// <param name="isWindows">Whether the native error came from Windows directory creation.</param>
     /// <param name="error">The native error code returned by the directory-creation operation.</param>
