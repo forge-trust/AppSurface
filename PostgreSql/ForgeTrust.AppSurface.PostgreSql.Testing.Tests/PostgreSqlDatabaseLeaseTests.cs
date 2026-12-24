@@ -326,6 +326,23 @@ public sealed class PostgreSqlDatabaseLeaseTests
     }
 
     [SkippableFact]
+    public async Task CreateAsync_RejectsADatabaseThatDisappearsBeforeIdentityCapture()
+    {
+        var connectionString = await PostgreSqlTestServer.GetRequiredConnectionStringAsync();
+        var name = PostgreSqlDatabaseLease.NewName("lease_missing_oid");
+
+        // The observer still owns the CREATE session and its catalog lock. A second connection
+        // trying to acquire that same lock here would wait for the observer to finish.
+        var failure = await Assert.ThrowsAsync<PostgreSqlDatabaseOwnershipException>(() =>
+            PostgreSqlDatabaseLease.CreateNamedAsync(connectionString, name,
+                (admin, created, _) => DropDatabaseUsingConnectionAsync(admin, created), CancellationToken.None));
+
+        Assert.Contains(name, failure.Message, StringComparison.Ordinal);
+        Assert.Contains("uncertain identity", failure.Message, StringComparison.Ordinal);
+        Assert.Null(await TryReadDatabaseOidAsync(MaintenanceConnectionString(connectionString), name));
+    }
+
+    [SkippableFact]
     public async Task CreateAsync_UnknownAcknowledgementPreservesTargetAndSanitizesDiagnostics()
     {
         var connectionString = await PostgreSqlTestServer.GetRequiredConnectionStringAsync();
