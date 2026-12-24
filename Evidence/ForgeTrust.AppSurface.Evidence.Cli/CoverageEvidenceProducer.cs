@@ -1,3 +1,4 @@
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -396,7 +397,7 @@ internal sealed class CoverageEvidenceProducer
                 "The scoped coverage producer requires --diff-file so the plan and the scored lines come from the same diff.").ConfigureAwait(false);
         }
 
-        var coverageDirectory = Path.Join(outputDirectory, ScopedCoverageRootName, producer.Id);
+        var coverageDirectory = PathUtils.PathUnder(outputDirectory, ScopedCoverageRootName, producer.Id);
         var deadlineToken = CancellationToken.None;
         try
         {
@@ -406,9 +407,16 @@ internal sealed class CoverageEvidenceProducer
             using var deadline = new CancellationTokenSource(timeout, _clock);
             deadlineToken = deadline.Token;
             using var executionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadlineToken);
+            // Select by the exact policy path, then pass absolute paths to avoid basename matches.
+            // The scheduler walks TestProjects in scope order within each group.
+            var projects = scope.Projects.ToDictionary(project => project, project => PathUtils.PathUnder(root, project), StringComparer.Ordinal);
             var runRequest = CreateRunRequest(solutionPath, outputDirectory, new(producer.CoverageExecution)) with
             {
-                TestProjects = [.. scope.Projects.Select(project => Path.GetFullPath(Path.Join(root, project)))],
+                TestProjects = [.. scope.Projects.Select(project => projects[project])],
+                ExclusiveTestProjects = producer.CoverageExecution?.ExclusiveTestProjects is { } exclusive
+                    ? [.. exclusive.Select(project => projects[project])]
+                    : [],
+                ScopedRepositoryRoot = root,
                 // Report completed tests to the watchdog even when the project outlasts the no-progress window.
                 Loggers = [CoverageEvidenceRunSettings.ProgressLogger],
                 OutputDirectory = coverageDirectory,
@@ -421,7 +429,7 @@ internal sealed class CoverageEvidenceProducer
                 MinPatchLinePercent: null,
                 MinPatchBranchPercent: null,
                 EvidencePatchLineMode.Parse(scope.PatchLineMode));
-            var coveragePath = Path.Join(coverageDirectory, "coverage.cobertura.xml");
+            var coveragePath = PathUtils.PathUnder(coverageDirectory, "coverage.cobertura.xml");
             var gateRequest = new CoverageGateRequest(coveragePath, coverageDirectory, 0, 0, patchRequest, scope.TolerancePercent);
             CoberturaPackageCoverage? report = null;
             var execution = await _executionWorkflow.RunAndGateAsync(runRequest, gateRequest, request.Writers, executionCancellation.Token,

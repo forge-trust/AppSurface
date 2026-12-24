@@ -14,6 +14,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     private const string ConsumerPath = "tools/ForgeTrust.AppSurface.Evidence.Validation/InstalledConsumerProducer.cs";
     private const string PolicyPath = ".github/evidence.policy.json";
     private const string KeycloakTestPath = "Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmClientCaptureTests.cs";
+    private const string KeycloakReplayPath = "tests/keycloak-identity-feasibility/package-consumer/Program.cs";
     private readonly string _repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
     private readonly string _temporaryRoot = Directory.CreateTempSubdirectory("repository-evidence-workflow-tests-").FullName;
     private string CheckedInPolicyPath => TestPathUtils.PathUnder(_repository, PolicyPath);
@@ -77,7 +78,13 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     [InlineData("pull_request", "src/new-feature.cs", true, true, false)]
     [InlineData("pull_request", KeycloakTestPath, true, true, true)]
     [InlineData("pull_request", "tests/README.md", false, false, false)]
-    [InlineData("push", KeycloakTestPath, true, false, false)]
+    [InlineData("pull_request", KeycloakReplayPath, false, false, false)]
+    [InlineData("push", "Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/WorkerCommands.cs", true, true, true)]
+    [InlineData("push", KeycloakTestPath, true, true, true)]
+    [InlineData("push", KeycloakReplayPath, true, true, true)]
+    [InlineData("push", "tests/keycloak-identity-feasibility-other/Program.cs", false, false, false)]
+    [InlineData("push", "src/new-feature.cs", true, false, false)]
+    [InlineData("workflow_dispatch", KeycloakTestPath, true, false, false)]
     [InlineData("workflow_dispatch", "src/new-feature.cs", true, false, false)]
     public async Task CoveragePlan_EmitsHostedRoutingBooleans(string eventValue, string path,
         bool requiresNativeCoverage, bool useV3FanIn, bool includeKeycloakNativeCoverage)
@@ -87,10 +94,14 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         try
         {
             Environment.SetEnvironmentVariable(eventName, eventValue);
-            var planned = await PlanAsync([path], scope: "coverage");
+            var inventory = await WritePathsAsync([new(path)]);
+            var planned = await PlanAsync(inventory, CheckedInPolicyPath, "coverage", fullCoverage: eventValue != "pull_request");
             using var selection = JsonDocument.Parse(await File.ReadAllTextAsync(
                 TestPathUtils.PathUnder(planned.Output, "selection.json")));
 
+            Assert.True(selection.RootElement.GetProperty("requiresSolutionCoverage").GetBoolean());
+            Assert.Equal(new EvidenceCoverageGateRequirements(95, 85, 95, 85, "codecov", 0.5m),
+                Assert.Single(planned.Plan.Profile.Producers).CoverageGate);
             Assert.Equal(requiresNativeCoverage, selection.RootElement.GetProperty("requiresNativeCoverage").GetBoolean());
             Assert.Equal(useV3FanIn, selection.RootElement.GetProperty("useV3FanIn").GetBoolean());
             Assert.Equal(includeKeycloakNativeCoverage, selection.RootElement.GetProperty("includeKeycloakNativeCoverage").GetBoolean());
@@ -967,9 +978,11 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData(2)]
-    public async Task CoverageRunPreflight_KeycloakPullRequestRejectsOlderNativeContracts(int? contract)
+    [InlineData("pull_request", null)]
+    [InlineData("pull_request", 2)]
+    [InlineData("push", null)]
+    [InlineData("push", 2)]
+    public async Task CoverageRunPreflight_KeycloakRejectsOlderNativeContracts(string eventValue, int? contract)
     {
         var planned = await PlanAsync(["Auth/ForgeTrust.AppSurface.Auth.Keycloak/KeycloakVolumeIncarnation.cs"], scope: "coverage");
         var output = NewPath("keycloak-native-contract-output");
@@ -987,9 +1000,9 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         var previous = Environment.GetEnvironmentVariable(eventName);
         try
         {
-            Environment.SetEnvironmentVariable(eventName, "pull_request");
+            Environment.SetEnvironmentVariable(eventName, eventValue);
             var error = await Assert.ThrowsAsync<ValidationUsageException>(() => RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
-            Assert.Equal("Selected Keycloak pull-request coverage requires native v3 captures.", error.Message);
+            Assert.Equal("Selected Keycloak coverage requires native v3 captures.", error.Message);
             Assert.False(Directory.Exists(output));
         }
         finally
@@ -1068,14 +1081,15 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         return await PlanAsync(paths, policyPath ?? CheckedInPolicyPath, scope);
     }
 
-    private async Task<PlannedEvidence> PlanAsync(string pathsPath, string policyPath, string? scope = null)
+    private async Task<PlannedEvidence> PlanAsync(string pathsPath, string policyPath, string? scope = null,
+        bool fullCoverage = false)
     {
         var output = NewPath("plan");
-        var options = PlanRequest(pathsPath, policyPath, output);
+        var options = PlanRequest(pathsPath, policyPath, output) with { FullCoverage = fullCoverage };
         if (scope is not null) options = options with { Scope = scope };
         Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(options, CancellationToken.None));
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(
-            await File.ReadAllBytesAsync(Path.Join(output, "evidence-plan.json")));
+            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(output, "evidence-plan.json")));
         return new PlannedEvidence(pathsPath, output, plan);
     }
 

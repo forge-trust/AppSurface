@@ -30,15 +30,15 @@ internal abstract class SchemaCommandBase(EvidenceValidationInvocation invocatio
         if (generate)
         {
             EvidenceContractSchemaGenerator.Generate(repository);
-            console.Output.WriteLine("Generated the Evidence Contracts 1.2 schema.");
+            console.Output.WriteLine("Generated the Evidence Contracts 1.2 and 1.3 schemas.");
         }
         else if (EvidenceContractSchemaGenerator.IsCurrent(repository))
         {
-            console.Output.WriteLine("The Evidence Contracts 1.2 schema matches its source and overlay.");
+            console.Output.WriteLine("The Evidence Contracts 1.2 and 1.3 schemas match their source and overlays.");
         }
         else
         {
-            console.Error.WriteLine("The Evidence Contracts 1.2 schema has drifted. Run schema-generate to update it.");
+            console.Error.WriteLine("The Evidence Contracts 1.2 or 1.3 schema has drifted. Run schema-generate to update both.");
             return Task.FromResult(1);
         }
 
@@ -57,14 +57,14 @@ internal abstract class SchemaCommandBase(EvidenceValidationInvocation invocatio
     }
 }
 
-/// <summary>Regenerates the standalone Evidence Contracts 1.2 schema.</summary>
+/// <summary>Regenerates the standalone Evidence Contracts 1.2 and 1.3 schemas.</summary>
 /// <param name="invocation">Current invocation state.</param>
-[Command("schema-generate", Description = "Regenerate the Evidence Contracts 1.2 schema from its source and overlay.")]
+[Command("schema-generate", Description = "Regenerate the Evidence Contracts 1.2 and 1.3 schemas from their source and overlays.")]
 internal sealed partial class SchemaGenerateCommand(EvidenceValidationInvocation invocation)
     : SchemaCommandBase(invocation, generate: true);
 
-/// <summary>Checks that the standalone Evidence Contracts 1.2 schema matches its inputs.</summary>
+/// <summary>Checks that the standalone Evidence Contracts 1.2 and 1.3 schemas match their inputs.</summary>
 /// <param name="invocation">Current invocation state.</param>
-[Command("schema-verify", Description = "Check that the Evidence Contracts 1.2 schema matches its source and overlay byte for byte.")]
+[Command("schema-verify", Description = "Check that the Evidence Contracts 1.2 and 1.3 schemas match their source and overlays byte for byte.")]
 internal sealed partial class SchemaVerifyCommand(EvidenceValidationInvocation invocation)
     : SchemaCommandBase(invocation, generate: false);

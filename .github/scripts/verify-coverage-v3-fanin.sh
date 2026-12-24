@@ -3,7 +3,7 @@ set -euo pipefail
 
 native_inputs="${COVERAGE_NATIVE_INPUTS:?Native capture directory is required.}"
 fanin="${COVERAGE_FANIN_DIRECTORY:?Fan-in proof directory is required.}"
-: "${COVERAGE_V3_DIFF_BASE:?Native v3 fan-in requires the full pinned pull request base.}"
+: "${COVERAGE_V3_DIFF_BASE:?Native v3 fan-in requires the full pinned event base.}"
 : "${COVERAGE_RUN_ATTEMPT:?The planned coverage evidence attempt is required.}"
 source_tree="$(git rev-parse 'HEAD^{tree}')"
 expected_report_profile="$(jq -er '.reportProfileId | select(type == "string" and length > 0)' <<<"$COVERAGE_NATIVE_INVENTORY" 2>/dev/null)" || {

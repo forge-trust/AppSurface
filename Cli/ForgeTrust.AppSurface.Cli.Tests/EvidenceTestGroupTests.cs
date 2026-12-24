@@ -255,7 +255,8 @@ public sealed class EvidenceTestGroupTests
     [Theory]
     [InlineData("1.0")]
     [InlineData("1.1")]
-    public void GroupPlanRelabelledAsAnEarlierContract_ShouldBeRejected(string version)
+    [InlineData("1.3")]
+    public void GroupPlanRelabelledAsAnotherContract_ShouldBeRejected(string version)
     {
         var relabelled = Resolve(CreateProducer(new EvidenceTestProject(ProjectPath) { Group = Group })) with { ContractVersion = version };
 
@@ -263,10 +264,12 @@ public sealed class EvidenceTestGroupTests
         Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(relabelled)));
     }
 
-    [Fact]
-    public void ChangedPathPlanWithoutAGroup_ShouldNotBeAcceptedAsContractOnePointTwo()
+    [Theory]
+    [InlineData("1.2")]
+    [InlineData("1.3")]
+    public void ChangedPathPlanWithoutAGroupOrSchedule_ShouldRejectAnUnwarrantedVersion(string version)
     {
-        var relabelled = Resolve(CreateProducer()) with { ContractVersion = "1.2" };
+        var relabelled = Resolve(CreateProducer()) with { ContractVersion = version };
 
         Assert.False(EvidenceManifestBuilder.VerifyPlanIntegrity(relabelled));
         Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(relabelled)));

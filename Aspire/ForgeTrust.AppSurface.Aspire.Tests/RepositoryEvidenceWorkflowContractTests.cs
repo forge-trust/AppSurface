@@ -859,6 +859,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
 
         var preflightPlan = FindStep(preflight["steps"].AsSequence(), "Collect and plan solution coverage");
         Assert.Equal("${{ github.event.pull_request.base.sha }}", preflightPlan["env"].AsMapping()["GITHUB_PULL_REQUEST_BASE_SHA"].AsScalar());
+        Assert.Equal("${{ github.event.before }}", preflightPlan["env"].AsMapping()["GITHUB_PUSH_BEFORE"].AsScalar());
         var preflightRun = preflightPlan["run"].AsScalar();
         Assert.Contains(" collect --repository ", preflightRun);
         Assert.Contains("source.baseCommit", preflightRun);
@@ -877,6 +878,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("native_coverage_inventory=$($inventory | ConvertTo-Json -Compress -Depth 8)", preflightRun);
         Assert.DoesNotContain("native_coverage_matrix=", preflightRun, StringComparison.Ordinal);
         Assert.Contains("$v3DiffBase = [string]$env:GITHUB_PULL_REQUEST_BASE_SHA", preflightRun);
+        Assert.Contains("$v3DiffBase = [string]$source.baseCommit", preflightRun);
+        Assert.Contains("$v3DiffBase -cne $env:GITHUB_PUSH_BEFORE", preflightRun);
+        Assert.Contains("$source.headCommit -cne $env:GITHUB_SHA", preflightRun);
         const string selectDiffBase = "$selectedDiffBase = if ($selection.useV3FanIn) { $v3DiffBase } elseif ($isPullRequest) { $source.baseCommit } else { '' }";
         Assert.Contains(selectDiffBase, preflightRun);
         Assert.True(preflightRun.IndexOf("$v3DiffBase -cnotmatch '^[0-9a-f]{40}$'", StringComparison.Ordinal)
