@@ -82,12 +82,14 @@ internal sealed record TestBuildReceipt(
             Require(binding is not null && binding.IsValid() && IsFramework(framework));
             Require(plan.Profile.Producers.Count == 1);
             var producer = plan.Profile.Producers[0];
+            var test = producer.Test;
+            Require(test is not null);
             Require(producer.Kind == EvidenceTestProducerContract.Kind && producer.Id == result.ProducerId
-                && producer.Test?.Projects.Count == 1 && producer.Test.Projects[0].Prebuilt);
+                && test.Projects.Count == 1 && test.Projects[0].Prebuilt);
             Require(result.ProducerKey is null && result.OriginManifestDigest is null && result.OriginCompletedAt is null
                 && result.ElapsedMilliseconds >= 0);
 
-            var declared = producer.Test!.Projects[0];
+            var declared = test.Projects[0];
             using var document = JsonDocument.Parse(bytes);
             var root = document.RootElement;
             var rows = root.GetProperty("projects");

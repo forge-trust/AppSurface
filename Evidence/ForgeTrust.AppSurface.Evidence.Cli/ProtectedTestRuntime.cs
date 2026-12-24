@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Reflection;
 using System.Reflection.Metadata;
@@ -108,8 +109,9 @@ internal static class ProtectedTestRuntime
             var stem = Path.GetFileNameWithoutExtension(assemblyName);
             var depsName = stem + ".deps.json";
             var configName = stem + ".runtimeconfig.json";
-            Require(files.ContainsKey(assemblyName) && files.ContainsKey(depsName)
-                && files.ContainsKey(configName) && files.ContainsKey(Adapter), "required files");
+            Require(files.ContainsKey(assemblyName) && files.ContainsKey(Adapter), "required files");
+            Require(files.TryGetValue(depsName, out var depsPath), "required files");
+            Require(files.TryGetValue(configName, out var configPath), "required files");
 
             foreach (var name in files.Keys)
             {
@@ -120,9 +122,9 @@ internal static class ProtectedTestRuntime
                     && !name.EndsWith(".dll.config", StringComparison.OrdinalIgnoreCase), "extra loader configuration");
             }
 
-            using var config = ReadJson(files[configName]);
+            using var config = ReadJson(configPath);
             ValidateConfig(config.RootElement, framework!);
-            using var deps = ReadJson(files[depsName]);
+            using var deps = ReadJson(depsPath);
             var manifest = ReadDependencies(deps.RootElement, framework!, assemblyName, files);
             var managed = manifest.Managed;
             var native = manifest.Native;
@@ -735,7 +737,7 @@ internal static class ProtectedTestRuntime
         hash.AppendData(bytes);
     }
 
-    private static void Require(bool condition, string reason)
+    private static void Require([DoesNotReturnIf(false)] bool condition, string reason)
     {
         if (!condition)
         {

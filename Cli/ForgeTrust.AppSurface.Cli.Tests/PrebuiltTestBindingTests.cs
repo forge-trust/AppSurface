@@ -53,15 +53,14 @@ public sealed class PrebuiltTestBindingTests
         })
             Assert.Throws<EvidenceCliException>(() => TestBuildRecordReader.Read(bytes, pin, Identity, changedPlan));
 
-        foreach (var change in new[]
+        foreach (var changed in new[]
         {
             Record with { Version = 0 }, Record with { Configuration = "Debug" }, Record with { Platform = "linux-x64" },
             Record with { PolicySha256 = Digest }, Record with { Producer = "different" }, Record with { Outputs = [] },
             Record with { Graph = [] }, Record with { Graph = [Record.Graph[0] with { Project = "other.csproj" }] },
             Record with { RestoreMilliseconds = -1 }, Record with { BuildMilliseconds = -1 }, Record with { InventoryMilliseconds = -1 },
-        })
+        }.Select(EvidenceCanonicalJson.Serialize))
         {
-            var changed = EvidenceCanonicalJson.Serialize(change);
             Assert.Throws<EvidenceCliException>(() => TestBuildRecordReader.Read(changed, EvidenceDigest.Sha256(changed), Identity, Draft));
         }
         byte[] padded = [.. bytes, 32];
@@ -381,10 +380,9 @@ public sealed class PrebuiltTestBindingTests
         Assert.Empty(await TestBuildInventory.CaptureAsync(root, default));
         Directory.Delete(output);
 
-        foreach (var name in new[] { "line\nbreak", "back\\slash" })
+        // These names are deliberately invalid for the protected inventory.
+        foreach (var invalid in new[] { "line\nbreak", "back\\slash" }.Select(name => TestPathUtils.PathUnder(root, name)))
         {
-            // These names are deliberately invalid for the protected inventory.
-            var invalid = TestPathUtils.PathUnder(root, name);
             File.WriteAllText(invalid, "x");
             await Assert.ThrowsAsync<InvalidDataException>(() => TestBuildInventory.CaptureAsync(root, default));
             File.Delete(invalid);

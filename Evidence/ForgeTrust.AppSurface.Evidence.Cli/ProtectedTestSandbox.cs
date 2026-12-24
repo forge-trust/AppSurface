@@ -51,19 +51,19 @@ internal sealed class ProtectedTestSandbox
     public ProtectedTestSandbox(
         string image, string source, string packages, string feed,
         IReadOnlyList<string> projectDirectories, IChildProcessRunner runner)
-        : this(image, source, packages, feed, projectDirectories, runner, ControllerUserId(), ControllerGroupId())
+        : this(image, source, packages, feed, projectDirectories, runner, ControllerIdentity())
     {
     }
 
-    // The explicit identity permits deterministic tests of Docker arguments without depending on the test user's UID.
+    /// <summary>Uses an explicit numeric identity for deterministic tests of the Docker arguments.</summary>
     internal ProtectedTestSandbox(
         string image, string source, string packages, string feed,
-        IReadOnlyList<string> projectDirectories, IChildProcessRunner runner, uint uid, uint gid)
+        IReadOnlyList<string> projectDirectories, IChildProcessRunner runner, (uint Uid, uint Gid) identity)
     {
         ArgumentNullException.ThrowIfNull(runner);
         ArgumentNullException.ThrowIfNull(projectDirectories);
         if (!Regex.IsMatch(image ?? "", @"\A[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[0-9a-f]{64}\z",
-                RegexOptions.CultureInvariant) || uid == 0)
+                RegexOptions.CultureInvariant) || identity.Uid == 0)
         {
             throw Failure("setup", "image-or-identity");
         }
@@ -74,8 +74,7 @@ internal sealed class ProtectedTestSandbox
         _feed = HostPath(feed);
         _projects = projectDirectories.Select(RelativeDirectory).ToArray();
         _runner = runner;
-        _uid = uid;
-        _gid = gid;
+        (_uid, _gid) = identity;
         if (_projects.Length == 0 || _projects.Distinct(StringComparer.OrdinalIgnoreCase).Count() != _projects.Length
             || _projects.Any(p => p.Split('/').Any(s =>
                 s.Equals("bin", StringComparison.OrdinalIgnoreCase) || s.Equals("obj", StringComparison.OrdinalIgnoreCase))))
@@ -548,11 +547,17 @@ internal sealed class ProtectedTestSandbox
     private static InvalidDataException Failure(string phase, string reason) =>
         new($"Protected test sandbox {phase}: {reason}.");
 
-    private static uint ControllerUserId() => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()
-        ? GetUserId()
-        : throw Failure("setup", "host-platform");
+    // Docker --user and the mount guard need the process's real numeric IDs.
+    // A managed principal name cannot establish either ID.
+    private static (uint Uid, uint Gid) ControllerIdentity()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            throw Failure("setup", "host-platform");
+        }
 
-    private static uint ControllerGroupId() => GetGroupId();
+        return (GetUserId(), GetGroupId());
+    }
 
     [DllImport("libc", EntryPoint = "getuid")]
     private static extern uint GetUserId();

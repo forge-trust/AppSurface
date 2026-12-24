@@ -378,7 +378,7 @@ internal static class TestBuildObserver
                 Require(_parameters.GetValueOrDefault("VSTestTestCaseFilter") == filter);
                 Require(phase == "discover"
                     ? _parameters.GetValueOrDefault("VSTestListTests") == "True"
-                    : !_parameters.ContainsKey("VSTestListTests") || _parameters["VSTestListTests"] == "False");
+                    : !_parameters.TryGetValue("VSTestListTests", out var listTests) || listTests == "False");
                 _completedTests++;
             }
 

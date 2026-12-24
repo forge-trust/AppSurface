@@ -77,13 +77,13 @@ public sealed class ProtectedTestSandboxTests
         }
 
         Assert.Throws<InvalidDataException>(() => new ProtectedTestSandbox("sdk:latest", fixture.Source, fixture.Packages,
-            fixture.Feed, ["."], runner, 501, 20));
+            fixture.Feed, ["."], runner, (501, 20)));
         Assert.Throws<InvalidDataException>(() => new ProtectedTestSandbox(Image, fixture.Source, fixture.Packages,
-            fixture.Feed, ["."], runner, 0, 20));
+            fixture.Feed, ["."], runner, (0, 20)));
         Assert.Throws<InvalidDataException>(() => new ProtectedTestSandbox(Image, "relative", fixture.Packages,
-            fixture.Feed, ["."], runner, 501, 20));
+            fixture.Feed, ["."], runner, (501, 20)));
         Assert.Throws<InvalidDataException>(() => new ProtectedTestSandbox(Image, fixture.Source, fixture.Source,
-            fixture.Feed, ["."], runner, 501, 20));
+            fixture.Feed, ["."], runner, (501, 20)));
         var sandbox = fixture.Create(runner);
         await Assert.ThrowsAsync<InvalidDataException>(() => sandbox.ProbeAsync(fixture.Source, default));
         File.WriteAllText(TestPathUtils.PathUnder(fixture.Scratch, "occupied"), "x");
@@ -342,7 +342,7 @@ public sealed class ProtectedTestSandboxTests
         })
         {
             Assert.Throws<InvalidDataException>(() => new ProtectedTestSandbox(Image, source, fixture.Packages,
-                fixture.Feed, ["."], runner, 501, 20));
+                fixture.Feed, ["."], runner, (501, 20)));
         }
 
         foreach (var packages in new[]
@@ -353,13 +353,13 @@ public sealed class ProtectedTestSandboxTests
         })
         {
             Assert.Throws<InvalidDataException>(() => new ProtectedTestSandbox(Image, fixture.Source, packages,
-                fixture.Feed, ["."], runner, 501, 20));
+                fixture.Feed, ["."], runner, (501, 20)));
         }
 
         Assert.Throws<InvalidDataException>(() => new ProtectedTestSandbox(Image, fixture.Source, fixture.Packages,
-            fixture.Feed, [".", "PROJECT", "project"], runner, 501, 20));
+            fixture.Feed, [".", "PROJECT", "project"], runner, (501, 20)));
         Assert.Throws<InvalidDataException>(() => new ProtectedTestSandbox(Image, fixture.Source, fixture.Packages,
-            fixture.Feed, ["."], runner, 0, 20));
+            fixture.Feed, ["."], runner, (0, 20)));
         Assert.Empty(runner.Creates);
     }
 
@@ -487,7 +487,7 @@ public sealed class ProtectedTestSandboxTests
         public string Scratch { get; }
 
         public ProtectedTestSandbox Create(ScriptedRunner runner, string[]? projects = null) =>
-            new(Image, Source, Packages, Feed, projects ?? [".", "nested/project"], runner, 501, 20);
+            new(Image, Source, Packages, Feed, projects ?? [".", "nested/project"], runner, (501, 20));
 
         public void Dispose() => Directory.Delete(Root, recursive: true);
         public ValueTask DisposeAsync() => new(ProtectedTestSandbox.DeleteScratchAsync(Root));
