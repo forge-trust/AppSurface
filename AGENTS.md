@@ -1,5 +1,8 @@
 # AGENTS.md
 
+In a [prepared Codex Cloud environment](https://github.com/forge-trust/AppSurface/blob/main/.github/codex-cloud.md#start-a-task), run
+`source "$HOME/.local/share/appsurface/env.sh"` in each new Bash shell before using the repository tools.
+
 ## Modification Guidelines
 
 These guidelines apply to all changes made in this repository.
