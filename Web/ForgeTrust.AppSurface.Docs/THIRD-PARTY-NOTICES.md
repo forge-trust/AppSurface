@@ -93,9 +93,10 @@ The bundled `tree-sitter-swift` submodule declares `MIT` in its [pinned package.
 
 AppSurface Docs uses MiniSearch for browser search. The asset build minifies the UMD browser bundle distributed by MiniSearch.
 
-To update MiniSearch, pin the same version in the [Web workspace](../package.json) and [Docs assets](assets/package.json).
+To update MiniSearch, pin the same version in the [Web workspace](https://github.com/forge-trust/AppSurface/blob/main/Web/package.json)
+and [Docs assets](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs/assets/package.json).
 Run `pnpm --dir Web install` and `pnpm --dir Web run assets:build` from the repository root.
-Check the version, source path and license here and in the [payload inventory](../../packages/third-party-payloads.yml).
+Check the version, source path and license here and in the [payload inventory](https://github.com/forge-trust/AppSurface/blob/main/packages/third-party-payloads.yml).
 Stage the regenerated assets before running `pnpm --dir Web run assets:verify`, which compares the rebuilt files with the Git index.
 
 Do not replace this asset with a CDN URL. AppSurface Docs search must continue to work in offline static exports and package-embedded hosts.
