@@ -1,14 +1,16 @@
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
-/// <summary>Bounded detached N05/N06 records; data never creates a native owner or acceptance proof.</summary>
+/// <summary>Bounded detached protected allocation records; data never creates a native owner or acceptance proof.</summary>
 internal static class LinuxSlotNegativeObservation
 {
     internal const int MaximumInspectionBytes = 1024;
     internal const int MaximumWorkerBytes = 2048;
-    internal const string WorkerTerminal = "ASEVDOBS:Allocate:Io\nASEVD409: Fresh output allocation or activation failed. Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n";
+    internal const string WorkerTerminal = "ASEVDOBS:Allocate:Io\n" + AllocationRejected;
+    internal const string AllocationRejected = "ASEVD409: Fresh output allocation or activation failed. Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n";
 
     /// <summary>Projects a fixed fixture after actual descriptor checks; pure calls validate shape only.</summary>
     internal static byte[] EncodeInspection(string caseId, string phase, LinuxProtectedMetadata parent,
@@ -53,23 +55,63 @@ internal static class LinuxSlotNegativeObservation
         return bytes;
     }
 
+    /// <summary>Copies the retained parent and the one optional second directory, never a custody receipt.</summary>
+    /// <remarks>The caller checks exact names and empty inventories through the original descriptors.
+    /// Only a completed signal operation permits a post-join cancellation observation.</remarks>
+    internal static byte[] EncodeCheckpoint(string caseId, string phase, LinuxRunAccountSnapshot accounts,
+        LinuxProtectedMetadata parent, LinuxProtectedMetadata? other, int signal)
+    {
+        if (caseId is not ("N07" or "N08" or "N09") || phase is not ("setup" or "post_join")
+            || signal != (phase == "post_join" && caseId != "N07" ? LinuxAllocationCancellation.SigInt : 0)
+            || !accounts.HasDistinctNonRootIdentities() || (other is null) != (caseId == "N08")
+            || !WorkerDirectory(parent, accounts)) throw Rejected();
+        if (other is { } directory && (!WorkerDirectory(directory, accounts) || directory.Inode == parent.Inode
+            || directory.DeviceMajor != parent.DeviceMajor || directory.DeviceMinor != parent.DeviceMinor))
+            throw Rejected();
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "issue779-slot-lifecycle-inspection-v1",
+            control = caseId,
+            phase,
+            accounts = new[] { accounts.WorkerUid, accounts.WorkerGid, accounts.SubjectUid, accounts.SubjectGid, accounts.ResultsGid },
+            parent = Identity(parent),
+            replacement = caseId == "N07" ? Identity(other!.Value) : null,
+            slot = caseId == "N09" ? Identity(other!.Value) : null,
+            signal
+        });
+        return bytes.Length <= MaximumInspectionBytes ? bytes : throw Rejected();
+    }
+
+    private static bool WorkerDirectory(LinuxProtectedMetadata directory, LinuxRunAccountSnapshot accounts) =>
+        directory.Inode != 0 && directory.LinkCount != 0 && directory.Uid == accounts.WorkerUid
+        && directory.Gid == accounts.WorkerGid && directory.Mode == 0x41c0;
+
     /// <summary>Parses only complete joined streams and the exact existing allocation failure, without I/O.</summary>
     /// <remarks>The original worker holder must establish physical joins before supplying its output receipt.</remarks>
     internal static byte[] EncodeJoinedOutput(string caseId, SupervisionOutputReceipt output)
     {
         try
         {
-            if (caseId is not ("N05" or "N06") || output is null || !output.Successful
+            if (caseId is not ("N05" or "N06" or "N07" or "N08" or "N09") || output is null || !output.Successful
                 || output.Stdout.Prefix.IsDefault || output.Stderr.Prefix.IsDefault
                 || output.Stdout.ReceivedBytes != 0 || output.Stdout.Prefix.Length != 0
                 || output.Stderr.ReceivedBytes is <= 0 or > MaximumWorkerBytes
                 || output.Stderr.ReceivedBytes != output.Stderr.Prefix.Length)
                 throw Rejected();
             var stderr = output.Stderr.Prefix.AsSpan();
-            var newline = stderr.IndexOf((byte)'\n');
+            var diagnostic = stderr;
+            var terminal = WorkerTerminal;
+            if (LinuxAllocationCancellation.Checkpoint(caseId) is not null)
+            {
+                var phase = LinuxAllocationCancellation.PhaseFrame(caseId);
+                if (!stderr.StartsWith(phase)) throw Rejected();
+                diagnostic = stderr[phase.Length..];
+                terminal = $"ASEVDOBS:Allocate:Cancelled\n{LinuxAllocationCancellation.ClosedMarker(caseId)}\n" + AllocationRejected;
+            }
+            var newline = diagnostic.IndexOf((byte)'\n');
             if (newline is <= 0 or >= 1024 || stderr.Contains((byte)'\r')
-                || !stderr[(newline + 1)..].SequenceEqual(Encoding.UTF8.GetBytes(WorkerTerminal))) throw Rejected();
-            RequireSlotCollision(stderr[..newline]);
+                || !diagnostic[(newline + 1)..].SequenceEqual(Encoding.UTF8.GetBytes(terminal))) throw Rejected();
+            RequireAllocationFailure(caseId, diagnostic[..newline]);
 
             var prefix = "issue779-" + caseId.ToLowerInvariant();
             var raw = JsonSerializer.SerializeToUtf8Bytes(new
@@ -89,22 +131,29 @@ internal static class LinuxSlotNegativeObservation
         { throw Rejected(); }
     }
 
-    private static void RequireSlotCollision(ReadOnlySpan<byte> diagnostic)
+    private static void RequireAllocationFailure(string caseId, ReadOnlySpan<byte> diagnostic)
     {
         using var document = JsonDocument.Parse(diagnostic.ToArray(), new JsonDocumentOptions { AllowDuplicateProperties = false });
         var allocation = document.RootElement;
+        var checkpoint = LinuxAllocationCancellation.Checkpoint(caseId);
+        var cancelled = checkpoint.HasValue;
+        var phase = checkpoint?.Phase ?? EvidenceAllocationPhase.Allocation;
+        var operation = checkpoint?.Operation ?? (caseId == "N07"
+            ? EvidenceLinuxArtifactAllocationOperation.CheckParentIdentity
+            : EvidenceLinuxArtifactAllocationOperation.CreateSlot);
         // The seven required fields below exhaust the object, in any order.
         if (allocation.ValueKind != JsonValueKind.Object || allocation.GetPropertyCount() != 7
             || allocation.GetProperty("schema").GetString() != "evidence-allocation-failure-v1"
-            || allocation.GetProperty("phase").GetString() != "Allocation"
-            || allocation.GetProperty("operation").GetString() != "CreateSlot"
-            || allocation.GetProperty("stageOutcome").GetString() != "Failed"
-            || allocation.GetProperty("terminalCode").GetString() != "StageFailed"
-            || allocation.GetProperty("errorClass").GetString() != "Io") throw Rejected();
+            || allocation.GetProperty("phase").GetString() != phase.ToString()
+            || allocation.GetProperty("operation").GetString() != operation.ToString()
+            || allocation.GetProperty("stageOutcome").GetString() != (cancelled ? "Cancelled" : "Failed")
+            || allocation.GetProperty("terminalCode").GetString() != (cancelled ? "CallerCancelled" : "StageFailed")
+            || allocation.GetProperty("errorClass").GetString() != (cancelled ? "Cancelled" : "Io")) throw Rejected();
         var errno = allocation.GetProperty("nativeErrno");
         const int alreadyExists = 17; // Linux EEXIST
-        if (errno.ValueKind != JsonValueKind.Number || !errno.TryGetInt32(out var number) || number != alreadyExists)
-            throw Rejected();
+        if (operation == EvidenceLinuxArtifactAllocationOperation.CreateSlot
+            ? errno.ValueKind != JsonValueKind.Number || !errno.TryGetInt32(out var number) || number != alreadyExists
+            : errno.ValueKind != JsonValueKind.Null) throw Rejected();
     }
 
     private static object Identity(LinuxProtectedMetadata value) => new

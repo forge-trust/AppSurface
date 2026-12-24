@@ -360,7 +360,7 @@ internal sealed class LinuxProcessIdentity : IDisposable
 
     /// <summary>Gets the originally selected PID; this value alone does not prove it remains live.</summary>
     internal uint Pid => _initial.Stat.Pid;
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_SLOT
     /// <summary>Gets the retained original proc sample as detached observation data.</summary>
     /// <remarks>This snapshot is usable only after the original owner and joined-worker guards.</remarks>
     internal LinuxProcessSample SampledFacts => _initial;
