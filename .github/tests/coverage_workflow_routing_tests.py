@@ -18,6 +18,7 @@ WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "build.yml"
 ROUTING_SCRIPT = Path(".github/scripts/coverage-plan-routing.ps1")
 PR_BASE = "a" * 40
 DIRECT_BASE = "b" * 40
+EVENT_HEAD = "c" * 40
 ROUTE_MISMATCH = "The v3 fan-in decision does not match the coverage plan for this checkout."
 KEYCLOAK_MISMATCH = "The Keycloak native coverage decision does not match the coverage plan for this checkout."
 FIXTURE_COLLECTION_NAME = "fixture collection"
@@ -25,6 +26,7 @@ NATIVE_ROUTE_CASES = (
     ("pull_request", "true", "true", PR_BASE),
     ("pull_request", "true", "false", PR_BASE),
     ("pull_request", "false", "false", DIRECT_BASE),
+    ("push", "true", "true", DIRECT_BASE),
     ("push", "false", "false", ""),
     ("workflow_dispatch", "false", "false", ""),
 )
@@ -47,7 +49,10 @@ if args[1] == "plan":
 elif args[1] == "collect":
     output = Path(args[args.index("--output") + 1])
     output.mkdir(parents=True)
-    (output / "source-state.json").write_text(json.dumps({"baseCommit": os.environ.get("FIXTURE_SOURCE_BASE", "b" * 40)}))
+    (output / "source-state.json").write_text(json.dumps({
+        "baseCommit": os.environ["FIXTURE_SOURCE_BASE"],
+        "headCommit": os.environ["FIXTURE_SOURCE_HEAD"],
+    }))
 elif args[1] == "native-coverage-inventory":
     print("{}")
 """
@@ -82,7 +87,8 @@ def stage_coverage_routing(root: Path) -> None:
 
 def run_coverage_plan(
     selection: dict, *, event: str = "pull_request", pr_base: str = PR_BASE,
-    source_base: str = DIRECT_BASE,
+    source_base: str = DIRECT_BASE, source_head: str = EVENT_HEAD, push_before: str = DIRECT_BASE,
+    ancestry_exit: int = 0,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[list[str]]]:
     plan_script = workflow_step_script(WORKFLOW.read_text(encoding="utf-8"), "Collect and plan solution coverage")
     with tempfile.TemporaryDirectory(prefix="coverage plan ") as temporary:
@@ -91,12 +97,21 @@ def run_coverage_plan(
         dotnet = root / "dotnet"
         dotnet.write_text(DOTNET_STUB, encoding="utf-8")
         dotnet.chmod(0o700)
+        git = root / "git"
+        git.write_text(
+            "#!/bin/sh\n"
+            '[ "$*" = "--no-replace-objects merge-base --is-ancestor $GITHUB_PUSH_BEFORE $GITHUB_SHA" ] || exit 129\n'
+            f"exit {ancestry_exit}\n",
+            encoding="utf-8",
+        )
+        git.chmod(0o700)
         output = root / "outputs"
         calls = root / "validator-calls.jsonl"
         env = dict(
             os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
             RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(root), GITHUB_EVENT_PATH=str(root / "event.json"),
-            GITHUB_EVENT_NAME=event, GITHUB_SHA="c" * 40, GITHUB_PULL_REQUEST_BASE_SHA=pr_base,
+            GITHUB_EVENT_NAME=event, GITHUB_SHA=EVENT_HEAD, GITHUB_PULL_REQUEST_BASE_SHA=pr_base,
+            GITHUB_PUSH_BEFORE=push_before, FIXTURE_SOURCE_HEAD=source_head,
             GITHUB_RUN_ID="12345", GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT=str(output),
             VALIDATOR_DLL=str(root / "validator.dll"), FIXTURE_COVERAGE_CALLS=str(calls),
             FIXTURE_COVERAGE_SELECTION=json.dumps(selection), FIXTURE_SOURCE_BASE=source_base,
@@ -172,7 +187,7 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 GITHUB_WORKSPACE=str(root),
                 GITHUB_EVENT_PATH=str(root / "event.json"),
                 GITHUB_EVENT_NAME=event,
-                GITHUB_SHA="c" * 40,
+                GITHUB_SHA=EVENT_HEAD,
                 GITHUB_RUN_ID="12345",
                 GITHUB_RUN_ATTEMPT="2",
                 COVERAGE_RUN_ATTEMPT="1",
@@ -193,6 +208,8 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 COVERAGE_CLI_PATH=str(root / "appsurface"),
                 FIXTURE_COVERAGE_CALLS=str(calls),
                 FIXTURE_COVERAGE_SELECTION=json.dumps(selection),
+                FIXTURE_SOURCE_BASE=DIRECT_BASE,
+                FIXTURE_SOURCE_HEAD=EVENT_HEAD,
             )
             subprocess.run(
                 ["bash", "-c", self.initialize_native_input], cwd=root, env=env, check=True, timeout=30,
@@ -237,14 +254,41 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
 
     def test_planner_rejects_an_invalid_pr_sha_before_publishing_the_selected_base(self) -> None:
         for use_v3 in (False, True):
-            for pr_base in ("", "HEAD", "a" * 39, "A" * 40, "g" * 40):
+            for pr_base in ("", "HEAD", "0" * 40, "a" * 39, "A" * 40, "g" * 40):
                 with self.subTest(use_v3=use_v3, pr_base=pr_base):
                     result, outputs, _ = run_coverage_plan(
                         coverage_selection(use_v3_fan_in=use_v3), pr_base=pr_base,
                     )
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("full immutable pull-request base SHA-1 commit ID", result.stderr)
+                    self.assertIn("full immutable event base SHA-1 commit ID", result.stderr)
                     self.assertNotIn("selected_diff_base", outputs)
+
+    def test_keycloak_push_requires_the_collected_event_range_before_publishing_a_base(self) -> None:
+        selection = coverage_selection(
+            requires_native_coverage=True, use_v3_fan_in=True, include_keycloak_native_coverage=True,
+        )
+        for changes in (
+            {"push_before": ""}, {"push_before": "0" * 40, "source_base": "0" * 40},
+            {"push_before": "HEAD", "source_base": "HEAD"}, {"source_base": PR_BASE},
+            {"source_head": "d" * 40},
+        ):
+            with self.subTest(changes=changes):
+                result, outputs, _ = run_coverage_plan(selection, event="push", **changes)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("selected_diff_base", outputs)
+                self.assertNotIn("v3_diff_base", outputs)
+
+    def test_keycloak_push_rejects_divergent_or_unverifiable_history(self) -> None:
+        selection = coverage_selection(
+            requires_native_coverage=True, use_v3_fan_in=True, include_keycloak_native_coverage=True,
+        )
+        for ancestry_exit in (1, 128):
+            with self.subTest(ancestry_exit=ancestry_exit):
+                result, outputs, _ = run_coverage_plan(selection, event="push", ancestry_exit=ancestry_exit)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ancestor", result.stderr)
+                self.assertNotIn("selected_diff_base", outputs)
+                self.assertNotIn("v3_diff_base", outputs)
 
     def test_workflow_binds_consumers_to_the_selected_plan_output(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -267,6 +311,7 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
             ("PR baseline fan-in", "pull_request", True, True, "true", "false", PR_BASE),
             ("PR Keycloak fan-in", "pull_request", True, True, "true", "true", PR_BASE),
             ("direct PR", "pull_request", True, False, "false", "false", DIRECT_BASE),
+            ("Keycloak push", "push", True, True, "true", "true", DIRECT_BASE),
             ("push with native matrix", "push", True, True, "false", "false", None),
             ("manual with native matrix", "workflow_dispatch", True, True, "false", "false", None),
             ("unselected PR", "pull_request", False, False, "false", "false", None),
@@ -282,9 +327,10 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
                 )
                 plan_result, outputs, _ = run_coverage_plan(selection, event=event)
                 self.assertEqual(plan_result.returncode, 0, plan_result.stderr)
-                selected_base = PR_BASE if published == "true" else DIRECT_BASE if event == "pull_request" else ""
+                # Every PR publishes a comparison even if the gate has no coverage producer to run.
+                selected_base = DIRECT_BASE if event == "pull_request" and published == "false" else expected_base or ""
                 self.assertEqual(outputs["selected_diff_base"], selected_base)
-                self.assertEqual(outputs["v3_diff_base"], PR_BASE if event == "pull_request" else "")
+                self.assertEqual(outputs["v3_diff_base"], PR_BASE if event == "pull_request" else selected_base)
                 result, calls = self.run_gate(
                     event, published, selection, published_required=str(coverage_required).lower(),
                     published_native=str(native_required).lower(), published_keycloak=published_keycloak,
@@ -327,6 +373,7 @@ class CoverageWorkflowRoutingTests(unittest.TestCase):
             ("pull_request", True, "false"),
             ("pull_request", False, "true"),
             ("push", False, "true"),
+            ("push", True, "false"),
             ("pull_request", True, ""),
         ):
             with self.subTest(event=event, planned_v3_fanin=planned_v3_fanin, published=published):
@@ -512,7 +559,7 @@ class NativeAttestationTests(unittest.TestCase):
         result, outputs, _ = run_coverage_plan(selection, event=event)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs["selected_diff_base"], expected_base)
-        self.assertEqual(outputs["v3_diff_base"], PR_BASE if event == "pull_request" else "")
+        self.assertEqual(outputs["v3_diff_base"], PR_BASE if event == "pull_request" else expected_base)
         return outputs["selected_diff_base"]
 
     def assert_planned_route(
@@ -642,8 +689,8 @@ class NativeAttestationTests(unittest.TestCase):
                 ({"COVERAGE_USE_V3_FANIN": "False"}, "did not publish a valid v3 fan-in decision"),
                 ({"COVERAGE_V3_DIFF_POLICY_ID": ""}, "did not publish a v3 diff policy"),
                 ({"COVERAGE_V3_DIFF_POLICY_ID": " "}, "did not publish a v3 diff policy"),
-                ({"COVERAGE_DIFF_BASE": "HEAD"}, "requires the full immutable pull-request base"),
-                ({"COVERAGE_DIFF_BASE": "A" * 40}, "requires the full immutable pull-request base"),
+                ({"COVERAGE_DIFF_BASE": "HEAD"}, "requires the full immutable event base"),
+                ({"COVERAGE_DIFF_BASE": "A" * 40}, "requires the full immutable event base"),
                 ({"COVERAGE_USE_V3_FANIN": "false", "COVERAGE_INCLUDE_KEYCLOAK": "true"},
                  "Keycloak native inventory requires contract version 3"),
             ):
