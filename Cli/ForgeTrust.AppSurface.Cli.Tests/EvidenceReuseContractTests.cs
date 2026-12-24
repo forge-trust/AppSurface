@@ -143,6 +143,7 @@ public sealed class EvidenceReuseContractTests
     [InlineData("1.1")]
     [InlineData("1.2")]
     [InlineData("1.3")]
+    [InlineData("1.4")]
     public void ReusedResultClosesCurrentObligationButIsInformationalAndCannotPassGateAdmission(string version)
     {
         var producer = new EvidenceProducerDeclaration("p", "kind", "1", [], ["assert"], [], 30);
@@ -180,6 +181,7 @@ public sealed class EvidenceReuseContractTests
     [InlineData("1.1")]
     [InlineData("1.2")]
     [InlineData("1.3")]
+    [InlineData("1.4")]
     public void ReusedResultRequiresProvenanceAndCannotSkipResourceNeededByFreshProducer(string version)
     {
         var reused = new EvidenceProducerResult("p", EvidenceProducerOutcome.Reused, ["assert"]);
@@ -586,6 +588,7 @@ public sealed class EvidenceReuseContractTests
     [InlineData("1.1")]
     [InlineData("1.2")]
     [InlineData("1.3")]
+    [InlineData("1.4")]
     public void ExtendedManifestSortsArtifactInventoryAndRejectsCaseCollidingDestinations(string version)
     {
         var profile = ReusePlan().Profile;
@@ -606,6 +609,7 @@ public sealed class EvidenceReuseContractTests
     [InlineData("1.1")]
     [InlineData("1.2")]
     [InlineData("1.3")]
+    [InlineData("1.4")]
     public void IncompleteProducerMayOmitRequiredArtifactsInExtendedManifest(string version)
     {
         var profile = ReusePlan().Profile;
@@ -678,7 +682,14 @@ public sealed class EvidenceReuseContractTests
             policy = policy with { Profiles = [profile, other] };
         }
 
-        if (version is "1.2" or "1.3")
+        if (version == "1.4")
+        {
+            var producer = TestProducerPolicyFixtures.CreateProducer(new EvidenceTestProject(TestProducerPolicyFixtures.ProjectPath) { Prebuilt = true });
+            var tests = Assert.Single(TestProducerPolicyFixtures.CreatePolicy(producer).Profiles);
+            policy = policy with { Profiles = [profile, tests] };
+        }
+
+        if (version is "1.2" or "1.3" or "1.4")
         {
             var named = new EvidencePlanner().ResolveProfile(policy, profile.Id);
             Assert.Equal(version, named.ContractVersion);

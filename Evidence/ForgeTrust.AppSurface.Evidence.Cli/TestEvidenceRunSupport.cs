@@ -13,7 +13,11 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// <param name="Failed">Tests that failed.</param>
 /// <param name="Skipped">Tests that were not executed.</param>
 /// <param name="Reason">Reason code, with the sub-reason after a slash when present.</param>
-internal sealed record TestReceiptRow(string Project, int Discovered, int Executed, int Passed, int Failed, int Skipped, string Reason);
+internal sealed record TestReceiptRow(string Project, int Discovered, int Executed, int Passed, int Failed, int Skipped, string Reason)
+{
+    /// <summary>Gets the phase durations for a prebuilt receipt, or null for an ordinary receipt.</summary>
+    public TestPhaseTimings? Timings { get; init; }
+}
 
 /// <summary>
 /// The parts of <c>appsurface evidence run</c> and <c>explain</c> that exist for the preview <c>test</c> producer:
@@ -120,7 +124,7 @@ internal static class TestEvidenceRunSupport
             {
                 lines.Add(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"  {project.Path} | {FormatSelection(project)} | minimumTests: {project.MinimumTests ?? 1}"));
+                    $"  {project.Path} | {FormatSelection(project)} | minimumTests: {project.MinimumTests ?? 1}{(project.Prebuilt ? " | prebuilt Release" : "")}"));
             }
         }
 
@@ -149,20 +153,22 @@ internal static class TestEvidenceRunSupport
         {
             id = producer.Id,
             preview = true,
-            projects = producer.Test!.Projects.Select(static project => new
-            {
-                path = project.Path,
-                filter = EvidenceTestProducerContract.GetEffectiveFilter(project),
-                group = project.Group,
-                minimumTests = project.MinimumTests ?? 1,
-            }).ToArray(),
+            projects = producer.Test!.Projects.Select(DescribeProject).ToArray(),
         }),
     ];
+
+    private static object DescribeProject(EvidenceTestProject project)
+    {
+        var filter = EvidenceTestProducerContract.GetEffectiveFilter(project);
+        return project.Prebuilt
+            ? new { path = project.Path, filter, group = project.Group, minimumTests = project.MinimumTests ?? 1, build = "prebuilt", configuration = "Release" }
+            : new { path = project.Path, filter, group = project.Group, minimumTests = project.MinimumTests ?? 1 };
+    }
 
     /// <summary>Reads the counts rows back from a receipt file.</summary>
     /// <param name="receiptPath">The receipt path.</param>
     /// <param name="rows">One row per project; empty when the receipt cannot be read.</param>
-    /// <returns>False when the file is missing or is not a schema version 1 receipt.</returns>
+    /// <returns>False when the file is missing or is not a supported receipt.</returns>
     public static bool TryReadReceipt(string receiptPath, out IReadOnlyList<TestReceiptRow> rows)
     {
         rows = [];
@@ -170,7 +176,8 @@ internal static class TestEvidenceRunSupport
         {
             using var document = JsonDocument.Parse(File.ReadAllBytes(receiptPath));
             var root = document.RootElement;
-            if (root.GetProperty("schemaVersion").GetInt32() != 1)
+            var version = root.GetProperty("schemaVersion").GetInt32();
+            if (version is not (1 or 2) || (version == 2 && root.GetProperty("projects").GetArrayLength() != 1))
             {
                 return false;
             }
@@ -191,7 +198,8 @@ internal static class TestEvidenceRunSupport
                     project.GetProperty("passed").GetInt32(),
                     project.GetProperty("failed").GetInt32(),
                     project.GetProperty("skipped").GetInt32(),
-                    reason));
+                    reason)
+                { Timings = version == 2 ? TestPhaseTimings.Read(project) : null });
             }
 
             rows = parsed;
@@ -216,13 +224,23 @@ internal static class TestEvidenceRunSupport
         }
         else
         {
-            text.AppendLine("| Project | Discovered | Executed | Passed | Failed | Skipped | Reason |");
-            text.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: | --- |");
+            var showTimings = rows.Any(static row => row.Timings is not null);
+            text.AppendLine("| Project | Discovered | Executed | Passed | Failed | Skipped | Reason |"
+                + (showTimings ? " Discovery ms | Execution ms | Reconciliation ms |" : ""));
+            text.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: | --- |" + (showTimings ? " ---: | ---: | ---: |" : ""));
             foreach (var row in rows)
             {
-                text.AppendLine(string.Create(
+                text.Append(string.Create(
                     CultureInfo.InvariantCulture,
                     $"| {row.Project.Replace("|", "\\|", StringComparison.Ordinal)} | {row.Discovered} | {row.Executed} | {row.Passed} | {row.Failed} | {row.Skipped} | {row.Reason} |"));
+                if (showTimings)
+                {
+                    text.Append(row.Timings is { } timings
+                        ? string.Create(CultureInfo.InvariantCulture, $" {timings.DiscoveryMilliseconds} | {timings.ExecutionMilliseconds} | {timings.ReconciliationMilliseconds} |")
+                        : "  |  |  |");
+                }
+
+                text.AppendLine();
             }
         }
 
