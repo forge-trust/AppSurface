@@ -135,21 +135,20 @@ internal sealed class ProtectedTestSandbox
             var packages = PathUtils.PathUnder(fixture, "packages");
             var feed = PathUtils.PathUnder(fixture, "feed");
             string[] projects = [".", "nested/project"];
-            var files = new List<string>
+            var files = new List<(string Path, ProbeRole Role)>
             {
-                PathUtils.PathUnder(source, "source-proof"),
-                PathUtils.PathUnder(packages, "proof"),
-                PathUtils.PathUnder(feed, "proof")
+                (PathUtils.PathUnder(source, "source-proof"), ProbeRole.ReadOnly),
+                (PathUtils.PathUnder(packages, "proof"), ProbeRole.Packages),
+                (PathUtils.PathUnder(feed, "proof"), ProbeRole.ReadOnly)
             };
             foreach (var project in projects)
             {
-                foreach (var role in new[] { "bin", "obj" })
-                {
-                    files.Add(PathUtils.PathUnder(ProjectHostPath(source, project), role, "proof"));
-                }
+                var root = ProjectHostPath(source, project);
+                files.Add((PathUtils.PathUnder(root, "bin", "proof"), ProbeRole.Bin));
+                files.Add((PathUtils.PathUnder(root, "obj", "proof"), ProbeRole.Obj));
             }
 
-            foreach (var file in files)
+            foreach (var (file, _) in files)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(file)!);
                 await File.WriteAllTextAsync(file, "initial", cancellationToken).ConfigureAwait(false);
@@ -202,17 +201,22 @@ internal sealed class ProtectedTestSandbox
                     throw Failure("probe", "write-proof");
                 }
 
-                for (var index = 0; index < files.Count; index++)
+                foreach (var (file, role) in files)
                 {
-                    var writable = index == 1 ? packageMode == "rw"
-                        : index >= 3 && (index % 2 == 1 ? binMode : objMode) == "rw";
-                    var expected = writable ? "initialchanged" : "initial";
-                    if (await File.ReadAllTextAsync(files[index], cancellationToken).ConfigureAwait(false) != expected)
+                    var mode = role switch
+                    {
+                        ProbeRole.Packages => packageMode,
+                        ProbeRole.Bin => binMode,
+                        ProbeRole.Obj => objMode,
+                        _ => "ro"
+                    };
+                    var expected = mode == "rw" ? "initialchanged" : "initial";
+                    if (await File.ReadAllTextAsync(file, cancellationToken).ConfigureAwait(false) != expected)
                     {
                         throw Failure("probe", "host-write-proof");
                     }
 
-                    await File.WriteAllTextAsync(files[index], "initial", cancellationToken).ConfigureAwait(false);
+                    await File.WriteAllTextAsync(file, "initial", cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -290,7 +294,7 @@ internal sealed class ProtectedTestSandbox
 
         var daemon = await DockerAsync(["info", "--format", "{{.OSType}}/{{.Architecture}}"], scratch, cancellationToken)
             .ConfigureAwait(false);
-        if (!Success(daemon) || daemon.StandardOutput.Trim() is not ("linux/arm64" or "linux/aarch64"))
+        if (!daemon.SucceededWithCompleteOutput || daemon.StandardOutput.Trim() is not ("linux/arm64" or "linux/aarch64"))
         {
             throw Failure(phase, "daemon");
         }
@@ -298,7 +302,7 @@ internal sealed class ProtectedTestSandbox
         var imageResult = await DockerAsync(["image", "inspect", "--format", "{{.Os}}/{{.Architecture}} {{.Id}}", _image],
             scratch, cancellationToken).ConfigureAwait(false);
         var imageParts = imageResult.StandardOutput.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (!Success(imageResult) || imageParts.Length != 2 || imageParts[0] != "linux/arm64"
+        if (!imageResult.SucceededWithCompleteOutput || imageParts.Length != 2 || imageParts[0] != "linux/arm64"
             || !Regex.IsMatch(imageParts[1], @"\Asha256:[0-9a-f]{64}\z", RegexOptions.CultureInvariant))
         {
             throw Failure(phase, "image");
@@ -345,14 +349,14 @@ internal sealed class ProtectedTestSandbox
         try
         {
             var created = await DockerAsync(create, scratch, cancellationToken).ConfigureAwait(false);
-            if (!Success(created))
+            if (!created.SucceededWithCompleteOutput)
             {
                 throw Failure(phase, "create");
             }
 
             var inspected = await DockerAsync(["inspect", "--type", "container", name], scratch, cancellationToken)
                 .ConfigureAwait(false);
-            if (!Success(inspected) || !ValidInspection(inspected.StandardOutput, imageParts[1], mounts))
+            if (!inspected.SucceededWithCompleteOutput || !ValidInspection(inspected.StandardOutput, imageParts[1], mounts))
             {
                 throw Failure(phase, "mount-inspection");
             }
@@ -375,7 +379,7 @@ internal sealed class ProtectedTestSandbox
                 await DockerAsync(["rm", "--force", name], scratch, cleanup.Token).ConfigureAwait(false);
                 var remaining = await DockerAsync(["container", "ls", "--all", "--filter", "name=^/" + name + "$",
                     "--format", "{{.ID}}"], scratch, cleanup.Token).ConfigureAwait(false);
-                if (!Success(remaining) || !string.IsNullOrWhiteSpace(remaining.StandardOutput))
+                if (!remaining.SucceededWithCompleteOutput || !string.IsNullOrWhiteSpace(remaining.StandardOutput))
                     throw Failure(phase, "teardown");
                 TeardownPending = false;
                 if (ContainerMarker is { } completed)
@@ -447,8 +451,6 @@ internal sealed class ProtectedTestSandbox
             return false;
         }
     }
-
-    private static bool Success(ChildProcessResult result) => result.Started && result.ExitCode == 0 && !result.OutputIncomplete;
 
     private static void ValidatePhase(string phase)
     {
@@ -564,6 +566,9 @@ internal sealed class ProtectedTestSandbox
 
     [DllImport("libc", EntryPoint = "getgid")]
     private static extern uint GetGroupId();
+
+    // The probe's expected access is independent of the actual Docker mount flags.
+    private enum ProbeRole { ReadOnly, Packages, Bin, Obj }
 
     private sealed record Mount(string Source, string Target, bool Writable);
 

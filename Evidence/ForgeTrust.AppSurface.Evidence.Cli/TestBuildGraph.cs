@@ -61,7 +61,7 @@ internal static class TestBuildGraph
             var response = await evaluate(directory, ["msbuild", Path.GetFileName(path), "-p:Configuration=Release",
                 "-getProperty:" + Properties, "-getItem:ProjectReference", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo"])
                 .ConfigureAwait(false);
-            if (!response.Started || response.OutputIncomplete || response.ExitCode != 0)
+            if (!response.SucceededWithCompleteOutput)
                 throw new InvalidDataException("Project evaluation failed.");
             var target = Parse(response.StandardOutput, path, restored && path == project);
             targets.Add(target);

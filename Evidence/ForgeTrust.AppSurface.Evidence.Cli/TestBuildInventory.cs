@@ -22,7 +22,7 @@ internal static class TestBuildInventory
         CheckAncestors(directory);
         var result = await runner.RunAsync(new ChildProcessRequest("/usr/bin/find",
             [".", "!", "-type", "d", "!", "(", "-type", "f", "-links", "1", ")", "-print"], directory), token).ConfigureAwait(false);
-        if (!result.Started || result.ExitCode != 0 || result.OutputIncomplete || result.StandardOutput.Length != 0)
+        if (!result.SucceededWithCompleteOutput || result.StandardOutput.Length != 0)
             throw new InvalidDataException("Inventory contains links or unsupported entries.");
     }
 

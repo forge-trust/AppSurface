@@ -103,7 +103,7 @@ internal sealed class ProtectedTestJob : IDisposable
     private async Task<string> GitAsync(string[] args, CancellationToken token)
     {
         var result = await Runner.RunAsync(new ChildProcessRequest("git", args, Checkout), token).ConfigureAwait(false);
-        if (!result.Started || result.ExitCode != 0 || result.OutputIncomplete)
+        if (!result.SucceededWithCompleteOutput)
             throw TestBuildRecordReader.Failure("checkout inspection");
         return result.StandardOutput.TrimEnd('\r', '\n');
     }

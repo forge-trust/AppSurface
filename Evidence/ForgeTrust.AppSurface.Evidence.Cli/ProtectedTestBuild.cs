@@ -172,9 +172,28 @@ internal sealed class ProtectedTestBuild : IChildProcessRunner
         var (outputs, intermediates) = await BuildFilesAsync(token).ConfigureAwait(false);
         var (runtime, native) = await ResolveAsync(initial[0], token).ConfigureAwait(false);
         await CheckInputsAsync(tree, sourceHash, feedHash, packages, token).ConfigureAwait(false);
-        return new TestBuildRecord(1, _job.Identity, tree, Plan.PolicyDigest, Plan.Profile.Producers[0].Id, Selection(Plan),
-            "Release", "linux-arm64", locked, EnvironmentHash(), sourceHash, feedHash, packages, intermediates, initial,
-            runtime, native, outputs, restoreMs, buildMs, watch.ElapsedMilliseconds);
+        return new TestBuildRecord(
+            Version: 1,
+            Identity: _job.Identity,
+            Tree: tree,
+            PolicySha256: Plan.PolicyDigest,
+            Producer: Plan.Profile.Producers[0].Id,
+            SelectionSha256: Selection(Plan),
+            Configuration: "Release",
+            Platform: "linux-arm64",
+            Locked: locked,
+            EnvironmentSha256: EnvironmentHash(),
+            SourceSha256: sourceHash,
+            FeedSha256: feedHash,
+            PackagesSha256: packages,
+            IntermediatesSha256: intermediates,
+            Graph: initial,
+            RuntimeSha256: runtime,
+            NativeSha256: native,
+            Outputs: outputs,
+            RestoreMilliseconds: restoreMs,
+            BuildMilliseconds: buildMs,
+            InventoryMilliseconds: watch.ElapsedMilliseconds);
     }
 
     private string EnvironmentHash() => EvidenceDigest.CanonicalSha256(new
@@ -195,7 +214,7 @@ internal sealed class ProtectedTestBuild : IChildProcessRunner
             var response = await _sandbox.RunAsync(phase, _directory,
                 [.. args, "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo", .. TestBuildObserver.Arguments(phase)],
                 scratch, token).ConfigureAwait(false);
-            if (!response.Started || response.ExitCode != 0 || response.OutputIncomplete)
+            if (!response.SucceededWithCompleteOutput)
                 throw Failure(phase);
             _phase = phase + " observation";
             TestBuildObserver.Verify(scratch, phase, assembly, null);
@@ -311,7 +330,7 @@ internal sealed class ProtectedTestBuild : IChildProcessRunner
             return cached;
         var response = await ScratchAsync(path => _sandbox.RunAsync("runtime", _directory, arguments, path, token))
             .ConfigureAwait(false);
-        if (!response.Started || response.ExitCode != 0 || response.OutputIncomplete)
+        if (!response.SucceededWithCompleteOutput)
             throw Failure(_phase);
         if (response.StandardOutput.Length <= 48 * 1024 * 1024 - _cachedCharacters)
         {

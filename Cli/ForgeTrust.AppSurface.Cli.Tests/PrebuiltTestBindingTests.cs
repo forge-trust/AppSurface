@@ -18,11 +18,28 @@ public sealed class PrebuiltTestBindingTests
     private static readonly string Digest = new('a', 64);
     private static readonly TestBuildIdentity Identity = new("owner/repo", "123", "1", new string('1', 40),
         "mcr.microsoft.com/dotnet/sdk@sha256:" + Digest);
-    private static readonly TestBuildRecord Record = new(1, Identity, new string('2', 40),
-        Draft.PolicyDigest, Draft.Profile.Producers[0].Id, TestBuildRecordReader.Selection(Draft),
-        "Release", "linux-arm64", false, Digest, Digest, Digest, Digest, Digest,
-        [new(ProjectPath, "net10.0", "bin/Release/net10.0/test.dll", "obj/Release/net10.0", "10.0.405", [])],
-        Digest, Digest, [new("test.dll", 10, Digest)], 1, 2, 3);
+    private static readonly TestBuildRecord Record = new(
+        Version: 1,
+        Identity: Identity,
+        Tree: new string('2', 40),
+        PolicySha256: Draft.PolicyDigest,
+        Producer: Draft.Profile.Producers[0].Id,
+        SelectionSha256: TestBuildRecordReader.Selection(Draft),
+        Configuration: "Release",
+        Platform: "linux-arm64",
+        Locked: false,
+        EnvironmentSha256: Digest,
+        SourceSha256: Digest,
+        FeedSha256: Digest,
+        PackagesSha256: Digest,
+        IntermediatesSha256: Digest,
+        Graph: [new(ProjectPath, "net10.0", "bin/Release/net10.0/test.dll", "obj/Release/net10.0", "10.0.405", [])],
+        RuntimeSha256: Digest,
+        NativeSha256: Digest,
+        Outputs: [new("test.dll", 10, Digest)],
+        RestoreMilliseconds: 1,
+        BuildMilliseconds: 2,
+        InventoryMilliseconds: 3);
 
     [Fact]
     public void ReaderBindsCanonicalRecordOnceAndRequiresAnIndependentPin()

@@ -728,15 +728,23 @@ internal static class NativeDependencyResolver
         }
 
         Require(dynamic is not null && loads.Count > 0);
+
+        // Each file-backed range must map to exactly one load segment.
+        int MappedOffset(ulong address, ulong size)
+        {
+            var mappings = loads.Where(load => address >= load.Address
+                && address - load.Address <= load.Size
+                && size <= load.Size - (address - load.Address)).ToArray();
+            Require(mappings.Length == 1);
+            var segment = mappings[0];
+            return Offset(checked(segment.Offset + (address - segment.Address)), size);
+        }
+
         var needed = new List<ulong>();
         var single = new Dictionary<ulong, ulong>();
         var terminated = false;
         var dyn = dynamic!.Value;
-        var dynamicMappings = loads.Where(load => dyn.Address >= load.Address
-            && dyn.Address - load.Address <= load.Size
-            && (ulong)dyn.Size <= load.Size - (dyn.Address - load.Address)).ToArray();
-        Require(dynamicMappings.Length == 1
-            && checked(dynamicMappings[0].Offset + (dyn.Address - dynamicMappings[0].Address)) == (ulong)dyn.Offset);
+        Require(MappedOffset(dyn.Address, (ulong)dyn.Size) == dyn.Offset);
         for (var pos = dyn.Offset; pos < dyn.Offset + dyn.Size; pos += 16)
         {
             var tag = U64(pos);
@@ -770,11 +778,7 @@ internal static class NativeDependencyResolver
         var stringAddress = single[5];
         var stringSize = single[10];
         Require(stringSize is > 0 and <= 16 * 1024 * 1024);
-        var mappings = loads.Where(load => stringAddress >= load.Address
-            && stringAddress - load.Address <= load.Size
-            && stringSize <= load.Size - (stringAddress - load.Address)).ToArray();
-        Require(mappings.Length == 1);
-        var table = Offset(checked(mappings[0].Offset + (stringAddress - mappings[0].Address)), stringSize);
+        var table = MappedOffset(stringAddress, stringSize);
         string GetString(ulong index)
         {
             Require(index < stringSize);
