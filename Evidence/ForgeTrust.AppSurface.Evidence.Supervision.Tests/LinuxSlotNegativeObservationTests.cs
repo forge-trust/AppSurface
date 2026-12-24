@@ -257,6 +257,105 @@ public sealed class LinuxSlotNegativeObservationTests
         Assert.Null(error.InnerException);
     }
 
+    private static readonly LinuxRunAccountSnapshot Accounts = new(65010, 65011, 65012, 65013, 65014);
+
+    [Theory]
+    [InlineData("N07", "replacement", 0)]
+    [InlineData("N08", null, 2)]
+    [InlineData("N09", "slot", 2)]
+    public void CheckpointBindsTheOriginalParentAndExpectedSecondDirectory(string caseId, string? role, int signal)
+    {
+        foreach (var phase in new[] { "setup", "post_join" })
+        {
+            var bytes = LinuxSlotNegativeObservation.EncodeCheckpoint(caseId, phase, Accounts,
+                Parent, role is null ? null : Slot, phase == "setup" ? 0 : signal);
+            Assert.InRange(bytes.Length, 1, LinuxSlotNegativeObservation.MaximumInspectionBytes);
+            using var document = JsonDocument.Parse(bytes);
+            var frame = document.RootElement;
+            Assert.Equal("issue779-slot-lifecycle-inspection-v1", frame.GetProperty("schema").GetString());
+            Assert.Equal(caseId, frame.GetProperty("control").GetString());
+            Assert.Equal(phase, frame.GetProperty("phase").GetString());
+            Assert.Equal(phase == "setup" ? 0 : signal, frame.GetProperty("signal").GetInt32());
+            Assert.Equal(new uint[] { 65010, 65011, 65012, 65013, 65014 }, frame.GetProperty("accounts").Deserialize<uint[]>());
+            Assert.Equal(Parent.Inode, frame.GetProperty("parent").GetProperty("inode").GetUInt64());
+            foreach (var name in new[] { "replacement", "slot" })
+                if (name == role) Assert.Equal(Slot.Inode, frame.GetProperty(name).GetProperty("inode").GetUInt64());
+                else Assert.Equal(JsonValueKind.Null, frame.GetProperty(name).ValueKind);
+        }
+    }
+
+    [Fact]
+    public void CheckpointRejectsUnknownPhasesAliasesAndUnboundDirectories()
+    {
+        static void Reject(string id, string phase, LinuxRunAccountSnapshot accounts, LinuxProtectedMetadata parent,
+            LinuxProtectedMetadata? other, int signal = 0) => Assert.Throws<InvalidOperationException>(() =>
+                LinuxSlotNegativeObservation.EncodeCheckpoint(id, phase, accounts, parent, other, signal));
+
+        Reject("N05", "setup", Accounts, Parent, Slot);
+        Reject("N07", "unknown", Accounts, Parent, Slot);
+        Reject("N08", "setup", Accounts, Parent, Slot);
+        Reject("N09", "post_join", Accounts, Parent, null, 2);
+        Reject("N09", "post_join", Accounts, Parent, Slot);
+        Reject("N08", "setup", Accounts, Parent, null, 2);
+        Reject("N07", "post_join", Accounts, Parent, Slot, 2);
+        Reject("N07", "setup", Accounts with { ResultsGid = Accounts.SubjectGid }, Parent, Slot);
+        Reject("N07", "setup", Accounts, Parent, Parent);
+        Reject("N09", "setup", Accounts, Parent, Slot with { DeviceMajor = 4 });
+        Reject("N09", "setup", Accounts, Parent, Slot with { DeviceMinor = 9 });
+        foreach (var invalid in new[] { Parent with { Inode = 0 }, Parent with { LinkCount = 0 },
+                     Parent with { Uid = 0 }, Parent with { Gid = 0 }, Parent with { Mode = 0x41ff } })
+        {
+            Reject("N08", "setup", Accounts, invalid, null);
+            Reject("N09", "post_join", Accounts, Parent, invalid, 2);
+        }
+    }
+
+    [Fact]
+    public void OnlyTheParentIdentityCheckCanQualifySubstitution()
+    {
+        var diagnostic = Allocation.Replace("CreateSlot", "CheckParentIdentity", StringComparison.Ordinal)
+            .Replace(":17", ":null", StringComparison.Ordinal);
+        var stderr = diagnostic + "\n" + LinuxSlotNegativeObservation.WorkerTerminal;
+        using var raw = JsonDocument.Parse(LinuxSlotNegativeObservation.EncodeJoinedOutput("N07", Output(stderr)));
+        Assert.Equal(Encoding.UTF8.GetBytes(stderr), raw.RootElement.GetProperty("stderr_base64").GetBytesFromBase64());
+        foreach (var wrong in new[] { stderr.Replace("CheckParentIdentity", "OpenParent", StringComparison.Ordinal),
+                     stderr.Replace(":null", ":17", StringComparison.Ordinal), Allocation + "\n" + LinuxSlotNegativeObservation.WorkerTerminal })
+            Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N07", Output(wrong)));
+    }
+
+    [Theory]
+    [InlineData("N08", "BeforeAllocation", "None")]
+    [InlineData("N09", "BeforeActivation", "Completed")]
+    public void CallerCancellationRequiresTheOriginalPhaseAndClosedWorker(string id, string phase, string operation)
+    {
+        var first = Encoding.UTF8.GetString(LinuxAllocationCancellation.PhaseFrame(id));
+        var allocation = JsonSerializer.Serialize(new
+        {
+            schema = "evidence-allocation-failure-v1",
+            phase,
+            operation,
+            stageOutcome = "Cancelled",
+            terminalCode = "CallerCancelled",
+            errorClass = "Cancelled",
+            nativeErrno = (int?)null
+        });
+        var close = $"ASEVDOBS-CLOSED:{id}\n";
+        var stderr = first + allocation + "\nASEVDOBS:Allocate:Cancelled\n" + close
+            + LinuxSlotNegativeObservation.AllocationRejected;
+        using var raw = JsonDocument.Parse(LinuxSlotNegativeObservation.EncodeJoinedOutput(id, Output(stderr)));
+        Assert.Equal(Encoding.UTF8.GetBytes(stderr), raw.RootElement.GetProperty("stderr_base64").GetBytesFromBase64());
+
+        foreach (var wrong in new[] { stderr[first.Length..], first + stderr,
+                     stderr.Replace(close, "", StringComparison.Ordinal), stderr.Replace(close, close + close, StringComparison.Ordinal),
+                     stderr.Replace("CallerCancelled", "DeadlineExceeded", StringComparison.Ordinal),
+                     stderr.Replace("Allocate:Cancelled", "Allocate:Io", StringComparison.Ordinal),
+                     stderr.Replace(operation, "CreateSlot", StringComparison.Ordinal),
+                     stderr.Replace("nativeErrno\":null", "nativeErrno\":0", StringComparison.Ordinal) })
+            Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput(id, Output(wrong)));
+        Assert.Throws<InvalidOperationException>(() =>
+            LinuxSlotNegativeObservation.EncodeJoinedOutput(id == "N08" ? "N09" : "N08", Output(stderr)));
+    }
+
     private static byte[] Inspection(string caseId, string phase) =>
         LinuxSlotNegativeObservation.EncodeInspection(caseId, phase, Parent, caseId == "N06" ? Link : Slot,
             caseId == "N06" ? Sentinel with { Uid = 0, Gid = 0 } : Sentinel, new('a', 64), caseId == "N06" ? Target : null);

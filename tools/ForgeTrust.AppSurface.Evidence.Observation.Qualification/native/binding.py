@@ -23,7 +23,14 @@ from typing import NamedTuple
 
 SDK_VERSION = "10.0.405"
 CASES = ("N01", "N02", "N03")
-CASE_SETS = {"None": CASES, "N05": ("N05",), "N06": ("N06",)}
+CASE_SETS = {
+    "None": CASES,
+    "N05": ("N05",),
+    "N06": ("N06",),
+    "N07": ("N07",),
+    "N08": ("N08",),
+    "N09": ("N09",),
+}
 SELECTORS = tuple(CASE_SETS)
 FIXED_ENVIRONMENT = (
     "PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8",
