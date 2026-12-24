@@ -510,8 +510,9 @@ declaration with a deadline five minutes shorter than its own. It matches select
 [the exclusive list](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt) ignoring case.
 For any matches it writes the [scoped schedule](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects)
 with limit two and every matching repository-relative path in scope order. With no matches it writes integer `2`.
-Automatic isolation remains active. For example, `scoped-config-testing` runs Config.Tests alone and the other
-three projects share two slots. All four contribute to one report and one scoped claim.
+Automatic isolation remains active. For example, `scoped-durable-testing` runs
+`ForgeTrust.AppSurface.Durable.PostgreSql.Tests` alone and the other three projects share two slots.
+All four contribute to one report and one scoped claim.
 
 Only the nested policy and its plan bind the explicit selection. The outer route declaration stays fixed.
 Upgrade the CLI and verifier to [contract 1.3](../../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#scoped-project-isolation) before enabling the updated adapter. To roll back, restore the adapter's

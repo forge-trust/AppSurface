@@ -448,7 +448,7 @@ The planner enforces the shape with `ASEVD150` to `ASEVD161`, listed in the [pla
 
 ### Isolating scoped projects
 
-To run a test project without overlapping other projects in the same scoped run, put its exact path in the producer's `coverageExecution.parallelism` object. For example, given the four [Config.Testing projects](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) in `coverageScope.projects`, this fragment isolates Config.Tests and lets the remaining three share two process slots.
+To run a test project without overlapping other projects in the same scoped run, put its exact path in the producer's `coverageExecution.parallelism` object. For example, the [`scoped-durable-testing` route](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) selects four projects. This fragment isolates the Durable PostgreSQL tests and lets the remaining three share two process slots.
 
 ```json
 {
@@ -456,7 +456,7 @@ To run a test project without overlapping other projects in the same scoped run,
     "parallelism": {
       "limit": 2,
       "exclusiveTestProjects": [
-        "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj"
+        "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj"
       ]
     }
   }
