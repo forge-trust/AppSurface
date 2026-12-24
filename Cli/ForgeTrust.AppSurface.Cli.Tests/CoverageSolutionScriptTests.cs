@@ -148,7 +148,7 @@ public sealed class CoverageSolutionScriptTests
         Assert.Contains("PostgreSqlTestContainerImage.cs", workflow, StringComparison.Ordinal);
         Assert.Contains("Directory.Packages.props", workflow, StringComparison.Ordinal);
         Assert.DoesNotContain("postgresql_image=\"postgres:", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("playwright_package_version=\"1.60.0\"", workflow, StringComparison.Ordinal);
+        Assert.DoesNotMatch("playwright_package_version=[\"']?[0-9]", workflow);
         Assert.Contains("docker image inspect \"$postgresql_image\"", workflow, StringComparison.Ordinal);
         Assert.DoesNotContain("docker-version.txt\" 2>&1 || true", workflow, StringComparison.Ordinal);
         Assert.DoesNotContain("postgresql-image.json\" 2>&1 || true", workflow, StringComparison.Ordinal);
@@ -257,7 +257,7 @@ public sealed class CoverageSolutionScriptTests
             "internal static class PostgreSqlTestContainerImage { internal const string Reference = \"postgres:17.5@test\"; }\n");
         await File.WriteAllTextAsync(
             Path.Join(workspace.Path, "Directory.Packages.props"),
-            "<Project><ItemGroup><PackageVersion Include=\"Microsoft.Playwright\" Version=\"1.60.0\" /></ItemGroup></Project>\n");
+            "<Project><ItemGroup><PackageVersion Include=\"Microsoft.Playwright\" Version=\"1.23.45\" /></ItemGroup></Project>\n");
 
         var startInfo = new ProcessStartInfo("bash")
         {
@@ -293,6 +293,7 @@ public sealed class CoverageSolutionScriptTests
         var manifest = await File.ReadAllTextAsync(Path.Join(evidenceRoot, "coverage-efficiency-evidence", "environment-manifest.json"));
         Assert.Contains("\"exitCode\": 47", manifest, StringComparison.Ordinal);
         Assert.Contains("\"captureExitCode\": 1", manifest, StringComparison.Ordinal);
+        Assert.Contains("\"playwrightPackageVersion\": \"1.23.45\"", manifest, StringComparison.Ordinal);
         Assert.Contains(
             "Docker unavailable",
             await File.ReadAllTextAsync(Path.Join(evidenceRoot, "coverage-efficiency-evidence", "docker-version.txt")),
