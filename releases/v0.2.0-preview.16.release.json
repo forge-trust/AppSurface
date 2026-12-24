@@ -1,0 +1,479 @@
+{
+  "schema": "appsurface-release-manifest-v2",
+  "version": "0.2.0-preview.16",
+  "tag": "v0.2.0-preview.16",
+  "date": "2026-12-23",
+  "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21",
+  "releaseClassification": "prerelease",
+  "generatedFiles": [
+    "releases/v0.2.0-preview.16.md",
+    "releases/v0.2.0-preview.16.md.yml",
+    "releases/v0.2.0-preview.16.release.json",
+    "releases/v0.2.0-preview.16.evidence.json",
+    "releases/current.md"
+  ],
+  "publishedPackageProjects": [
+    "Aspire/ForgeTrust.AppSurface.Aspire.Testing/ForgeTrust.AppSurface.Aspire.Testing.csproj",
+    "Aspire/ForgeTrust.AppSurface.Aspire/ForgeTrust.AppSurface.Aspire.csproj",
+    "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth/ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth.csproj",
+    "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc.csproj",
+    "Auth/ForgeTrust.AppSurface.Auth.AspNetCore/ForgeTrust.AppSurface.Auth.AspNetCore.csproj",
+    "Auth/ForgeTrust.AppSurface.Auth.Testing/ForgeTrust.AppSurface.Auth.Testing.csproj",
+    "Auth/ForgeTrust.AppSurface.Auth/ForgeTrust.AppSurface.Auth.csproj",
+    "Caching/ForgeTrust.AppSurface.Caching/ForgeTrust.AppSurface.Caching.csproj",
+    "Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj",
+    "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/ForgeTrust.AppSurface.Config.GoogleSecretManager.csproj",
+    "Config/ForgeTrust.AppSurface.Config.LocalSecrets/ForgeTrust.AppSurface.Config.LocalSecrets.csproj",
+    "Config/ForgeTrust.AppSurface.Config.Testing/ForgeTrust.AppSurface.Config.Testing.csproj",
+    "Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj",
+    "Console/ForgeTrust.AppSurface.Console/ForgeTrust.AppSurface.Console.csproj",
+    "Coverage/ForgeTrust.AppSurface.Coverage/ForgeTrust.AppSurface.Coverage.csproj",
+    "Dependency/ForgeTrust.AppSurface.Dependency.Autofac/ForgeTrust.AppSurface.Dependency.Autofac.csproj",
+    "Deployment/ForgeTrust.AppSurface.Deployment.GcpCloudRun/ForgeTrust.AppSurface.Deployment.GcpCloudRun.csproj",
+    "Deployment/ForgeTrust.AppSurface.Deployment/ForgeTrust.AppSurface.Deployment.csproj",
+    "Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks/ForgeTrust.AppSurface.Durable.GoogleCloudTasks.csproj",
+    "Durable/ForgeTrust.AppSurface.Durable.PostgreSql/ForgeTrust.AppSurface.Durable.PostgreSql.csproj",
+    "Durable/ForgeTrust.AppSurface.Durable.Provider/ForgeTrust.AppSurface.Durable.Provider.csproj",
+    "Durable/ForgeTrust.AppSurface.Durable.Templates/ForgeTrust.AppSurface.Durable.Templates.csproj",
+    "Durable/ForgeTrust.AppSurface.Durable.Testing/ForgeTrust.AppSurface.Durable.Testing.csproj",
+    "Durable/ForgeTrust.AppSurface.Durable/ForgeTrust.AppSurface.Durable.csproj",
+    "Evidence/ForgeTrust.AppSurface.Evidence.Aspire/ForgeTrust.AppSurface.Evidence.Aspire.csproj",
+    "Evidence/ForgeTrust.AppSurface.Evidence.Cli/ForgeTrust.AppSurface.Evidence.Cli.csproj",
+    "Evidence/ForgeTrust.AppSurface.Evidence.Contracts/ForgeTrust.AppSurface.Evidence.Contracts.csproj",
+    "Evidence/ForgeTrust.AppSurface.Evidence.Planner/ForgeTrust.AppSurface.Evidence.Planner.csproj",
+    "Evidence/ForgeTrust.AppSurface.Evidence.Readiness/ForgeTrust.AppSurface.Evidence.Readiness.csproj",
+    "Flow/ForgeTrust.AppSurface.Flow.DurableTask/ForgeTrust.AppSurface.Flow.DurableTask.csproj",
+    "Flow/ForgeTrust.AppSurface.Flow/ForgeTrust.AppSurface.Flow.csproj",
+    "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
+    "ForgeTrust.AppSurface.Theming/ForgeTrust.AppSurface.Theming.csproj",
+    "Intelligence/ForgeTrust.AppSurface.Intelligence/ForgeTrust.AppSurface.Intelligence.csproj",
+    "Observability/ForgeTrust.AppSurface.Observability/ForgeTrust.AppSurface.Observability.csproj",
+    "Web/ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj",
+    "Web/ForgeTrust.AppSurface.Web.OpenApi/ForgeTrust.AppSurface.Web.OpenApi.csproj",
+    "Web/ForgeTrust.AppSurface.Web.Push/ForgeTrust.AppSurface.Web.Push.csproj",
+    "Web/ForgeTrust.AppSurface.Web.Scalar/ForgeTrust.AppSurface.Web.Scalar.csproj",
+    "Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj",
+    "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
+    "Web/ForgeTrust.RazorWire.Auth.AspNetCore/ForgeTrust.RazorWire.Auth.AspNetCore.csproj",
+    "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj",
+    "Workers/ForgeTrust.AppSurface.Workers.DurableTask/ForgeTrust.AppSurface.Workers.DurableTask.csproj",
+    "Workers/ForgeTrust.AppSurface.Workers/ForgeTrust.AppSurface.Workers.csproj"
+  ],
+  "coordinatedPackageReleaseNoteResolutions": [
+    {
+      "project": "Aspire/ForgeTrust.AppSurface.Aspire.Testing/ForgeTrust.AppSurface.Aspire.Testing.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Aspire/ForgeTrust.AppSurface.Aspire/ForgeTrust.AppSurface.Aspire.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth/ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Auth/ForgeTrust.AppSurface.Auth.AspNetCore/ForgeTrust.AppSurface.Auth.AspNetCore.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Auth/ForgeTrust.AppSurface.Auth.Testing/ForgeTrust.AppSurface.Auth.Testing.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Auth/ForgeTrust.AppSurface.Auth/ForgeTrust.AppSurface.Auth.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Caching/ForgeTrust.AppSurface.Caching/ForgeTrust.AppSurface.Caching.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/ForgeTrust.AppSurface.Config.GoogleSecretManager.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Config/ForgeTrust.AppSurface.Config.LocalSecrets/ForgeTrust.AppSurface.Config.LocalSecrets.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Config/ForgeTrust.AppSurface.Config.Testing/ForgeTrust.AppSurface.Config.Testing.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Console/ForgeTrust.AppSurface.Console/ForgeTrust.AppSurface.Console.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Coverage/ForgeTrust.AppSurface.Coverage/ForgeTrust.AppSurface.Coverage.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Dependency/ForgeTrust.AppSurface.Dependency.Autofac/ForgeTrust.AppSurface.Dependency.Autofac.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Deployment/ForgeTrust.AppSurface.Deployment.GcpCloudRun/ForgeTrust.AppSurface.Deployment.GcpCloudRun.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Deployment/ForgeTrust.AppSurface.Deployment/ForgeTrust.AppSurface.Deployment.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks/ForgeTrust.AppSurface.Durable.GoogleCloudTasks.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Durable/ForgeTrust.AppSurface.Durable.PostgreSql/ForgeTrust.AppSurface.Durable.PostgreSql.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Durable/ForgeTrust.AppSurface.Durable.Provider/ForgeTrust.AppSurface.Durable.Provider.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Durable/ForgeTrust.AppSurface.Durable.Templates/ForgeTrust.AppSurface.Durable.Templates.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Durable/ForgeTrust.AppSurface.Durable.Testing/ForgeTrust.AppSurface.Durable.Testing.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Durable/ForgeTrust.AppSurface.Durable/ForgeTrust.AppSurface.Durable.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Evidence/ForgeTrust.AppSurface.Evidence.Aspire/ForgeTrust.AppSurface.Evidence.Aspire.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Evidence/ForgeTrust.AppSurface.Evidence.Cli/ForgeTrust.AppSurface.Evidence.Cli.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Evidence/ForgeTrust.AppSurface.Evidence.Contracts/ForgeTrust.AppSurface.Evidence.Contracts.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Evidence/ForgeTrust.AppSurface.Evidence.Planner/ForgeTrust.AppSurface.Evidence.Planner.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Evidence/ForgeTrust.AppSurface.Evidence.Readiness/ForgeTrust.AppSurface.Evidence.Readiness.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Flow/ForgeTrust.AppSurface.Flow.DurableTask/ForgeTrust.AppSurface.Flow.DurableTask.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Flow/ForgeTrust.AppSurface.Flow/ForgeTrust.AppSurface.Flow.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "ForgeTrust.AppSurface.Theming/ForgeTrust.AppSurface.Theming.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Intelligence/ForgeTrust.AppSurface.Intelligence/ForgeTrust.AppSurface.Intelligence.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Observability/ForgeTrust.AppSurface.Observability/ForgeTrust.AppSurface.Observability.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Web/ForgeTrust.AppSurface.Docs.LikeC4/ForgeTrust.AppSurface.Docs.LikeC4.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Web/ForgeTrust.AppSurface.Web.OpenApi/ForgeTrust.AppSurface.Web.OpenApi.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Web/ForgeTrust.AppSurface.Web.Push/ForgeTrust.AppSurface.Web.Push.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Web/ForgeTrust.AppSurface.Web.Scalar/ForgeTrust.AppSurface.Web.Scalar.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Web/ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Web/ForgeTrust.RazorWire.Auth.AspNetCore/ForgeTrust.RazorWire.Auth.AspNetCore.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Workers/ForgeTrust.AppSurface.Workers.DurableTask/ForgeTrust.AppSurface.Workers.DurableTask.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    },
+    {
+      "project": "Workers/ForgeTrust.AppSurface.Workers/ForgeTrust.AppSurface.Workers.csproj",
+      "source": "coordinated",
+      "aliasPath": "releases/current.md",
+      "resolvedPath": "releases/v0.2.0-preview.16.md",
+      "releaseTag": "v0.2.0-preview.16",
+      "preparationBaseCommit": "261813852b5402d3f0841dffdaf55d920924fd21"
+    }
+  ],
+  "diagnostics": [],
+  "warningIds": [],
+  "consumedUnreleasedEntryPaths": [
+    "releases/unreleased.entries/2026-11-11-tailwind-artifact-verification.md",
+    "releases/unreleased.entries/2026-11-14-package-validation-receipts.md",
+    "releases/unreleased.entries/2026-11-15-evidence-producer-reuse.md",
+    "releases/unreleased.entries/2026-11-24-keycloak-identity-readiness.md",
+    "releases/unreleased.entries/2026-11-25-evidence-run-budgets.md",
+    "releases/unreleased.entries/2026-11-25-evidence-scoped-patch-coverage.md",
+    "releases/unreleased.entries/2026-11-25-local-evidence-retention.md",
+    "releases/unreleased.entries/2026-11-26-bounded-evidence-json.md",
+    "releases/unreleased.entries/2026-11-26-evidence-doctor-trust.md",
+    "releases/unreleased.entries/2026-11-27-evidence-manifest-reporting.md",
+    "releases/unreleased.entries/2026-11-28-csharp-path-policy.md",
+    "releases/unreleased.entries/2026-11-28-docs-host-shutdown.md",
+    "releases/unreleased.entries/2026-11-28-evidence-profile-ci-replay.md",
+    "releases/unreleased.entries/2026-11-28-locked-evidence-test-restore.md",
+    "releases/unreleased.entries/2026-11-30-empty-observation-worker.md",
+    "releases/unreleased.entries/2026-12-03-named-evidence-profiles.md",
+    "releases/unreleased.entries/2026-12-05-local-evidence-pass-reuse.md",
+    "releases/unreleased.entries/2026-12-11-coverage-job-reruns.md",
+    "releases/unreleased.entries/2026-12-11-package-entry-size-metadata.md",
+    "releases/unreleased.entries/2026-12-11-scoped-coverage-dogfood.md",
+    "releases/unreleased.entries/2026-12-12-coverage-run-log-replay.md",
+    "releases/unreleased.entries/2026-12-12-docs-likec4.md",
+    "releases/unreleased.entries/2026-12-12-evidence-validation-commands.md",
+    "releases/unreleased.entries/2026-12-12-linux-native-coverage-reuse.md",
+    "releases/unreleased.entries/2026-12-12-provenance-deadline-classification.md",
+    "releases/unreleased.entries/2026-12-12-receipt-wait-test-bounds.md",
+    "releases/unreleased.entries/2026-12-12-sdk-roll-forward.md",
+    "releases/unreleased.entries/2026-12-13-path-policy-performance.md",
+    "releases/unreleased.entries/2026-12-17-docs-legacy-archive-root-links.md",
+    "releases/unreleased.entries/2026-12-18-social-card-export-design.md",
+    "releases/unreleased.entries/2026-12-19-coverage-resource-limits.md",
+    "releases/unreleased.entries/2026-12-19-social-card-images.md",
+    "releases/unreleased.entries/2026-12-20-appsurface-architecture.md",
+    "releases/unreleased.entries/2026-12-20-coverage-collection-timeout.md",
+    "releases/unreleased.entries/2026-12-20-coverage-run-parallelism-default.md",
+    "releases/unreleased.entries/2026-12-20-evidencehost-observations.md",
+    "releases/unreleased.entries/2026-12-20-test-hosts-and-groups.md",
+    "releases/unreleased.entries/2026-12-21-coverage-store-deleted-runs.md",
+    "releases/unreleased.entries/2026-12-21-evidence-coverage-test-progress.md",
+    "releases/unreleased.entries/2026-12-21-keycloak-alpine-runtime.md",
+    "releases/unreleased.entries/2026-12-21-keycloak-branded-launch.md",
+    "releases/unreleased.entries/2026-12-21-keycloak-package-acceptance.md",
+    "releases/unreleased.entries/2026-12-21-keycloak-postgres-composition.md",
+    "releases/unreleased.entries/2026-12-21-keycloak-realm-adoption.md",
+    "releases/unreleased.entries/2026-12-21-keycloak-worker-console.md",
+    "releases/unreleased.entries/2026-12-22-dependency-refresh.md",
+    "releases/unreleased.entries/2026-12-22-dotnet-servicing.md",
+    "releases/unreleased.entries/2026-12-22-evidence-validation.md",
+    "releases/unreleased.entries/2026-12-22-opentelemetry.md",
+    "releases/unreleased.entries/2026-12-22-package-security.md",
+    "releases/unreleased.entries/2026-12-22-yaml-and-ssh-security.md"
+  ]
+}
