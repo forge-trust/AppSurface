@@ -11,24 +11,29 @@ internal static class EvidenceContractSchemaGenerator
     private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true, NewLine = "\n" };
     private static readonly JsonDocumentOptions UniquePropertyOptions = new() { AllowDuplicateProperties = false };
 
-    /// <summary>Writes the generated 1.2 and 1.3 schemas from the 1.1 schema and their checked-in overlays.</summary>
+    private static readonly string[] MaintainedVersions = ["1.2", "1.3", "1.4"];
+
+    /// <summary>Checks whether the requested output has a maintained overlay in the schema chain.</summary>
+    internal static bool SupportsVersion(string version) => MaintainedVersions.Contains(version, StringComparer.Ordinal);
+
+    /// <summary>Writes the requested schemas by applying successive overlays to the 1.1 schema.</summary>
     /// <param name="repositoryRoot">The AppSurface repository root.</param>
-    internal static void Generate(string repositoryRoot)
+    /// <param name="version">One maintained version, or null for all maintained versions in order.</param>
+    internal static void Generate(string repositoryRoot, string? version = null)
     {
-        var paths = GetPaths(repositoryRoot);
-        foreach (var generated in Compose(paths.BaseSchema, paths.Versions))
+        foreach (var generated in Compose(repositoryRoot, version))
         {
             WriteGeneratedSchema(generated.Path, generated.Contents);
         }
     }
 
-    /// <summary>Returns whether the checked-in 1.2 and 1.3 schemas match their generated UTF-8 bytes.</summary>
+    /// <summary>Returns whether the requested schemas match their generated UTF-8 bytes.</summary>
     /// <param name="repositoryRoot">The AppSurface repository root.</param>
-    internal static bool IsCurrent(string repositoryRoot)
+    /// <param name="version">One maintained version, or null for all maintained versions in order.</param>
+    internal static bool IsCurrent(string repositoryRoot, string? version = null)
     {
-        var paths = GetPaths(repositoryRoot);
         var isCurrent = true;
-        foreach (var generated in Compose(paths.BaseSchema, paths.Versions))
+        foreach (var generated in Compose(repositoryRoot, version))
         {
             if (!IsCurrent(generated.Path, generated.Contents))
             {
@@ -67,15 +72,33 @@ internal static class EvidenceContractSchemaGenerator
         }
     }
 
-    private static GeneratedSchema[] Compose(string baseSchemaPath, IReadOnlyList<SchemaVersion> versions)
+    private static List<GeneratedSchema> Compose(string repositoryRoot, string? selectedVersion)
     {
-        var schema = ReadBaseSchema(ReadSchemaInput(baseSchemaPath));
-        var generated = new GeneratedSchema[versions.Count];
-        for (var index = 0; index < versions.Count; index++)
+        if (selectedVersion is not null && !SupportsVersion(selectedVersion))
         {
-            var version = versions[index];
-            ApplyOverlay(schema, version.OverlayPath, version.Version);
-            generated[index] = new(version.GeneratedPath, Serialize(schema));
+            throw new ArgumentException("Unsupported schema version.", nameof(selectedVersion));
+        }
+
+        var contracts = PathUtils.PathUnder(Path.GetFullPath(repositoryRoot), "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts");
+        var baseSchema = PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.1.schema.json");
+        var schema = ReadBaseSchema(ReadSchemaInput(baseSchema));
+        // Materialize every requested output before writing any file. A bad later overlay must leave earlier outputs intact.
+        var generated = new List<GeneratedSchema>();
+        foreach (var version in MaintainedVersions)
+        {
+            var overlay = PathUtils.PathUnder(contracts, "schema-generation", $"evidence-contracts-{version}.overlay.json");
+            ApplyOverlay(schema, overlay, version);
+            if (selectedVersion is not null && version != selectedVersion)
+            {
+                continue;
+            }
+
+            var path = PathUtils.PathUnder(contracts, "schemas", $"evidence-contracts-{version}.schema.json");
+            generated.Add(new GeneratedSchema(path, Serialize(schema)));
+            if (selectedVersion is not null)
+            {
+                break;
+            }
         }
 
         return generated;
@@ -316,24 +339,6 @@ internal static class EvidenceContractSchemaGenerator
 
         return current;
     }
-
-    private static (string BaseSchema, SchemaVersion[] Versions) GetPaths(string repositoryRoot)
-    {
-        var root = Path.GetFullPath(repositoryRoot);
-        var contracts = PathUtils.PathUnder(root, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts");
-        return (
-            PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.1.schema.json"),
-            [
-                new("1.2",
-                    PathUtils.PathUnder(contracts, "schema-generation", "evidence-contracts-1.2.overlay.json"),
-                    PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.2.schema.json")),
-                new("1.3",
-                    PathUtils.PathUnder(contracts, "schema-generation", "evidence-contracts-1.3.overlay.json"),
-                    PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.3.schema.json")),
-            ]);
-    }
-
-    private readonly record struct SchemaVersion(string Version, string OverlayPath, string GeneratedPath);
 
     private readonly record struct GeneratedSchema(string Path, byte[] Contents);
 

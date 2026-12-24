@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
     <!-- One test host per name; see guides/test-sharding.md. Names match [Trait("TestHost", ...)]. -->
-    <TestHosts>path-policy-a;path-policy-b;native-consumer;packed-reuse;candidate-packaging</TestHosts>
+    <TestHosts>path-policy;native-consumer;candidate-packaging</TestHosts>
   </PropertyGroup>
 
   <ItemGroup>

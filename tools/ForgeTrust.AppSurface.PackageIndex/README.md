@@ -81,6 +81,28 @@ remains authored content; after that, retain the markers exactly.
    paths with Cobertura paths. A fixture nested inside this checkout must use that explicit root: the CLI's
    automatic Git-root detection otherwise selects the outer checkout and cannot match consumer-relative paths.
 
+## Package evaluation and packing
+
+Each `gate`, `verify` and `verify-packages` invocation discovers the manifest candidates afresh.
+[Package metadata evaluation](./DotNetProjectMetadataProvider.Batch.cs) loads adjacent ordinary projects
+in one [SDK task](./PackageMetadataTask.cs). It reads the same properties and project references as a
+single-project query, including multi-target frameworks and references with `ReferenceOutputAssembly=false`.
+The inventory item carries the SDK startup directory as raw metadata. This preserves literal names such
+as `repo%20copy` and keeps project references consistent when the checkout is reached through a symlink.
+The task never builds the candidates. A missing, partial or reordered response fails the command.
+The 120-second evaluation budget applies to each SDK invocation.
+
+After the solution restore and Release build, [artifact verification](./PackageArtifactWorkflow.cs) packs
+the selected projects in manifest order. A [temporary traversal](./PackageProjectBatch.cs) runs their
+`Pack` targets sequentially with the same version, commit, output directory and deterministic timestamp.
+It groups at most ten projects per 180-second invocation and stops on the first failure. The
+[Durable template](../../start-here/durable-worker.md) has a dedicated pack so its staged content
+cannot affect another package. Archive validation and isolated consumer installs still run separately.
+
+A project with a local `MSBuild.rsp` or an inherited `Directory.Build.rsp` runs directly for both operations.
+These files only apply to the SDK entry project. A traversal would otherwise silently lose the project's
+switches. Single projects also run directly. No process shares evaluation state across commands or commits.
+
 ## Chooser install commands
 
 Set `prerelease_install: true` in the [package manifest](https://github.com/forge-trust/AppSurface/blob/main/packages/package-index.yml) for a public, publishable
@@ -423,6 +445,18 @@ The native bootstrap child uses PostgreSQL's [`OSTYPE=msys` Windows prompt fallb
 Disposal lock acquisition and cluster teardown consume the same cleanup allowance. A concurrent caller times out while the active disposer retains ownership; waiting for that lock never resets the deadline. A cancellation during ownership-marker creation removes this invocation's incomplete marker before ownership-checked partial-root cleanup and preserves the original cancellation token.
 
 Native server identity accepts a numeric version with an optional complete parenthesized distribution label, such as `16.5 (Ubuntu 16.5-1)`. The receipt retains the numeric version. Its major and minor release numbers must match both the validated tool version and PostgreSQL's integer [`server_version_num`](https://www.postgresql.org/docs/16/runtime-config-preset.html#GUC-SERVER-VERSION-NUM), with the PostgreSQL 16 floor preserved. Arbitrary suffix text, malformed labels and contradictory numeric identities fail before the generated smoke runs; the owned cluster is still stopped and cleaned up.
+
+On macOS, [template staging](./DurableTemplateStaging.cs) expands only the system temporary directory aliases
+`/tmp/` and `/var/` under `/private`. Other links remain visible to the checks. Each workflow owns its directory.
+Packing creates it atomically. Proof, replay and timing choose a unique name before creating their workspaces.
+
+Before deletion, the [consumer proof](./DurableTemplateConsumerProof.cs), [public replay](./DurableTemplatePublicReplay.cs)
+and [timing samples](./DurableTemplateTimingWorkflow.cs)
+call [`RequireRegularTree`](./DurableTemplateStaging.cs) on their private directories after the child processes settle.
+It checks the ancestors of each directory once before entering it, inspects every entry including hidden package caches
+and generated outputs, and checks the root again at the end. A missing directory, a symbolic link or a reparse point
+fails cleanup. Use this check only for an existing tree with no concurrent writers. Staging a new destination uses
+`RequireRegularPath` because its last path components can still be absent. The consumer proof keeps its 20-second cleanup budget.
 
 The receipt is bounded schema-v1 JSON (64KiB, depth16), emitted after owned cleanup. It contains a full source revision, every producer package ID/version/SHA-512, deterministic generated-content SHA-256, SDK/RID/image, fixed phase identifiers with elapsed seconds/exit/truncation status, assertion booleans, safe failure code/phase, cleanup status and native tool/server identity. It retains no command arguments, process output, payloads, bearer credentials or connection strings. A failed, incomplete, truncated or uncertain-cleanup proof cannot authorize publication. These records rely on the existing trusted workflow and immutable artifact downloads; they are not portable signatures. See [artifact provenance](../../docs/tailwind-artifact-provenance.md) for the separate existing trust boundary.
 

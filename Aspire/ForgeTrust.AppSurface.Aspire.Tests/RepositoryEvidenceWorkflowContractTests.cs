@@ -1768,7 +1768,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("false", strategy["fail-fast"].AsScalar());
         var matrix = strategy["matrix"].AsMapping();
         Assert.Single(matrix.Children);
-        Assert.Equal(["None", "N05", "N06"], matrix["selector"].AsSequence().Select(node => node.AsScalar()));
+        Assert.Equal(
+            ["None", "N05", "N06", "N07", "N08", "N09"],
+            matrix["selector"].AsSequence().Select(node => node.AsScalar()));
         Assert.Equal("${{ matrix.selector }}", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
         var workers = workerJob["steps"].AsSequence();
         var original = FindStep(workers, "Execute the fixed genuine Linux procedure with its original clocks");

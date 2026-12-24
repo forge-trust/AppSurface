@@ -33,6 +33,8 @@ public static class IdentityProbeProtocol
     public const string GitModeVariable = "APPSURFACE_IDENTITY_GIT_PROBE_MODE";
     /// <summary>JSON array of file names the controller supplies for Git inventory queries.</summary>
     public const string GitInventoryFile = "git-probe-files.json";
+    /// <summary>Number of inventory commands observed, including stage-only queries and overflow retries.</summary>
+    public const string GitInventoryQueryCountFile = "git-probe-listing-count";
     /// <summary>Process ID for a blocking Git command.</summary>
     public const string GitPidFile = "git-probe.pid";
     /// <summary>Creating this marker releases a waiting Git probe.</summary>

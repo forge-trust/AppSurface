@@ -23,6 +23,9 @@ internal sealed record ChildProcessResult(
 {
     /// <summary>Gets whether either output stream may be incomplete.</summary>
     public bool OutputIncomplete => OutputLimitExceeded || OutputDrainTimedOut;
+
+    /// <summary>True when the process started, exited successfully and both output streams were captured in full.</summary>
+    internal bool SucceededWithCompleteOutput => Started && ExitCode == 0 && !OutputIncomplete;
 }
 
 /// <summary>Starts child processes for the preview <c>test</c> producer.</summary>

@@ -141,8 +141,8 @@ class ObservationCoverageTests(unittest.TestCase):
             "plan_sha256": binding.digest(b"instrumented plan"),
         })
 
-    def test_collision_images_cannot_start_coverage_or_supply_baseline_reports(self):
-        for selector in ("N05", "N06"):
+    def test_private_images_cannot_start_coverage_or_supply_baseline_reports(self):
+        for selector in ("N05", "N06", "N07", "N08", "N09"):
             with self.subTest(selector=selector), patch.dict(os.environ, C1_SELECTOR=selector), \
                     patch.object(subprocess, "run") as run:
                 for operation in (coverage.capture, lambda: coverage.replay("worker"),

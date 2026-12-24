@@ -76,12 +76,19 @@ coverage_command+=(
   --solution "$ROOT_DIR/ForgeTrust.AppSurface.slnx"
   --output "$COVERAGE_DIRECTORY"
   --configuration "$BUILD_CONFIGURATION"
-  --parallelism "${COVERAGE_PARALLELISM:-1}"
+  --parallelism "${COVERAGE_PARALLELISM:-2}"
+  --test-host-parallelism 2
+  --schedule longest-first
 )
 
-# These suites start containers, nested dotnet builds, or time-sensitive child processes.
+# SolutionCoverageProducer embeds this same order. Accept both LF and CRLF checkouts.
+while IFS= read -r project || [[ -n "$project" ]]; do
+  coverage_command+=(--priority-test-project "${project%$'\r'}")
+done < "$ROOT_DIR/scripts/coverage-priority-projects.txt"
+
+# Match SolutionCoverageProducer. PostgreSQL commands can run alongside unrelated projects.
 exclusive_project_list="$ROOT_DIR/scripts/coverage-exclusive-projects.txt"
-coverage_command+=(--exclusive-test-project-file "$exclusive_project_list")
+coverage_command+=(--exclusive-test-project-file "$exclusive_project_list" --resource-capacity postgres=1)
 
 coverage_command+=(
   # Passed-test results are real progress for the output-sensitive watchdog.

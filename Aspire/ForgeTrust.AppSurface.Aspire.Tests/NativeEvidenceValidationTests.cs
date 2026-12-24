@@ -10,14 +10,14 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 /// <summary>Serializes candidate packaging that uses the checkout's shared package build outputs.</summary>
 [CollectionDefinition(Name)]
-public sealed class CandidatePackagingCollection
+public sealed class CandidatePackagingCollection : ICollectionFixture<NativeCandidateFixture>
 {
     internal const string Name = "Candidate packaging";
 }
 
 [Trait("TestHost", "candidate-packaging")]
 [Collection(CandidatePackagingCollection.Name)]
-public sealed class NativeEvidenceValidationTests
+public sealed class NativeEvidenceValidationTests(NativeCandidateFixture candidates)
 {
     [Theory]
     [InlineData(false)]
@@ -29,68 +29,27 @@ public sealed class NativeEvidenceValidationTests
         var completed = false;
         try
         {
-            var runner = new EvidenceCommandRunner();
-            var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet";
-            var identity = await runner.RunAsync(new EvidenceCommandRequest("git", ["rev-parse", "HEAD"], repository, TimeSpan.FromSeconds(30)));
-            Assert.Equal(0, identity.ExitCode);
-            var feed = Path.Join(parent, "feed");
-            Directory.CreateDirectory(feed);
-            var configuration = AppContext.BaseDirectory.Contains("Release", StringComparison.Ordinal) ? "Release" : "Debug";
-            var pack = await runner.RunAsync(new EvidenceCommandRequest(dotnet,
-                ["pack", Path.Join(repository, "Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj"), "--no-build", "--no-restore", "--configuration", configuration,
-                    "--output", feed, "/p:PackageVersion=0.0.0-native-evidence-tests", "/p:RepositoryCommit=" + identity.StandardOutput.Trim()],
-                repository, TimeSpan.FromMinutes(5))
-            {
-                MaximumOutputBytes = 8 * 1024 * 1024,
-                Environment = new Dictionary<string, string>
-                {
-                    ["MSBUILDDISABLENODEREUSE"] = "1",
-                    ["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0",
-                    ["UseSharedCompilation"] = "false",
-                },
-            });
-            Assert.True(pack.ExitCode == 0 && !pack.OutputTruncated, pack.StandardOutput + pack.StandardError);
-            var output = Path.Join(parent, "durable-evidence");
-            var sentinel = Path.Join(parent, "caller-owned.txt");
+            var candidate = await candidates.CheckoutCandidateAsync();
+            // Keep a case-local copy alongside the diagnostics if this journey fails.
+            var archive = TestPathUtils.PathUnder(parent, "feed", Path.GetFileName(candidate.Path));
+            Directory.CreateDirectory(Path.GetDirectoryName(archive)!);
+            File.Copy(candidate.Path, archive);
+            var output = TestPathUtils.PathUnder(parent, "durable-evidence");
+            var sentinel = TestPathUtils.PathUnder(parent, "caller-owned.txt");
             await File.WriteAllTextAsync(sentinel, "preserve caller bytes");
-            var hostPath = await runner.RunAsync(new EvidenceCommandRequest(dotnet, ["--list-sdks"], repository, TimeSpan.FromSeconds(30)));
-            Assert.Equal(0, hostPath.ExitCode);
-            var resolvedHost = Path.IsPathFullyQualified(dotnet) ? dotnet : TestDotnetHost.Resolve();
-            var arguments = new List<string> { "package-recipe", "--package", TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli.0.0.0-native-evidence-tests.nupkg"),
-                "--version", "0.0.0-native-evidence-tests", "--source-commit", identity.StandardOutput.Trim(), "--dotnet", resolvedHost,
+            var arguments = new List<string> { "package-recipe", "--package", archive,
+                "--version", candidate.Version, "--source-commit", candidate.Commit, "--dotnet", TestDotnetHost.ResolveExisting(),
                 "--repository", repository, "--scratch-parent", parent, "--output", output };
             if (external)
             {
-                var consumer = Path.Join(parent, "external-consumer");
-                Directory.CreateDirectory(consumer);
-                var fixture = Path.Join(repository, "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/consumer");
-                foreach (var file in Directory.EnumerateFiles(fixture, "*", SearchOption.AllDirectories))
-                {
-                    var relative = Path.GetRelativePath(fixture, file);
-                    if (relative.Split(Path.DirectorySeparatorChar).Any(part => part is "bin" or "obj")) continue;
-                    var target = TestPathUtils.PathUnder(consumer, relative);
-                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                    File.Copy(file, target);
-                }
-                async Task<string> Git(params string[] args)
-                {
-                    var command = await runner.RunAsync(new EvidenceCommandRequest("git", args, consumer, TimeSpan.FromSeconds(30)));
-                    Assert.True(command.ExitCode == 0 && !command.OutputTruncated, command.StandardError);
-                    return command.StandardOutput.Trim();
-                }
-                await Git("init", "--quiet");
-                await Git("config", "user.name", "Native evidence fixture");
-                await Git("config", "user.email", "native-evidence@example.invalid");
-                await Git("add", ".");
-                await Git("commit", "--quiet", "-m", "Initial consumer");
-                var diffBase = await Git("rev-parse", "HEAD");
-                var source = Path.Join(consumer, "Consumer.Beta/BetaDecision.cs");
+                var consumer = TestPathUtils.PathUnder(parent, "external-consumer");
+                var diffBase = await candidates.CopyCheckoutConsumerAsync(consumer);
+                var source = TestPathUtils.PathUnder(consumer, "Consumer.Beta", "BetaDecision.cs");
                 await File.WriteAllTextAsync(source, (await File.ReadAllTextAsync(source)).Replace("< 0", "<= -1", StringComparison.Ordinal));
-                await Git("add", ".");
-                await Git("commit", "--quiet", "-m", "Exercise changed consumer branch");
-                var profile = Path.Join(parent, "consumer-profile.json");
+                await NativeCandidateFixture.GitAsync(consumer, "commit", "--quiet", "-am", "Exercise changed consumer branch");
+                var profile = TestPathUtils.PathUnder(parent, "consumer-profile.json");
                 await File.WriteAllTextAsync(profile, JsonSerializer.Serialize(new ConsumerValidationOptions(consumer,
-                    await Git("rev-parse", "HEAD"), "Consumer.slnx",
+                    await NativeCandidateFixture.GitAsync(consumer, "rev-parse", "HEAD"), "Consumer.slnx",
                     ["Consumer.Alpha.Tests/Consumer.Alpha.Tests.csproj", "Consumer.Beta.Tests/Consumer.Beta.Tests.csproj"],
                     ["AlphaDecisionTests", "BetaDecisionTests"], DiffBase: diffBase,
                     Environment: new Dictionary<string, string> { ["EVIDENCE_CONSUMER_TEST"] = "explicit" }), Program.JsonOptions));
@@ -151,7 +110,7 @@ public sealed class NativeEvidenceValidationTests
         try
         {
             var packagePath = CreateStorageCandidate(parent);
-            var sentinel = Path.Join(parent, "caller-owned.txt");
+            var sentinel = TestPathUtils.PathUnder(parent, "caller-owned.txt");
             await File.WriteAllTextAsync(sentinel, "preserve");
             var settings = new ValidationSettings(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), packagePath,
                 "1.0.0", "source", missingExecutable ? Path.Join(parent, "missing-dotnet") : TestDotnetHost.Resolve(), parent, parent,

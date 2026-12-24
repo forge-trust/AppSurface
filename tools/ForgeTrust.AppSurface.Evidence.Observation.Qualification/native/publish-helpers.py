@@ -43,7 +43,7 @@ def publish_helpers(*, source_root, capture_raw, selector, sdk_root, output, dea
     It takes argv, phase, log path, source root, environment and an absolute
     monotonic deadline capped by ``deadline``, and returns a command receipt.
 
-    The fixed None, N05 and N06 selectors all use the same peer helper.
+    All fixed qualification images use the same peer helper.
     No command text, project path, target framework, or output path comes from a
     receipt. A caller still binds and verifies the returned map in its build
     receipt and independently qualifies the compact FDD runtime.

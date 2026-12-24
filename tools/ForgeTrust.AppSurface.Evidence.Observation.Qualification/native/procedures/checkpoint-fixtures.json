@@ -7,5 +7,14 @@
   },
   "N06": {
     "scriptSha256": "93c9c221fb1a1b2dd427617a11453f8cbcdd521587f54184f0dc199e6a8a4e23"
+  },
+  "N07": {
+    "scriptSha256": "3a4b749314438913191b61ab25de5028fab7d515a9ce450a5d43533056e9bfe6"
+  },
+  "N08": {
+    "scriptSha256": "6385f750b32bcf960248b735f422fdcf1e5725aafaaa9f8af645c399b43fb76a"
+  },
+  "N09": {
+    "scriptSha256": "161fe57ecd40c1086faf7bae06797b879c9ef68851cf5ba1adab934d80fc64b7"
   }
 }

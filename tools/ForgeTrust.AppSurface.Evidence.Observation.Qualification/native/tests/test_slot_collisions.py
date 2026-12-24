@@ -1,4 +1,4 @@
-"""Exercise the actual N05/N06 renderers and detached readback without a privileged process."""
+"""Exercise the protected allocation renderers and detached readback without a privileged process."""
 
 import base64
 import json
@@ -16,16 +16,34 @@ from .slot_test_support import slot_identity
 
 MARKER = b"ASEVDOBS:Allocate:Io\n"
 FIX = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
+CANCELLATIONS = {"N08": ("BeforeAllocation", "None"), "N09": ("BeforeActivation", "Completed")}
+LIFECYCLE = ("N07", "N08", "N09")
+CANCEL_MARKER = b"ASEVDOBS:Allocate:Cancelled\n"
 
 
-def worker_stderr():
+def worker_stderr(case):
     allocation = dict(schema="evidence-allocation-failure-v1", phase="Allocation", operation="CreateSlot",
                       stageOutcome="Failed", terminalCode="StageFailed", errorClass="Io", nativeErrno=17)
-    return bridge.canonical(allocation) + MARKER + b"ASEVD409: Fresh output allocation or activation failed." + FIX
+    prefix, tail = b"", MARKER
+    if case == "N07":
+        allocation.update(operation="CheckParentIdentity", nativeErrno=None)
+    elif case in CANCELLATIONS:
+        phase, operation = CANCELLATIONS[case]
+        allocation.update(phase=phase, operation=operation, stageOutcome="Cancelled",
+                          terminalCode="CallerCancelled", errorClass="Cancelled", nativeErrno=None)
+        prefix = (f'{{"schema":"issue779-cancellation-phase-v1","case":"{case}",'
+                  f'"phase":"{phase}","native_authority":false}}\n').encode()
+        tail = CANCEL_MARKER + f"ASEVDOBS-CLOSED:{case}\n".encode()
+    return prefix + bridge.canonical(allocation) + tail + b"ASEVD409: Fresh output allocation or activation failed." + FIX
 
 
 def inspection(case, data):
     parent = data["parent"]
+    if case in LIFECYCLE:
+        return dict(schema="issue779-slot-lifecycle-inspection-v1", control=case, phase="setup",
+                    accounts=list(data["account_ids"]), parent=parent, signal=0,
+                    replacement=dict(parent, inode=92) if case == "N07" else None,
+                    slot=dict(parent, inode=93) if case == "N09" else None)
     sentinel = b"issue779-owned-slot-sentinel\n"
     setup = dict(phase="setup", sha256=bridge.sha(sentinel), parent=parent,
                  sentinel=dict(parent, mode=0o100600, inode=93, length=len(sentinel), links=1))
@@ -50,9 +68,84 @@ def supervisor_stderr(case, data):
                  diagnostic_code="ASEVD410", account_failure=None, custody_failure=None,
                  control_failure=dict(stage="WorkerTerminalTaskCompleted", operation=None,
                                       error_kind="Unknown", diagnostic_code=None))
-    frames = b"".join(map(bridge.canonical, (setup, dict(setup, phase="post_join"), kernel, worker)))
-    return frames + MARKER + bridge.canonical(error) + (
+    after = dict(setup, phase="post_join")
+    if case in CANCELLATIONS:
+        after["signal"] = 2
+    frames = b"".join(map(bridge.canonical, (setup, after, kernel, worker)))
+    marker = CANCEL_MARKER if case in CANCELLATIONS else MARKER
+    return frames + marker + bridge.canonical(error) + (
         b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + FIX)
+
+
+# Exercise the actual jq and shell control flow. These portable observations
+# stand in for host tools and cannot establish a protected Linux result.
+LIFECYCLE_CONTROLS = r"""
+set -euo pipefail
+private=$1; log=$private; observed=0; launch_pid=; n01=1; defect=$2
+names=(worker subject results)
+fail() { echo "$1" >&2; exit 1; }
+absolute() { [[ ! -L $1 ]] || fail symlink; }
+remaining() { :; }
+absent_accounts() { :; }
+try_bounded() {
+ [[ $1 == getent ]] || fail operation
+ if [[ $defect == reused && $3 == 65014 ]]; then return 0; fi
+ return 2
+}
+bounded() {
+ case $1 in
+  jq|cmp) "$@" ;;
+  getent)
+   case "$2:$3" in
+    group:worker|group:65011) echo worker:x:65011: ;;
+    group:subject|group:65013) echo subject:x:65013: ;;
+    group:results|group:65014) echo results:x:65014: ;;
+    passwd:worker|passwd:65010) echo worker:x:65010:65011:worker ;;
+    passwd:subject|passwd:65012) echo subject:x:65012:65013:subject ;;
+    *) fail lookup ;;
+   esac ;;
+  dd) cp "$descriptor" "$private/negative-descriptor.json" ;;
+  find) if [[ $defect == occupied && $3 == "$output" ]]; then printf x; fi ;;
+  stat)
+   case $3 in
+    %s) echo 512 ;;
+    %u:%g:%a:%h) echo 0:0:400:1 ;;
+    %u:%a:%h) echo 0:440:1 ;;
+    %g) echo 65011 ;;
+    %u:%g:%a)
+     if [[ $case_id != N07 ]]; then echo 0:0:700
+     elif [[ $4 == "$workspace" ]]; then echo 0:65011:750
+     else echo 65010:65011:700; fi ;;
+    %Hd:%Ld:%i:%h:%s)
+     local inode=91
+     if [[ $5 == "$output" && $case_id == N07 ]]; then inode=92; fi
+     if [[ $5 == "$output/evidence" ]]; then inode=93; fi
+     if [[ $defect == substituted && $5 == "$output" ]]; then inode=97; fi
+     echo "0:41:$inode:2:4096" ;;
+    *) fail stat ;;
+   esac ;;
+  *) fail command ;;
+ esac
+}
+"""
+
+
+def prepare_lifecycle_workspace(root, case, members):
+    for name in ("worker", "output", "raw-results", "output-original"):
+        (root / name).mkdir()
+    if case == "N09":
+        (root / "output/evidence").mkdir()
+    (root / "worker/worker-control.json").write_bytes(members["negative-descriptor.json"])
+    (root / "worker-live.json").write_bytes(members["worker-live.json"])
+    (root / "n01.stderr").write_bytes(members["logs/n01.stderr"])
+
+
+def lifecycle_verifier(script, case):
+    rendered = script.decode()
+    start = rendered.index("case_id='" + case + "'")
+    end = rendered.index('bounded jq -e --arg source "$source_revision"', start)
+    verify = rendered[start:end].replace("workspace=/run/appsurface-evidence-$G", "workspace=$private")
+    return LIFECYCLE_CONTROLS + verify + "echo peer-checks"
 
 
 class SlotCollisionTests(CapturedProcedures):
@@ -62,7 +155,7 @@ class SlotCollisionTests(CapturedProcedures):
 
     def members(self, case):
         script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
-        data = slot_identity(worker_stderr())
+        data = slot_identity(worker_stderr(case))
         descriptor = json.loads(data["descriptor_raw"])
         source = descriptor["subject_revision"]
         base = descriptor["base_revision"]
@@ -78,8 +171,9 @@ class SlotCollisionTests(CapturedProcedures):
         result = subprocess.check_output(["bash", "-c", writer], env=env, timeout=5)
         policy_record = (f"{'5' * 64}  /run/appsurface-evidence-fixture/{gen}/request.json\n"
                          f"{data['policy_sha256']}  /var/lib/appsurface-evidence-fixture/{gen}/tool/fixture-policy.json\n")
+        family = "LIFECYCLE" if case in LIFECYCLE else "COLLISION"
         members = {**peer, "fixture-result.json": result, "worker-live.json": bridge.canonical(data["live"]),
-                   "fixture-stdout.log": f"{case}_SLOT_COLLISION_TERMINAL\n".encode(),
+                   "fixture-stdout.log": f"{case}_SLOT_{family}_TERMINAL\n".encode(),
                    "request-policy.sha256": policy_record.encode(),
                    "logs/n01.stdout": b"", "logs/n01.stderr": supervisor_stderr(case, data),
                    "negative-descriptor.json": data["descriptor_raw"],
@@ -89,7 +183,7 @@ class SlotCollisionTests(CapturedProcedures):
         return script, members, identity
 
     def test_current_captured_programs_and_full_retained_readback(self):
-        for case in ("N05", "N06"):
+        for case in ("N05", "N06", *LIFECYCLE):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp).resolve()
                 script, members, expected = self.members(case)
@@ -102,6 +196,8 @@ class SlotCollisionTests(CapturedProcedures):
                     subprocess.run(["bash", "-n"], input=raw, check=True, timeout=5)
                 self.assertIn(b"--selector " + case.encode() + b" ", script)
                 self.assertIn(b"if ((n01 != 1)); then", script)
+                self.assertEqual(1, script.count(b"fail slot-worker-outcome"))
+                self.assertEqual(1, script.count(b"fail slot-streams"))
                 records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
                 names = retainer.decode().split("\ninner=(", 1)[1].split(")", 1)[0].split()
                 self.assertEqual(records.ARCHIVE_NAMES, set(names) | {
@@ -189,3 +285,76 @@ class SlotCollisionTests(CapturedProcedures):
                 with self.subTest(case=case, failure=changes), self.assertRaises(ValueError) as caught:
                     records.validate({**members, "logs/n01.stderr": b"".join(changed)}, **identity)
                 self.assertEqual("slot-worker-allocation", caught.exception.category)
+
+    def test_lifecycle_requires_exact_names_disposition_and_original_join(self):
+        for case in LIFECYCLE:
+            _, members, identity = self.members(case)
+            records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
+            records.validate(members, **identity)
+            result = json.loads(members["fixture-result.json"])
+            result["account_disposition"] = "removed" if case == "N07" else "quarantined"
+            for name, bad in (("fixture-result.json", bridge.canonical(result)),
+                              ("raw-evidence-summary.json", b"{}"), ("logs/n01.stdout", b"ok"),
+                              ("negative-account-ids.tsv", b"65010\t65011\t65012\t65013\t65015\n")):
+                with self.subTest(case=case, member=name), self.assertRaises(ValueError):
+                    records.validate({**members, name: bad}, **identity)
+            lines = members["logs/n01.stderr"].splitlines(keepends=True)
+            joined = json.loads(lines[1])
+            parent = joined["parent"]
+            for field, wrong in (("phase", "setup"), ("control", "N01"), ("signal", False),
+                                 ("signal", 2 if case == "N07" else 0), ("parent", dict(parent, inode=99)),
+                                 ("accounts", [*joined["accounts"][:4], 0]), ("extra", False),
+                                 ("slot", dict(parent, inode=101)), ("replacement", dict(parent, inode=102)),
+                                 ("slot", parent), ("replacement", parent)):
+                changed = lines.copy()
+                changed[1] = bridge.canonical({**joined, field: wrong})
+                with self.subTest(case=case, field=field), self.assertRaises(ValueError):
+                    records.validate({**members, "logs/n01.stderr": b"".join(changed)}, **identity)
+            with self.assertRaises(ValueError):
+                records.validate({**members, "logs/n01.stderr": b"".join(lines[:4] + lines[5:])}, **identity)
+
+    def test_rehashed_wrong_worker_reason_delay_or_missing_close_never_qualifies(self):
+        for case in LIFECYCLE:
+            _, members, identity = self.members(case)
+            records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
+            original = worker_stderr(case)
+            wrong = [worker_stderr(other) for other in ("N05", *LIFECYCLE) if other != case]
+            if case == "N07":
+                wrong.append(original.replace(b"CheckParentIdentity", b"OpenParent"))
+            else:
+                close = f"ASEVDOBS-CLOSED:{case}\n".encode()
+                wrong.extend((original.replace(close, b""), original.replace(close, close * 2),
+                              original.replace(b"CallerCancelled", b"DeadlineExceeded"),
+                              original.replace(b"Allocate:Cancelled", b"Allocate:Io"),
+                              original.split(b"\n", 1)[1], original.replace(b"false", b"0")))
+            for stderr in wrong:
+                # Rebuild both the full stream record and kernel hashes for the wrong bytes.
+                bad = supervisor_stderr(case, slot_identity(stderr))
+                with self.subTest(case=case, stderr=stderr), self.assertRaises(ValueError) as caught:
+                    records.validate({**members, "logs/n01.stderr": bad}, **identity)
+                self.assertIn(caught.exception.category, {"slot-worker-phase", "slot-worker-terminal",
+                                                          "slot-worker-allocation"})
+
+    def test_lifecycle_shell_reaches_shared_peer_checks_only_after_terminal_verification(self):
+        for case in LIFECYCLE:
+            script, members, _ = self.members(case)
+            verifier = lifecycle_verifier(script, case)
+            defects = {"none": None, "substituted": "slot-identity",
+                       "occupied": "slot-unexpected-output" if case == "N09" else "slot-nonempty"}
+            if case in CANCELLATIONS:
+                defects["reused"] = "slot-lifecycle-nss"
+            for defect, expected in defects.items():
+                with self.subTest(case=case, defect=defect), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    prepare_lifecycle_workspace(root, case, members)
+                    result = subprocess.run(["bash", "-c", verifier, "--", temp, defect],
+                                            capture_output=True, text=True, timeout=5)
+                    if expected is not None:
+                        self.assertEqual(1, result.returncode)
+                        self.assertEqual(expected, result.stderr.strip())
+                        self.assertEqual("", result.stdout)
+                        continue
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual("peer-checks\n", result.stdout)
+                    for name in ("negative-account-ids.tsv", "negative-descriptor.json"):
+                        self.assertEqual(members[name], (root / name).read_bytes())

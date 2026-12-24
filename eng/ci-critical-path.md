@@ -20,8 +20,10 @@ GitHub returned `Branch not protected` for `main` on 2026-06-02, so there is no 
 
 The [collection schedule](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
 allows two concurrent test hosts per runner, including for an exclusive project. Linux builds the full solution once, runs exclusive
-projects, then starts Aspire and CLI together. Windows and macOS each build their native projects
-before running the filtered tests in pairs. Measure from workflow creation through the final gate
+projects, then prioritizes CLI, Durable PostgreSQL, Aspire and Docs in that order. A [PostgreSQL reservation](../guides/test-sharding.md#postgresql-in-solution-coverage)
+keeps database commands apart while unrelated hosts can use the other slot.
+Windows and macOS each build their native projects before running the filtered tests in pairs.
+Their filters keep each project in one process. Measure from workflow creation through the final gate
 to include prerequisites and the wait for the slowest required platform.
 The [lifecycle selection](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#lifecycle-selection)
 runs alongside collection. The build's `Evidence manifest gate` joins native acceptance and the

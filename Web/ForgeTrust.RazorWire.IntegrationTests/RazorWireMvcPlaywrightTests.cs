@@ -690,7 +690,9 @@ public sealed class RazorWireMvcPlaywrightTests
 
         var staleMarker = $"{unique}-stale";
         var freshMarker = $"{unique}-fresh";
-        var freshUrl = $"{_fixture.BaseUrl}/Reactivity/UserList?swr-proof={freshMarker}";
+        var userListUrl = $"{_fixture.BaseUrl}/Reactivity/UserList";
+        var staleUrl = $"{userListUrl}?swr-proof={staleMarker}";
+        var freshUrl = $"{userListUrl}?swr-proof={freshMarker}";
         await observerPage.EvaluateAsync("""
             ({ pauseAtRender, staleMarker }) => {
                 window.__controlledListResponses = {};
@@ -719,16 +721,9 @@ public sealed class RazorWireMvcPlaywrightTests
 
         var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var held = 0;
-        await observerPage.RouteAsync("**/Reactivity/UserList*", async route =>
+        await observerPage.RouteAsync(url => url == staleUrl || url == freshUrl, async route =>
         {
             var isFresh = route.Request.Url == freshUrl;
-            if (!isFresh && Interlocked.Exchange(ref held, 1) != 0)
-            {
-                await route.ContinueAsync();
-                return;
-            }
-
             var response = await route.FetchAsync();
             try
             {
@@ -764,11 +759,11 @@ public sealed class RazorWireMvcPlaywrightTests
 
         try
         {
-            await observerPage.EvaluateAsync("""
-                () => {
-                    document.querySelector('#user-list').reload();
-                }
-                """);
+            // A refresh on page load or stream connection can race the controlled revalidation.
+            await observerPage.RunAndWaitForRequestAsync(
+                () => observerPage.EvaluateAsync("() => { document.querySelector('#user-list').reload(); }"),
+                userListUrl);
+            await observerPage.EvaluateAsync("url => { document.querySelector('#user-list').src = url; }", staleUrl);
             await captured.Task.WaitAsync(TimeSpan.FromSeconds(30));
             if (pauseAtRender)
             {

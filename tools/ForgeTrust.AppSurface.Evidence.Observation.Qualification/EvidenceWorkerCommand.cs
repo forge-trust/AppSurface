@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Observation.Qualification;
 

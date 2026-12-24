@@ -1,7 +1,7 @@
 # Protected slot and peer fixtures
 
 The dispatcher runs the ordinary N01–N03 procedure with `None`. Each private build
-runs one collision with the same entry and peer prerequisites. The bridge returns
+runs one collision or allocation lifecycle case with the same entry and peer prerequisites. The bridge returns
 only the selected rows after execution and retained-byte verification. It keeps the
 original Linux root and platform checks, source and build receipts, owned process joins, worker/peer protocol, original deadline,
 and post-run physical rechecks intact.
@@ -71,3 +71,28 @@ numeric IDs. These collisions must leave the accounts quarantined on the
 disposable runner. Never reuse that workspace or interpret the qualification
 result as successful evidence. Each job credits only its own case and requires
 a fresh run with its own build and input generation.
+
+## Protected allocation lifecycle
+
+The [N07–N09 images](../../../ObservationQualification.props) use separate
+private builds under the existing source-bound procedure. Each case retains the
+original entry, peer, process join, deadline, and root custody checks. The
+procedure receipts establish only what the exact protected run observed.
+
+For N07, the root seals the original output parent in the descriptor, then the
+authenticated READY handler exchanges that parent with a second empty directory
+before the READY response reaches the worker. The worker must fail
+`CheckParentIdentity` with an I/O failure. The root records both retained empty
+parent identities at the exchange and after the worker and output joins. The
+case publishes no claim and leaves the accounts quarantined.
+
+For N08, the READY handler waits for the exact `BeforeAllocation` phase in the
+original worker stderr after READY commits. It verifies the empty output parent
+and sends SIGINT to the worker through an identity-checked pidfd. For N09,
+the handler waits for `BeforeActivation`, verifies the already-created empty
+slot, and sends SIGINT to the worker through an identity-checked pidfd. That
+signal invokes the worker's original cancellation handler in both cases. N08
+has no output root handle to close. N09 requires disposal of the retained slot
+handle. Both receipts must show that the original callback stopped and the
+same parent or slot identity remained empty after join. They also require root
+custody and account deletion. Neither case publishes a claim.

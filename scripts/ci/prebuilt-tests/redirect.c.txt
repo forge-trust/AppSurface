@@ -1,0 +1,2 @@
+extern int pilot_dependency(void);
+int pilot_value(void) { return pilot_dependency(); }

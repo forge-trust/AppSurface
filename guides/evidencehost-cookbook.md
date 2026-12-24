@@ -79,7 +79,7 @@ Use `--profile` on `explain` and `run` by itself as the selection input. Combini
 
 ### Schedule and manual workflow
 
-Set the trusted repository variables `EVIDENCE_NUGET_SOURCE` and `EVIDENCE_CLI_VERSION` to the approved feed and exact coordinated package version. The verifier must support contract 1.2 for named selection and 1.3 if any profile in the policy declares [scoped project isolation](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects). Configure the policy, solution, and overall-only profile in the workflow source. The checkout's `global.json` pins its SDK.
+Set the trusted repository variables `EVIDENCE_NUGET_SOURCE` and `EVIDENCE_CLI_VERSION` to the approved feed and exact coordinated package version. The verifier must support contract 1.2 for named selection and 1.3 if any profile in the policy declares [scoped project isolation](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects). A [prebuilt test declaration](#protected-release-test-pilot) in any profile takes precedence and requires 1.4. Configure the policy, solution, and overall-only profile in the workflow source. The checkout's `global.json` pins its SDK.
 
 ```yaml
 name: Full evidence
@@ -263,6 +263,91 @@ Some paths have no production code to cover: CI workflows, build scripts, releas
 Keep the path on the conservative profile instead when the tests return early on some platforms, when the project needs a database or browser (use a [resource-backed EvidenceHost](#resource-backed-browser-e2e) with your own producer), or when the project multi-targets or uses Microsoft.Testing.Platform. The [reason table](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#reasons) lists every way a run can stay incomplete and what to do next.
 
 Pitfall: upgrade every CLI that runs or verifies evidence before a `test` block enters a shared policy. An older CLI ignores the block and cannot verify plans written with it; see the [upgrade note](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#upgrade-note-and-mixed-versions).
+
+## Protected Release test pilot
+
+Use the [prebuilt test producer](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#protected-prebuilt-tests)
+when a trusted Linux ARM64 worker already builds the test project in Release. Let AppSurface own that
+one build. Leave the candidate solution build on its own checkout. Never let the candidate provide the
+controller, policy, packages, binaries, record, expected plan or pins. The [pilot design](../docs/designs/issue-958-prebuilt-release-tests.md#worker-requirements)
+describes the trust assumptions. This requires reviewed build definitions and tests with standard loaders.
+Custom loaders and hostile code with access to the controller are outside that boundary.
+
+1. Upgrade all [contract readers](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract)
+   together to support 1.4. Use the [project object](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#protected-prebuilt-tests)
+   for the sole project of a single built-in test producer. Keep the effective filter, group and minimum.
+   Use a single-target, framework-dependent SDK project with the stock VSTest runner and xUnit adapter.
+   Keep the stock `bin` and `obj` layout and distinct project directories. Exclude custom probing paths,
+   adapters, settings files, loader overrides and startup hooks.
+2. Use a private ephemeral worker with a non-root controller, local Docker daemon, GNU find, Git and
+   an installed, trusted [AppSurface CLI](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-evidence).
+   Pre-pull a reviewed ARM64 .NET SDK image by SHA-256. Provide a sealed local feed of reviewed packages.
+   Keep the real `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` from the protected job.
+   Obtain the protected revision from your trusted checkout step. It can differ from the triggering SHA.
+3. Start from a clean protected Git checkout with no ignored files, links, pre-existing build directories or
+   candidate files. Run the commands below at its root. Set `PROOF_ROOT` to an existing private
+   directory. Use absolute, link-free paths for `PROOF_ROOT`, the feed and the checkout. All three
+   directories must be distinct, and none may contain another. Each child of `PROOF_ROOT` in the
+   example must be fresh. Keep every step on this worker in this attempt.
+
+```bash
+set -euo pipefail
+umask 077
+export APPSURFACE_TEST_REVISION="${PROTECTED_COMMIT:?}"
+export APPSURFACE_TEST_IMAGE="${PINNED_SDK_IMAGE:?}"
+export APPSURFACE_TEST_FEED="${PROTECTED_NUGET_FEED:?}"
+export APPSURFACE_TEST_STATE="${PROOF_ROOT:?}/controller"
+selection=(--policy evidence.policy.json --profile pilot)
+time appsurface evidence prepare-tests "${selection[@]}" --locked-mode --output "$PROOF_ROOT/build"
+record="$PROOF_ROOT/build/test-build.json"
+# Capture immediately in the protected build step, before any test invocation.
+pin=$(sha256sum "$record" | cut -d' ' -f1)
+binding=(--test-build "$record" --expected-test-build-sha256 "$pin")
+time appsurface evidence explain "${selection[@]}" "${binding[@]}" --output "$PROOF_ROOT/expected"
+time appsurface evidence run "${selection[@]}" "${binding[@]}" --output "$PROOF_ROOT/run"
+time appsurface evidence verify "$PROOF_ROOT/run/evidence-manifest.json" \
+  --plan "$PROOF_ROOT/expected/evidence-plan.json" "${binding[@]}" --for-gate
+```
+
+Use `--locked-mode` only at preparation with committed lockfiles. For changed paths, substitute the
+same `--path` arguments or exact external `--diff-file` in all three selection steps.
+Pass the pin independently to later steps. Never take it from the test receipt or recalculate it after
+handoff. Keep state, feed, build record, expected plan and original result directory under exclusive
+controller ownership. A new `evidence run` revokes the prior result as soon as it acquires the
+controller lock, before selection and reuse checks, even if the build options are missing.
+A competing invocation that cannot acquire the lock fails without changing the owner's publication.
+Stop the job on that error. Only verify the original output of the successful owning invocation.
+Publication follows console and GitHub summary output, so failure to write the summary leaves
+no result pin. Unset `APPSURFACE_TEST_STATE` when leaving this job for an unrelated ordinary run.
+
+If `active-container` remains in the controller directory after an interruption, treat the worker as lost.
+This private file holds the generated Docker container name. Isolate the worker and confirm the container
+and its descendants are gone before removing any mounted files. Never clear the marker to retry.
+Dispose of the ephemeral workspace after verification or recovery, including on cancellation.
+
+The worker checks read-only mounts, phase-specific write access and fresh scratch. It binds the source,
+packages, intermediates, graph and output inventory, including managed and transitive native dependencies.
+Both test phases must use the measured assembly and filter, with no later restore or build. The controller
+pins the completed result separately. A changed dependency, lost state, failed isolation check or missing
+observation blocks admission. Recover with a new preparation. A failed run may still have an intact receipt.
+
+### Check the worker before rollout
+
+Run the [six-case fixture](https://github.com/forge-trust/AppSurface/blob/main/scripts/ci/prebuilt-tests/run.sh) using the installed candidate tool and
+the previous package in a disposable rehearsal. Require four distinct execution markers, no excluded marker,
+a passing gate and rejection after replacing one dependency with the original pins intact. The
+[PR smoke workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/prebuilt-test-pilot.yml) runs candidate code. Repeat this exercise
+under protected control before trusting the worker.
+
+Keep the current gate until the protected proof succeeds and the same 64-case selection shows parity
+and a net saving on matched ARM64 workers. Compare today's Release producer plus the existing protected
+build with preparation plus explain, fresh run and verification. Hold the candidate build, revision, feed,
+SDK, selection and cache conditions constant. Record wall time from setup through teardown alongside restore,
+build, inventory, discovery, execution, reconciliation and verification. Some checks run within these
+intervals. Avoid double counting them. Execution alone cannot establish a saving. Coordinated package
+publication may precede this comparison after compatibility and worker checks pass. Roll back the policy
+to the string path and restore the ordinary build and [run options](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#build-configuration-and-locked-restore)
+together.
 
 ## Resource-backed browser E2E
 
