@@ -5,7 +5,15 @@ import json
 import re
 
 
-SELECTORS = ("None", "N05", "N06")
+# Only these compile-selected cases can substitute values into the private result writer.
+ALLOCATION_CASES = {
+    "N05": ("collision", "quarantined"),
+    "N06": ("collision", "quarantined"),
+    "N07": ("lifecycle", "quarantined"),
+    "N08": ("lifecycle", "removed"),
+    "N09": ("lifecycle", "removed"),
+}
+SELECTORS = ("None", *ALLOCATION_CASES)
 TEMPLATE = "procedures/slot/checkpoint-none.sh.in"
 MANIFEST = "procedures/checkpoint-fixtures.json"
 N03_RUN_BODY = "procedures/fragments/n03-run-body.sh.in"
@@ -80,6 +88,29 @@ def _expand_fragments(template, fragments, read_pinned_source):
     return template
 
 
+def _slot_fragments(case, read_pinned_source):
+    if case == "None":
+        return (read_pinned_source("procedures/slot/result-none.sh"),
+                read_pinned_source("procedures/slot/verify-none.sh"),
+                "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES")
+
+    family, disposition = ALLOCATION_CASES[case]
+    result = read_pinned_source("procedures/slot/result-allocation.sh")
+    result = _replace(result, b"@SLOT_CASE@", case.encode("ascii"))
+    result = _replace(result, b"@SLOT_FAMILY@", family.encode("ascii"))
+    result = _replace(result, b"@SLOT_ACCOUNT_DISPOSITION@", disposition.encode("ascii"))
+
+    verify = read_pinned_source("procedures/slot/verify-outcome.sh")
+    if disposition == "quarantined":
+        quarantine = read_pinned_source("procedures/slot/verify-collision.sh")
+        verify = _replace(quarantine, b"@SLOT_OUTCOME@\n", verify)
+    if family == "lifecycle":
+        lifecycle = read_pinned_source("procedures/slot/verify-lifecycle.sh")
+        lifecycle = _replace(lifecycle, b"@LIFECYCLE_CASE@", case.encode("ascii"))
+        verify = _replace(lifecycle, b"@SLOT_PRECHECKS@\n", verify)
+    return result, verify, f"{case}_SLOT_{family.upper()}_TERMINAL"
+
+
 def materialize(case, read_pinned_source):
     """Return the original installed bytes using only the fixed selector's captured inputs.
 
@@ -91,14 +122,11 @@ def materialize(case, read_pinned_source):
     # The shared launcher never receives a case argument. Pin the case and expected
     # exit in its rendered bytes and use the corresponding compile-selected image.
     template = read_pinned_source(TEMPLATE)
-    family = "none" if case == "None" else "collision"
-    for marker, name in ((b"@SLOT_RESULT@\n", "result"), (b"@SLOT_VERIFY@\n", "verify")):
-        template = _replace(template, marker, read_pinned_source(f"procedures/slot/{name}-{family}.sh"))
-    terminal = "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES" if case == "None" else case + "_SLOT_COLLISION_TERMINAL"
+    result, verify, terminal = _slot_fragments(case, read_pinned_source)
+    template = _replace(template, b"@SLOT_RESULT@\n", result)
+    template = _replace(template, b"@SLOT_VERIFY@\n", verify)
     template = _replace(template, b"@SLOT_TERMINAL@", terminal.encode("ascii"))
     template = _replace(template, b"@SLOT_SELECTOR@", case.encode("ascii"))
-    if case != "None":
-        template = _replace(template, b"@SLOT_CASE@", case.encode("ascii"))
     template = _expand_fragments(template, FRAGMENTS_BEFORE_MANIFEST, read_pinned_source)
     template = _replace(template, b"@SLOT_EXIT@", b"0" if case == "None" else b"1")
     cases = json.loads(read_pinned_source(MANIFEST).decode("utf-8"), object_pairs_hook=_unique)

@@ -1,8 +1,6 @@
 # A collision never earns a normal supervisor receipt. The retained packet reader
 # checks the exact allocation failure and joined worker streams before credit.
-[[ $n01 == 1 && -z $launch_pid && $observed == 0 && -s $private/worker-live.json ]] || fail slot-worker-outcome
-[[ ! -s $log/n01.stdout && -s $log/n01.stderr && $(bounded stat -c %s "$log/n01.stderr") -le 14336 ]] || fail slot-streams
-workspace=/run/appsurface-evidence-$G
+@SLOT_OUTCOME@
 descriptor=$workspace/worker/worker-control.json
 absolute "$descriptor"
 [[ -f $descriptor && $(bounded stat -c '%u:%a:%h' "$descriptor") == 0:440:1 ]] || fail slot-descriptor

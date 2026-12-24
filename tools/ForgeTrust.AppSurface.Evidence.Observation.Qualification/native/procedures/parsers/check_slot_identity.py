@@ -1,4 +1,4 @@
-"""Check detached N05/N06 descriptor, worker and kernel data; never confer authority."""
+"""Check detached protected allocation descriptor, worker and kernel data; never confer authority."""
 
 from datetime import datetime
 import hashlib
@@ -269,7 +269,7 @@ def _kernel(raw, *, generation, descriptor, descriptor_raw, stdout, stderr, live
 
 def require_slot_identity(*, descriptor_raw, kernel_raw, generation, policy_sha256, account_ids,
                           parent, stdout, stderr, live):
-    """Return the strictly decoded descriptor after checking N05/N06 identity and settlement.
+    """Return the strictly decoded descriptor after checking protected allocation identity and settlement.
 
     This validates exact data copied from the worker descriptor, kernel observation, joined
     stdout/stderr, setup parent inspection and live process sample. It starts no process or

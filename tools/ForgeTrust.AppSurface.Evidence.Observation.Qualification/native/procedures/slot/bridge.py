@@ -19,7 +19,14 @@ import types
 HERE = Path(__file__).resolve().parent
 C1 = HERE.parents[1]
 CASES = ("N01", "N02", "N03")
-CASE_SETS = {"None": CASES, "N05": ("N05",), "N06": ("N06",)}
+CASE_SETS = {
+    "None": CASES,
+    "N05": ("N05",),
+    "N06": ("N06",),
+    "N07": ("N07",),
+    "N08": ("N08",),
+    "N09": ("N09",),
+}
 QUALIFICATION_ENTRY = "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"
 N03_RESULT_PARSER = C1 / "procedures/parsers/check_n03_result.py"
 RETAINED_ARCHIVE_PARSER = C1 / "procedures/parsers/inspect_retained_archive.py"

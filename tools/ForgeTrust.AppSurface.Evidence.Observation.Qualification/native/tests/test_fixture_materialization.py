@@ -114,6 +114,19 @@ class BaselineMaterializationTests(CapturedProcedures):
         self.assertEqual(binding.CASE_SETS, slot.CASE_SETS)
         self.assertEqual(("N01", "N02", "N03"), binding.CASE_SETS["None"])
 
+    def test_private_program_lengths_and_digests_match_the_inventory(self):
+        inventory = json.loads((ROOT / "procedures/inventory.json").read_bytes())
+        for case in binding.SELECTORS:
+            if case == "None":
+                continue  # The historical baseline row retains its original input length.
+            with self.subTest(case=case):
+                script = slot.checkpoint_source(case, REPOSITORY, self.capture, deadline=time.monotonic() + 10)
+                name = f"procedures/slot/checkpoint-{case.lower()}.sh"
+                row, = (item for item in inventory["files"] if item.get("materialized_path") == name)
+                self.assertEqual(len(script), row["bytes"])
+                self.assertEqual(hashlib.sha256(script).hexdigest(), row["materialized_sha256"])
+                self.assertEqual(row["materialized_sha256"], row["sha256"])
+
     def test_layout_failure_rolls_back_only_our_empty_directories(self):
         body = (ROOT / "procedures/fragments/fixture-workspace-layout.sh").read_text()
         body = body[body.index("log=$private/logs"):]

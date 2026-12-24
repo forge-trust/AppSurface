@@ -18,11 +18,11 @@ internal sealed partial class LinuxRunWorkspace
     private const string SlotSentinelName = "allocation-sentinel";
 #if EVIDENCE_PRIVATE_N06
     /// <summary>Identifies the symlink collision compiled into this private supervisor.</summary>
-    internal const string SlotCollisionCase = "N06";
+    internal const string SlotCase = "N06";
     private const string SlotSymlinkTarget = "../raw-results";
 #else
     /// <summary>Identifies the occupied directory compiled into this private supervisor.</summary>
-    internal const string SlotCollisionCase = "N05";
+    internal const string SlotCase = "N05";
 #endif
     private static ReadOnlySpan<byte> SlotSentinelBytes => "issue779-owned-slot-sentinel\n"u8;
     private SlotNegativeFixture? _slotNegativeFixture;
@@ -199,7 +199,7 @@ internal sealed partial class LinuxRunWorkspace
         RequireSameNamed(parent.Handle, LinuxWorkspaceLayout.ArtifactSlot, fixture.OccupiedMetadata);
 #endif
         Check(token, purpose);
-        return LinuxSlotNegativeObservation.EncodeInspection(SlotCollisionCase, phase, parentMetadata,
+        return LinuxSlotNegativeObservation.EncodeInspection(SlotCase, phase, parentMetadata,
             occupiedMetadata, fixture.SentinelMetadata,
             Convert.ToHexStringLower(SHA256.HashData(SlotSentinelBytes)), target);
     }
@@ -234,13 +234,6 @@ internal sealed partial class LinuxRunWorkspace
         LinuxWorkspaceLayout.RequireDirectory(current, policy);
         current.RequireSameObject(node.Metadata, LinuxWorkspaceLayout.Invalid, ancestor: true);
         RequireSameNamed(node.Parent.Handle, node.Name, node.Metadata);
-    }
-
-    private static IReadOnlyList<string> ReadSlotNames(SafeFileHandle directory)
-    {
-        using var inventory = OpenAt2(Fd(directory), ".", DirectoryFlags, 0, 0);
-        return LinuxDirectoryData.ReadNames(new byte[4096], 1,
-            buffer => ReadDirectory(inventory, buffer), LinuxWorkspaceLayout.Invalid);
     }
 
     private sealed class SlotNegativeFixture(SafeFileHandle occupied, SafeFileHandle sentinel, DirectoryNode? target,

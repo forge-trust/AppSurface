@@ -5,7 +5,8 @@ EvidenceHost. It owns Linux process supervision, authenticated worker control, a
 It is not a separately supported or packable API and it does not load Coverage or Aspire.
 
 The Linux workflow runs the empty Observation worker for N01–N03 and checks occupied and symlinked
-artifact slots in N05 and N06. Only the empty Observation plan is allowed. A successful worker run is informational. The [worker acceptance matrix](#worker-acceptance-matrix)
+artifact slots in N05 and N06. Separate private jobs exercise parent substitution in N07 and cancellation
+before allocation or activation in N08 and N09. Only the empty Observation plan is allowed. A successful worker run is informational. The [worker acceptance matrix](#worker-acceptance-matrix)
 maps N01–N16 to the current regressions and outstanding checks. Consult the in-tree
 [native procedure reference](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) and
 [qualification executable guide](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/README.md)
@@ -156,9 +157,10 @@ its causal ordering are documented with the [qualification workflow](https://git
 ## Build and portable checks
 
 The library and qualifier import [ObservationQualification.props](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/ObservationQualification.props).
-The default `EvidencePrivateQualification=None` builds the N01–N03 workload. The two private builds,
-`N05` and `N06`, each compile a single [slot fixture](LinuxRunWorkspace.SlotNegative.cs) into the supervisor.
-The worker always runs the usual [allocator](Worker/EvidenceLinuxArtifactRoot.cs). A request cannot select a fixture.
+The default `EvidencePrivateQualification=None` builds the N01–N03 workload. Private builds `N05` and `N06` each compile the
+[slot collision fixture](LinuxRunWorkspace.SlotNegative.cs). Private builds `N07` through `N09` compile the
+[allocation checkpoint fixture](LinuxRunWorkspace.AllocationCheckpoint.cs).
+Workers that reach allocation use the usual [allocator](Worker/EvidenceLinuxArtifactRoot.cs). A request cannot select a fixture.
 Only the ordinary build supplies coverage replays when Build selects solution coverage. Neither project is packable.
 
 Portable Supervision tests exercise data parsing, exact receipt shapes, planner checks, lifecycle ordering and
@@ -169,9 +171,9 @@ checkpoint acceptance.
 
 Use this matrix to identify the regression to run and the protected evidence to
 inspect for the empty Observation worker in [#779](https://github.com/forge-trust/AppSurface/issues/779).
-The [Linux qualification job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/observation-worker.yml)
-runs **N01–N03, N05 and N06** in three independent jobs. For a particular revision, check the [source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
-from that run. **N04 and N07–N16 still require protected Linux qualification.**
+The [Linux qualification workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/observation-worker.yml)
+runs **N01–N03 and N05–N09** in six independent jobs. For a particular revision, check the [source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
+from that run. N07–N09 have compile-fixed private cases and dedicated jobs. Verify source-bound retained records for the exact revision before claiming a protected result. **N04 and N10–N16 remain outstanding.**
 
 ### What the worker can claim
 
@@ -208,6 +210,19 @@ job passes only when it verifies that rejection and finds no published claim.
 | N05 · Occupied slot | [Reject an existing directory](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | Allocation fails without adopting the occupied slot or modifying its contents. |
 | N06 · Symlink at the slot | [Preserve the link and target](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The worker rejects the collision without following the link or writing through it. |
 
+### Protected allocation lifecycle checks
+
+The private N07–N09 jobs retain the original source, admission, process join and
+root custody gates. They publish no claim. N07 quarantines its accounts after
+parent substitution. N08 and N09 verify root custody and account deletion after
+the original caller cancellation has joined.
+
+| Case | Regression to run | What to check in the protected run |
+| --- | --- | --- |
+| N07 · Parent substitution | [Replace the selected parent](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | After sealing the descriptor, the root exchanges the output parent before the authenticated READY response reaches the worker. The worker fails `CheckParentIdentity` with an I/O error. Both retained empty parent identities are checked at exchange and after join. The accounts remain quarantined. |
+| N08 · Cancellation before allocation | [Cancel before the allocator runs](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | After READY commits, the supervisor waits for the exact pre-allocation phase in the original worker stderr, retains the empty output parent, and sends SIGINT to the worker through an identity-checked pidfd so its original cancellation handler runs. The original callback stops, and the same empty parent is verified after join and root custody. |
+| N09 · Cancellation before activation | [Cancel after allocation](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | After READY commits, the supervisor waits for the exact pre-activation phase in the original worker stderr, retains the empty slot, and sends SIGINT to the worker through an identity-checked pidfd so its original cancellation handler runs. The original callback stops, the retained slot handle is disposed, and the same empty slot is verified after join, root custody and account deletion. |
+
 ### Protected cases still outstanding
 
 Each regression below exercises part of the required behavior. Some use copied
@@ -218,9 +233,6 @@ supervisor observed on a particular run.
 | Case | Regression to run | What the protected procedure still needs to show |
 | --- | --- | --- |
 | N04 · Broker replacement | [Recheck buffered frames and each control write](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerHandshakeFramingTests.cs) | After READY, a different live broker receives no request bytes. The worker rejects it with `ASEVD402`. |
-| N07 · Parent substitution | [Replace the selected parent](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | A different directory at the same name cannot receive an allocation. Recheck both parent identities and contents after shutdown. |
-| N08 · Cancellation before allocation | [Cancel before the allocator runs](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The original cancellation stops work before slot creation. Verify the empty parent and account cleanup. |
-| N09 · Cancellation before activation | [Cancel after allocation](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The worker joins the callback and closes the original handles. Verify the same empty slot before and after the join, with no published result. |
 | N10 · Pending start | [Join a late reply](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/SupervisionPendingStartTests.cs) and [check recovery](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitRecoveryTests.cs) | A delayed systemd reply cannot publish a running worker after cancellation. Both stop attempts must join on the selected unit. |
 | N11 · Stalled callback | [Block before or after the first await](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerExecutionPortableTests.cs) | The original grace expires, the stalled process terminates and the supervisor accounts for output and cleanup. |
 | N12 · Surviving descendant | [Check the process group](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitTests.cs) and [join output](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerResourceCloseTests.cs) | Leader exit alone cannot settle the run. The original pipes close and a fresh sample confirms the stopped unit and empty group. |
