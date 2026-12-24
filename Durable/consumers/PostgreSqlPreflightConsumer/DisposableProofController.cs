@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using DotNet.Testcontainers.Builders;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
 using Npgsql;
 using Testcontainers.PostgreSql;
@@ -46,8 +47,10 @@ internal static class DisposableProofController
             await File.WriteAllBytesAsync(onePairFile, oneBytes);
             var onePairHash = Convert.ToHexStringLower(SHA256.HashData(oneBytes));
             var pg = new PostgreSqlBuilder(Image).WithDatabase("postgres").WithUsername("postgres")
-                .WithPassword(AdminPassword).WithResourceMapping(options.RecipePath, "/tmp")
-                .WithResourceMapping(options.Schema10FixturePath, "/tmp").Build();
+                .WithPassword(AdminPassword)
+                .WithResourceMapping(FilePath.Of(options.RecipePath), DirectoryPath.Of("/tmp"))
+                .WithResourceMapping(FilePath.Of(options.Schema10FixturePath), DirectoryPath.Of("/tmp"))
+                .Build();
             fixtureHost = pg;
             using var startDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
             await pg.StartAsync(startDeadline.Token).WaitAsync(startDeadline.Token);

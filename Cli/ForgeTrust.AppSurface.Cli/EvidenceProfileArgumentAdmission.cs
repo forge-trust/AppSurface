@@ -78,7 +78,8 @@ internal static class EvidenceProfileArgumentAdmission
 
     private static bool IsNamedPlanningCommand(string name) =>
         string.Equals(name, EvidenceExplainCommand.CommandName, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(name, EvidenceRunCommand.CommandName, StringComparison.OrdinalIgnoreCase);
+        || string.Equals(name, EvidenceRunCommand.CommandName, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, EvidencePrepareTestsCommand.CommandName, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsOption(string argument, string option) =>
         string.Equals(argument, option, StringComparison.OrdinalIgnoreCase)

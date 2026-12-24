@@ -1,5 +1,9 @@
 # EvidenceHost: risk-mediated CI without coverage theater
 
+Already building a test project in a protected job? The [Release test pilot](../guides/evidencehost-cookbook.md#protected-release-test-pilot)
+can use those binaries when AppSurface controls that build. Each run discovers and executes tests again.
+Keep your ordinary test gate until you have verified the worker and measured the full cost.
+
 For local producer reuse, complete public API reference, prepared-host recipe, recovery decisions, and pitfalls, continue to the [Evidence producer reuse guide](../guides/evidence-reuse.md). Reuse is opt-in and never upgrades local restored results into gate-eligible claims.
 
 EvidenceHost is AppSurface's contract-first approach to CI evidence. Its purpose is simple: make a meaningful change visibly prove the risk it introduces, while allowing an explicitly low-risk change to pass without someone inventing tests for incidental lines.
@@ -76,7 +80,7 @@ A filtered suite can close two kinds of assertion. The first is the [scoped patc
 | A changed path has no production code to cover: a workflow, a script, release tooling. | Preview [`test` producer](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview) | Runs the test projects the policy declares and closes one assertion only when every selected test ran and passed. It makes no coverage claim, and its filter is declared in the policy and bound into the plan. |
 | You only need numeric Cobertura thresholds. | [`appsurface coverage gate`](../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-gate) | Keep the current private, local coverage gate; EvidenceHost does not hide its configured threshold. |
 
-Use `--profile <id>` when the trusted workflow already chooses a declared profile and no changed-path routing is intended. The workflow must supply its policy and exact case-sensitive profile ID from the protected checkout. Choose overall-only coverage for named runs. For [patch coverage](../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection), use changed-path selection with a captured patch. Upgrade the CLI, contracts, planner, prepared host and verifier together. Named plans use contract 1.2 unless any profile declares [scoped project isolation](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects), which requires 1.3.
+Use `--profile <id>` when the trusted workflow already chooses a declared profile and no changed-path routing is intended. The workflow must supply its policy and exact case-sensitive profile ID from the protected checkout. Choose overall-only coverage for named runs. For [patch coverage](../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md#named-profile-selection), use changed-path selection with a captured patch. Upgrade the CLI, contracts, planner, prepared host and verifier together. Named plans use contract 1.2 by default. [Scoped project isolation](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects) requires 1.3. Any [prebuilt test declaration](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract) raises the contract to 1.4, even in an unselected profile.
 
 ## Aspire HTTP readiness
 

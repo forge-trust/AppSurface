@@ -270,7 +270,7 @@ internal sealed class PackageIndexGenerator
 
         var manifest = await _manifestLoader.LoadAsync(request.ManifestPath, cancellationToken);
         var candidateProjects = _scanner.DiscoverProjects(request.RepositoryRoot);
-        var metadata = await LoadMetadataAsync(request.RepositoryRoot, candidateProjects, cancellationToken);
+        var metadata = await _metadataProvider.LoadMetadataAsync(request.RepositoryRoot, candidateProjects, cancellationToken);
         var entries = ResolveEntries(request.RepositoryRoot, manifest, candidateProjects, metadata);
         ValidateStaticDocumentationTargets(request.RepositoryRoot);
         return entries;
@@ -375,21 +375,6 @@ internal sealed class PackageIndexGenerator
 
         throw new PackageIndexException(
             $"Web package quickstart must define fragment target '{WebPackageQuickstartPath}#{WebPackageQuickstartFragment}'. Add a heading or explicit anchor that resolves to '#{WebPackageQuickstartFragment}'.");
-    }
-
-    private async Task<IReadOnlyDictionary<string, PackageProjectMetadata>> LoadMetadataAsync(
-        string repositoryRoot,
-        IReadOnlyList<string> candidateProjects,
-        CancellationToken cancellationToken)
-    {
-        var metadataByPath = new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase);
-        foreach (var projectPath in candidateProjects)
-        {
-            var metadata = await _metadataProvider.GetMetadataAsync(repositoryRoot, projectPath, cancellationToken);
-            metadataByPath.Add(projectPath, metadata);
-        }
-
-        return metadataByPath;
     }
 
     internal static IReadOnlyList<ResolvedPackageEntry> ResolveEntries(
@@ -2336,6 +2321,29 @@ internal sealed class PackageIndexException : Exception
 internal interface IProjectMetadataProvider
 {
     /// <summary>
+    /// Evaluates every discovered candidate, including excluded projects. Providers may share SDK startup within
+    /// this call. The default invokes the single-project evaluator in discovery order.
+    /// </summary>
+    /// <param name="repositoryRoot">Absolute working directory for SDK selection.</param>
+    /// <param name="candidateProjects">Unique repository-relative paths in discovery order.</param>
+    /// <param name="cancellationToken">Cancels outstanding evaluations.</param>
+    /// <returns>Case-insensitive metadata lookup for the complete discovery set.</returns>
+    async Task<IReadOnlyDictionary<string, PackageProjectMetadata>> LoadMetadataAsync(
+        string repositoryRoot,
+        IReadOnlyList<string> candidateProjects,
+        CancellationToken cancellationToken)
+    {
+        var metadataByPath = new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase);
+        foreach (var projectPath in candidateProjects)
+        {
+            var metadata = await GetMetadataAsync(repositoryRoot, projectPath, cancellationToken);
+            metadataByPath.Add(projectPath, metadata);
+        }
+
+        return metadataByPath;
+    }
+
+    /// <summary>
     /// Evaluates one project file and returns the package metadata used by the chooser.
     /// </summary>
     /// <param name="repositoryRoot">Absolute repository root used as the evaluation working directory.</param>
@@ -2517,7 +2525,7 @@ internal sealed class PackageProjectScanner
 /// repository root. Timeouts and malformed output are surfaced as <see cref="PackageIndexException"/> so CLI
 /// callers can fail fast in CI.
 /// </remarks>
-internal sealed class DotNetProjectMetadataProvider : IProjectMetadataProvider
+internal sealed partial class DotNetProjectMetadataProvider : IProjectMetadataProvider
 {
     internal const string TargetFrameworksPropertyName = "TargetFrameworks";
     internal const int DefaultProcessTimeoutMilliseconds = 120_000;
@@ -2553,7 +2561,7 @@ internal sealed class DotNetProjectMetadataProvider : IProjectMetadataProvider
                 [
                     "msbuild",
                     projectPath,
-                    "-getProperty:PackageId,TargetFramework,TargetFrameworks,IsPackable,PackAsTool,PackageType,OutputType",
+                    "-getProperty:" + PropertyNames,
                     "-getItem:ProjectReference"
                 ],
                 repositoryRoot,
@@ -2588,7 +2596,20 @@ internal sealed class DotNetProjectMetadataProvider : IProjectMetadataProvider
         try
         {
             using var document = JsonDocument.Parse(standardOutput);
-            var properties = GetRequiredObjectProperty(document.RootElement, "Properties");
+            return ReadMetadata(projectPath, document.RootElement);
+        }
+        catch (JsonException ex)
+        {
+            throw MalformedMetadata(projectPath, ex);
+        }
+    }
+
+    /// <summary>Reads a direct MSBuild result or one batch row while the caller owns its JSON document.</summary>
+    private static PackageProjectMetadata ReadMetadata(string projectPath, JsonElement row)
+    {
+        try
+        {
+            var properties = GetRequiredObjectProperty(row, "Properties");
 
             var packageId = GetRequiredStringProperty(properties, "PackageId");
             var targetFramework = GetRequiredStringProperty(properties, "TargetFramework");
@@ -2601,7 +2622,7 @@ internal sealed class DotNetProjectMetadataProvider : IProjectMetadataProvider
                 ? packageTypeElement.GetString() ?? string.Empty
                 : string.Empty;
             var outputType = GetRequiredStringProperty(properties, "OutputType");
-            var projectReferences = ReadProjectReferences(document.RootElement);
+            var projectReferences = ReadProjectReferences(row);
 
             var resolvedTargetFramework = !string.IsNullOrWhiteSpace(targetFramework)
                 ? targetFramework
@@ -2622,12 +2643,14 @@ internal sealed class DotNetProjectMetadataProvider : IProjectMetadataProvider
                 projectReferences,
                 packageType);
         }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException)
         {
-            throw new PackageIndexException(
-                $"dotnet msbuild returned malformed JSON for '{projectPath}': {ex.Message}");
+            throw MalformedMetadata(projectPath, ex);
         }
     }
+
+    private static PackageIndexException MalformedMetadata(string projectPath, Exception error) =>
+        new($"dotnet msbuild returned malformed JSON for '{projectPath}': {error.Message}");
 
     private static IReadOnlyList<string> ReadProjectReferences(JsonElement root)
     {

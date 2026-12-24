@@ -1,4 +1,4 @@
-"""Run the fixed baseline or a private slot collision under the same C# owner."""
+"""Run the fixed baseline or a private allocation case under the same C# owner."""
 
 from pathlib import Path
 import hashlib

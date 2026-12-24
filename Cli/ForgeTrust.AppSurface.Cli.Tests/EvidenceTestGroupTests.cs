@@ -118,7 +118,7 @@ public sealed class EvidenceTestGroupTests
         // EvidenceTestProjectJsonConverter writes the entry by hand, so a property it does not know is dropped from
         // policies, plans and their digests without an error. Extend the converter before updating this list.
         Assert.Equal(
-            ["Filter", "Group", "MinimumTests", "Path"],
+            ["Filter", "Group", "MinimumTests", "Path", "Prebuilt"],
             typeof(EvidenceTestProject).GetProperties().Select(property => property.Name).Order(StringComparer.Ordinal));
     }
 
@@ -256,6 +256,7 @@ public sealed class EvidenceTestGroupTests
     [InlineData("1.0")]
     [InlineData("1.1")]
     [InlineData("1.3")]
+    [InlineData("1.4")]
     public void GroupPlanRelabelledAsAnotherContract_ShouldBeRejected(string version)
     {
         var relabelled = Resolve(CreateProducer(new EvidenceTestProject(ProjectPath) { Group = Group })) with { ContractVersion = version };
@@ -267,6 +268,7 @@ public sealed class EvidenceTestGroupTests
     [Theory]
     [InlineData("1.2")]
     [InlineData("1.3")]
+    [InlineData("1.4")]
     public void ChangedPathPlanWithoutAGroupOrSchedule_ShouldRejectAnUnwarrantedVersion(string version)
     {
         var relabelled = Resolve(CreateProducer()) with { ContractVersion = version };

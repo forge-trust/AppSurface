@@ -18,7 +18,7 @@ public sealed partial class EvidenceHostBootstrap
     /// <returns>An owned single-use prepared run exposing the exact fresh resource closure.</returns>
     /// <exception cref="EvidenceHostException">
     /// The plan combines a contract version that does not support named selection with a named selector
-    /// (<c>reuse.plan_invalid</c>), or a named plan using contract 1.2 or 1.3 is supplied with captured patch bytes
+    /// (<c>reuse.plan_invalid</c>), or a named plan using contract 1.2 through 1.4 is supplied with captured patch bytes
     /// (<c>reuse.patch_named_profile</c>).
     /// </exception>
     /// <remarks>
@@ -75,7 +75,7 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
     /// <summary>Gets the immutable sorted resource IDs that this prepared run must start.</summary>
     /// <remarks>
     /// Contract 1.0 includes every declared profile resource, including unused resources, to preserve legacy resource
-    /// reporting. Contracts 1.1 through 1.3 include the transitive closure required by fresh producers; verified
+    /// reporting. Contracts 1.1 through 1.4 include the transitive closure required by fresh producers; verified
     /// restored producers contribute no startup requirement. The factory is not invoked when the resulting list is empty.
     /// </remarks>
     public IReadOnlyList<string> RequiredResourceIds { get; }

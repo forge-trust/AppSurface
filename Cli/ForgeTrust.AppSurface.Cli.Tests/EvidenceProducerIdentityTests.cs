@@ -36,6 +36,20 @@ public sealed class EvidenceProducerIdentityTests
     }
 
     [CoverageUnixFact]
+    public async Task BuildAsync_IgnoresUnselectedNativeNamesThatLookRootedOnWindows()
+    {
+        await using var repo = await TestRepository.CreateAsync();
+        await repo.WriteAsync("src/file", "data");
+        await repo.WriteAsync("./C:notes", "untracked");
+        await repo.WriteAsync(@"./\notes", "also untracked");
+
+        var result = await BuildAsync(repo);
+
+        Assert.True(result.IsEligible, result.Diagnostic);
+        Assert.Equal("src/file", Assert.Single(result.Identity!.Files).RelativePath);
+    }
+
+    [CoverageUnixFact]
     public async Task BuildAsync_ShouldReadRepositoryPathsContainingEmbeddedNewlines()
     {
         await using var repo = await TestRepository.CreateAsync("first\nsecond");
@@ -293,6 +307,28 @@ public sealed class EvidenceProducerIdentityTests
 
         var unrelated = await BuildAsync(repo, ["src/**"]);
         Assert.True(unrelated.IsEligible, unrelated.Diagnostic);
+    }
+
+    [Fact]
+    public async Task CombinedInventoryMatchesSeparateQueriesForMissingGitlinksAndStageLikeNames()
+    {
+        await using var repo = await TestRepository.CreateAsync();
+        await repo.WriteAsync("src/tracked.cs", "tracked");
+        await repo.WriteAsync(".gitignore", "ignored.txt");
+        await repo.CommitAsync("base");
+        var commit = await repo.GitOutputAsync("rev-parse", "HEAD");
+        await repo.GitAsync("update-index", "--add", "--cacheinfo", $"160000,{commit},missing");
+        var untracked = OperatingSystem.IsWindows() ? "160000 name" : $"160000 {commit} 0\tfake";
+        await repo.WriteAsync(untracked, "untracked");
+        await repo.WriteAsync("ignored.txt", "ignored");
+
+        var combined = await EvidenceProducerIdentityBuilder.ReadInitialInventoryAsync(repo.Root, CancellationToken.None);
+        var separate = await EvidenceProducerIdentityBuilder.ReadInitialInventoryAsync(repo.Root, CancellationToken.None, combinedLimit: 1);
+
+        Assert.Equal([".gitignore", untracked, "src/tracked.cs"], combined.Paths);
+        Assert.Equal("missing", Assert.Single(combined.Gitlinks));
+        Assert.Equal(combined.Paths, separate.Paths);
+        Assert.Equal("missing", Assert.Single(separate.Gitlinks));
     }
 
     [Fact]

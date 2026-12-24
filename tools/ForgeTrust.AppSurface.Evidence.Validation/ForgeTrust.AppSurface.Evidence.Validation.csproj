@@ -15,6 +15,7 @@
     <Compile Include="../ForgeTrust.AppSurface.Coverage.Dogfood/NativeCoverageTestInventory.cs" Link="Shared/NativeCoverageTestInventory.cs" />
     <EmbeddedResource Include="../../.github/workflows/native-coverage-test-projects.txt" LogicalName="ForgeTrust.AppSurface.Coverage.Dogfood.native-coverage-test-projects.txt" />
     <EmbeddedResource Include="../../.github/workflows/native-coverage-test-selectors.txt" LogicalName="ForgeTrust.AppSurface.Coverage.Dogfood.native-coverage-test-selectors.txt" />
+    <EmbeddedResource Include="../../scripts/coverage-priority-projects.txt" LogicalName="coverage-priority-projects.txt" />
     <PackageReference Include="CliFx" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
     <ProjectReference Include="../../Console/ForgeTrust.AppSurface.Console/ForgeTrust.AppSurface.Console.csproj" />

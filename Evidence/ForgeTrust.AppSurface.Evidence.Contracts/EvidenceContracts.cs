@@ -20,6 +20,9 @@ internal static class EvidenceContractVersions
     /// <summary>The contract that introduced structured parallelism for scoped coverage.</summary>
     internal const string V13 = "1.3";
 
+    /// <summary>The contract that introduced protected prebuilt test projects.</summary>
+    internal const string V14 = "1.4";
+
     /// <summary>Checks whether a wire version is recognized. Missing versions are unsupported.</summary>
     internal static bool IsSupported(string? version) => version == V10 || SupportsExtendedResults(version);
 
@@ -27,7 +30,7 @@ internal static class EvidenceContractVersions
     internal static bool SupportsExtendedResults(string? version) => version == V11 || SupportsNamedSelection(version);
 
     /// <summary>Checks whether the version supports selecting a policy profile by name.</summary>
-    internal static bool SupportsNamedSelection(string? version) => version is V12 or V13;
+    internal static bool SupportsNamedSelection(string? version) => version is V12 or V13 or V14;
 
     /// <summary>Checks the policy snapshot and resolved profile for declarations that require version 1.1.</summary>
     /// <param name="policy">The policy snapshot, including unselected profiles, when present.</param>
@@ -41,24 +44,26 @@ internal static class EvidenceContractVersions
     /// <param name="policy">The policy snapshot, including unselected profiles, when present.</param>
     /// <param name="resolvedProfile">The resolved profile, which can combine multiple policy profiles.</param>
     /// <param name="requestedProfileId">The exact named selection, or null for changed paths.</param>
-    /// <returns>1.3 for structured parallelism, 1.2 for names or groups, or null for the 1.0 and 1.1 selection rules.</returns>
+    /// <returns>1.4 for prebuilt tests, 1.3 for structured parallelism, 1.2 for names or groups, or null for the 1.0 and 1.1 selection rules.</returns>
     internal static string? RequiredSelectionVersion(EvidencePolicy? policy, EvidenceProfile resolvedProfile, string? requestedProfileId)
     {
         var namedOrGrouped = requestedProfileId is not null;
+        var structuredCoverage = false;
         foreach (var profile in (policy?.Profiles ?? []).Append(resolvedProfile))
         {
             foreach (var producer in profile.Producers)
             {
-                if (producer.CoverageExecution?.ExclusiveTestProjects is not null)
+                if (producer.DeclaresPrebuiltTests())
                 {
-                    return V13;
+                    return V14;
                 }
 
+                structuredCoverage |= producer.CoverageExecution?.ExclusiveTestProjects is not null;
                 namedOrGrouped |= producer.Test?.Projects?.Any(static project => project?.Group is not null) == true;
             }
         }
 
-        return namedOrGrouped ? V12 : null;
+        return structuredCoverage ? V13 : namedOrGrouped ? V12 : null;
     }
 }
 
@@ -360,6 +365,9 @@ public sealed record EvidenceProducerDeclaration(
         Inputs is not null || CoverageExecution is { CooperativeChildLifetime: true }
         || ArtifactSlots.Any(static slot => slot.MaximumFiles is not null);
 
+    /// <summary>Checks for any project whose Release build must be verified before running tests.</summary>
+    internal bool DeclaresPrebuiltTests() => Test?.Projects?.Any(static project => project?.Prebuilt == true) == true;
+
     /// <summary>Creates a read-only copy of this declaration's collections, including nested producer inputs.</summary>
     internal EvidenceProducerDeclaration SnapshotCollections() => this with
     {
@@ -423,6 +431,11 @@ public sealed record EvidenceTestDeclaration(IReadOnlyList<EvidenceTestProject> 
 /// report it as the declared selection. An entry without a group keeps its existing canonical bytes.
 /// </para>
 /// <para>
+/// Set <see cref="Prebuilt"/> to use a separately prepared Release build. The JSON <c>Path</c> then becomes
+/// an object containing <c>Project</c>, <c>Build</c> and <c>Configuration</c>. A policy with any prebuilt
+/// declaration requires contract 1.4, including when that declaration is unselected.
+/// </para>
+/// <para>
 /// <see cref="EvidenceTestProjectJsonConverter"/> owns the JSON shape and leaves out properties that are
 /// <see langword="null"/>. Property attributes have no effect on this type, so a new property must be read and
 /// written by the converter, or it is silently left out of policies, plans and their digests.
@@ -430,6 +443,7 @@ public sealed record EvidenceTestDeclaration(IReadOnlyList<EvidenceTestProject> 
 /// </remarks>
 /// <param name="Path">
 /// Repository-relative, forward-slash project file path ending in <c>.csproj</c>, <c>.fsproj</c>, or <c>.vbproj</c>.
+/// For prebuilt projects this is the <c>Project</c> member of the wire path object.
 /// </param>
 [JsonConverter(typeof(EvidenceTestProjectJsonConverter))]
 public sealed record EvidenceTestProject(string Path)
@@ -450,6 +464,14 @@ public sealed record EvidenceTestProject(string Path)
 
     /// <summary>Gets the optional minimum number of discovered tests; <see langword="null"/> means 1, the non-empty rule.</summary>
     public int? MinimumTests { get; init; }
+
+    /// <summary>Gets whether the project must run from a separately prepared Release build.</summary>
+    /// <remarks>
+    /// When true, the wire path is a strict object containing the project path, build <c>prebuilt</c> and
+    /// configuration <c>Release</c>. A selected prebuilt project requires a verified build binding before
+    /// the plan can be used. Ordinary projects retain their string path and build behavior.
+    /// </remarks>
+    public bool Prebuilt { get; init; }
 }
 
 /// <summary>
@@ -538,7 +560,8 @@ public static class EvidenceTestProducerContract
     /// <summary>
     /// Computes the smallest <c>maximumBytes</c> the receipt slot may declare for a set of projects:
     /// 4096 bytes, plus for each project 512 bytes and six bytes per character of its path, plus 256 bytes for
-    /// each project that selects a group, whose receipt entry also records the group ID and a selection digest.
+    /// each project that selects a group, whose receipt entry also records the group ID and a selection digest,
+    /// and 1024 bytes for each prebuilt project to accommodate build identities and phase timings.
     /// </summary>
     /// <remarks>
     /// Six bytes per character is the worst case of the receipt's JSON encoding, which writes a non-ASCII or
@@ -553,7 +576,8 @@ public static class EvidenceTestProducerContract
         long total = 4096;
         foreach (var project in projects)
         {
-            total += 512 + (6L * (project?.Path?.Length ?? 0)) + (project?.Group is null ? 0 : 256);
+            total += 512 + (6L * (project?.Path?.Length ?? 0)) + (project?.Group is null ? 0 : 256)
+                + (project?.Prebuilt == true ? 1024 : 0);
         }
 
         return total;
@@ -834,6 +858,17 @@ public sealed record EvidencePolicy(
     };
 }
 
+/// <summary>Identifies the protected build record and its output inventory for prebuilt test execution.</summary>
+/// <param name="RecordSha256">Lowercase SHA-256 of the canonical protected build record.</param>
+/// <param name="InventorySha256">Lowercase SHA-256 of the canonical build output inventory.</param>
+public sealed record EvidenceTestBuildBinding(string RecordSha256, string InventorySha256)
+{
+    /// <summary>Checks that both digests use the canonical lowercase SHA-256 representation.</summary>
+    internal bool IsValid() => IsSha256(RecordSha256) && IsSha256(InventorySha256);
+
+    private static bool IsSha256(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
+}
+
 /// <summary>
 /// Captures the immutable result of policy resolution before resource or producer execution.
 /// </summary>
@@ -886,10 +921,34 @@ public sealed record EvidencePlan(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? RequestedProfileId { get; init; }
 
+    /// <summary>Gets the independently verified build record and output inventory digests for selected prebuilt tests.</summary>
+    /// <remarks>
+    /// The planner first produces an unbound draft for preparation. A selected prebuilt plan cannot pass
+    /// integrity verification until the binding has been included in its canonical digest.
+    /// </remarks>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public EvidenceTestBuildBinding? TestBuild { get; init; }
+
+    /// <summary>Checks whether the resolved profile selects any prebuilt test projects.</summary>
+    internal bool SelectsPrebuiltTests() => Profile.Producers.Any(static producer => producer.DeclaresPrebuiltTests());
+
+    /// <summary>Checks that a selected prebuilt project has a canonical binding and other plans have none.</summary>
+    internal bool HasValidTestBuildBinding() => SelectsPrebuiltTests() ? TestBuild?.IsValid() == true : TestBuild is null;
+
     /// <summary>Checks version-specific selection metadata independently of binding and replay.</summary>
     internal bool HasSupportedSelection()
     {
         var required = EvidenceContractVersions.RequiredSelectionVersion(PolicySnapshot, Profile, RequestedProfileId);
+        if (required == EvidenceContractVersions.V14)
+        {
+            return ContractVersion == required && (RequestedProfileId is null ? ChangedPaths.Count != 0 : HasNamedSelection());
+        }
+
+        if (TestBuild is not null)
+        {
+            return false;
+        }
+
         return required is null
             ? ContractVersion is EvidenceContractVersions.V10 or EvidenceContractVersions.V11
             : ContractVersion == required && (RequestedProfileId is null || HasNamedSelection());
@@ -1866,6 +1925,7 @@ public static class EvidenceManifestBuilder
         var declarationsRequireV11 = EvidenceContractVersions.RequiresVersion11(plan.PolicySnapshot, plan.Profile);
         var supportsExtendedResults = EvidenceContractVersions.SupportsExtendedResults(plan.ContractVersion);
         var invalid = !plan.HasSupportedSelection()
+            || !plan.HasValidTestBuildBinding()
             || !Enum.IsDefined(plan.Profile.Scope)
             || !Enum.IsDefined(envelopeStatus)
             || duplicateDeclarations
@@ -1976,6 +2036,7 @@ public static class EvidenceManifestBuilder
         ArgumentNullException.ThrowIfNull(plan);
 
         if (!plan.HasSupportedSelection()
+            || !plan.HasValidTestBuildBinding()
             || plan.ContractVersion == EvidenceContractVersions.V10
                 && EvidenceContractVersions.RequiresVersion11(plan.PolicySnapshot, plan.Profile)
             || plan.PolicySnapshot is null
@@ -2036,8 +2097,21 @@ public static class EvidenceManifestBuilder
     /// <summary>Verifies integrity and confirms that a manifest is admissible as a downstream gate claim.</summary>
     /// <param name="plan">Plan expected by the gate.</param>
     /// <param name="manifest">Manifest to verify.</param>
-    /// <returns><see langword="true"/> only for a valid, gate-eligible non-reuse claim.</returns>
+    /// <returns><see langword="true"/> only for a valid, gate-eligible non-reuse claim without selected prebuilt tests.</returns>
+    /// <remarks>Prebuilt claims require independent verification of the protected build and result files by the CLI.</remarks>
     public static bool VerifyForGate(EvidencePlan plan, EvidenceManifest manifest)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(manifest);
+        return !plan.SelectsPrebuiltTests() && VerifyGateEligibility(plan, manifest);
+    }
+
+    /// <summary>Checks gate eligibility after the caller has independently verified the protected build and result files.</summary>
+    /// <param name="plan">The replayed plan expected by the gate.</param>
+    /// <param name="manifest">The manifest whose files and receipts the caller has verified.</param>
+    /// <returns>Whether integrity and all existing gate eligibility requirements hold.</returns>
+    /// <remarks>Only the file-aware verifier may use this entry point for prebuilt plans.</remarks>
+    internal static bool VerifyGateEligibility(EvidencePlan plan, EvidenceManifest manifest)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(manifest);

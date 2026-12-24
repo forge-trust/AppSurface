@@ -43,6 +43,12 @@ internal static class PackedCandidatePackages
         new(AspireId, "Evidence/ForgeTrust.AppSurface.Evidence.Aspire/ForgeTrust.AppSurface.Evidence.Aspire.csproj"),
     ];
 
+    /// <summary>Gets the bundled tool package identities attested even if optional archives are absent.</summary>
+    internal static IReadOnlyList<string> BundledToolPackageIds { get; } = Array.AsReadOnly(new[]
+    {
+        ToolId, EvidenceCliId, CoreId, ContractsId, PlannerId, SupportId, CoverageId
+    });
+
     /// <summary>Libraries packed for the neutral coverage consumer.</summary>
     internal static IReadOnlyList<Package> NeutralLibraries { get; } =
         Array.AsReadOnly(Libraries.Where(package => package.IsNeutralLibrary).ToArray());

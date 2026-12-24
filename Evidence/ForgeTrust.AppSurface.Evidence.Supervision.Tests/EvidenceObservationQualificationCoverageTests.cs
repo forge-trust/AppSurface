@@ -488,6 +488,74 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.Equal("Io", document.RootElement.GetProperty("errorClass").GetString());
     }
 
+    [Theory]
+    [InlineData("N08", "BeforeAllocation",
+        "{\"schema\":\"issue779-cancellation-phase-v1\",\"case\":\"N08\",\"phase\":\"BeforeAllocation\",\"native_authority\":false}\n")]
+    [InlineData("N09", "BeforeActivation",
+        "{\"schema\":\"issue779-cancellation-phase-v1\",\"case\":\"N09\",\"phase\":\"BeforeActivation\",\"native_authority\":false}\n")]
+    public async Task PrivateCancellationWaitUsesTheOriginalCallerTokenAndReturnsOnlyAfterJoin(
+        string caseName, string phaseName, string expectedFrame)
+    {
+        using var callerCancellation = new CancellationTokenSource();
+        var guard = TimeSpan.FromSeconds(5);
+        using var output = new SignallingTextWriter();
+        var phase = Enum.Parse<EvidenceAllocationPhase>(phaseName);
+        var execution = CreateExecution();
+        var stage = execution.ExecuteAsync<string>(EvidenceRunStage.Admission, TimeSpan.FromSeconds(10), async token =>
+        {
+            await EvidenceObservationWorkerExecution.WaitForPrivateCancellationAsync(
+                caseName, phase, token, output);
+            return "unreachable";
+        }, callerCancellation.Token).AsTask();
+
+        (EvidenceWorkerStageOutcome Outcome, string? Value) result;
+        try
+        {
+            await output.Written.WaitAsync(guard);
+            Assert.Equal(expectedFrame, output.ToString());
+            Assert.False(stage.IsCompleted);
+        }
+        finally
+        {
+            callerCancellation.Cancel();
+            result = await stage.WaitAsync(guard);
+        }
+
+        Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, result.Outcome);
+        Assert.Null(result.Value);
+        Assert.True(callerCancellation.IsCancellationRequested);
+        Assert.True(execution.OwnWorkStopped);
+        Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, execution.TerminalCode);
+
+        var operation = caseName == "N08"
+            ? EvidenceLinuxArtifactAllocationOperation.None
+            : EvidenceLinuxArtifactAllocationOperation.Completed;
+        var diagnostic = EvidenceObservationWorkerExecution.CreateAllocationFailureDiagnostic(
+            phase, operation, result.Outcome, execution.TerminalCode, execution.TerminalException);
+        Assert.Equal(EvidenceWorkerStageOutcome.Cancelled, diagnostic.StageOutcome);
+        Assert.Equal(EvidenceWorkerTerminalCode.CallerCancelled, diagnostic.TerminalCode);
+        Assert.Equal(EvidenceAllocationErrorClass.Cancelled, diagnostic.ErrorClass);
+    }
+
+    [Theory]
+    [InlineData("N08", "BeforeActivation")]
+    [InlineData("N09", "BeforeAllocation")]
+    [InlineData("other", "BeforeAllocation")]
+    public async Task PrivateCancellationWaitRejectsAnyUnselectedCaseOrPhase(
+        string caseName, string phaseName)
+    {
+        using var output = new StringWriter();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var phase = Enum.Parse<EvidenceAllocationPhase>(phaseName);
+
+        var error = await Assert.ThrowsAsync<ArgumentException>(() =>
+            EvidenceObservationWorkerExecution.WaitForPrivateCancellationAsync(
+                caseName, phase, guard.Token, output).AsTask());
+
+        Assert.Equal("phase", error.ParamName);
+        Assert.Empty(output.ToString());
+    }
+
     private static Exception? ExceptionFor(string errorKind) => errorKind switch
     {
         "none" => null,
@@ -523,6 +591,19 @@ public sealed class EvidenceObservationQualificationCoverageTests
         Assert.True(EvidenceRunTimeBudget.TryCreateFromAllowance(clock, JobAllowance, clock.GetTimestamp(), [],
             collection: CollectionAllowance, cleanup: CleanupAllowance, stopping: StoppingAllowance, out var budget));
         return Assert.IsType<EvidenceRunTimeBudget>(budget);
+    }
+
+    private sealed class SignallingTextWriter : StringWriter
+    {
+        private readonly TaskCompletionSource _written = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Written => _written.Task;
+
+        public override Task WriteAsync(string? value)
+        {
+            Write(value);
+            _written.TrySetResult();
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class CollectionBudgetClock : TimeProvider

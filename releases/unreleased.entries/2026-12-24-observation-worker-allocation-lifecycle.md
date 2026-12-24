@@ -1,0 +1,3 @@
+<!-- appsurface:unreleased-entry section="taking-shape" -->
+
+- The isolated Observation worker qualification adds private Linux cases for output-parent substitution and cancellation before slot allocation or activation. The [supervision acceptance matrix](../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#protected-allocation-lifecycle-checks) records the checks and the [native procedure](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/README.md#protected-allocation-lifecycle) defines the source-bound receipts. Only the `None` baseline supplies a coverage replay.
