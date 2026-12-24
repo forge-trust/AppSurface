@@ -8,11 +8,14 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
     private readonly string maintenanceConnectionString;
     private readonly PostgreSqlCatalog.ServerIdentity server;
     private readonly PostgreSqlDatabaseLease? parent;
+    private readonly long databaseCatalogLockKey;
     private readonly SemaphoreSlim lifecycle = new(1, 1);
+    private string? cloneStrategy;
     private int children;
     private bool dropped;
 
-    private PostgreSqlDatabaseLease(string connectionString, string name, uint oid, PostgreSqlDatabaseLease? parent)
+    private PostgreSqlDatabaseLease(string connectionString, string name, uint oid, PostgreSqlDatabaseLease? parent,
+        long databaseCatalogLockKey)
     {
         Name = name;
         Oid = oid;
@@ -20,6 +23,7 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
         maintenanceConnectionString = PostgreSqlCatalog.MaintenanceConnectionString(connectionString);
         server = PostgreSqlCatalog.ServerEndpoint(connectionString);
         this.parent = parent;
+        this.databaseCatalogLockKey = databaseCatalogLockKey;
         if (parent != null)
         {
             Interlocked.Increment(ref parent.children);
@@ -38,7 +42,7 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
     /// <summary>Whether this lease has children whose drops have not yet been verified.</summary>
     public bool HasRegisteredClones => Volatile.Read(ref children) != 0;
 
-    /// <summary>Creates a fresh database on a single dedicated PostgreSQL server.</summary>
+    /// <summary>Creates a fresh database using the default catalog lock. Use <see cref="PostgreSqlFixture.CreateLeaseAsync"/> for a project-specific lock.</summary>
     public static Task<PostgreSqlDatabaseLease> CreateAsync(string connectionString, string databaseNamePrefix,
         CancellationToken cancellationToken = default) => CreateAsync(connectionString, databaseNamePrefix, null, cancellationToken);
 
@@ -53,16 +57,17 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
         return $"{databaseNamePrefix[..Math.Min(databaseNamePrefix.Length, 46)]}_{Guid.NewGuid().ToString("N")[..16]}";
     }
 
-    /// <summary>Creates a named lease. The optional observer runs on the maintenance session after CREATE and before identity capture.</summary>
+    /// <summary>Creates a named lease bound to the specified catalog key through cloning and teardown. The optional observer runs after CREATE and before identity capture.</summary>
     internal static Task<PostgreSqlDatabaseLease> CreateNamedAsync(string connectionString, string name,
-        Func<NpgsqlConnection, string, CancellationToken, ValueTask>? afterCreate, CancellationToken cancellationToken)
+        Func<NpgsqlConnection, string, CancellationToken, ValueTask>? afterCreate, CancellationToken cancellationToken,
+        long databaseCatalogLockKey = PostgreSqlCatalog.DatabaseCatalogLockKey)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         PostgreSqlCatalog.ValidateSingleServer(connectionString);
-        return CreateCoreAsync(connectionString, name, null, afterCreate, cancellationToken);
+        return CreateCoreAsync(connectionString, name, null, afterCreate, cancellationToken, databaseCatalogLockKey);
     }
 
-    /// <summary>Copies this database into an independent child using FILE_COPY. Close source connections first. PostgreSQL rejects a busy source. Dispose children before their parent.</summary>
+    /// <summary>Copies this database using WAL_LOG on Linux servers and FILE_COPY otherwise. The child inherits the catalog lock key. Close source connections first and dispose children before their parent.</summary>
     public Task<PostgreSqlDatabaseLease> CloneAsync(string databaseNamePrefix, CancellationToken cancellationToken = default) =>
         CloneAsync(databaseNamePrefix, null, cancellationToken);
 
@@ -77,7 +82,7 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
             ObjectDisposedException.ThrowIf(dropped, this);
             return await CreateCoreAsync(ConnectionString, name, this,
                 afterCreate is null ? null : (_, createdName, token) => afterCreate(createdName, token),
-                deadline.Token, disconnectTemplateSessions);
+                deadline.Token, databaseCatalogLockKey, disconnectTemplateSessions);
         }
         finally
         {
@@ -87,7 +92,7 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
 
     private static async Task<PostgreSqlDatabaseLease> CreateCoreAsync(string connectionString, string name,
         PostgreSqlDatabaseLease? parent, Func<NpgsqlConnection, string, CancellationToken, ValueTask>? afterCreate, CancellationToken token,
-        bool disconnectTemplateSessions = false)
+        long databaseCatalogLockKey, bool disconnectTemplateSessions = false)
     {
         using var beforeDispatch = Deadline(token);
         PostgreSqlDatabaseLease? owned = null;
@@ -96,6 +101,13 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
             // Return the CREATE session before compensating cleanup rents a maintenance connection.
             await using var admin = new NpgsqlConnection(PostgreSqlCatalog.MaintenanceConnectionString(connectionString));
             await admin.OpenAsync(beforeDispatch.Token);
+            // CloneAsync holds the source lifecycle semaphore. Probe once per source, outside the DDL lock.
+            if (parent != null && parent.cloneStrategy == null)
+            {
+                await using var version = new NpgsqlCommand("SELECT pg_catalog.version()", admin);
+                parent.cloneStrategy = PostgreSqlCatalog.CloneStrategyFor((string)(await version.ExecuteScalarAsync(beforeDispatch.Token))!);
+            }
+
             await PostgreSqlCatalog.WithDatabaseCatalogLockAsync(admin, async () =>
             {
                 var sql = $"CREATE DATABASE {PostgreSqlCatalog.QuoteIdentifier(name)}";
@@ -111,7 +123,7 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
                         await PostgreSqlCatalog.TerminateSessionsAsync(admin, parent.Oid, clientsOnly: false, beforeDispatch.Token);
                     }
 
-                    sql += $" TEMPLATE {PostgreSqlCatalog.QuoteIdentifier(parent.Name)} STRATEGY FILE_COPY";
+                    sql += $" TEMPLATE {PostgreSqlCatalog.QuoteIdentifier(parent.Name)} STRATEGY {parent.cloneStrategy}";
                 }
 
                 beforeDispatch.Token.ThrowIfCancellationRequested();
@@ -143,13 +155,13 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
                     read.Parameters.AddWithValue("name", name);
                     var oid = (uint?)await read.ExecuteScalarAsync(capture.Token)
                         ?? throw new InvalidOperationException("The created database is absent.");
-                    owned = new PostgreSqlDatabaseLease(connectionString, name, oid, parent);
+                    owned = new PostgreSqlDatabaseLease(connectionString, name, oid, parent, databaseCatalogLockKey);
                 }
                 catch (Exception error)
                 {
                     throw UnknownIdentity(name, error);
                 }
-            }, beforeDispatch.Token);
+            }, beforeDispatch.Token, databaseCatalogLockKey);
 
             token.ThrowIfCancellationRequested();
             return owned!;
@@ -256,6 +268,8 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
                 {
                     if (dropDatabaseAsync == null)
                     {
+                        // Let pooled clients start exiting before DROP polls for backends. FORCE handles late arrivals.
+                        await PostgreSqlCatalog.TerminateSessionsAsync(admin, Oid, clientsOnly: true, token);
                         await using var drop = new NpgsqlCommand($"DROP DATABASE {PostgreSqlCatalog.QuoteIdentifier(Name)} WITH (FORCE)", admin);
                         await drop.ExecuteNonQueryAsync(token);
                     }
@@ -275,7 +289,7 @@ public sealed class PostgreSqlDatabaseLease : IAsyncDisposable
                 {
                     Interlocked.Decrement(ref parent.children);
                 }
-            }, token);
+            }, token, databaseCatalogLockKey);
         }
         finally
         {

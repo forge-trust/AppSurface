@@ -3,7 +3,7 @@ using Npgsql;
 
 namespace ForgeTrust.AppSurface.PostgreSql.Testing.Tests;
 
-public sealed class PostgreSqlFixtureIntegrationTests
+public sealed partial class PostgreSqlFixtureIntegrationTests
 {
     [SkippableFact]
     public async Task RunFromTemplateAsync_InitializesOnceAndCreatesIndependentClones()

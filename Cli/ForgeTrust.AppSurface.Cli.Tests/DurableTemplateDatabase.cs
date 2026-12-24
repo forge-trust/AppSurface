@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// <para>
 /// The Durable fixtures in this project used to apply every schema migration to a new database for each fixture.
 /// This type applies them once per server and template name through
-/// <see cref="PostgreSqlFixture.RunFromTemplateAsync"/> and gives each fixture a file-copy clone. See the
+/// <see cref="PostgreSqlFixture.RunFromTemplateAsync"/> and gives each fixture a private physical clone. See the
 /// <see href="../../PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/README.md">PostgreSQL testing package</see>
 /// for the clone, lock and cleanup rules.
 /// </para>
@@ -29,6 +29,9 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// </remarks>
 internal sealed class DurableTemplateDatabase
 {
+    /// <summary>All CLI test hosts queue database DDL together, independently of the Durable test project's default key.</summary>
+    internal const long CatalogLockKey = 5_300_219_492_281_005;
+
     private readonly TaskCompletionSource _release;
     private readonly Task _run;
 
