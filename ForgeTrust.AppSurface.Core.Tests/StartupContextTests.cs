@@ -3,6 +3,8 @@ using ForgeTrust.AppSurface.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
+namespace ForgeTrust.AppSurface.Core.Tests;
+
 public class StartupContextTests
 {
     [Fact]
