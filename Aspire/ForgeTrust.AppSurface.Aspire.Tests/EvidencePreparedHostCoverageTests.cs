@@ -191,21 +191,29 @@ public sealed class EvidencePreparedHostCoverageTests
         Assert.Equal(1, producer.Disposals);
     }
 
-    [Fact]
-    public async Task PreparedNamedPlan_ReplaysItsSerializedProfileAndPassesNoPatchToCustomProducer()
+    [Theory]
+    [InlineData(false, "1.2")]
+    [InlineData(true, "1.3")]
+    public async Task PreparedNamedPlan_ReplaysItsSerializedProfileAndPassesNoPatchToCustomProducer(
+        bool hasUnselectedStructuredCoverage, string expectedContractVersion)
     {
         using var fixture = new Fixture();
         var profile = NamedProfileWithUnusedResource();
-        var plan = fixture.NamedPlan(profile);
+        var plan = fixture.NamedPlan(profile, hasUnselectedStructuredCoverage ? [StructuredCoverageProfile()] : []);
         var serializedPlan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
         var producer = new Producer("check");
         var database = new Readiness("database");
         var owner = new Owner();
 
         await using var prepared = await fixture.PrepareAsync(producer, serializedPlan);
-        Assert.Equal("1.2", prepared.Plan.ContractVersion);
+        Assert.Equal(expectedContractVersion, prepared.Plan.ContractVersion);
         Assert.Equal(profile.Id, prepared.Plan.RequestedProfileId);
         Assert.Equal(plan.PlanDigest, prepared.Plan.PlanDigest);
+        if (hasUnselectedStructuredCoverage)
+        {
+            var unselectedProfile = prepared.Plan.PolicySnapshot!.Profiles.Single(candidate => candidate.Id == "scheduled");
+            Assert.NotNull(Assert.Single(unselectedProfile.Producers).CoverageExecution?.ExclusiveTestProjects);
+        }
 
         var manifest = await prepared.RunAsync((resourceIds, _) =>
         {
@@ -287,11 +295,15 @@ public sealed class EvidencePreparedHostCoverageTests
         }
     }
 
-    [Fact]
-    public async Task PreparedNamedPlan_RejectsCapturedPatchBeforeConfiguration()
+    [Theory]
+    [InlineData(false, "1.2")]
+    [InlineData(true, "1.3")]
+    public async Task PreparedNamedPlan_RejectsCapturedPatchBeforeConfiguration(
+        bool hasUnselectedStructuredCoverage, string expectedContractVersion)
     {
         using var fixture = new Fixture();
-        var plan = fixture.NamedPlan(NamedProfileWithUnusedResource());
+        var plan = fixture.NamedPlan(NamedProfileWithUnusedResource(),
+            hasUnselectedStructuredCoverage ? [StructuredCoverageProfile()] : []);
         var options = new EvidenceHostOptions
         {
             CapturedPatch = ReadOnlyMemory<byte>.Empty,
@@ -304,6 +316,7 @@ public sealed class EvidencePreparedHostCoverageTests
         var failure = await Assert.ThrowsAsync<EvidenceHostException>(() => EvidenceHostBootstrap.PrepareAsync(
             plan, _ => configureCalls++, options));
 
+        Assert.Equal(expectedContractVersion, plan.ContractVersion);
         Assert.Equal("reuse.patch_named_profile", failure.Code);
         Assert.Equal(0, configureCalls);
         Assert.False(Directory.Exists(options.ArtifactDirectory));
@@ -356,6 +369,25 @@ public sealed class EvidencePreparedHostCoverageTests
         [new("database", "completion", 30, []), new("unused", "completion", 30, [])],
         [new("check", "custom", "1", ["database"], ["valid"], [], 30)],
         [new("check-obligation", "test", "Fixture", ["check"], "valid")]);
+
+    private static EvidenceProfile StructuredCoverageProfile()
+    {
+        var scope = new EvidenceCoverageScope(["tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")], MinPatchLinePercent: 95);
+        var declaration = new EvidenceProducerDeclaration("coverage", EvidenceScopedCoverageContract.Kind, "1", [],
+            [EvidenceScopedCoverageContract.AssertionId],
+            [new(EvidenceScopedCoverageContract.ReceiptSlotLogicalName, EvidenceScopedCoverageContract.ReceiptRelativeRoot,
+                EvidenceScopedCoverageContract.ReceiptMediaType, true, EvidenceScopedCoverageContract.GetMinimumReceiptBytes(scope))],
+            30)
+        {
+            CoverageScope = scope,
+            CoverageExecution = new EvidenceCoverageExecutionOptions(Parallelism: 2)
+            {
+                ExclusiveTestProjects = scope.Projects,
+            },
+        };
+        return new EvidenceProfile("scheduled", EvidenceProfileScope.Targeted, [], [declaration],
+            [new("coverage-obligation", "test", "Fixture", [declaration.Id], EvidenceScopedCoverageContract.AssertionId)]);
+    }
 
     [Fact]
     public async Task ResourceScopeAttemptsEveryOwnerAndCachesTheFailedCleanupTask()
@@ -832,15 +864,15 @@ public sealed class EvidencePreparedHostCoverageTests
             Policy(profile),
             [new NormalizedDiffPath("input.txt")]);
 
-        internal EvidencePlan NamedPlan(EvidenceProfile profile) =>
-            new EvidencePlanner().ResolveProfile(Policy(profile), profile.Id);
+        internal EvidencePlan NamedPlan(EvidenceProfile profile, params EvidenceProfile[] additionalProfiles) =>
+            new EvidencePlanner().ResolveProfile(Policy(profile, additionalProfiles), profile.Id);
 
         internal EvidencePlan Plan(EvidenceProfile profile, ReadOnlyMemory<byte> patch) =>
             new EvidencePlanner().ResolvePatch(
                 Policy(profile), patch);
 
-        private static EvidencePolicy Policy(EvidenceProfile profile) =>
-            new("fixture", "1", profile.Id, [profile], [new("all", "**", profile.Id)]);
+        private static EvidencePolicy Policy(EvidenceProfile profile, params EvidenceProfile[] additionalProfiles) =>
+            new("fixture", "1", profile.Id, [profile, .. additionalProfiles], [new("all", "**", profile.Id)]);
 
         public void Dispose() => Directory.Delete(_root, recursive: true);
     }

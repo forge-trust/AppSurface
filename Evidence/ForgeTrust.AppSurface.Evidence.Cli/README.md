@@ -86,7 +86,7 @@ The built-in coverage producer is an in-process adapter over the private [`Forge
 
 The CLI reuse resolver has an internal per-instance `sdkExecutableForTests` seam for deterministic SDK-version-query tests. A supplied path must be fully qualified; it affects only SDK version queries. Production omits it and resolves `dotnet` normally. It does not replace the coverage engine process runner or add a user-facing executable override. The optional internal `sdkTimeProvider` defaults to `TimeProvider.System` and drives only the 30-second SDK query timer (`SdkQueryTimeout`). [Process tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceSdkIdentityFailureCoverageTests.cs) advance this clock after the process signals readiness or the root exits with a child holding a pipe. Real-time watchdogs and caller cancellation remain independent. The query deadline also covers stdout/stderr draining, including after root exit. Deadline expiry returns `unavailable`; caller cancellation propagates. Actual root termination is joined on cancellation. Releasing the readers does not prove that an unregistered descendant has stopped; the query never admits a receipt from incomplete SDK identity.
 
-Coverage declarations may also set `coverageExecution` with a simple `configuration` identifier, `parallelism` from 1 through 32, and `testResults` of `none` or `junit`. The defaults preserve the legacy Debug, serial, no-managed-results run. These options select the build and test envelope only; the built-in producer keeps its collector, AppSurface test exclusions, coverage gates, and source scope unchanged. See the [`EvidenceCoverageExecutionOptions` contract](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceCoverageExecutionOptions.cs) for the public shape and validation limits.
+Coverage declarations may also set `coverageExecution` with a simple `configuration` identifier, `parallelism` from 1 through 32 (or a [scoped schedule](#isolating-scoped-projects)), and `testResults` of `none` or `junit`. The defaults preserve the legacy Debug, serial, no-managed-results run. These options select the build and test envelope only; the built-in producer keeps its collector, AppSurface test exclusions, coverage gates, and source scope unchanged. See the [`EvidenceCoverageExecutionOptions` contract](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceCoverageExecutionOptions.cs) for the public shape and validation limits.
 
 Coverage execution uses the same fail-mode [watchdog and no-dump VSTest hang policy](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-hang-diagnostics) as `coverage run`. Its `TimeoutSeconds` producer deadline includes discovery and build time and can further limit the automatic VSTest timer at each test launch. Evidence also fixes the no-progress watchdog at 10 minutes, which caps the automatic VSTest timeout at 9 minutes even when `TimeoutSeconds` is increased. Solution and scoped runs pass `--logger "console;verbosity=normal"`, so each finished test counts as progress and a long project is stopped only when no test finishes for that long. Evidence has no watchdog or test-argument opt-out for disabling automatic blame; use `coverage run` when those controls are needed. An expired producer deadline maps to `TimedOut` without assertions. After a timeout, the Evidence result may point to `coverage/timings.json` when that owned artifact was written; it never copies test names or sequence XML into the result. The [#815 migration guide](../../releases/issue-815-vstest-hang.md#migration-choices) explains the timing limits and actor-specific outcomes.
 
@@ -249,7 +249,7 @@ public sealed class CoverageArtifactMetadataDurabilityTests
 - **Group ID.** 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` (`ASEVD167`). The same ID may be used in several projects; each entry is checked on its own.
 - **One selection per entry.** `filter` is either a string or the group object. An object with any other property, or with both, does not load (`ASEVD205`). A policy built in code with both `Filter` and `Group` set is rejected with `ASEVD166`. To combine a group with other terms, write the whole selection as a filter string, for example `TestGroup=lifecycle-cli|FullyQualifiedName~Shared`.
 - **Membership.** A test joins a group only by carrying the trait. `explain` starts no process and does not check membership; the run does, with the same `EmptyDiscovery` and `BelowMinimum` reasons as a filter. Set `minimumTests` so that a trait removed by mistake fails the run.
-- **Contract version.** A policy that selects a group in any profile plans as Evidence contract 1.2, whether the plan is selected by changed paths or by `--profile`. See [mixed versions](#test-groups-and-mixed-versions).
+- **Contract version.** A group in any profile requires contract 1.2 for both changed paths and `--profile`. A [structured schedule](#isolating-scoped-projects) takes precedence and requires 1.3. See [mixed versions](#test-groups-and-mixed-versions).
 
 **When to use a group, and when a filter.** Use a group when the set is a list of classes that someone chose, so the choice lives beside the tests and a rename does not break it. Keep a filter when new tests should join by name, such as `FullyQualifiedName~CoverageFanIn`, because a new class in that family would not carry the trait. In this repository the [test hosts guide](../../guides/test-sharding.md#test-groups-are-a-separate-label) explains how groups sit beside test hosts.
 
@@ -388,7 +388,7 @@ A [group entry](#selecting-a-test-group) is written as an object under `filter` 
 
 - Tested on 2026-12-15 with released CLI 0.2.0-preview.15 against a run made by a CLI that knows groups: `explain` on the group policy fails with `ASEVD205`, and `verify` on the run's manifest fails with `ASEVD209` because it cannot read the plan. Both exit nonzero.
 - An earlier test on 2026-12-12 showed that the same release ignores a plain `"group"` property beside `path`, which is why that shape is not used.
-- A plan that selects a group but is labelled 1.0 or 1.1, and a changed-path plan labelled 1.2 whose policy selects no group, are both rejected when read.
+- The reader rejects a group labelled 1.0 or 1.1 and a changed-path plan labelled 1.2 without a group. A [structured schedule](#isolating-scoped-projects) anywhere in the policy requires 1.3.
 
 **Rollout order:** upgrade every CLI that runs `explain`, `run` or `verify`, and every prepared host, then add a group entry to a shared policy. **Rollback:** replace the group object with the filter string `TestGroup=<id>` first, then downgrade. The filter string selects the same tests but gives a different `PlanDigest` and no `group` or `selectionSha256` in the receipt.
 
@@ -446,6 +446,30 @@ A `coverage` producer that declares a `coverageScope` block runs only the test p
 
 The planner enforces the shape with `ASEVD150` to `ASEVD161`, listed in the [planner diagnostics](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverage-diagnostics). `coverageGate` must be absent, the profile must be `Targeted`, and the producer id must be one safe path segment.
 
+### Isolating scoped projects
+
+To run a test project without overlapping other projects in the same scoped run, put its exact path in the producer's `coverageExecution.parallelism` object. For example, the [`scoped-durable-testing` route](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) selects four projects. This fragment isolates the Durable PostgreSQL tests and lets the remaining three share two process slots.
+
+```json
+{
+  "coverageExecution": {
+    "parallelism": {
+      "limit": 2,
+      "exclusiveTestProjects": [
+        "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj"
+      ]
+    }
+  }
+}
+```
+
+- With no explicit isolation, use an integer from 1 through 32. Omission defaults to 1. The object requires both members, the same limit range, and 1 to 32 exact paths from the scope. Match case and use forward slashes. Never use a basename, an alias or a duplicate, including one differing only by case.
+- The scoped producer passes absolute project paths to one coverage run. It also isolates projects under an `IntegrationTests` directory, projects ending in `.IntegrationTests.csproj` and projects that reference Playwright. Directory checks start at the repository root regardless of the invoking directory.
+- Exclusive projects run one at a time before ordinary work. Both groups retain scope order. [Test hosts](../../guides/test-sharding.md#hosts-under-coverage-run) of an isolated project may overlap each other. Ordinary processes share the limit. The run merges all projects once and evaluates the same scoped gate and receipt.
+- The CLI rejects malformed schedules, extra fields inside the object and `coverageExecution.exclusiveTestProjects` as a sibling with `ASEVD205`. See [planner diagnostics](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverage-diagnostics) for invalid limits (`ASEVD130`) and invalid subsets or applicability (`ASEVD168`).
+
+Upgrade the CLI, prepared hosts and all verifiers before writing the object. An integer-only reader rejects it at policy read time. Structured schedules require [contract 1.3](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#scoped-project-isolation) even in an unselected profile. For rollback, set `parallelism` to the integer `1` and regenerate evidence. This preserves isolation while serializing ordinary work. Whole-solution coverage continues to use integer parallelism.
+
 ### How a scoped run is scored
 
 Scoped runs use `console;verbosity=normal` so the [coverage watchdog](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-watchdog) can see completed tests during long runs. The per-project `dotnet-test.log` can contain test names. The 10-minute no-progress timeout and the producer deadline still apply.
@@ -493,7 +517,7 @@ A tests-only change inside a declared test project passes with both metrics `not
 - If a host enforces `timeoutSeconds` before the producer's own handler runs, the receipt is missing and the manifest is `Invalid`, which is never gate-eligible.
 - The run also writes the ordinary `coverage-gate.json` and `.md` with zero overall thresholds, only so the patch-targets files exist. Read the scoped receipt, not that gate result. If the merged report has no valid lines or branches at all, that gate step fails and the run reports `RunFailed`.
 - `--reuse` is refused for a profile with a scoped producer (`ASEVD220`). Run it fresh.
-- An older CLI drops the `coverageScope` block while reading the policy, plans the producer as an ordinary coverage producer, and reports it `Invalid` at `run` because it has no `coverageGate`. Upgrade every CLI that runs `run` or `verify` before adding a scoped producer to a shared policy.
+- With scalar parallelism, a CLI that predates scoped coverage drops the `coverageScope` block while reading the policy, plans the producer as an ordinary coverage producer, and reports it `Invalid` at `run` because it has no `coverageGate`. Upgrade every CLI that runs `run` or `verify` before adding a scoped producer to a shared policy.
 
 ## Verifying evidence
 

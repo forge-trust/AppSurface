@@ -1,0 +1,93 @@
+[
+  {
+    "op": "replace",
+    "path": "/$id",
+    "value": "urn:forgetrust:appsurface:evidence-contracts:1.3"
+  },
+  {
+    "op": "replace",
+    "path": "/title",
+    "value": "AppSurface Evidence canonical plan or manifest 1.3"
+  },
+  {
+    "op": "replace",
+    "path": "/description",
+    "value": "Canonical plan or manifest for structured scoped coverage. At least one producer in the policy snapshot or resolved profile declares an exclusive project list. Runtime validation checks this requirement, selection, plan and manifest binding, and policy replay."
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/CoverageExecution/properties/Parallelism",
+    "value": {
+      "oneOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "ExclusiveTestProjects": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "description": "Exact repository-relative project paths from CoverageScope. Runtime validation also checks case-insensitive uniqueness and scope membership."
+            }
+          },
+          "required": [
+            "Limit",
+            "ExclusiveTestProjects"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Producer/allOf/-",
+    "value": {
+      "if": {
+        "properties": {
+          "Kind": {
+            "const": "coverage"
+          }
+        },
+        "required": [
+          "Kind",
+          "CoverageScope"
+        ]
+      },
+      "else": {
+        "properties": {
+          "CoverageExecution": {
+            "properties": {
+              "Parallelism": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Plan/properties/ContractVersion/const",
+    "value": "1.3"
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Manifest/properties/ContractVersion/const",
+    "value": "1.3"
+  }
+]
