@@ -22,7 +22,7 @@ internal sealed partial class EvidenceCommand : ICommand
     [ExcludeFromCodeCoverage(Justification = "CliFx command discovery covers root help; subcommands carry behavior tests.")]
     public async ValueTask ExecuteAsync(IConsole console)
     {
-        await console.Output.WriteLineAsync("Use 'appsurface evidence init --sample' to create a starter, 'appsurface evidence doctor' to inspect prerequisites, 'appsurface evidence explain' to resolve policy, 'appsurface evidence run' to execute selected built-in evidence, or 'appsurface evidence verify <manifest>' to validate immutable output.");
+        await console.Output.WriteLineAsync("Use 'appsurface evidence init --sample' to create a starter, 'appsurface evidence doctor' to inspect prerequisites, 'appsurface evidence explain' to resolve policy, 'appsurface evidence prepare-tests' to build protected Release tests, 'appsurface evidence run' to execute selected built-in evidence, or 'appsurface evidence verify <manifest>' to validate immutable output.");
     }
 }
 
@@ -104,7 +104,7 @@ internal sealed partial class EvidenceDoctorCommand(EvidenceCliWorkflow workflow
 /// Resolves a policy and explicit diff into a plan without starting resources or executing producers.
 /// </summary>
 [Command(EvidenceExplainCommand.CommandName, Description = "Explain the selected profile, obligations, producers, resources, and optional read-only receipt candidates.")]
-internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer? coverageProducer = null) : EvidenceNamedPlanningCommandBase(workflow)
+internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer? coverageProducer = null) : EvidenceBoundPlanningCommandBase(workflow)
 {
     /// <summary>The CLI route shared by command registration and raw selector admission.</summary>
     internal const string CommandName = "evidence explain";
@@ -148,6 +148,11 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
                 ? await Workflow.ResolveAsync(request, cancellationToken)
                 : null;
             var plan = resolution?.Plan ?? await Workflow.ExplainAsync(request, cancellationToken);
+            using var job = TestBuildCommandInputs.Open(ProtectedJobFactory, TestBuild, ExpectedTestBuildSha256);
+            var build = await BindAsync(job, plan, OutputDirectory,
+                Reuse || ReceiptStore is not null || SolutionPath is not null
+                || ReceiptWaitTimeout != EvidenceReuseCommandOptions.DefaultReceiptWaitTimeout, cancellationToken);
+            plan = build?.Plan ?? plan;
             EvidenceReuseCommandOptions.ValidateContext(Reuse, plan);
             var decisions = Reuse
                 ? await (_reuseResolver ?? throw new CommandException("ASEVD216: Read-only reuse explanation requires the built-in coverage adapter. Fix: run the installed appsurface tool with its Evidence services registered. Code: reuse.explain_unavailable."))
@@ -169,6 +174,11 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
         catch (EvidenceCliException exception)
         {
             throw new CommandException(exception.Message);
+        }
+        catch (Exception e) when ((TestBuild is not null || ExpectedTestBuildSha256 is not null)
+            && TestBuildRecordReader.IsInputError(e))
+        {
+            throw new CommandException(TestBuildRecordReader.Failure("explain").Message);
         }
     }
 
@@ -201,7 +211,7 @@ internal sealed partial class EvidenceExplainCommand(EvidenceCliWorkflow workflo
 /// Executes the selected built-in evidence producer and emits a truthful manifest.
 /// </summary>
 [Command(EvidenceRunCommand.CommandName, Description = "Run selected built-in evidence and write a plan, manifest, and human summary.")]
-internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer coverageProducer) : EvidenceNamedPlanningCommandBase(workflow)
+internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, CoverageEvidenceProducer coverageProducer) : EvidenceBoundPlanningCommandBase(workflow)
 {
     /// <summary>The CLI route shared by command registration and raw selector admission.</summary>
     internal const string CommandName = "evidence run";
@@ -270,11 +280,16 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
     {
         try
         {
+            using var job = TestBuildCommandInputs.Open(ProtectedJobFactory, TestBuild, ExpectedTestBuildSha256, run: true);
             var receiptWait = ParseReuseOptions(Reuse, VerifyReuse, ReceiptWaitTimeout);
 
             var cancellationToken = console.RegisterCancellationHandler();
             var resolution = await Workflow.ResolveAsync(CreatePlanningRequest(), cancellationToken);
-            var plan = resolution.Plan;
+            var build = await BindAsync(job, resolution.Plan, OutputDirectory,
+                Reuse || VerifyReuse || LockedMode || Configuration is not null || ReceiptStore is not null
+                || SolutionPath is not null || ReceiptWaitTimeout != EvidenceReuseCommandOptions.DefaultReceiptWaitTimeout,
+                cancellationToken);
+            var plan = build?.Plan ?? resolution.Plan;
             EvidenceReuseCommandOptions.ValidateContext(Reuse, plan);
             TestEvidenceRunSupport.ValidateSelection(plan);
             var hasTestProducer = plan.Profile.Producers.Any(TestEvidenceRunSupport.IsTestProducer);
@@ -333,11 +348,11 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
             else
             {
                 var results = new List<EvidenceProducerResult>();
-                var artifactRoot = Path.Join(outputDirectory, "artifacts");
+                var artifactRoot = PathUtils.PathUnder(outputDirectory, "artifacts");
                 foreach (var producer in plan.Profile.Producers)
                 {
                     var produced = TestEvidenceRunSupport.IsTestProducer(producer)
-                        ? await RunTestProducerAsync(plan, producer, artifactRoot, console, testReports, cancellationToken)
+                        ? await RunTestProducerAsync(plan, producer, artifactRoot, console, testReports, build, cancellationToken)
                         : await RunProducerAsync(producer, resolution.DiffSnapshot, outputDirectory, artifactRoot, console, cancellationToken);
                     var checkedResult = await TestEvidenceRunSupport.EnforceArtifactsAsync(artifactRoot, produced, cancellationToken);
                     if (!ReferenceEquals(checkedResult, produced))
@@ -351,6 +366,10 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
             }
 
             await Workflow.WriteManifestAsync(manifest, outputDirectory, cancellationToken, reuseDecisions, plan);
+            if (build is not null)
+            {
+                await console.Output.WriteLineAsync($"Protected checks {build.CheckMilliseconds} ms including isolation and inventory.");
+            }
             await console.Output.WriteLineAsync(reuseDecisions is null
                 ? EvidenceSummaryFormatter.FormatSummary(manifest)
                 : EvidenceSummaryFormatter.FormatSummary(manifest, reuseDecisions));
@@ -363,6 +382,12 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
                 EvidenceRunOutput.PlanFileName, EvidenceRunOutput.ManifestFileName, EvidenceRunOutput.SummaryFileName);
             await console.Output.WriteLineAsync($"Artifacts: {artifacts}");
             await WriteGitHubSummaryAsync(StepSummaryPathResolver(), manifest, testReports, cancellationToken);
+            // Publish only after all reporting succeeds. A complete failure receipt remains inspectable,
+            // but a cancelled command or failed summary write must not leave an admissible publication.
+            if (build is not null)
+            {
+                await job!.PublishAsync(outputDirectory, ExpectedTestBuildSha256!, cancellationToken);
+            }
             if (manifest.ClaimKind == EvidenceClaimKind.None)
             {
                 throw new CommandException(hasTestProducer
@@ -377,6 +402,11 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
         catch (EvidenceCliException exception)
         {
             throw new CommandException(exception.Message);
+        }
+        catch (Exception e) when ((TestBuild is not null || ExpectedTestBuildSha256 is not null)
+            && TestBuildRecordReader.IsInputError(e))
+        {
+            throw new CommandException(TestBuildRecordReader.Failure("run").Message);
         }
     }
 
@@ -426,23 +456,26 @@ internal sealed partial class EvidenceRunCommand(EvidenceCliWorkflow workflow, C
         string artifactRoot,
         IConsole console,
         List<string> reports,
+        ProtectedTestBuild? build,
         CancellationToken cancellationToken)
     {
         var producer = TestProducerFactory(
             declaration.Id,
-            new TestEvidenceProducerOptions(RepositoryRootResolver())
+            new TestEvidenceProducerOptions(build?.Source ?? RepositoryRootResolver())
             {
+                Prebuilt = build?.Execution,
                 Configuration = Configuration ?? TestEvidenceProducerOptions.DefaultConfiguration,
                 LockedMode = LockedMode,
-                DiagnosticsDirectory = Path.Join(OutputDirectory, "diagnostics"),
+                DiagnosticsDirectory = build is null ? PathUtils.PathUnder(OutputDirectory, "diagnostics") : null,
                 Progress = console.Error,
             });
+        var producerRoot = PathUtils.PathUnder(artifactRoot, declaration.Id);
         var result = await producer.ProduceAsync(
-            new EvidenceProducerContext(plan, declaration, TimeProvider.System, new EvidenceArtifactWriter(declaration, Path.Join(artifactRoot, declaration.Id))),
+            new EvidenceProducerContext(plan, declaration, TimeProvider.System, new EvidenceArtifactWriter(declaration, producerRoot)),
             cancellationToken);
 
         // The table is read back from the receipt that was just written, so the console shows exactly what a gate will read.
-        var receiptPath = Path.Join(artifactRoot, declaration.Id, TestEvidenceProducer.ReceiptRelativePath);
+        var receiptPath = PathUtils.PathUnder(producerRoot, TestEvidenceProducer.ReceiptRelativePath);
         reports.Add(TestEvidenceRunSupport.FormatCountsTable(
             declaration.Id,
             TestEvidenceRunSupport.TryReadReceipt(receiptPath, out var rows) ? rows : null));
@@ -525,8 +558,18 @@ internal static class EvidenceReuseCommandOptions
 [Command("evidence verify", Description = "Verify plan and manifest digests and retained artifacts without rerunning producers.")]
 internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow) : ICommand
 {
+    /// <summary>Opens the exclusive controller state for independent file verification.</summary>
+    internal Func<ProtectedTestOperation, ProtectedTestJob?> ProtectedJobFactory { get; init; } = TestBuildCommandInputs.CreateJob;
     private readonly EvidenceCliWorkflow _workflow = workflow ?? throw new ArgumentNullException(nameof(workflow));
     private string? _planPath;
+
+    /// <summary>Gets or sets the prepared record for independent file-aware verification.</summary>
+    [CommandOption("test-build", Description = TestBuildCommandInputs.RecordHelp)]
+    public string? TestBuild { get; set; }
+
+    /// <summary>Gets or sets its trusted digest, received separately from the record.</summary>
+    [CommandOption("expected-test-build-sha256", Description = TestBuildCommandInputs.PinHelp)]
+    public string? ExpectedTestBuildSha256 { get; set; }
 
     /// <summary>Gets or sets the manifest path to verify.</summary>
     [CommandParameter(0, Description = "Generated evidence-manifest.json path to verify.")]
@@ -566,12 +609,29 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
             }
 
             var cancellationToken = console.RegisterCancellationHandler();
-            var (_, manifest) = expectedPlanPath is null
-                ? await _workflow.VerifyAsync(
-                    PathUtils.PathUnder(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, EvidenceRunOutput.PlanFileName),
-                    ManifestPath, ArtifactRoot, cancellationToken, ForGate)
-                : await _workflow.VerifyExpectedPlanAsync(
+            using var job = TestBuildCommandInputs.Open(ProtectedJobFactory, TestBuild, ExpectedTestBuildSha256);
+            EvidenceManifest manifest;
+            if (job is not null)
+            {
+                if (ArtifactRoot is not null || (ForGate && expectedPlanPath is null))
+                    throw TestBuildRecordReader.Failure("use --plan for gate and the original artifact root");
+
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                (_, manifest) = await _workflow.VerifyTestBuildAsync(job, TestBuild!, ExpectedTestBuildSha256!,
+                    expectedPlanPath ?? BundledPlanPath(), ManifestPath, ForGate, cancellationToken);
+                await console.Output.WriteLineAsync($"Independent test build verification {clock.ElapsedMilliseconds} ms.");
+            }
+            else if (expectedPlanPath is not null)
+            {
+                (_, manifest) = await _workflow.VerifyExpectedPlanAsync(
                     expectedPlanPath, ManifestPath, ArtifactRoot, cancellationToken, ForGate);
+            }
+            else
+            {
+                (_, manifest) = await _workflow.VerifyAsync(
+                    BundledPlanPath(), ManifestPath, ArtifactRoot, cancellationToken, ForGate);
+            }
+
             await console.Output.WriteLineAsync($"Evidence manifest verified: {manifest.ClaimKind} ({manifest.Eligibility})");
             await console.Output.WriteLineAsync(EvidenceSummaryFormatter.ManifestProvenanceNotice);
         }
@@ -579,7 +639,15 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
         {
             throw new CommandException(exception.Message);
         }
+        catch (Exception e) when ((TestBuild is not null || ExpectedTestBuildSha256 is not null)
+            && TestBuildRecordReader.IsInputError(e))
+        {
+            throw new CommandException(TestBuildRecordReader.Failure("verification").Message);
+        }
     }
+
+    private string BundledPlanPath() =>
+        PathUtils.PathUnder(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, EvidenceRunOutput.PlanFileName);
 }
 
 /// <summary>
@@ -597,6 +665,9 @@ internal abstract partial class EvidencePlanningCommandBase(EvidenceCliWorkflow 
     /// Gets the policy-planning workflow shared by derived EvidenceHost commands.
     /// </summary>
     protected EvidenceCliWorkflow Workflow { get; } = workflow ?? throw new ArgumentNullException(nameof(workflow));
+
+    /// <summary>Creates or opens the private test controller. Tests can supply an isolated job and process runner.</summary>
+    internal Func<ProtectedTestOperation, ProtectedTestJob?> ProtectedJobFactory { get; init; } = TestBuildCommandInputs.CreateJob;
 
     /// <summary>Gets or sets the checked-in evidence policy path.</summary>
     [CommandOption("policy", Description = "Checked-in evidence.policy.json path. Defaults to .appsurface/evidence/evidence.policy.json.")]
