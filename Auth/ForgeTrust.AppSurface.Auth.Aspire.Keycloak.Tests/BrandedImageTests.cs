@@ -50,6 +50,7 @@ public sealed class BrandedImageTests
     [InlineData("baseline")]
     [InlineData("missing-origin")]
     [InlineData("runtime-config")]
+    [InlineData("wrong-expected-config")]
     [InlineData("runtime-handoff")]
     [InlineData("runtime-platform")]
     [InlineData("missing-baseline-check")]
@@ -80,14 +81,32 @@ public sealed class BrandedImageTests
     }
 
     [Theory]
+    [InlineData("null-review")]
+    [InlineData("null-image")]
+    [InlineData("null-profile")]
+    [InlineData("null-plan")]
+    [InlineData("null-evidence")]
+    [InlineData("null-repair")]
+    public void IncompleteHandoffPreservesThePreviouslyApprovedImage(string fault)
+    {
+        var execution = new AppSurfaceKeycloakSupervisedOptions();
+        var approved = Orchard.Bind(execution: execution);
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => Harbor.Bind(fault, execution: execution));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, error.Code);
+        Assert.Same(approved, execution.BrandedImage);
+        Assert.Equal(Orchard.Reference.Value, execution.KeycloakImage);
+    }
+
+    [Theory]
+    [InlineData(null)]
     [InlineData("/bin/sh")]
     [InlineData("/opt/keycloak/bin/kc.sh")]
     [InlineData("/opt/keycloak/bin/../harbor-entrypoint.sh")]
     [InlineData("/opt/keycloak/bin/harbor-entrypoint.sh -c sensitive")]
     [InlineData("/opt/keycloak/bin/harbor-entrypoint.sh\n")]
     [InlineData("/opt/keycloak/bin/other-entrypoint.sh")]
-    public void RejectsUnregisteredOrUnsafeWrapperPaths(string wrapper) =>
-        RejectApproval(Harbor.Profile with { EntrypointPath = wrapper });
+    public void RejectsUnregisteredOrUnsafeWrapperPaths(string? wrapper) =>
+        RejectApproval(Harbor.Profile with { EntrypointPath = wrapper! });
 
     [Theory]
     [InlineData("KC")]
@@ -130,6 +149,7 @@ public sealed class BrandedImageTests
     public void RejectsSwappedProfilesAndUnsupportedTemplateDestinations()
     {
         RejectApproval(Orchard.Profile);
+        RejectApproval(Harbor.Profile with { ThemeName = null! });
         RejectApproval(Harbor.Profile with { ThemeName = "../harbor" });
         RejectApproval(Harbor.Profile with { ThemeName = "orchard" });
         RejectApproval(Harbor.Profile with { TemplatePath = "login/footer.ftl" });
@@ -275,6 +295,32 @@ public sealed class BrandedImageTests
     }
 
     [Fact]
+    public void BrandedThemeRequiresExactlyTheReviewedBaselineMember()
+    {
+        var options = new AppSurfaceKeycloakOptions { SupervisedExecution = new(), RequireIdentitySeed = true };
+        Orchard.Configure(options);
+        var login = options.LoginTheme!;
+        var image = options.SupervisedExecution.BrandedImage!;
+        var manifest = AppSurfaceKeycloakThemeManifest.Create(login.Name, login.SourceDirectory);
+        var baseline = AppSurfaceKeycloakThemeManifest.CreateTemplateBaseline(login.Name, login.TemplateBaselineDirectory!);
+        var member = Assert.Single(baseline.Files);
+        image.ValidateTheme(Orchard.Reference, manifest, baseline);
+
+        var renamed = member with { RelativePath = Harbor.Profile.TemplatePath };
+        Reject(null);
+        Reject(baseline with { Files = null! });
+        Reject(baseline with { Files = [] });
+        Reject(baseline with { Files = [member, renamed] });
+        Reject(baseline with { Files = [renamed] });
+
+        void Reject(AppSurfaceKeycloakThemeManifest? candidate)
+        {
+            var error = Assert.Throws<AppSurfaceKeycloakException>(() => image.ValidateTheme(Orchard.Reference, manifest, candidate));
+            Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, error.Code);
+        }
+    }
+
+    [Fact]
     public void BrandedLaunchRequiresBothTheRegisteredAndCurrentTheme()
     {
         var options = new AppSurfaceKeycloakOptions { SupervisedExecution = new(), RequireIdentitySeed = true };
@@ -402,6 +448,31 @@ public sealed class BrandedImageTests
 
         SupervisedDockerInspectDecoder.ContainerState(json, "orchard", "id", "owner").RequireStoppedState();
         Assert.Throws<JsonException>(() => SupervisedDockerInspectDecoder.ContainerInventory(json, "orchard", "id", "owner"));
+    }
+
+    [Fact]
+    public void ApprovedLaunchDigestCannotAuthorizeAWorkerOrAnotherServerImage()
+    {
+        var image = Harbor.Bind();
+        var server = BrandedServer(image);
+        Reject(server with { Role = WorkerRole, Server = false, HistoricalServerUser = false });
+        Reject(server with { Image = Orchard.Manifest, ImageId = Orchard.Manifest });
+
+        void Reject(OwnedContainer intent)
+        {
+            var profile = new SupervisedKeycloakContainerProfile(intent);
+            Assert.Throws<InvalidOperationException>(() => profile.CreateArguments("owner", false, [], image.Environment, image));
+        }
+    }
+
+    [Fact]
+    public void PublicLinksCannotProveALaunchWithoutAWrapper()
+    {
+        var image = Harbor.Bind();
+        var settings = image.Environment.Select(pair => pair.Key + "=" + pair.Value).ToArray();
+        Assert.Equal(image.ExpectedLaunchDigest, SupervisedKeycloakBrandedImage.LaunchDigest([image.Entrypoint], settings));
+        Assert.Null(SupervisedKeycloakBrandedImage.LaunchDigest(null!, settings));
+        Assert.Null(SupervisedKeycloakBrandedImage.LaunchDigest([null], settings));
     }
 
     [Fact]

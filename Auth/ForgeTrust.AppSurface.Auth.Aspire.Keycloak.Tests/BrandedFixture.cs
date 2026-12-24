@@ -69,8 +69,8 @@ internal sealed class BrandedFixture
             SupportOrigin = fault == "missing-origin" ? "" : Profile.SupportOrigin,
             TemplateSha256 = fault == "stale-pin" ? Other : Profile.TemplateSha256
         };
-        var review = new AppSurfaceKeycloakBrandedImageReview(fault == "approval" ? Other : planDigest, Reference,
-            reviewed, existing);
+        var review = new AppSurfaceKeycloakBrandedImageReview(fault == "approval" ? Other : planDigest,
+            fault == "null-image" ? null! : Reference, fault == "null-profile" ? null! : reviewed, existing);
         repair ??= new OpenTelemetryApiRepair(new string('1', 64), new string(fault == "alias-original" ? '1' : '2', 64),
             new string(fault == "alias-derived" ? '1' : fault == "alias-pristine" ? '2' : '3', 64));
         var recipe = Recipe(fault, repair);
@@ -79,7 +79,11 @@ internal sealed class BrandedFixture
             KeycloakMaterialTrustPolicy.Create("fixture", "fixture", [], [], [], [], [], [], [], []));
         var evidence = Inspect(plan, fault, repair);
         execution ??= new();
-        Assert.Same(execution, execution.UseBrandedImage(review, plan, evidence, repair));
+        Assert.Same(execution, execution.UseBrandedImage(
+            fault == "null-review" ? null! : review,
+            fault == "null-plan" ? null! : plan,
+            fault == "null-evidence" ? null! : evidence,
+            fault == "null-repair" ? null! : repair));
         return Assert.IsType<SupervisedKeycloakBrandedImage>(execution.BrandedImage);
     }
 
@@ -102,7 +106,7 @@ internal sealed class BrandedFixture
             { DestinationPath = "/opt/keycloak/theme-manifest.sha256" });
         if (fault != "missing-wrapper")
             inputs.Add(new("wrapper", fault == "changed-wrapper" ? Other : Hash("entrypoint.sh"), null, null) { DestinationPath = Profile.EntrypointPath });
-        if (fault == "missing-path") inputs[0] = inputs[0] with { DestinationPath = null };
+        if (fault == "missing-path") inputs.Add(new("unmapped-asset", Other, null, null));
         if (fault == "extra-bin") inputs.Add(new("extra", Other, null, null) { DestinationPath = "/opt/keycloak/bin/kc.sh" });
         if (fault == "extra-metadata") inputs.Add(new("extra", Other, null, null) { DestinationPath = "/opt/keycloak/theme-manifest.json" });
         if (fault == "unrelated-theme") inputs.Add(new("extra", Other, null, null) { DestinationPath = "/opt/keycloak/themes/other/login/style.css" });
@@ -144,7 +148,8 @@ internal sealed class BrandedFixture
         if (fault != "extra-profile")
         {
             checks.Add(new("runtime:immutable-handoff", image.ManifestDigest, fault == "runtime-handoff" ? Other : image.ManifestDigest));
-            checks.Add(new("runtime:config", image.ConfigDigest, fault == "runtime-config" ? Other : image.ConfigDigest));
+            checks.Add(new("runtime:config", fault == "wrong-expected-config" ? Manifest : image.ConfigDigest,
+                fault == "runtime-config" ? Other : image.ConfigDigest));
             checks.Add(new("runtime:platform", Platform, fault == "runtime-platform" ? "linux/amd64" : Platform));
         }
         if (fault != "missing-baseline-check")
