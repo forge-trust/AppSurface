@@ -50,7 +50,8 @@ expect_rejection() {
   local label=$1 pattern=$2
   shift 2
   local log="$root/logs/$label.log"
-  if timed "$label" "$@" >"$log" 2>&1; then
+  echo "Stage $label"
+  if { time "$@"; } >"$log" 2>&1; then
     echo "$label unexpectedly succeeded" >&2; exit 1
   fi
   if ! grep -Eiq "$pattern" "$log"; then
@@ -136,9 +137,10 @@ unsafe_native() (
   export APPSURFACE_TEST_STATE="$root/state-unsafe"
   export APPSURFACE_TEST_REVISION
   APPSURFACE_TEST_REVISION=$(git -C "$checkout" rev-parse HEAD)
-  expect_rejection "unsafe native" 'native|RUNPATH|ELF' invoke "$checkout" prepare-tests --policy evidence.policy.json \
+  expect_rejection "unsafe native" '^ASEVD223: Protected test build rejected \(native dependencies\)\.' \
+    invoke "$checkout" prepare-tests --policy evidence.policy.json \
     --profile pilot --locked-mode --output "$root/prepared-unsafe"
-  python3 "$here/check.py" no-markers "$APPSURFACE_TEST_STATE"
+  python3 "$here/check.py" native-rejection "$APPSURFACE_TEST_STATE"
 )
 
 # The old package must first accept the ordinary policy, then reject the new shape.

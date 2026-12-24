@@ -255,7 +255,7 @@ public sealed class PrebuiltTestBindingTests
             (_, _) => Task.FromResult(new ChildProcessResult(false, -1, "", ""))));
     }
 
-    [Theory]
+    [NonWindowsTheory]
     [InlineData("TargetFrameworks", "net10.0;net8.0")]
     [InlineData("TargetFramework", "unknown")]
     [InlineData("TargetFramework", "net")]
@@ -276,8 +276,7 @@ public sealed class PrebuiltTestBindingTests
     [InlineData("VSTestTestAdapterPath", "/tmp")]
     public void GraphRejectsUnsupportedProperties(string key, string value)
     {
-        if (!OperatingSystem.IsWindows())
-            Assert.Throws<InvalidDataException>(() => TestBuildGraph.Parse(Evaluation("x.csproj", key, value), "x.csproj", true));
+        Assert.Throws<InvalidDataException>(() => TestBuildGraph.Parse(Evaluation("x.csproj", key, value), "x.csproj", true));
     }
 
     [Fact]

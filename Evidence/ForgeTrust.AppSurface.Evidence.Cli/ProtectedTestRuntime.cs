@@ -647,9 +647,9 @@ internal static class ProtectedTestRuntime
                 actual.Add(stem, identity);
             }
 
-            foreach (var reference in references)
+            foreach (var reference in references.Where(static reference => reference.Culture.Length == 0))
             {
-                if (actual.TryGetValue(reference.Name, out var identity) && reference.Culture.Length == 0)
+                if (actual.TryGetValue(reference.Name, out var identity))
                 {
                     Require(Compatible(reference, identity), "incompatible framework reference");
                 }

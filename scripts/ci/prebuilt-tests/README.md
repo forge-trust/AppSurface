@@ -55,9 +55,12 @@ child and checks teardown, absence of execution and rejection of the old gate.
 Removing the controller directory from its original path must also block admission.
 These destructive controls use disposable fixture files only.
 
-The exercise also checks the unsafe native control before discovery, old-reader
-compatibility and ordinary-policy rollback. The controller checks the MSBuild observation for each
-phase. Stage timings are printed to the console. The protected workflow must
-retain independent pins and use a reviewed controller and protected revision.
+The unsafe native control must produce `ASEVD223` at the native dependencies check.
+The observer must record only restore and build, with no discovery, execution or case
+markers. An earlier Docker or restore failure fails the exercise. The exercise also
+checks old-reader compatibility and ordinary-policy rollback. The controller checks
+the MSBuild observation for each phase. Stage timings are printed to the console.
+The protected workflow must retain independent pins and use a reviewed controller
+and protected revision.
 The pull-request workflow is untrusted candidate smoke and cannot supply trusted
 rollout proof.

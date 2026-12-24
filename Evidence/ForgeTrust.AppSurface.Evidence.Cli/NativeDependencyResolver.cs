@@ -775,6 +775,8 @@ internal static class NativeDependencyResolver
         const ulong dtStrsz = 10;
         const ulong dtSoname = 14;
         const ulong dtRpath = 15;
+        const ulong dtSymbolic = 16;
+        const ulong dtTextrel = 22;
         const ulong dtRunpath = 29;
         const ulong dtFlags = 30;
         const ulong dtFlags1 = 0x6ffffffb;
@@ -802,14 +804,29 @@ internal static class NativeDependencyResolver
                 Require(needed.Count < 256);
                 needed.Add(value);
             }
-            else if (tag is dtStrtab or dtStrsz or dtSoname or dtRpath or dtRunpath or dtFlags or dtFlags1)
+            else if (tag is dtStrtab or dtStrsz or dtSoname or dtRpath or dtSymbolic or dtTextrel
+                or dtRunpath or dtFlags or dtFlags1)
             {
                 Require(single.TryAdd(tag, value));
             }
         }
 
         Require(terminated && single.ContainsKey(dtStrtab) && single.ContainsKey(dtStrsz));
+        // The legacy tags carry the same restrictions as their DT_FLAGS equivalents.
+        // Their presence matters even when the value field is zero.
+        const ulong dfSymbolic = 0x02;
+        const ulong dfTextrel = 0x04;
         var flags = single.GetValueOrDefault(dtFlags);
+        if (single.ContainsKey(dtSymbolic))
+        {
+            flags |= dfSymbolic;
+        }
+
+        if (single.ContainsKey(dtTextrel))
+        {
+            flags |= dfTextrel;
+        }
+
         var flags1 = single.GetValueOrDefault(dtFlags1);
         // The SDK's PIE has DF_SYMBOLIC | DF_BIND_NOW and DF_1_PIE | DF_1_NOW. Its shape alone
         // grants no admission. AddFileAsync checks the entire file against the sealed SDK image.

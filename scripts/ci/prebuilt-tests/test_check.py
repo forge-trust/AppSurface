@@ -66,6 +66,20 @@ sys.exit(0)
                     check.handoff(state)
             self.assertTrue((state / "barrier-expired").exists())
 
+    def test_native_rejection_requires_build_without_discovery_or_markers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = pathlib.Path(directory)
+            commands = state / "commands"
+            for phases in ("", "restore\n", "restore\nbuild\ndiscover\n"):
+                commands.write_text(phases)
+                with self.assertRaises(ValueError):
+                    check.native_rejection(state)
+            commands.write_text("restore\nbuild\n")
+            check.native_rejection(state)
+            (state / "markers").write_text("pass-one\n")
+            with self.assertRaises(ValueError):
+                check.native_rejection(state)
+
     def test_phase_counts_real_commands_and_rejects_rebuild(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

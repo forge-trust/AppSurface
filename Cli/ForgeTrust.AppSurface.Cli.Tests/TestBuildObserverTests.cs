@@ -293,7 +293,7 @@ public sealed class TestBuildObserverTests
     public void Verify_RejectsMalformedEvaluationAndTaskEvidence(string original, string replacement)
     {
         using var scratch = new Scratch();
-        var sample = Sample("discover", Filter);
+        var sample = Sample("discover", Filter).ReplaceLineEndings("\n");
         Assert.Contains(original, sample);
         var log = scratch.Write("discover", sample.Replace(original, replacement, StringComparison.Ordinal));
         Assert.Throws<InvalidDataException>(() => TestBuildObserver.Verify(scratch.Root, "discover", AssemblyPath, Filter));

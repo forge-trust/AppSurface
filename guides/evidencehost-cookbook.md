@@ -285,9 +285,10 @@ Custom loaders and hostile code with access to the controller are outside that b
    Keep the real `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` from the protected job.
    Obtain the protected revision from your trusted checkout step. It can differ from the triggering SHA.
 3. Start from a clean protected Git checkout with no ignored files, links, pre-existing build directories or
-   candidate files. Run the commands below at its root. Supply an existing private parent directory
-   `PROOF_ROOT` and absolute, disjoint, link-free paths for the feed and checkout. Each child of
-   `PROOF_ROOT` in the example must be fresh. Keep every step on this worker in this attempt.
+   candidate files. Run the commands below at its root. Set `PROOF_ROOT` to an existing private
+   directory. Use absolute, link-free paths for `PROOF_ROOT`, the feed and the checkout. All three
+   directories must be distinct, and none may contain another. Each child of `PROOF_ROOT` in the
+   example must be fresh. Keep every step on this worker in this attempt.
 
 ```bash
 set -euo pipefail

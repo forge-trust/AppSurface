@@ -55,9 +55,10 @@ public sealed class NativeDependencyResolverTests
         Assert.Equal(first, await fixture.ValidateAsync());
 
         fixture.Write("private/libchild.so", Elf([], extraTag: (30, 8)));
-        Assert.NotEqual(first, await fixture.ValidateAsync());
+        var afterChildChange = await fixture.ValidateAsync();
+        Assert.NotEqual(first, afterChildChange);
         fixture.ImageFiles[Libc] = Elf([], extraTag: (30, 8));
-        Assert.NotEqual(first, await fixture.ValidateAsync());
+        Assert.NotEqual(afterChildChange, await fixture.ValidateAsync());
     }
 
     [Fact]
@@ -528,7 +529,10 @@ public sealed class NativeDependencyResolverTests
     }
 
     [Theory]
+    [InlineData(16UL, 0UL)] // DT_SYMBOLIC
+    [InlineData(22UL, 0UL)] // DT_TEXTREL
     [InlineData(30UL, 0x02UL)]
+    [InlineData(30UL, 0x04UL)]
     [InlineData(30UL, 0x0aUL)]
     [InlineData(30UL, 0x20UL)]
     [InlineData(0x6ffffffbUL, 0x800UL)]
@@ -549,11 +553,15 @@ public sealed class NativeDependencyResolverTests
         Assert.Matches("^[0-9a-f]{64}$", await fixture.ValidateAsync());
     }
 
-    [Fact]
-    public async Task SymbolicPieRequiresTheExactSdkTemplateAndItsEntireDependencyClosure()
+    [Theory]
+    [InlineData(0x0aUL, null)]
+    [InlineData(0x08UL, 16UL)]
+    [InlineData(0x0aUL, 16UL)]
+    public async Task SymbolicPieRequiresTheExactSdkTemplateAndItsEntireDependencyClosure(ulong flags, ulong? legacyTag)
     {
         using var fixture = new Fixture();
-        var template = Elf(["libc.so.6"], interpreter: true, extraTag: (30, 0x0a), flags1: 0x08000001);
+        var template = Elf(["libc.so.6"], interpreter: true, extraTag: (30, flags), flags1: 0x08000001,
+            legacyTag: legacyTag);
         fixture.Write("app", template);
         await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ValidateAsync());
 
@@ -577,6 +585,7 @@ public sealed class NativeDependencyResolverTests
     [InlineData("no-interpreter")]
     [InlineData("not-pie")]
     [InlineData("extra-flag")]
+    [InlineData("textrel")]
     [InlineData("nodeflib")]
     [InlineData("soname")]
     [InlineData("rpath")]
@@ -592,7 +601,8 @@ public sealed class NativeDependencyResolverTests
             executable: change == "not-pie", interpreter: change != "no-interpreter",
             soname: change == "soname" ? "control.so" : null,
             extraTag: (30, change == "extra-flag" ? 0x2aUL : 0x0aUL),
-            flags1: change == "nodeflib" ? 0x08000801UL : 0x08000001UL);
+            flags1: change == "nodeflib" ? 0x08000801UL : 0x08000001UL,
+            legacyTag: change == "textrel" ? 22UL : null);
         fixture.AppHostDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
         if (change == "image")
         {
@@ -816,7 +826,7 @@ public sealed class NativeDependencyResolverTests
 
     private static byte[] Elf(string[] needed, string? search = null, bool runpath = false,
         bool executable = false, (ulong Tag, ulong Value)? extraTag = null, string? soname = null,
-        bool interpreter = false, string? legacyPath = null, ulong? flags1 = null)
+        bool interpreter = false, string? legacyPath = null, ulong? flags1 = null, ulong? legacyTag = null)
     {
         var bytes = new byte[4096];
         void U16(int offset, ushort value) => BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(offset), value);
@@ -885,6 +895,11 @@ public sealed class NativeDependencyResolverTests
         if (extraTag is { } extra)
         {
             tags.Add(extra);
+        }
+
+        if (legacyTag is { } tag)
+        {
+            tags.Add((tag, 0));
         }
 
         if (flags1 is { } flags)

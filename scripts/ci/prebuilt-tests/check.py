@@ -54,6 +54,14 @@ def markers(state):
     return []
 
 
+def native_rejection(state):
+    """Require the unsafe build to reach validation and stop before discovery."""
+    if (state / "commands").read_text().splitlines() != ["restore", "build"]:
+        raise ValueError("Expected only restore and build for the unsafe native control")
+    if markers(state):
+        raise ValueError("Unexpected case markers")
+
+
 def inventory(source):
     project = source / "tests" / "Pilot.Tests"
     digest = hashlib.sha256()
@@ -123,9 +131,8 @@ def main():
         if actual != ["hidden", "pass-one", "row-1", "row-2"]:
             raise SystemExit("Expected exactly four distinct selected case markers")
         print("Four selected case markers verified")
-    elif action == "no-markers":
-        if markers(root):
-            raise SystemExit("Unexpected case markers")
+    elif action == "native-rejection":
+        native_rejection(root)
     else:
         raise SystemExit("Unknown check")
 

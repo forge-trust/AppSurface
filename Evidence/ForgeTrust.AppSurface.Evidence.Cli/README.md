@@ -143,7 +143,10 @@ The [pinned ARM64 SDK](https://github.com/forge-trust/AppSurface/blob/main/scrip
 template with the ELF `DF_SYMBOLIC` flag. The pilot accepts this executable only when its entire
 SHA-256 matches the single SDK template in the read-only image. Its dependencies still undergo
 the same native checks. A patched copy, a library using that flag, or an apphost used as a
-dependency fails validation. Use the ordinary workflow for customized apphosts.
+dependency fails validation. The legacy [ELF dynamic tags](https://gabi.xinuos.com/elf/08-dynamic.html)
+follow the same rules even when their values are zero. `DT_SYMBOLIC` requires the same template
+match, and the pilot rejects both `DT_TEXTREL` and `DF_TEXTREL`. Use the ordinary workflow for
+customized apphosts.
 
 ### Build configuration and locked restore
 
