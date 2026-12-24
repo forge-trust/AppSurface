@@ -630,16 +630,15 @@ internal sealed partial class CoverageRunWorkflow
     private sealed class TestHostProjectRun(
         CoverageRunWorkflow workflow,
         ProjectRunContext context,
-        CoverageRunProjectExecutionState state,
         CoverageRunTestHostPlan plan,
         CoverageRunDriverInvocation driverInvocation,
         IReadOnlyList<CoverageRunTestResultArtifact> testResults,
         CoverageRunHangPlan hangPlan,
         string logFile)
     {
-        private readonly CoverageRunScheduleEntry _entry = state.Entry;
-        private readonly CoverageRunProject _project = state.Entry.Project;
-        private readonly CoverageReloadPlan _reload = state.Reload;
+        private readonly CoverageRunScheduleEntry _entry = context.State.Entry;
+        private readonly CoverageRunProject _project = context.State.Entry.Project;
+        private readonly CoverageReloadPlan _reload = context.State.Reload;
         private readonly CoverageArtifactInventory? _inventory = context.Request.ArtifactSession?.Inventory;
         private readonly string _hostsDirectory = PathUtils.PathUnder(driverInvocation.ProjectOutputDirectory, "hosts");
 

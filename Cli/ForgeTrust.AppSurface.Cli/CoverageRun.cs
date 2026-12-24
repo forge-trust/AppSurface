@@ -2622,18 +2622,20 @@ internal sealed partial class CoverageRunWorkflow
     // The project slot and producer deadline span both children. Build without the fallback,
     // then reserve a separate lease for the sole test invocation only after a successful build.
     private async Task<CoverageRunProcessResult> BuildBeforeReloadCheckAsync(
-        ProjectRunContext context, CoverageRunProjectExecutionState state, CoverageRunOperation operation, string logFile)
+        ProjectRunContext context, CoverageRunOperation operation, string logFile)
     {
-        var (request, resolution, _, _, _, _, _, _, _, cancellationToken) = context;
-        var inputs = state.Reload.Inputs;
-        var project = state.Entry.Project;
+        var request = context.Request;
+        var inputs = context.State.Reload.Inputs;
+        var project = context.State.Entry.Project;
+        var cancellationToken = context.CancellationToken;
         var args = new List<string> { "build", project.FullPath, "--configuration", request.Configuration, "-v", request.Verbosity };
         if (request.NoRestore || inputs.NoRestore) args.Add("--no-restore");
         if (request.RequireRebuild) args.Add("--no-incremental");
         args.AddRange(inputs.BuildArguments);
         operation.Transition("building");
         var result = await _dependencies.ProcessRunner.RunAsync(
-            new CoverageRunProcessRequest("dotnet", args, resolution.SolutionDirectory, logFile, operation.ObserveBytes, operation.ReserveProcess())
+            new CoverageRunProcessRequest("dotnet", args, context.Resolution.SolutionDirectory, logFile,
+                operation.ObserveBytes, operation.ReserveProcess())
             {
                 EnvironmentOverrides = inputs.EnvironmentOverrides,
             }, cancellationToken);
@@ -2644,8 +2646,10 @@ internal sealed partial class CoverageRunWorkflow
 
     // Charge any separate build against the deadline before computing the test's blame timeout.
     private static (CoverageRunHangPlan HangPlan, CoverageRunDriverInvocation Invocation) BeginTestInvocation(
-        CoverageRunRequest request, string projectOutputDirectory, CoverageRunProjectExecutionState state)
+        ProjectRunContext context, string projectOutputDirectory)
     {
+        var request = context.Request;
+        var state = context.State;
         var hangPlan = CoverageRunHangPolicy.Plan(request);
         var invocation = CoverageRunDriverStrategy.CreateInvocation(request, projectOutputDirectory, hangPlan);
         var invocationDirectory = invocation.RawResultsDirectory;
@@ -2658,14 +2662,16 @@ internal sealed partial class CoverageRunWorkflow
     }
 
     private async Task<(int ExitCode, CoverageRunDriverNormalization Normalization, CoverageRunDriverInvocation? Invocation)> RunSingleHostAsync(
-        ProjectRunContext context, CoverageRunProjectExecutionState state, CoverageRunOperation operation,
+        ProjectRunContext context, CoverageRunOperation operation,
         string projectOutputDirectory, string logFile, IReadOnlyList<CoverageRunTestResultArtifact> testResults,
         CoverageResourceGrant? grant)
     {
-        var (request, resolution, outputDirectory, _, skipBuildDuringTests, _, _, supervisor, _, cancellationToken) = context;
+        var request = context.Request;
+        var state = context.State;
+        var cancellationToken = context.CancellationToken;
         var project = state.Entry.Project;
-        var build = state.Reload.RequiresSeparateBuild && !skipBuildDuringTests && !state.Reload.Inputs.NoBuild
-            ? await BuildBeforeReloadCheckAsync(context, state, operation, logFile)
+        var build = state.Reload.RequiresSeparateBuild && !context.SkipBuildDuringTests && !state.Reload.Inputs.NoBuild
+            ? await BuildBeforeReloadCheckAsync(context, operation, logFile)
             : null;
         if (build is { ExitCode: not 0 })
         {
@@ -2677,20 +2683,22 @@ internal sealed partial class CoverageRunWorkflow
         var reload = state.Reload;
         if (build is not null)
         {
-            var current = await RevalidateReloadAsync(request, resolution with { Projects = [project] }, supervisor, cancellationToken);
+            var current = await RevalidateReloadAsync(
+                request, context.Resolution with { Projects = [project] }, context.Supervisor, cancellationToken);
             reload = current[project.FullPath];
         }
 
-        var (hangPlan, driverInvocation) = BeginTestInvocation(request, projectOutputDirectory, state);
+        var (hangPlan, driverInvocation) = BeginTestInvocation(context, projectOutputDirectory);
         var args = CreateTestArguments(build is null ? request : request with { NoRestore = true },
-            project, driverInvocation, testResults, skipBuildDuringTests || build is not null, hangPlan, reload);
+            project, driverInvocation, testResults, context.SkipBuildDuringTests || build is not null, hangPlan, reload);
         var environment = request.ResourceInputs?.EnvironmentOverrides;
         var processResult = await RunVerifiedCommandAsync(context, args, logFile, operation, grant,
             environmentOverrides: reload.IsMixed ? CoverageReloadPlan.WithFallback(environment) : environment,
             appendOutput: build is not null);
-        InspectHangDiagnostics(state, outputDirectory);
+        InspectHangDiagnostics(state, context.OutputDirectory);
         operation.Transition("finalizing");
-        return (processResult.ExitCode, await NormalizeProjectAsync(request, driverInvocation, supervisor, cancellationToken), driverInvocation);
+        var normalization = await NormalizeProjectAsync(request, driverInvocation, context.Supervisor, cancellationToken);
+        return (processResult.ExitCode, normalization, driverInvocation);
     }
 
     private async Task<CoverageProjectRunResult> RunProjectAsync(ProjectRunContext context)
@@ -2805,12 +2813,11 @@ internal sealed partial class CoverageRunWorkflow
         {
             (exitCode, normalization, cleanupLogPath, testHostResults) = await ObserveProducerAsync(async () =>
             {
-                var (hangPlan, driverInvocation) = BeginTestInvocation(request, projectOutputDirectory, state);
+                var (hangPlan, driverInvocation) = BeginTestInvocation(context, projectOutputDirectory);
                 invocationDirectory = driverInvocation.RawResultsDirectory;
                 var hosted = await new TestHostProjectRun(
                     workflow: this,
                     context: context,
-                    state: state,
                     plan: testHostPlan,
                     driverInvocation: driverInvocation,
                     testResults: testResults,
@@ -2837,7 +2844,7 @@ internal sealed partial class CoverageRunWorkflow
             (exitCode, normalization, cleanupLogPath, testHostResults) = await ObserveProducerAsync(async () =>
             {
                 var (code, result, invocation) = await RunSingleHostAsync(
-                    context, state, operation, projectOutputDirectory, logFile, testResults, single ?? observed);
+                    context, operation, projectOutputDirectory, logFile, testResults, single ?? observed);
                 invocationDirectory = invocation?.RawResultsDirectory;
                 if (invocation is null) testResults = [];
                 return (code, result, null);
