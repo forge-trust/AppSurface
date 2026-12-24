@@ -4,6 +4,8 @@ on:
   pull_request:
     branches:
       - main
+      - codex/950-full-base
+      - codex/950-scoped-base
   push:
     branches:
       - main
