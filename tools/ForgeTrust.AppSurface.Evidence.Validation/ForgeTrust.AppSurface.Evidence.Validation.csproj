@@ -11,6 +11,7 @@
     <Reference Include="Microsoft.Build.Framework" HintPath="$(MSBuildToolsPath)/Microsoft.Build.Framework.dll" />
     <Reference Include="Microsoft.Build" HintPath="$(MSBuildToolsPath)/Microsoft.Build.dll" Private="false" />
     <Compile Include="../shared/NativeCoverageProducerInventory.cs" Link="Shared/NativeCoverageProducerInventory.cs" />
+    <Compile Include="../ForgeTrust.AppSurface.PackageIndex/PackageProjectBatch.cs" Link="Shared/PackageProjectBatch.cs" />
     <Compile Include="../shared/KeycloakCoverageCompilerInputs.cs" Link="Shared/KeycloakCoverageCompilerInputs.cs" />
     <Compile Include="../ForgeTrust.AppSurface.Coverage.Dogfood/NativeCoverageTestInventory.cs" Link="Shared/NativeCoverageTestInventory.cs" />
     <EmbeddedResource Include="../../.github/workflows/native-coverage-test-projects.txt" LogicalName="ForgeTrust.AppSurface.Coverage.Dogfood.native-coverage-test-projects.txt" />

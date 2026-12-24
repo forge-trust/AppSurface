@@ -1105,8 +1105,11 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        await GitAsync(fixture.Root, "branch", "comparison");
-        options = options with { Base = "comparison" };
+        if (reason == "comparison")
+        {
+            await GitAsync(fixture.Root, "branch", "comparison");
+            options = options with { Base = "comparison" };
+        }
         var runs = 0;
         var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {
@@ -1717,7 +1720,7 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
         var replaceInput = false;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             var result = await BuildCompleteProofAsync(runOptions, token);
             if (replaceInput)
@@ -1765,7 +1768,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var options = ManagedOptions(fixture, scope: "coverage");
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
         var destination = TestPathUtils.PathUnder(retained, "latest.zip");
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             var manifest = await BuildCompleteProofAsync(runOptions, token);
             Directory.CreateDirectory(destination);
@@ -1800,7 +1803,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var options = ManagedOptions(fixture, scope: "coverage");
         using var cancellation = new CancellationTokenSource();
         var cancelAfterCollection = false;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             var result = await BuildCompleteProofAsync(runOptions, token);
             if (cancelAfterCollection)
@@ -1833,7 +1836,7 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, execution) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, execution) =>
         {
             var managed = execution.ManagedRun;
             Assert.Equal(TestPathUtils.PathUnder(retained, ".scratch", "package-restore"), managed.PackageRestoreCache);
@@ -1942,7 +1945,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var options = ManagedOptions(fixture, scope: "coverage");
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             started.TrySetResult();
             await release.Task.WaitAsync(TimeSpan.FromSeconds(20), token);

@@ -127,6 +127,12 @@ internal sealed class RepositoryGitChanges
     internal static async Task<IReadOnlyList<string>> ListIgnoredPathsAsync(string root, CancellationToken cancellationToken)
     {
         var paths = ParseFields(await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"));
+        // TestResults always gets a file-level query below. Checking whether its collapsed directory
+        // is itself ignored cannot affect that inventory and often costs an entire check-ignore process.
+        var resultsDirectory = RepositoryEvidenceOutputLayout.TestResultsDirectory;
+        var comparison = RepositoryPackageProjectPaths.PathComparison;
+        var resultsPrefix = resultsDirectory + "/";
+        var inspectResults = paths.RemoveAll(path => path.StartsWith(resultsPrefix, comparison)) > 0;
         var directories = paths.Where(path => path.EndsWith('/')).ToArray();
         if (directories.Length > 0)
         {
@@ -140,10 +146,7 @@ internal sealed class RepositoryGitChanges
             paths.RemoveAll(path => path.EndsWith('/') && !ignored.Contains(path));
         }
 
-        var resultsDirectory = RepositoryEvidenceOutputLayout.TestResultsDirectory;
-        var comparison = RepositoryPackageProjectPaths.PathComparison;
-        var resultsPrefix = resultsDirectory + "/";
-        if (!paths.Any(path => path.StartsWith(resultsPrefix, comparison)))
+        if (!inspectResults)
             return paths;
 
         // Package discovery can read ignored projects elsewhere in TestResults. Exclude the large
@@ -153,7 +156,6 @@ internal sealed class RepositoryGitChanges
             RepositoryPackageProjectPaths.LocalEvidenceScratchName;
         var testResults = await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--",
             $":({literal}){resultsDirectory}", $":(exclude,{literal}){scratchPath}");
-        paths.RemoveAll(path => path.StartsWith(resultsPrefix, comparison));
         var localPrefix = RepositoryEvidenceOutputLayout.LocalManagedDirectory + "/";
         var retainedArchives = LocalEvidenceArchive.RetainedArchiveFileNames
             .Select(name => localPrefix + name)
@@ -249,9 +251,10 @@ internal sealed class RepositoryGitChanges
     private static async Task<RepositoryChangeSet> CollectCommittedPathPolicyRangeAsync(string repository,
         string target, string head, CancellationToken ct)
     {
-        await GitText(repository, ct, "--no-replace-objects", "cat-file", "-e", target + "^{commit}");
+        // merge-base resolves both inputs as commits and returns the actual base object. Both callers
+        // bind head to the checkout's verified commit. Keep the event check after the diff to catch drift.
         var @base = await UniqueMergeBaseAsync(repository, target, head, ct);
-        var paths = Canonicalize(await Diff(repository, @base, head, ct, ["--no-replace-objects"]));
+        var paths = await ReadNameStatusAsync(repository, ct, [@base, head], "--no-replace-objects");
         return new(head, @base, paths, DigestInventory(head, @base, paths));
     }
 
@@ -318,13 +321,14 @@ internal sealed class RepositoryGitChanges
         return StrictUtf8.GetString(bytes);
     }
 
-    /// <summary>Materializes raw blobs from a committed tree into an empty path-policy workspace.</summary>
+    /// <summary>Publishes independent Debug and Release trees from one verified Git batch.</summary>
     /// <param name="repository">The Git repository that owns the snapshot's objects.</param>
     /// <param name="snapshot">The pinned commit and file inventory to materialize.</param>
-    /// <param name="destination">The fresh or empty directory that will receive the files.</param>
+    /// <param name="destination">The fresh or empty parent that will receive both configuration directories.</param>
     /// <param name="scratch">The existing directory in which to stage the materialized tree.</param>
     /// <param name="ct">Cancels materialization and cleans up the staging directory.</param>
-    /// <remarks>Git's batch object stream bypasses archive attributes and checkout conversions.</remarks>
+    /// <remarks>Git's batch stream bypasses archive attributes and checkout conversions. Stage both
+    /// trees together so a failed read, write or identity check cannot publish either configuration.</remarks>
     internal static async Task MaterializePathPolicyTreeAsync(string repository, RepositoryTreeSnapshot snapshot,
         string destination, string scratch, CancellationToken ct)
     {
@@ -356,6 +360,8 @@ internal sealed class RepositoryGitChanges
         Directory.CreateDirectory(staging);
         try
         {
+            Directory.CreateDirectory(PathUtils.PathUnder(staging, PathPolicyScanSnapshot.Release));
+            Directory.CreateDirectory(PathUtils.PathUnder(staging, PathPolicyScanSnapshot.Debug));
             if (blobs.Count > 0) await MaterializePathPolicyBlobsAsync(root, blobs, staging, ct);
             ct.ThrowIfCancellationRequested();
 
@@ -429,11 +435,12 @@ internal sealed class RepositoryGitChanges
     /// <summary>Validates and writes raw Git batch-object responses for the requested blobs.</summary>
     /// <param name="output">The caller-owned cat-file batch response stream.</param>
     /// <param name="blobs">The ordered blob identities and destination details expected in the response.</param>
-    /// <param name="staging">The empty workspace root that receives validated blob bytes.</param>
+    /// <param name="staging">Private parent of the Release and Debug trees. Discard the entire parent on failure.</param>
     /// <param name="cancellationToken">Cancels reads and writes for this batch.</param>
     /// <returns>A task that completes after every response has been validated and written.</returns>
     /// <remarks>
-    /// The response is bounded. Headers and terminators are checked, and each blob hash is verified before success.
+    /// Checks the bounded stream, headers, terminators and blob hashes once. Each chunk goes to
+    /// two separate files before the buffer is reused. SDK targets can rewrite either copy independently.
     /// </remarks>
     internal static async Task ReadCatFileObjectsAsync(Stream output, IReadOnlyList<PathPolicyBlob> blobs,
         string staging, CancellationToken cancellationToken)
@@ -457,12 +464,12 @@ internal sealed class RepositoryGitChanges
                     throw new InvalidOperationException("Path policy Git object output exceeded its size limit.");
                 totalOutputBytes += recordOverhead + blobLength;
 
-                var fullPath = PathUtils.PathUnder(staging, blob.Path);
-                Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+                var releasePath = PathUtils.PathUnder(staging, PathPolicyScanSnapshot.Release, blob.Path);
+                var debugPath = PathUtils.PathUnder(staging, PathPolicyScanSnapshot.Debug, blob.Path);
                 using var hash = IncrementalHash.CreateHash(blob.ObjectId.Length == 40 ? HashAlgorithmName.SHA1 : HashAlgorithmName.SHA256);
                 hash.AppendData(Encoding.ASCII.GetBytes(FormattableString.Invariant($"blob {blobLength}\0")));
-                await using (var destination = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                    32768, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                await using (var release = CreateOutput(releasePath))
+                await using (var debug = CreateOutput(debugPath))
                 {
                     var remaining = blobLength;
                     while (remaining > 0)
@@ -471,10 +478,13 @@ internal sealed class RepositoryGitChanges
                         var read = await output.ReadAsync(buffer.AsMemory(0, wanted), cancellationToken);
                         if (read == 0) throw new EndOfStreamException($"Git object data ended early for '{blob.Path}'.");
                         hash.AppendData(buffer.AsSpan(0, read));
-                        await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                        var chunk = buffer.AsMemory(0, read);
+                        await release.WriteAsync(chunk, cancellationToken);
+                        await debug.WriteAsync(chunk, cancellationToken);
                         remaining -= read;
                     }
-                    await destination.FlushAsync(cancellationToken);
+                    await release.FlushAsync(cancellationToken);
+                    await debug.FlushAsync(cancellationToken);
                 }
 
                 if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(blob.ObjectId, StringComparison.OrdinalIgnoreCase))
@@ -484,12 +494,20 @@ internal sealed class RepositoryGitChanges
 
                 if (blob.IsExecutable && !OperatingSystem.IsWindows())
                 {
-                    var mode = File.GetUnixFileMode(fullPath);
-                    File.SetUnixFileMode(fullPath, mode | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+                    const UnixFileMode execute = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+                    File.SetUnixFileMode(releasePath, File.GetUnixFileMode(releasePath) | execute);
+                    File.SetUnixFileMode(debugPath, File.GetUnixFileMode(debugPath) | execute);
                 }
             }
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
+
+        static FileStream CreateOutput(string path)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            return new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                32768, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
     }
 
     private static async Task<int> ReadCatFileHeaderAsync(Stream stream, char[] header, byte[] singleByte, CancellationToken ct)
@@ -577,14 +595,12 @@ internal sealed class RepositoryGitChanges
     internal static Task<string> ReadIdentityAsync(string repository, CancellationToken cancellationToken, params string[] arguments) =>
         GitText(Path.GetFullPath(repository), cancellationToken, arguments);
 
-    private static async Task<IReadOnlyList<NormalizedDiffPath>> Diff(string root, string @base, string head, CancellationToken ct,
-        string[]? gitOptions = null)
+    private static async Task<IReadOnlyList<NormalizedDiffPath>> Diff(string root, string @base, string head, CancellationToken ct)
     {
-        gitOptions ??= [];
-        var actual = await GitText(root, ct, [.. gitOptions, "rev-parse", "--verify", head + "^{commit}"]);
+        var actual = await GitText(root, ct, "rev-parse", "--verify", head + "^{commit}");
         if (!actual.Equals(head, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Event head cannot be resolved to the requested commit.");
-        await GitText(root, ct, [.. gitOptions, "cat-file", "-e", @base + "^{commit}"]);
-        return await ReadNameStatusAsync(root, ct, [@base, head], gitOptions: gitOptions);
+        await GitText(root, ct, "cat-file", "-e", @base + "^{commit}");
+        return await ReadNameStatusAsync(root, ct, [@base, head]);
     }
 
     // Use the same rename and copy detection for committed, staged and unstaged files.

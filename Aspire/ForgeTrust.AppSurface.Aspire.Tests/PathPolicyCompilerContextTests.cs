@@ -806,11 +806,12 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
-    public async Task LoadAsync_UsesCapturedCompilerSourcesWhenPostBuildCompileItemsChange()
+    public async Task LoadAsync_CapturesSourcesAddedBeforeCoreCompileAndIgnoresPostBuildChanges()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
         const string source = "Project/Input.cs";
+        const string expanded = "Late/Inputs.csproj";
         WriteFile(snapshot, "Project/Inputs.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
@@ -824,39 +825,38 @@ public sealed class PathPolicyCompilerContextTests
             """);
         WriteFile(snapshot, source, "public sealed class CompilerInput { }");
 
-        var context = Assert.Single(await scratch.LoadAsync([source]));
-
-        Assert.Equal(source, context.Path);
-        Assert.Equal("CompilerInput", GetDeclaredTypeName(context));
-    }
-
-    [Theory]
-    [InlineData("Shared/LateSource.cs")]
-    [InlineData("Shared/LateSource.CS")]
-    public async Task LoadAsync_ExpandsCompileInputsAddedBeforeCoreCompile(string source)
-    {
-        using var scratch = new ScratchDirectory();
-        var snapshot = scratch.Snapshot;
-        const string project = "Project/Inputs.csproj";
-        WriteFile(snapshot, project, $"""
+        // Keep this owner empty at inventory time. Distinct names also work on case-insensitive volumes.
+        WriteFile(snapshot, expanded, """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
                 <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
               </PropertyGroup>
               <Target Name="AddLateCompileInput" BeforeTargets="CoreCompile">
-                <ItemGroup><Compile Include="../{source}" /></ItemGroup>
+                <ItemGroup>
+                  <Compile Include="../Shared/Late.cs" />
+                  <Compile Include="../Shared/Upper.CS" />
+                </ItemGroup>
               </Target>
             </Project>
             """);
-        WriteFile(snapshot, source, "public sealed class LateCompilerInput { }");
+        WriteFile(snapshot, "Shared/Late.cs", "public sealed class LateCompilerInput { }");
+        WriteFile(snapshot, "Shared/Upper.CS", "public sealed class UpperCompilerInput { }");
 
-        var contexts = await scratch.LoadAsync([], expandOwners: [project]);
+        var contexts = await scratch.LoadAsync([source], expandOwners: [expanded]);
 
-        var context = Assert.Single(contexts);
-        Assert.Equal(source, context.Path);
-        Assert.True(context.ExpandedOwner);
-        Assert.Equal("LateCompilerInput", GetDeclaredTypeName(context));
+        Assert.Equal([source, "Shared/Late.cs", "Shared/Upper.CS"], contexts.Select(context => context.Path));
+        Assert.Equal(["CompilerInput", "LateCompilerInput", "UpperCompilerInput"], contexts.Select(GetDeclaredTypeName));
+        Assert.False(contexts[0].ExpandedOwner);
+        Assert.Equal("Project/Inputs.csproj", contexts[0].Owner.EntryPath);
+        Assert.All(contexts.Skip(1), context =>
+        {
+            Assert.True(context.ExpandedOwner);
+            Assert.Equal(expanded, context.Owner.EntryPath);
+        });
+        Assert.Same(contexts[1].Model.Compilation, contexts[2].Model.Compilation);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 0, ForcedCaptures: 0),
+            scratch.Stages);
     }
 
     [Fact]
@@ -996,17 +996,15 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal([direct], inner.ProjectReferences);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LoadAsync_ExpandsConsumersWithAReferenceVisibleOnlyDuringDiscovery(bool responseFile)
+    [Fact]
+    public async Task LoadAsync_ExpandsConsumersWithAReferenceVisibleOnlyDuringDiscovery()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
         const string project = "Library/Library.csproj";
         WriteFile(snapshot, project, MinimalSdkProject);
         WriteFile(snapshot, "Library/Library.cs", "public class Library { }");
-        WriteFile(snapshot, "Consumer/Consumer.csproj", """
+        const string consumer = """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <IncludeLibrary Condition="'$(TargetFramework)' == ''">true</IncludeLibrary>
@@ -1016,14 +1014,20 @@ public sealed class PathPolicyCompilerContextTests
                 <ProjectReference Include="../Library/Library.csproj" />
               </ItemGroup>
             </Project>
-            """);
+            """;
+        // Expand from the library. Each consumer needs its own discovery-only edge to be selected.
+        WriteFile(snapshot, "Consumer/Consumer.csproj", consumer);
         WriteFile(snapshot, "Consumer/Consumer.cs", "public class Consumer { }");
-        if (responseFile)
-            WriteFile(snapshot, "Consumer/Directory.Build.rsp", "-p:DefineConstants=FROM_RESPONSE");
+        WriteFile(snapshot, "Response/Response.csproj", consumer);
+        WriteFile(snapshot, "Response/Directory.Build.rsp", "-p:DefineConstants=FROM_RESPONSE");
+        WriteFile(snapshot, "Response/Response.cs", "public class Response { }");
+        WriteFile(snapshot, "Unrelated/Unrelated.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Unrelated/Unrelated.cs", "public class Unrelated { }");
 
         var contexts = await scratch.LoadAsync([], expandOwners: [project]);
 
-        Assert.Equal(["Consumer", "Library"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(["Consumer", "Library", "Response"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(2, scratch.Stages.ResponseFileQueries);
     }
 
     [Theory]
@@ -1183,52 +1187,60 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Empty(Directory.EnumerateFiles(scratch.Snapshot, ".path-policy-*.json"));
     }
 
-    [Theory]
-    [InlineData("First/Directory.Build.rsp", "compiler,outputs")]
-    [InlineData("First/Directory.Build.rsp", "compiler;outputs")]
-    [InlineData("First/Directory.Build.rsp", "compiler%3Boutputs")]
-    [InlineData("First/MSBuild.rsp", "compiler,outputs")]
-    public async Task LoadAsync_IsolatesResponseFileAndBatchCapturesInEscapedScratch(string responseFile, string scratchName)
+    [Fact]
+    public async Task LoadAsync_IsolatesResponseFileAndBatchCapturesInEscapedScratch()
     {
-        using var scratch = new ScratchDirectory(scratchName);
-        // Both paths must keep the entire scratch name. Truncation would replace this sibling.
-        var sibling = TestPathUtils.PathUnder(scratch.Root, "compiler");
-        await File.WriteAllTextAsync(sibling, "preserve");
+        using var scratch = new ScratchDirectory("compiler%3Boutputs;batch,items");
+        // Guard both delimiter boundaries and the path produced by decoding the literal percent escape.
+        string[] siblings = ["compiler", "compiler%3Boutputs", "compiler%3Boutputs;batch", "compiler;outputs;batch,items"];
+        foreach (var sibling in siblings)
+            WriteFile(scratch.Root, sibling, "preserve");
         var snapshot = scratch.Snapshot;
-        const string source = "First/Source.cs";
-        WriteFile(snapshot, responseFile, "-p:DefineConstants=FROM_RESPONSE");
-        foreach (var name in new[] { "First", "Second", "Third" })
+        WriteFile(snapshot, "First/Directory.Build.rsp", "-p:DefineConstants=FROM_DIRECTORY");
+        WriteFile(snapshot, "Second/MSBuild.rsp", "-p:DefineConstants=FROM_PROJECT");
+        foreach (var name in new[] { "First", "Second", "Third", "Fourth" })
             WriteFile(snapshot, $"{name}/{name}.csproj", MinimalSdkProject);
-        WriteFile(snapshot, source, """
+        WriteFile(snapshot, "First/Source.cs", """
             public class First
             {
-            #if FROM_RESPONSE
+            #if FROM_DIRECTORY && !FROM_PROJECT
                 public string Build(string root) => System.IO.Path.Combine(root, "child");
             #endif
             }
             """);
         WriteFile(snapshot, "Second/Source.cs", """
-            #if FROM_RESPONSE
+            public class Second
+            {
+            #if FROM_PROJECT && !FROM_DIRECTORY
+                public string Build(string root) => System.IO.Path.Combine(root, "child");
+            #endif
+            }
+            """);
+        WriteFile(snapshot, "Third/Source.cs", """
+            #if FROM_DIRECTORY || FROM_PROJECT
             #error The response file belongs to the other project.
             #endif
-            public class Second { }
+            public class Third { }
             """);
-        WriteFile(snapshot, "Third/Source.cs", "public class Third { }");
+        WriteFile(snapshot, "Fourth/Source.cs", "public class Fourth { }");
 
         var progress = new List<string>();
-        var contexts = await scratch.LoadAsync([source, "Second/Source.cs", "Third/Source.cs"], reportProgress: progress.Add);
+        var contexts = await scratch.LoadAsync(["First/Source.cs", "Second/Source.cs", "Third/Source.cs", "Fourth/Source.cs"],
+            reportProgress: progress.Add);
 
-        Assert.Equal("preserve", await File.ReadAllTextAsync(sibling));
-        Assert.Equal(["captured project context 1", "captured project context 2", "captured project context 3"],
+        foreach (var sibling in siblings)
+            Assert.Equal("preserve", await File.ReadAllTextAsync(TestPathUtils.PathUnder(scratch.Root, sibling)));
+        Assert.Equal(Enumerable.Range(1, 4).Select(index => $"captured project context {index}"),
             progress.Where(message => message.StartsWith("captured project context ", StringComparison.Ordinal)));
-        Assert.Equal(["First", "Second", "Third"], contexts.Select(GetDeclaredTypeName));
-        var finding = Assert.Single(PathPolicyRules.Scan(contexts[0].Model, CancellationToken.None));
-        Assert.Equal("Path.Combine", finding.Rule);
-        var stages = scratch.Stages;
-        Assert.Equal(3, stages.Inventory);
-        Assert.Equal(2, stages.ResponseFileQueries);
-        Assert.Equal(1, stages.Batches);
-        Assert.Equal(1, stages.Individual);
+        Assert.Equal(["First", "Fourth", "Second", "Third"], contexts.Select(GetDeclaredTypeName));
+        foreach (var path in new[] { "First/Source.cs", "Second/Source.cs" })
+        {
+            var context = Assert.Single(contexts, item => item.Path == path);
+            var finding = Assert.Single(PathPolicyRules.Scan(context.Model, CancellationToken.None));
+            Assert.Equal("Path.Combine", finding.Rule);
+        }
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 5, Batches: 1, Individual: 2, ForcedCaptures: 0,
+            ResponseFileQueries: 4), scratch.Stages);
     }
 
     [Fact]
@@ -1883,14 +1895,17 @@ public sealed class PathPolicyCompilerContextTests
         if (individualCaller)
             WriteFile(snapshot, "zCaller/MSBuild.rsp", "-p:DefineConstants=INDIVIDUAL");
 
-        // Only the later net10.0 restore exposes Parent. Child's generated attributes would enter its glob.
+        // Restoring the net10.0 caller exposes Parent. Child's generated attributes would enter its glob.
         var contexts = await scratch.LoadAsync(["First/Source.cs", "zCaller/Source.cs", "zPeer/Source.cs"],
             expandOwners: ["src/nested/Child.csproj"]);
 
         Assert.Equal(["First", "Child", "Caller", "Peer"], contexts.Select(GetDeclaredTypeName));
         Assert.NotNull(contexts[2].Model.Compilation.GetTypeByMetadataName("Parent"));
         var stages = scratch.Stages;
-        Assert.Equal(individualCaller ? 3 : 2, stages.Restores);
+        // Both frameworks share a traversal unless the caller's response file requires individual builds.
+        Assert.Equal(individualCaller ? 3 : 1, stages.Restores);
+        Assert.Equal(["netstandard2.0", "netstandard2.0", "net10.0", "net10.0"],
+            contexts.Select(context => context.Owner.TargetFramework));
         Assert.Equal(1, stages.Batches);
         Assert.Equal(2, stages.Individual);
     }
@@ -2195,6 +2210,15 @@ public sealed class PathPolicyCompilerContextTests
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
 
+        // A warm owner still performs its normal restore. Count the real SDK target so a
+        // redundant restore hidden inside the forced compiler retry also fails this test.
+        WriteFile(snapshot, "Directory.Build.targets", """
+            <Project>
+              <Target Name="CountRestores" BeforeTargets="Restore">
+                <WriteLinesToFile File="$(MSBuildProjectDirectory)/restores.txt" Lines="$(MSBuildProjectName)" />
+              </Target>
+            </Project>
+            """);
         WriteFile(snapshot, "Contracts/Contracts.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
@@ -2257,6 +2281,10 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(0, stages.Batches);
         Assert.Equal(3, stages.Individual);
         Assert.True(stages.ForcedCaptures > 0);
+        Assert.Equal(Enumerable.Repeat("Contracts", 4),
+            File.ReadAllLines(TestPathUtils.PathUnder(snapshot, "Contracts", "restores.txt")));
+        Assert.Equal(Enumerable.Repeat("Consumer", 2),
+            File.ReadAllLines(TestPathUtils.PathUnder(snapshot, "Consumer", "restores.txt")));
     }
 
     [Fact]

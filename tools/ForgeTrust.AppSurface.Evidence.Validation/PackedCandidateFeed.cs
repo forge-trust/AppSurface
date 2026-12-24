@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.PackageIndex;
 using static ForgeTrust.AppSurface.Evidence.Validation.PackedCandidatePackages;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
@@ -22,17 +23,48 @@ internal static class PackedCandidateFeed
     /// <param name="SourceCommit">Full source commit to write into every built package.</param>
     /// <param name="Selection">Selects the project set and whether the destination must already hold the neutral feed.</param>
     /// <param name="ToolArchive">Optional same-version CLI archive to copy when creating a fresh feed.</param>
-    /// <param name="LogDirectory">Destination for per-project logs. Defaults to a directory under the feed.</param>
+    /// <param name="LogDirectory">Destination for one log per pack invocation. Defaults to a directory under the feed.</param>
     /// <param name="NoRestore">Uses assets already restored by the calling test project.</param>
     internal sealed record Request(string Repository, string Dotnet, string Output, string Version, string SourceCommit,
         Mode Selection, string? ToolArchive = null, string? LogDirectory = null, bool NoRestore = false)
     {
-        /// <summary>Identifies libraries already built by the first pack in a fresh, source-built reuse feed.</summary>
-        /// <remarks>Only the CLI's verified project graph can reuse those Release binaries. A supplied
-        /// archive, a prior feed or a successful restore alone cannot establish that they were built.</remarks>
-        internal bool ReusesToolBuild(Package package) =>
-            Selection == Mode.Reuse && ToolArchive is null && package != Tool
-            && BundledToolPackageIds.Contains(package.Id, StringComparer.Ordinal);
+        /// <summary>Orders the projects for a fresh source-built reuse feed, with each build before its dependency packs.</summary>
+        /// <param name="projects">The selected catalog entries. Bundled libraries keep their relative order.</param>
+        /// <returns>Pack steps that reuse outputs only after their source project appears in this plan.</returns>
+        /// <remarks>
+        /// The CLI supplies its bundled libraries. Aspire builds Readiness via a direct project reference.
+        /// Execute in order and stop on the first failure. An existing archive or restore alone proves neither build.
+        /// </remarks>
+        internal IEnumerable<(Package Project, bool NoBuild)> PackSteps(IReadOnlyList<Package> projects)
+        {
+            if (Selection != Mode.Reuse || ToolArchive is not null)
+            {
+                foreach (var project in projects)
+                    yield return (project, false);
+                yield break;
+            }
+
+            // Finish packing the CLI's own outputs before Aspire can rebuild any shared references.
+            var builtTool = false;
+            var builtAspire = false;
+            foreach (var project in projects.OrderBy(PackOrder))
+            {
+                var fromTool = builtTool && BundledToolPackageIds.Contains(project.Id, StringComparer.Ordinal);
+                yield return (project, fromTool || (builtAspire && project.Id == ReadinessId));
+                builtTool |= project == Tool;
+                builtAspire |= project.Id == AspireId;
+            }
+
+            // The package catalog also defines admission order, which need not follow build dependencies.
+            static int PackOrder(Package project) => project.Id switch
+            {
+                ToolId => 0,
+                _ when BundledToolPackageIds.Contains(project.Id, StringComparer.Ordinal) => 1,
+                AspireId => 2,
+                ReadinessId => 3,
+                _ => 4,
+            };
+        }
 
         /// <summary>Rejects invalid option values without reading the checkout or the feed's contents.</summary>
         /// <remarks><see cref="PrepareAsync"/> calls this first for every caller. Checks on existing archives stay in preparation.</remarks>
@@ -79,8 +111,12 @@ internal static class PackedCandidateFeed
             File.Copy(suppliedArchive, PathUtils.PathUnder(feed, Tool.ArchiveName(request.Version)));
         var logs = request.LogDirectory ?? PathUtils.PathUnder(feed, "pack-logs");
         Directory.CreateDirectory(logs);
-        foreach (var package in plan.ProjectsToPack)
-            await PackAsync(package, request, feed, logs, cancellationToken).ConfigureAwait(false);
+        var steps = request.PackSteps(plan.ProjectsToPack);
+        foreach (var group in PackageProjectBatch.Group(request.Repository, steps,
+            step => step.NoBuild ? step.Project.ProjectPath : null, PackageProjectBatch.PackLimit))
+        {
+            await PackAsync(group, request, feed, logs, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     // Keep the tool first. Only a successful CLI pack can supply the following dependency packs.
@@ -105,25 +141,47 @@ internal static class PackedCandidateFeed
                 throw new PreparationException($"The feed already contains '{package.Id}'.");
     }
 
-    private static async Task PackAsync(Package package, Request request, string feed, string logs, CancellationToken cancellationToken)
+    /// <summary>Runs a single project or a sequential group of already built libraries, then checks every archive.</summary>
+    private static async Task PackAsync(IReadOnlyList<(Package Project, bool NoBuild)> group, Request request,
+        string feed, string logs, CancellationToken cancellationToken)
     {
-        var stage = "pack-" + package.Id;
-        var arguments = new List<string>
+        var (first, noBuild) = group[0];
+        var stage = "pack-" + first.Id + (group.Count == 1 ? "" : "-batch");
+        var project = PathUtils.PathUnder(request.Repository, first.ProjectPath);
+        DirectoryInfo? scratch = null;
+        try
         {
-            "pack", PathUtils.PathUnder(request.Repository, package.ProjectPath), "-c", "Release", "--output", feed,
-            "--disable-build-servers", "-p:UseSharedCompilation=false", "-nodeReuse:false",
-            "-p:PackageVersion=" + request.Version, "-p:RepositoryCommit=" + request.SourceCommit,
-            "-p:SourceRevisionId=" + request.SourceCommit,
-        };
-        if (request.ReusesToolBuild(package)) arguments.Add("--no-build");
-        else if (request.NoRestore) arguments.Add("--no-restore");
-        var start = PackedProofProcess.CreateStartInfo(request.Dotnet, arguments, request.Repository);
-        var result = await PackedProofProcess.RunAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
-            cancellationToken).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-            throw new PreparationException($"Candidate stage '{stage}' exited with code {result.ExitCode}.", result.LogPath);
-        if (!IsRegularArchive(PathUtils.PathUnder(feed, package.ArchiveName(request.Version))))
-            throw new PreparationException($"Candidate stage '{stage}' did not produce a regular archive for '{package.Id}'.", result.LogPath);
+            if (group.Count > 1)
+            {
+                scratch = Directory.CreateTempSubdirectory("appsurface-candidate-pack-");
+                project = PathUtils.PathUnder(scratch.FullName, "packages.proj");
+                await File.WriteAllTextAsync(project,
+                    PackageProjectBatch.PackDriver(request.Repository, group.Select(step => step.Project.ProjectPath)),
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            var arguments = new List<string>
+            {
+                "pack", project, "-c", "Release", "--output", feed,
+                "--disable-build-servers", "-p:UseSharedCompilation=false", "-nodeReuse:false",
+                "-p:PackageVersion=" + request.Version, "-p:RepositoryCommit=" + request.SourceCommit,
+                "-p:SourceRevisionId=" + request.SourceCommit,
+            };
+            if (noBuild) arguments.Add("--no-build");
+            else if (request.NoRestore) arguments.Add("--no-restore");
+            var start = PackedProofProcess.CreateStartInfo(request.Dotnet, arguments, request.Repository);
+            var result = await PackedProofProcess.RunAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
+                cancellationToken).ConfigureAwait(false);
+            if (result.ExitCode != 0)
+                throw new PreparationException($"Candidate stage '{stage}' exited with code {result.ExitCode}.", result.LogPath);
+            foreach (var (package, _) in group)
+                if (!IsRegularArchive(PathUtils.PathUnder(feed, package.ArchiveName(request.Version))))
+                    throw new PreparationException($"Candidate stage '{stage}' did not produce a regular archive for '{package.Id}'.", result.LogPath);
+        }
+        finally
+        {
+            scratch?.Delete(recursive: true);
+        }
     }
 
     private static bool IsRegularArchive(string path)

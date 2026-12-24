@@ -61,14 +61,18 @@ internal static partial class PathPolicyCompilation
     }
 
     /// <summary>Exposes restore-dependent references across all pending builds before any of them can write compiler outputs.</summary>
+    /// <remarks>Only owners admitted to shared traversals can share an ordering restore. NuGet selects
+    /// frameworks per project, so combine traversals with identical restore properties across frameworks.
+    /// Compiler capture still uses each original framework and rechecks the restored graph.</remarks>
     private static async Task RestoreForOrderingAsync(CompilerWorkspace workspace, ProjectCaptureKey[] pending,
         (PathPolicyBuildSettings Settings, ProjectCaptureKey[] Projects)[] batches, CancellationToken cancellationToken)
     {
-        foreach (var (settings, group) in batches)
+        foreach (var compatible in batches.GroupBy(batch => batch.Settings.ForOrderingRestore()))
         {
+            var projects = compatible.SelectMany(batch => batch.Projects).DistinctBy(key => key.ProjectPath, PathComparer);
             var driver = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N") + ".proj");
-            await File.WriteAllTextAsync(driver, CreateRestoreTraversal(group).ToString(), cancellationToken);
-            await RestoreAsync(settings.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
+            await File.WriteAllTextAsync(driver, CreateRestoreTraversal(projects).ToString(), cancellationToken);
+            await RestoreAsync(compatible.Key.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
         }
 
         // One restore covers all frameworks of an individual entry and preserves its response files and feed.

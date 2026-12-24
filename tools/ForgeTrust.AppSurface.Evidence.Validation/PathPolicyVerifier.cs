@@ -19,6 +19,36 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 internal sealed record PathPolicyRequest(string Repository, string? Base = null, string? EventFile = null,
     string? EventName = null, string? Dotnet = null);
 
+/// <summary>Shares immutable Git text between declaration analysis and line matching in one comparison.</summary>
+/// <param name="read">Reads a pinned commit and exact Git path from this comparison's repository.</param>
+/// <param name="characterLimit">Retention budget in UTF-16 code units including both keys. Overflow reads go to Git.</param>
+/// <remarks>Use sequentially, outside the concurrent compiler scans. Build targets can rewrite the
+/// materialized files, so neither stage reads the working tree or a compiler's output directory.</remarks>
+internal sealed class PathPolicySourceReader(Func<string, string, CancellationToken, Task<string>> read,
+    int characterLimit = 4 * 1024 * 1024)
+{
+    private readonly Dictionary<(string Commit, string Path), string> _sources = [];
+    private int _remaining = characterLimit;
+
+    /// <summary>Reads committed source with ordinal path matching. Failed and cancelled reads are never retained.</summary>
+    internal async Task<string> ReadAsync(string commit, string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (_sources.TryGetValue((commit, path), out var source))
+            return source;
+
+        source = await read(commit, path, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        var cost = (long)commit.Length + path.Length + source.Length;
+        if (cost <= _remaining)
+        {
+            _sources.Add((commit, path), source);
+            _remaining -= (int)cost;
+        }
+        return source;
+    }
+}
+
 /// <summary>Groups the repository-specific inputs needed to scan one materialized path-policy snapshot.</summary>
 /// <param name="Repository">Checkout containing the snapshot and historical fixture baseline.</param>
 /// <param name="Commit">Exact commit represented by this snapshot.</param>
@@ -40,13 +70,19 @@ internal sealed record PathPolicyScanSnapshot(
     IReadOnlyCollection<string> ExpandOwners,
     string Scratch,
     string Label,
-    IReadOnlyCollection<string>? LateSourceCandidates = null);
+    IReadOnlyCollection<string>? LateSourceCandidates = null)
+{
+    /// <summary>Release scan directory and source of the shared compatibility runner.</summary>
+    internal const string Release = "Release";
+
+    /// <summary>Independent scan directory for sources compiled with Debug settings.</summary>
+    internal const string Debug = "Debug";
+}
 
 /// <summary>Compares filesystem construction occurrences in two pinned repository snapshots.</summary>
 internal static partial class PathPolicyVerifier
 {
-    private const string ReleaseConfiguration = "Release";
-    private static readonly string[] Configurations = [ReleaseConfiguration, "Debug"];
+    private static readonly string[] Configurations = [PathPolicyScanSnapshot.Release, PathPolicyScanSnapshot.Debug];
 
     /// <summary>Runs the same committed comparison for an event or a local target ref.</summary>
     /// <param name="request">Checkout and exactly one comparison source.</param>
@@ -91,8 +127,10 @@ internal static partial class PathPolicyVerifier
             .Where(path => IsSource(path) && headFiles.ContainsKey(path)).ToArray();
         var requiredPaths = directlyChangedSources.Concat(exceptions.Entries.Select(entry => entry.Path))
             .ToHashSet(StringComparer.Ordinal);
+        var sourceReader = new PathPolicySourceReader((commit, path, token) =>
+            RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, commit, path, token));
         var (discoveredSources, changedOwners, partialTypes) = await ExpandAffectedSourcesAsync(
-            repository, range, headTree, baseTree, dotnet, cancellationToken);
+            repository, range, headTree, baseTree, sourceReader, dotnet, cancellationToken);
         var pathsToCompare = directlyChangedSources.Concat(discoveredSources).ToHashSet(StringComparer.Ordinal);
         var headOwners = changedOwners.Where(headFiles.ContainsKey).ToHashSet(StringComparer.Ordinal);
 
@@ -115,10 +153,10 @@ internal static partial class PathPolicyVerifier
             var headRoot = PathUtils.PathUnder(scratch, "head");
             var headArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "head-context")).FullName;
             ReportProgress("materializing head snapshots");
-            await MaterializeSnapshotsAsync(repository, headTree, headRoot, scratch, cancellationToken);
-            var compatibilityRunnerRoot = PathUtils.PathUnder(headRoot, ReleaseConfiguration);
+            await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, headTree, headRoot, scratch, cancellationToken);
+            var compatibilityRunnerRoot = PathUtils.PathUnder(headRoot, PathPolicyScanSnapshot.Release);
             if (partialTypes.Count > 0)
-                await AddPartialTypeSourcesAsync(PathUtils.PathUnder(headRoot, ReleaseConfiguration), headFiles.Keys,
+                await AddPartialTypeSourcesAsync(compatibilityRunnerRoot, headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
             var afterPaths = pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray();
             var (head, expandedHeadPaths) = await ScanAsync(
@@ -139,7 +177,7 @@ internal static partial class PathPolicyVerifier
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
             // Resolve each file once so the base scan and occurrence matching agree about copies and renames.
-            var matcher = new OccurrenceMatcher(repository, scratch, range, baseTree, headTree);
+            var matcher = new OccurrenceMatcher(sourceReader, scratch, range, baseTree, headTree);
             var files = head.Where(item => pathsToCompare.Contains(item.Path))
                 .GroupBy(item => item.Path, StringComparer.Ordinal)
                 .Select(file => (Findings: file, Comparison: matcher.FindBase(file.Key))).ToArray();
@@ -152,7 +190,7 @@ internal static partial class PathPolicyVerifier
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
                 ReportProgress($"materializing base snapshots for {beforePaths.Length} paths");
-                await MaterializeSnapshotsAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
+                await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
                 (before, _) = await ScanAsync(
                     snapshot: new PathPolicyScanSnapshot(
                         Repository: repository,
@@ -236,7 +274,7 @@ internal static partial class PathPolicyVerifier
 
     private static async Task<(HashSet<string> Sources, HashSet<string> Owners, HashSet<string> PartialTypes)> ExpandAffectedSourcesAsync(
         string repository, RepositoryChangeSet range, RepositoryTreeSnapshot headTree, RepositoryTreeSnapshot baseTree,
-        string dotnet, CancellationToken cancellationToken)
+        PathPolicySourceReader sourceReader, string dotnet, CancellationToken cancellationToken)
     {
         var headFiles = headTree.Files;
         var sources = new HashSet<string>(StringComparer.Ordinal);
@@ -273,9 +311,9 @@ internal static partial class PathPolicyVerifier
         async Task AddDeclarationChangesAsync(string path)
         {
             var before = baseTree.Files.ContainsKey(path)
-                ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, baseTree.Commit, path, cancellationToken) : "";
+                ? await sourceReader.ReadAsync(baseTree.Commit, path, cancellationToken) : "";
             var after = headFiles.ContainsKey(path)
-                ? await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, headTree.Commit, path, cancellationToken) : "";
+                ? await sourceReader.ReadAsync(headTree.Commit, path, cancellationToken) : "";
             if (PathPolicyCompilation.HasLeadingFileBasedDirective(SourceText.From(after).Lines.Select(line => line.ToString())))
                 owners.Add(path);
             var previous = BindingDeclarations(before);
@@ -352,17 +390,6 @@ internal static partial class PathPolicyVerifier
         var prefix = input[..(input.LastIndexOf('/') + 1)];
         return files.Where(path => path.StartsWith(prefix, StringComparison.Ordinal)
             && (scope == BuildScope.Subtree || !path.AsSpan(prefix.Length).Contains('/')));
-    }
-
-    private static async Task MaterializeSnapshotsAsync(string repository, RepositoryTreeSnapshot snapshot,
-        string root, string scratch, CancellationToken cancellationToken)
-    {
-        // Projects can place generated files outside the SDK's usual configuration-specific output directories.
-        foreach (var configuration in Configurations)
-        {
-            await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, snapshot,
-                PathUtils.PathUnder(root, configuration), scratch, cancellationToken);
-        }
     }
 
     private static async Task AddPartialTypeSourcesAsync(string headRoot, IEnumerable<string> paths,
@@ -614,7 +641,7 @@ internal static partial class PathPolicyVerifier
 
     /// <summary>Applies the same rename map to source paths and compiler owners for a single comparison.</summary>
     /// <remarks>Pair files sequentially because line diffs reuse the verification's scratch files.</remarks>
-    private sealed class OccurrenceMatcher(string repository, string scratch, RepositoryChangeSet range,
+    private sealed class OccurrenceMatcher(PathPolicySourceReader sourceReader, string scratch, RepositoryChangeSet range,
         RepositoryTreeSnapshot baseTree, RepositoryTreeSnapshot headTree)
     {
         private readonly Dictionary<string, string> _renamed = range.Paths.Where(path => path.Kind == "renamed" && path.PreviousPath is not null)
@@ -697,7 +724,7 @@ internal static partial class PathPolicyVerifier
 
             async Task WriteComparisonTextAsync(string commit, string path, string destination)
             {
-                var text = await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, commit, path, cancellationToken);
+                var text = await sourceReader.ReadAsync(commit, path, cancellationToken);
                 // Use the same line boundaries as Roslyn's source positions before taking Git's line diff.
                 var lines = SourceText.From(text).Lines.Select(line => line.ToString());
                 await File.WriteAllTextAsync(destination, string.Join('\n', lines), cancellationToken);

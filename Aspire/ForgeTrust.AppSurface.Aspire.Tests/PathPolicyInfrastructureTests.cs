@@ -429,6 +429,42 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task SourceReader_ReusesOnlyTheExactCommitAndPathWithinItsBudget()
+    {
+        var reads = 0;
+        var reader = new PathPolicySourceReader((_, _, _) => Task.FromResult((++reads).ToString()),
+            characterLimit: "base".Length + "File.cs".Length + 1);
+
+        Assert.Equal("1", await reader.ReadAsync("base", "File.cs", CancellationToken.None));
+        Assert.Equal("2", await reader.ReadAsync("head", "File.cs", CancellationToken.None));
+        Assert.Equal("3", await reader.ReadAsync("base", "file.cs", CancellationToken.None));
+        Assert.Equal("4", await reader.ReadAsync("head", "File.cs", CancellationToken.None));
+        Assert.Equal("1", await reader.ReadAsync("base", "File.cs", CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            reader.ReadAsync("base", "File.cs", new CancellationToken(canceled: true)));
+        Assert.Equal(4, reads);
+    }
+
+    [Fact]
+    public async Task SourceReader_DoesNotRetainAFailedOrInterruptedRead()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var reads = 0;
+        var reader = new PathPolicySourceReader((_, _, _) =>
+        {
+            if (++reads == 1) throw new InvalidDataException();
+            if (reads == 2) cancellation.Cancel();
+            return Task.FromResult("source");
+        });
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => reader.ReadAsync("head", "file.cs", CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync("head", "file.cs", cancellation.Token));
+        Assert.Equal("source", await reader.ReadAsync("head", "file.cs", CancellationToken.None));
+        Assert.Equal("source", await reader.ReadAsync("head", "file.cs", CancellationToken.None));
+        Assert.Equal(3, reads);
+    }
+
+    [Fact]
     public async Task CollectCommittedPathPolicyAsync_PinsTheCommittedRangeAndTree()
     {
         await InitializeRepositoryAsync();
@@ -509,29 +545,35 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         Assert.Contains("substituted.txt", snapshot.Files.Keys);
         Assert.False(snapshot.Files["ignored.txt"].IsExecutable);
         Assert.True(snapshot.Files["executable.sh"].IsExecutable);
+        var release = TestPathUtils.PathUnder(destination, "Release");
+        var debug = TestPathUtils.PathUnder(destination, "Debug");
         foreach (var relativePath in new[] { "ignored.txt", "substituted.txt", "line-endings.txt", "bom.txt", "executable.sh" })
         {
             var committedBytes = await GitBytesAsync("cat-file", "blob", snapshot.Files[relativePath].ObjectId);
-            var materializedPath = TestPathUtils.PathUnder(destination, relativePath.Split('/'));
-
-            Assert.Equal(committedBytes, await File.ReadAllBytesAsync(materializedPath));
+            Assert.Equal(committedBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(release, relativePath)));
+            Assert.Equal(committedBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(debug, relativePath)));
         }
 
-        var substitutionBytes = await GitBytesAsync("cat-file", "blob", snapshot.Files["substituted.txt"].ObjectId);
-        Assert.Contains("$Format:%H$", Encoding.UTF8.GetString(substitutionBytes), StringComparison.Ordinal);
-        Assert.Equal(Encoding.UTF8.GetBytes("first line\nsecond line\n"),
-            await GitBytesAsync("cat-file", "blob", snapshot.Files["line-endings.txt"].ObjectId));
+        Assert.Contains("$Format:%H$", await File.ReadAllTextAsync(TestPathUtils.PathUnder(release, "substituted.txt")),
+            StringComparison.Ordinal);
+        Assert.Equal("first line\nsecond line\n", await File.ReadAllTextAsync(TestPathUtils.PathUnder(debug, "line-endings.txt")));
         if (!OperatingSystem.IsWindows())
         {
-            var executableMode = File.GetUnixFileMode(TestPathUtils.PathUnder(destination, "executable.sh"));
-            Assert.Equal(UnixFileMode.UserExecute, executableMode & UnixFileMode.UserExecute);
+            foreach (var root in new[] { release, debug })
+            {
+                var executableMode = File.GetUnixFileMode(TestPathUtils.PathUnder(root, "executable.sh"));
+                Assert.Equal(UnixFileMode.UserExecute, executableMode & UnixFileMode.UserExecute);
+            }
         }
+
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(debug, "line-endings.txt"), "rewritten by a Debug target");
+        Assert.Equal("first line\nsecond line\n", await File.ReadAllTextAsync(TestPathUtils.PathUnder(release, "line-endings.txt")));
 
         var decodedBomSource = await RepositoryGitChanges.ReadPathPolicyBlobAsync(
             _root, head, "bom.txt", CancellationToken.None);
         Assert.Equal("entries: []\n", decodedBomSource);
         Assert.Equal(new UTF8Encoding(true).GetPreamble().Concat(Encoding.UTF8.GetBytes(decodedBomSource)).ToArray(),
-            await GitBytesAsync("cat-file", "blob", snapshot.Files["bom.txt"].ObjectId));
+            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(debug, "bom.txt")));
     }
 
     [Fact]
@@ -785,6 +827,32 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadCatFileObjectsAsync_SingleResponsePopulatesBothConfigurationsWithoutReplacingFiles()
+    {
+        var (content, blob) = await CreateCatFileBlobAsync();
+        blob = blob with { Path = "src/nested/Input.cs" };
+        var staging = TestPathUtils.PathUnder(_root, "paired");
+        using var response = new MemoryStream(CatFileResponse(blob, content.Length, content), writable: false);
+
+        await RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, CancellationToken.None);
+
+        Assert.Equal(response.Length, response.Position);
+        var release = TestPathUtils.PathUnder(staging, "Release", blob.Path);
+        var debug = TestPathUtils.PathUnder(staging, "Debug", blob.Path);
+        Assert.Equal(content, await File.ReadAllBytesAsync(release));
+        Assert.Equal(content, await File.ReadAllBytesAsync(debug));
+
+        // A collision in the second output must leave that file intact and close the first handle.
+        File.Delete(release);
+        await File.WriteAllTextAsync(debug, "existing");
+        response.Position = 0;
+        await Assert.ThrowsAnyAsync<IOException>(() =>
+            RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, CancellationToken.None));
+        Assert.Equal("existing", await File.ReadAllTextAsync(debug));
+        File.Delete(release);
+    }
+
+    [Fact]
     public async Task ReadCatFileObjectsAsync_PropagatesCallerCancellation()
     {
         var (content, blob) = await CreateCatFileBlobAsync();
@@ -814,7 +882,8 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             CancellationToken.None);
 
         Assert.Empty(snapshot.Files);
-        Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(TestPathUtils.PathUnder(destination, "Debug")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(TestPathUtils.PathUnder(destination, "Release")));
         Assert.Single(Directory.EnumerateFileSystemEntries(scratch));
     }
 
@@ -822,7 +891,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     public async Task MaterializePathPolicyTreeAsync_VerifiesSha256RepositoryBlobs()
     {
         await InitializeRepositoryAsync("sha256");
-        var source = Encoding.UTF8.GetBytes("SHA-256 committed source\n");
+        var source = Encoding.UTF8.GetBytes(new string('x', 100_000) + "SHA-256 committed source\n");
         WriteBytes("tracked.txt", source);
         var commit = await CommitAllAsync("sha256 tree");
         var snapshot = await RepositoryGitChanges.ReadPathPolicyTreeAsync(_root, commit, CancellationToken.None);
@@ -833,7 +902,8 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             CancellationToken.None);
 
         Assert.Equal(64, snapshot.Files["tracked.txt"].ObjectId.Length);
-        Assert.Equal(source, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(destination, "tracked.txt")));
+        Assert.Equal(source, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(destination, "Release", "tracked.txt")));
+        Assert.Equal(source, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(destination, "Debug", "tracked.txt")));
     }
 
     [Fact]
@@ -878,6 +948,25 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         Assert.Equal(head, changes.BaseCommit);
         Assert.Empty(changes.Paths);
         Assert.Contains("empty changed-path inventory", generalFailure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectPullRequestPathPolicyAsync_RejectsMissingAndNonCommitTargets()
+    {
+        await InitializeRepositoryAsync();
+        Write("tracked.txt", "baseline\n");
+        var head = await CommitAllAsync("baseline");
+        var tree = await GitAsync("rev-parse", "HEAD^{tree}");
+        foreach (var target in new[] { tree, new string('0', head.Length) })
+        {
+            var eventFile = await WriteEventAsync("pull-request.json", new
+            {
+                pull_request = new { @base = new { sha = target }, head = new { sha = head } },
+            });
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None));
+            Assert.Contains("Git command failed", failure.Message, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
