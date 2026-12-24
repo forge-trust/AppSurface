@@ -105,9 +105,9 @@ internal sealed class ReleasePublishing
             }
         }
 
-        var tempDirectory = Path.Join(Path.GetTempPath(), "appsurface-release", safeTagSegment);
+        var tempDirectory = PathUtils.PathUnder(Path.GetTempPath(), "appsurface-release", safeTagSegment);
         Directory.CreateDirectory(tempDirectory);
-        var notesFile = Path.Join(tempDirectory, "release-notes.md");
+        var notesFile = PathUtils.PathUnder(tempDirectory, "release-notes.md");
         await File.WriteAllTextAsync(notesFile, projection.ReleaseNote, cancellationToken);
 
         return new PublishOutputs(
