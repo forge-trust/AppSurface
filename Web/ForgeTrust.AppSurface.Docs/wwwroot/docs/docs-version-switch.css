@@ -187,21 +187,26 @@ body:has(main.docs-version-choice) {
 }
 
 @media (max-width: 47.999rem) {
-    /* Archived shells cannot run their inline navigation handlers under the exact-runtime policy.
-       Keep their existing navigation in ordinary document flow so it cannot obscure the guide. */
     body:has([data-docs-version-switch]) {
-        overflow: auto;
-        height: auto;
         overflow-wrap: anywhere;
     }
 
-    body:has([data-docs-version-switch]) > div:has(> #docs-sidebar) {
+    /* A host that sends the archive content security policy blocks the shell's inline navigation script.
+       Until that script takes over, keep navigation in document flow so it cannot obscure the guide.
+       Static hosts send no such header, so the script runs and marks the sidebar closed (-translate-x-full)
+       or open (role="dialog"). The drawer then owns the layout, and its open button must stay visible. */
+    body:has([data-docs-version-switch]):has(#docs-sidebar:not([role="dialog"], .-translate-x-full)) {
+        overflow: auto;
+        height: auto;
+    }
+
+    body:has([data-docs-version-switch]):has(#docs-sidebar:not([role="dialog"], .-translate-x-full)) > div:has(> #docs-sidebar) {
         display: block;
         height: auto;
         overflow: visible;
     }
 
-    body:has([data-docs-version-switch]) #docs-sidebar {
+    body:has([data-docs-version-switch]):has(#docs-sidebar:not([role="dialog"], .-translate-x-full)) #docs-sidebar {
         position: relative;
         width: 100%;
         max-width: none;
@@ -212,9 +217,9 @@ body:has(main.docs-version-choice) {
         flex-wrap: wrap;
     }
 
-    body:has([data-docs-version-switch]) #docs-sidebar-open,
-    body:has([data-docs-version-switch]) #docs-sidebar-close,
-    body:has([data-docs-version-switch]) #docs-sidebar-overlay {
+    body:has([data-docs-version-switch]):has(#docs-sidebar:not([role="dialog"], .-translate-x-full)) #docs-sidebar-open,
+    body:has([data-docs-version-switch]):has(#docs-sidebar:not([role="dialog"], .-translate-x-full)) #docs-sidebar-close,
+    body:has([data-docs-version-switch]):has(#docs-sidebar:not([role="dialog"], .-translate-x-full)) #docs-sidebar-overlay {
         display: none;
     }
 
