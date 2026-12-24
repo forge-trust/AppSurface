@@ -437,6 +437,33 @@ public sealed class EvidenceObservationQualificationCoverageTests
     }
 
     [Fact]
+    public async Task SlotCollisionPreservesTheActualWorkerDiagnosticAndFirstFaultAcrossStop()
+    {
+        var execution = CreateExecution();
+        var collision = new IOException("private path", new Win32Exception(17));
+        var stage = await execution.ExecuteAsync(EvidenceRunStage.Admission, TimeSpan.FromSeconds(2),
+            _ => ValueTask.FromException<int>(collision));
+        using var console = new FakeInMemoryConsole();
+        EvidenceObservationWorkerExecution.ReportAllocationFailure(execution, stage.Outcome,
+            EvidenceAllocationPhase.Allocation, EvidenceLinuxArtifactAllocationOperation.CreateSlot,
+            diagnostic => EvidenceWorkerCommand.WriteAllocationDiagnostic(console, diagnostic));
+
+        var terminal = new EvidenceAdmissionException("ASEVD409", "Fresh output allocation or activation failed.");
+        await EvidenceObservationWorkerExecution.StopAndReportWorkerFailureAsync(
+            execution, LinuxObservationWorkerPhase.Allocate, terminal, console.Error);
+        await console.Error.WriteLineAsync(terminal.Message);
+
+        var bytes = Encoding.UTF8.GetBytes(console.ReadErrorString().ReplaceLineEndings("\n"));
+        var output = new SupervisionOutputReceipt(
+            new(0, [], true, SupervisionOutputFailure.None),
+            new(bytes.Length, [.. bytes], true, SupervisionOutputFailure.None),
+            bytes.Length, 65536, SupervisionOutputFailure.None, false, false);
+        using var record = JsonDocument.Parse(LinuxSlotNegativeObservation.EncodeJoinedOutput("N05", output));
+        Assert.Equal(bytes, record.RootElement.GetProperty("stderr_base64").GetBytesFromBase64());
+        Assert.Same(collision, execution.TerminalException);
+    }
+
+    [Fact]
     public void WorkerCommand_EncodesAllocationDiagnosticAsOneBoundedClosedLine()
     {
         using var console = new FakeInMemoryConsole();

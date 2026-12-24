@@ -166,8 +166,9 @@ class HelperPublicationControls(unittest.TestCase):
                                                      Path(row["image"]["root"]), set())
 
     def test_fixed_peer_contract_and_unknown_selector(self):
-        self.assertEqual(binding.SELECTORS, ("None",))
-        self.assertEqual(binding.required_helpers("None"), {"peer"})
+        self.assertEqual(binding.SELECTORS, ("None", "N05", "N06"))
+        for selector in binding.SELECTORS:
+            self.assertEqual(binding.required_helpers(selector), {"peer"})
         self.assertEqual(binding.HELPER_PROJECTS, {"peer": (PEER_PROJECT, PEER_ENTRY)})
         with self.assertRaisesRegex(binding.Rejected, "^helper-selector$"):
             self.invoke("Other")

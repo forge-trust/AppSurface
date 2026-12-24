@@ -5,6 +5,15 @@ namespace ForgeTrust.AppSurface.PostgreSql.Testing.Tests;
 public sealed class PostgreSqlCatalogTests
 {
     [Theory]
+    [InlineData("PostgreSQL 17.10 on x86_64-pc-linux-gnu, compiled by gcc", "WAL_LOG")]
+    [InlineData("PostgreSQL 16.16 on aarch64-unknown-linux-musl, compiled by gcc", "WAL_LOG")]
+    [InlineData("PostgreSQL 17.12 on aarch64-apple-darwin, compiled by clang", "FILE_COPY")]
+    [InlineData("PostgreSQL 15.2, compiled by Visual C++", "FILE_COPY")]
+    [InlineData("PostgreSQL 17.10", "FILE_COPY")]
+    public void CloneStrategy_UsesServerBuildAndFallsBackForUnknownTargets(string version, string expected) =>
+        Assert.Equal(expected, PostgreSqlCatalog.CloneStrategyFor(version));
+
+    [Theory]
     [InlineData("127.0.0.1")]
     [InlineData("[2001:db8::1]")]
     public void ServerEndpoint_MatchesInlineAndSeparatePortSyntax(string host)
@@ -153,7 +162,9 @@ public sealed class PostgreSqlCatalogTests
     {
         var connectionString = await PostgreSqlTestServer.GetRequiredConnectionStringAsync();
         var leaseConnectionString = connectionString;
-        await using (var endpointConnection = new NpgsqlConnection(connectionString))
+        // A multiplexed logical connection may have no assigned backend between commands.
+        var endpoint = PostgreSqlTestServer.NonPooledSettings(connectionString);
+        await using (var endpointConnection = new NpgsqlConnection(endpoint.ConnectionString))
         {
             await endpointConnection.OpenAsync();
             if (endpointConnection.DataSource.StartsWith("tcp://", StringComparison.Ordinal))

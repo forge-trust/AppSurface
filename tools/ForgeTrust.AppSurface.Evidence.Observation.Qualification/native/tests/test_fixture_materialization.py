@@ -17,35 +17,7 @@ from procedures.parsers import check_n03_result, inspect_retained_archive
 from procedures.slot import bridge as slot
 
 from . import REPOSITORY, ROOT
-from .fixture_test_support import fixture_inputs
-
-
-SOURCE_PREFIX = ROOT.relative_to(REPOSITORY).as_posix() + "/"
-
-
-def retained_archive(entries):
-    """Build a small USTAR in the supplied order, preserving duplicate names for rejection tests."""
-    output = io.BytesIO()
-    with tarfile.open(fileobj=output, mode="w:", format=tarfile.USTAR_FORMAT) as archive:
-        for name, raw in entries:
-            member = tarfile.TarInfo(name)
-            member.mode, member.size = 0o600, len(raw)
-            archive.addfile(member, io.BytesIO(raw))
-    return output.getvalue()
-
-
-class CapturedProcedures(unittest.TestCase):
-    def setUp(self):
-        inventory = json.loads((ROOT / "procedures/inventory.json").read_bytes())
-        self.procedures = set(inventory["ports"]["None"]["procedures"])
-        self.capture = {"files": {
-            SOURCE_PREFIX + row["ported_path"]: {"sha256": row["ported_sha256"]}
-            for row in inventory["files"] if row.get("ported_path")
-        }}
-
-        record = ROOT / "procedures/slot/records-none.py"
-        self.capture["files"][record.relative_to(REPOSITORY).as_posix()] = {
-            "sha256": hashlib.sha256(record.read_bytes()).hexdigest()}
+from .fixture_test_support import SOURCE_PREFIX, CapturedProcedures, fixture_inputs, peer_members, retained_archive
 
 
 class ArchiveEndTests(unittest.TestCase):
@@ -139,7 +111,7 @@ class BaselineMaterializationTests(CapturedProcedures):
         digest = hashlib.sha256(raw).hexdigest()
         self.assertEqual("6bea4883a8a9225dec12eb20f5522b28d53b31274f25c0092ed7e5c81c83093f", digest)
         self.assertEqual(checkpoint["materialized_sha256"], digest)
-        self.assertEqual({"None"}, set(fixture_source.TEMPLATES))
+        self.assertEqual(binding.CASE_SETS, slot.CASE_SETS)
         self.assertEqual(("N01", "N02", "N03"), binding.CASE_SETS["None"])
 
     def test_layout_failure_rolls_back_only_our_empty_directories(self):
@@ -198,31 +170,14 @@ n01=0 n02=1 n03_exit=0
         records = slot.load_records("None", self.capture, REPOSITORY, deadline=time.monotonic() + 10)
         source = "1" * 40
         script = slot.checkpoint_source("None", REPOSITORY, self.capture, deadline=time.monotonic() + 10).decode()
-        writer = script[script.index("  try_bounded jq -cS -n --arg source"):]
-        writer = writer.split(' >"$n03log/result.pending"', 1)[0]
-        setup = 'source_revision=' + source + '\nsampled_pid=12 broker_actual_pid=13\ntry_bounded() { "$@"; }\n'
-        raw = subprocess.check_output(["bash", "-c", setup + writer], timeout=5)
+        members, sample = peer_members(script, source)
+        raw = members["logs/n03/result.json"]
         digest = hashlib.sha256(raw).hexdigest()
         for data, revision in ((raw.rstrip(b"\n"), source), (raw, "2" * 40)):
             with self.assertRaisesRegex(ValueError, "n03-closed-data-rejected"):
                 records.validate_n03_archive({"logs/n03/result.json": data}, source=revision,
                                              expected_hash=hashlib.sha256(data).hexdigest())
 
-        # Use the actual sample formatter without running a worker or sampling any process.
-        line, = (line for line in script.splitlines() if "issue779-n03-owned-image-sample-v1" in line)
-        sample_writer = line.split(' >"$output"', 1)[0]
-
-        def sample(pid, uid, ticks):
-            setup = """
-bounded() { "$@"; }
-pid=$1 u1=$2:$2:$2:$2 s1=$3 g1=65534:65534:65534:65534
-cg1=0::/system.slice/issue779-native-tool-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1.service
-"""
-            return subprocess.check_output(["bash", "-c", setup + sample_writer, "--", pid, uid, ticks], timeout=5)
-
-        broker = sample("13", "1002", "20")
-        members = {"logs/n03/result.json": raw, "logs/n03/worker-live.json": sample("12", "1001", "10"),
-                   "logs/n03/broker-live.json": broker, "logs/n03/broker-live-after.json": broker}
         records.validate_n03_archive(members, source=source, expected_hash=digest)
         with self.assertRaises(records.Rejected) as caught:
             records.validate_n03_archive(members, source=source, expected_hash="0" * 64)
@@ -239,11 +194,15 @@ cg1=0::/system.slice/issue779-native-tool-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1.ser
         with self.assertRaisesRegex(ValueError, "installed-procedure"):
             slot.checkpoint_source("None", REPOSITORY, capture, deadline=time.monotonic() + 10)
 
-    def test_renderer_reads_only_declared_none_dependencies(self):
-        used = fixture_inputs("None")
-        self.assertEqual(len(used), len(set(used)))
-        self.assertLessEqual(set(used), self.procedures)
-        self.assertEqual({"None"}, set(json.loads((ROOT / "procedures/checkpoint-fixtures.json").read_bytes())))
+    def test_each_renderer_reads_only_its_declared_inputs(self):
+        pins = json.loads((ROOT / fixture_source.MANIFEST).read_bytes())
+        self.assertEqual(set(binding.SELECTORS), set(pins))
+        self.assertEqual(binding.SELECTORS, fixture_source.SELECTORS)
+        for selector in binding.SELECTORS:
+            with self.subTest(selector=selector):
+                used = fixture_inputs(selector)
+                self.assertEqual(len(used), len(set(used)))
+                self.assertLessEqual(set(used), set(self.ports[selector]["procedures"]))
 
     def test_fixed_programs_use_every_shell_fragment_in_the_inventory_and_checkout(self):
         prefix = "procedures/fragments/"
@@ -254,9 +213,11 @@ cg1=0::/system.slice/issue779-native-tool-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1.ser
                 used.add(path)
             return (ROOT / path).read_bytes()
 
-        for renderer in (fixture_source, dispatcher, retainer):
-            renderer.materialize("None", read)
-        self.assertEqual({path for path in self.procedures if path.startswith(prefix)}, used)
+        for selector in binding.SELECTORS:
+            for renderer in (fixture_source, dispatcher, retainer):
+                renderer.materialize(selector, read)
+        self.assertEqual({path for port in self.ports.values() for path in port["procedures"]
+                          if path.startswith(prefix)}, used)
         self.assertEqual({path.relative_to(ROOT).as_posix() for path in (ROOT / prefix).rglob("*")
                           if path.name.endswith((".sh", ".sh.in"))}, used)
 

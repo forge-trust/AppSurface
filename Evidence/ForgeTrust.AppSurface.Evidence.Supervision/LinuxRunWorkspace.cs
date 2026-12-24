@@ -466,7 +466,20 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
     {
         var handles = _nodes.Select(static node => node.Handle).ToList();
         if (_setupSocket is not null) handles.Add(_setupSocket);
-        return CloseRetainedWorkspaceHandles(handles, _descriptor);
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+        var fixture = _slotNegativeFixture;
+        if (fixture is not null)
+        {
+            handles.Add(fixture.Occupied);
+            handles.Add(fixture.Sentinel);
+        }
+#endif
+        var closed = CloseRetainedWorkspaceHandles(handles, _descriptor);
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+        if (fixture is not null && fixture.Occupied.IsClosed && fixture.Sentinel.IsClosed)
+            _slotNegativeFixture = null;
+#endif
+        return closed;
     }
 
     /// <summary>Closes the original sealed descriptor and retained directories.</summary>
