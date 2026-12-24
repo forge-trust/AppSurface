@@ -6278,6 +6278,44 @@ public sealed class ReleaseToolTests : IDisposable
         Assert.Contains("workflow query failed", result.Stderr, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task PrereleaseRecoveryRequiresSmokeProofForTheResolvedTagBeforeReleaseLookup(int exitCode)
+    {
+        await SeedRepositoryAsync();
+        var runner = CreateSuccessfulPublishRunner();
+        const string command = "bash .github/scripts/recover-prerelease-smoke.sh 51490733512 v0.1.0-preview.1 abc123";
+        runner.Add(command, new CommandResult(exitCode, "", "smoke failure"));
+        var result = await RunAsync(
+            ["publish", "--version", "0.1.0-preview.1", "--tag", "v0.1.0-preview.1", "--recover-prerelease-run", "51490733512", "--dry-run"],
+            runner);
+
+        Assert.Equal(exitCode, result.ExitCode);
+        Assert.Contains(command, runner.Calls);
+        Assert.Equal(exitCode == 0, runner.Calls.Any(call => call.StartsWith("gh release view", StringComparison.Ordinal)));
+        if (exitCode != 0)
+        {
+            Assert.Contains("release-prerelease-recovery-failed", result.Stderr, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("0.1.0-preview.1", "0")]
+    [InlineData("0.1.0", "42")]
+    public async Task PrereleaseRecoveryRejectsNonPositiveRunsAndStableVersions(string version, string run)
+    {
+        await SeedRepositoryAsync();
+        var runner = version == "0.1.0" ? CreateSuccessfulStablePublishRunner() : CreateSuccessfulPublishRunner();
+        var result = await RunAsync(
+            ["publish", "--version", version, "--tag", $"v{version}", "--recover-prerelease-run", run, "--dry-run"],
+            runner);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("release-prerelease-recovery-invalid", result.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain(runner.Calls, call => call.StartsWith("bash ", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task PublishReportsCommandStdoutWhenStderrIsEmpty()
     {

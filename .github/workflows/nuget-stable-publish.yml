@@ -912,6 +912,7 @@ jobs:
           name: appsurface-stable-smoke-${{ needs.validate-tag.outputs.package-version }}
           path: |
             ${{ runner.temp }}/package-smoke/package-smoke-report.md
+            ${{ runner.temp }}/package-smoke/durable-template-public-replay.json
             ${{ runner.temp }}/package-smoke/preflight-published.receipt.json
             ${{ runner.temp }}/package-smoke/preflight-published.receipt.json.carrier.json
           if-no-files-found: warn

@@ -310,6 +310,13 @@ internal sealed partial class ReleasePublishCommand : ReleaseCommandBase, IComma
     public string? GitHubOutputPath { get; set; }
 
     /// <summary>
+    /// Gets the original protected prerelease run whose first attempt published packages but failed smoke.
+    /// Omit for normal publication. Recovery requires the retained producer and a fresh public-feed proof.
+    /// </summary>
+    [CommandOption("recover-prerelease-run", Description = "Replay smoke against an already published prerelease from this protected run ID without pushing packages.")]
+    public long? RecoverPrereleaseRun { get; set; }
+
+    /// <summary>
     /// Gets the branch that must contain the annotated tag commit.
     /// </summary>
     /// <remarks>
@@ -504,7 +511,7 @@ internal sealed partial class ReleasePublishCommand : ReleaseCommandBase, IComma
         return ExecuteWithDiagnosticsAsync(console, async (options, cancellationToken) =>
         {
             var services = CreateServices(options);
-            var publish = await services.Publishing.PublishAsync(options, cancellationToken);
+            var publish = await services.Publishing.PublishAsync(options, cancellationToken, RecoverPrereleaseRun);
             await services.Publishing.WriteOutputsAsync(publish, options, cancellationToken);
             await console.Output.WriteLineAsync(JsonSerializer.Serialize(publish, ReleaseJson.Options));
             return 0;
