@@ -99,7 +99,7 @@ Poll the supervised run's `DiagnosticCode` for readiness. It reports `Pending` t
 
 ## Compose a PostgreSQL application
 
-Use [WithPostgres](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedRun.cs) once in place of the preceding `WithSeed` and `WithWeb` calls. This profile requires a confidential client, `RequireIdentitySeed`, empty `SeededUsers` and an explicit `PersistentVolumeName` for Keycloak. The default isolated path still works for either client mode. The [compiled example](../tests/keycloak-identity-feasibility/mixed-resource/host/Program.cs) uses the public API in Release.
+Use [WithPostgres](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedRun.cs) once in place of the preceding `WithSeed` and `WithWeb` calls. This profile requires a confidential client, `RequireIdentitySeed`, empty `SeededUsers` and an explicit `PersistentVolumeName` for Keycloak. The default isolated path still works for either client mode. The [compiled example](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/mixed-resource/host/Program.cs) uses the public API in Release.
 
 Supply four [portable workloads](#defaults-and-constraints) and two separate same-builder secret parameters. Select creation **only** on deliberate first use. Save the creating run's `OwnerId` in durable application settings **before** calling `RunAsync`. Startup can fail after the volume has been created. Keep the original ID across all restarts. If it is missing or a first attempt was interrupted, stop and investigate [ownership and recovery](#shutdown-and-guarded-recovery) before proceeding.
 
@@ -148,7 +148,7 @@ The supervisor waits for the [realm worker](../Auth/ForgeTrust.AppSurface.Auth.A
 | Identity seed | Its own typed `PrivateInputs` only. No socket. Write a run-bound, nonsecret receipt in `/proof/state` for the mapping step. |
 | Web | Same socket and `PGDATABASE`, reader password in `/proof/database/password`, read-only shared state and the normal sealed client handoff. The application selects the login and privileges. |
 
-Use distinct identity, database and reader credentials. Keep credentials out of arguments, environment, public configuration, shared receipts and logs. Only the identity seed may declare private inputs. The [example migration and mapping](../tests/keycloak-identity-feasibility/mixed-resource/database/README.md) illustrate an application-owned schema and receipt format. The supervisor enforces sequencing and successful exit. It cannot verify arbitrary application SQL or identity semantics.
+Use distinct identity, database and reader credentials. Keep credentials out of arguments, environment, public configuration, shared receipts and logs. Only the identity seed may declare private inputs. The [example migration and mapping](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/mixed-resource/database/README.md) illustrate an application-owned schema and receipt format. The supervisor enforces sequencing and successful exit. It cannot verify arbitrary application SQL or identity semantics.
 
 ## Defaults and constraints
 
