@@ -9,9 +9,10 @@ public sealed class PackageProjectBatchTests : IDisposable
     [Fact]
     public async Task MetadataMatchesDirectSdkQueriesAndUsesOneProcess()
     {
+        var repository = TestPathUtils.PathUnder(_root.FullName, "repo%20copy");
         const string first = "One & Two/Library.csproj";
         const string second = "Tools/Command.csproj";
-        Write(first, """
+        Write(repository, first, """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFrameworks>net9.0;net10.0</TargetFrameworks>
@@ -19,7 +20,7 @@ public sealed class PackageProjectBatchTests : IDisposable
               </PropertyGroup>
             </Project>
             """);
-        Write(second, """
+        Write(repository, second, """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
@@ -32,10 +33,14 @@ public sealed class PackageProjectBatchTests : IDisposable
               </ItemGroup>
             </Project>
             """);
+        // A direct SDK query sees the physical working directory on Unix, including literal percent escapes.
+        var checkout = OperatingSystem.IsWindows()
+            ? repository
+            : Directory.CreateSymbolicLink(TestPathUtils.PathUnder(_root.FullName, "checkout"), repository).FullName;
         var recorder = new RecordingRunner();
         var provider = new DotNetProjectMetadataProvider(recorder);
         string[] projects = [first, second];
-        var results = await provider.LoadMetadataAsync(_root.FullName, projects, CancellationToken.None);
+        var results = await provider.LoadMetadataAsync(checkout, projects, CancellationToken.None);
 
         var command = Assert.Single(recorder.Commands);
         Assert.False(Directory.Exists(Path.GetDirectoryName(command.Arguments[1])));
@@ -45,7 +50,7 @@ public sealed class PackageProjectBatchTests : IDisposable
         Assert.Single(results[second].ProjectReferences);
         foreach (var path in projects)
         {
-            var direct = await provider.GetMetadataAsync(_root.FullName, path, CancellationToken.None);
+            var direct = await provider.GetMetadataAsync(checkout, path, CancellationToken.None);
             Assert.Equivalent(direct, results[path], strict: true);
         }
     }
@@ -133,9 +138,11 @@ public sealed class PackageProjectBatchTests : IDisposable
             await File.ReadAllLinesAsync(TestPathUtils.PathUnder(_root.FullName, "observed.txt")));
     }
 
-    private void Write(string relative, string contents)
+    private void Write(string relative, string contents) => Write(_root.FullName, relative, contents);
+
+    private static void Write(string root, string relative, string contents)
     {
-        var file = TestPathUtils.PathUnder(_root.FullName, relative);
+        var file = TestPathUtils.PathUnder(root, relative);
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         File.WriteAllText(file, contents);
     }

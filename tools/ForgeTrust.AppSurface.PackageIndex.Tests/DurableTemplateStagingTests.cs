@@ -11,6 +11,23 @@ public sealed class DurableTemplateStagingTests : IDisposable
         Directory.CreateDirectory(_root);
     }
 
+    [Theory]
+    [InlineData("tmp", true)]
+    [InlineData("var", true)]
+    [InlineData("tmp-sibling", false)]
+    [InlineData("various", false)]
+    public void OnlyMacOsTemporaryDirectoryAliasesExpandUnderPrivate(string directory, bool alias)
+    {
+        var volume = Path.GetPathRoot(_root)!;
+        var path = TestPathUtils.PathUnder(volume, directory, "scratch");
+        var expected = OperatingSystem.IsMacOS() && alias
+            ? TestPathUtils.PathUnder(volume, "private", directory, "scratch")
+            : path;
+
+        Assert.Equal(expected, DurableTemplateStaging.NormalizeTemporaryPath(path));
+        Assert.Equal(expected, DurableTemplateStaging.NormalizeTemporaryPath(expected));
+    }
+
     [Fact]
     public void CleanupRequiresAnExistingTreeAndLeavesItsContentsInPlace()
     {

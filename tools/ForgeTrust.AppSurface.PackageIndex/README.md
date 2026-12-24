@@ -87,6 +87,8 @@ Each `gate`, `verify` and `verify-packages` invocation discovers the manifest ca
 [Package metadata evaluation](./DotNetProjectMetadataProvider.Batch.cs) loads adjacent ordinary projects
 in one [SDK task](./PackageMetadataTask.cs). It reads the same properties and project references as a
 single-project query, including multi-target frameworks and references with `ReferenceOutputAssembly=false`.
+The inventory item carries the SDK startup directory as raw metadata. This preserves literal names such
+as `repo%20copy` and keeps project references consistent when the checkout is reached through a symlink.
 The task never builds the candidates. A missing, partial or reordered response fails the command.
 The 120-second evaluation budget applies to each SDK invocation.
 
@@ -435,7 +437,12 @@ Disposal lock acquisition and cluster teardown consume the same cleanup allowanc
 
 Native server identity accepts a numeric version with an optional complete parenthesized distribution label, such as `16.5 (Ubuntu 16.5-1)`. The receipt retains the numeric version. Its major and minor release numbers must match both the validated tool version and PostgreSQL's integer [`server_version_num`](https://www.postgresql.org/docs/16/runtime-config-preset.html#GUC-SERVER-VERSION-NUM), with the PostgreSQL 16 floor preserved. Arbitrary suffix text, malformed labels and contradictory numeric identities fail before the generated smoke runs; the owned cluster is still stopped and cleaned up.
 
-Before deletion, the [consumer proof](./DurableTemplateConsumerProof.cs) and [timing samples](./DurableTemplateTimingWorkflow.cs)
+On macOS, [template staging](./DurableTemplateStaging.cs) expands only the system temporary directory aliases
+`/tmp/` and `/var/` under `/private`. Other links remain visible to the checks. Each workflow owns its directory.
+Packing creates it atomically. Proof, replay and timing choose a unique name before creating their workspaces.
+
+Before deletion, the [consumer proof](./DurableTemplateConsumerProof.cs), [public replay](./DurableTemplatePublicReplay.cs)
+and [timing samples](./DurableTemplateTimingWorkflow.cs)
 call [`RequireRegularTree`](./DurableTemplateStaging.cs) on their private directories after the child processes settle.
 It checks the ancestors of each directory once before entering it, inspects every entry including hidden package caches
 and generated outputs, and checks the root again at the end. A missing directory, a symbolic link or a reparse point

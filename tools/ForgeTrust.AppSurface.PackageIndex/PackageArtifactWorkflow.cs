@@ -430,11 +430,7 @@ internal sealed class PackageArtifactWorkflow
             if (IsTemplate(first))
             {
                 scratch = Directory.CreateTempSubdirectory("appsurface-template-stage-");
-                if (OperatingSystem.IsMacOS() && (scratch.FullName.StartsWith("/var/", StringComparison.Ordinal)
-                    || scratch.FullName.StartsWith("/tmp/", StringComparison.Ordinal)))
-                {
-                    scratch = new DirectoryInfo("/private" + scratch.FullName);
-                }
+                scratch = new DirectoryInfo(DurableTemplateStaging.NormalizeTemporaryPath(scratch.FullName));
 
                 staged = DurableTemplateStaging.Stage(PathUtils.PathUnder(request.RepositoryRoot, DurableTemplateStaging.ContentPath),
                     PathUtils.PathUnder(scratch.FullName, "content"), request.PackageVersion);

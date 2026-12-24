@@ -764,8 +764,11 @@ basename that must match exactly one discovered solution test project. Invalid f
 fail with `ASCOV101` before test suites launch. Repeated `--exclusive-test-project` options remain supported
 for external callers.
 The validator builds once, then runs exclusive suites in solution order. It uses two slots on the
-same runner for the remaining projects. It prioritizes CLI and Durable PostgreSQL first, then
-Aspire and Docs. Starting CLI discovery early lets other hosts overlap the database queue
+same runner for the remaining projects. The [priority list](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-priority-projects.txt)
+orders CLI and Durable PostgreSQL first, then Aspire and Docs. Keep one project filename per line.
+The shell wrapper reads the list directly. The validator embeds it at build time and omits projects
+absent from a reduced solution. Rebuild the validator after editing the list.
+Starting CLI discovery early lets other hosts overlap the database queue
 even without timing history. The validator and shell wrapper pass `--resource-capacity postgres=1`.
 When a command waits for [PostgreSQL](../../guides/test-sharding.md#postgresql-in-solution-coverage),
 other eligible commands can start. Check actual launch order and waits in

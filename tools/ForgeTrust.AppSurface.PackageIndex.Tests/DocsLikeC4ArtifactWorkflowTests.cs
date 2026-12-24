@@ -232,11 +232,10 @@ public sealed partial class PackageArtifactValidationTests
         {
             if (request.OperationName == "dotnet pack")
             {
-                foreach (var projectPath in ReadPackProjects(request))
+                var packageIds = ReadPackProjects(request).Select(projectPath =>
+                    projectPath.EndsWith(LikeC4Project, StringComparison.Ordinal) ? LikeC4Package : WebPackage);
+                foreach (var packageId in packageIds)
                 {
-                    var packageId = projectPath.EndsWith(LikeC4Project, StringComparison.Ordinal)
-                        ? LikeC4Package
-                        : WebPackage;
                     WritePackage(workflow.ArtifactsOutputPath, packageId, workflow.PackageVersion, EmptyDependencies);
                 }
             }

@@ -79,11 +79,12 @@ coverage_command+=(
   --parallelism "${COVERAGE_PARALLELISM:-2}"
   --test-host-parallelism 2
   --schedule longest-first
-  --priority-test-project ForgeTrust.AppSurface.Cli.Tests.csproj
-  --priority-test-project ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj
-  --priority-test-project ForgeTrust.AppSurface.Aspire.Tests.csproj
-  --priority-test-project ForgeTrust.AppSurface.Docs.Tests.csproj
 )
+
+# SolutionCoverageProducer embeds this same order. Accept both LF and CRLF checkouts.
+while IFS= read -r project || [[ -n "$project" ]]; do
+  coverage_command+=(--priority-test-project "${project%$'\r'}")
+done < "$ROOT_DIR/scripts/coverage-priority-projects.txt"
 
 # Match SolutionCoverageProducer. PostgreSQL commands can run alongside unrelated projects.
 exclusive_project_list="$ROOT_DIR/scripts/coverage-exclusive-projects.txt"

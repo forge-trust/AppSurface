@@ -58,10 +58,7 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
         DurableTemplateArtifactContract.ValidateArchive(Path.Join(input.Artifacts, template.ArtifactFileName), input.PackageVersion);
         var source = await Command("git", ["rev-parse", "HEAD"], input.RepositoryRoot, null, 5_000, cancellationToken);
         if (source.StandardOutput.Trim() != input.SourceCommit) throw new PackageIndexException("Timing source differs from the producer.");
-        var temporary = Path.GetFullPath(Path.GetTempPath());
-        if (OperatingSystem.IsMacOS() && temporary.StartsWith("/var/", StringComparison.Ordinal)) temporary = "/private" + temporary;
-        if (OperatingSystem.IsMacOS() && temporary.StartsWith("/tmp/", StringComparison.Ordinal)) temporary = "/private" + temporary;
-        var root = Path.Join(temporary, "appsurface-template-timing-" + Guid.NewGuid().ToString("N"));
+        var root = DurableTemplateStaging.NewTemporaryRoot("appsurface-template-timing-");
         DurableTemplateStaging.RequireRegularPath(root);
         Directory.CreateDirectory(root);
         var samples = new List<DurableTemplateTimingSample>();

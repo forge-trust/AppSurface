@@ -8,6 +8,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class CoverageSolutionScriptTests
 {
     private const string ExclusiveProjectListName = "coverage-exclusive-projects.txt";
+    private const string PriorityProjectListName = "coverage-priority-projects.txt";
 
     [Fact]
     public void Script_ShouldDelegateDefaultLaneToSourceCliWithManagedEvidence()
@@ -791,6 +792,10 @@ public sealed class CoverageSolutionScriptTests
         Assert.Contains("--parallelism\n2\n--test-host-parallelism\n2\n", result.DotnetInvocations, StringComparison.Ordinal);
         Assert.Contains("--schedule\nlongest-first\n--priority-test-project\nForgeTrust.AppSurface.Cli.Tests.csproj\n",
             result.DotnetInvocations, StringComparison.Ordinal);
+        var priorities = ReadRepositoryFile("scripts", PriorityProjectListName)
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.Equal(priorities, arguments.Select((arg, index) => (arg, index))
+            .Where(pair => pair.arg == "--priority-test-project").Select(pair => arguments[pair.index + 1]));
         var capacity = Array.IndexOf(arguments, "--resource-capacity");
         Assert.True(capacity >= 0);
         Assert.Equal("postgres=1", arguments[capacity + 1]);
@@ -872,6 +877,9 @@ public sealed class CoverageSolutionScriptTests
         await File.WriteAllTextAsync(
             TestPathUtils.PathUnder(workspace.Path, "scripts", ExclusiveProjectListName),
             exclusiveProjectList ?? ReadRepositoryFile("scripts", ExclusiveProjectListName));
+        await File.WriteAllTextAsync(
+            TestPathUtils.PathUnder(workspace.Path, "scripts", PriorityProjectListName),
+            ReadRepositoryFile("scripts", PriorityProjectListName));
         var gateScriptPath = Path.Join(workspace.Path, "scripts", "coverage-gate-fanin.sh");
         await File.WriteAllTextAsync(gateScriptPath, ReadRepositoryFile("scripts", "coverage-gate-fanin.sh"));
         if (!OperatingSystem.IsWindows())

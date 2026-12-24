@@ -108,7 +108,7 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
         var source = request.SourceCommit ?? string.Empty;
         var sdk = string.Empty;
         var phases = new List<DurableTemplateProofPhase>();
-        var root = CanonicalTemporaryRoot();
+        var root = DurableTemplateStaging.NewTemporaryRoot("appsurface-durable-template-");
         Directory.CreateDirectory(root);
         var feed = Path.Join(root, "feed");
         Directory.CreateDirectory(feed);
@@ -425,13 +425,7 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
     {
         if (source.Length != 40 || !source.All(Uri.IsHexDigit)) throw new PackageIndexException("Template receipt requires a full source revision.");
     }
-    private static string CanonicalTemporaryRoot()
-    {
-        var temporary = Path.GetFullPath(Path.GetTempPath());
-        if (OperatingSystem.IsMacOS() && temporary.StartsWith("/var/", StringComparison.Ordinal)) temporary = "/private" + temporary;
-        if (OperatingSystem.IsMacOS() && temporary.StartsWith("/tmp/", StringComparison.Ordinal)) temporary = "/private" + temporary;
-        return Path.Join(temporary, "appsurface-durable-template-" + Guid.NewGuid().ToString("N"));
-    }
+
     /// <summary>Creates owned CLI/cache roots and removes inherited credentials from a consumer child.</summary>
     /// <param name="root">Unique proof-owned root, already validated before mutation.</param>
     /// <param name="label">Fixed workflow phase label; callers never use arbitrary user input here.</param>

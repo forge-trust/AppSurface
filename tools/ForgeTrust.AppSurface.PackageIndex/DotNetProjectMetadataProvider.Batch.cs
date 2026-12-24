@@ -44,13 +44,18 @@ internal sealed partial class DotNetProjectMetadataProvider
             var driver = PathUtils.PathUnder(scratch.FullName, "metadata.proj");
             var input = PathUtils.PathUnder(scratch.FullName, "input.json");
             var output = PathUtils.PathUnder(scratch.FullName, "output.json");
+            // Scalar task parameters decode %xx in the SDK's unescaped startup directory.
+            // Carry it as item metadata so the task can read the original working directory verbatim.
+            var inventory = new XElement("_PackageInventory",
+                new XAttribute("Include", PackageProjectBatch.EscapePath(input)),
+                new XAttribute(PackageMetadataTask.RootMetadata, "$(MSBuildStartupDirectory)"));
             var task = new XElement(nameof(PackageMetadataTask),
-                new XAttribute(nameof(PackageMetadataTask.Root), "$(MSBuildStartupDirectory)"),
-                new XAttribute(nameof(PackageMetadataTask.Input), PackageProjectBatch.EscapePath(input)),
+                new XAttribute(nameof(PackageMetadataTask.Input), "@(_PackageInventory)"),
                 new XAttribute(nameof(PackageMetadataTask.Output), PackageProjectBatch.EscapePath(output)));
             await File.WriteAllTextAsync(driver, $"""
                 <Project>
                   <UsingTask TaskName="{typeof(PackageMetadataTask).FullName}" AssemblyFile="$(AppSurfacePackageTaskAssembly)" />
+                  <ItemGroup>{inventory}</ItemGroup>
                   <Target Name="EvaluatePackages">{task}</Target>
                 </Project>
                 """, cancellationToken);

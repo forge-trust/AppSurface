@@ -15,10 +15,7 @@ internal static class DurableTemplatePublicReplay
     internal static async Task RunAsync(PackageSmokeInstallRequest request, PackageArtifactManifest manifest,
         string publicCache, IExternalCommandRunner runner, CancellationToken cancellationToken)
     {
-        var temporary = Path.GetFullPath(Path.GetTempPath());
-        if (OperatingSystem.IsMacOS() && temporary.StartsWith("/var/", StringComparison.Ordinal)) temporary = "/private" + temporary;
-        if (OperatingSystem.IsMacOS() && temporary.StartsWith("/tmp/", StringComparison.Ordinal)) temporary = "/private" + temporary;
-        var root = Path.Join(temporary, "appsurface-template-public-" + Guid.NewGuid().ToString("N"));
+        var root = DurableTemplateStaging.NewTemporaryRoot("appsurface-template-public-");
         var cli = Path.Join(root, "cli");
         var feed = Path.Join(root, "public-archives");
         Directory.CreateDirectory(cli); Directory.CreateDirectory(feed);
@@ -77,7 +74,7 @@ internal static class DurableTemplatePublicReplay
                 }
                 finally
                 {
-                    RequireRegularTree(root);
+                    DurableTemplateStaging.RequireRegularTree(root);
                     Directory.Delete(root, recursive: true);
                 }
             }
@@ -134,15 +131,5 @@ internal static class DurableTemplatePublicReplay
                 throw new PackageIndexException("Published archive has inconsistent or duplicate payload entries.");
         }
         return values;
-    }
-
-    private static void RequireRegularTree(string root)
-    {
-        DurableTemplateStaging.RequireRegularPath(root);
-        foreach (var path in Directory.EnumerateFileSystemEntries(root))
-        {
-            DurableTemplateStaging.RequireRegularPath(path);
-            if (Directory.Exists(path)) RequireRegularTree(path);
-        }
     }
 }

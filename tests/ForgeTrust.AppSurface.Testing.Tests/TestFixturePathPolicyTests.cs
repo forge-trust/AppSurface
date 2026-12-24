@@ -402,16 +402,16 @@ public sealed class TestFixturePathPolicyTests
                     }
                 }
                 """;
-            foreach (var directory in new[]
-            {
+            string[] directories =
+            [
                 ".pnpm-store/v11/projects/cache/Sample.Tests",
                 "Sample.Tests/bin.host-coverage-state-0123abcd/Release/net10.0/fixtures",
                 "Sample.Tests/bin.host-default-bf52554a/Debug/net10.0",
                 "Sample.Tests/bin.host-example-source",
                 "Sample.Tests/src"
-            })
+            ];
+            foreach (var folder in directories.Select(directory => TestPathUtils.PathUnder(repositoryRoot, directory)))
             {
-                var folder = TestPathUtils.PathUnder(repositoryRoot, directory);
                 Directory.CreateDirectory(folder);
                 File.WriteAllText(TestPathUtils.PathUnder(folder, "Example.cs"), source);
             }
