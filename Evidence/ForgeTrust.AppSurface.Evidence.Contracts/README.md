@@ -8,7 +8,7 @@ Canonical emitted plan and manifest snapshots are described by the versioned [1.
 
 ## Maintaining the JSON Schemas
 
-The [repository validator](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#maintain-the-contract-schemas) applies the [1.2 overlay](schema-generation/evidence-contracts-1.2.overlay.json) to the 1.1 schema, then the [1.3 overlay](schema-generation/evidence-contracts-1.3.overlay.json) to that result. Each generated schema stands alone for offline use. The overlays are repository maintenance inputs. Keep released schemas unchanged and add new wire shapes in a new overlay.
+The [repository validator](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#maintain-the-contract-schemas) applies the [1.2 overlay](https://github.com/forge-trust/AppSurface/blob/v0.2.0-preview.16/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schema-generation/evidence-contracts-1.2.overlay.json) to the 1.1 schema, then the [1.3 overlay](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schema-generation/evidence-contracts-1.3.overlay.json) to that result. Each generated schema stands alone for offline use. The overlays are repository maintenance inputs. Keep released schemas unchanged and add new wire shapes in a new overlay.
 
 From the repository root, run the following commands to regenerate both schemas and check their exact bytes.
 
