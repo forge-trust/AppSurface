@@ -160,9 +160,7 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
             Assert.Single(runner.Requests, request => request.OperationName == "public-template-uninstall").CapturePolicy);
         Assert.Contains(runner.Requests, request => request.OperationName == "archive-create");
         Assert.Contains(runner.Requests, request => request.OperationName == "feed-create");
-        var stagedTemplate = TestPathUtils.PathUnder(fixture.PublicCache,
-            DurableTemplateStaging.PackageId.ToLowerInvariant(), Version.ToLowerInvariant(),
-            $"{DurableTemplateStaging.PackageId.ToLowerInvariant()}.{Version.ToLowerInvariant()}.nupkg");
+        var stagedTemplate = TemplateCachePath(fixture);
         Assert.Equal(File.ReadAllBytes(fixture.PublishedTemplate), File.ReadAllBytes(stagedTemplate));
         Assert.False(Directory.Exists(runner.PublicRoot));
         Assert.False(Directory.Exists(runner.ProofRoot));
@@ -271,9 +269,7 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
     public async Task ExistingTemplateCacheArchiveIsVerifiedThenReplacedWithPublicArchive()
     {
         var fixture = new ReplayFixture(_root, _repositoryRoot);
-        var destination = TestPathUtils.PathUnder(fixture.PublicCache,
-            DurableTemplateStaging.PackageId.ToLowerInvariant(), Version.ToLowerInvariant(),
-            $"{DurableTemplateStaging.PackageId.ToLowerInvariant()}.{Version.ToLowerInvariant()}.nupkg");
+        var destination = TemplateCachePath(fixture);
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         File.Copy(fixture.CandidateTemplate, destination);
         var runner = new ReplayRunner(fixture);
@@ -288,9 +284,7 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
     public async Task ExistingTemplateCacheArchiveWithDifferentPayloadBlocksConsumerProof()
     {
         var fixture = new ReplayFixture(_root, _repositoryRoot);
-        var destination = TestPathUtils.PathUnder(fixture.PublicCache,
-            DurableTemplateStaging.PackageId.ToLowerInvariant(), Version.ToLowerInvariant(),
-            $"{DurableTemplateStaging.PackageId.ToLowerInvariant()}.{Version.ToLowerInvariant()}.nupkg");
+        var destination = TemplateCachePath(fixture);
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         File.Copy(Archive("different-template-cache", [("unexpected", "payload")]), destination);
         var runner = new ReplayRunner(fixture);
@@ -301,6 +295,51 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
         Assert.Contains("during 'public-template-cache-staging'", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Requests, request => request.OperationName == "sdk");
         Assert.DoesNotContain(SecretSentinel, error.ToString(), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(runner.PublicRoot));
+    }
+
+    [Fact]
+    public async Task TemplateCacheRejectsDirectoryInPlaceOfArchive()
+    {
+        var fixture = new ReplayFixture(_root, _repositoryRoot);
+        var destination = TemplateCachePath(fixture);
+        Directory.CreateDirectory(destination);
+
+        await AssertCacheStagingRejectedAsync(fixture);
+
+        Assert.True(Directory.Exists(destination));
+    }
+
+    [UnixFileSystemFact]
+    public async Task TemplateCacheRejectsDanglingSymlinkWithoutCreatingItsTarget()
+    {
+        var fixture = new ReplayFixture(_root, _repositoryRoot);
+        var destination = TemplateCachePath(fixture);
+        var target = TestPathUtils.PathUnder(_root, "missing-template.nupkg");
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.CreateSymbolicLink(destination, target);
+
+        await AssertCacheStagingRejectedAsync(fixture);
+
+        Assert.Equal(target, new FileInfo(destination).LinkTarget);
+        Assert.False(File.Exists(target));
+    }
+
+    private static string TemplateCachePath(ReplayFixture fixture)
+    {
+        var id = DurableTemplateStaging.PackageId.ToLowerInvariant();
+        var version = Version.ToLowerInvariant();
+        return TestPathUtils.PathUnder(fixture.PublicCache, id, version, $"{id}.{version}.nupkg");
+    }
+
+    private static async Task AssertCacheStagingRejectedAsync(ReplayFixture fixture)
+    {
+        var runner = new ReplayRunner(fixture);
+        var error = await Assert.ThrowsAsync<PackageIndexException>(() =>
+            DurableTemplatePublicReplay.RunAsync(fixture.Request, fixture.Manifest, fixture.PublicCache, runner, CancellationToken.None));
+
+        Assert.Contains("during 'public-template-cache-staging'", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(runner.Requests, request => request.OperationName == "sdk");
         Assert.False(Directory.Exists(runner.PublicRoot));
     }
 
