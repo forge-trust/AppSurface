@@ -7,9 +7,10 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
-public sealed class RepositoryGitChangesTests : IDisposable
+public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.RepositoryTemplate template)
+    : IClassFixture<RepositoryGitChangesTests.RepositoryTemplate>, IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("repository-git-changes-").FullName;
+    private readonly string _root = TestPathUtils.PathUnder(template.Workspace, Guid.NewGuid().ToString("N"));
     private readonly RepositoryGitChanges _collector = new();
 
     [Fact]
@@ -56,18 +57,23 @@ public sealed class RepositoryGitChangesTests : IDisposable
     [Fact]
     public async Task CollectLocalAsync_CombinesCommittedStagedUnstagedAndUntrackedChanges()
     {
-        Git("init", "-q"); Git("config", "user.email", "test@example.invalid"); Git("config", "user.name", "Test");
-        Write("tracked.txt", "base\n"); Write("removed.txt", "remove\n"); Git("add", "."); Git("commit", "-qm", "base");
-        var baseCommit = Git("rev-parse", "HEAD");
-        Write("committed.txt", "commit\n"); Git("add", "committed.txt"); Git("commit", "-qm", "change");
-        Write("staged.txt", "staged\n"); Git("add", "staged.txt");
+        Initialize();
+        Write("tracked.txt", "base\n");
+        Write("removed.txt", "remove\n");
+        var baseCommit = CommitAll("base");
+        Write("committed.txt", "commit\n");
+        var head = CommitAll("change");
+        Write("staged.txt", "staged\n");
+        Git("add", "staged.txt");
         Write("tracked.txt", "base\nworktree\n");
         Git("rm", "-q", "removed.txt");
-        Write("new.txt", "untracked\n"); Write("ignored.bin", "ignored\n"); Write(".gitignore", "ignored.bin\n");
+        Write("new.txt", "untracked\n");
+        Write("ignored.bin", "ignored\n");
+        Write(".gitignore", "ignored.bin\n");
 
         var result = await _collector.CollectLocalAsync(_root, baseCommit, CancellationToken.None);
 
-        Assert.Equal(Git("rev-parse", "HEAD"), result.HeadCommit);
+        Assert.Equal(head, result.HeadCommit);
         Assert.Equal(baseCommit, result.BaseCommit);
         Assert.Contains(result.Paths, p => p.Path == "committed.txt");
         Assert.Contains(result.Paths, p => p.Path == "staged.txt");
@@ -105,13 +111,15 @@ public sealed class RepositoryGitChangesTests : IDisposable
         Write("tracked.cs", "tracked");
         CommitAll("base");
         Write("nested/H literal prefix.cs", "new");
-        Write("café file.txt", "new");
+        Write(" café file.txt", "new");
         Write("other.ignored", "excluded");
         Write("staged.cs", "in index");
         Git("add", "staged.cs");
 
-        var expected = Encoding.UTF8.GetBytes(Git("ls-files", "--others", "--exclude-standard", "-z"));
+        // Compare Git's NUL-delimited bytes directly, independent of the Windows console code page.
+        var expected = RunGit(_root, "ls-files", "--others", "--exclude-standard", "-z");
         Assert.NotEmpty(expected);
+        Assert.Equal((byte)' ', expected[0]);
         Assert.Equal(expected, await RepositoryGitChanges.ReadLocalInventoryAsync(_root, CancellationToken.None));
         Assert.Equal(expected, await RepositoryGitChanges.ReadLocalInventoryAsync(_root, CancellationToken.None, combinedLimit: 1));
 
@@ -367,9 +375,9 @@ public sealed class RepositoryGitChangesTests : IDisposable
     [Fact]
     public async Task CollectLocalAsync_TracksRenameAndPreservesEmptyInventory()
     {
-        Git("init", "-q"); Git("config", "user.email", "test@example.invalid"); Git("config", "user.name", "Test");
-        Write("old.txt", "same content\n"); Git("add", "."); Git("commit", "-qm", "base");
-        var baseCommit = Git("rev-parse", "HEAD");
+        Initialize();
+        Write("old.txt", "same content\n");
+        var baseCommit = CommitAll("base");
         Git("mv", "old.txt", "new.txt");
         var renamed = await _collector.CollectLocalAsync(_root, baseCommit, CancellationToken.None);
         Assert.Contains(renamed.Paths, p => p.Path == "new.txt" && p.PreviousPath == "old.txt");
@@ -390,10 +398,11 @@ public sealed class RepositoryGitChangesTests : IDisposable
     [Fact]
     public async Task CollectEventAsync_DispatchReturnsFullCommittedInventoryAndRequiresCheckedOutHead()
     {
-        Git("init", "-q"); Git("config", "user.email", "test@example.invalid"); Git("config", "user.name", "Test");
-        Write("one.txt", "one\n"); Write("nested/two.txt", "two\n"); Git("add", "."); Git("commit", "-qm", "inventory");
-        var head = Git("rev-parse", "HEAD");
-        var payload = Path.Join(_root, "event.json"); await File.WriteAllTextAsync(payload, "{}");
+        Initialize();
+        Write("one.txt", "one\n");
+        Write("nested/two.txt", "two\n");
+        var head = CommitAll("inventory");
+        var payload = await EventAsync(new { });
 
         var result = await _collector.CollectEventAsync(_root, payload, "workflow_dispatch", head, CancellationToken.None);
 
@@ -657,14 +666,41 @@ public sealed class RepositoryGitChangesTests : IDisposable
         Assert.True(File.GetAttributes(sentinel).HasFlag(FileAttributes.ReadOnly));
     }
 
-    private void Initialize()
+    /// <summary>Owns a lazily initialized, empty repository and a separate working directory for each case.</summary>
+    /// <remarks>Only the initial configuration is shared. Each test owns its index, objects and refs
+    /// from the first Git command onward. Parser-only cases do not start Git.</remarks>
+    public sealed class RepositoryTemplate : IDisposable
     {
-        Git("init", "-q");
-        Git("config", "user.email", "test@example.invalid");
-        Git("config", "user.name", "Test");
-        Git("config", "core.autocrlf", "false");
-        Git("config", "core.filemode", "false");
+        private readonly Lazy<string> _source;
+
+        /// <summary>Allocates class-owned scratch without invoking Git.</summary>
+        public RepositoryTemplate()
+        {
+            _source = new(CreateSource);
+        }
+
+        /// <summary>Parent of the immutable source and its private sibling copies.</summary>
+        internal string Workspace { get; } = Directory.CreateTempSubdirectory("repository-git-changes-").FullName;
+
+        /// <summary>Copies the configured repository into an unused case directory.</summary>
+        internal void CopyTo(string destination) => TestGitCommandRunner.CopyFixtureRepository(_source.Value, destination);
+
+        private string CreateSource()
+        {
+            var source = Directory.CreateDirectory(TestPathUtils.PathUnder(Workspace, "source")).FullName;
+            RunGit(source, "init", "-q", "--template=");
+            RunGit(source, "config", "user.email", "test@example.invalid");
+            RunGit(source, "config", "user.name", "Test");
+            RunGit(source, "config", "core.autocrlf", "false");
+            RunGit(source, "config", "core.filemode", "false");
+            return source;
+        }
+
+        /// <summary>Removes the source and any partially initialized case directories.</summary>
+        public void Dispose() => NativeEvidenceTestDirectory.Delete(Workspace);
     }
+
+    private void Initialize() => template.CopyTo(_root);
 
     private string CommitAll(string message)
     {
@@ -675,7 +711,7 @@ public sealed class RepositoryGitChangesTests : IDisposable
 
     private async Task<string> EventAsync<T>(T value)
     {
-        var path = Path.Join(_root, "event.json");
+        var path = TestPathUtils.PathUnder(_root, "event.json");
         await File.WriteAllTextAsync(path, JsonSerializer.Serialize(value));
         return path;
     }
@@ -687,14 +723,21 @@ public sealed class RepositoryGitChangesTests : IDisposable
         File.WriteAllText(path, content);
     }
 
-    private string Git(params string[] arguments)
+    private string Git(params string[] arguments) => Encoding.UTF8.GetString(RunGit(_root, arguments)).Trim();
+
+    /// <summary>Reads Git stdout unchanged, including leading spaces and NUL record separators.</summary>
+    private static byte[] RunGit(string root, params string[] arguments)
     {
-        using var process = new Process { StartInfo = new ProcessStartInfo("git") { WorkingDirectory = _root, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true } };
+        using var process = new Process { StartInfo = new ProcessStartInfo("git") { WorkingDirectory = root, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true } };
         foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
         process.Start();
-        var output = process.StandardOutput.ReadToEnd(); var error = process.StandardError.ReadToEnd(); process.WaitForExit();
+        using var output = new MemoryStream();
+        var errorTask = process.StandardError.ReadToEndAsync();
+        process.StandardOutput.BaseStream.CopyTo(output);
+        process.WaitForExit();
+        var error = errorTask.GetAwaiter().GetResult();
         Assert.True(process.ExitCode == 0, $"git {string.Join(' ', arguments)} failed: {error}");
-        return output.Trim();
+        return output.ToArray();
     }
 
     private sealed class FailingReadStream : MemoryStream
@@ -703,5 +746,8 @@ public sealed class RepositoryGitChangesTests : IDisposable
             ValueTask.FromException<int>(new IOException("synthetic Git pipe read failure"));
     }
 
-    public void Dispose() => NativeEvidenceTestDirectory.Delete(_root);
+    public void Dispose()
+    {
+        if (Directory.Exists(_root)) NativeEvidenceTestDirectory.Delete(_root);
+    }
 }

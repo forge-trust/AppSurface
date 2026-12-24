@@ -392,7 +392,7 @@ internal static class EvidenceProducerIdentityBuilder
         foreach (var listedPath in listedPaths)
         {
             token.ThrowIfCancellationRequested();
-            var current = Path.Combine(root, listedPath.Replace('/', Path.DirectorySeparatorChar));
+            var current = GitInventoryPath(root, listedPath);
             try
             {
                 var attributes = File.GetAttributes(current);
@@ -409,7 +409,8 @@ internal static class EvidenceProducerIdentityBuilder
                 try
                 {
                     if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) break;
-                    if (File.Exists(Path.Combine(current, ".git")) || Directory.Exists(Path.Combine(current, ".git")))
+                    var marker = PathUtils.PathUnder(current, ".git");
+                    if (File.Exists(marker) || Directory.Exists(marker))
                         nestedRoots.Add(Path.GetRelativePath(root, current).Replace(Path.DirectorySeparatorChar, '/'));
                 }
                 catch (FileNotFoundException) { }
@@ -432,7 +433,7 @@ internal static class EvidenceProducerIdentityBuilder
         foreach (var path in listedPaths)
         {
             token.ThrowIfCancellationRequested();
-            var fullPath = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
+            var fullPath = GitInventoryPath(root, path);
             if (!Directory.Exists(fullPath) || (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) == 0)
                 continue;
             if (IncludeMaySelectPathOrDescendant(path, includePatterns, token))
@@ -536,6 +537,17 @@ internal static class EvidenceProducerIdentityBuilder
         return ExistingPaths(root, listed.Split('\0', StringSplitOptions.RemoveEmptyEntries));
     }
 
+    /// <summary>Resolves a native Git inventory name beneath the worktree without changing its identity.</summary>
+    private static string GitInventoryPath(string root, string path)
+    {
+        // Git lists native relative names. A Unix filename can look like a drive or UNC
+        // path to a portable path parser. Keep the literal Git name for matching and hashing.
+        var relative = !OperatingSystem.IsWindows() && (path.StartsWith('\\') || path is [_, ':', ..] && char.IsAsciiLetter(path[0]))
+            ? "./" + path
+            : path;
+        return PathUtils.PathUnder(root, relative);
+    }
+
     private static string[] ExistingPaths(string root, string[] listed) =>
         listed.Distinct(StringComparer.Ordinal)
             .Order(StringComparer.Ordinal)
@@ -543,12 +555,7 @@ internal static class EvidenceProducerIdentityBuilder
             {
                 try
                 {
-                    // Git lists native relative names. A Unix filename can look like a drive or UNC
-                    // path to a portable path parser. Keep the literal Git name for matching and hashing.
-                    var relative = !OperatingSystem.IsWindows() && (path.StartsWith('\\') || path is [_, ':', ..] && char.IsAsciiLetter(path[0]))
-                        ? "./" + path
-                        : path;
-                    _ = File.GetAttributes(PathUtils.PathUnder(root, relative));
+                    _ = File.GetAttributes(GitInventoryPath(root, path));
                     return true;
                 }
                 catch (FileNotFoundException) { return false; }

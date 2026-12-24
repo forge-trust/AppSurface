@@ -32,7 +32,10 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         private readonly Lazy<Task<CoverageSourceIdentity>> _source;
 
         /// <summary>Creates the fixture holder without touching process-wide environment variables.</summary>
-        public SharedGitRepository() => _source = new(InitializeAsync);
+        public SharedGitRepository()
+        {
+            _source = new(InitializeAsync);
+        }
 
         private string Repository => TestPathUtils.PathUnder(_temp.Path, "repo");
 

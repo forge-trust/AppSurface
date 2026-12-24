@@ -10,8 +10,9 @@ system and global configuration isolation for fixtures that must ignore machine 
 The fixture owns its repository-local configuration and decides whether to trim command output.
 
 Use [`TestGitCommandRunner.CopyFixtureRepository`](TestGitCommandRunner.cs) for small synthetic
-repositories created once by a class fixture. Give each test an unused destination. The copy includes
-the index and objects, so staged edits and commits stay private. The source must be immutable,
+repositories created once by a class fixture. The [Git inventory tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryGitChangesTests.cs)
+copy an empty configured repository so each case creates its own history. For an existing history,
+the copy includes the index and objects. Give each test an unused destination. The source must be immutable,
 self-contained and free of links or build outputs. Use Git itself for clone and checkout behavior.
 
 ## Resolve dotnet for test subprocesses

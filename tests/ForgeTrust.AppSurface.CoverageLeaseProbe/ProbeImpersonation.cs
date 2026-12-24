@@ -6,6 +6,9 @@ using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 /// <summary>Handles explicitly configured SDK and Git impersonation by renamed test apphosts.</summary>
 internal static class ProbeImpersonation
 {
+    private const int GitOutputLimit = 16 * 1024 * 1024;
+    private const int ExcessiveSdkOutput = 4 * 1024 * 1024 + 128 * 1024;
+
     /// <summary>Runs the SDK probe when the apphost name and environment select it.</summary>
     /// <returns>The exit code, or <see langword="null" /> when dispatch should continue.</returns>
     internal static async Task<int?> TryRunSdkAsync()
@@ -55,10 +58,7 @@ internal static class ProbeImpersonation
         if (mode is "excessive-stdout" or "excessive-stderr")
         {
             var writer = mode == "excessive-stdout" ? Console.Out : Console.Error;
-            var block = new string('x', 64 * 1024);
-            for (var index = 0; index < 66; index++)
-                await writer.WriteAsync(block);
-            return 0;
+            return await WriteProbeOutputAsync(writer, ExcessiveSdkOutput);
         }
         if (mode == "blank") return 0;
         if (mode == "long")
@@ -131,7 +131,7 @@ internal static class ProbeImpersonation
             return 0;
         }
         if (mode is "stdout-limit" or "stdout-boundary")
-            return await WriteOversizedGitOutputAsync(mode == "stdout-limit" ? 2 : 1);
+            return await WriteProbeOutputAsync(Console.Out, GitOutputLimit + (mode == "stdout-limit" ? 2 : 1));
         await Console.Error.WriteAsync("private-git-probe-error-marker");
         return 17;
     }
@@ -156,13 +156,12 @@ internal static class ProbeImpersonation
         }
     }
 
-    /// <summary>Exceeds the Git reader's 16 MiB limit by the requested number of ASCII characters.</summary>
-    private static async Task<int> WriteOversizedGitOutputAsync(int excess)
+    /// <summary>Writes an exact number of ASCII characters without allocating the entire oversized response.</summary>
+    private static async Task<int> WriteProbeOutputAsync(TextWriter writer, int count)
     {
         var block = new string('x', 64 * 1024);
-        for (var i = 0; i < 256; i++)
-            await Console.Out.WriteAsync(block);
-        await Console.Out.WriteAsync(new string('x', excess));
+        for (var remaining = count; remaining > 0; remaining -= block.Length)
+            await writer.WriteAsync(block.AsMemory(0, Math.Min(remaining, block.Length)));
         return 0;
     }
 
@@ -201,7 +200,7 @@ internal static class ProbeImpersonation
                 return 0;
             }
             if (staged && mode == "inventory-delete")
-                return await WriteOversizedGitOutputAsync(1);
+                return await WriteProbeOutputAsync(Console.Out, GitOutputLimit + 1);
             var files = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(TestPathUtils.PathUnder(gitProbeRoot, GitInventoryFile)))!;
             if (mode == "inventory-change" && listings > 0)
             {

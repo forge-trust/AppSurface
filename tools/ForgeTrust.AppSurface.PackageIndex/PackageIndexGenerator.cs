@@ -2596,7 +2596,20 @@ internal sealed partial class DotNetProjectMetadataProvider : IProjectMetadataPr
         try
         {
             using var document = JsonDocument.Parse(standardOutput);
-            var properties = GetRequiredObjectProperty(document.RootElement, "Properties");
+            return ReadMetadata(projectPath, document.RootElement);
+        }
+        catch (JsonException ex)
+        {
+            throw MalformedMetadata(projectPath, ex);
+        }
+    }
+
+    /// <summary>Reads a direct MSBuild result or one batch row while the caller owns its JSON document.</summary>
+    private static PackageProjectMetadata ReadMetadata(string projectPath, JsonElement row)
+    {
+        try
+        {
+            var properties = GetRequiredObjectProperty(row, "Properties");
 
             var packageId = GetRequiredStringProperty(properties, "PackageId");
             var targetFramework = GetRequiredStringProperty(properties, "TargetFramework");
@@ -2609,7 +2622,7 @@ internal sealed partial class DotNetProjectMetadataProvider : IProjectMetadataPr
                 ? packageTypeElement.GetString() ?? string.Empty
                 : string.Empty;
             var outputType = GetRequiredStringProperty(properties, "OutputType");
-            var projectReferences = ReadProjectReferences(document.RootElement);
+            var projectReferences = ReadProjectReferences(row);
 
             var resolvedTargetFramework = !string.IsNullOrWhiteSpace(targetFramework)
                 ? targetFramework
@@ -2630,12 +2643,14 @@ internal sealed partial class DotNetProjectMetadataProvider : IProjectMetadataPr
                 projectReferences,
                 packageType);
         }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException)
         {
-            throw new PackageIndexException(
-                $"dotnet msbuild returned malformed JSON for '{projectPath}': {ex.Message}");
+            throw MalformedMetadata(projectPath, ex);
         }
     }
+
+    private static PackageIndexException MalformedMetadata(string projectPath, Exception error) =>
+        new($"dotnet msbuild returned malformed JSON for '{projectPath}': {error.Message}");
 
     private static IReadOnlyList<string> ReadProjectReferences(JsonElement root)
     {

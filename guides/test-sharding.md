@@ -130,7 +130,7 @@ copy their small committed tree, including its index and objects. Each case crea
 commit and verifies the resulting Git identity. Stage new paths explicitly for additions and renames.
 Tracked replacements can use a single `git commit --all`. The
 [native workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
-commit their two revisions once and [copy the repository](../tests/ForgeTrust.AppSurface.Testing/README.md)
+commit their two revisions once and [copy the repository](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#run-git-in-repository-fixtures)
 before any restore. Copying `obj` would carry absolute paths into other cases. Each test still runs
 its own Git and SDK operations against the private tree when the scenario requires them.
 

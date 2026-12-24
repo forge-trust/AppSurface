@@ -72,7 +72,7 @@ internal sealed partial class DotNetProjectMetadataProvider
                 throw new PackageIndexException("MSBuild returned an incomplete or reordered package inventory.");
             }
 
-            return rows.Select((row, index) => ParseMetadataJson(projects[index], row.GetRawText())).ToArray();
+            return rows.Select((row, index) => ReadMetadata(projects[index], row)).ToArray();
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or IOException)
         {

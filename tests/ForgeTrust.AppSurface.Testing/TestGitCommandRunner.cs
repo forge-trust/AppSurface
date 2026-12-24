@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Testing;
 /// </remarks>
 public static class TestGitCommandRunner
 {
-    /// <summary>Copies a small, committed test repository into a new private directory without starting Git.</summary>
+    /// <summary>Copies a small, initialized test repository into a new private directory without starting Git.</summary>
     /// <param name="source">Immutable fixture with a self-contained <c>.git</c> directory and no links or build outputs.</param>
     /// <param name="destination">Unused directory path in the case's temporary tree. The caller owns cleanup.</param>
     /// <remarks>Use for local mutations of a common baseline. Files, objects and the index are copied by value.
