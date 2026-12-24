@@ -4,7 +4,36 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
 /// <summary>Independent SHA-256 identities for the source, downloaded replacement and locally repaired API.</summary>
 /// <remarks>Pass this result directly to supervised binding after inspecting the captured derived material.</remarks>
-internal sealed record OpenTelemetryApiRepair(string OriginalSha256, string PristineSha256, string DerivedSha256);
+public sealed record OpenTelemetryApiRepair
+{
+    internal OpenTelemetryApiRepair(string original, string pristine, string derived)
+    {
+        (OriginalSha256, PristineSha256, DerivedSha256) = (original, pristine, derived);
+    }
+
+    /// <summary>Gets the approved 1.62.0 source JAR hash.</summary>
+    public string OriginalSha256 { get; }
+
+    /// <summary>Gets the approved unmodified 1.67.0 download hash.</summary>
+    public string PristineSha256 { get; }
+
+    /// <summary>Gets the independently captured local material hash for the repaired API.</summary>
+    public string DerivedSha256 { get; }
+
+    /// <summary>Restores only ConfigUtil and InstrumentationUtil from 1.62.0 into the 1.67.0 API.</summary>
+    /// <param name="source">Original JAR path and independently approved lowercase SHA-256.</param>
+    /// <param name="replacement">Pristine replacement JAR path and independently approved lowercase SHA-256.</param>
+    /// <param name="output">Absent output path in private writable staging.</param>
+    /// <param name="cancellationToken">Caller cancellation and deadline for the complete repair.</param>
+    /// <returns>Verified input and output identities after atomic publication of the local file.</returns>
+    /// <remarks>Use before capture. Keep both input files for replay and approve the derived material separately.
+    /// Both inputs must be unsigned, bounded JARs. The replacement owns all other classes and metadata.</remarks>
+    /// <exception cref="InvalidDataException">An input, inventory or hash differs from the supported profile.</exception>
+    public static Task<OpenTelemetryApiRepair> CreateAsync(
+        (string Path, string Sha256) source, (string Path, string Sha256) replacement,
+        string output, CancellationToken cancellationToken = default) =>
+        ArchiveTransformer.RepairOpenTelemetryApiAsync(source, replacement, output, cancellationToken);
+}
 
 internal static partial class ArchiveTransformer
 {

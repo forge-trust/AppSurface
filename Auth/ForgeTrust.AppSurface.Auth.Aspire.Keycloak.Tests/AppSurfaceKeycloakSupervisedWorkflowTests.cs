@@ -28,13 +28,17 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
     // fails_when: the wrapper is bypassed, public links escape to other roles or fresh data selects historical UID.
     // no_claim: synthetic Docker does not establish H2 permissions, real OIDC tokens or native image qualification.
     [MacOSArm64Theory]
-    [InlineData("new")]
-    [InlineData("uid1000")]
-    [InlineData("mixed")]
-    [InlineData(null)]
-    public Task BrandedServerUsesInspectedManifestAndObservedOwnership(string? storage) =>
+    [InlineData("new", false)]
+    [InlineData("uid1000", false)]
+    [InlineData("mixed", false)]
+    [InlineData(null, false)]
+    [InlineData("new", true)]
+    [InlineData("uid1000", true)]
+    [InlineData("mixed", true)]
+    [InlineData(null, true)]
+    public Task BrandedServerUsesInspectedManifestAndObservedOwnership(string? storage, bool harbor) =>
         RunScenarioAsync(new WorkflowScenario(WorkloadFailure.None, Confidential: true, UnverifiedStop: false,
-            Storage: storage, PublicThemeAndSeeds: storage is null, Branded: true));
+            Storage: storage, PublicThemeAndSeeds: storage is null, Brand: harbor ? BrandedFixture.Harbor : BrandedFixture.Orchard));
 
     [MacOSArm64Theory]
     [InlineData(false, false, false, null)]
@@ -52,6 +56,40 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
             Confidential: confidential,
             UnverifiedStop: unverifiedStop,
             Storage: storage));
+
+    [MacOSArm64Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LostCreationReceiptAfterObservationPreventsWritableInitialization(bool replaced)
+    {
+        using var directory = new TempDirectory();
+        var root = PhysicalTempRoot(directory.Path);
+        using var lifetime = new CancellationTokenSource();
+        var fixture = new SyntheticDockerFixture(new(WorkloadFailure.None, true, false, "new"), lifetime, 0, null);
+        var docker = new SupervisedDocker(DockerEndpoint(), async (ct, args) =>
+        {
+            var output = await fixture.Docker.RunAsync(ct, args);
+            if (!fixture.Containers.Values.Any(container => container.Removed)) return output;
+            if (!replaced && args is ["volume", "ls", ..]) return "";
+            return args is ["volume", "inspect", VolumeName]
+                ? SyntheticDockerVolumeInspection.Serialize(VolumeName, SyntheticDockerFixture.VolumeRoot)
+                : output;
+        });
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        using var lease = SupervisedVolumeLease.Acquire(TestPathUtils.PathUnder(root, "leases"), DaemonId, VolumeName);
+        var active = SupervisedKeycloakOwnership.ActiveRecord.CreateReservation(
+            Guid.NewGuid().ToString("N"), DaemonId, VolumeName, root, process.Id, process.StartTime.ToUniversalTime().Ticks);
+        var ownership = new SupervisedKeycloakOwnership(docker, new AppSurfaceKeycloakSupervisedOptions().RuntimeImage, lease, active);
+        ownership.Reserve();
+
+        Task Prepare() => ownership.PreparePersistentVolumeAsync(null, inspectHistoricalOwnership: false, lifetime.Token);
+        if (replaced) await Assert.ThrowsAsync<IOException>(Prepare);
+        else await Assert.ThrowsAsync<QualifiedOwnershipFailure>(Prepare);
+        var observer = Assert.Single(fixture.Containers.Values);
+        Assert.True(observer.Removed);
+        Assert.Equal(KeycloakWorkerProtocol.VolumeIncarnation, observer.CreateArguments[^1]);
+        Assert.Null(ownership.Active.Volume);
+    }
 
     [MacOSArm64Theory]
     [InlineData(false)]
@@ -322,7 +360,7 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
         bool HoldCancellationCallback = false,
         bool? HoldHostStopSynchronously = null,
         string? OmittedServerCreateFlag = null,
-        bool Branded = false)
+        BrandedFixture? Brand = null)
     {
         // Declare each fault's outcome and shutdown trigger independently of the fixture code that injects it.
         private WorkflowOutcome FaultOutcome => Failure switch
@@ -485,12 +523,13 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
                     AppSurfaceKeycloakImageReference.Parse(expectedKeycloakImage));
                 options.LoginTheme.Platform = "linux/arm64";
             }
-            if (scenario.Branded)
+            if (scenario.Brand is { } brand)
             {
-                Orchard.Configure(options, storage is "uid1000" or "mixed"
-                    ? new(DaemonId, new(VolumeName, "created", SyntheticDockerFixture.VolumeRoot, SyntheticDockerFixture.Stamp))
+                brand.Configure(options, storage is "uid1000" or "mixed"
+                    ? BrandedFixture.ReviewVolume(DaemonId,
+                        new(VolumeName, "created", SyntheticDockerFixture.VolumeRoot, SyntheticDockerFixture.Stamp))
                     : null);
-                expectedKeycloakImage = Orchard.Manifest;
+                expectedKeycloakImage = brand.Manifest;
             }
             var declaredBindings = new AppSurfaceKeycloakCredentialBindings();
             if (confidential)
@@ -827,12 +866,12 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
                 {
                     var server = Assert.Single(dockerFixture.Containers.Values, item => item.Role == "keycloak");
                     Assert.Equal(expectedKeycloakImage, server.Image);
-                    if (scenario.Branded)
+                    if (scenario.Brand?.Profile is { } profile)
                     {
-                        Assert.Equal("/opt/keycloak/bin/appsurface-entrypoint.sh", ValueAfter(server.CreateArguments, "--entrypoint"));
-                        Assert.Contains("APPSURFACE_PRIVACY_URL=https://orchard.example/privacy/", server.CreateArguments);
-                        Assert.Contains("APPSURFACE_TERMS_URL=https://orchard.example/terms/", server.CreateArguments);
-                        Assert.Contains("APPSURFACE_SUPPORT_URL=https://help.orchard.example/support/", server.CreateArguments);
+                        Assert.Equal(profile.EntrypointPath, ValueAfter(server.CreateArguments, "--entrypoint"));
+                        Assert.Contains(profile.SettingPrefix + "_PRIVACY_URL=" + profile.LegalOrigin + "/privacy/", server.CreateArguments);
+                        Assert.Contains(profile.SettingPrefix + "_TERMS_URL=" + profile.LegalOrigin + "/terms/", server.CreateArguments);
+                        Assert.Contains(profile.SettingPrefix + "_SUPPORT_URL=" + profile.SupportOrigin + "/support/", server.CreateArguments);
                         Assert.DoesNotContain(dockerFixture.Containers.Values.Where(item => item != server)
                             .SelectMany(item => item.CreateArguments), arg => execution.BrandedImage!.Environment.ContainsKey(arg.Split('=')[0]));
                         if (storage == "new") Assert.Equal(SupervisedKeycloakContainerProfile.UserId() + ":0", server.User);
@@ -863,11 +902,11 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
                         Assert.Equal(SupervisedKeycloakContainerProfile.UserId() + ":0", server.User);
                         Assert.Contains("--https-certificate-file=/proof/public/server.crt", server.CreateArguments);
                     }
-                    if (publicThemeAndSeeds || scenario.Branded)
+                    if (publicThemeAndSeeds || scenario.Brand is not null)
                     {
                         var mount = Assert.Single(server.Mounts, candidate => candidate.Destination ==
-                            "/opt/keycloak/themes/" + (scenario.Branded ? "orchard" : themeName));
-                        Assert.Equal(scenario.Branded ? Orchard.Theme : themeRoot, mount.Source);
+                            "/opt/keycloak/themes/" + (scenario.Brand?.Profile.ThemeName ?? themeName));
+                        Assert.Equal(scenario.Brand?.Theme ?? themeRoot, mount.Source);
                         Assert.False(mount.Writable);
                         Assert.Contains("--spi-theme--cache-themes=false", server.CreateArguments);
                         Assert.Contains("--spi-theme--static-max-age=-1", server.CreateArguments);
@@ -1164,6 +1203,7 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
         private readonly TaskCompletionSource _anchorStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal static readonly KeycloakVolumeIncarnation Stamp = new(1, 2, 3, 4, 5);
         private bool _volumeExists;
+        private string _volumeInspection = SyntheticDockerVolumeInspection.Serialize(VolumeName, VolumeRoot);
         private int _nextId = 1;
         private string? _ownerId;
         private string? _anchorId;
@@ -1201,8 +1241,15 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
 
         internal void DisconnectOwner() => _disconnectOwner.SetResult();
 
-        private Task<string> CreateVolume()
+        private Task<string> CreateVolume(string label)
         {
+            const string prefix = "appsurface.volume-creator=";
+            Assert.StartsWith(prefix, label);
+            var creator = label[prefix.Length..];
+            Assert.True(Guid.TryParseExact(creator, "N", out _));
+            var inspection = JsonNode.Parse(_volumeInspection)!;
+            inspection[0]!["Labels"] = new JsonObject { ["appsurface.volume-creator"] = creator };
+            _volumeInspection = inspection.ToJsonString();
             _volumeExists = true;
             return Task.FromResult(VolumeName);
         }
@@ -1218,14 +1265,13 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
                 return args[1] switch
                 {
                     "ls" => Task.FromResult(_volumeExists ? VolumeName : string.Empty),
-                    "inspect" when _volumeExists && args[2] == VolumeName => Task.FromResult(
-                        SyntheticDockerVolumeInspection.Serialize(VolumeName, VolumeRoot)),
-                    "create" when !_volumeExists && args[2] == VolumeName => CreateVolume(),
+                    "inspect" when _volumeExists && args[2] == VolumeName => Task.FromResult(_volumeInspection),
+                    "create" when !_volumeExists && args is [_, _, "--label", var label, VolumeName] => CreateVolume(label),
                     _ => throw new InvalidOperationException("Unexpected synthetic volume command.")
                 };
             }
             if (args[0] == "image" && args[1] == "inspect")
-                return Task.FromResult(JsonSerializer.Serialize(new[] { new { Id = ImageId } }));
+                return Task.FromResult(JsonSerializer.Serialize(new[] { new { Id = args[2] == _scenario.Brand?.Manifest ? args[2] : ImageId } }));
             if (args[0] == "create")
             {
                 var runLabel = args.Single(value => value.StartsWith("appsurface.run=", StringComparison.Ordinal))["appsurface.run=".Length..];
@@ -1242,7 +1288,8 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
                     if (flagIndex >= 0) createArguments = [.. args[..flagIndex], .. args[(flagIndex + 2)..]];
                 }
                 var id = (_nextId++).ToString("x64", System.Globalization.CultureInfo.InvariantCulture);
-                var projection = SyntheticDockerCreateProjection.FromArguments(id, ImageId, createArguments);
+                var imageId = role == "keycloak" ? _scenario.Brand?.Manifest ?? ImageId : ImageId;
+                var projection = SyntheticDockerCreateProjection.FromArguments(id, imageId, createArguments);
                 var state = new ContainerState(role, projection, createArguments);
                 lock (ContainersLock) Containers.Add(id, state);
                 if (role == "anchor") _anchorId = id;
