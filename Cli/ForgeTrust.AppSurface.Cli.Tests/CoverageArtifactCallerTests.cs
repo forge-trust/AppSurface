@@ -94,8 +94,9 @@ public sealed class CoverageArtifactCallerTests
         var project = TestPathUtils.PathUnder(repo.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
         Directory.CreateDirectory(Path.GetDirectoryName(project)!);
         await File.WriteAllTextAsync(project, "<Project />");
-        await File.WriteAllTextAsync(Path.Join(repo.Path, "inherited.runsettings"), EnabledSettings);
-        await File.WriteAllTextAsync(Path.Join(repo.Path, "effective.runsettings"), settingsXml);
+        var effectiveSettingsPath = TestPathUtils.PathUnder(repo.Path, "effective.runsettings");
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(repo.Path, "inherited.runsettings"), EnabledSettings);
+        await File.WriteAllTextAsync(effectiveSettingsPath, settingsXml);
         using var current = PushCurrentDirectory(repo.Path);
         var runner = new RecordingCoverageRunProcessRunner
         {
@@ -106,7 +107,6 @@ public sealed class CoverageArtifactCallerTests
         var workflow = new CoverageRunWorkflow(runner, new PassingCoverageReportGenerator(), TimeProvider.System,
             getEnvironmentVariable: key => key == TestConfigurationReload.DotNetKey ? inheritedReload : null);
         using var console = new FakeInMemoryConsole();
-        var effectiveSettingsPath = Path.Join(repo.Path, "effective.runsettings");
         var callerArguments = new[] { $"-property:RunSettingsFilePath={effectiveSettingsPath}", "--filter", "FullyQualifiedName~Smoke" };
 
         var result = await workflow.RunAsync(
