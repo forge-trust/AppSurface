@@ -395,7 +395,7 @@ internal static partial class CoverageRunTestHosts
         foreach (var entry in Directory.EnumerateFileSystemEntries(source, "*", SearchOption.TopDirectoryOnly))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var target = PathUtils.PathUnder(destination, Path.GetFileName(entry));
+            var target = Path.Join(destination, Path.GetFileName(entry));
             var info = new FileInfo(entry);
             if (info.LinkTarget is { } link)
             {

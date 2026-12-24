@@ -199,6 +199,21 @@ public sealed class CoverageRunTestHostsTests
         Assert.Equal(top.Root, top.Directory);
     }
 
+    [CoverageUnixFact]
+    public void CopyOutput_PreservesWhitespaceOnlyFileNames()
+    {
+        using var temp = TestDirectory.Create();
+        var source = temp.CreateDirectory("source");
+        temp.WriteFile("source/   ", "payload");
+        var destination = TestPathUtils.PathUnder(temp.Path, "copy");
+
+        CoverageRunTestHosts.CopyOutput(source, destination, CancellationToken.None);
+
+        var copied = Assert.Single(Directory.EnumerateFiles(destination));
+        Assert.Equal("   ", Path.GetFileName(copied));
+        Assert.Equal("payload", File.ReadAllText(copied));
+    }
+
     [Fact]
     public void CopyOutput_CopiesFilesAndDirectoriesAndRecreatesLinks()
     {
