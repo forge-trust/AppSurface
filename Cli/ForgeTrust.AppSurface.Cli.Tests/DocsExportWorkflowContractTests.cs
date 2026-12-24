@@ -89,9 +89,21 @@ public sealed class DocsExportWorkflowContractTests
         Assert.Equal("${{ runner.temp }}/appsurface-docs-pages", GetScalar(uploadOptions, "path"));
         Assert.Equal("true", GetScalar(uploadOptions, "include-hidden-files"));
         Assert.Equal("7", GetScalar(uploadOptions, "retention-days"));
+    }
 
-        var deployJob = GetMapping(jobs, "deploy-appsurface-docs");
-        Assert.Equal(PagesPublishCondition, GetScalar(deployJob, "if"));
+    [Fact]
+    public void PagesDeploymentChecksDirectResultsEvenWhenPrOnlyAncestorsSkipOnMain()
+    {
+        var jobs = GetMapping((YamlMappingNode)LoadBuildWorkflow().Documents[0].RootNode, "jobs");
+        var deploy = GetMapping(jobs, "deploy-appsurface-docs");
+        var required = GetSequence(deploy, "needs").Select(GetScalar)
+            .Select(job => $"needs.{job}.result == 'success'");
+
+        Assert.Equal(
+            "${{ !cancelled() && github.ref == 'refs/heads/main' && " +
+            "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && " +
+            string.Join(" && ", required) + " }}",
+            GetScalar(deploy, "if"));
     }
 
     [Fact]

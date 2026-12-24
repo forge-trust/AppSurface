@@ -109,6 +109,23 @@ For stable releases, add the staged docs catalog and trusted release root to the
 
 Stable release docs publication is handled by the `docs-publication` command and the `release-publish.yml` workflow after package publish proof exists. The workflow exports docs from the annotated tag commit, creates the deterministic docs archive and `.sha256`, stages `versions.json` plus `releases/{version}/`, verifies the staged archive, deploys Pages, fetches the public catalog and exact-tree manifest, verifies the uploaded release asset digest, and only then promotes the draft GitHub Release.
 
+### Recover a prerelease smoke failure
+
+Leave `--recover-prerelease-run` unset for the normal whole-run check. If the first protected
+[prerelease run](../../.github/workflows/nuget-prerelease-publish.yml) pushed the packages and only its
+post-publish smoke check failed, try rerunning that job alone for a transient problem. A verifier defect
+in the immutable tag needs a different recovery. After merging the repair, dispatch
+[Release Publish](../../.github/workflows/release-publish.yml) on `main` with the original positive run ID
+in `recover-prerelease-run`. This invokes `publish --recover-prerelease-run <id>` on the Linux validation
+runner. Even `--dry-run` executes the public-feed and disposable database checks when this option is set.
+
+The [recovery helper](../../.github/scripts/recover-prerelease-smoke.sh) checks the publisher's tag,
+commit and job results, verifies retained ZIP digests, and uses the publication-start receipt to bind the
+producer and approved manifest. It runs the updated [PackageIndex verifier](../ForgeTrust.AppSurface.PackageIndex/README.md)
+against the original checkout, packages and fixture. Stable versions, other job failures, missing or mismatched
+artifacts and failed smoke checks block recovery. Leave the tag and NuGet packages unchanged.
+See the [operator checklist](../../.github/release-ops.md#recover-a-published-prerelease) before dispatch.
+
 ## Docs Publication
 
 `docs-publication` is the release-owned planner for the public AppSurface Docs trust path. It takes the exported exact tree for the tag and produces:

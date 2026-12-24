@@ -40,6 +40,7 @@ internal sealed class ReleasePublishing
     /// </summary>
     /// <param name="options">Publish command options. The version and tag must match, and stable versions require protected stable package publishing proof.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="recoverPrereleaseRun">Optional original run ID for a protected prerelease whose smoke step alone failed.</param>
     /// <returns>Structured workflow outputs for GitHub Release creation.</returns>
     /// <remarks>
     /// <see cref="PublishAsync"/> verifies annotated tag shape, reachability from the configured base ref, package publication, draft-safe
@@ -48,7 +49,7 @@ internal sealed class ReleasePublishing
     /// created or promoted. The method writes the tag's release note to a temporary file so workflows can pass a stable notes path to GitHub's
     /// release action.
     /// </remarks>
-    internal async Task<PublishOutputs> PublishAsync(ReleaseOptions options, CancellationToken cancellationToken)
+    internal async Task<PublishOutputs> PublishAsync(ReleaseOptions options, CancellationToken cancellationToken, long? recoverPrereleaseRun = null)
     {
         var requestedTag = options.Tag ?? options.Version.TagName;
         var safeTagSegment = Path.GetFileName(requestedTag);
@@ -65,7 +66,15 @@ internal sealed class ReleasePublishing
         var projection = await _taggedProjectionResolver.ResolveAsync(options, cancellationToken);
         var tag = projection.Tag;
         var tagCommit = projection.TagCommit;
-        await ValidatePackagePublishingSucceededAsync(options.Version, tag, tagCommit, cancellationToken);
+        if (recoverPrereleaseRun is { } runId)
+        {
+            await VerifyPublishedPrereleaseAsync(options.Version, tagCommit, runId, cancellationToken);
+        }
+        else
+        {
+            await ValidatePackagePublishingSucceededAsync(options.Version, tag, tagCommit, cancellationToken);
+        }
+
         await ValidateGitHubReleaseDraftSafeAsync(tag, cancellationToken);
 
         var notePathInTag = $"releases/v{options.Version}.md";
@@ -217,6 +226,39 @@ internal sealed class ReleasePublishing
         var output = string.Concat(result.StandardOutput, "\n", result.StandardError);
         return output.Contains("release not found", StringComparison.OrdinalIgnoreCase)
             || output.Contains("could not find a release", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Proves publication and smoke separately when rerunning the immutable tag would repeat a verifier defect.
+    /// Only the trusted release workflow on main can execute this Linux integration. The helper checks the
+    /// protected publisher, retained artifact identities and the actual public packages before returning success.
+    /// </summary>
+    private async Task VerifyPublishedPrereleaseAsync(SemVer version, string tagCommit, long runId, CancellationToken cancellationToken)
+    {
+        if (version.IsStable || runId <= 0)
+        {
+            throw new ReleaseToolException(ReleaseDiagnostic.Error(
+                "release-prerelease-recovery-invalid",
+                "Smoke recovery requires a prerelease and a positive workflow run ID.",
+                "Stable releases require the complete protected stable workflow.",
+                "Omit --recover-prerelease-run for ordinary publication.",
+                "tools/ForgeTrust.AppSurface.Release/README.md#publish"));
+        }
+
+        var result = await _commandRunner.RunAsync(
+            new CommandInvocation("bash",
+                [".github/scripts/recover-prerelease-smoke.sh", runId.ToString(System.Globalization.CultureInfo.InvariantCulture), version.TagName, tagCommit],
+                _workspace.RepositoryRoot, TimeSpan.FromMinutes(50)),
+            cancellationToken);
+        if (result.ExitCode != 0)
+        {
+            throw new ReleaseToolException(ReleaseDiagnostic.Error(
+                "release-prerelease-recovery-failed",
+                $"Public-feed verification failed for {version.TagName} from run {runId}.",
+                result.StandardError.Trim(),
+                "Inspect the original publication and recovery smoke evidence before retrying. Keep the published packages unchanged.",
+                "tools/ForgeTrust.AppSurface.Release/README.md#publish"));
+        }
     }
 
     private async Task ValidatePackagePublishingSucceededAsync(SemVer version, string tag, string tagCommit, CancellationToken cancellationToken)
