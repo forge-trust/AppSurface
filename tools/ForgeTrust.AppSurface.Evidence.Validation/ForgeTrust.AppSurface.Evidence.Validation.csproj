@@ -24,6 +24,7 @@
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Aspire.Tests" />
     <InternalsVisibleTo Include="ForgeTrust.AppSurface.Cli.Tests" />
     <EmbeddedResource Include="../../global.json" LogicalName="ForgeTrust.AppSurface.Evidence.Validation.PinnedSdk.global.json" />
+    <EmbeddedResource Include="public-packages.v1.txt" LogicalName="AppSurface.PublicPackages.v1" />
     <Compile Remove="fixtures/**/*.cs" />
     <Compile Include="fixtures/packed-host/PackedHostProof.cs" />
     <None Include="fixtures/**/*" Exclude="fixtures/**/bin/**;fixtures/**/obj/**" CopyToOutputDirectory="PreserveNewest" />

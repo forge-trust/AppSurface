@@ -54,6 +54,8 @@ internal sealed class PackageChecksProducer : IEvidenceProducer
             Directory.CreateDirectory(packageOutput);
             Directory.CreateDirectory(artifacts);
             Directory.CreateDirectory(cache);
+            var shared = SharedValidationCache.ForManagedRun(_settings);
+            var seeded = shared?.Seed(cancellationToken) ?? 0;
             var environment = new Dictionary<string, string>(_settings.CommandEnvironment, StringComparer.Ordinal) { ["NUGET_PACKAGES"] = cache };
             var project = Path.Join(_settings.RepositoryRoot, "tools", "ForgeTrust.AppSurface.PackageIndex", "ForgeTrust.AppSurface.PackageIndex.csproj");
 
@@ -87,6 +89,12 @@ internal sealed class PackageChecksProducer : IEvidenceProducer
             });
             await context.Artifacts.WriteAsync("transcript", "proof/transcript.json", JsonSerializer.SerializeToUtf8Bytes(commands), cancellationToken).ConfigureAwait(false);
             await context.Artifacts.WriteAsync("result", "proof/result.json", resultBytes, cancellationToken).ConfigureAwait(false);
+            if (shared is not null)
+            {
+                var published = shared.Publish(cancellationToken);
+                RepositoryEvidenceOutputMessages.AnnounceBestEffort(
+                    $"Shared validation cache seeded {seeded} and published {published} public package versions.");
+            }
             return new EvidenceProducerResult(Id, EvidenceProducerOutcome.Passed, AssertionIds);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
