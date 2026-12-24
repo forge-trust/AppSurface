@@ -317,6 +317,15 @@ The [promoted Durable template replay](#durable-worker-template-proof-806) also 
 installed tool archives are staged before it begins. Both that replay and the published runtime-preflight proof require
 successful library and tool smoke; the report retains those results when a later proof fails.
 
+The replay keeps a 512 MiB cumulative uncompressed-payload limit for package archives, with the existing 128 MiB
+per-entry, archive-size, entry-count, duplicate-name, length and payload-hash checks. The known
+`ForgeTrust.AppSurface.Cli` manifest entry alone receives a 1 GiB cumulative limit for its larger producer archive.
+After payload verification, the public template archive is copied byte-for-byte into the isolated
+`NUGET_PACKAGES/<lowercase-id>/<lowercase-version>/<lowercase-id>.<lowercase-version>.nupkg` location used by the
+subsequent published runtime-preflight comparison. An existing archive at that location must be a regular file and
+pass the same payload comparison before the public bytes replace it. Replay failures identify only a fixed safe phase,
+so captured command output is not included in the error message.
+
 Each canonical CLI result row carries a `Scenario` identity. The one-pair scenario proves forwarder Work, Flow, and
 Schedule before and after; the installed `work_only` pair scenarios also prove Work succeeds while Flow, Schedule,
 and All are denied. Each before/after lane record binds its scenario, store, epoch, guard backend, and runtime-role

@@ -92,6 +92,19 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
         Assert.Contains("inventory exceeds", error.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void OnlyTheKnownManifestCliGetsTheOneGiBInflationBound()
+    {
+        Assert.Equal(1024L * 1024 * 1024,
+            DurableTemplatePublicReplay.MaximumInflatedBytesForManifestPackage(ToolId));
+        Assert.Equal(1024L * 1024 * 1024,
+            DurableTemplatePublicReplay.MaximumInflatedBytesForManifestPackage(ToolId.ToLowerInvariant()));
+        Assert.Equal(512L * 1024 * 1024,
+            DurableTemplatePublicReplay.MaximumInflatedBytesForManifestPackage(DurableTemplateStaging.PackageId));
+        Assert.Equal(512L * 1024 * 1024,
+            DurableTemplatePublicReplay.MaximumInflatedBytesForManifestPackage(null));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -114,6 +127,14 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
             DurableTemplatePublicReplay.RequirePayloadIdentity(candidate, published));
 
         Assert.Contains("inflation exceeds", error.Message, StringComparison.Ordinal);
+        if (cumulative)
+        {
+            // The same 640 MiB archive is valid for the CLI only. All bytes must still match.
+            DurableTemplatePublicReplay.RequirePayloadIdentity(published, published, ToolId);
+            var mismatch = Assert.Throws<PackageIndexException>(() =>
+                DurableTemplatePublicReplay.RequirePayloadIdentity(candidate, published, ToolId));
+            Assert.Contains("payload differs", mismatch.Message, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -139,6 +160,8 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
             Assert.Single(runner.Requests, request => request.OperationName == "public-template-uninstall").CapturePolicy);
         Assert.Contains(runner.Requests, request => request.OperationName == "archive-create");
         Assert.Contains(runner.Requests, request => request.OperationName == "feed-create");
+        var stagedTemplate = TemplateCachePath(fixture);
+        Assert.Equal(File.ReadAllBytes(fixture.PublishedTemplate), File.ReadAllBytes(stagedTemplate));
         Assert.False(Directory.Exists(runner.PublicRoot));
         Assert.False(Directory.Exists(runner.ProofRoot));
 
@@ -234,10 +257,88 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
         var error = await Assert.ThrowsAsync<PackageIndexException>(() =>
             DurableTemplatePublicReplay.RunAsync(fixture.Request, fixture.Manifest, fixture.PublicCache, runner, CancellationToken.None));
 
-        Assert.Contains("replay failed", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("during 'public-template-install'", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(SecretSentinel, error.ToString(), StringComparison.Ordinal);
         Assert.Contains(runner.Requests, request => request.OperationName == "public-template-uninstall");
         Assert.Contains(runner.Requests, request => request.OperationName == "public-template-absence");
+        Assert.DoesNotContain(runner.Requests, request => request.OperationName == "sdk");
+        Assert.False(Directory.Exists(runner.PublicRoot));
+    }
+
+    [Fact]
+    public async Task ExistingTemplateCacheArchiveIsVerifiedThenReplacedWithPublicArchive()
+    {
+        var fixture = new ReplayFixture(_root, _repositoryRoot);
+        var destination = TemplateCachePath(fixture);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.Copy(fixture.CandidateTemplate, destination);
+        var runner = new ReplayRunner(fixture);
+
+        await DurableTemplatePublicReplay.RunAsync(fixture.Request, fixture.Manifest, fixture.PublicCache, runner, CancellationToken.None);
+
+        Assert.Equal(File.ReadAllBytes(fixture.PublishedTemplate), File.ReadAllBytes(destination));
+        Assert.Contains(runner.Requests, request => request.OperationName == "sdk");
+    }
+
+    [Fact]
+    public async Task ExistingTemplateCacheArchiveWithDifferentPayloadBlocksConsumerProof()
+    {
+        var fixture = new ReplayFixture(_root, _repositoryRoot);
+        var destination = TemplateCachePath(fixture);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.Copy(Archive("different-template-cache", [("unexpected", "payload")]), destination);
+        var runner = new ReplayRunner(fixture);
+
+        var error = await Assert.ThrowsAsync<PackageIndexException>(() =>
+            DurableTemplatePublicReplay.RunAsync(fixture.Request, fixture.Manifest, fixture.PublicCache, runner, CancellationToken.None));
+
+        Assert.Contains("during 'public-template-cache-staging'", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(runner.Requests, request => request.OperationName == "sdk");
+        Assert.DoesNotContain(SecretSentinel, error.ToString(), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(runner.PublicRoot));
+    }
+
+    [Fact]
+    public async Task TemplateCacheRejectsDirectoryInPlaceOfArchive()
+    {
+        var fixture = new ReplayFixture(_root, _repositoryRoot);
+        var destination = TemplateCachePath(fixture);
+        Directory.CreateDirectory(destination);
+
+        await AssertCacheStagingRejectedAsync(fixture);
+
+        Assert.True(Directory.Exists(destination));
+    }
+
+    [UnixFileSystemFact]
+    public async Task TemplateCacheRejectsDanglingSymlinkWithoutCreatingItsTarget()
+    {
+        var fixture = new ReplayFixture(_root, _repositoryRoot);
+        var destination = TemplateCachePath(fixture);
+        var target = TestPathUtils.PathUnder(_root, "missing-template.nupkg");
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.CreateSymbolicLink(destination, target);
+
+        await AssertCacheStagingRejectedAsync(fixture);
+
+        Assert.Equal(target, new FileInfo(destination).LinkTarget);
+        Assert.False(File.Exists(target));
+    }
+
+    private static string TemplateCachePath(ReplayFixture fixture)
+    {
+        var id = DurableTemplateStaging.PackageId.ToLowerInvariant();
+        var version = Version.ToLowerInvariant();
+        return TestPathUtils.PathUnder(fixture.PublicCache, id, version, $"{id}.{version}.nupkg");
+    }
+
+    private static async Task AssertCacheStagingRejectedAsync(ReplayFixture fixture)
+    {
+        var runner = new ReplayRunner(fixture);
+        var error = await Assert.ThrowsAsync<PackageIndexException>(() =>
+            DurableTemplatePublicReplay.RunAsync(fixture.Request, fixture.Manifest, fixture.PublicCache, runner, CancellationToken.None));
+
+        Assert.Contains("during 'public-template-cache-staging'", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Requests, request => request.OperationName == "sdk");
         Assert.False(Directory.Exists(runner.PublicRoot));
     }
@@ -281,7 +382,7 @@ public sealed class DurableTemplatePublicReplayTests : IDisposable
         var error = await Assert.ThrowsAsync<PackageIndexException>(() =>
             DurableTemplatePublicReplay.RunAsync(fixture.Request, fixture.Manifest, fixture.PublicCache, runner, CancellationToken.None));
 
-        Assert.Contains("replay failed", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("during 'consumer-proof'", error.Message, StringComparison.Ordinal);
         Assert.Contains(runner.Requests, request => request.OperationName == "sdk");
         Assert.DoesNotContain(SecretSentinel, File.ReadAllText(Path.Join(fixture.Request.WorkDirectory, "durable-template-public-replay.json")), StringComparison.Ordinal);
         Assert.Contains(runner.Requests, request => request.OperationName == "public-template-uninstall");
