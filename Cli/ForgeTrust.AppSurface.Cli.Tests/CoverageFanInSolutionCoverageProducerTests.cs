@@ -15,10 +15,44 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 // Keep the orchestration contracts in the native coverage collector's test project.
 // Retained collector method records must observe these branches, not just the normalized primary report.
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
+[Trait("TestGroup", "lifecycle-cli")]
 public sealed class CoverageFanInSolutionCoverageProducerTests
 {
     private const string NativeV3DiffBase = "0123456789abcdef0123456789abcdef01234567";
     private static readonly string OverlongProjectSlug = new('a', 129);
+
+    [Fact]
+    public async Task SingleHost_PrioritizesTheLongSuitesWithoutSkippingTheSolutionBuild()
+    {
+        using var fixture = new Fixture();
+        string[] priority =
+        [
+            "Aspire/ForgeTrust.AppSurface.Aspire.Tests.csproj",
+            "Cli/ForgeTrust.AppSurface.Cli.Tests.csproj",
+            "Web/ForgeTrust.AppSurface.Docs.Tests.csproj"
+        ];
+        var solution = TestPathUtils.PathUnder(fixture.Root, "ForgeTrust.AppSurface.slnx");
+        var document = XDocument.Load(solution);
+        document.Root!.Add(priority.Select(path => new XElement("Project", new XAttribute("Path", path))));
+        document.Save(solution);
+        var commands = new List<EvidenceCommandRequest>();
+        var producer = fixture.Create((request, _) =>
+        {
+            commands.Add(request);
+            return Task.FromResult(new EvidenceCommandResult(1, "", "stop after recording collector arguments", 1));
+        });
+        var result = await producer.ProduceAsync(fixture.Context, CancellationToken.None);
+        Assert.Equal(EvidenceProducerOutcome.Failed, result.Outcome);
+        var args = Assert.Single(commands).Arguments.SkipWhile(arg => arg != "coverage").ToArray();
+        Assert.Equal("2", ValueAfter(args, "--parallelism"));
+        Assert.Equal("2", ValueAfter(args, "--test-host-parallelism"));
+        Assert.DoesNotContain("--no-build", args);
+        Assert.DoesNotContain("--exclude-test-project", args);
+        Assert.Contains("--exclusive-test-project-file", args);
+        Assert.Equal(priority, args.Select((arg, index) => (arg, index))
+            .Where(pair => pair.arg == "--priority-test-project").Select(pair => args[pair.index + 1]));
+    }
 
     [Fact]
     public async Task ProduceAsync_RejectsInvalidProducerContextBeforeRunningCommands()
@@ -83,7 +117,9 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
             TestPathUtils.PathUnder(fixture.Root, "scripts", "coverage-exclusive-projects.txt"),
             ValueAfter(run.Arguments, "--exclusive-test-project-file"));
         Assert.DoesNotContain("--exclusive-test-project", run.Arguments);
+        Assert.DoesNotContain("--priority-test-project", run.Arguments);
         Assert.Equal("2", ValueAfter(run.Arguments, "--parallelism"));
+        Assert.Equal("2", ValueAfter(run.Arguments, "--test-host-parallelism"));
         Assert.Equal("longest-first", ValueAfter(run.Arguments, "--schedule"));
         Assert.DoesNotContain("--schedule-timings", run.Arguments);
         Assert.Contains("--require-non-sandbox", run.Arguments);

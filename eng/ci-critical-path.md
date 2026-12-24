@@ -18,6 +18,15 @@ GitHub returned `Branch not protected` for `main` on 2026-06-02, so there is no 
 
 ### Coverage time limits and failed-job reruns
 
+The [collection schedule](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
+allows two concurrent test hosts per runner, including for an exclusive project. Linux builds the full solution once, runs exclusive
+projects, then starts Aspire and CLI together. Windows and macOS each build their native projects
+before running the filtered tests in pairs. Measure from workflow creation through the final gate
+to include prerequisites and the wait for the slowest required platform.
+The [lifecycle selection](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#lifecycle-selection)
+runs alongside collection. The build's `Evidence manifest gate` joins native acceptance and the
+coverage gate. Count their overlapping intervals only once when measuring elapsed time.
+
 In [build 50683991798](https://github.com/forge-trust/AppSurface/actions/runs/50683991798/attempts/1),
 setup took over ten minutes before GitHub cancelled collection at the old 85-minute job limit.
 On the [second attempt](https://github.com/forge-trust/AppSurface/actions/runs/50683991798/attempts/2),

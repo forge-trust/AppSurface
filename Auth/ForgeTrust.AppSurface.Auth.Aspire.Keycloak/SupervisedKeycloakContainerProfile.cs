@@ -5,7 +5,7 @@ using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.SupervisedKeycloakOwners
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
-/// <summary>Describes the Docker execution policy for a schema-3 owned container.</summary>
+/// <summary>Describes the Docker execution policy for stock and branded owned containers.</summary>
 /// <remarks>New launches render arguments from this policy. Recovery applies the same expectations to independently
 /// observed Docker inventory using the already persisted role, namespace, and mount declarations.</remarks>
 internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContainer Container)
@@ -17,7 +17,7 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
     private const string DroppedCapabilities = "ALL";
     private const string IsolatedNetwork = "none";
     private const string AnchorNetwork = "bridge";
-    // The schema-3 HistoricalServerUser flag binds this identity for launch and recovery.
+    // The HistoricalServerUser flag binds this identity for launch and recovery.
     private const uint HistoricalServerUid = 1000;
     private const uint HistoricalServerGid = 0;
     private static readonly string HistoricalServerUser = FormattableString.Invariant($"{HistoricalServerUid}:{HistoricalServerGid}");
@@ -49,9 +49,17 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
             var settings = GetRoleSettings(Role);
             return Container.Init == settings.Init && Container.Server == settings.Server
                 && (!settings.VolumeHelper || Container.AnchorId is null)
-                && (!Container.HistoricalServerUser || settings.Server);
+                && (!Container.HistoricalServerUser || settings.Server)
+                && (Container.BrandedLaunchDigest is null
+                    ? !IsLocalManifest
+                    : settings.Server && IsLocalManifest && Container.ImageId == Container.Image);
         }
     }
+
+    private bool IsLocalManifest => AppSurfaceKeycloakImageReference.IsLocalManifest(Container.Image);
+
+    private string Entrypoint => !Container.Server ? "/usr/share/dotnet/dotnet"
+        : Container.BrandedLaunchDigest is null ? "/opt/keycloak/bin/kc.sh" : SupervisedKeycloakBrandedImage.Entrypoint;
 
     internal bool ReadOnlyRoot => !Container.Server;
     internal int MemoryMiB => Container.Server ? 1024 : 512;
@@ -108,7 +116,7 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         if (environment is not null)
             AddEnvironmentArguments(command, environment);
 
-        command.AddRange(["--entrypoint", Container.Server ? "/opt/keycloak/bin/kc.sh" : "/usr/share/dotnet/dotnet", Container.Image]);
+        command.AddRange(["--entrypoint", Entrypoint, Container.Image]);
         command.AddRange(arguments);
         return command.ToArray();
     }
@@ -126,6 +134,7 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
     {
         var observed = proof.Execution;
         if (!HasValidRole || observed.Image != Container.Image || observed.ImageId != Container.ImageId || observed.Privileged
+            || Container.BrandedLaunchDigest != proof.BrandedLaunchDigest
             || observed.Init != Container.Init || observed.RestartPolicy != RestartPolicy
             || observed.ReadonlyRoot != ReadOnlyRoot || observed.User != User
             || !MatchesNamespace(observed) || !MatchesCapabilities(proof)
@@ -197,11 +206,12 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         return true;
     }
 
-    private static bool MountSourceMatches(OwnedMount declared, string? observed) =>
+    /// <summary>Accepts Docker Desktop's VM prefix only for the read-only theme or isolated database reader bind.</summary>
+    internal static bool MountSourceMatches(OwnedMount declared, string? observed) =>
         observed == declared.Source
-        // Docker Desktop can report a translated VM path for the read-only live theme mount.
         || !declared.Volume && !declared.Writable
-            && declared.Target.StartsWith(AppSurfaceKeycloakThemeRegistrationState.ContainerDirectoryPrefix, StringComparison.Ordinal)
+            && (declared.Target == SupervisedPostgresDependency.ReaderTarget
+                || declared.Target.StartsWith(AppSurfaceKeycloakThemeRegistrationState.ContainerDirectoryPrefix, StringComparison.Ordinal))
             && observed == "/host_mnt" + declared.Source;
 
     internal static string UserId() => getuid().ToString(CultureInfo.InvariantCulture);

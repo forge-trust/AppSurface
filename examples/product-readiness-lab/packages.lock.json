@@ -4,9 +4,9 @@
     "net10.0": {
       "Npgsql": {
         "type": "Direct",
-        "requested": "[10.0.3, )",
-        "resolved": "10.0.3",
-        "contentHash": "7nb5YzXuvWWJxB0J8DiyL3we+X4FOctZrt0fIBnucOIaIevFEEwGQVZKtiu9olXdlNAK1eNgqSral6r/jlhI4w=="
+        "requested": "[10.0.4, )",
+        "resolved": "10.0.4",
+        "contentHash": "m2VCpcU9MKD8lLxTn+YaNIRWd+Gz3y/9wIaM+2ifDF24xZ2Kvvjx4CDB2BIgobr1Gj6a/gsdmfz1sQ+kmd7liw=="
       },
       "forgetrust.appsurface.auth": {
         "type": "Project",
@@ -29,7 +29,7 @@
       "forgetrust.appsurface.core": {
         "type": "Project",
         "dependencies": {
-          "CliWrap": "[3.10.1, )"
+          "CliWrap": "[3.12.0, )"
         }
       },
       "forgetrust.appsurface.flow": {
@@ -58,9 +58,9 @@
       },
       "CliWrap": {
         "type": "CentralTransitive",
-        "requested": "[3.10.1, )",
-        "resolved": "3.10.1",
-        "contentHash": "C+WzXwzpQsJVNqvuh19ZO/bw/vR43L+DC/CmvK+PATUBkail2AWYE6an17dOGgWaVGzF9sU28YwRwfNfkPrQdg=="
+        "requested": "[3.12.0, )",
+        "resolved": "3.12.0",
+        "contentHash": "1nP3DbZV71dsmwEICkv4B+JVaXIcWKba82RDT4/zmYQw5887anaYv4elXwqQUgjvaz+dFimsao0suJRSpqk3qw=="
       }
     }
   }

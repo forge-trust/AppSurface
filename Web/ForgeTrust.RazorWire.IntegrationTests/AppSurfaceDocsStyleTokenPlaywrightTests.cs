@@ -9,16 +9,21 @@ using Microsoft.Playwright;
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
 [Collection(AppSurfaceDocsIntegrationCollection.Name)]
+[Trait("TestHost", "docs")]
 [Trait("Category", "Integration")]
-public sealed class AppSurfaceDocsStyleTokenPlaywrightTests
+public sealed class AppSurfaceDocsStyleTokenPlaywrightTests : IClassFixture<AppSurfaceDocsLightHostFixture>
 {
     private const string AppSurfaceLightBaselineDirectory = "Web/ForgeTrust.RazorWire.IntegrationTests/VisualBaselines/AppSurfaceDocsLight";
 
     private readonly AppSurfaceDocsPlaywrightFixture _fixture;
+    private readonly AppSurfaceDocsLightHostFixture _lightHost;
 
-    public AppSurfaceDocsStyleTokenPlaywrightTests(AppSurfaceDocsPlaywrightFixture fixture)
+    public AppSurfaceDocsStyleTokenPlaywrightTests(
+        AppSurfaceDocsPlaywrightFixture fixture,
+        AppSurfaceDocsLightHostFixture lightHost)
     {
         _fixture = fixture;
+        _lightHost = lightHost;
     }
 
     [Theory]
@@ -26,7 +31,7 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests
     [InlineData(ColorScheme.Dark)]
     public async Task FixedAppSurfaceLightPreset_ShouldRemainLightWithoutPreferenceBootstrap(ColorScheme browserColorScheme)
     {
-        await using var host = await StartAppSurfaceLightHostAsync();
+        var baseUrl = await _lightHost.GetBaseUrlAsync();
         await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
         {
             ColorScheme = browserColorScheme,
@@ -34,7 +39,7 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests
         });
         var page = await context.NewPageAsync();
 
-        await page.GotoAsync($"{host.BaseUrl}/docs/search");
+        await page.GotoAsync($"{baseUrl}/docs/search");
         await page.WaitForSelectorAsync("#docs-search-page-input", new PageWaitForSelectorOptions
         {
             State = WaitForSelectorState.Visible,
@@ -202,10 +207,11 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests
             return;
         }
 
-        await using var host = await StartAppSurfaceLightHostAsync();
-        var docsUrl = $"{host.BaseUrl}/docs";
-        await WaitForAppSurfaceLightDocsReadyAsync(host);
-        await using var release = await AppSurfaceDocsReleaseBaselineFixture.StartAsync(ConfigureAppSurfaceLightServices);
+        var baseUrl = await _lightHost.GetBaseUrlAsync();
+        var docsUrl = $"{baseUrl}/docs";
+        await WaitForAppSurfaceLightDocsReadyAsync(baseUrl);
+        await using var release = await AppSurfaceDocsReleaseBaselineFixture.StartAsync(
+            AppSurfaceDocsLightHostFixture.ConfigureAppSurfaceLightServices);
 
         foreach (var viewport in GetAppSurfaceLightBaselineViewports())
         {
@@ -852,36 +858,13 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests
             new PageWaitForFunctionOptions { Timeout = 60_000 });
     }
 
-    private static Task<AppSurfaceDocsInProcessHost> StartAppSurfaceLightHostAsync()
-    {
-        return AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0", ConfigureAppSurfaceLightServices);
-    }
-
-    private static void ConfigureAppSurfaceLightServices(IServiceCollection services)
-    {
-        services.PostConfigure<AppSurfaceDocsOptions>(options =>
-        {
-            options.Theme = new AppSurfaceDocsThemeOptions
-            {
-                Preset = AppSurfaceDocsThemePreset.AppSurfaceLight,
-                Colors = new AppSurfaceDocsThemeColorOptions
-                {
-                    AccentColor = "#1e3a8a",
-                    AccentStrongColor = "#1e40af",
-                    LinkColor = "#1e3a8a",
-                    VisitedLinkColor = "#5b21b6"
-                }
-            };
-        });
-    }
-
-    private static async Task WaitForAppSurfaceLightDocsReadyAsync(AppSurfaceDocsInProcessHost host)
+    private static async Task WaitForAppSurfaceLightDocsReadyAsync(string baseUrl)
     {
         using var client = new HttpClient();
         var deadline = DateTimeOffset.UtcNow.AddSeconds(60);
         while (DateTimeOffset.UtcNow < deadline)
         {
-            using var response = await client.GetAsync($"{host.BaseUrl}/docs");
+            using var response = await client.GetAsync($"{baseUrl}/docs");
             response.EnsureSuccessStatusCode();
             var html = await response.Content.ReadAsStringAsync();
             if (!html.Contains("id=\"docs-harvest-page\"", StringComparison.Ordinal))
@@ -940,4 +923,50 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests
         string ReadySelector,
         string BaselineFileName,
         bool IsSearch);
+}
+
+/// <summary>Lazily shares the fixed-light Docs host across all style-token test cases that need it.</summary>
+public sealed class AppSurfaceDocsLightHostFixture : IAsyncLifetime
+{
+    private readonly Lazy<Task<AppSurfaceDocsInProcessHost>> _host = new(
+        StartAppSurfaceLightHostAsync);
+
+    /// <summary>Applies the fixed AppSurface Light theme used by the class-scoped style host and release baseline host.</summary>
+    internal static void ConfigureAppSurfaceLightServices(IServiceCollection services)
+    {
+        services.PostConfigure<AppSurfaceDocsOptions>(options =>
+        {
+            options.Theme = new AppSurfaceDocsThemeOptions
+            {
+                Preset = AppSurfaceDocsThemePreset.AppSurfaceLight,
+                Colors = new AppSurfaceDocsThemeColorOptions
+                {
+                    AccentColor = "#1e3a8a",
+                    AccentStrongColor = "#1e40af",
+                    LinkColor = "#1e3a8a",
+                    VisitedLinkColor = "#5b21b6"
+                }
+            };
+        });
+    }
+
+    private static Task<AppSurfaceDocsInProcessHost> StartAppSurfaceLightHostAsync()
+    {
+        return AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0", ConfigureAppSurfaceLightServices);
+    }
+
+    /// <inheritdoc />
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    /// <summary>Gets the loopback base URL, starting the configured host on first use.</summary>
+    public async Task<string> GetBaseUrlAsync() => (await _host.Value).BaseUrl;
+
+    /// <inheritdoc />
+    public async Task DisposeAsync()
+    {
+        if (_host.IsValueCreated)
+        {
+            await (await _host.Value).DisposeAsync();
+        }
+    }
 }

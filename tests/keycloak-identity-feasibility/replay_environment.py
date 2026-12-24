@@ -17,7 +17,7 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 
 
-SDK_VERSION = '10.0.402'  # Qualified SDK for the retained replay fixtures.
+SDK_VERSION = '10.0.405'  # Host SDK required when staging the checkout's global.json.
 # Sources compiled into both supervised composition fixtures.
 SUPERVISED_FIXTURE_SHARED_SOURCES = ('SeedReceipt.cs', 'SupervisedFixtureTransport.cs')
 NORMAL_REPLAY_APPHOST_ASSEMBLY = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests'

@@ -68,6 +68,7 @@ internal sealed class SupervisedKeycloakRunStager(
     /// <param name="workloadPlans">The run's normalized workload declarations and validated staging policies.</param>
     /// <param name="publicConfiguration">The generated fields and immutable consumer inputs already checked for name collisions.</param>
     /// <param name="historicalServerUser">Whether to stage the qualified historical server mount.</param>
+    /// <param name="postgres">Optional dependency sharing only the migration’s screened database bindings.</param>
     /// <param name="observePublicInputRejection">Optional test observation invoked only when public input screening rejects.</param>
     /// <param name="ct">The caller's staging cancellation token.</param>
     /// <returns>Resolved private values for checking subsequent Docker arguments and environment.</returns>
@@ -76,7 +77,7 @@ internal sealed class SupervisedKeycloakRunStager(
         AppSurfaceKeycloakCredentialSnapshot bindings,
         IEnumerable<WorkloadPlan> workloadPlans,
         PublicConfiguration publicConfiguration, bool historicalServerUser,
-        Func<CancellationToken, Task>? observePublicInputRejection, CancellationToken ct)
+        Func<CancellationToken, Task>? observePublicInputRejection, SupervisedPostgresDependency? postgres, CancellationToken ct)
     {
         var prepared = await PrepareInputsAsync(bindings, workloadPlans, publicConfiguration,
             observePublicInputRejection, ct);
@@ -90,6 +91,8 @@ internal sealed class SupervisedKeycloakRunStager(
             PrepareHistoricalServerMount();
         WriteOwnerFile(WorkerBindings, prepared.WorkerBindingsBytes);
         WriteOwnerJson(PublicConfig, prepared.PublicDocument);
+        if (postgres is not null)
+            postgres.Stage(prepared.Workloads.Single(item => item.Plan.Declaration.Name == postgres.Migration.Name).PrivateInputs);
         foreach (var (plan, inputs) in prepared.Workloads)
         {
             ct.ThrowIfCancellationRequested();

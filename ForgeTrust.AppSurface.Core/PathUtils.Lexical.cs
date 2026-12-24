@@ -1,8 +1,13 @@
 using System.Diagnostics.CodeAnalysis;
 
+#if APPSURFACE_EMBEDDED_PATH_UTILS
+// Friend assemblies can also reference Core's public PathUtils. Keep the embedded type distinct.
+namespace ForgeTrust.AppSurface.Core.Embedded;
+#else
 namespace ForgeTrust.AppSurface.Core;
+#endif
 
-// Core's other partial makes this type public in Core. PackageIndex links only this internal part.
+// Core's other partial makes this type public in Core. Projects linking only this part keep it internal.
 static partial class PathUtils
 {
     /// <summary>

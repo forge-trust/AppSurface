@@ -1,17 +1,21 @@
 name: Native EvidenceHost acceptance
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
+  workflow_call:
+    inputs:
+      solution_coverage:
+        type: boolean
+        required: true
+      native_coverage:
+        type: boolean
+        required: true
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  COVERAGE_SDK_VERSION: 10.0.402
+  COVERAGE_SDK_VERSION: 10.0.405
 
 concurrency:
   group: native-evidence-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.label || github.run_id }}
@@ -21,7 +25,9 @@ jobs:
   native-evidence:
     name: Native evidence (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Allow both native lifecycle suites and artifact uploads to finish on macOS and Windows.
+    # A manual dispatch has no companion jobs. The caller gates both parts of a coordinated run.
+    env:
+      NATIVE_LIFECYCLE: ${{ matrix.os == 'ubuntu-latest' && inputs.solution_coverage && 'solution' || matrix.os != 'ubuntu-latest' && inputs.native_coverage && 'remaining' || 'all' }}
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
@@ -92,15 +98,12 @@ jobs:
           $planPath = Join-Path $env:EVIDENCE_ROOT 'plan'
           $changedPaths = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
           $validation = $env:VALIDATOR_DLL
-          dotnet $validation plan --scope native --policy .github/evidence.policy.json --changed-paths $changedPaths --output $planPath
+          dotnet $validation plan --scope native --lifecycle $env:NATIVE_LIFECYCLE --policy .github/evidence.policy.json --changed-paths $changedPaths --output $planPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $selection = Get-Content -Raw (Join-Path $planPath 'selection.json') | ConvertFrom-Json
           $requiresPackage = [bool]$selection.requiresPackage
-          $hasProducers = @($selection.producerIds).Count -gt 0
           $requiresPackageText = if ($requiresPackage) { 'true' } else { 'false' }
-          $hasProducersText = if ($hasProducers) { 'true' } else { 'false' }
           "requires_package=$requiresPackageText" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
-          "has_producers=$hasProducersText" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
       - name: Pack selected native producer input
         id: pack
         if: ${{ !cancelled() && steps.plan.outcome == 'success' && steps.plan.outputs.requires_package == 'true' }}
@@ -128,7 +131,7 @@ jobs:
           $proofPath = Join-Path $env:EVIDENCE_ROOT 'proof'
           $changedPaths = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
           $validation = $env:VALIDATOR_DLL
-          $arguments = @($validation, 'run', '--scope', 'native', '--policy', '.github/evidence.policy.json', '--changed-paths', $changedPaths, '--plan', $planPath, '--output', $proofPath)
+          $arguments = @($validation, 'run', '--scope', 'native', '--lifecycle', $env:NATIVE_LIFECYCLE, '--policy', '.github/evidence.policy.json', '--changed-paths', $changedPaths, '--plan', $planPath, '--output', $proofPath)
           if ('${{ steps.plan.outputs.requires_package }}' -eq 'true') {
             $arguments += @('--package', $env:PACKAGE_PATH, '--version', $env:PACKAGE_VERSION, '--source-commit', $env:SOURCE_COMMIT, '--dotnet', (Get-Command dotnet).Source, '--scratch-parent', $env:APPSURFACE_NATIVE_SCRATCH)
           }
@@ -143,7 +146,7 @@ jobs:
           $changedPaths = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
           $proofPath = Join-Path $env:EVIDENCE_ROOT 'proof'
           $validation = $env:VALIDATOR_DLL
-          dotnet $validation verify --scope native --policy .github/evidence.policy.json --changed-paths $changedPaths --plan $planPath --manifest (Join-Path $proofPath 'evidence-manifest.json') --artifact-root (Join-Path $proofPath 'artifacts')
+          dotnet $validation verify --scope native --lifecycle $env:NATIVE_LIFECYCLE --policy .github/evidence.policy.json --changed-paths $changedPaths --plan $planPath --manifest (Join-Path $proofPath 'evidence-manifest.json') --artifact-root (Join-Path $proofPath 'artifacts')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare shared neutral package feed
         id: prepare-neutral-feed
@@ -215,27 +218,6 @@ jobs:
           $diagnostic = & dotnet tools/ForgeTrust.AppSurface.Coverage.Dogfood/bin/Release/net10.0/ForgeTrust.AppSurface.Coverage.Dogfood.dll --package-proof --feed $feed --version $version --output $output --dotnet (Get-Command dotnet).Source 2>&1
           if ($LASTEXITCODE -eq 0 -or (Test-Path $output) -or !($diagnostic -match 'coverage.private-dependency-invalid')) { throw 'Invalid engine metadata passed admission or created proof output, or the proof runner failed to execute.' }
           exit 0
-      - name: Test native lifecycle contracts for selected producers
-        id: lifecycle
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.plan.outcome == 'success' && steps.plan.outputs.has_producers == 'true' }}
-        shell: pwsh
-        run: |
-          dotnet restore Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj --locked-mode
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet test Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj --configuration Release --no-restore --filter 'FullyQualifiedName~EvidenceCommand|FullyQualifiedName~EvidenceWorkspaceTests|FullyQualifiedName~EvidenceHostBootstrap|FullyQualifiedName~EvidencePreparedRun|FullyQualifiedName~EvidenceHostPreparationOwnership|FullyQualifiedName~EvidenceProducerKeyMaterialExecution|FullyQualifiedName~EvidenceReusePackageProofTests|FullyQualifiedName~EvidenceCoverageFanInTests|FullyQualifiedName~EvidenceCoverageFanInProducerTests|FullyQualifiedName~EvidenceCoverageFanInCollectionTests|FullyQualifiedName~NativeConsumerTamperTests|FullyQualifiedName~NativeValidationJsonTests|FullyQualifiedName~RepositoryEvidenceWorkflowTests|FullyQualifiedName~RepositoryGitChangesTests|FullyQualifiedName~RepositoryEvidenceWorkflowContractTests|FullyQualifiedName~LocalEvidenceWorkflowTests|FullyQualifiedName~NativeEvidenceProgramTests|FullyQualifiedName~EvidenceValidationCommandTests|FullyQualifiedName~EvidenceValidationOptionTests|FullyQualifiedName~PackageChecksProducerTests|FullyQualifiedName~SolutionCoverageProducerTests|FullyQualifiedName~SolutionCoverageHandoffTests'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet restore Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj --locked-mode
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dogfoodProject = 'tools/ForgeTrust.AppSurface.Coverage.Dogfood/ForgeTrust.AppSurface.Coverage.Dogfood.csproj'
-          dotnet restore $dogfoodProject --locked-mode
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet build $dogfoodProject --configuration Release --no-restore
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dogfood = 'tools/ForgeTrust.AppSurface.Coverage.Dogfood/bin/Release/net10.0/ForgeTrust.AppSurface.Coverage.Dogfood.dll'
-          $cliFilter = & dotnet $dogfood --print-test-filter lifecycle-cli
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet test Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj --configuration Release --no-restore --filter $cliFilter
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve evidence inputs, plan, proof, and artifacts
         id: upload
         if: ${{ always() && steps.native-evidence-paths.outcome == 'success' }}
@@ -290,7 +272,7 @@ jobs:
           $lines.Add("- Plan: ${{ steps.plan.outcome || 'not run' }}")
           $lines.Add("- Producer run: ${{ steps.run.outcome || 'not run' }}")
           $lines.Add("- Manifest verification: ${{ steps.verify.outcome || 'not run' }}")
-          $lines.Add("- Native lifecycle tests: ${{ steps.lifecycle.outcome || 'not required' }}")
+          $lines.Add("- Native lifecycle selection: $env:NATIVE_LIFECYCLE")
           if ($env:EVIDENCE_ROOT) {
             $summaryPath = Join-Path $env:EVIDENCE_ROOT 'plan/evidence-summary.md'
             $proofSummaryPath = Join-Path $env:EVIDENCE_ROOT 'proof/evidence-summary.md'
@@ -314,19 +296,3 @@ jobs:
           if ($env:ARTIFACT_URL) { $lines.Add("- Retained run artifact: $env:ARTIFACT_URL") }
           if ($env:PACKED_REUSE_ARTIFACT_URL) { $lines.Add("- Packed reuse proof and logs: $env:PACKED_REUSE_ARTIFACT_URL") }
           $lines -join [Environment]::NewLine | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
-  evidence-manifest-gate:
-    name: Evidence manifest gate
-    if: ${{ always() }}
-    needs: [native-evidence]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Fail unless all three native lanes passed verification
-        if: ${{ needs.native-evidence.result != 'success' }}
-        env:
-          NATIVE_EVIDENCE_RESULT: ${{ needs.native-evidence.result }}
-        run: |
-          printf 'native-evidence: %s\n' "$NATIVE_EVIDENCE_RESULT"
-          exit 1
-      - name: Confirm all native lanes passed verification
-        if: ${{ needs.native-evidence.result == 'success' }}
-        run: echo 'All native evidence lanes passed manifest verification.'

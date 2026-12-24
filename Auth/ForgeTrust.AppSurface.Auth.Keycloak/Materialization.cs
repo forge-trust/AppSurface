@@ -159,7 +159,12 @@ public static partial class KeycloakSecurity
             entry = new(declared.DestinationPath!, Material(inputs, declared.LocalInputId!), declared.Sha256, (UnixFileMode)493);
         }
 
-        var debs = themeOnly ? ImmutableArray<ContextDeb>.Empty : runtime!.RequiredPackages.Select(x => new ContextDeb($"{x.Name}_{x.Version}_{x.Architecture}.deb", Material(inputs, x.MaterialId!), x.Sha256)).ToImmutableArray();
-        return new(root, Layout(runtimeImage, "runtime"), Layout(frontendImage, "frontend"), debs, replacements, transform, themes, entry, source.Platform == "linux/arm64" ? ContextPlatform.LinuxArm64 : ContextPlatform.LinuxAmd64, recipe.KeycloakVersion, ArchiveDestination: recipe.Operations.OfType<KeycloakOperation.EmbeddedArchiveReplacementOperation>().SingleOrDefault()?.Replacement.ModuleSet?.Destination, ThemeOnly: themeOnly);
+        var alpine = runtime?.TemplateName == RuntimeUpdatePolicy.Template;
+        var debs = themeOnly || alpine ? ImmutableArray<ContextDeb>.Empty : runtime!.RequiredPackages.Select(x => new ContextDeb($"{x.Name}_{x.Version}_{x.Architecture}.deb", Material(inputs, x.MaterialId!), x.Sha256)).ToImmutableArray();
+        return new(root, Layout(runtimeImage, "runtime"), Layout(frontendImage, "frontend"), debs, replacements, transform, themes, entry, source.Platform == "linux/arm64" ? ContextPlatform.LinuxArm64 : ContextPlatform.LinuxAmd64, recipe.KeycloakVersion, ArchiveDestination: recipe.Operations.OfType<KeycloakOperation.EmbeddedArchiveReplacementOperation>().SingleOrDefault()?.Replacement.ModuleSet?.Destination, ThemeOnly: themeOnly)
+        {
+            CapturedApks = alpine ? [.. runtime!.RequiredPackages.Select(x =>
+                new ContextApk(x.Name + ".apk", Material(inputs, x.MaterialId!), x.Sha256))] : []
+        };
     }
 }

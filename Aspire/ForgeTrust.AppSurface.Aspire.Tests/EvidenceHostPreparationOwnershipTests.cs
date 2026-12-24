@@ -63,10 +63,16 @@ public sealed class EvidenceHostPreparationOwnershipTests
 
         var execution = prepared.RunAsync(async (_, factoryCancellationToken) =>
         {
-            using var registration = factoryCancellationToken.Register(() => throw callbackFailure);
+            // A separate cancellable delay could unwind the factory and unregister the throwing
+            // callback before it ran. One registration now owns both effects of cancellation.
+            var cancelled = new TaskCompletionSource<EvidenceHostResourceScope>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = factoryCancellationToken.Register(() =>
+            {
+                cancelled.TrySetCanceled(factoryCancellationToken);
+                throw callbackFailure;
+            });
             factoryStarted.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, factoryCancellationToken);
-            return new EvidenceHostResourceScope([], new PreparedOwner());
+            return await cancelled.Task;
         }, cancellationToken: callerCancellation.Token);
 
         EvidenceManifest result;

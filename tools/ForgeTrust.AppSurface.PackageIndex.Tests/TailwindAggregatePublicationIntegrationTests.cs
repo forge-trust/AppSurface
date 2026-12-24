@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -9,12 +8,40 @@ using System.Text.RegularExpressions;
 namespace ForgeTrust.AppSurface.PackageIndex.Tests;
 
 /// <summary>Exercises the release evidence path against a real producer ZIP and five on-disk host receipts.</summary>
-public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
+public sealed class TailwindAggregatePublicationIntegrationTests :
+    IAsyncLifetime,
+    IClassFixture<TailwindRepositorySeed>
 {
     private const string PackageId = "ForgeTrust.AppSurface.Web.Tailwind";
     private const string Version = "1.2.3-ci.798";
     private static readonly string[] Rids = ["linux-x64", "linux-arm64", "osx-x64", "osx-arm64", "win-x64"];
     private readonly string _root = TestPathUtils.PathUnder(TailwindTestPaths.TemporaryRoot, "tailwind-aggregate-publication", Guid.NewGuid().ToString("N"));
+    private readonly TailwindRepositorySeed _repositorySeed;
+
+    public TailwindAggregatePublicationIntegrationTests(TailwindRepositorySeed repositorySeed)
+    {
+        _repositorySeed = repositorySeed;
+    }
+
+    private async Task<Fixture> CreateFixtureAsync(bool includeWebPublicationPlan = false, bool? includeDocsNativeTarget = null)
+    {
+        var (repository, commit) = await _repositorySeed.CheckoutAsync();
+        return await Fixture.CreateAsync(_root, repository, commit, includeWebPublicationPlan, includeDocsNativeTarget);
+    }
+
+    public Task InitializeAsync() => _repositorySeed.AssertCleanAsync();
+
+    public async Task DisposeAsync()
+    {
+        try
+        {
+            await _repositorySeed.AssertCleanAsync();
+        }
+        finally
+        {
+            if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+        }
+    }
 
     [Theory]
     [InlineData("defaults")]
@@ -22,7 +49,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [InlineData("absolute-subject")]
     public async Task TypedProducerBindingMatchesCliMappingAndPreservesPublicationDefaults(string scenario)
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var options = fixture.CreateProducerBindingOptions(TestPathUtils.PathUnder(_root, "typed-report"));
         if (scenario == "defaults") options = options with { ProducerSubject = null, ReportDirectory = null };
         if (scenario == "absolute-subject")
@@ -84,7 +111,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [Fact]
     public async Task Aggregate_ValidatesRealProducerBundleAndFiveReceipts_AndRejectsEvidenceMutations()
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
 
         var aggregate = await fixture.AggregateAsync("aggregate-valid");
         Assert.True(aggregate.Succeeded,
@@ -175,7 +202,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [Fact]
     public async Task ProgramRunAsync_DispatchesAggregateAndProducerBindingSuccess()
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var aggregateReport = TestPathUtils.PathUnder(_root, "cli-aggregate-report");
         var bindingReport = TestPathUtils.PathUnder(_root, "cli-producer-binding-report");
         var bindingOutput = TestPathUtils.PathUnder(_root, "resolved-producer-binding.json");
@@ -230,7 +257,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [InlineData(true)]
     public async Task PublicationStart_RequiresSeparateExactDocsProofWhenTheCandidateHasTheTarget(bool includeDocsNativeTarget)
     {
-        using var fixture = await Fixture.CreateAsync(_root, includeDocsNativeTarget: includeDocsNativeTarget);
+        using var fixture = await CreateFixtureAsync(includeDocsNativeTarget: includeDocsNativeTarget);
         var aggregate = await fixture.AggregateAsync("docs-candidate-tailwind");
         Assert.True(aggregate.Succeeded);
         var manifest = await new PackageArtifactManifestReader().ReadAsync(fixture.ManifestPath, CancellationToken.None);
@@ -310,7 +337,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [Fact]
     public async Task ProgramRunAsync_DispatchesPublicationPreflightAndStartValidationSuccess()
     {
-        using var fixture = await Fixture.CreateAsync(_root, includeWebPublicationPlan: true);
+        using var fixture = await CreateFixtureAsync(includeWebPublicationPlan: true);
         var aggregate = await fixture.AggregateAsync("cli-publication-aggregate");
         Assert.True(aggregate.Succeeded);
         var aggregateDirectory = Path.GetDirectoryName(aggregate.ReportPath)!;
@@ -394,7 +421,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [InlineData("changed-extracted-bytes", "not byte-identical to the producer archive")]
     public async Task Aggregate_RejectsInvalidHostAssetProjectionAndPayloadEvidence(string mutation, string expectedDiagnostic)
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         await fixture.ApplyMutation(mutation);
 
         var failed = await fixture.AggregateAsync("aggregate-" + mutation);
@@ -428,7 +455,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [InlineData("uppercase-receipt-digest", "lowercase hexadecimal")]
     public async Task PublishPreflight_RejectsMutatedAggregateAuthorization(string mutation, string expectedDiagnostic)
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var aggregate = await fixture.AggregateAsync("aggregate-authority-" + mutation);
         Assert.True(aggregate.Succeeded);
 
@@ -470,7 +497,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [InlineData("rooted-archive-path", "Unsafe relative evidence path")]
     public async Task Aggregate_RejectsUntrustedHostReceiptClaims(string mutation, string expectedDiagnostic)
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var rid = mutation == "wrong-windows-os-architecture" ? "win-x64" : Rids[0];
         var receiptPath = TestPathUtils.PathUnder(fixture.Evidence, rid, "tailwind-native-host-proof.json");
         var receipt = JsonNode.Parse(await File.ReadAllTextAsync(receiptPath))!.AsObject();
@@ -547,7 +574,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [Fact]
     public async Task Aggregate_AcceptsWindowsArm64EmulationWithX64ProcessArchitecture()
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var receiptPath = TestPathUtils.PathUnder(fixture.Evidence, "win-x64", "tailwind-native-host-proof.json");
         var receipt = JsonNode.Parse(await File.ReadAllTextAsync(receiptPath))!.AsObject();
         receipt["osArchitecture"] = "Arm64";
@@ -565,7 +592,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [Fact]
     public async Task Aggregate_RejectsMissingHostArtifactDirectory()
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         Directory.Delete(TestPathUtils.PathUnder(fixture.Evidence, Rids[0]), recursive: true);
 
         var aggregate = await fixture.AggregateAsync("aggregate-invalid-host-directory");
@@ -579,7 +606,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [UnixFileSystemFact]
     public async Task Aggregate_RejectsLinkedHostArtifactDirectory()
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var hostDirectory = TestPathUtils.PathUnder(fixture.Evidence, Rids[0]);
         Directory.Delete(hostDirectory, recursive: true);
         Directory.CreateSymbolicLink(hostDirectory, TestPathUtils.PathUnder(fixture.Evidence, Rids[1]));
@@ -600,7 +627,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [InlineData("wrong-native-invocation", "nativeInvocationId differs from the validated aggregate")]
     public async Task PublicationStart_RejectsMutatedInventoryAndProducerBinding(string mutation, string expectedDiagnostic)
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var aggregate = await fixture.AggregateAsync("aggregate-start-receipt-" + mutation);
         Assert.True(aggregate.Succeeded);
         var manifest = await new PackageArtifactManifestReader().ReadAsync(fixture.ManifestPath, CancellationToken.None);
@@ -643,7 +670,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [Fact]
     public async Task PublicationStart_RejectsDuplicatePackageBindingInTwoPackagePlan()
     {
-        using var fixture = await Fixture.CreateAsync(_root, includeWebPublicationPlan: true);
+        using var fixture = await CreateFixtureAsync(includeWebPublicationPlan: true);
         var aggregate = await fixture.AggregateAsync("aggregate-start-duplicate-package");
         Assert.True(aggregate.Succeeded);
         var manifest = await new PackageArtifactManifestReader().ReadAsync(fixture.ManifestPath, CancellationToken.None);
@@ -678,7 +705,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [Fact]
     public async Task Publication_RejectsCallerManifestVersionThatDiffersFromFrozenSubject()
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var manifest = await new PackageArtifactManifestReader().ReadAsync(fixture.ManifestPath, CancellationToken.None);
         var entry = Assert.Single(manifest.Entries);
         var planned = new PlannedPackageArtifact(entry, TestPathUtils.PathUnder(fixture.Bundle, entry.ArtifactFileName));
@@ -706,7 +733,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     [Fact]
     public async Task Publication_RejectsMalformedTrustedAggregateDigest()
     {
-        using var fixture = await Fixture.CreateAsync(_root);
+        using var fixture = await CreateFixtureAsync();
         var aggregate = await fixture.AggregateAsync("aggregate-malformed-digest");
         Assert.True(aggregate.Succeeded);
         var manifest = await new PackageArtifactManifestReader().ReadAsync(fixture.ManifestPath, CancellationToken.None);
@@ -724,11 +751,6 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
             TailwindEvidenceWorkflow.PreparePublicationAsync(request, manifest, [planned], CancellationToken.None));
 
         Assert.Contains("expected aggregate SHA-256 must be 64 lowercase hexadecimal", error.Message, StringComparison.Ordinal);
-    }
-
-    public void Dispose()
-    {
-        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
     }
 
     private sealed class Fixture : IDisposable
@@ -758,15 +780,16 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
         public string? PlanManifestPath { get; }
 
         public static async Task<Fixture> CreateAsync(
-            string parent, bool includeWebPublicationPlan = false, bool? includeDocsNativeTarget = null)
+            string parent,
+            string seedRepository,
+            string sourceCommit,
+            bool includeWebPublicationPlan = false,
+            bool? includeDocsNativeTarget = null)
         {
             var root = TestPathUtils.PathUnder(parent, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
-            var sourceRoot = FindRepositoryRoot();
-            var commit = await Git(sourceRoot, "rev-parse", "HEAD");
-            var repository = TestPathUtils.PathUnder(root, "clean-source");
-            await Git(sourceRoot, "clone", "--local", "--no-hardlinks", "--quiet", sourceRoot, repository);
-            Assert.Equal(commit, await Git(repository, "rev-parse", "HEAD"));
+            var commit = sourceCommit;
+            var repository = seedRepository;
 
             var bundle = TestPathUtils.PathUnder(root, "producer-bundle");
             Directory.CreateDirectory(bundle);
@@ -1213,7 +1236,7 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
             await File.WriteAllTextAsync(receiptPath, json);
         }
 
-        public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true); }
+        void IDisposable.Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true); }
     }
 
     private static object[] Inventory(string root, params string[] excluded)
@@ -1257,25 +1280,4 @@ public sealed class TailwindAggregatePublicationIntegrationTests : IDisposable
     }
 
     private static string Sha256(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-
-    private static string FindRepositoryRoot()
-    {
-        var current = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (current is not null && !File.Exists(TestPathUtils.PathUnder(current.FullName, "ForgeTrust.AppSurface.slnx"))) current = current.Parent;
-        return current?.FullName ?? throw new InvalidOperationException("Could not locate repository root for the exact-source fixture.");
-    }
-
-    private static async Task<string> Git(string workingDirectory, params string[] arguments)
-    {
-        var start = new ProcessStartInfo("git") { WorkingDirectory = workingDirectory, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        foreach (var argument in arguments) start.ArgumentList.Add(argument);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not launch git for test setup.");
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        var error = await stderr;
-        Assert.True(process.ExitCode == 0, $"git {string.Join(' ', arguments)} failed: {error}");
-        return (await stdout).Trim();
-    }
-
 }

@@ -14,6 +14,8 @@ for current release risk, migration guidance, and readiness.
 
 Use the [AppSurface Auth adoption ladder](../../start-here/auth-adoption-ladder.md) when deciding whether OIDC convenience registration is the right rung or whether raw ASP.NET Core/provider setup, DevAuth, or Auth.Testing is safer.
 
+When managing transitive versions centrally, keep [Microsoft.Bcl.Cryptography](https://www.nuget.org/packages/Microsoft.Bcl.Cryptography/10.0.16) at **10.0.16** or later. The OpenID Connect handler uses IdentityModel, which accepts older versions affected by [GHSA-jhxf-6qff-p2jg](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
+
 ## Quickstart: Register Named Cookie And OIDC Schemes
 
 Install the package:

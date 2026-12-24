@@ -656,10 +656,12 @@ packages:
     commercial_status: not_applicable
     release_notes_path: releases/unreleased.md
     order: 57
-    note: Private coverage execution, local receipt coordination and package-owned normalization runtime restored through the public Coverage facade, CLI and Evidence packages; it is not a direct-install integration surface.
+    note: Private coverage execution, local receipt coordination and package-owned normalization runtime restored through the public Coverage facade, CLI and Evidence packages; it is not a direct-install integration surface. It depends on Core for the shared path checks, so its consumers also restore Core's Microsoft.Extensions hosting and logging closure.
     depends_on:
+      - ForgeTrust.AppSurface.Core
       - ForgeTrust.AppSurface.Evidence.Contracts
     expected_dependency_package_ids:
+      - ForgeTrust.AppSurface.Core
       - ForgeTrust.AppSurface.Evidence.Contracts
   - project: Evidence/ForgeTrust.AppSurface.Evidence.Supervision/ForgeTrust.AppSurface.Evidence.Supervision.csproj
     classification: excluded
@@ -924,7 +926,7 @@ packages:
     release_notes_path: releases/unreleased.md
     order: 200
     note: >-
-      Reusable docs package for harvesting repository docs into an AppSurface Docs UI, with source harvesting, search, release archives, diagnostics, and a shared semantic System/Light/Dark theme-pair adapter for package-owned docs chrome. This is a real package, but it is a proof-host surface rather than the default first install for general AppSurface apps. Its exact coordinated GHSA-pgww-w46g-26qg graph is `AngleSharp` `[1.7.1]`, `HtmlSanitizer` `[9.2.995]`, and `AngleSharp.Css` `[1.0.1]`. Stable verification requires every package dependency container to contain each identity exactly once with its exact bracketed version, and the independent locked consumer proof must resolve the freshly packed Docs artifact plus this exact graph. The [Docs dependency security boundary](../Web/ForgeTrust.AppSurface.Docs/README.md#dependency-security-boundary) covers rendered package-documentation fragments, not general UGC or host CSP.
+      Reusable docs package for harvesting repository docs into an AppSurface Docs UI, with source harvesting, search, release archives, diagnostics, and a shared semantic System/Light/Dark theme-pair adapter for package-owned docs chrome. This is a real package, but it is a proof-host surface rather than the default first install for general AppSurface apps. Its exact coordinated parser and sanitizer graph is `AngleSharp` `[1.11.3]`, `HtmlSanitizer` `[11.0.103]`, and `AngleSharp.Css` `[1.6.1]`. Stable verification requires every package dependency container to contain each identity exactly once with its exact bracketed version, and the independent locked consumer proof must resolve the freshly packed Docs artifact plus this exact graph. The [Docs dependency security boundary](../Web/ForgeTrust.AppSurface.Docs/README.md#dependency-security-boundary) covers rendered package-documentation fragments, not general UGC or host CSP.
     start_here_path: Web/ForgeTrust.AppSurface.Docs/README.md
     start_here_label: AppSurface Docs README
     expected_dependency_package_ids:

@@ -4,6 +4,8 @@ The consumer material-policy owner named in the [fixture card](../../../docs/des
 
 ## Explicit rebuild-availability policy
 
+For the [Alpine experiment](alpine-runtime.md#approval-and-capture-order), also preserve the signed raw index, original acquisition receipt, approved runtime key and policy, selected APKs, resolution and independent acceptance history.
+
 Before accepting a recipe for a release, the host must preserve every `materials.json` row in its own access-controlled, digest-addressed artifact storage for as long as that image/profile is supported or retained for rollback. Preserve original OCI archive bytes and raw upstream index JSON, signed Release/index/package/keyring bytes, replacement archives, theme/entrypoint inputs, recipe/policy/canonical digests, baseline bytes, transformer version, and final inspection/system receipts together. The owner records storage location privately, retention expiry, authorized readers, and a successful retrieval/hash check. These storage facts are host prerequisites; the package does not create a mirror or promise that the issue's private working directory is a distribution service.
 
 Before a rebuild or promotion, retrieve each exact object, check its SHA256 and length against the receipt, verify current host policy and key withdrawal state, and use a fresh capture/output location. A local cache hit never replaces authority or signature verification. Periodically test retrieval as part of the [profile reevaluation checklist](profile-lifecycle.md#required-reevaluation-checklist).

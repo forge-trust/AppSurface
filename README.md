@@ -99,6 +99,8 @@ Its native receipt describes the fixed package journeys and grants no EvidenceHo
 
 If you're investigating a slow coverage run, see the [coverage timing workflow](./Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-efficiency-evidence-workflow).
 
+When selected test projects share a bounded database, browser pool, or similar service, see the [coverage resource-capacity guide](./Cli/ForgeTrust.AppSurface.Cli/README.md#resource-capacities-for-shared-test-environments) and the [TestHost sharding guide](./guides/test-sharding.md#hosts-under-coverage-run). Capacities apply within one coverage invocation and can be removed to return to the ordinary scheduler.
+
 ## License
 
 AppSurface uses the [PolyForm Small Business License 1.0.0](https://github.com/forge-trust/AppSurface/blob/main/LICENSE).

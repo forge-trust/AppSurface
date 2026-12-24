@@ -28,6 +28,15 @@ FIXTURE_PRIVATE_FIELDS = {
 }
 
 
+def google_broker(*, issuer="omitted", enabled=True):
+    """Independent fixture for the managed broker in the sample and consumer-shaped replay."""
+    return {"providerId": "google", "enabled": enabled, "config": {
+        "clientId": "synthetic-proof-client", "googleIssuerState": issuer,
+        "managedEndpointOverridesSet": {"authorizationUrl": False, "tokenUrl": False,
+                                        "userInfoUrl": False, "logoutUrl": False},
+    }}
+
+
 def load_driver(name, filename):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
     driver = importlib.util.module_from_spec(spec)
@@ -1161,7 +1170,7 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
             "client": {"id": "client-id", "publicClient": False,
                        "redirectUris": ["http://localhost:12000/signin-oidc"]},
             "mappers": {"managed-role": {"config": {"claim.value": "viewer"}}},
-            "brokers": {"google": {"enabled": True}},
+            "brokers": {"google": google_broker()},
         }
 
     @staticmethod
@@ -1173,28 +1182,28 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
                 "client": {"id": "client-id", "publicClient": False,
                            "redirectUris": ["http://127.0.0.1:19999/adversarial-callback"]},
                 "mappers": {"managed-role": {"config": {"claim.value": "viewer"}}},
-                "brokers": {"google": {"enabled": True}},
+                "brokers": {"google": google_broker()},
             },
             "drift-mapper": {
                 "realm": {"id": "realm-id"},
                 "client": {"id": "client-id", "publicClient": False,
                            "redirectUris": ["http://localhost:12000/signin-oidc"]},
                 "mappers": {"managed-role": {"config": {"claim.value": "adversarial"}}},
-                "brokers": {"google": {"enabled": True}},
+                "brokers": {"google": google_broker()},
             },
             "drift-broker": {
                 "realm": {"id": "realm-id"},
                 "client": {"id": "client-id", "publicClient": False,
                            "redirectUris": ["http://localhost:12000/signin-oidc"]},
                 "mappers": {"managed-role": {"config": {"claim.value": "viewer"}}},
-                "brokers": {"google": {"enabled": False}},
+                "brokers": {"google": google_broker(enabled=False)},
             },
             "unexpected": {
                 "realm": {"id": "realm-id"},
                 "client": {"id": "client-id", "publicClient": False,
                            "redirectUris": ["http://127.0.0.1:19999/adversarial-callback"]},
                 "mappers": {"managed-role": {"config": {"claim.value": "adversarial"}}},
-                "brokers": {"google": {"enabled": True}},
+                "brokers": {"google": google_broker()},
             },
         }
 
@@ -1298,9 +1307,10 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.assert_post_seed_readback("drift-broker", self.sample_post_seed_observations()["drift-broker"],
                                        "drift", "single-declared-change")
 
-    def assert_unexpected_post_seed_state(self, scenario, fault):
+    def assert_unexpected_post_seed_state(self, scenario, fault, *, changed=None):
         baseline = self.sample_managed_baseline()
-        changed = self.sample_post_seed_observations()["unexpected"]
+        if changed is None:
+            changed = self.sample_post_seed_observations()["unexpected"]
         with patch.object(self.replay.readback, "observe", side_effect=[baseline, changed]), \
                 patch.object(self.replay.urllib.request, "urlopen",
                              return_value=io.StringIO('{"authenticated":false}')) as web, \
@@ -1334,6 +1344,18 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
     def test_unexpected_post_seed_state_withholds_web_release_and_stops_owner(self):
         self.assert_unexpected_post_seed_state("post-seed-clean", "managed-state-unchanged")
 
+    def test_allowed_issuer_transition_withholds_web_release_and_stops_owner(self):
+        """protects=seed boundary fails_when=omitted to canonical drift releases web no_claim=live shutdown"""
+        changed = self.sample_managed_baseline()
+        changed["brokers"]["google"] = google_broker(issuer="canonical")
+        self.assert_unexpected_post_seed_state("post-seed-clean", "managed-state-unchanged", changed=changed)
+
+    def test_invalid_issuer_after_seed_withholds_web_release_and_stops_owner(self):
+        """protects=seed boundary fails_when=an invalid issuer releases web no_claim=live shutdown"""
+        changed = self.sample_managed_baseline()
+        changed["brokers"]["google"] = google_broker(issuer="invalid")
+        self.assert_unexpected_post_seed_state("post-seed-clean", "google-issuer-after-invalid", changed=changed)
+
     def test_client_drift_with_an_additional_mapper_change_is_rejected(self):
         self.assert_unexpected_post_seed_state("drift-client", "single-declared-change")
 
@@ -1363,11 +1385,9 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         web.assert_not_called()
         browser.assert_not_called()
 
-    def test_google_baseline_override_withholds_worker_release_and_stops_owner(self):
+    def assert_google_baseline_rejected(self, broker, fault):
         origins = {f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (12000, 5000, 5055)}
         origins.add("https://app-dev.getskoolit.com")
-        overrides = dict.fromkeys(self.replay.readback.MANAGED_GOOGLE_ENDPOINTS, False)
-        overrides["tokenUrl"] = True
         baseline = {
             "realm": {"id": "realm-id", "realm": "skoolit"},
             "client": {
@@ -1387,9 +1407,7 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
                     "config": {"user.session.note": "identity_provider", "claim.name": "identity_provider"},
                 },
             },
-            "brokers": {"google": {"providerId": "google", "enabled": True, "config": {
-                "clientId": "synthetic-proof-client", "managedEndpointOverridesSet": overrides,
-            }}},
+            "brokers": {"google": broker},
         }
         # Both observations would agree if the driver let the seed proceed.
         profile = replace(self.replay.ACCEPTANCE_PROFILES["skoolit"], scenarios=("skoolit-google",))
@@ -1400,9 +1418,9 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
                 worker=WorkerScenario(reaches_checkpoint=True), acceptance="skoolit",
             )
 
-        self.assertEqual("AssertionError: google-managed-endpoint-overrides-absent", receipt["fault"])
+        self.assertEqual("AssertionError: " + fault, receipt["fault"])
         self.assertIn({"name": "google-configured-local-readback", "passed": True}, receipt["assertions"])
-        self.assertIn({"name": "google-managed-endpoint-overrides-absent", "passed": False}, receipt["assertions"])
+        self.assertIn({"name": fault, "passed": False}, receipt["assertions"])
         self.assertFalse((simulation.case / "worker-completed.release").exists())
         self.assertFalse((simulation.case / "seeds-completed.release").exists())
         observe.assert_called_once()
@@ -1412,6 +1430,16 @@ class NormalReplayShutdownReceiptTests(unittest.TestCase):
         self.assertFalse(simulation.marker.exists())
         shutdown, = receipt["driverFailureShutdown"]
         self.assertLess(shutdown["seconds"], 30)
+
+    def test_google_baseline_override_withholds_worker_release_and_stops_owner(self):
+        """protects=endpoint policy fails_when=canonical issuer masks an override no_claim=real provider"""
+        broker = google_broker(issuer="canonical")
+        broker["config"]["managedEndpointOverridesSet"]["tokenUrl"] = True
+        self.assert_google_baseline_rejected(broker, "google-managed-endpoint-overrides-absent")
+
+    def test_google_baseline_invalid_issuer_withholds_worker_release_and_stops_owner(self):
+        """protects=worker pause fails_when=stable invalid readbacks release seed no_claim=real provider"""
+        self.assert_google_baseline_rejected(google_broker(issuer="invalid"), "google-issuer-before-invalid")
 
     def test_pure_library_aspire_hosting_reference_withholds_worker_release_and_stops_owner(self):
         origins = ["http://localhost:12000", "http://127.0.0.1:12000"]
@@ -1587,14 +1615,72 @@ class NormalReplayValidationTests(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         return Path(scratch.name) / "browser-receipt.json"
 
+    def check_broker(self, broker, phase, checks):
+        self.replay.check_google_broker({"google": broker}, partial(self.replay.record_check, checks), phase=phase)
+
+    def test_google_requires_complete_categorical_evidence_at_both_pauses(self):
+        """protects=fail-closed evidence fails_when=missing or stale categories qualify no_claim=Admin API"""
+        for phase in ("before", "after"):
+            for issuer in ("omitted", "canonical"):
+                checks = []
+                self.check_broker(google_broker(issuer=issuer), phase, checks)
+                self.assertIn({"name": f"google-issuer-{phase}-{issuer}", "passed": True}, checks)
+            for issuer in (None, "", "invalid", "canonical ", "sensitive-value", False, 0, [], {}):
+                checks = []
+                with self.subTest(phase=phase, issuer=issuer), self.assertRaisesRegex(
+                    AssertionError, f"^google-issuer-{phase}-invalid$"
+                ):
+                    self.check_broker(google_broker(issuer=issuer), phase, checks)
+                self.assertNotIn("sensitive-value", json.dumps(checks))
+            broker = google_broker()
+            del broker["config"]["googleIssuerState"]
+            with self.assertRaisesRegex(AssertionError, f"^google-issuer-{phase}-invalid$"):
+                self.check_broker(broker, phase, [])
+
+    def test_only_google_with_four_explicitly_clear_controls_qualifies(self):
+        """protects=endpoint controls fails_when=malformed flags or provider substitution pass no_claim=real login"""
+        for phase in ("before", "after"):
+            for key in ("authorizationUrl", "tokenUrl", "userInfoUrl", "logoutUrl"):
+                for value in (True, 0, None, "false"):
+                    broker = google_broker(issuer="canonical")
+                    flags = broker["config"]["managedEndpointOverridesSet"]
+                    if value is None:
+                        del flags[key]
+                    else:
+                        flags[key] = value
+                    with self.subTest(phase=phase, key=key, value=value), self.assertRaisesRegex(
+                        AssertionError, "^google-managed-endpoint-overrides-absent$"
+                    ):
+                        self.check_broker(broker, phase, [])
+            broker = google_broker(issuer="canonical")
+            broker["providerId"] = "oidc"
+            with self.assertRaisesRegex(AssertionError, "^google-configured-local-readback$"):
+                self.check_broker(broker, phase, [])
+
+    def test_issuer_category_must_survive_the_seed_even_in_drift_controls(self):
+        """protects=strict comparison fails_when=allowed representations are interchangeable no_claim=live seed"""
+        receipt = self.replay.JsonReceiptSnapshot({"code": "Seeded"}, "seed-digest")
+        for before, after in (("canonical", "omitted"), ("omitted", "canonical")):
+            for scenario in ("skoolit-google", "post-seed-clean", "drift-broker"):
+                drift = scenario == "drift-broker"
+                baseline = {"brokers": {"google": google_broker(issuer=before)}}
+                observed = {"brokers": {"google": google_broker(issuer=after, enabled=not drift)}}
+                fault = "single-declared-change" if drift else "managed-state-unchanged"
+                with self.subTest(before=before, scenario=scenario), self.assertRaisesRegex(AssertionError, fault):
+                    self.replay.verify_post_seed_readback(
+                        baseline, observed, receipt, scenario=scenario, drift=drift,
+                        acceptance_realm=None, check=partial(self.replay.record_check, []),
+                    )
+
     def test_post_seed_readback_uses_launched_host_drift_expectation(self):
+        """protects=launched drift policy fails_when=table changes reinterpret the seed no_claim=real worker"""
         for scenario, drift, table_expectation in (
             ("drift-client", True, self.replay.CaseExpectation()),
             ("success", False, self.replay.CaseExpectation(startup=self.replay.StartupOutcome.DRIFT_REJECTED)),
         ):
             with self.subTest(scenario=scenario):
-                baseline = {"state": "before"}
-                observed = {"state": "after"} if drift else baseline.copy()
+                baseline = {"state": "before", "brokers": {"google": google_broker(issuer="canonical")}}
+                observed = {**baseline, "state": "after"} if drift else baseline.copy()
                 receipt = self.replay.JsonReceiptSnapshot({"code": "seeded"}, "seed-digest")
                 checks = []
 
@@ -1609,7 +1695,9 @@ class NormalReplayValidationTests(unittest.TestCase):
                     )
 
                 expected_after.assert_called_once_with(baseline, scenario)
-                self.assertEqual(["single-declared-change" if drift else "managed-state-unchanged"], checks)
+                self.assertEqual(["google-configured-local-readback", "google-issuer-after-canonical",
+                                  "google-managed-endpoint-overrides-absent", "single-declared-change"]
+                                 if drift else ["managed-state-unchanged"], checks)
                 self.assertEqual(observed, result["after"])
 
     def test_qualified_worker_reconciliation_seconds(self):

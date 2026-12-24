@@ -51,6 +51,33 @@ public sealed class CoverageFanInV3PrerequisiteTests
     }
 
     [Theory]
+    [InlineData("false\nsha1\n")]
+    [InlineData("false\n\n.git\n")]
+    [InlineData("false\nsha1\n \n")]
+    public async Task VerifyMetadataRefusesAnIncompleteGitResponse(string response)
+    {
+        using var fixture = new Fixture();
+        fixture.Runner.Metadata = response;
+        await AssertCauseAsync(() => fixture.Context.VerifyMetadataAsync(CancellationToken.None), "unsupported-diff");
+    }
+
+    [Fact]
+    public async Task VerifyMetadataReadsOneFreshGitIdentityPerObservation()
+    {
+        using var fixture = new Fixture();
+        fixture.Runner.Metadata = "false\r\nsha1\r\n.git\r\n";
+        Assert.Equal("sha1", await fixture.Context.VerifyMetadataAsync(CancellationToken.None));
+        fixture.Runner.Metadata = "false\nsha256\n.git\n";
+        Assert.Equal("sha256", await fixture.Context.VerifyMetadataAsync(CancellationToken.None));
+
+        var probes = fixture.Runner.Requests.Where(request => request.Arguments.Contains("rev-parse")).ToArray();
+        Assert.Equal(2, probes.Length);
+        Assert.All(probes, request => Assert.Equal(
+            ["rev-parse", "--is-shallow-repository", "--show-object-format", "--git-common-dir"],
+            request.Arguments.TakeLast(4)));
+    }
+
+    [Theory]
     [InlineData("tag")]
     [InlineData("tree")]
     [InlineData("blob")]
@@ -325,6 +352,7 @@ public sealed class CoverageFanInV3PrerequisiteTests
         internal int ConfigurationReads { get; private set; }
         internal string GitVersion { get; set; } = "git version 2.46.0";
         internal string Shallow { get; set; } = "false";
+        internal string? Metadata { get; set; }
         internal string ObjectFormat { get; set; } = "sha1";
         internal string MergeBases { get; set; } = BaseCommit + "\n";
         internal string Raw { get; set; } = $":100644 100644 {OldBlob} {NewBlob} M\0source.cs\0";
@@ -359,8 +387,8 @@ public sealed class CoverageFanInV3PrerequisiteTests
                     ? sequence[index] : Configuration;
                 return Task.FromResult(Result(configuration, configuration.Length == 0 ? 1 : 0));
             }
-            if (args.Contains("--is-shallow-repository", StringComparer.Ordinal)) return Task.FromResult(Result(Shallow + "\n"));
-            if (args.Contains("--git-common-dir", StringComparer.Ordinal)) return Task.FromResult(Result(".git\n"));
+            if (args.Contains("--is-shallow-repository", StringComparer.Ordinal))
+                return Task.FromResult(Result(Metadata ?? $"{Shallow}\n{ObjectFormat}\n.git\n"));
             if (args.Contains("--show-object-format", StringComparer.Ordinal)) return Task.FromResult(Result(ObjectFormat + "\n"));
             if (args.Contains("merge-base", StringComparer.Ordinal)) return Task.FromResult(Result(MergeBases));
             if (args.Contains("cat-file", StringComparer.Ordinal) && args.Contains("-t", StringComparer.Ordinal))

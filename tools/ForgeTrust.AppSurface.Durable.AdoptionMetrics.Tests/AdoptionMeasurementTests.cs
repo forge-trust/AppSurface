@@ -836,16 +836,21 @@ public sealed class AdoptionMeasurementTests : IDisposable
         }
 
         var executable = await CreateUnixExecutableAsync(
-            Path.Join(_root, "failing-git"),
+            TestPathUtils.PathUnder(_root, "failing-git"),
             "#!/bin/sh\nprintf 'fatal: fixture failure\\n' >&2\nexit 1\n");
-        var verifier = new GitConsumerRevisionVerifier(executable, TimeSpan.FromSeconds(1));
+        // Exercise stderr from a real nonzero exit without racing the command clock under coverage.
+        var verifier = new GitConsumerRevisionVerifier(
+            executable,
+            TimeSpan.FromSeconds(1),
+            timeProvider: new FakeTimeProvider());
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
         var exception = await Assert.ThrowsAsync<AdoptionMeasurementException>(
             () => verifier.VerifyAsync(
                 _root,
                 Commit,
                 [],
-                CancellationToken.None));
+                watchdog.Token));
 
         Assert.Contains("Git could not verify the consumer checkout: fatal: fixture failure", exception.Message, StringComparison.Ordinal);
     }

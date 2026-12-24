@@ -1,6 +1,5 @@
 extern alias DogfoodAssembly;
 
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -14,6 +13,7 @@ using NativeCoverageCaptureInputs = DogfoodAssembly::NativeCoverageCaptureInputs
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
+[Trait("TestHost", "coverage-state")]
 public sealed class CoverageFanInNativeCollectionTests
 {
     [Theory]
@@ -795,7 +795,7 @@ public sealed class CoverageFanInNativeCollectionTests
     private static void AssertSuccess(CoverageFanInResult result) =>
         Assert.True(result.Outcome == CoverageOperationOutcome.Succeeded, JsonSerializer.Serialize(result));
 
-    private sealed class Fixture : IDisposable
+    private sealed class Fixture : CoverageFanInFixture
     {
         internal static readonly string[] Projects = ["checks/A.csproj", "checks/B.csproj"];
         internal static readonly string[] PayloadNames =
@@ -808,43 +808,39 @@ public sealed class CoverageFanInNativeCollectionTests
               </class></classes></package></packages>
             </coverage>
             """;
-        private readonly TestDirectory _temp = TestDirectory.Create();
-        private readonly string? _artifactHome = Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME");
-        internal string Repository => Path.Join(_temp.Path, "repo");
-        internal string Native => Path.Join(_temp.Path, "native");
-        internal string Primary => Path.Join(_temp.Path, "primary");
-        internal string Receiving => Path.Join(_temp.Path, "receiving");
-        internal string Composed => Path.Join(_temp.Path, "composed");
-        internal string Accepted => Path.Join(_temp.Path, "accepted");
-        internal string Timings => Path.Join(_temp.Path, "producer", "timings.json");
+        internal string Native => TestPathUtils.PathUnder(Temp.Path, "native");
+        internal string Primary => TestPathUtils.PathUnder(Temp.Path, "primary");
+        internal string Receiving => TestPathUtils.PathUnder(Temp.Path, "receiving");
+        internal string Composed => TestPathUtils.PathUnder(Temp.Path, "composed");
+        internal string Accepted => TestPathUtils.PathUnder(Temp.Path, "accepted");
+        internal string Timings => TestPathUtils.PathUnder(Temp.Path, "producer", "timings.json");
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
         internal Dictionary<string, string> RawPaths { get; } = new(StringComparer.Ordinal);
         internal static string Collector(int index) => "collector-" + index.ToString("D4", System.Globalization.CultureInfo.InvariantCulture) + ".cobertura.xml";
 
-        internal static async Task<Fixture> Create(bool fallback = false)
+        internal static Task<Fixture> Create(bool fallback = false) =>
+            PrepareAsync(new Fixture(), fixture => fixture.InitializeAsync(fallback));
+
+        private async Task InitializeAsync(bool fallback)
         {
-            var f = new Fixture();
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", Path.Join(f._temp.Path, "store"));
-            foreach (var project in Projects) f._temp.WriteFile("repo/" + project, "<Project Sdk=\"Microsoft.NET.Sdk\"/>");
-            f._temp.WriteFile("repo/src/Decision.cs", "class Decision { int Run() => 1; }\n");
-            await Command(f.Repository, "git", "init");
-            await Command(f.Repository, "git", "config", "user.email", "coverage@example.invalid");
-            await Command(f.Repository, "git", "config", "user.name", "Native coverage tests");
-            await Command(f.Repository, "git", "add", ".");
-            await Command(f.Repository, "git", "commit", "-m", "base");
-            var baseline = await Command(f.Repository, "git", "rev-parse", "HEAD");
-            f._temp.WriteFile("repo/src/Decision.cs", "class Decision { int Run() => 2; }\n");
-            await Command(f.Repository, "git", "add", ".");
-            await Command(f.Repository, "git", "commit", "-m", "current");
-            var platform = OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "Darwin" : "Linux";
-            f.Policy = new(new(await Command(f.Repository, "git", "rev-parse", "HEAD"),
-                await Command(f.Repository, "git", "rev-parse", "HEAD^{tree}"), await Command(f.Repository, "dotnet", "--version"), "Release"),
+            foreach (var project in Projects)
+                Temp.WriteFile(TestPathUtils.RelativePath("repo", project), "<Project Sdk=\"Microsoft.NET.Sdk\"/>");
+            Temp.WriteFile("repo/src/Decision.cs", "class Decision { int Run() => 1; }\n");
+            await GitAsync("init");
+            await GitAsync("add", ".");
+            await CommitAsync("base");
+            var baseline = await GitAsync("rev-parse", "HEAD");
+            Temp.WriteFile("repo/src/Decision.cs", "class Decision { int Run() => 2; }\n");
+            await GitAsync("add", ".");
+            await CommitAsync("current");
+            var identity = await CoverageFanInFixtureSource.ReadAsync(Repository);
+            Policy = new(identity,
                 new("local", "native-collection-tests", Guid.NewGuid().ToString("N"), 1), Projects,
-                [new("native", platform, "FullyQualifiedName~Consumer.", fallback ? null : Projects)],
+                [new("native", CurrentPlatform, "FullyQualifiedName~Consumer.", fallback ? null : Projects)],
                 new(CoverageGateMode.AggregateAndPatch, DiffBase: baseline));
             for (var index = 0; index < Projects.Length; index++)
-                f.RawPaths.Add(Projects[index], f._temp.WriteFile("producer/raw-" + index + ".xml", Report));
-            f._temp.WriteFile("producer/timings.json", JsonSerializer.Serialize(new
+                RawPaths.Add(Projects[index], Temp.WriteFile(TestPathUtils.RelativePath("producer", $"raw-{index}.xml"), Report));
+            Temp.WriteFile("producer/timings.json", JsonSerializer.Serialize(new
             {
                 configuration = "Release",
                 coverageDriver = "collector",
@@ -860,7 +856,6 @@ public sealed class CoverageFanInNativeCollectionTests
                     invocationDirectory = $"projects/project-{index}/collector-results/invocation"
                 })
             }));
-            return f;
         }
 
         internal CoverageCaptureRequest NativeRequest() => new(Policy, Repository, Native, "native",
@@ -874,7 +869,7 @@ public sealed class CoverageFanInNativeCollectionTests
             };
             const string source = "using System.Threading.Tasks; public class TestFixture { public async Task RunAsync() { await Task.Yield(); } }";
             var compiled = CoverageFanInAsyncMethodMetadataTests.Compile("TestFixture", source, "/_/src/SymbolFixture.cs");
-            var directory = _temp.CreateDirectory("compiler-input");
+            var directory = Temp.CreateDirectory("compiler-input");
             var assembly = TestPathUtils.PathUnder(directory, "TestFixture.dll");
             File.WriteAllBytes(assembly, compiled.Assembly);
             File.WriteAllBytes(Path.ChangeExtension(assembly, ".pdb"), compiled.Pdb);
@@ -889,29 +884,11 @@ public sealed class CoverageFanInNativeCollectionTests
         internal CoverageVerifyRequest Verify() => new(Policy, Repository, Primary, [Receiving], Composed, Accepted);
         internal string Transport()
         {
-            var path = _temp.CreateDirectory("transport-" + Guid.NewGuid().ToString("N"));
+            var path = Temp.CreateDirectory("transport-" + Guid.NewGuid().ToString("N"));
             foreach (var item in Directory.EnumerateFiles(Native).Where(item =>
                 !Path.GetFileName(item).StartsWith('.') && Path.GetFileName(item) != "generation.json"))
                 File.Copy(item, Path.Join(path, Path.GetFileName(item)));
             return path;
-        }
-        public void Dispose()
-        {
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _artifactHome);
-            _temp.Dispose();
-        }
-        private static async Task<string> Command(string directory, string executable, params string[] arguments)
-        {
-            var start = new ProcessStartInfo(executable)
-            { WorkingDirectory = directory, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-            foreach (var argument in arguments) start.ArgumentList.Add(argument);
-            using var process = Process.Start(start)!;
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
-            var error = process.StandardError.ReadToEndAsync(deadline.Token);
-            await process.WaitForExitAsync(deadline.Token);
-            Assert.True(process.ExitCode == 0, await error);
-            return (await output).Trim();
         }
     }
 }

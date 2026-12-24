@@ -188,7 +188,12 @@ public static partial class KeycloakSecurity
             };
             var expected = await ContextMaterialization.MaterializeAsync(prepared, Path.Combine(scratch, "expected"), stop.Token, new ContextMaterializationLimits(MaxAggregateBytes: plan.Recipe.ResourceLimits.MaxOutputBytes)).ConfigureAwait(false);
             var payloads = new HashSet<string>(["var/lib/dpkg/status", "etc/dpkg/dpkg.cfg.d/excludes", "etc/passwd"], StringComparer.Ordinal);
-            var actual = await DockerInspection.ExportAsync(image, Path.Combine(scratch, "actual.tar"), payloads, stop.Token, command).ConfigureAwait(false);
+            if (plan.Resolution is { } alpine)
+            {
+                payloads = AlpinePaths(alpine.Update);
+                payloads.UnionWith(AlpineInstallMetadata.Paths);
+            }
+            var actual = await DockerInspection.ExportAsync(image, Material(scratch, "actual.tar"), payloads, stop.Token, command, plan.Corretto).ConfigureAwait(false);
             var files = actual.Entries.ToDictionary(x => x.Path, StringComparer.Ordinal);
             var checks = new List<KeycloakObservedCheck>();
             if (plan.Recipe.TemplateBaseline is { } baselineTemplate)
@@ -235,19 +240,26 @@ public static partial class KeycloakSecurity
 
             var runtime = plan.Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
             var runtimeImage = runtime.RuntimeOciIdentities.Single();
-            var baseline = new OciReader().Read(Material(inputs, runtimeImage.ArchiveMaterialId!), new(null, runtimeImage.PlatformManifestDigest!, image.Platform, runtimeImage.ConfigDigest!, runtimeImage.DiffIds, PayloadPaths: payloads), stop.Token);
-            var packages = runtime.RequiredPackages.Select(package =>
-            {
-                using var bytes = File.OpenRead(Material(inputs, package.MaterialId!));
-                return DebPayloadReader.Read(bytes, package.Sha256, new(package.Name, package.Version, package.Architecture), stop.Token);
-            }).ToArray();
+            var baseline = new OciReader().ReadBound(Material(inputs, runtimeImage.ArchiveMaterialId!), new(null, runtimeImage.PlatformManifestDigest!, image.Platform, runtimeImage.ConfigDigest!, runtimeImage.DiffIds, PayloadPaths: payloads), plan.Corretto, stop.Token);
+            if (plan.Corretto is { } verified)
+                checks.Add(new("runtime:corretto-modules", verified.Modules.Sha256, files[CorrettoBase.ModulePath].Sha256));
             events.SetContext(plan.Digest, "inspection", "runtime:conformance");
-            var runtimeResult = RuntimeConformance.Verify(baseline, actual, packages, runtime.RemovedPackages, RuntimeConformance.ReadPolicy(baseline, actual));
-            checks.AddRange(runtimeResult.Packages.Select(x => new KeycloakObservedCheck("package:" + x.Package + ":" + x.Architecture, x.Version, x.Version)));
-            checks.AddRange(runtimeResult.Payloads.Select(x => new KeycloakObservedCheck("payload:" + x.Path, x.Disposition, x.Disposition)));
-            checks.Add(new("runtime:installed-inventory", runtimeResult.ActualStatusSha256, runtimeResult.ActualStatusSha256));
-            foreach (var removed in runtime.RemovedPackages)
-                checks.Add(new("removed:" + removed.Name, "absent", "absent"));
+            if (plan.Resolution is { } resolution)
+                InspectAlpine(resolution, baseline, actual, inputs, checks, stop.Token);
+            else
+            {
+                var packages = runtime.RequiredPackages.Select(package =>
+                {
+                    using var bytes = File.OpenRead(Material(inputs, package.MaterialId!));
+                    return DebPayloadReader.Read(bytes, package.Sha256, new(package.Name, package.Version, package.Architecture), stop.Token);
+                }).ToArray();
+                var runtimeResult = RuntimeConformance.Verify(baseline, actual, packages, runtime.RemovedPackages, RuntimeConformance.ReadPolicy(baseline, actual));
+                checks.AddRange(runtimeResult.Packages.Select(x => new KeycloakObservedCheck("package:" + x.Package + ":" + x.Architecture, x.Version, x.Version)));
+                checks.AddRange(runtimeResult.Payloads.Select(x => new KeycloakObservedCheck("payload:" + x.Path, x.Disposition, x.Disposition)));
+                checks.Add(new("runtime:installed-inventory", runtimeResult.ActualStatusSha256, runtimeResult.ActualStatusSha256));
+                foreach (var removed in runtime.RemovedPackages)
+                    checks.Add(new("removed:" + removed.Name, "absent", "absent"));
+            }
             checks.Add(new("profile:nonroot-certificates-helpers", "fixed-runtime-v1", "fixed-runtime-v1"));
             events.SetContext(plan.Digest, "inspection", "runtime:config");
             Require(actual.ConfigUser == "1000:0" && actual.ConfigEntrypoint.SequenceEqual([plan.Recipe.EntrypointPath]) && actual.ConfigEnvironment.GetValueOrDefault("KC_RUN_IN_CONTAINER") == "true", "Final config differs from profile.");

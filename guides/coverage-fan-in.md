@@ -16,7 +16,7 @@ Coverage acceptance preserves the repository's full-solution aggregate minimums 
 
 ### Linux capture from solution collection
 
-The `coverage-collection` job already runs every solution test on Linux, so it also publishes the Linux native capture. After collection succeeds, the [Dogfood adapter](../tools/ForgeTrust.AppSurface.Coverage.Dogfood/README.md#linux-solution-collection) verifies the complete solution inventory and selects the original collector reports for the native projects. The policy declares the Linux filter as `solution` because those tests ran unfiltered; Windows and macOS keep the checked-in native filter.
+The `coverage-collection` job [runs every solution test on one Linux runner](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling) and publishes the Linux native capture. Linux, Windows and macOS each run up to two independent test projects at once after building the required outputs. After collection succeeds, the [Dogfood adapter](../tools/ForgeTrust.AppSurface.Coverage.Dogfood/README.md#linux-solution-collection) verifies the complete solution inventory and selects the original collector reports for the native projects. The policy declares the Linux filter as `solution` because those tests ran unfiltered; Windows and macOS keep the checked-in native filter.
 
 The Linux capture is still required even though the primary report comes from the same run. The primary is a merged, normalized report, while native captures keep original collector records such as separate async state-machine classes. Composition matches exact class and method identities, so without the Linux originals, Linux-only branches found in the Windows or macOS records would count as uncovered. Do not remove the Linux supplement or substitute the merged report for it.
 
@@ -49,6 +49,8 @@ V3 changes patch applicability reporting at the collector trust boundary. A vali
 The repository selector adds `darwin-arm64-keycloak` and `linux-arm64-keycloak` when a pull request changes a Keycloak package, its tests, or an Aspire Keycloak example and the plan selects solution coverage. Either name of a rename participates in selection. GitHub runs the adapter test project on `macos-15` and its native worker class on `ubuntu-24.04-arm`. Both lanes require an ARM64 operating system and .NET process.
 
 The same-source installed collector rebuilds the declared test project with Coverlet 10.0.1 and retains indexed original reports and project timings. The build imports the exact selected set of captures and independently verifies v3 composition and acceptance for the pinned base, source, SDK, configuration, run and attempt. The Ubuntu primary still supplies the full-solution aggregate gate. The native measurements contribute to the existing Codecov-mode patch gate, with the same thresholds, tolerance and accounting limits.
+
+The [Linux ARM64 capture step](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) starts the Keycloak collector with `umask 077`. Its child processes inherit the mask so that VSTest session directories allow only the owner to access them. Use the same mask when reproducing the capture locally. A more permissive mask can cause VSTest to return a failure after every test passes.
 
 The ARM64 tests exercise the instrumented worker and adapter. Extracted-package qualification separately proves runtime closure, pinned Keycloak, required seed, real browser login/logout, the 30-second stop bound and stop-before-clean.
 

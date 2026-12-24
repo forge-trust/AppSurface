@@ -150,3 +150,41 @@ Preserve the root and every child segment when replacing a flagged expression. P
 Use direct `Path` operations for primitives such as temp-root lookup and filename extraction, or when a test specifically needs platform path semantics. A helper implementation may use the primitive it wraps. For authored relative links that must resolve `..` segments before a separate containment assertion, document that requirement and use a reviewed occurrence-specific exception. The [allowlist](./path-policy-allowlist.yml) requires an exact unique occurrence, category, and reason. Its current entries cover the [PathUnder implementation](./TestPathUtils.cs), which joins a validated relative value before checking containment, and the [RazorWire README link test](../../Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs), which resolves authored links using platform semantics before asserting containment. An unchanged occurrence may survive line movement. An edited expression, duplicate, copied call, or new filesystem use needs a fresh review and cannot inherit another occurrence’s exception.
 
 Repository scans ignore generated build output, Git metadata, gstack artifacts, and local dependency cache copies such as `.pnpm-store` so restored tooling snapshots do not create unrelated policy failures.
+
+## Keep test hosts and traits in step
+
+Projects that opt in to [test sharding](../../guides/test-sharding.md) list host names in a `TestHosts`
+property and assign tests with `[Trait("TestHost", "<name>")]`. `TestHostContract.FindProblems(declaredHosts, TestHostContract.ReadTestHosts(assembly))`
+compares the two and returns one message per problem: a listed name no test uses, a trait value that is not
+listed, a trait value that matches a listed name except for case (the test still runs in that host, but both
+should use the same case), a duplicate or reserved (`default`) listed name, and a test that carries two host names
+and would run in two hosts. It also reports a listed name `appsurface coverage run` would refuse. Names must start
+with an ASCII letter or digit, contain 1 to 64 ASCII letters, digits, dots, underscores or hyphens, and cannot end
+in a period or name a Windows device such as `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or `LPT1`–`LPT9`, even with
+an extension. Duplicates and `default` are compared without regard to case.
+
+`TestHostContract.FindCollectionProblems(assembly, processLocalCollections)` is a second check for xUnit test
+collections. A collection stops its tests from running at the same time, but hosts are separate processes that run
+at once. Splitting a collection across hosts is safe only when it guards state inside one process, such as static
+fields, environment variables or the current directory. The check reports every split collection the project has
+not named as process-local, and every named collection that is no longer split. Untagged classes count as the
+`default` host.
+
+```csharp
+Assert.Empty(TestHostContract.FindCollectionProblems(typeof(TestHostContractTests).Assembly, ["CoverageGate process state"]));
+```
+
+Do not name a collection that guards files, ports or other machine-wide resources. Keep all of its classes in one
+host instead.
+
+The checks read xUnit attributes by type name, so this helper project still has no package references. They do
+not decide how tests should be grouped; the guide covers when a host is worth adding.
+
+Each sharded project runs both checks from one test with `TestHostContract.FindAllProblems`, which also reports a
+project that declares no host. Use it instead of calling the two checks separately, so a check added later reaches
+every project.
+
+```csharp
+Assert.Empty(TestHostContract.FindAllProblems(typeof(TestHostContractTests).Assembly, projectFile, ["CoverageGate process state"]));
+```
+[Contract implementation](TestHostContract.cs)

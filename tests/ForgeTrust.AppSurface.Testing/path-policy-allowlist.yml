@@ -11,10 +11,6 @@ entries:
     category: DynamicUnderBasePath
     path: Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireReadmeContractTests.cs
     reason: README link policy intentionally resolves authored relative links with platform path semantics before asserting the result remains under the repository root.
-  - key: path-policy-v1:a2bdb80c59b06af6c7d94466ec2d53c67b9bee81e28a890ce45b56533a322bc3
-    category: Path.Combine
-    path: Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/realm-ready/Program.cs
-    reason: ReceiptStagingPath joins a generated GUID sibling for the destination probe and same-directory atomic receipt replacement. This preserves the worker package closure pending the shared Console migration in issue 989.
   - key: path-policy-v1:3f62c3e9bd9b751f4a489765f0e9352e7740ac28dfc6a858287c0f516771b198
     category: Path.Join
     path: ForgeTrust.AppSurface.Core/PathUtils.cs
@@ -75,3 +71,7 @@ entries:
     category: Path.Join
     path: tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryPackageProjectPaths.cs
     reason: Package discovery appends filesystem names, Git-reported relative paths, and parsed link components without rebasing or rejecting valid native names such as whitespace-only Unix names.
+  - key: path-policy-v1:c8778fcf36462d430ec4888a7df83a7a405ab8a2a68025c5de017b1d8f0d75ef
+    category: Path.Join
+    path: Cli/ForgeTrust.AppSurface.Cli/CoverageRunTestHosts.cs
+    reason: CopyOutput recreates a build output directory entry by entry, and must accept every native file name the build wrote, including names PathUnder refuses such as whitespace-only Unix names.

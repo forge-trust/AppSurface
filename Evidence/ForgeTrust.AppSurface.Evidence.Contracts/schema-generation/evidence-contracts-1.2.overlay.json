@@ -12,11 +12,7 @@
   {
     "op": "replace",
     "path": "/description",
-    "value": "Canonical emitted JSON for a named policy profile. Runtime validation checks the exact profile ID, plan and manifest binding, and policy replay."
-  },
-  {
-    "op": "remove",
-    "path": "/$defs/NormalizedDiffPath"
+    "value": "Canonical emitted JSON for a plan selected by named policy profile, for a changed-path plan whose policy selects a test group, and for the manifest of either. Runtime validation checks the exact profile ID, that a changed-path plan's policy selects a test group, plan and manifest binding, and policy replay."
   },
   {
     "op": "remove",
@@ -73,46 +69,11 @@
     "value": "1.2"
   },
   {
-    "op": "remove",
-    "path": "/$defs/Plan/properties/DiffDigest/type"
-  },
-  {
-    "op": "remove",
-    "path": "/$defs/Plan/properties/DiffDigest/pattern"
-  },
-  {
-    "op": "add",
-    "path": "/$defs/Plan/properties/DiffDigest/const",
-    "value": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-  },
-  {
-    "op": "remove",
-    "path": "/$defs/Plan/properties/ChangedPaths/items"
-  },
-  {
-    "op": "add",
-    "path": "/$defs/Plan/properties/ChangedPaths/maxItems",
-    "value": 0
-  },
-  {
-    "op": "remove",
-    "path": "/$defs/Plan/properties/MatchedRuleIds/items"
-  },
-  {
-    "op": "add",
-    "path": "/$defs/Plan/properties/MatchedRuleIds/maxItems",
-    "value": 0
-  },
-  {
     "op": "replace",
     "path": "/$defs/Plan/properties/PolicySnapshot",
     "value": {
       "$ref": "#/$defs/Policy"
     }
-  },
-  {
-    "op": "remove",
-    "path": "/$defs/Plan/properties/PatchSha256"
   },
   {
     "op": "add",
@@ -127,8 +88,68 @@
   },
   {
     "op": "add",
-    "path": "/$defs/Plan/required/-",
-    "value": "RequestedProfileId"
+    "path": "/$defs/Plan/if",
+    "value": {
+      "required": [
+        "RequestedProfileId"
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/then",
+    "value": {
+      "properties": {
+        "DiffDigest": {
+          "const": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "ChangedPaths": {
+          "maxItems": 0
+        },
+        "MatchedRuleIds": {
+          "maxItems": 0
+        },
+        "PatchSha256": false
+      }
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/else",
+    "value": {
+      "properties": {
+        "ChangedPaths": {
+          "minItems": 1
+        }
+      }
+    }
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/TestProject/properties/Filter",
+    "value": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Group": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,64}$",
+              "description": "Test group identifier. The producer runs the tests that carry the trait TestGroup with this value."
+            }
+          },
+          "required": [
+            "Group"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
   },
   {
     "op": "replace",

@@ -33,7 +33,9 @@ and [PostgreSQL fixture](content/durable-worker/tests/AppSurfaceDurableWorker.Te
 
 The current authored package graph and the exact v1 generated path inventory are recorded in the [versioned shape guide](../../releases/durable-worker-template-shape-v1.md). The template manifest is package metadata and is not copied into the generated application.
 
-The generated [central package pins](content/durable-worker/Directory.Packages.props) select OpenTelemetry 1.17.0 to match the packed [Observability dependencies](../../Observability/ForgeTrust.AppSurface.Observability/README.md). Keep those three telemetry pins coordinated when upgrading AppSurface; a lower central pin fails restore with `NU1109` because central transitive pinning remains enabled.
+The generated [central package pins](content/durable-worker/Directory.Packages.props) select OpenTelemetry 1.22.0 to match the packed [Observability dependencies](../../Observability/ForgeTrust.AppSurface.Observability/README.md#installation). Update all three telemetry pins together when upgrading an existing worker. A lower central pin fails restore with `NU1109` because central transitive pinning remains enabled.
+
+For existing workers, update the `SSH.NET` entry in the generated `Directory.Packages.props` to **2026.0.1** or later and keep central transitive pinning enabled. [Testcontainers](https://www.nuget.org/packages/Testcontainers) accepts older versions that lack the [SCP and SFTP fixes](https://github.com/sshnet/SSH.NET/releases/tag/2026.0.1). Updating the template leaves existing projects unchanged.
 
 The command block is pinned to the current authored coordinated baseline `0.2.0-preview.13`, including the prerelease suffix. Install only a package version present in the selected feed; release verification must use the exact candidate template and matching generated package versions.
 

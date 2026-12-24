@@ -432,7 +432,7 @@ internal sealed class CloudTasksPackageConsumerProof
               <ItemGroup>
                 <PackageVersion Include="ForgeTrust.AppSurface.Durable.GoogleCloudTasks" Version="$(AppSurfacePackageVersion)" />
                 <PackageVersion Include="ForgeTrust.AppSurface.Durable" Version="$(AppSurfacePackageVersion)" />
-                <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.14" />
+                <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />
               </ItemGroup>
             </Project>
             """);
