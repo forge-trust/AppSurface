@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,12 +12,13 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
 [Trait("TestHost", "coverage-state")]
-public sealed class CoverageFanInConsumerIntegrationTests
+public sealed class CoverageFanInConsumerIntegrationTests(CoverageFanInConsumerIntegrationTests.ConsumerSource source)
+    : IClassFixture<CoverageFanInConsumerIntegrationTests.ConsumerSource>
 {
     [Fact]
     public async Task PlannedCanonicalPatchHashAcceptsAndVerifiesAndDifferentBytesForSamePathAreRefused()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(source);
         await fixture.CaptureAndComposeAsync();
 
         var input = await fixture.ReadCanonicalDiffAsync();
@@ -96,7 +96,7 @@ public sealed class CoverageFanInConsumerIntegrationTests
     [Fact]
     public async Task V3EvidenceProducerDeliversAllDimensionsBeforeClosingThePlannedObligation()
     {
-        using var fixture = await Fixture.CreateAsync();
+        using var fixture = await Fixture.CreateAsync(source);
         await fixture.CaptureAndComposeAsync();
         var input = await fixture.ReadCanonicalDiffAsync();
         var plan = new EvidencePlanner().ResolvePatch(PlannerPolicy(), input.Patch);
@@ -197,7 +197,7 @@ public sealed class CoverageFanInConsumerIntegrationTests
     [InlineData(false)]
     public async Task V3AggregateOnlyProducerRetainsNumericAcceptanceWithoutInventingPatchApplicability(bool covered)
     {
-        using var fixture = await Fixture.CreateAsync(aggregateOnly: true);
+        using var fixture = await Fixture.CreateAsync(source, aggregateOnly: true);
         await fixture.CaptureAndComposeAsync(covered);
         var policy = PlannerPolicy();
         var declaration = policy.Profiles.Single().Producers.Single() with
@@ -239,56 +239,36 @@ public sealed class CoverageFanInConsumerIntegrationTests
             [new EvidencePolicyRule("source", "src/**", "coverage")]);
     }
 
-    private sealed class Fixture : IDisposable
+    /// <summary>One read-only two-commit history for matching patch, mismatched patch and aggregate gates.</summary>
+    public sealed class ConsumerSource() : CoverageFanInTestRepository(
+        [("checks/Verification.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"),
+         ("src/Aggregate.cs", "public sealed class Aggregate { }\n"),
+         ("src/Example.cs", "namespace Fixture; public sealed class Example { public int Value => 1; }\n")],
+        ("src/Example.cs", "namespace Fixture; public sealed class Example { public int Value => 2; }\n"));
+
+    private sealed class Fixture(string repository) : CoverageFanInFixture(repository)
     {
-        private const string DotnetPath = "dotnet";
-        private readonly string? _priorArtifactHome = Environment.GetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME");
-
-        private Fixture()
-        {
-            Temp = TestDirectory.Create();
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", Path.Join(Temp.Path, "store"));
-        }
-
-        internal TestDirectory Temp { get; }
-        internal string Repository => Path.Join(Temp.Path, "repo");
-        internal string PrimaryCapture => Path.Join(Temp.Path, "primary-capture");
-        internal string Composed => Path.Join(Temp.Path, "composed");
-        internal string Accepted => Path.Join(Temp.Path, "accepted");
-        internal string DifferentBytesAccepted => Path.Join(Temp.Path, "accepted-different-bytes");
-        internal string PrimaryReport => Path.Join(Temp.Path, "producer", "primary.xml");
-        internal string Timings => Path.Join(Temp.Path, "producer", "timings.json");
+        internal string PrimaryCapture => TestPathUtils.PathUnder(Temp.Path, "primary-capture");
+        internal string Composed => TestPathUtils.PathUnder(Temp.Path, "composed");
+        internal string Accepted => TestPathUtils.PathUnder(Temp.Path, "accepted");
+        internal string DifferentBytesAccepted => TestPathUtils.PathUnder(Temp.Path, "accepted-different-bytes");
+        internal string PrimaryReport => TestPathUtils.PathUnder(Temp.Path, "producer", "primary.xml");
+        internal string Timings => TestPathUtils.PathUnder(Temp.Path, "producer", "timings.json");
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
 
-        internal static async Task<Fixture> CreateAsync(bool aggregateOnly = false)
+        internal static async Task<Fixture> CreateAsync(ConsumerSource source, bool aggregateOnly = false)
         {
-            var fixture = new Fixture();
-            fixture.Temp.WriteFile("repo/checks/Verification.csproj",
-                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
-            fixture.Temp.WriteFile("repo/src/Aggregate.cs", "public sealed class Aggregate { }\n");
-            fixture.Temp.WriteFile("repo/src/Example.cs", "namespace Fixture; public sealed class Example { public int Value => 1; }\n");
-            await fixture.GitAsync("init");
-            await fixture.GitAsync("config", "user.email", "coverage-consumer@example.invalid");
-            await fixture.GitAsync("config", "user.name", "Coverage consumer integration");
-            await fixture.GitAsync("add", ".");
-            await fixture.GitAsync("commit", "-m", "coverage base");
-            var baseCommit = await fixture.GitAsync("rev-parse", "HEAD");
-            fixture.Temp.WriteFile("repo/src/Example.cs", "namespace Fixture; public sealed class Example { public int Value => 2; }\n");
-            await fixture.GitAsync("add", ".");
-            await fixture.GitAsync("commit", "-m", "coverage source change");
-            var commit = await fixture.GitAsync("rev-parse", "HEAD");
-            var tree = await fixture.GitAsync("rev-parse", "HEAD^{tree}");
-            var sdk = await fixture.CommandAsync(DotnetPath, "--version");
-            fixture.Policy = new(new(commit, tree, sdk, "Release"),
+            var identity = await source.IdentityAsync();
+            var policy = new CoverageFanInPolicy(identity,
                 new("github-actions", "coverage-consumer-integration", Guid.NewGuid().ToString("N"), 1),
                 ["checks/Verification.csproj"], [], aggregateOnly
                     ? new(CoverageGateMode.AggregateOnly)
-                    : new(CoverageGateMode.AggregateAndPatch, DiffBase: baseCommit))
+                    : new(CoverageGateMode.AggregateAndPatch, DiffBase: source.BaseCommit))
             {
                 ContractVersion = 3,
                 ReportProfileId = CoveragePolicyEncoding.InitialReportProfileId
             };
-            return fixture;
+            return new Fixture(source.Repository) { Policy = policy };
         }
 
         internal async Task CaptureAndComposeAsync(bool covered = true)
@@ -335,35 +315,5 @@ public sealed class CoverageFanInConsumerIntegrationTests
         { ExpectedPatchSha256 = patchHash };
 
         internal CoverageVerifyRequest VerifyRequest() => new(Policy, Repository, PrimaryCapture, [], Composed, Accepted);
-
-        private Task<string> GitAsync(params string[] args) => CommandAsync("git", args);
-
-        private async Task<string> CommandAsync(string executable, params string[] args)
-        {
-            using var process = new Process
-            {
-                StartInfo = new(executable)
-                {
-                    WorkingDirectory = Repository,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                }
-            };
-            foreach (var argument in args) process.StartInfo.ArgumentList.Add(argument);
-            process.Start();
-            var output = process.StandardOutput.ReadToEndAsync();
-            var error = process.StandardError.ReadToEndAsync();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-            await process.WaitForExitAsync(timeout.Token);
-            Assert.True(process.ExitCode == 0, await error);
-            return (await output).Trim();
-        }
-
-        public void Dispose()
-        {
-            Environment.SetEnvironmentVariable("APPSURFACE_ARTIFACT_HOME", _priorArtifactHome);
-            Temp.Dispose();
-        }
     }
 }

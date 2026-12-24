@@ -368,8 +368,10 @@ internal static class EvidenceReusePackageProof
         await runner.RunAsync("host-build", runner.Dotnet, ["build", project, "--no-restore", "-c", "Release", "--disable-build-servers", "-p:UseSharedCompilation=false", "-nodeReuse:false", "-warnaserror"], output, token).ConfigureAwait(false);
         var buildRoot = Path.Join(app, "bin", "Release", "net10.0");
         var built = await RunHostVariantAsync(buildRoot, "host-built", "host-run").ConfigureAwait(false);
-        var published = Path.Join(output, "host-published");
-        await runner.RunAsync("host-publish", runner.Dotnet, ["publish", project, "--no-restore", "-c", "Release", "-o", published,
+        // The fixture already builds framework-dependent, untrimmed Release output. Publish those
+        // same binaries and still execute and verify the published layout independently.
+        var published = PathUtils.PathUnder(output, "host-published");
+        await runner.RunAsync("host-publish", runner.Dotnet, ["publish", project, "--no-build", "--no-restore", "-c", "Release", "-o", published,
             "--self-contained", "false", "-p:PublishTrimmed=false", "-p:PublishSingleFile=false", "--disable-build-servers", "-p:UseSharedCompilation=false", "-nodeReuse:false", "-warnaserror"], output, token).ConfigureAwait(false);
         var publish = await RunHostVariantAsync(published, "host-published", "host-published-run").ConfigureAwait(false);
         return new { built, publish };

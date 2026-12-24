@@ -871,6 +871,10 @@ Manifest and evidence schemas evolve additively and by version. Schema-1 readers
 
 #### Coverage Run Watchdog
 
+The [merge adapter](./CoverageRun.cs) releases its process reservation when an in-process merge
+returns, fails or is cancelled. A generator that launches a child must implement the supervised
+merge and give its reservation to the process runner so the watchdog can track that child through exit.
+
 Every discovery, capability preflight, build, test, merge, diagnostics, and artifact phase has its own monotonic progress clock. Positive child-process output bytes and explicit phase transitions count as progress; output from one parallel project never resets another project's clock. `--heartbeat-interval` defaults to `30s` and accepts `0` to disable heartbeats. `--no-progress-timeout` defaults to `10m`. Durations use exactly `0` or a positive lowercase integer followed by `ms`, `s`, `m`, or `h`, with a 30-day maximum; zero is valid only for the heartbeat interval.
 
 The repository's [solution coverage script](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh) forwards `--logger "console;verbosity=normal"` so completed tests produce observable progress. Minimal console logging can withhold successful test results until the final summary, allowing a healthy sequence of short tests to exceed the no-progress budget. This logging choice keeps fail mode, the 10-minute watchdog, and the automatic VSTest hang policy unchanged; a test that stops producing output still times out. Run [`./scripts/verify-coverage-progress-fixture.sh`](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify-coverage-progress-fixture.sh) to verify that a quiet healthy sequence fails, the same sequence with completion logging passes, and a deliberately hung test still fails. All three probes use the same isolated 10-second budget; they do not change the solution lane's defaults. Set `WORK_DIR` to retain the probe artifacts in a chosen directory, or omit it to use an owned temporary directory.

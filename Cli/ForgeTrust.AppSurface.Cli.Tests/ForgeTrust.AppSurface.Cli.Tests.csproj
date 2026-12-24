@@ -11,6 +11,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <TestHostResource Include="postgres" Host="default" />
+    <TestHostResource Include="postgres" Host="evidence-reuse" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="coverlet.collector">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

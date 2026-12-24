@@ -1,6 +1,4 @@
-using System.IO.Compression;
 using System.Security.Cryptography;
-using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
@@ -10,15 +8,8 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 [Trait("TestHost", "candidate-packaging")]
 [Collection(CandidatePackagingCollection.Name)]
-public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamperTests.CandidateFixture>
+public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates)
 {
-    private readonly CandidateFixture _candidateFixture;
-
-    public NativeConsumerTamperTests(CandidateFixture candidateFixture)
-    {
-        _candidateFixture = candidateFixture;
-    }
-
     // Value: protects=Consumer identity, artifact inventory and final source checks reject real journey tampering;
     // fails_when=The corresponding installed-byte, required-artifact or final-integrity guard is removed;
     // why_new=Positive installed journeys and pure input contracts do not force these post-command failures;
@@ -39,22 +30,15 @@ public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamp
     public async Task ProduceAsync_RejectsTamperedRealJourneyAndCleansOnlyOwnedScratch(
         string mutation, string expectedStage, string expectedDetail)
     {
-        var repository = Environment.GetEnvironmentVariable("APPSURFACE_TAMPER_TEST_REPOSITORY")
-            ?? TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var repository = candidates.TamperRepository;
         var parent = Directory.CreateTempSubdirectory("native-consumer-tamper-").FullName;
         try
         {
             var dotnet = TestDotnetHost.Resolve();
-            var candidate = _candidateFixture.Candidate;
+            var candidate = await candidates.TamperCandidateAsync();
             var candidateHash = Hash(candidate.Path);
             var source = TestPathUtils.PathUnder(parent, "original-consumer");
-            CopyFixture(repository, source);
-            await GitAsync(source, "init", "--quiet");
-            await GitAsync(source, "config", "user.name", "Native tamper fixture");
-            await GitAsync(source, "config", "user.email", "native-tamper@example.invalid");
-            await GitAsync(source, "add", ".");
-            await GitAsync(source, "commit", "--quiet", "-m", "Consumer fixture");
-            var sourceCommit = await GitAsync(source, "rev-parse", "HEAD");
+            var sourceCommit = await candidates.CopyTamperConsumerAsync(source);
             var sourceFile = TestPathUtils.PathUnder(source, "Consumer.Alpha", "AlphaDecision.cs");
             var sourceHash = Hash(sourceFile);
             var sentinel = TestPathUtils.PathUnder(parent, "caller.txt");
@@ -255,13 +239,12 @@ public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamp
     [Fact]
     public async Task ProduceAsync_WhenArtifactWriterIsMissing_ReportsFailureAfterRealConsumerJourney()
     {
-        var repository = Environment.GetEnvironmentVariable("APPSURFACE_TAMPER_TEST_REPOSITORY")
-            ?? TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var repository = candidates.TamperRepository;
         var parent = Directory.CreateTempSubdirectory("native-consumer-no-artifacts-").FullName;
         try
         {
             var dotnet = TestDotnetHost.Resolve();
-            var candidate = _candidateFixture.Candidate;
+            var candidate = await candidates.TamperCandidateAsync();
             var scratch = TestPathUtils.PathUnder(parent, "scratch");
             Directory.CreateDirectory(scratch);
             var sentinel = TestPathUtils.PathUnder(parent, "caller.txt");
@@ -297,19 +280,12 @@ public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamp
     [Fact]
     public async Task ProduceAsync_WhenSourceIdentityCommandsCannotBeCaptured_UsesSafeMissingIdentityPath()
     {
-        var repository = Environment.GetEnvironmentVariable("APPSURFACE_TAMPER_TEST_REPOSITORY")
-            ?? TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var repository = candidates.TamperRepository;
         var parent = Directory.CreateTempSubdirectory("native-consumer-source-command-failure-").FullName;
         try
         {
             var source = TestPathUtils.PathUnder(parent, "consumer");
-            CopyFixture(repository, source);
-            await GitAsync(source, "init", "--quiet");
-            await GitAsync(source, "config", "user.name", "Native source command test");
-            await GitAsync(source, "config", "user.email", "native-source@example.invalid");
-            await GitAsync(source, "add", ".");
-            await GitAsync(source, "commit", "--quiet", "-m", "Consumer fixture");
-            var commit = await GitAsync(source, "rev-parse", "HEAD");
+            var commit = await candidates.CopyTamperConsumerAsync(source);
             var scratch = TestPathUtils.PathUnder(parent, "scratch");
             Directory.CreateDirectory(scratch);
             var sentinel = TestPathUtils.PathUnder(parent, "caller.txt");
@@ -352,19 +328,12 @@ public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamp
     [Fact]
     public async Task ProduceAsync_WhenExplicitConsumerProjectIsMissing_StopsBeforePackageInstallation()
     {
-        var repository = Environment.GetEnvironmentVariable("APPSURFACE_TAMPER_TEST_REPOSITORY")
-            ?? TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var repository = candidates.TamperRepository;
         var parent = Directory.CreateTempSubdirectory("native-consumer-missing-project-").FullName;
         try
         {
             var source = TestPathUtils.PathUnder(parent, "consumer");
-            CopyFixture(repository, source);
-            await GitAsync(source, "init", "--quiet");
-            await GitAsync(source, "config", "user.name", "Native project inventory test");
-            await GitAsync(source, "config", "user.email", "native-project@example.invalid");
-            await GitAsync(source, "add", ".");
-            await GitAsync(source, "commit", "--quiet", "-m", "Consumer fixture");
-            var commit = await GitAsync(source, "rev-parse", "HEAD");
+            var commit = await candidates.CopyTamperConsumerAsync(source);
             var scratch = TestPathUtils.PathUnder(parent, "scratch");
             Directory.CreateDirectory(scratch);
             var artifacts = TestPathUtils.PathUnder(parent, "evidence");
@@ -399,13 +368,12 @@ public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamp
     [InlineData(true)]
     public async Task ProduceAsync_WhenCommandJourneyCannotContinue_FailsWithoutAssertionsAndCleansOwnedScratch(bool cancel)
     {
-        var repository = Environment.GetEnvironmentVariable("APPSURFACE_TAMPER_TEST_REPOSITORY")
-            ?? TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var repository = candidates.TamperRepository;
         var parent = Directory.CreateTempSubdirectory("native-consumer-command-failure-").FullName;
         try
         {
             var dotnet = TestDotnetHost.Resolve();
-            var candidate = _candidateFixture.Candidate;
+            var candidate = await candidates.TamperCandidateAsync();
             var scratch = TestPathUtils.PathUnder(parent, "scratch");
             Directory.CreateDirectory(scratch);
             var sentinel = TestPathUtils.PathUnder(parent, "caller.txt");
@@ -461,94 +429,6 @@ public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamp
         NativeEvidenceTestDirectory.Delete(parent);
     }
 
-    public sealed class CandidateFixture : IAsyncLifetime
-    {
-        private string? _root;
-
-        internal Candidate Candidate { get; private set; } = null!;
-
-        public async Task InitializeAsync()
-        {
-            var repository = Environment.GetEnvironmentVariable("APPSURFACE_TAMPER_TEST_REPOSITORY")
-                ?? TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-            var root = Directory.CreateTempSubdirectory("native-consumer-tamper-candidate-").FullName;
-            _root = root;
-            try
-            {
-                Candidate = await PrepareCandidateAsync(repository, root, TestDotnetHost.Resolve());
-            }
-            catch
-            {
-                DeleteFixture(root);
-                _root = null;
-                throw;
-            }
-        }
-
-        public Task DisposeAsync()
-        {
-            if (_root is not null) DeleteFixture(_root);
-            return Task.CompletedTask;
-        }
-    }
-
-    private static async Task<Candidate> PrepareCandidateAsync(string repository, string parent, string dotnet)
-    {
-        // Optional explicit candidate supports isolated exports without Git/build output.
-        // Normal repository execution packs its own candidate without rebuilding shared outputs.
-        var supplied = Environment.GetEnvironmentVariable("APPSURFACE_TAMPER_TEST_PACKAGE");
-        if (!string.IsNullOrWhiteSpace(supplied))
-        {
-            using var archive = ZipFile.OpenRead(supplied);
-            using var input = archive.Entries.Single(entry => entry.FullName.EndsWith(".nuspec", StringComparison.Ordinal)).Open();
-            var metadata = XDocument.Load(input).Descendants().Single(element => element.Name.LocalName == "metadata");
-            var version = metadata.Elements().Single(element => element.Name.LocalName == "version").Value;
-            var commit = (string?)metadata.Elements().Single(element => element.Name.LocalName == "repository").Attribute("commit");
-            Assert.False(string.IsNullOrWhiteSpace(commit));
-            return new Candidate(supplied, version, commit!);
-        }
-        var identity = await GitAsync(repository, "rev-parse", "HEAD");
-        const string ownVersion = "0.0.0-native-consumer-tamper-tests";
-        var feed = TestPathUtils.PathUnder(parent, "feed");
-        var configuration = AppContext.BaseDirectory.Contains("Release", StringComparison.Ordinal) ? "Release" : "Debug";
-        var pack = await new EvidenceCommandRunner().RunAsync(new EvidenceCommandRequest(dotnet,
-            ["pack", TestPathUtils.PathUnder(repository, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                "--no-build", "--no-restore", "--configuration", configuration, "--output", feed,
-                "/p:PackageVersion=" + ownVersion, "/p:RepositoryCommit=" + identity], repository, TimeSpan.FromMinutes(5))
-        {
-            // This bounded fixture command must not leave reusable build processes holding its output pipes.
-            Environment = new Dictionary<string, string>
-            {
-                ["MSBUILDDISABLENODEREUSE"] = "1",
-                ["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0",
-                ["UseSharedCompilation"] = "false",
-            },
-        });
-        Assert.True(pack.ExitCode == 0 && !pack.OutputTruncated, pack.StandardOutput + pack.StandardError);
-        return new Candidate(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli." + ownVersion + ".nupkg"), ownVersion, identity);
-    }
-
-    private static void CopyFixture(string repository, string destination)
-    {
-        var source = TestPathUtils.PathUnder(repository, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "consumer");
-        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
-        {
-            var relative = Path.GetRelativePath(source, file);
-            if (relative.Split(Path.DirectorySeparatorChar).Any(part => part is "bin" or "obj" or ".git")) continue;
-            var target = TestPathUtils.PathUnder(destination, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.Copy(file, target);
-        }
-    }
-
-    private static async Task<string> GitAsync(string directory, params string[] arguments)
-    {
-        var result = await new EvidenceCommandRunner().RunAsync(new EvidenceCommandRequest(
-            "git", arguments, directory, TimeSpan.FromSeconds(30)));
-        Assert.True(result.ExitCode == 0 && !result.OutputTruncated, result.StandardError);
-        return result.StandardOutput.Trim();
-    }
-
     private static string Hash(string path)
     {
         using var input = File.OpenRead(path);
@@ -556,8 +436,6 @@ public sealed class NativeConsumerTamperTests : IClassFixture<NativeConsumerTamp
     }
 
     private static string PackageId(string version) => "forgetrust.appsurface.cli." + version;
-
-    internal sealed record Candidate(string Path, string Version, string Commit);
 
     private sealed class EofBoundary(Action mutate)
     {

@@ -34,3 +34,46 @@ internal static class CoverageFanInFixtureSource
         return result.StandardOutput.Trim();
     }
 }
+
+/// <summary>Builds one read-only Git history on first use by an xUnit class fixture.</summary>
+/// <remarks>Use only for cases that never edit the checkout or its Git configuration. Each test must
+/// still own its producer files and store. Capture and verification continue to probe live source state.</remarks>
+public abstract class CoverageFanInTestRepository : IDisposable
+{
+    private readonly TestDirectory _root = TestDirectory.Create();
+    private readonly Lazy<Task<CoverageSourceIdentity>> _identity;
+
+    /// <summary>Describes the files in the initial commit and an optional second commit for patch tests.</summary>
+    /// <param name="files">Repository-relative paths and contents, written only on first use.</param>
+    /// <param name="edit">Optional tracked file replacement. Its parent is the expected diff base.</param>
+    protected CoverageFanInTestRepository((string Path, string Content)[] files, (string Path, string Content)? edit = null)
+    {
+        _identity = new(async () =>
+        {
+            foreach (var (path, content) in files) _root.WriteFile(path, content);
+            await EvidenceGitTestRunner.RunAsync(Repository, "init");
+            await EvidenceGitTestRunner.RunAsync(Repository, "add", ".");
+            await EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", "coverage baseline");
+            if (edit is { } change)
+            {
+                BaseCommit = (await EvidenceGitTestRunner.RunAsync(Repository, "rev-parse", "HEAD")).Trim();
+                _root.WriteFile(change.Path, change.Content);
+                await EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-am", "coverage change");
+            }
+
+            return await CoverageFanInFixtureSource.ReadAsync(Repository);
+        });
+    }
+
+    /// <summary>Checkout shared by this class, outside every case's mutable output tree.</summary>
+    internal string Repository => _root.Path;
+
+    /// <summary>Parent of the prepared patch after <see cref="IdentityAsync"/>, or null for single-commit tests.</summary>
+    internal string? BaseCommit { get; private set; }
+
+    /// <summary>Initializes the checkout exactly once and returns its expected source identity.</summary>
+    internal Task<CoverageSourceIdentity> IdentityAsync() => _identity.Value;
+
+    /// <summary>Deletes the read-only checkout after the last case finishes.</summary>
+    public virtual void Dispose() => _root.Dispose();
+}

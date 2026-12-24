@@ -1,0 +1,4 @@
+ForgeTrust.AppSurface.Cli.Tests.csproj
+ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj
+ForgeTrust.AppSurface.Aspire.Tests.csproj
+ForgeTrust.AppSurface.Docs.Tests.csproj

@@ -24,12 +24,6 @@ internal static class EvidenceReusePackageAdmission
     internal static IReadOnlyList<string> CandidateMinimumPackageIds { get; } =
         Array.AsReadOnly(RequiredArchives.Select(package => package.Id).ToArray());
 
-    /// <summary>Gets the bundled tool package identities attested even if optional archives are absent.</summary>
-    private static IReadOnlyList<string> BundledToolPackageIds { get; } = Array.AsReadOnly(new[]
-    {
-        ToolId, EvidenceCliId, CoreId, ContractsId, PlannerId, SupportId, CoverageId
-    });
-
     /// <summary>Validates a candidate feed and records package and assembly hashes from its actual archive bytes.</summary>
     /// <param name="feed">Local candidate feed containing the complete same-version family.</param>
     /// <param name="version">Exact candidate package and dependency-graph version.</param>

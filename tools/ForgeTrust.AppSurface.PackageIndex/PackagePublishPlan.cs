@@ -51,7 +51,7 @@ internal sealed class PackagePublishPlanResolver
 
         var manifest = await _manifestLoader.LoadAsync(manifestPath, cancellationToken);
         var candidateProjects = _scanner.DiscoverProjects(repositoryRoot);
-        var metadataByProject = await LoadMetadataAsync(repositoryRoot, candidateProjects, cancellationToken);
+        var metadataByProject = await _metadataProvider.LoadMetadataAsync(repositoryRoot, candidateProjects, cancellationToken);
         var resolvedEntries = PackageIndexGenerator.ResolveEntries(
             repositoryRoot,
             manifest,
@@ -90,21 +90,6 @@ internal sealed class PackagePublishPlanResolver
         || (includeReadinessBlockedForVerification
             && string.Equals(packageId, "ForgeTrust.AppSurface.Durable.GoogleCloudTasks", StringComparison.OrdinalIgnoreCase)
             && !string.IsNullOrWhiteSpace(readinessBlocker));
-
-    private async Task<IReadOnlyDictionary<string, PackageProjectMetadata>> LoadMetadataAsync(
-        string repositoryRoot,
-        IReadOnlyList<string> candidateProjects,
-        CancellationToken cancellationToken)
-    {
-        var metadataByPath = new Dictionary<string, PackageProjectMetadata>(StringComparer.OrdinalIgnoreCase);
-        foreach (var projectPath in candidateProjects)
-        {
-            var metadata = await _metadataProvider.GetMetadataAsync(repositoryRoot, projectPath, cancellationToken);
-            metadataByPath.Add(projectPath, metadata);
-        }
-
-        return metadataByPath;
-    }
 
     private static void ValidatePublishFields(IReadOnlyList<ResolvedPackageEntry> entries)
     {

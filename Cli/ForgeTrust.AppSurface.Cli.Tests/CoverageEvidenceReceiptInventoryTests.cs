@@ -12,8 +12,12 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
 [Trait("TestHost", "coverage-state")]
-public sealed class CoverageEvidenceReceiptInventoryTests
+public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceiptInventoryTests.FallbackRepository repository)
+    : IClassFixture<CoverageEvidenceReceiptInventoryTests.FallbackRepository>
 {
+    private const string InputPath = "Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseCommandTests.cs";
+    private const string ProjectPath = "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj";
+
     [Theory]
     [InlineData(0, false)]
     [InlineData(129, false)]
@@ -136,16 +140,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         using var localContext = new EnvironmentVariableScope("GITHUB_ACTIONS", null);
         using var directory = TestDirectory.Create();
         using var history = new EnvironmentVariableScope("APPSURFACE_ARTIFACT_HOME", TestPathUtils.PathUnder(directory.Path, "history"));
-        var repositoryRoot = FindRepositoryRoot();
-        var solution = Path.Join(repositoryRoot, "ForgeTrust.AppSurface.slnx");
-        Assert.True(File.Exists(solution));
-        const string solutionProjectPath = "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj";
-
-        var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
-        var starter = await workflow.InitializeAsync(Path.Join(directory.Path, "starter"), false, CancellationToken.None);
-        var plan = await workflow.ExplainAsync(new EvidencePlanningRequest(
-            Path.Join(starter.RootPath, "evidence.policy.json"),
-            ["Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseCommandTests.cs"], null), CancellationToken.None);
+        var plan = await repository.StarterPlanAsync();
         var policy = Assert.IsType<EvidencePolicy>(plan.PolicySnapshot);
         var profile = policy.Profiles.Single(item => item.Id == plan.Profile.Id);
         var original = Assert.Single(profile.Producers);
@@ -158,7 +153,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
         var declaration = original with
         {
             Inputs = hasInputs
-                ? new EvidenceProducerInputs(["Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseCommandTests.cs"], [])
+                ? new EvidenceProducerInputs([InputPath], [])
                 : null,
             ArtifactSlots = [slot],
             CoverageGate = (original.CoverageGate ?? throw new InvalidOperationException("The starter coverage gate is missing.")) with
@@ -186,16 +181,14 @@ public sealed class CoverageEvidenceReceiptInventoryTests
             Directory.CreateDirectory(Path.Join(runRoot, "coverage"));
             await File.WriteAllTextAsync(Path.Join(runRoot, "coverage", "coverage-gate.md"), "occupied by other bytes");
         }
-        var runner = new Runner(solutionProjectPath: solutionProjectPath,
+        var runner = new Runner(solutionProjectPath: ProjectPath,
             attachmentCount: attachmentCount);
         var producer = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(
             new CoverageRunWorkflow(runner, new Generator(scenario == "oversized-standard-report"
                 ? CoverageEvidenceInventory.MaximumBytes + 1 : 0, failedGate), TimeProvider.System),
             maximumHistoryFiles: historyFileLimit ?? CoverageArtifactLimits.MaximumFiles));
         using var errors = new StringWriter();
-        var result = await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null, solution, runRoot,
-            verifyReuse: false, observationOnly: false, storeRoot: storeRoot, waitTimeout: TimeSpan.FromSeconds(1),
-            output: TextWriter.Null, error: errors, cancellationToken: CancellationToken.None);
+        var result = await repository.RunAsync(producer, plan, runRoot, storeRoot, errors);
 
         var producerResult = Assert.Single(result.Manifest.ProducerResults);
         Assert.Equal(failedGate || promotionConflict ? EvidenceProducerOutcome.Failed : EvidenceProducerOutcome.Passed,
@@ -268,14 +261,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests
     {
         using var localContext = new EnvironmentVariableScope("GITHUB_ACTIONS", null);
         using var directory = TestDirectory.Create();
-        var repositoryRoot = FindRepositoryRoot();
-        var solution = Path.Join(repositoryRoot, "ForgeTrust.AppSurface.slnx");
-        const string solutionProjectPath = "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj";
-        var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
-        var starter = await workflow.InitializeAsync(Path.Join(directory.Path, "starter"), false, CancellationToken.None);
-        var plan = await workflow.ExplainAsync(new EvidencePlanningRequest(
-            Path.Join(starter.RootPath, "evidence.policy.json"),
-            ["Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseCommandTests.cs"], null), CancellationToken.None);
+        var plan = await repository.StarterPlanAsync();
         var policy = Assert.IsType<EvidencePolicy>(plan.PolicySnapshot);
         var profile = policy.Profiles.Single(item => item.Id == plan.Profile.Id);
         var original = Assert.Single(profile.Producers);
@@ -308,11 +294,9 @@ public sealed class CoverageEvidenceReceiptInventoryTests
 
         var runRoot = Path.Join(directory.Path, "run");
         var producer = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(
-            new CoverageRunWorkflow(new Runner(solutionProjectPath: solutionProjectPath), new Generator(), TimeProvider.System)));
-        var result = await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null, solution, runRoot,
-            verifyReuse: false, observationOnly: false, storeRoot: Path.Join(directory.Path, "receipt-store"),
-            waitTimeout: TimeSpan.FromSeconds(1), output: TextWriter.Null, error: TextWriter.Null,
-            cancellationToken: CancellationToken.None);
+            new CoverageRunWorkflow(new Runner(solutionProjectPath: ProjectPath), new Generator(), TimeProvider.System)));
+        var result = await repository.RunAsync(producer, plan, runRoot,
+            TestPathUtils.PathUnder(directory.Path, "receipt-store"), TextWriter.Null);
 
         Assert.Equal(2, result.Manifest.ProducerResults.Count);
         Assert.All(result.Manifest.ProducerResults, item => Assert.Equal(EvidenceProducerOutcome.Passed, item.Outcome));
@@ -634,16 +618,62 @@ public sealed class CoverageEvidenceReceiptInventoryTests
 
     private const string Cobertura = "<coverage lines-covered=\"10\" lines-valid=\"10\" branches-covered=\"10\" branches-valid=\"10\" line-rate=\"1\" branch-rate=\"1\"><packages /></coverage>";
 
-    private static string FindRepositoryRoot()
+    /// <summary>Prepares one minimal Git solution for report promotion tests that use a synthetic coverage runner.</summary>
+    /// <remarks>Keep the real SDK selection and Git identity probes. The resolver inventories the invocation
+    /// worktree, so run it in the nonparallel process-state collection. All report and receipt stores stay per case.</remarks>
+    public sealed class FallbackRepository : IDisposable
     {
-        var current = new DirectoryInfo(Path.GetFullPath(AppContext.BaseDirectory));
-        while (current is not null)
+        private const string Solution = "Fixture.slnx";
+        private readonly Lazy<Task<EvidencePlan>> _plan;
+        private EvidenceIdentityCoverageTests.TestRepository? _repository;
+
+        /// <summary>Defers Git and SDK setup for tests that only examine inventory data.</summary>
+        public FallbackRepository()
         {
-            if (Directory.Exists(Path.Join(current.FullName, ".git")) || File.Exists(Path.Join(current.FullName, ".git")))
-                return current.FullName;
-            current = current.Parent;
+            _plan = new(PrepareAsync);
         }
-        throw new InvalidOperationException("The CLI test process is not running inside a Git worktree.");
+
+        /// <summary>Returns the immutable starter policy and selection before a case replaces its producers.</summary>
+        internal Task<EvidencePlan> StarterPlanAsync() => _plan.Value;
+
+        private async Task<EvidencePlan> PrepareAsync()
+        {
+            _repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+            TestSdkSelection.CopyTo(_repository.Root);
+            await _repository.WriteAsync(Solution, $"<Solution><Project Path=\"{ProjectPath}\" /></Solution>");
+            await _repository.WriteAsync(ProjectPath, "<Project />");
+            await _repository.WriteAsync(InputPath, "internal class Input { }");
+            await _repository.CommitAsync();
+
+            using var starterRoot = TestDirectory.Create();
+            var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
+            var starter = await workflow.InitializeAsync(TestPathUtils.PathUnder(starterRoot.Path, "starter"), false, CancellationToken.None);
+            return await workflow.ExplainAsync(new EvidencePlanningRequest(
+                TestPathUtils.PathUnder(starter.RootPath, "evidence.policy.json"), [InputPath], null), CancellationToken.None);
+        }
+
+        /// <summary>Runs the real resolver against the small checkout with the caller's private output paths.</summary>
+        internal async Task<EvidenceReuseRunResult> RunAsync(CoverageEvidenceProducer producer, EvidencePlan plan,
+            string runRoot, string storeRoot, TextWriter errors)
+        {
+            var root = _repository?.Root ?? throw new InvalidOperationException("Prepare the starter plan before running coverage.");
+            var original = Directory.GetCurrentDirectory();
+            try
+            {
+                Directory.SetCurrentDirectory(root);
+                return await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null,
+                    TestPathUtils.PathUnder(root, Solution), runRoot, verifyReuse: false, observationOnly: false,
+                    storeRoot: storeRoot, waitTimeout: TimeSpan.FromSeconds(1), output: TextWriter.Null,
+                    error: errors, cancellationToken: CancellationToken.None);
+            }
+            finally
+            {
+                Directory.SetCurrentDirectory(original);
+            }
+        }
+
+        /// <inheritdoc />
+        public void Dispose() => _repository?.Dispose();
     }
 
     private sealed class CountOnlyPublications(int count) : IReadOnlyList<CoverageArtifactInventoryEntry>

@@ -4,6 +4,38 @@ namespace ForgeTrust.AppSurface.Testing.Tests;
 
 public sealed class TestGitCommandRunnerTests
 {
+    [Fact]
+    public void CopyFixtureRepository_PreservesEmptyDirectoriesAndIsolatesTheIndexAndWorkingTree()
+    {
+        var root = Directory.CreateTempSubdirectory("fixture-copy-");
+        try
+        {
+            var source = TestPathUtils.PathUnder(root.FullName, "source");
+            var target = TestPathUtils.PathUnder(root.FullName, "target");
+            Assert.Throws<InvalidOperationException>(() => TestGitCommandRunner.CopyFixtureRepository(source, target));
+            Directory.CreateDirectory(TestPathUtils.PathUnder(source, ".git", "hooks"));
+            var index = TestPathUtils.PathUnder(source, ".git", "index");
+            var file = TestPathUtils.PathUnder(source, "source.cs");
+            File.WriteAllText(index, "original index");
+            File.WriteAllText(file, "original source");
+
+            TestGitCommandRunner.CopyFixtureRepository(source, target);
+            Assert.True(Directory.Exists(TestPathUtils.PathUnder(target, ".git", "hooks")));
+            var copy = TestPathUtils.PathUnder(target, ".git", "index");
+            Assert.Equal("original index", File.ReadAllText(copy));
+            File.WriteAllText(copy, "updated index");
+            File.WriteAllText(TestPathUtils.PathUnder(target, "source.cs"), "updated source");
+            Assert.Equal("original index", File.ReadAllText(index));
+            Assert.Equal("original source", File.ReadAllText(file));
+            Assert.Throws<InvalidOperationException>(() => TestGitCommandRunner.CopyFixtureRepository(source, target));
+            Assert.Equal("updated index", File.ReadAllText(copy));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(0, 1, "timeout")]
     [InlineData(1, 0, "cleanupTimeout")]
