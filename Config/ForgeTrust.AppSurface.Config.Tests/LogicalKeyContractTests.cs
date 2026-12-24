@@ -15,6 +15,7 @@ public sealed class LogicalKeyContractTests
     }
 
     [Theory]
+    [InlineData("ApiKey")]
     [InlineData("Payments:ApiKey")]
     [InlineData("Payments:Api-Key")]
     [InlineData("Payments:Api_Key")]
@@ -27,6 +28,7 @@ public sealed class LogicalKeyContractTests
         Assert.True(AppSurfaceConfigKey.TryParse(value, out var key));
         Assert.NotNull(key);
         Assert.Equal(value, key!.Value);
+        Assert.Equal(value.Split(':'), key.Segments);
     }
 
     [Theory]
@@ -35,6 +37,7 @@ public sealed class LogicalKeyContractTests
     [InlineData(":A")]
     [InlineData("A:")]
     [InlineData("A::B")]
+    [InlineData("App:Logging:")]
     [InlineData(" A")]
     [InlineData("A ")]
     [InlineData("A: B")]
