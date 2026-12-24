@@ -4,6 +4,7 @@
     { "id": "aspire-testing", "directories": ["Aspire/ForgeTrust.AppSurface.Aspire.Testing"] },
     { "id": "auth-keycloak", "directories": ["Auth/ForgeTrust.AppSurface.Auth.Keycloak", "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc"] },
     { "id": "auth-testing", "directories": ["Auth/ForgeTrust.AppSurface.Auth.Testing", "Web/ForgeTrust.RazorWire.Auth.AspNetCore", "examples/auth-web-razorwire-proof"] },
+    { "id": "config", "directories": ["Config/ForgeTrust.AppSurface.Config"] },
     { "id": "config-testing", "directories": ["Config/ForgeTrust.AppSurface.Config.Testing"] },
     { "id": "durable-cloud-tasks", "directories": ["Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks", "examples/durable-external-activation"] },
     { "id": "durable-testing", "directories": ["Durable/ForgeTrust.AppSurface.Durable.Testing", "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing"] },
