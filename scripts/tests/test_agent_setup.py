@@ -14,8 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SDK = json.loads((ROOT / "global.json").read_text())["sdk"]["version"]
 PNPM = json.loads((ROOT / "Web/package.json").read_text())["packageManager"].removeprefix("pnpm@")
 
-# Delegate only JSON parsing to Node. Record the working directory and argument boundaries
-# so that the tests exercise shell quoting even when both HOME and the checkout contain spaces.
+# Record argument boundaries and working directories even when paths contain spaces.
 STUB = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -30,12 +29,14 @@ elif name == "curl":
     target.write_bytes(b'{"releases":[]}' if target.suffix == ".json" else b"not a release archive")
 elif name == "tar":
     sys.exit(92)
-elif name == "node" and args != ["--version"]:
-    os.execv(os.environ["REAL_NODE"], ["node", *args])
 elif args == ["--version"]:
     print(os.environ[name.upper() + "_VERSION"])
 elif name == "dotnet" and args[0] == "restore":
     sys.exit(int(os.environ.get("RESTORE_EXIT", 0)))
+elif name == "dotnet" and args[0] == "run":
+    sys.exit(int(os.environ.get("CONFIG_EXIT", 0)))
+elif name == "dotnet" and args[0] == "test":
+    Path(os.environ["TEST_ENV"]).write_text(json.dumps(dict(os.environ)))
 '''
 
 
@@ -54,6 +55,7 @@ class AgentSetupTests(unittest.TestCase):
         self.home = self.base / "home with spaces"
         self.tools = self.home / ".local/share/appsurface"
         self.trace = self.base / "trace.jsonl"
+        self.test_env = self.base / "test-env.json"
         self.home.mkdir()
         for name in ("agent-setup.sh", ".github/scripts/setup-pinned-aspire-bundle.sh",
                      "global.json", "Web/package.json"):
@@ -65,8 +67,9 @@ class AgentSetupTests(unittest.TestCase):
         self.stub(fake_bin, "uname", "curl", "tar", "yarn")
         self.env = {
             "HOME": str(self.home), "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
-            "TRACE": str(self.trace), "DOTNET_VERSION": SDK, "PNPM_VERSION": PNPM,
-            "TASK_VERSION": "3.53.1", "NODE_VERSION": "v24.18.0",
+            "TRACE": str(self.trace), "TEST_ENV": str(self.test_env),
+            "DOTNET_VERSION": SDK, "PNPM_VERSION": PNPM,
+            "TASK_VERSION": "3.55.0", "NODE_VERSION": "v24.18.0",
         }
 
     @staticmethod
@@ -77,19 +80,19 @@ class AgentSetupTests(unittest.TestCase):
             path.write_text(STUB)
             path.chmod(0o755)
 
-    def prepare_tools(self):
-        self.env["REAL_NODE"] = shutil.which("node") or self.fail("Node is required to test JSON parsing")
+    def prepare_tools(self, *, web=True):
         self.node_bin = self.tools / f"node-{self.env['NODE_VERSION']}/bin"
         self.sdk_home = self.tools / f"dotnet-{SDK}"
         self.task_home = self.tools / f"task-{self.env['TASK_VERSION']}"
-        self.stub(self.node_bin, "node", "pnpm", "npm")
+        if web:
+            self.stub(self.node_bin, "node", "pnpm", "npm")
         self.stub(self.sdk_home, "dotnet", "dnx")
         self.stub(self.task_home, "task")
 
-    def run_setup(self, expected=0, error=None, **overrides) -> list[Invocation]:
+    def run_setup(self, expected=0, error=None, args=(), **overrides) -> list[Invocation]:
         self.trace.write_text("")
         result = subprocess.run(
-            ["/bin/bash", str(self.checkout / "agent-setup.sh")], cwd=self.base,
+            ["/bin/bash", str(self.checkout / "agent-setup.sh"), *args], cwd=self.base,
             env=self.env | overrides, text=True, capture_output=True, timeout=30)
         self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
         if error:
@@ -110,6 +113,23 @@ class AgentSetupTests(unittest.TestCase):
         calls = self.run_setup(1, PLATFORM="FreeBSD x86_64")
         self.assertEqual([Invocation(self.checkout, "uname", ["-sm"])], calls)
 
+    def test_invalid_profile_does_not_start_a_full_install(self):
+        for options in ({"APPSURFACE_PROFILE": ""}, {"APPSURFACE_PROFILE": "web"}, {"args": ["core"]}):
+            with self.subTest(options=options):
+                self.assertEqual([], self.run_setup(2, error="APPSURFACE_PROFILE", **options))
+                self.assertFalse(self.tools.exists())
+
+    def test_agent_home_rejects_relative_paths_and_git_ancestors(self):
+        marker = self.checkout / ".git"
+        marker.write_text("gitdir: elsewhere")
+        alias = self.base / "alias"
+        alias.symlink_to(self.checkout, target_is_directory=True)
+        for location in ("relative", self.base / "bad:path", self.checkout / "state", alias / "state"):
+            with self.subTest(location=location):
+                calls = self.run_setup(1, error="APPSURFACE_HOME", APPSURFACE_HOME=str(location))
+                self.assertEqual(["uname"], [call.tool for call in calls])
+        self.assertFalse((self.checkout / "state").exists())
+
     def test_invalid_archive_is_never_extracted(self):
         for platform, artifact in (("Linux x86_64", "linux-x64"), ("Linux aarch64", "linux-arm64"),
                                    ("Darwin arm64", "darwin-arm64"), ("Darwin x86_64", "darwin-x64")):
@@ -119,7 +139,7 @@ class AgentSetupTests(unittest.TestCase):
                 self.assertIn(f"-{artifact}.tar.gz", " ".join(calls[1].args))
                 self.assertEqual([], list(self.tools.iterdir()))
 
-    def test_cached_tools_restore_and_run_checks_from_the_checkout(self):
+    def test_default_full_restores_and_runs_checks_from_the_checkout(self):
         self.prepare_tools()
         bashrc = self.home / ".bashrc"
         bashrc.write_text("unchanged")
@@ -132,7 +152,8 @@ class AgentSetupTests(unittest.TestCase):
             "dotnet tool restore",
             "dotnet restore ForgeTrust.AppSurface.slnx --locked-mode",
             "pnpm --dir Web install --frozen-lockfile",
-            "dotnet test ForgeTrust.AppSurface.Core.Tests --no-restore",
+            "dotnet run --project examples/config-key-contract --no-restore -c Release",
+            "dotnet test ForgeTrust.AppSurface.Core.Tests --no-restore -c Release",
             "dotnet build examples/aspire-apphost --no-restore",
             "pnpm --dir Web run assets:typecheck",
             "pnpm --dir Web run assets:test",
@@ -140,6 +161,7 @@ class AgentSetupTests(unittest.TestCase):
             tool, *args = command.split()
             self.assertIn(Invocation(self.checkout, tool, args), calls)
         self.assertEqual("unchanged", bashrc.read_text())
+        self.assertEqual("full", json.loads(self.test_env.read_text())["APPSURFACE_PROFILE"])
         shell = subprocess.run(
             ["/bin/bash", "-ec", 'source "$HOME/.local/share/appsurface/env.sh"; '
              'echo "$DOTNET_ROOT"; command -v dotnet node pnpm task'],
@@ -147,6 +169,74 @@ class AgentSetupTests(unittest.TestCase):
         self.assertEqual([self.sdk_home, self.sdk_home / "dotnet", self.node_bin / "node",
                           self.node_bin / "pnpm", self.task_home / "task"],
                          [Path(line) for line in shell.stdout.splitlines()])
+
+    def test_core_needs_no_web_manifest_node_or_aspire(self):
+        self.prepare_tools(web=False)
+        (self.checkout / "Web/package.json").unlink()
+        calls = self.run_setup(APPSURFACE_PROFILE="core")
+        self.assertEqual({"uname", "dotnet", "task"}, {call.tool for call in calls})
+        self.assertEqual([
+            ["--version"],
+            ["tool", "restore"],
+            ["restore", "ForgeTrust.AppSurface.Core.Tests", "--locked-mode"],
+            ["restore", "examples/config-key-contract", "--locked-mode"],
+            ["run", "--project", "examples/config-key-contract", "--no-restore", "-c", "Release"],
+            ["test", "ForgeTrust.AppSurface.Core.Tests", "--no-restore", "-c", "Release"],
+        ], [call.args for call in calls if call.tool == "dotnet"])
+        self.assertNotIn(str(self.node_bin), json.loads(self.test_env.read_text())["PATH"])
+
+    def test_cloud_defaults_and_safe_temp_directory_survive_a_new_shell(self):
+        self.tools = self.base / "cloud workspace/.appsurface"
+        self.prepare_tools(web=False)
+        sandbox = self.base / "tmp"
+        marker = sandbox / ".git"
+        marker.mkdir(parents=True)
+        self.env.update(APPSURFACE_HOME=str(self.tools), TMPDIR=str(sandbox))
+        self.run_setup(APPSURFACE_PROFILE="core")
+        shell = subprocess.run(
+            ["/bin/bash", "-ec", 'source "$APPSURFACE_HOME/env.sh"; '
+             "python3 -c 'import json, os; print(json.dumps(dict(os.environ)))'"],
+            cwd=self.base, env=self.env, text=True, capture_output=True, check=True)
+        for environment in (json.loads(self.test_env.read_text()), json.loads(shell.stdout)):
+            self.assertEqual("core", environment["APPSURFACE_PROFILE"])
+            self.assertEqual("4", environment["DOTNET_PROCESSOR_COUNT"])
+            self.assertEqual("false", environment["DOTNET_GENERATE_ASPNET_CERTIFICATE"])
+            for key, child in (("DOTNET_CLI_HOME", ""), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
+                               ("XDG_CACHE_HOME", "cache"), ("NUGET_PACKAGES", "packages"), ("TMPDIR", "tmp")):
+                self.assertEqual(self.tools / child, Path(environment[key]))
+        self.assertTrue((self.tools / "tmp").is_dir())
+        self.assertTrue(marker.is_dir())
+
+    def test_explicit_full_preserves_configured_caches_and_processor_count(self):
+        self.prepare_tools()
+        overrides = {
+            "DOTNET_PROCESSOR_COUNT": "2",
+            "DOTNET_CLI_HOME": str(self.base / "cli"),
+            "NUGET_PACKAGES": str(self.base / "shared packages"),
+            "NUGET_SCRATCH": str(self.base / "shared locks"),
+            "XDG_CACHE_HOME": str(self.base / "cache"),
+            "XDG_DATA_HOME": str(self.base / "data"),
+            "XDG_CONFIG_HOME": str(self.base / "config"),
+        }
+        calls = self.run_setup(APPSURFACE_PROFILE="full", **overrides)
+        self.assertIn(Invocation(self.checkout, "pnpm", ["--dir", "Web", "run", "assets:test"]), calls)
+        actual = json.loads(self.test_env.read_text())
+        for name, value in overrides.items():
+            self.assertEqual(value, actual[name])
+
+    def test_failed_profile_switch_keeps_the_last_successful_activation(self):
+        self.prepare_tools()
+        self.run_setup(APPSURFACE_PROFILE="core")
+        activation = self.tools / "env.sh"
+        previous = activation.read_text()
+        calls = self.run_setup(17, APPSURFACE_PROFILE="full", CONFIG_EXIT="17")
+        self.assertEqual("run", calls[-1].args[0])
+        self.assertEqual(previous, activation.read_text())
+
+    def test_full_rejects_an_unpinned_package_manager(self):
+        (self.checkout / "Web/package.json").write_text('{"packageManager":"pnpm@latest"}')
+        calls = self.run_setup(1, error="exact pnpm version")
+        self.assertEqual(["uname"], [call.tool for call in calls])
 
     def test_invalid_sdk_pin_stops_before_restore(self):
         self.prepare_tools()

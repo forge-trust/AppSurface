@@ -1,61 +1,86 @@
 # AppSurface in Codex Cloud
 
-Use the same two settings for each [Codex Cloud environment](https://learn.chatgpt.com/docs/environments/cloud-environments#create-and-publish-an-environment).
-The checkout supplies the installer and startup instructions, so changes to either travel with the branch.
+Create one [Codex Cloud environment](https://learn.chatgpt.com/docs/environments/cloud-environments#create-and-publish-an-environment)
+per workflow. Both profiles use the same [installer](../agent-setup.sh) and startup instructions.
+
+| Profile | Install script from the checkout root | Choose it for |
+| --- | --- | --- |
+| Core | `APPSURFACE_PROFILE=core bash ./agent-setup.sh` | Focused .NET library and configuration changes |
+| Full (default) | `APPSURFACE_PROFILE=full bash ./agent-setup.sh` | General development, Web, RazorWire, Aspire and solution-wide work |
+
+Core restores the [Core tests](../ForgeTrust.AppSurface.Core.Tests/) and the
+[configuration example](../examples/config-key-contract/README.md) with their lockfiles. It needs no Node,
+pnpm, Aspire, running services or credentials. Full restores the entire solution in locked mode, prepares the
+[pinned Aspire bundle](./scripts/setup-pinned-aspire-bundle.sh) and installs the
+[Web workspace](../Web/pnpm-workspace.yaml) with its frozen lockfile.
+
+Both profiles run the configuration example and Core tests in Release. Full also builds the
+[Aspire example](../examples/aspire-apphost/README.md) and runs Web type checks and asset tests.
+The [RazorWire tests](../Web/ForgeTrust.RazorWire/package.json) rebuild generated assets.
+Use a clean checkout to protect local edits. Run `task build` for a full solution build.
+
+## Configure an environment
 
 1. In **Settings → Codex Cloud → Environments**, create an environment for
    [forge-trust/AppSurface](https://github.com/forge-trust/AppSurface). Choose a revision containing
-   [agent-setup.sh](../agent-setup.sh) and this guide. Use a clean checkout on Linux x64.
+   this guide. Use Linux x64 when available.
 2. Start with **Only me**, no secrets or deployment credentials, and restricted internet access.
    Enable the [package manager domains](https://learn.chatgpt.com/docs/environments/cloud-environments#connect-to-services)
-   for npm and GitHub releases. Add `api.nuget.org`, `nodejs.org` and `dotnetcli.blob.core.windows.net`.
-3. Use these settings from the AppSurface checkout root. If setup starts in a parent directory, adjust
-   the path to the script, for example `bash AppSurface/agent-setup.sh`.
+   for GitHub releases and NuGet. Allow `api.nuget.org` and `dotnetcli.blob.core.windows.net`.
+   Full also needs npm and `nodejs.org`.
+3. Set **Environment variables** to include `APPSURFACE_HOME=/workspace/.appsurface`. This keeps tools,
+   caches and temporary files outside `/workspace/AppSurface`. Make the variable available to both setup
+   and new tasks. Omit it to use `$HOME/.local/share/appsurface` when the home directory is writable.
+4. Copy one **Install script** from the table. If setup starts in `/workspace`, use the absolute script
+   path, for example `APPSURFACE_PROFILE=core bash /workspace/AppSurface/agent-setup.sh`.
+5. Use this **Start skill** for both profiles.
 
-| Field | Value |
-| --- | --- |
-| Install script | `bash ./agent-setup.sh` |
-| Start skill | Read and follow the “Start a task” section of `.github/codex-cloud.md` in the AppSurface checkout. |
+   > Read and follow the “Start a task” section of `.github/codex-cloud.md` in the AppSurface checkout.
 
 Run setup, check for **Setup passed** and review `git status --short` before publishing. Open a new
 task in the published environment and run the first-task checks below.
 
 ## Start a task
 
-Read [AGENTS.md](../AGENTS.md). AppSurface is a library monorepo. Start only the services needed for
-the selected example or tests. In each new Bash shell, change to the checkout root and run
+Read [AGENTS.md](../AGENTS.md) and [CONTRIBUTING.md](../CONTRIBUTING.md). Use the isolated checkout
+provided for this task. Create a separate Git worktree only if requested. Start only the services needed
+for the selected example or tests. In each new Bash shell, change to the checkout root and run
 
 ```bash
-source "$HOME/.local/share/appsurface/env.sh"
+source "${APPSURFACE_HOME:-$HOME/.local/share/appsurface}/env.sh"
 ```
 
-For the first task after publishing, verify the tools and checkout. Compare the SDK and pnpm versions
-with [global.json](../global.json) and [Web/package.json](../Web/package.json).
+On the first task after publishing, confirm the profile, tools and checkout. Expect `PASS 10/10`
+from the configuration example and no Core failures. A Windows-only test skips on Linux.
 
 ```bash
+echo "$APPSURFACE_PROFILE"
 dotnet --version
-node --version
-pnpm --version
 task --version
-dotnet test ForgeTrust.AppSurface.Core.Tests --no-restore
-pnpm --dir Web run assets:typecheck
+dotnet run --project examples/config-key-contract --no-restore -c Release
+dotnet test ForgeTrust.AppSurface.Core.Tests --no-restore -c Release
+if [[ "$APPSURFACE_PROFILE" == full ]]; then
+    node --version
+    pnpm --version
+    pnpm --dir Web run assets:typecheck
+fi
 git merge-base HEAD origin/main
 task evidence:plan
 git status --short
 ```
 
-After a branch refresh, run `dotnet tool restore`, `dotnet restore ForgeTrust.AppSurface.slnx --locked-mode`
-and `pnpm --dir Web install --frozen-lockfile` if dependencies changed or build inputs are missing.
-For toolchain changes, repeat setup and [republish the environment](https://learn.chatgpt.com/docs/environments/cloud-environments#reuse-and-update-saved-state).
+If a branch refresh changed dependencies or removed build inputs, rerun the selected install command
+in a clean checkout. In Core, use `dotnet restore <project> --locked-mode` for additional .NET projects.
+For toolchain or profile changes, repeat setup and [republish the environment](https://learn.chatgpt.com/docs/environments/cloud-environments#reuse-and-update-saved-state).
 Check a new task after republishing. Existing tasks keep their previous state.
 
 Build and test the affected projects, then run [local verification](../CONTRIBUTING.md#local-verification)
 with `task evidence`. The default comparison requires `origin/main` and enough history to find the merge base.
-Report any checks the environment cannot run.
+Use Full when the selected checks need Web or Aspire. Report any checks the environment cannot run.
 
-## What setup covers
+## Tools and sandbox settings
 
-The installer needs a Git checkout, Bash, curl, tar, gzip, SHA-256 and SHA-512 utilities, and the
+The installer needs a Git checkout, Bash, Python 3.9+, curl, tar, gzip, SHA-256 and SHA-512 utilities, and the
 [.NET runtime libraries](https://learn.microsoft.com/dotnet/core/install/linux-ubuntu#dependencies).
 It selects Linux or macOS tools for x64 or arm64. Prefer Linux x64 for cloud tasks because some
 [AppHost examples](../examples/aspire-apphost/) have platform-specific lockfiles only for Linux x64
@@ -63,25 +88,36 @@ and macOS arm64. On Linux arm64, even a locked restore can create untracked
 `packages.linux-arm64.lock.json` files for projects missing that platform's lockfile.
 Keep those files out of unrelated changes.
 
-- The script verifies archive checksums before unpacking Node 24, [Task v3](https://taskfile.dev/),
-  and the exact .NET 10 SDK. It installs the workspace's pnpm with that Node installation.
-- It restores the [local .NET tools](../.config/dotnet-tools.json), prepares the
-  [pinned Aspire bundle](./scripts/setup-pinned-aspire-bundle.sh), restores the solution in locked mode
-  and installs the [Web workspace](../Web/pnpm-workspace.yaml) with its frozen lockfile.
-- It runs the [Core tests](../ForgeTrust.AppSurface.Core.Tests/), builds the
-  [Aspire example](../examples/aspire-apphost/README.md), and runs Web type checks and asset tests.
-  The [RazorWire tests](../Web/ForgeTrust.RazorWire/package.json) rebuild generated assets. Use a clean
-  checkout so setup cannot overwrite local edits to those files. Run `task build` for a full solution build.
-- Docker and browsers are separate capabilities. Check `docker info` and image registry access for
-  [PostgreSQL fixtures](../PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing.Tests/) and
-  [Keycloak](../examples/auth-aspire-keycloak-apphost/README.md).
-  [RazorWire browser tests](../Web/ForgeTrust.RazorWire.IntegrationTests/README.md) need Chromium,
-  browser download access and its OS libraries.
+Both profiles verify checksums before unpacking [Task](https://taskfile.dev/) and the exact .NET 10
+SDK from [global.json](../global.json), then restore [local tools](../.config/dotnet-tools.json).
+Full also verifies Node 24 and installs the pnpm version from [Web/package.json](../Web/package.json).
+Docker and browsers are separate capabilities. Check `docker info` and registry access for
+[PostgreSQL fixtures](../PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing.Tests/) and
+[Keycloak](../examples/auth-aspire-keycloak-apphost/README.md).
+[RazorWire browser tests](../Web/ForgeTrust.RazorWire.IntegrationTests/README.md) need Chromium and its OS libraries.
 
-Versioned tools live under `$HOME/.local/share/appsurface`. Rerunning setup reuses installed tools and
-rechecks restores and tests. The script leaves shell profiles alone and replaces `env.sh` only on success.
-It exits nonzero on failure. Check the failing command before retrying, since a previous `env.sh` may
-still exist. Give environments with different toolchains separate home directories.
+`APPSURFACE_PROFILE` accepts `core` or `full`. Leaving it unset selects Full. The installer rejects
+empty values, unknown profiles and positional arguments. It reuses installed tools, repeats restores
+and checks, and replaces `env.sh` only on success. A failure exits nonzero and can leave a previous
+profile active. Open a fresh shell after switching profiles. Shell startup files stay unchanged.
+
+Use a private, writable, absolute `APPSURFACE_HOME` outside Git worktrees, without a colon. The
+generated `env.sh` records the selected profile and tool paths. It applies the same settings during
+setup and in later shells.
+
+- `DOTNET_CLI_HOME` defaults to `$APPSURFACE_HOME`. NuGet packages and XDG data, config and cache
+  default to its `packages`, `data`, `config` and `cache` subdirectories. Existing nonempty values win.
+  Keep the same settings across shells and share `NUGET_SCRATCH` when sharing NuGet caches.
+- `DOTNET_PROCESSOR_COUNT` defaults to `4`. Set it in the environment for a different allocation.
+  Setup disables .NET telemetry and ASP.NET development certificate generation.
+- `TMPDIR` uses `$APPSURFACE_HOME/tmp`. The [Core path tests](../ForgeTrust.AppSurface.Core.Tests/PathUtilsTests.cs)
+  require a directory without a `.git` ancestor. Leave any sandbox-created `/tmp/.git` intact. If the
+  installer finds a Git marker, choose another `APPSURFACE_HOME` and rerun setup.
+- If first-run NuGet initialization fails creating the `NuGet-Migrations` mutex, check the writable
+  directories first. If the sandbox blocks mutex creation, request approval to retry the same install
+  command outside the shell sandbox with the same environment settings.
+
+## Compatibility and maintenance
 
 Leave both legacy variables unset for normal setup. `BE_RESTORE=0` skips the entire standard installation
 and its checks. `FE_RESTORE_PATTERNS` requests an additional `yarn install --immutable` for each matched

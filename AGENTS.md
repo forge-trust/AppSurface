@@ -1,7 +1,9 @@
 # AGENTS.md
 
-In a [prepared Codex Cloud environment](https://github.com/forge-trust/AppSurface/blob/main/.github/codex-cloud.md#start-a-task), run
-`source "$HOME/.local/share/appsurface/env.sh"` in each new Bash shell before using the repository tools.
+In a [prepared Codex Cloud environment](https://github.com/forge-trust/AppSurface/blob/main/.github/codex-cloud.md#start-a-task),
+use the isolated checkout provided for the task. Create another worktree only when requested.
+Run `source "${APPSURFACE_HOME:-$HOME/.local/share/appsurface}/env.sh"` in each new Bash shell.
+Check `$APPSURFACE_PROFILE` before using Web or Aspire tooling, which requires Full.
 
 ## Modification Guidelines
 
