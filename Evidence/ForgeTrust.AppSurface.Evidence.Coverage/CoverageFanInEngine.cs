@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Xml;
+using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
@@ -313,7 +314,7 @@ internal static partial class CoverageFanInEngine
         await VerifySourceIndexesAsync(root, projects, r, token, collecting).ConfigureAwait(false);
         foreach (var project in projects)
         {
-            var path = Path.Join(root, project);
+            var path = PathUtils.PathUnder(root, project);
             using var parent = CoverageRunOutputLease.AcquireArtifactDirectory(Path.GetDirectoryName(path)!, false, false)
                 ?? throw new IOException("Declared project unavailable.");
             using var file = parent.OpenArtifactFile(Path.GetFileName(path), false, false);

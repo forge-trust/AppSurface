@@ -394,20 +394,21 @@ public sealed class TestEvidenceProducerProcessTests
         string? filter,
         int? minimumTests)
     {
-        var scratch = Path.Join(Path.GetDirectoryName(repository)!, "scratch-" + Guid.NewGuid().ToString("N"));
+        var scratch = TestPathUtils.PathUnder(Path.GetDirectoryName(repository)!, "scratch-" + Guid.NewGuid().ToString("N"));
         var progress = new StringWriter();
         var options = new TestEvidenceProducerOptions(repository)
         {
             ScratchRoot = scratch,
             DotnetPath = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host : "dotnet",
-            DiagnosticsDirectory = Path.Join(output, "diagnostics"),
+            DiagnosticsDirectory = TestPathUtils.PathUnder(output, "diagnostics"),
             Progress = progress,
         };
         var source = new DotnetCliTestRunSource(runner, options.DotnetPath, options.Configuration, options.LockedMode);
         var producer = new TestEvidenceProducer("fixture-tests", options, source);
-        if (Directory.Exists(Path.Join(output, "artifacts")))
+        var artifacts = TestPathUtils.PathUnder(output, "artifacts");
+        if (Directory.Exists(artifacts))
         {
-            Directory.Delete(Path.Join(output, "artifacts"), recursive: true);
+            Directory.Delete(artifacts, recursive: true);
         }
 
         var result = await producer.ProduceAsync(
