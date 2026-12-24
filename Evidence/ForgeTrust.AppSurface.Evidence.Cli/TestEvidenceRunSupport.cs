@@ -191,21 +191,6 @@ internal static class TestEvidenceRunSupport
                     reason += "/" + subReason;
                 }
 
-                TestPhaseTimings? timings = null;
-                if (version == 2)
-                {
-                    timings = new TestPhaseTimings
-                    {
-                        DiscoveryMilliseconds = project.GetProperty("discoveryMilliseconds").GetInt64(),
-                        ExecutionMilliseconds = project.GetProperty("executionMilliseconds").GetInt64(),
-                        ReconciliationMilliseconds = project.GetProperty("reconciliationMilliseconds").GetInt64(),
-                    };
-                    if (timings.DiscoveryMilliseconds < 0 || timings.ExecutionMilliseconds < 0 || timings.ReconciliationMilliseconds < 0)
-                    {
-                        return false;
-                    }
-                }
-
                 parsed.Add(new TestReceiptRow(
                     project.GetProperty("path").GetString() ?? string.Empty,
                     project.GetProperty("discovered").GetInt32(),
@@ -214,7 +199,7 @@ internal static class TestEvidenceRunSupport
                     project.GetProperty("failed").GetInt32(),
                     project.GetProperty("skipped").GetInt32(),
                     reason)
-                { Timings = timings });
+                { Timings = version == 2 ? TestPhaseTimings.Read(project) : null });
             }
 
             rows = parsed;

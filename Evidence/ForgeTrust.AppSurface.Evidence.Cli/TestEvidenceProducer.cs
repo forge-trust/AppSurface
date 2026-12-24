@@ -180,40 +180,23 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         }
 
         var scratch = _options.ScratchRoot ?? PathUtils.PathUnder(Path.GetTempPath(), "appsurface-test-evidence-" + Guid.NewGuid().ToString("N"));
-        var outcomes = new TestProjectOutcome?[declared.Count];
-        var discovered = new (int Count, string? SelectionSha256)[declared.Count];
-        var timings = _options.Prebuilt is null ? null : declared.Select(static _ => new TestPhaseTimings()).ToArray();
+        var receipt = _options.Prebuilt is { } build
+            ? new TestBuildReceipt(context.Producer.Id, build.Binding, build.Framework, new TestPhaseTimings())
+            : null;
+        var runs = declared.Select((project, index) => new ProjectRun(project, index, declared.Count)
+        {
+            Scratch = scratch,
+            Clock = context.TimeProvider,
+            ProtectedReceipt = receipt,
+        }).ToArray();
         try
         {
             CreateScratch(scratch);
             using var deadline = new CancellationTokenSource(GetInternalDeadline(context.Producer.TimeoutSeconds), context.TimeProvider);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancellationToken);
-            var inFlight = -1;
-            try
-            {
-                await RunProjectsAsync(declared, outcomes, discovered, scratch, timings, context.TimeProvider, index => inFlight = index, linked.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-            {
-                for (var index = 0; index < declared.Count; index++)
-                {
-                    // A project whose listing finished before the deadline keeps its discovered count and selection
-                    // digest in the receipt.
-                    var reason = index == inFlight ? TestRunReason.DeadlineExceeded : TestRunReason.NotRun;
-                    var counts = new TestRunCounts(discovered[index].Count, 0, 0, 0, 0);
-                    outcomes[index] ??= Outcome(declared[index], reason, "deadline") with
-                    {
-                        Counts = counts,
-                        SelectionSha256 = discovered[index].SelectionSha256,
-                    };
-                }
-            }
-
-            var projects = outcomes.Select(outcome => _options.Prebuilt is null
-                ? outcome!
-                : outcome! with { Command = [], Detail = null }).ToArray();
+            await RunProjectsAsync(runs, deadline, cancellationToken).ConfigureAwait(false);
+            var projects = runs.Select(static run => run.CompletedOutcome()).ToArray();
             LastProjects = projects;
-            var artifacts = await WriteReceiptAsync(context, projects, _options.Prebuilt, timings).ConfigureAwait(false);
+            var artifacts = await WriteReceiptAsync(context, projects, receipt).ConfigureAwait(false);
             if (_options.Prebuilt is not null && Directory.Exists(scratch))
             {
                 // A successful protected run must not leave the private TRX behind.
@@ -266,85 +249,118 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             && planned?.Count == 1 && declared.Count == 1 && declared[0].Prebuilt && planned[0] == declared[0]
             && !_options.LockedMode && _options.Configuration == TestEvidenceProducerOptions.DefaultConfiguration
             && _options.DotnetPath == "dotnet" && execution.Runner is not null
-            && TestBuildReceipt.IsSha256(build.RecordSha256) && TestBuildReceipt.IsSha256(build.InventorySha256)
+            && build.IsValid()
             && TestBuildReceipt.IsFramework(execution.Framework);
     }
 
-    private async Task RunProjectsAsync(
-        IReadOnlyList<EvidenceTestProject> declared,
-        TestProjectOutcome?[] outcomes,
-        (int Count, string? SelectionSha256)[] discovered,
-        string scratch,
-        TestPhaseTimings[]? timings,
-        TimeProvider clock,
-        Action<int> setInFlight,
-        CancellationToken cancellationToken)
+    /// <summary>Keeps one declaration and its partial discovery together until the receipt is written.</summary>
+    private sealed class ProjectRun(EvidenceTestProject declaration, int index, int count)
     {
-        var root = ResolveRealPath(Path.GetFullPath(_options.RepositoryRoot));
-        var projects = new TestRunProject?[declared.Count];
-        for (var index = 0; index < declared.Count; index++)
+        internal EvidenceTestProject Declaration { get; } = declaration;
+        internal int Index { get; } = index;
+        internal int Count { get; } = count;
+        internal required string Scratch { get; init; }
+        internal required TimeProvider Clock { get; init; }
+        // Only the single-project prebuilt selection has a protected receipt.
+        internal required TestBuildReceipt? ProtectedReceipt { get; init; }
+        internal TestRunProject? Target { get; set; }
+        internal TestProjectOutcome? Result { get; set; }
+        internal int Discovered { get; set; }
+        internal string? SelectionSha256 { get; set; }
+
+        /// <summary>Retains a finished listing even if execution exceeded the internal deadline.</summary>
+        internal void CompleteAtDeadline(bool inFlight)
         {
-            var fullPath = PathUtils.PathUnder(root, declared[index].Path.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(fullPath) && IsInside(root, ResolveRealPath(fullPath)))
+            var reason = inFlight ? TestRunReason.DeadlineExceeded : TestRunReason.NotRun;
+            Result ??= Outcome(Declaration, reason, "deadline") with
             {
-                projects[index] = new TestRunProject(declared[index].Path, fullPath, EvidenceTestProducerContract.GetEffectiveFilter(declared[index]));
-            }
-            else
-            {
-                outcomes[index] = Outcome(declared[index], TestRunReason.ProjectNotFound, "preflight", detail: "policy error: the declared project file does not exist inside the repository");
-            }
+                Counts = new TestRunCounts(Discovered, 0, 0, 0, 0),
+                SelectionSha256 = SelectionSha256,
+            };
         }
 
-        for (var index = 0; index < declared.Count; index++)
+        /// <summary>Protected runs never expose the child command or its private diagnostics.</summary>
+        internal TestProjectOutcome CompletedOutcome()
         {
-            if (projects[index] is not { } project)
-            {
-                continue;
-            }
-
-            setInFlight(index);
-            Report(index, declared.Count, "evaluating");
-            var step = await _source.EvaluateAsync(project, cancellationToken).ConfigureAwait(false);
-            if (step.Failure is { } failure)
-            {
-                outcomes[index] = Outcome(declared[index], failure, step);
-                projects[index] = null;
-            }
-        }
-
-        for (var index = 0; index < declared.Count; index++)
-        {
-            if (projects[index] is not { } project)
-            {
-                continue;
-            }
-
-            setInFlight(index);
-            outcomes[index] = await RunProjectAsync(declared[index], project, index, declared.Count, discovered, scratch, timings?[index], clock, cancellationToken).ConfigureAwait(false);
+            var outcome = Result ?? throw new InvalidOperationException("Missing test project outcome.");
+            return ProtectedReceipt is null ? outcome : outcome with { Command = [], Detail = null };
         }
     }
 
-    private async Task<TestProjectOutcome> RunProjectAsync(
-        EvidenceTestProject declared,
-        TestRunProject project,
-        int index,
-        int count,
-        (int Count, string? SelectionSha256)[] discovered,
-        string scratch,
-        TestPhaseTimings? timings,
-        TimeProvider clock,
-        CancellationToken cancellationToken)
+    private async Task RunProjectsAsync(ProjectRun[] runs, CancellationTokenSource deadline, CancellationToken cancellationToken)
     {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancellationToken);
+        ProjectRun? inFlight = null;
+        try
+        {
+            CheckProjectFiles(runs);
+            // Evaluate the whole selection before any project starts restoring or running.
+            foreach (var run in runs)
+            {
+                if (run.Target is not { } project)
+                {
+                    continue;
+                }
+
+                inFlight = run;
+                Report(run, "evaluating");
+                var step = await _source.EvaluateAsync(project, linked.Token).ConfigureAwait(false);
+                if (step.Failure is { } failure)
+                {
+                    run.Result = Outcome(run.Declaration, failure, step);
+                }
+            }
+
+            foreach (var run in runs)
+            {
+                if (run.Result is null && run.Target is { } project)
+                {
+                    inFlight = run;
+                    run.Result = await RunProjectAsync(run, project, linked.Token).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            foreach (var run in runs)
+            {
+                run.CompleteAtDeadline(run == inFlight);
+            }
+        }
+    }
+
+    private void CheckProjectFiles(ProjectRun[] runs)
+    {
+        var root = ResolveRealPath(Path.GetFullPath(_options.RepositoryRoot));
+        foreach (var run in runs)
+        {
+            var declared = run.Declaration;
+            var fullPath = PathUtils.PathUnder(root, declared.Path.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(fullPath) && IsInside(root, ResolveRealPath(fullPath)))
+            {
+                run.Target = new TestRunProject(declared.Path, fullPath, EvidenceTestProducerContract.GetEffectiveFilter(declared));
+            }
+            else
+            {
+                run.Result = Outcome(declared, TestRunReason.ProjectNotFound, "preflight", detail: "policy error: the declared project file does not exist inside the repository");
+            }
+        }
+    }
+
+    private async Task<TestProjectOutcome> RunProjectAsync(ProjectRun run, TestRunProject project, CancellationToken cancellationToken)
+    {
+        var declared = run.Declaration;
+        var timings = run.ProtectedReceipt?.Timings;
         if (_options.Prebuilt is null)
         {
-            Report(index, count, "restoring");
+            Report(run, "restoring");
             var restore = await _source.RestoreAsync(project, cancellationToken).ConfigureAwait(false);
             if (restore.Failure is { } restoreFailure)
             {
                 return Outcome(declared, restoreFailure, restore);
             }
 
-            Report(index, count, "building");
+            Report(run, "building");
             var build = await _source.BuildAsync(project, cancellationToken).ConfigureAwait(false);
             if (build.Failure is { } buildFailure)
             {
@@ -352,8 +368,8 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
             }
         }
 
-        Report(index, count, "discovering");
-        var inventory = await MeasureAsync(() => _source.DiscoverAsync(project, cancellationToken), clock,
+        Report(run, "discovering");
+        var inventory = await MeasureAsync(() => _source.DiscoverAsync(project, cancellationToken), run.Clock,
             timings is null ? null : value => timings.DiscoveryMilliseconds = value).ConfigureAwait(false);
         if (inventory.Step.Failure is { } discoveryFailure)
         {
@@ -362,31 +378,26 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
 
         // Every outcome after discovery carries the digest, a deadline outcome included; an outcome without one means
         // discovery did not finish.
-        var selection = declared.Group is null ? null : ComputeSelectionSha256(inventory.Identities);
-        discovered[index] = (inventory.Identities.Count, selection);
-        var outcome = await RunDiscoveredAsync(declared, project, inventory, index, count, scratch, timings, clock, cancellationToken).ConfigureAwait(false);
-        return outcome with { SelectionSha256 = selection };
+        run.Discovered = inventory.Identities.Count;
+        run.SelectionSha256 = declared.Group is null ? null : ComputeSelectionSha256(inventory.Identities);
+        var outcome = await RunDiscoveredAsync(run, project, inventory, cancellationToken).ConfigureAwait(false);
+        return outcome with { SelectionSha256 = run.SelectionSha256 };
     }
 
     private async Task<TestProjectOutcome> RunDiscoveredAsync(
-        EvidenceTestProject declared,
-        TestRunProject project,
-        TestRunInventory inventory,
-        int index,
-        int count,
-        string scratch,
-        TestPhaseTimings? timings,
-        TimeProvider clock,
-        CancellationToken cancellationToken)
+        ProjectRun run, TestRunProject project, TestRunInventory inventory, CancellationToken cancellationToken)
     {
+        var declared = run.Declaration;
+        var timings = run.ProtectedReceipt?.Timings;
+        var clock = run.Clock;
         if (inventory.Identities.Count == 0)
         {
             return Outcome(declared, TestRunReason.EmptyDiscovery, inventory.Step);
         }
 
-        Report(index, count, $"running {inventory.Identities.Count} tests");
+        Report(run, $"running {inventory.Identities.Count} tests");
         var results = await MeasureAsync(
-            () => _source.RunAsync(project, PathUtils.PathUnder(scratch, $"results-{index}"), cancellationToken),
+            () => _source.RunAsync(project, PathUtils.PathUnder(run.Scratch, $"results-{run.Index}"), cancellationToken),
             clock, timings is null ? null : value => timings.ExecutionMilliseconds = value).ConfigureAwait(false);
         if (results.Step.Failure is { } runFailure)
         {
@@ -479,7 +490,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
 
     private static async Task<IReadOnlyList<EvidenceArtifactResult>?> WriteReceiptAsync(
         EvidenceProducerContext context, IReadOnlyList<TestProjectOutcome> projects,
-        PrebuiltTestExecution? prebuilt, TestPhaseTimings[]? timings)
+        TestBuildReceipt? receipt)
     {
         if (context.Artifacts is null)
         {
@@ -490,15 +501,15 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         var artifact = await context.Artifacts.WriteAsync(
             EvidenceTestProducerContract.ReceiptSlotLogicalName,
             ReceiptRelativePath,
-            prebuilt is null ? SerializeReceipt(projects)
-                : SerializeReceipt(projects, context.Producer.Id, prebuilt.Binding, prebuilt.Framework, timings!),
+            SerializeReceipt(projects, receipt),
             CancellationToken.None).ConfigureAwait(false);
         return [artifact];
     }
 
     /// <summary>
-    /// Serializes receipt schema version 1. It holds counts, reasons, a filter hash and, for a group entry, the group
-    /// ID and a selection hash; never a test name or filter text.
+    /// Serializes an ordinary version 1 or a protected single-project version 2 receipt.
+    /// It holds counts, reasons, a filter hash and, for a group entry, the group ID and a selection hash.
+    /// Test names and filter text stay private.
     /// </summary>
     /// <remarks>
     /// <c>group</c> and <c>selectionSha256</c> are written only for a group entry, after <c>filterSha256</c>, so a
@@ -506,37 +517,26 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
     /// an existing field. <c>selectionSha256</c> is null when discovery did not finish.
     /// </remarks>
     /// <param name="projects">Per-project outcomes in declaration order.</param>
+    /// <param name="receipt">The protected binding and durations, absent for ordinary runs.</param>
     /// <returns>UTF-8 JSON bytes.</returns>
-    internal static byte[] SerializeReceipt(IReadOnlyList<TestProjectOutcome> projects) => SerializeReceipt(projects, null, null, null, null);
-
-    /// <summary>Writes the canonical ordinary or protected receipt in declaration order.</summary>
-    /// <param name="projects">Per-project outcomes without test identities.</param>
-    /// <param name="producerId">The protected producer ID, or null for version 1.</param>
-    /// <param name="binding">The protected build binding, or null for version 1.</param>
-    /// <param name="framework">The protected target framework.</param>
-    /// <param name="timings">Per-project phase durations for version 2.</param>
-    /// <returns>Canonical UTF-8 JSON bytes.</returns>
-    internal static byte[] SerializeReceipt(
-        IReadOnlyList<TestProjectOutcome> projects, string? producerId, EvidenceTestBuildBinding? binding,
-        string? framework, TestPhaseTimings[]? timings)
+    internal static byte[] SerializeReceipt(IReadOnlyList<TestProjectOutcome> projects, TestBuildReceipt? receipt = null)
     {
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
-            writer.WriteNumber("schemaVersion", binding is null ? 1 : 2);
-            if (binding is not null)
+            writer.WriteNumber("schemaVersion", receipt is null ? 1 : 2);
+            if (receipt is not null)
             {
-                writer.WriteString("producerId", producerId);
-                writer.WriteString("recordSha256", binding.RecordSha256);
-                writer.WriteString("inventorySha256", binding.InventorySha256);
+                writer.WriteString("producerId", receipt.ProducerId);
+                writer.WriteString("recordSha256", receipt.Binding.RecordSha256);
+                writer.WriteString("inventorySha256", receipt.Binding.InventorySha256);
                 writer.WriteString("configuration", TestEvidenceProducerOptions.DefaultConfiguration);
-                writer.WriteString("framework", framework);
+                writer.WriteString("framework", receipt.Framework);
             }
             writer.WriteStartArray("projects");
-            for (var index = 0; index < projects.Count; index++)
+            foreach (var project in projects)
             {
-                var project = projects[index];
                 writer.WriteStartObject();
                 writer.WriteString("path", project.Path);
                 if (project.FilterSha256 is null)
@@ -577,12 +577,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
                     writer.WriteString("subReason", project.SubReason);
                 }
 
-                if (timings is not null)
-                {
-                    writer.WriteNumber("discoveryMilliseconds", timings[index].DiscoveryMilliseconds);
-                    writer.WriteNumber("executionMilliseconds", timings[index].ExecutionMilliseconds);
-                    writer.WriteNumber("reconciliationMilliseconds", timings[index].ReconciliationMilliseconds);
-                }
+                receipt?.Timings.Write(writer);
                 writer.WriteEndObject();
             }
 
@@ -608,8 +603,8 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
         return line + " No coverage claim was made.";
     }
 
-    private void Report(int index, int count, string phase) =>
-        (_options.Progress ?? Console.Error).WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"[{index + 1}/{count}] {phase}"));
+    private void Report(ProjectRun run, string phase) =>
+        (_options.Progress ?? Console.Error).WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"[{run.Index + 1}/{run.Count}] {phase}"));
 
     private static void CreateScratch(string scratch)
     {

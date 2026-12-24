@@ -610,21 +610,28 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
 
             var cancellationToken = console.RegisterCancellationHandler();
             using var job = TestBuildCommandInputs.Open(ProtectedJobFactory, TestBuild, ExpectedTestBuildSha256);
-            if (job is not null && (ArtifactRoot is not null || (ForGate && expectedPlanPath is null)))
-                throw TestBuildRecordReader.Failure("use --plan for gate and the original artifact root");
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            var (_, manifest) = job is not null
-                ? await _workflow.VerifyTestBuildAsync(job, TestBuild!, ExpectedTestBuildSha256!,
-                    expectedPlanPath ?? PathUtils.PathUnder(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, EvidenceRunOutput.PlanFileName),
-                    ManifestPath, ForGate, cancellationToken)
-                : expectedPlanPath is null
-                ? await _workflow.VerifyAsync(
-                    PathUtils.PathUnder(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, EvidenceRunOutput.PlanFileName),
-                    ManifestPath, ArtifactRoot, cancellationToken, ForGate)
-                : await _workflow.VerifyExpectedPlanAsync(
-                    expectedPlanPath, ManifestPath, ArtifactRoot, cancellationToken, ForGate);
+            EvidenceManifest manifest;
             if (job is not null)
+            {
+                if (ArtifactRoot is not null || (ForGate && expectedPlanPath is null))
+                    throw TestBuildRecordReader.Failure("use --plan for gate and the original artifact root");
+
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                (_, manifest) = await _workflow.VerifyTestBuildAsync(job, TestBuild!, ExpectedTestBuildSha256!,
+                    expectedPlanPath ?? BundledPlanPath(), ManifestPath, ForGate, cancellationToken);
                 await console.Output.WriteLineAsync($"Independent test build verification {clock.ElapsedMilliseconds} ms.");
+            }
+            else if (expectedPlanPath is not null)
+            {
+                (_, manifest) = await _workflow.VerifyExpectedPlanAsync(
+                    expectedPlanPath, ManifestPath, ArtifactRoot, cancellationToken, ForGate);
+            }
+            else
+            {
+                (_, manifest) = await _workflow.VerifyAsync(
+                    BundledPlanPath(), ManifestPath, ArtifactRoot, cancellationToken, ForGate);
+            }
+
             await console.Output.WriteLineAsync($"Evidence manifest verified: {manifest.ClaimKind} ({manifest.Eligibility})");
             await console.Output.WriteLineAsync(EvidenceSummaryFormatter.ManifestProvenanceNotice);
         }
@@ -638,6 +645,9 @@ internal sealed partial class EvidenceVerifyCommand(EvidenceCliWorkflow workflow
             throw new CommandException(TestBuildRecordReader.Failure("verification").Message);
         }
     }
+
+    private string BundledPlanPath() =>
+        PathUtils.PathUnder(Path.GetDirectoryName(Path.GetFullPath(ManifestPath))!, EvidenceRunOutput.PlanFileName);
 }
 
 /// <summary>

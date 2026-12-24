@@ -131,7 +131,7 @@ internal static class NativeDependencyResolver
         CancellationToken token)
     {
         private readonly Dictionary<string, NativeFile> _files = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, string?> _probes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Probe?> _probes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, List<string>> _cache = new(StringComparer.Ordinal);
         private readonly HashSet<string> _checkedDirectories = new(StringComparer.Ordinal);
         private readonly SortedSet<string> _bindings = new(StringComparer.Ordinal);
@@ -390,7 +390,7 @@ internal static class NativeDependencyResolver
                              && resolved.StartsWith("/usr/lib/", StringComparison.Ordinal)
                              && int.TryParse(size, out var length) && length > 0 && length <= MaxElfBytes)
                     {
-                        _probes.Add(missing[i], resolved + "\t" + size);
+                        _probes.Add(missing[i], new Probe(resolved, length));
                     }
                     else
                     {
@@ -399,16 +399,7 @@ internal static class NativeDependencyResolver
                 }
             }
 
-            return paths.Select(path =>
-            {
-                if (_probes[path] is not { } value)
-                {
-                    return null;
-                }
-
-                var fields = value.Split('\t');
-                return new Probe(fields[0], int.Parse(fields[1], System.Globalization.CultureInfo.InvariantCulture));
-            }).ToArray();
+            return paths.Select(path => _probes[path]).ToArray();
         }
 
         private async Task CheckDirectoriesAsync(IEnumerable<string> directories)

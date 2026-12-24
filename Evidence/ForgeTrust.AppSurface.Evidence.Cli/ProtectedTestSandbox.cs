@@ -524,10 +524,7 @@ internal sealed class ProtectedTestSandbox
         {
             for (var j = i + 1; j < paths.Length; j++)
             {
-                // Reject case-only aliases as well, including on case-insensitive macOS volumes.
-                if (string.Equals(paths[i], paths[j], StringComparison.OrdinalIgnoreCase)
-                    || paths[i].StartsWith(paths[j] + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                    || paths[j].StartsWith(paths[i] + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                if (TestBuildInventory.RootsOverlap(paths[i], paths[j]))
                 {
                     throw Failure(phase, "overlapping-roots");
                 }

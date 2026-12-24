@@ -46,6 +46,25 @@ public sealed class TestBuildObserverTests
         Assert.False(File.Exists(log));
     }
 
+    [Fact]
+    public void Verify_ProcessesTheFirstTargetImmediatelyAfterImports()
+    {
+        using var scratch = new Scratch();
+        const string target = "Target \"VSTest:";
+        var sample = Sample("discover", Filter).ReplaceLineEndings("\n");
+        Assert.Contains("\n\n" + target, sample, StringComparison.Ordinal);
+        var adjacent = sample.Replace("\n\n" + target, "\n" + target, StringComparison.Ordinal);
+        var log = scratch.Write("discover", adjacent);
+        TestBuildObserver.Verify(scratch.Root, "discover", AssemblyPath, Filter);
+        Assert.False(File.Exists(log));
+
+        // A forbidden target at this boundary must still be seen even if the expected target follows it.
+        var unexpected = adjacent.Replace(target, "Target \"Restore: (TargetId:2)\"\n" + target, StringComparison.Ordinal);
+        log = scratch.Write("discover", unexpected);
+        Assert.Throws<InvalidDataException>(() => TestBuildObserver.Verify(scratch.Root, "discover", AssemblyPath, Filter));
+        Assert.False(File.Exists(log));
+    }
+
     [Theory]
     [InlineData("Configuration = Release", "Configuration = Debug")]
     [InlineData("TargetPath = /src/bin/Release/net10.0/Fixture.dll", "TargetPath = /tmp/Fixture.dll")]

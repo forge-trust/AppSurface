@@ -17,22 +17,49 @@ internal sealed class TestPhaseTimings
 
     /// <summary>Gets or sets time spent reconciling the inventory and results.</summary>
     public long ReconciliationMilliseconds { get; set; }
+
+    /// <summary>Reads the three nonnegative durations shared by the counts display and the gate.</summary>
+    /// <remarks>Only the gate checks them against the outcome and total producer duration.</remarks>
+    internal static TestPhaseTimings Read(JsonElement row)
+    {
+        var timings = new TestPhaseTimings
+        {
+            DiscoveryMilliseconds = row.GetProperty("discoveryMilliseconds").GetInt64(),
+            ExecutionMilliseconds = row.GetProperty("executionMilliseconds").GetInt64(),
+            ReconciliationMilliseconds = row.GetProperty("reconciliationMilliseconds").GetInt64(),
+        };
+        if (timings.DiscoveryMilliseconds < 0 || timings.ExecutionMilliseconds < 0 || timings.ReconciliationMilliseconds < 0)
+        {
+            throw new JsonException("Negative test phase duration.");
+        }
+
+        return timings;
+    }
+
+    /// <summary>Appends the timing fields to the single protected project row in canonical order.</summary>
+    internal void Write(Utf8JsonWriter writer)
+    {
+        writer.WriteNumber("discoveryMilliseconds", DiscoveryMilliseconds);
+        writer.WriteNumber("executionMilliseconds", ExecutionMilliseconds);
+        writer.WriteNumber("reconciliationMilliseconds", ReconciliationMilliseconds);
+    }
 }
 
-/// <summary>Validates the version 2 prebuilt receipt after the caller verifies its artifact on disk.</summary>
+/// <summary>Additional fields required together for the single-project version 2 receipt.</summary>
+/// <param name="ProducerId">The selected test producer.</param>
+/// <param name="Binding">Digests of the build record and output inventory.</param>
+/// <param name="Framework">Single target framework from the protected build.</param>
+/// <param name="Timings">Durations for the selected project.</param>
 /// <remarks>
 /// Version 2 binds the ordinary project rows to a producer, protected record, inventory, Release configuration
 /// and framework. Each row also contains discovery, execution and reconciliation durations in milliseconds.
 /// The verifier cannot recover test identities from the receipt. Group selection hashes are checked for shape
 /// and for the known empty selection where applicable.
 /// </remarks>
-internal static class TestBuildReceipt
+internal sealed record TestBuildReceipt(
+    string ProducerId, EvidenceTestBuildBinding Binding, string Framework, TestPhaseTimings Timings)
 {
     private const int MaximumBytes = 1024 * 1024;
-
-    /// <summary>Checks for a canonical lowercase SHA-256 digest.</summary>
-    internal static bool IsSha256(string? value) =>
-        value is { Length: 64 } && value.All(static character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     /// <summary>Checks that a framework name is bounded and safe to include in a receipt.</summary>
     internal static bool IsFramework(string? value) =>
@@ -52,7 +79,7 @@ internal static class TestBuildReceipt
         {
             Require(bytes.Length is > 0 and <= MaximumBytes);
             var binding = plan.TestBuild;
-            Require(binding is not null && IsSha256(binding.RecordSha256) && IsSha256(binding.InventorySha256) && IsFramework(framework));
+            Require(binding is not null && binding.IsValid() && IsFramework(framework));
             Require(plan.Profile.Producers.Count == 1);
             var producer = plan.Profile.Producers[0];
             Require(producer.Kind == EvidenceTestProducerContract.Kind && producer.Id == result.ProducerId
@@ -77,7 +104,7 @@ internal static class TestBuildReceipt
             Require(minimum >= 1 && ValidCounts(counts, minimum, reason) && ValidSubReason(reason, subReason));
             if (declared.Group is not null)
             {
-                Require(selection is null || IsSha256(selection));
+                Require(selection is null || TestBuildIdentity.IsDigest(selection));
                 if (counts.Discovered > 0)
                 {
                     Require(selection is not null && selection != TestEvidenceProducer.ComputeSelectionSha256([]));
@@ -92,13 +119,7 @@ internal static class TestBuildReceipt
                 }
             }
 
-            var timings = new TestPhaseTimings
-            {
-                DiscoveryMilliseconds = row.GetProperty("discoveryMilliseconds").GetInt64(),
-                ExecutionMilliseconds = row.GetProperty("executionMilliseconds").GetInt64(),
-                ReconciliationMilliseconds = row.GetProperty("reconciliationMilliseconds").GetInt64(),
-            };
-            Require(timings.DiscoveryMilliseconds >= 0 && timings.ExecutionMilliseconds >= 0 && timings.ReconciliationMilliseconds >= 0);
+            var timings = TestPhaseTimings.Read(row);
             Require((decimal)timings.DiscoveryMilliseconds + timings.ExecutionMilliseconds + timings.ReconciliationMilliseconds <= result.ElapsedMilliseconds);
             Require(ValidTimings(reason, timings, counts));
 
@@ -119,7 +140,7 @@ internal static class TestBuildReceipt
 
             // Re-encoding rejects unknown, duplicate, missing, reordered and noncanonical fields as well as
             // mismatched identity, filter, minimum, group, configuration, framework and digests.
-            var canonical = TestEvidenceProducer.SerializeReceipt(projects, producer.Id, binding, framework, [timings]);
+            var canonical = TestEvidenceProducer.SerializeReceipt(projects, new TestBuildReceipt(producer.Id, binding, framework, timings));
             Require(bytes.Span.SequenceEqual(canonical));
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException

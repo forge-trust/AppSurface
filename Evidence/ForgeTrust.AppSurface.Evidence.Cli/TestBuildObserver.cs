@@ -84,27 +84,9 @@ internal static class TestBuildObserver
 
     private static void Observe(string log, string phase, string assemblyPath, string? filter, bool failedRun)
     {
-        var properties = new Dictionary<string, string>(StringComparer.Ordinal);
-        var taskId = "";
-        var activeTask = "";
-        var parameters = new Dictionary<string, string>(StringComparer.Ordinal);
-        var rootProject = "";
+        var evaluation = new ProjectEvaluation(phase, assemblyPath);
+        var execution = new Execution(phase, assemblyPath, filter, failedRun);
         var lastLine = "";
-        var readingProperties = false;
-        var readingImports = false;
-        var readingReferences = false;
-        var rootImportList = false;
-        var awaitingRootImports = false;
-        var rootTarget = false;
-        var rootRestore = false;
-        var rootCompile = false;
-        var compiledRoot = false;
-        var compiled = false;
-        var restored = false;
-        var built = false;
-        var testTasks = 0;
-        var completedTests = 0;
-        var compilerReferences = 0;
         var expectedSummary = failedRun ? "Build FAILED." : "Build succeeded.";
         var summarySeen = false;
         var errorsZero = false;
@@ -117,215 +99,25 @@ internal static class TestBuildObserver
                 lastLine = line;
             }
 
-            if (line == "Initial Properties:")
+            // A list ends at the first unindented line. That same line can start the next event.
+            if (evaluation.TryReadProperties(line) || evaluation.TryReadImport(line) || execution.TryReadReference(line))
             {
-                Require(!awaitingRootImports);
-                properties.Clear();
-                readingProperties = true;
                 continue;
-            }
-
-            if (readingProperties)
-            {
-                if (line.Length == 0 && properties.TryGetValue("MSBuildProjectFullPath", out var evaluatedProject)
-                    && !IsUnder(evaluatedProject, "/src"))
-                {
-                    readingProperties = false;
-                    continue;
-                }
-
-                if (line == "Initial Items:")
-                {
-                    readingProperties = false;
-                    if (properties.TryGetValue("MSBuildProjectFullPath", out var project) && IsUnder(project, "/src"))
-                    {
-                        Require(properties.GetValueOrDefault("Configuration") == "Release");
-                        Require(properties.GetValueOrDefault("MSBuildProvideImportedProjects") == "true");
-                        var framework = properties.GetValueOrDefault("TargetFramework") ?? "";
-                        var target = properties.GetValueOrDefault("TargetPath") ?? "";
-                        Require(IsSegment(framework) && IsUnder(target, "/src"));
-                        var directory = project[..project.LastIndexOf('/')];
-                        var parts = target.Split('/');
-                        Require(parts.Length >= 5 && parts[^4] == "bin" && parts[^3] == "Release"
-                            && parts[^2] == framework && parts[^1].EndsWith(".dll", StringComparison.Ordinal)
-                            && string.Join("/", parts[..^4]) == directory);
-                        if (target == assemblyPath && phase is "discover" or "run")
-                        {
-                            Require(properties.GetValueOrDefault("VSTestNoBuild") == "true");
-                        }
-                        if (target == assemblyPath)
-                        {
-                            Require(rootProject.Length == 0 || rootProject == project);
-                            rootProject = project;
-                        }
-
-                        awaitingRootImports = true;
-                    }
-
-                    continue;
-                }
-
-                var separator = line.IndexOf(" = ", StringComparison.Ordinal);
-                if (separator > 0)
-                {
-                    var name = line[..separator];
-                    if (name is "MSBuildProjectFullPath" or "Configuration" or "TargetFramework" or "TargetPath"
-                        or "MSBuildProvideImportedProjects" or "VSTestNoBuild")
-                    {
-                        Require(properties.TryAdd(name, line[(separator + 3)..]));
-                    }
-                }
-
-                continue;
-            }
-
-            if (readingImports)
-            {
-                if (line.StartsWith("    ", StringComparison.Ordinal))
-                {
-                    if (!line.StartsWith("        ", StringComparison.Ordinal))
-                    {
-                        Require(IsAllowedInput(line[4..]));
-                        rootImportList = true;
-                    }
-                    else if (line.TrimStart().StartsWith("ImportingProjectPath = ", StringComparison.Ordinal))
-                    {
-                        Require(IsAllowedInput(line.TrimStart()["ImportingProjectPath = ".Length..]));
-                    }
-
-                    continue;
-                }
-
-                Require(rootImportList);
-                readingImports = false;
-                awaitingRootImports = false;
-            }
-
-            if (readingReferences)
-            {
-                if (line.StartsWith("          ", StringComparison.Ordinal))
-                {
-                    if (!line.StartsWith("            ", StringComparison.Ordinal))
-                    {
-                        Require(IsAllowedInput(line[10..]));
-                        compilerReferences++;
-                    }
-
-                    continue;
-                }
-
-                readingReferences = false;
             }
 
             if (line == "MSBuildImportedProject")
             {
-                readingImports = true;
-                rootImportList = false;
+                evaluation.BeginImports();
                 continue;
             }
 
             var trimmed = line.TrimStart();
-            if (activeTask == "Csc" && trimmed == "References=")
+            if (execution.TryReadTask(trimmed))
             {
-                readingReferences = true;
                 continue;
             }
 
-            var start = TaskStart.Match(trimmed);
-            if (start.Success)
-            {
-                var name = start.Groups["name"].Value;
-                if (name is "Csc" or "RestoreTask" or "VSTestTask")
-                {
-                    Require(activeTask.Length == 0);
-                    activeTask = name;
-                    taskId = start.Groups["id"].Value;
-                    if (name == "Csc")
-                    {
-                        Require(phase == "build");
-                        compiled = true;
-                        compiledRoot |= rootCompile;
-                    }
-                    else if (name == "RestoreTask")
-                    {
-                        Require(phase == "restore");
-                        restored = true;
-                    }
-                    else
-                    {
-                        Require(phase is "discover" or "run");
-                        testTasks++;
-                        Require(testTasks == 1);
-                        parameters.Clear();
-                    }
-                }
-
-                continue;
-            }
-
-            var end = TaskEnd.Match(trimmed);
-            if (end.Success && end.Groups["name"].Value == activeTask)
-            {
-                Require(end.Groups["id"].Value == taskId);
-                Require(end.Groups["failure"].Success == (failedRun && phase == "run" && activeTask == "VSTestTask"));
-                if (activeTask == "VSTestTask")
-                {
-                    Require(parameters.GetValueOrDefault("TestFileFullPath") == assemblyPath);
-                    Require(parameters.GetValueOrDefault("VSTestTestCaseFilter") == filter);
-                    Require(phase == "discover"
-                        ? parameters.GetValueOrDefault("VSTestListTests") == "True"
-                        : !parameters.ContainsKey("VSTestListTests") || parameters["VSTestListTests"] == "False");
-                    completedTests++;
-                }
-
-                activeTask = "";
-                taskId = "";
-                continue;
-            }
-
-            if (activeTask == "VSTestTask")
-            {
-                var parameter = TaskParameter.Match(trimmed);
-                if (parameter.Success && parameter.Groups["id"].Value == taskId)
-                {
-                    var name = parameter.Groups["name"].Value;
-                    if (name is "TestFileFullPath" or "VSTestTestCaseFilter" or "VSTestListTests")
-                    {
-                        Require(parameters.TryAdd(name, parameter.Groups["value"].Value));
-                    }
-                }
-            }
-
-            // Target starts also catch incremental builds where the compiler or restore task was skipped.
-            var targetStart = trimmed.StartsWith("Target \"", StringComparison.Ordinal);
-            if (targetStart)
-            {
-                if (trimmed.Contains("Target \"Build: (TargetId:", StringComparison.Ordinal))
-                {
-                    Require(phase == "build");
-                    built |= trimmed.Contains($"from project \"{rootProject}\" (entry point)", StringComparison.Ordinal);
-                }
-                else if (trimmed.Contains("Target \"Restore: (TargetId:", StringComparison.Ordinal))
-                {
-                    Require(phase == "restore");
-                    rootRestore |= trimmed.Contains($"from project \"{rootProject}\" (entry point)", StringComparison.Ordinal);
-                }
-                else if (trimmed.Contains("Target \"CoreCompile: (TargetId:", StringComparison.Ordinal)
-                    || trimmed.Contains("Target \"Compile: (TargetId:", StringComparison.Ordinal))
-                {
-                    Require(phase == "build");
-                    if (trimmed.Contains("Target \"CoreCompile:", StringComparison.Ordinal))
-                    {
-                        rootCompile = trimmed.Contains($"from project \"{rootProject}\"", StringComparison.Ordinal);
-                    }
-                }
-                else if (trimmed.Contains("Target \"VSTest: (TargetId:", StringComparison.Ordinal))
-                {
-                    Require(phase is "discover" or "run");
-                    rootTarget |= trimmed.Contains($"from project \"{rootProject}\" (entry point)", StringComparison.Ordinal);
-                }
-            }
-
+            execution.ReadTarget(trimmed, evaluation.RootProject);
             if (trimmed.StartsWith("Resolved file path is \"", StringComparison.Ordinal))
             {
                 var close = trimmed.IndexOf('"', "Resolved file path is \"".Length);
@@ -340,14 +132,304 @@ internal static class TestBuildObserver
             errorsZero |= line.Trim() == "0 Error(s)";
         }
 
-        Require(rootProject.Length > 0 && !awaitingRootImports && !readingImports && activeTask.Length == 0);
+        evaluation.RequireComplete();
         Require(summarySeen && errorsZero && lastLine.StartsWith("Time Elapsed ", StringComparison.Ordinal));
-        Require(phase switch
+        execution.RequireComplete();
+    }
+
+    /// <summary>Checks project evaluations and requires an import list for each project under /src.</summary>
+    private sealed class ProjectEvaluation(string phase, string assemblyPath)
+    {
+        private readonly Dictionary<string, string> _properties = new(StringComparer.Ordinal);
+        private bool _readingProperties;
+        private bool _readingImports;
+        private bool _rootImportList;
+        private bool _awaitingRootImports;
+
+        internal string RootProject { get; private set; } = "";
+
+        internal bool TryReadProperties(string line)
         {
-            "restore" => rootRestore && restored && !compiled && testTasks == 0,
-            "build" => built && compiled && compiledRoot && compilerReferences > 0 && !restored && testTasks == 0,
-            _ => rootTarget && testTasks == 1 && completedTests == 1 && !compiled && !restored
-        });
+            if (line == "Initial Properties:")
+            {
+                Require(!_awaitingRootImports);
+                _properties.Clear();
+                _readingProperties = true;
+                return true;
+            }
+
+            if (!_readingProperties)
+            {
+                return false;
+            }
+
+            if (line.Length == 0 && _properties.TryGetValue("MSBuildProjectFullPath", out var evaluatedProject)
+                && !IsUnder(evaluatedProject, "/src"))
+            {
+                _readingProperties = false;
+                return true;
+            }
+
+            if (line == "Initial Items:")
+            {
+                _readingProperties = false;
+                CheckProject();
+                return true;
+            }
+
+            var separator = line.IndexOf(" = ", StringComparison.Ordinal);
+            if (separator > 0)
+            {
+                var name = line[..separator];
+                if (name is "MSBuildProjectFullPath" or "Configuration" or "TargetFramework" or "TargetPath"
+                    or "MSBuildProvideImportedProjects" or "VSTestNoBuild")
+                {
+                    Require(_properties.TryAdd(name, line[(separator + 3)..]));
+                }
+            }
+
+            return true;
+        }
+
+        private void CheckProject()
+        {
+            if (!_properties.TryGetValue("MSBuildProjectFullPath", out var project) || !IsUnder(project, "/src"))
+            {
+                return;
+            }
+
+            Require(_properties.GetValueOrDefault("Configuration") == "Release");
+            Require(_properties.GetValueOrDefault("MSBuildProvideImportedProjects") == "true");
+            var framework = _properties.GetValueOrDefault("TargetFramework") ?? "";
+            var target = _properties.GetValueOrDefault("TargetPath") ?? "";
+            Require(IsSegment(framework) && IsUnder(target, "/src"));
+            var directory = project[..project.LastIndexOf('/')];
+            var parts = target.Split('/');
+            Require(parts.Length >= 5 && parts[^4] == "bin" && parts[^3] == "Release"
+                && parts[^2] == framework && parts[^1].EndsWith(".dll", StringComparison.Ordinal)
+                && string.Join("/", parts[..^4]) == directory);
+            if (target == assemblyPath && phase is "discover" or "run")
+            {
+                Require(_properties.GetValueOrDefault("VSTestNoBuild") == "true");
+            }
+            if (target == assemblyPath)
+            {
+                Require(RootProject.Length == 0 || RootProject == project);
+                RootProject = project;
+            }
+
+            _awaitingRootImports = true;
+        }
+
+        internal void BeginImports()
+        {
+            _readingImports = true;
+            _rootImportList = false;
+        }
+
+        internal bool TryReadImport(string line)
+        {
+            if (!_readingImports)
+            {
+                return false;
+            }
+
+            if (line.StartsWith("    ", StringComparison.Ordinal))
+            {
+                if (!line.StartsWith("        ", StringComparison.Ordinal))
+                {
+                    Require(IsAllowedInput(line[4..]));
+                    _rootImportList = true;
+                }
+                else if (line.TrimStart().StartsWith("ImportingProjectPath = ", StringComparison.Ordinal))
+                {
+                    Require(IsAllowedInput(line.TrimStart()["ImportingProjectPath = ".Length..]));
+                }
+
+                return true;
+            }
+
+            Require(_rootImportList);
+            _readingImports = false;
+            _awaitingRootImports = false;
+            return false;
+        }
+
+        internal void RequireComplete() =>
+            Require(RootProject.Length > 0 && !_awaitingRootImports && !_readingImports);
+    }
+
+    /// <summary>Tracks task IDs and target provenance across the single-node diagnostic stream.</summary>
+    private sealed class Execution(string phase, string assemblyPath, string? filter, bool failedRun)
+    {
+        private readonly Dictionary<string, string> _parameters = new(StringComparer.Ordinal);
+        private string _taskId = "";
+        private string _activeTask = "";
+        private bool _readingReferences;
+        private int _compilerReferences;
+        private bool _rootTarget;
+        private bool _rootRestore;
+        private bool _rootCompile;
+        private bool _compiledRoot;
+        private bool _compiled;
+        private bool _restored;
+        private bool _built;
+        private int _testTasks;
+        private int _completedTests;
+
+        internal bool TryReadReference(string line)
+        {
+            if (!_readingReferences)
+            {
+                return false;
+            }
+
+            if (line.StartsWith("          ", StringComparison.Ordinal))
+            {
+                if (!line.StartsWith("            ", StringComparison.Ordinal))
+                {
+                    Require(IsAllowedInput(line[10..]));
+                    _compilerReferences++;
+                }
+
+                return true;
+            }
+
+            _readingReferences = false;
+            return false;
+        }
+
+        internal bool TryReadTask(string trimmed)
+        {
+            if (_activeTask == "Csc" && trimmed == "References=")
+            {
+                _readingReferences = true;
+                return true;
+            }
+
+            var start = TaskStart.Match(trimmed);
+            if (start.Success)
+            {
+                StartTask(start);
+                return true;
+            }
+
+            var end = TaskEnd.Match(trimmed);
+            if (end.Success && end.Groups["name"].Value == _activeTask)
+            {
+                EndTask(end);
+                return true;
+            }
+
+            if (_activeTask == "VSTestTask")
+            {
+                var parameter = TaskParameter.Match(trimmed);
+                if (parameter.Success && parameter.Groups["id"].Value == _taskId)
+                {
+                    var name = parameter.Groups["name"].Value;
+                    if (name is "TestFileFullPath" or "VSTestTestCaseFilter" or "VSTestListTests")
+                    {
+                        Require(_parameters.TryAdd(name, parameter.Groups["value"].Value));
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private void StartTask(Match start)
+        {
+            var name = start.Groups["name"].Value;
+            if (name is not ("Csc" or "RestoreTask" or "VSTestTask"))
+            {
+                return;
+            }
+
+            Require(_activeTask.Length == 0);
+            _activeTask = name;
+            _taskId = start.Groups["id"].Value;
+            if (name == "Csc")
+            {
+                Require(phase == "build");
+                _compiled = true;
+                _compiledRoot |= _rootCompile;
+            }
+            else if (name == "RestoreTask")
+            {
+                Require(phase == "restore");
+                _restored = true;
+            }
+            else
+            {
+                Require(phase is "discover" or "run");
+                _testTasks++;
+                Require(_testTasks == 1);
+                _parameters.Clear();
+            }
+        }
+
+        private void EndTask(Match end)
+        {
+            Require(end.Groups["id"].Value == _taskId);
+            Require(end.Groups["failure"].Success == (failedRun && phase == "run" && _activeTask == "VSTestTask"));
+            if (_activeTask == "VSTestTask")
+            {
+                Require(_parameters.GetValueOrDefault("TestFileFullPath") == assemblyPath);
+                Require(_parameters.GetValueOrDefault("VSTestTestCaseFilter") == filter);
+                Require(phase == "discover"
+                    ? _parameters.GetValueOrDefault("VSTestListTests") == "True"
+                    : !_parameters.ContainsKey("VSTestListTests") || _parameters["VSTestListTests"] == "False");
+                _completedTests++;
+            }
+
+            _activeTask = "";
+            _taskId = "";
+        }
+
+        internal void ReadTarget(string trimmed, string rootProject)
+        {
+            // Target starts also catch incremental builds where the compiler or restore task was skipped.
+            if (!trimmed.StartsWith("Target \"", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (trimmed.Contains("Target \"Build: (TargetId:", StringComparison.Ordinal))
+            {
+                Require(phase == "build");
+                _built |= trimmed.Contains($"from project \"{rootProject}\" (entry point)", StringComparison.Ordinal);
+            }
+            else if (trimmed.Contains("Target \"Restore: (TargetId:", StringComparison.Ordinal))
+            {
+                Require(phase == "restore");
+                _rootRestore |= trimmed.Contains($"from project \"{rootProject}\" (entry point)", StringComparison.Ordinal);
+            }
+            else if (trimmed.Contains("Target \"CoreCompile: (TargetId:", StringComparison.Ordinal)
+                || trimmed.Contains("Target \"Compile: (TargetId:", StringComparison.Ordinal))
+            {
+                Require(phase == "build");
+                if (trimmed.Contains("Target \"CoreCompile:", StringComparison.Ordinal))
+                {
+                    _rootCompile = trimmed.Contains($"from project \"{rootProject}\"", StringComparison.Ordinal);
+                }
+            }
+            else if (trimmed.Contains("Target \"VSTest: (TargetId:", StringComparison.Ordinal))
+            {
+                Require(phase is "discover" or "run");
+                _rootTarget |= trimmed.Contains($"from project \"{rootProject}\" (entry point)", StringComparison.Ordinal);
+            }
+        }
+
+        internal void RequireComplete()
+        {
+            Require(_activeTask.Length == 0);
+            Require(phase switch
+            {
+                "restore" => _rootRestore && _restored && !_compiled && _testTasks == 0,
+                "build" => _built && _compiled && _compiledRoot && _compilerReferences > 0 && !_restored && _testTasks == 0,
+                _ => _rootTarget && _testTasks == 1 && _completedTests == 1 && !_compiled && !_restored
+            });
+        }
     }
 
     private static bool IsPhase(string? phase) => phase is "restore" or "build" or "discover" or "run";

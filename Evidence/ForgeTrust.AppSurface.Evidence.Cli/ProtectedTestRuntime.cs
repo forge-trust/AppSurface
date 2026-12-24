@@ -123,10 +123,9 @@ internal static class ProtectedTestRuntime
             using var config = ReadJson(files[configName]);
             ValidateConfig(config.RootElement, framework!);
             using var deps = ReadJson(files[depsName]);
-            var managed = new HashSet<string>(StringComparer.Ordinal);
-            var native = new HashSet<string>(StringComparer.Ordinal);
-            var declaredVersions = new Dictionary<string, Version>(StringComparer.Ordinal);
-            ValidateDeps(deps.RootElement, framework!, assemblyName, files, managed, native, declaredVersions);
+            var manifest = ReadDependencies(deps.RootElement, framework!, assemblyName, files);
+            var managed = manifest.Managed;
+            var native = manifest.Native;
             Require(managed.Contains(assemblyName) && managed.Contains("testhost.dll"), "test host");
             Require(managed.Add(Adapter), "adapter collision");
 
@@ -154,7 +153,7 @@ internal static class ProtectedTestRuntime
                 var separator = name.LastIndexOf('/');
                 var culture = separator < 0 ? "" : name[..separator];
                 Require(identity.Culture == culture
-                    && (!declaredVersions.TryGetValue(name, out var declared) || identity.Version == declared),
+                    && (!manifest.DeclaredVersions.TryGetValue(name, out var declared) || identity.Version == declared),
                     "assembly culture or version");
                 var key = IdentityKey(identity.Name, identity.Culture);
                 Require(identities.TryAdd(key, identity), "managed collision");
@@ -169,7 +168,7 @@ internal static class ProtectedTestRuntime
             var version = frameworkOutput[..first];
             var frameworkHash = frameworkOutput[(first + 1)..second];
             Require(Version.TryParse(version, out var parsed) && parsed!.Build >= 0 && parsed.Revision < 0
-                && version.StartsWith(prefix + ".", StringComparison.Ordinal) && IsHash(frameworkHash), "framework version");
+                && version.StartsWith(prefix + ".", StringComparison.Ordinal) && TestBuildIdentity.IsDigest(frameworkHash), "framework version");
             using var frameworkDeps = ParseJson(Encoding.UTF8.GetBytes(frameworkOutput[(second + 1)..]));
             var frameworkAssemblies = ReadFrameworkAssemblies(frameworkDeps.RootElement, version);
             Require(identities.Keys.All(key => !frameworkAssemblies.ContainsKey(key)), "framework assembly collision");
@@ -329,9 +328,54 @@ internal static class ProtectedTestRuntime
         }
     }
 
-    private static void ValidateDeps(
-        JsonElement root, string framework, string assemblyName, Dictionary<string, string> files,
-        HashSet<string> managed, HashSet<string> native, Dictionary<string, Version> declaredVersions)
+    /// <summary>Assets declared by the application and checked against its sealed output directory.</summary>
+    private sealed class DependencyManifest
+    {
+        internal HashSet<string> Managed { get; } = new(StringComparer.Ordinal);
+        internal HashSet<string> Native { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<string, Version> DeclaredVersions { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Maps one asset to its output path, rejecting collisions across all libraries and kinds.</summary>
+        internal string AddAsset(string kind, JsonProperty asset, IReadOnlyDictionary<string, string> files)
+        {
+            Require(IsAsset(asset.Name), "asset path");
+            var parts = asset.Name.Split('/');
+            var filename = parts[^1];
+            string output;
+            if (kind == "resources")
+            {
+                Only(asset.Value, "locale");
+                var locale = String(asset.Value, "locale");
+                Require(IsPart(locale) && parts.Length >= 2 && parts[^2] == locale
+                    && filename.EndsWith(".resources.dll", StringComparison.Ordinal), "resource asset");
+                output = locale + "/" + filename;
+            }
+            else
+            {
+                Only(asset.Value, "assemblyVersion", "fileVersion");
+                Require(kind != "runtime" || filename.EndsWith(".dll", StringComparison.Ordinal), "runtime asset");
+                output = filename;
+                foreach (var property in asset.Value.EnumerateObject())
+                {
+                    Require(property.Value.ValueKind == JsonValueKind.String, "asset version");
+                    Require(Version.TryParse(property.Value.GetString(), out var parsed)
+                        && parsed.Revision >= 0, "asset version");
+                    if (property.Name == "assemblyVersion")
+                    {
+                        Require(kind == "runtime" && DeclaredVersions.TryAdd(output, parsed!), "asset version");
+                    }
+                }
+            }
+
+            var set = kind == "native" ? Native : Managed;
+            Require(files.ContainsKey(output) && set.Add(output)
+                && !(kind == "native" ? Managed : Native).Contains(output), "missing or ambiguous asset");
+            return output;
+        }
+    }
+
+    private static DependencyManifest ReadDependencies(
+        JsonElement root, string framework, string assemblyName, IReadOnlyDictionary<string, string> files)
     {
         Only(root, "runtimeTarget", "compilationOptions", "targets", "libraries");
         var target = root.GetProperty("runtimeTarget");
@@ -352,58 +396,21 @@ internal static class ProtectedTestRuntime
         var keys = entries.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
         Require(keys.Count > 0 && keys.Count <= MaxFiles
             && keys.SetEquals(libraries.EnumerateObject().Select(p => p.Name)), "library entries");
+        var manifest = new DependencyManifest();
         var libraryNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var edges = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         string? projectKey = null;
         var host = false;
-        var project = false;
         foreach (var entry in entries.EnumerateObject())
         {
             var key = entry.Name.Split('/');
             Require(key.Length == 2 && IsPart(key[0]) && IsPart(key[1]) && libraryNames.Add(key[0]), "library name");
-            var children = new List<string>();
-            edges.Add(entry.Name, children);
-            var metadata = libraries.GetProperty(entry.Name);
-            Only(metadata, "type", "serviceable", "sha512", "path", "hashPath");
-            var type = String(metadata, "type");
-            // A reviewed, copy-local assembly reference has no package entry. Its asset still has
-            // to resolve in the sealed output and match the managed identity declared here.
-            Require(type is "project" or "package" or "reference", "library type");
-            Require(metadata.GetProperty("serviceable").ValueKind is JsonValueKind.True or JsonValueKind.False,
-                "library metadata");
-            var packageHash = String(metadata, "sha512");
-            if (type == "package")
-            {
-                var package = key[0].ToLowerInvariant();
-                var version = key[1].ToLowerInvariant();
-                Require(String(metadata, "path") == package + "/" + version
-                    && String(metadata, "hashPath") == package + "." + version + ".nupkg.sha512"
-                    && packageHash.StartsWith("sha512-", StringComparison.Ordinal)
-                    && Convert.FromBase64String(packageHash[7..]).Length == 64, "package path or hash");
-            }
-            else
-            {
-                Require(packageHash == "" && !metadata.TryGetProperty("path", out _)
-                    && !metadata.TryGetProperty("hashPath", out _), "project path");
-            }
-
-            var value = entry.Value;
-            Only(value, "dependencies", "runtime", "native", "resources");
-            if (value.TryGetProperty("dependencies", out var dependencies))
-            {
-                Require(dependencies.ValueKind == JsonValueKind.Object, "dependencies");
-                foreach (var dependency in dependencies.EnumerateObject())
-                {
-                    Require(IsPart(dependency.Name) && dependency.Value.ValueKind == JsonValueKind.String
-                        && IsPart(dependency.Value.GetString()!) && keys.Contains(dependency.Name + "/" + dependency.Value.GetString()),
-                        "dependency");
-                    children.Add(dependency.Name + "/" + dependency.Value.GetString());
-                }
-            }
+            var type = ReadLibraryType(libraries.GetProperty(entry.Name), key[0], key[1]);
+            edges.Add(entry.Name, ReadDependenciesOfLibrary(entry.Value, keys));
 
             foreach (var kind in new[] { "runtime", "native", "resources" })
             {
-                if (!value.TryGetProperty(kind, out var assets))
+                if (!entry.Value.TryGetProperty(kind, out var assets))
                 {
                     continue;
                 }
@@ -411,38 +418,7 @@ internal static class ProtectedTestRuntime
                 Require(assets.ValueKind == JsonValueKind.Object, "assets");
                 foreach (var asset in assets.EnumerateObject())
                 {
-                    Require(IsAsset(asset.Name), "asset path");
-                    var parts = asset.Name.Split('/');
-                    var filename = parts[^1];
-                    string output;
-                    if (kind == "resources")
-                    {
-                        Only(asset.Value, "locale");
-                        var locale = String(asset.Value, "locale");
-                        Require(IsPart(locale) && parts.Length >= 2 && parts[^2] == locale
-                            && filename.EndsWith(".resources.dll", StringComparison.Ordinal), "resource asset");
-                        output = locale + "/" + filename;
-                    }
-                    else
-                    {
-                        Only(asset.Value, "assemblyVersion", "fileVersion");
-                        Require(kind != "runtime" || filename.EndsWith(".dll", StringComparison.Ordinal), "runtime asset");
-                        output = filename;
-                        foreach (var property in asset.Value.EnumerateObject())
-                        {
-                            Require(property.Value.ValueKind == JsonValueKind.String, "asset version");
-                            Require(Version.TryParse(property.Value.GetString(), out var parsed)
-                                && parsed.Revision >= 0, "asset version");
-                            if (property.Name == "assemblyVersion")
-                            {
-                                Require(kind == "runtime" && declaredVersions.TryAdd(output, parsed!), "asset version");
-                            }
-                        }
-                    }
-
-                    var set = kind == "native" ? native : managed;
-                    Require(files.ContainsKey(output) && set.Add(output)
-                        && !(kind == "native" ? managed : native).Contains(output), "missing or ambiguous asset");
+                    var output = manifest.AddAsset(kind, asset, files);
                     if (output == "testhost.dll")
                     {
                         Require(key[0] == "Microsoft.TestPlatform.TestHost" && type == "package", "test host origin");
@@ -452,17 +428,69 @@ internal static class ProtectedTestRuntime
                     if (output == assemblyName)
                     {
                         Require(type == "project" && kind == "runtime", "test assembly origin");
-                        project = true;
                         projectKey = entry.Name;
                     }
                 }
             }
         }
 
-        Require(host && project, "test host or project");
+        Require(host && projectKey is not null, "test host or project");
+        RequireReachableLibraries(projectKey!, edges);
+        return manifest;
+    }
+
+    private static string ReadLibraryType(JsonElement metadata, string name, string versionText)
+    {
+        Only(metadata, "type", "serviceable", "sha512", "path", "hashPath");
+        var type = String(metadata, "type");
+        // A reviewed, copy-local assembly reference has no package entry. Its asset still has
+        // to resolve in the sealed output and match the managed identity declared here.
+        Require(type is "project" or "package" or "reference", "library type");
+        Require(metadata.GetProperty("serviceable").ValueKind is JsonValueKind.True or JsonValueKind.False,
+            "library metadata");
+        var packageHash = String(metadata, "sha512");
+        if (type == "package")
+        {
+            var package = name.ToLowerInvariant();
+            var version = versionText.ToLowerInvariant();
+            Require(String(metadata, "path") == package + "/" + version
+                && String(metadata, "hashPath") == package + "." + version + ".nupkg.sha512"
+                && packageHash.StartsWith("sha512-", StringComparison.Ordinal)
+                && Convert.FromBase64String(packageHash[7..]).Length == 64, "package path or hash");
+        }
+        else
+        {
+            Require(packageHash == "" && !metadata.TryGetProperty("path", out _)
+                && !metadata.TryGetProperty("hashPath", out _), "project path");
+        }
+
+        return type;
+    }
+
+    private static List<string> ReadDependenciesOfLibrary(JsonElement value, HashSet<string> keys)
+    {
+        var children = new List<string>();
+        Only(value, "dependencies", "runtime", "native", "resources");
+        if (value.TryGetProperty("dependencies", out var dependencies))
+        {
+            Require(dependencies.ValueKind == JsonValueKind.Object, "dependencies");
+            foreach (var dependency in dependencies.EnumerateObject())
+            {
+                Require(IsPart(dependency.Name) && dependency.Value.ValueKind == JsonValueKind.String
+                    && IsPart(dependency.Value.GetString()!) && keys.Contains(dependency.Name + "/" + dependency.Value.GetString()),
+                    "dependency");
+                children.Add(dependency.Name + "/" + dependency.Value.GetString());
+            }
+        }
+
+        return children;
+    }
+
+    private static void RequireReachableLibraries(string projectKey, Dictionary<string, List<string>> edges)
+    {
         var reached = new HashSet<string>(StringComparer.Ordinal);
         var pending = new Stack<string>();
-        pending.Push(projectKey!);
+        pending.Push(projectKey);
         while (pending.TryPop(out var key))
         {
             if (reached.Add(key))
@@ -474,7 +502,7 @@ internal static class ProtectedTestRuntime
             }
         }
 
-        Require(reached.Count == keys.Count, "unreachable library");
+        Require(reached.Count == edges.Count, "unreachable library");
     }
 
     private static Dictionary<string, Version> ReadFrameworkAssemblies(JsonElement root, string version)
@@ -527,7 +555,7 @@ internal static class ProtectedTestRuntime
         foreach (var line in output!.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var parts = line.Split(' ');
-            Require(parts.Length == 3 && IsHash(parts[0]) && names.Contains(parts[2])
+            Require(parts.Length == 3 && TestBuildIdentity.IsDigest(parts[0]) && names.Contains(parts[2])
                 && int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var size)
                 && size > 0 && size <= maxAssemblySize, "framework hash");
             var length = int.Parse(parts[1], CultureInfo.InvariantCulture);
@@ -699,8 +727,6 @@ internal static class ProtectedTestRuntime
     private static bool IsPart(string value) => value.Length is > 0 and <= 255 && value is not "." and not ".." && SafePart.IsMatch(value);
 
     private static bool IsAsset(string value) => value.Length is > 0 and <= 512 && value.Split('/').All(IsPart);
-
-    private static bool IsHash(string value) => value.Length == 64 && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     private static void Add(IncrementalHash hash, string value)
     {

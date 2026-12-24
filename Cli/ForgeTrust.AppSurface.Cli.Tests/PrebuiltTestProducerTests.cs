@@ -96,6 +96,8 @@ public sealed class PrebuiltTestProducerTests
     [InlineData("stale", "ResultsMissingOrStale", EvidenceProducerOutcome.Unavailable, 3)]
     [InlineData("incomplete", "RunAborted", EvidenceProducerOutcome.Failed, 3)]
     [InlineData("framework", "MultiTargetUnsupported", EvidenceProducerOutcome.Unavailable, 1)]
+    [InlineData("padded-framework", "MultiTargetUnsupported", EvidenceProducerOutcome.Unavailable, 1)]
+    [InlineData("framework-list", "MultiTargetUnsupported", EvidenceProducerOutcome.Unavailable, 1)]
     [InlineData("settings", "RunSettingsUnsupported", EvidenceProducerOutcome.Unavailable, 1)]
     [InlineData("runner", "UnsupportedRunner", EvidenceProducerOutcome.Unavailable, 1)]
     [InlineData("evaluation", "BuildFailed", EvidenceProducerOutcome.Failed, 1)]
@@ -595,7 +597,8 @@ public sealed class PrebuiltTestProducerTests
             Diagnostic = TestEvidenceProducer.FormatDiagnostic([project]),
             ElapsedMilliseconds = 1000,
         };
-        var bytes = TestEvidenceProducer.SerializeReceipt([project], fixture.Declaration.Id, fixture.Binding, Framework, [timings]);
+        var receipt = new TestBuildReceipt(fixture.Declaration.Id, fixture.Binding, Framework, timings);
+        var bytes = TestEvidenceProducer.SerializeReceipt([project], receipt);
         if (valid)
         {
             TestBuildReceipt.Verify(bytes, fixture.Plan, claim, Framework);
@@ -685,13 +688,18 @@ public sealed class PrebuiltTestProducerTests
 
             if (request.Arguments[0] == "msbuild")
             {
-                var framework = scenario == "framework" ? "net9.0" : Framework;
+                var framework = scenario switch
+                {
+                    "framework" => "net9.0",
+                    "padded-framework" => Framework + " ",
+                    _ => Framework,
+                };
                 var properties = JsonSerializer.Serialize(new
                 {
                     Properties = new
                     {
                         TargetFramework = framework,
-                        TargetFrameworks = "",
+                        TargetFrameworks = scenario == "framework-list" ? Framework : "",
                         RunSettingsFilePath = scenario == "settings" ? "private.runsettings" : "",
                         VSTestSetting = "",
                         TestingPlatformDotnetTestSupport = scenario == "runner" ? "true" : "false",

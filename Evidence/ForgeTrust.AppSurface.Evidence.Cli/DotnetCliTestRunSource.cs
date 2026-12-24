@@ -148,17 +148,18 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.ToolchainUnavailable, Detail = $"dotnet host '{_dotnetPath}'" };
         }
 
-        if (result.ExitCode != 0 || !TryReadProperties(result.StandardOutput, out var properties, out var usesVsTestSetting))
+        if (result.ExitCode != 0 || ReadProperties(result.StandardOutput) is not { } evaluation)
         {
             return step with { Failure = TestRunReason.BuildFailed, Detail = "the project could not be evaluated" };
         }
 
+        var (properties, usesVsTestSetting, matchesFramework) = evaluation;
         if (properties.DeclaresTargetFrameworks && properties.TargetFrameworks.Count > 1)
         {
             return step with { Failure = TestRunReason.MultiTargetUnsupported, Detail = string.Join(';', properties.TargetFrameworks) };
         }
 
-        if (_expectedFramework is not null && !HasExpectedFramework(result.StandardOutput, _expectedFramework))
+        if (!matchesFramework)
         {
             return step with { Failure = TestRunReason.MultiTargetUnsupported };
         }
@@ -402,11 +403,9 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         return project.Filter is null ? arguments : [.. arguments, "--filter", project.Filter];
     }
 
-    private static bool HasExpectedFramework(string output, string expected)
+    private static bool HasExpectedFramework(JsonElement properties, string expected)
     {
-        // TryReadProperties has already validated the JSON shape.
-        using var document = JsonDocument.Parse(output);
-        var properties = document.RootElement.GetProperty("Properties");
+        // The ordinary probe trims framework names. A protected run requires the exact single target.
         return properties.TryGetProperty("TargetFramework", out var framework)
             && framework.ValueKind == JsonValueKind.String
             && string.Equals(framework.GetString(), expected, StringComparison.Ordinal)
@@ -434,10 +433,8 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         result.StandardOutput.Contains(text, StringComparison.OrdinalIgnoreCase)
         || result.StandardError.Contains(text, StringComparison.OrdinalIgnoreCase);
 
-    private static bool TryReadProperties(string standardOutput, out VsTestEvaluatedProperties properties, out bool usesVsTestSetting)
+    private (VsTestEvaluatedProperties Properties, bool UsesVsTestSetting, bool MatchesFramework)? ReadProperties(string standardOutput)
     {
-        properties = new VsTestEvaluatedProperties(false, [], false, null);
-        usesVsTestSetting = false;
         try
         {
             using var document = JsonDocument.Parse(standardOutput);
@@ -445,18 +442,18 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
                 || !document.RootElement.TryGetProperty("Properties", out var element)
                 || element.ValueKind != JsonValueKind.Object)
             {
-                return false;
+                return null;
             }
 
-            properties = VsTestRunnerProbe.ReadEvaluatedProperties(element);
-            usesVsTestSetting = element.TryGetProperty("VSTestSetting", out var setting)
+            var properties = VsTestRunnerProbe.ReadEvaluatedProperties(element);
+            var usesVsTestSetting = element.TryGetProperty("VSTestSetting", out var setting)
                 && setting.ValueKind == JsonValueKind.String
                 && !string.IsNullOrWhiteSpace(setting.GetString());
-            return true;
+            return (properties, usesVsTestSetting, _expectedFramework is null || HasExpectedFramework(element, _expectedFramework));
         }
         catch (JsonException)
         {
-            return false;
+            return null;
         }
     }
 }

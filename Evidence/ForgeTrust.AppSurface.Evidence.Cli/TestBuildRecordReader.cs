@@ -34,6 +34,7 @@ internal sealed record TestBuildIdentity(string Repository, string Run, string A
         return value;
     }
 
+    /// <summary>Checks a lowercase hexadecimal SHA-256 value or a 40-character Git object ID.</summary>
     internal static bool IsDigest(string? value, int length = 64) =>
         value?.Length == length && value.All(char.IsAsciiHexDigitLower);
 }

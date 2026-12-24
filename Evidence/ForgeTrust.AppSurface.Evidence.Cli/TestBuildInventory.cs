@@ -45,15 +45,17 @@ internal static class TestBuildInventory
             CheckAncestors(roots[i]);
             for (var j = 0; j < i; ++j)
             {
-                if (Contains(roots[i], roots[j]) || Contains(roots[j], roots[i]))
+                if (RootsOverlap(roots[i], roots[j]))
                     throw new InvalidDataException("Protected directories must be disjoint.");
             }
         }
-
-        static bool Contains(string parent, string child) =>
-            child.Equals(parent, StringComparison.OrdinalIgnoreCase)
-            || child.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>Checks normalized host roots for equality or nesting, including case aliases on macOS.</summary>
+    internal static bool RootsOverlap(string left, string right) =>
+        string.Equals(left, right, StringComparison.OrdinalIgnoreCase)
+        || left.StartsWith(right + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+        || right.StartsWith(left + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Atomically claims a fresh private directory without adopting existing files or empty roots.</summary>
     internal static void Claim(string path)
