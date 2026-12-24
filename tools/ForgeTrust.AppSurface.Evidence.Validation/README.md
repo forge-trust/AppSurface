@@ -294,7 +294,7 @@ to a different checkout, index, or object store.
 
 Planning happens before the CLI candidate build, full solution coverage and package validation.
 Reviewed documentation-only changes avoid all four producers. Test-only changes collect full solution
-coverage. Keycloak test changes select the required ARM64 supplements on CI pull requests. Other test-only changes use the direct Codecov-mode patch gate. Ordinary source changes collect
+coverage. Keycloak test changes select the required [ARM64 supplements](../../guides/coverage-fan-in.md#keycloak-native-coverage) on pull requests and pushes to main. Other test-only changes use the direct Codecov-mode patch gate. Ordinary source changes collect
 coverage and package checks; on CI pull requests this producer union also selects the native coverage
 supplement. Package metadata changes collect package checks.
 The Durable template's packaged test directory selects both coverage and package checks: repository
@@ -429,8 +429,7 @@ The [planner](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) c
 rename. This policy opts into `combineProfiles`: mixed changes select the union of their required
 producers and obligations. Identical declarations are deduplicated; conflicting IDs fail planning.
 Documentation plus a test edit therefore requires coverage without unrelated package checks. Keycloak
-test-only coverage also selects native fan-in on CI pull requests; other test-only coverage selections do
-not. The source-code profile combines coverage and package checks and does select native fan-in on CI pull requests.
+test-only coverage selects native fan-in on pull requests and pushes. The [replay fixtures](../../guides/coverage-fan-in.md#diagnosing-consecutive-keycloak-merges) also select it on pushes. The source-code profile combines coverage and package checks and does select native fan-in on CI pull requests.
 Unmatched files still select the conservative profile, and policy edits cannot exempt themselves.
 New exceptions deserve the same review as test exemptions. Packaged README changes require package
 documentation verification; the root README and explicitly listed authored guides are exempt.
@@ -545,7 +544,7 @@ the conservative profile, so the repository-wide aggregate gate still runs after
 requests pass `--full-coverage false`. The `coverage-evidence-plan` job makes that event decision once and
 exports it as its `full_coverage` output; the build job reads the output instead of re-deriving it, because a
 plan and run that disagree derive different lane policy IDs. Locally, `local` follows the policy selection; add
-`--scope coverage --full-coverage true` to reproduce the main-branch gate.
+`--scope coverage --full-coverage true` to reproduce the single-host portion of the main-branch gate.
 
 **Pitfalls.**
 
@@ -586,22 +585,22 @@ The native producer inventory publishes `v3DiffPolicyId` for hosted capture step
 producer uses that same [screenshot diff policy](../../guides/coverage-fan-in.md#screenshot-baseline-updates)
 and checks its ID and the accepted patch hash in the verified diff metadata. Only v3 capture and fan-in
 pass the policy ID to Dogfood.
-The checked-in `build.yml` PR-native path explicitly selects v3 with
-`--native-coverage-contract-version 3`, paired with the full pinned event PR base in AppSurface's 40-digit
+The [hosted native route](../../guides/coverage-fan-in.md#current-ci-path) selects v3 with
+`--native-coverage-contract-version 3`, paired with the full event PR base or Keycloak push `before` commit in AppSurface's 40-digit
 lowercase SHA-1 format and the selected [evidence attempt](#rerunning-failed-coverage-jobs) capture set. One closed shared producer inventory defines the three Linux, Windows and macOS CLI baseline captures plus the two optional Keycloak ARM64 captures. It supplies the expected producer IDs and count, as well as Dogfood project and filter policy. The solution-collection job publishes the baseline Linux capture, and the workflow matrix runs the other selected producers. The installed CLI must accept the fan-in and
 then verify it independently in read-only mode. The validator checks and retains the typed primary and
 composed patch applicability with its bound diff and acceptance proof under the producer evidence. The
 acceptance receipt must use the same schema version as the verified CLI result. For v3, the retained diff
 metadata must name `appsurface-visual-baseline-png-v1` and carry the hash of the accepted patch. V3
 `notApplicable` is valid only when the accepted collector reported no patch points for that dimension; it
-does not certify that changed code is non-executable or allow a narrower producer inventory. The existing
-95/85 thresholds, 0.5-point tolerance, Codecov mode, instrumentation, producer selection and required jobs
-are unchanged. Non-Keycloak test-only PRs and qualifying tool updates use the direct patch gate; Keycloak test-only PRs select native fan-in. Aggregate-only main runs remain aggregate-only,
-and local paths keep their existing behavior. The reusable installed [schema-v2-default, v3-opt-in fan-in
+does not certify that changed code is non-executable or allow a narrower producer inventory. The 95/85 thresholds, 0.5-point tolerance, Codecov mode and instrumentation apply on both routes.
+On a selected Keycloak push, planning checks the collected head and base against the event SHA and `before`.
+A missing or inconsistent range fails planning. The `before` commit must also be an ancestor of the head so
+the v3 merge-base diff matches the push range. Other pushes and manual runs keep the primary aggregate gate alone. The reusable installed [schema-v2-default, v3-opt-in fan-in
 commands](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-fan-in) and the repository
 [Dogfood adapter](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md) retain their v2 defaults and
 historical behavior. See the [v3 rollout section](../../guides/coverage-fan-in.md#rollout-qualification) for deployment qualification requirements and status.
-Main baseline runs enforce aggregate coverage without inventing a PR patch. Reports and diagnostics live
+Reports and diagnostics live
 under `coverage/`, with optional `coverage-fanin/` request/result files and `primary/`, `native-*`, `composed/` and `accepted/` children. Non-Keycloak test-only PRs and qualifying tool updates
 run the direct patch gate and do not produce those fan-in directories; Keycloak test-only PRs and source-code-plus-package PRs require
 the selected native captures and fan-in verification.
@@ -677,7 +676,7 @@ If GitHub cancels the job first, diagnostics can be lost. See the
 Coverage commands inside a `run`, including local collection, keep their 90-minute limit and the
 producer deadline in the [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
 
-Selected Keycloak pull-request lanes pass `--include-keycloak-native true` during collection. After the
+Selected Keycloak PR and push lanes pass `--include-keycloak-native true` during collection. After the
 complete Release suite succeeds and the checkout is rechecked, collection copies the three fixed Keycloak
 assemblies and matching PDBs from the `Auth.Aspire.Keycloak.Tests` output into
 `coverage/compiler-symbols`. Before publication, the receipt writer verifies the exact staged files
@@ -1043,13 +1042,14 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 `requiresCoverage`, `requiresSolutionCoverage`, `requiresScopedCoverage`, `scopedCoverageIncludesTransport`,
 `requiresNativeCoverage`, `requiresKeycloakNativeCoverage`, `useV3FanIn`,
 `includeKeycloakNativeCoverage`, `requiresPackageChecks`, `producerIds`) and
-`evidence-summary.md` into a fresh directory. `requiresNativeCoverage` reflects the root policy selection:
-it is true when `solution-coverage` and at least one other producer are selected, except for the
-[tool-manifest-only inventory](#tool-manifest-coverage-selection). CI uses it to select the
-native matrix. `--full-coverage` keeps the matrix selection for the same changes on main and on a pull request.
-Non-Keycloak test-only changes and qualifying tool updates use the direct patch gate. Keycloak test-only
-changes select the ARM64 native path. `useV3FanIn` is true when native coverage is required on a pull request.
-`includeKeycloakNativeCoverage` is true when that v3 route requires the Keycloak lanes.
+`evidence-summary.md` into a fresh directory. `requiresNativeCoverage` selects the matrix from the unforced root
+plan. It is true for Keycloak coverage or for solution coverage with another non-scoped producer outside
+the [tool-manifest exception](#tool-manifest-coverage-selection). `--full-coverage` alone never selects the matrix.
+`useV3FanIn` is true for PRs requiring native coverage and for pushes requiring Keycloak coverage.
+`includeKeycloakNativeCoverage` selects the two ARM64 captures and primary symbols for Keycloak PRs and pushes.
+The [Keycloak route](../../guides/coverage-fan-in.md#keycloak-native-coverage) checks both sides of renames.
+It includes `tests/keycloak-identity-feasibility/` on pushes so that an older Codecov comparison base still
+sees fresh native measurements. An absent event name or manual dispatch does not select v3.
 `run` requires that exact plan and independently resolves
 the policy and paths again before executing only its selected registrations through EvidenceHost. It
 writes the same plan/selection/summary plus `evidence-manifest.json` and declared artifacts. For an explicit
@@ -1297,7 +1297,7 @@ A verified `TargetedComplete` result or an explicitly selected `NoEvidenceRequir
 
 `--fan-in-request /absolute/trusted-request.json` adds a required producer using [native fan-in verification](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/README.md#verified-coverage-fan-in). Supply the trusted expected source commit/tree, SDK, Release/Debug configuration, workflow run and attempt, full solution project inventory, primary capture, exactly three native captures, composed reports and gate JSON. The request is trusted configuration, not an automatically authenticated attestation.
 
-The verifier checks every input hash and recomputes composition. The independently required full-solution 95/85 aggregate gate and historical v1 patch gate retain the repository's 0.5-point tolerance, Codecov patch mode and nonempty, nondecreasing measurable patch denominators. Native-only points cannot be discarded. Restored or historical reports cannot be relabeled as current evidence. This `--fan-in-request` option retains the historical schema-v1 compatibility contract. For the checked-in [build.yml PR-native path](../../guides/coverage-fan-in.md#rollout-qualification), the repository validator selects v3 with `--native-coverage-contract-version 3` and pairs it with the full pinned event PR base and the selected current-attempt native captures. Keycloak coverage requires the three CLI captures and two ARM64 captures. The installed CLI acceptance and separate read-only verification must agree on the complete typed applicability and retained diff proof. The validator option defaults to v2 for compatibility callers; the installed CLI and Dogfood defaults and historical v1/v2 behavior also remain unchanged. V1, v2 and v3 captures cannot mix or be relabeled.
+The verifier checks every input hash and recomputes composition. The independently required full-solution 95/85 aggregate gate and historical v1 patch gate retain the repository's 0.5-point tolerance, Codecov patch mode and nonempty, nondecreasing measurable patch denominators. Native-only points cannot be discarded. Restored or historical reports cannot be relabeled as current evidence. This `--fan-in-request` option retains the historical schema-v1 compatibility contract. For the checked-in [build.yml native path](../../guides/coverage-fan-in.md#current-ci-path), the repository validator selects v3 with `--native-coverage-contract-version 3` and pairs it with the full pinned event base and the selected current-attempt native captures. Keycloak coverage requires the three CLI captures and two ARM64 captures. The installed CLI acceptance and separate read-only verification must agree on the complete typed applicability and retained diff proof. The validator option defaults to v2 for compatibility callers; the installed CLI and Dogfood defaults and historical v1/v2 behavior also remain unchanged. V1, v2 and v3 captures cannot mix or be relabeled.
 
 The packed-storage fixture writes its explicit retention policy with owner-only access: mode `0600` on Unix and a protected current-user ACL on Windows. This satisfies the existing [private storage contract](../../guides/coverage-storage.md); it does not relax policy-file access validation. Failure artifacts redact the owned workspace path and retain at most 16 KiB of UTF-8 bytes per captured output stream, keeping the most recent complete UTF-8 text. External consumer output remains withheld. A size cap is not general secret redaction: do not pass secrets to fixture commands, because other failure details can appear in CI logs. Installed CLI assembly identity is checked only beneath the installed tool path private `.store`; at least one candidate must exist and every matching assembly must match the package archive hash, so workspace decoys cannot mask a mismatch.
 

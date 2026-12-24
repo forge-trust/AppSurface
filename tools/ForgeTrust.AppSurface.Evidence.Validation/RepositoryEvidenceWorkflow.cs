@@ -477,16 +477,22 @@ internal static class RepositoryEvidenceWorkflow
     internal static bool RequiresPackage(EvidenceProfile profile) =>
         profile.Producers.Any(producer => producer.Id is EvidenceProducerCatalog.PackedStorageId or EvidenceProducerCatalog.InstalledConsumerId);
 
-    private static bool RequiresKeycloakNativeCoverage(EvidencePlan plan) =>
+    /// <summary>
+    /// Select both ARM64 captures for Keycloak coverage. On pushes, include replay fixtures because
+    /// Codecov may compare their full report with a commit preceding the last worker change.
+    /// </summary>
+    private static bool RequiresKeycloakNativeCoverage(EvidencePlan plan, bool includeReplayFixtures) =>
         RequiresCoverage(plan.Profile)
-        && plan.ChangedPaths.Any(path => IsKeycloakCoveragePath(path.Path) || IsKeycloakCoveragePath(path.PreviousPath));
+        && plan.ChangedPaths.Any(path => IsKeycloakCoveragePath(path.Path, includeReplayFixtures)
+            || IsKeycloakCoveragePath(path.PreviousPath, includeReplayFixtures));
 
-    private static bool IsKeycloakCoveragePath(string? path) => path is not null
+    private static bool IsKeycloakCoveragePath(string? path, bool includeReplayFixtures) => path is not null
         && (path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/", StringComparison.OrdinalIgnoreCase)
             || path.StartsWith(NativeCoverageProducerInventory.KeycloakAdapterTestDirectory + "/", StringComparison.OrdinalIgnoreCase)
             || path.StartsWith("Auth/ForgeTrust.AppSurface.Auth.Keycloak/", StringComparison.OrdinalIgnoreCase)
             || path.StartsWith(NativeCoverageProducerInventory.KeycloakCoreTestDirectory + "/", StringComparison.OrdinalIgnoreCase)
-            || path.StartsWith("examples/auth-aspire-keycloak-", StringComparison.OrdinalIgnoreCase));
+            || path.StartsWith("examples/auth-aspire-keycloak-", StringComparison.OrdinalIgnoreCase)
+            || (includeReplayFixtures && path.StartsWith("tests/keycloak-identity-feasibility/", StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>
     /// Identifies an existing local tool manifest update with optional new, direct Markdown release entries.
@@ -544,13 +550,19 @@ internal static class RepositoryEvidenceWorkflow
         {
             _root = root;
             _hasSolutionCoverage = root.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
-            _requiresKeycloakNativeCoverage = RequiresKeycloakNativeCoverage(root);
+            var eventName = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME");
+            _requiresKeycloakNativeCoverage = RequiresKeycloakNativeCoverage(root, includeReplayFixtures: eventName == "push");
             // The matrix follows the unforced root decision, even when the coverage lane is forced on main.
             _requiresNativeCoverage = _requiresKeycloakNativeCoverage || (_hasSolutionCoverage
                 && root.Profile.Producers.Any(producer => producer.Id != EvidenceProducerCatalog.SolutionCoverageId
                     && !ScopedCoverageProducer.IsScoped(producer))
                 && !IsToolManifestOnlyChange(root.ChangedPaths));
-            _useV3FanIn = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "pull_request" && _requiresNativeCoverage;
+            _useV3FanIn = eventName switch
+            {
+                "pull_request" => _requiresNativeCoverage,
+                "push" => _requiresKeycloakNativeCoverage,
+                _ => false,
+            };
         }
 
         // Native lifecycle ownership follows the effective coverage lane, including Keycloak promotion.
@@ -566,7 +578,7 @@ internal static class RepositoryEvidenceWorkflow
                 throw new ValidationUsageException("--native-coverage-contract-version requires a plan that selects solution coverage.");
             if (request.Operation == RepositoryEvidenceOperation.Run && _useV3FanIn && _requiresKeycloakNativeCoverage
                 && selectsSolution && !hasLocalSourceVerification && version != 3)
-                throw new ValidationUsageException("Selected Keycloak pull-request coverage requires native v3 captures.");
+                throw new ValidationUsageException("Selected Keycloak coverage requires native v3 captures.");
             return version;
         }
 
