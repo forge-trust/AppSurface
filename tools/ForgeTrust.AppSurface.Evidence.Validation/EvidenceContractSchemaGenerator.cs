@@ -11,31 +11,51 @@ internal static class EvidenceContractSchemaGenerator
     private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true, NewLine = "\n" };
     private static readonly JsonDocumentOptions UniquePropertyOptions = new() { AllowDuplicateProperties = false };
 
-    /// <summary>Writes the generated 1.2 schema from the 1.1 schema and its checked-in overlay.</summary>
+    /// <summary>Writes the generated 1.2 and 1.3 schemas from the 1.1 schema and their checked-in overlays.</summary>
     /// <param name="repositoryRoot">The AppSurface repository root.</param>
     internal static void Generate(string repositoryRoot)
     {
         var paths = GetPaths(repositoryRoot);
-        var generated = Compose(paths.BaseSchema, paths.Overlay);
-        try
+        foreach (var generated in Compose(paths.BaseSchema, paths.Versions))
         {
-            WriteAtomically(paths.GeneratedSchema, generated);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            throw new EvidenceContractSchemaException($"Could not write generated schema '{Path.GetFileName(paths.GeneratedSchema)}'.");
+            WriteGeneratedSchema(generated.Path, generated.Contents);
         }
     }
 
-    /// <summary>Returns whether the checked-in 1.2 schema matches the generated UTF-8 bytes.</summary>
+    /// <summary>Returns whether the checked-in 1.2 and 1.3 schemas match their generated UTF-8 bytes.</summary>
     /// <param name="repositoryRoot">The AppSurface repository root.</param>
     internal static bool IsCurrent(string repositoryRoot)
     {
         var paths = GetPaths(repositoryRoot);
-        var generated = Compose(paths.BaseSchema, paths.Overlay);
+        var isCurrent = true;
+        foreach (var generated in Compose(paths.BaseSchema, paths.Versions))
+        {
+            if (!IsCurrent(generated.Path, generated.Contents))
+            {
+                isCurrent = false;
+            }
+        }
+
+        return isCurrent;
+    }
+
+    private static void WriteGeneratedSchema(string path, byte[] generated)
+    {
         try
         {
-            return generated.AsSpan().SequenceEqual(File.ReadAllBytes(paths.GeneratedSchema));
+            WriteAtomically(path, generated);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new EvidenceContractSchemaException($"Could not write generated schema '{Path.GetFileName(path)}'.");
+        }
+    }
+
+    private static bool IsCurrent(string path, byte[] generated)
+    {
+        try
+        {
+            return generated.AsSpan().SequenceEqual(File.ReadAllBytes(path));
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -43,17 +63,30 @@ internal static class EvidenceContractSchemaGenerator
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            throw new EvidenceContractSchemaException($"Could not read generated schema '{Path.GetFileName(paths.GeneratedSchema)}'.");
+            throw new EvidenceContractSchemaException($"Could not read generated schema '{Path.GetFileName(path)}'.");
         }
     }
 
-    private static byte[] Compose(string baseSchemaPath, string overlayPath)
+    private static GeneratedSchema[] Compose(string baseSchemaPath, IReadOnlyList<SchemaVersion> versions)
     {
         var schema = ReadBaseSchema(ReadSchemaInput(baseSchemaPath));
-        var overlay = ReadJson(ReadSchemaInput(overlayPath), "1.2 overlay");
+        var generated = new GeneratedSchema[versions.Count];
+        for (var index = 0; index < versions.Count; index++)
+        {
+            var version = versions[index];
+            ApplyOverlay(schema, version.OverlayPath, version.Version);
+            generated[index] = new(version.GeneratedPath, Serialize(schema));
+        }
+
+        return generated;
+    }
+
+    private static void ApplyOverlay(JsonNode schema, string overlayPath, string version)
+    {
+        var overlay = ReadJson(ReadSchemaInput(overlayPath), $"{version} overlay");
         if (overlay.ValueKind != JsonValueKind.Array)
         {
-            throw new EvidenceContractSchemaException("The 1.2 overlay must be a JSON array.");
+            throw new EvidenceContractSchemaException($"The {version} overlay must be a JSON array.");
         }
 
         var operationNumber = 0;
@@ -66,12 +99,12 @@ internal static class EvidenceContractSchemaGenerator
             }
             catch (EvidenceContractSchemaException exception)
             {
-                throw new EvidenceContractSchemaException($"Overlay operation {operationNumber}: {exception.Message}");
+                throw new EvidenceContractSchemaException($"The {version} overlay operation {operationNumber}: {exception.Message}");
             }
         }
-
-        return Encoding.UTF8.GetBytes(schema.ToJsonString(IndentedJsonOptions) + "\n");
     }
+
+    private static byte[] Serialize(JsonNode schema) => Encoding.UTF8.GetBytes(schema.ToJsonString(IndentedJsonOptions) + "\n");
 
     private static JsonNode ReadBaseSchema(ReadOnlySpan<byte> bytes)
     {
@@ -284,15 +317,25 @@ internal static class EvidenceContractSchemaGenerator
         return current;
     }
 
-    private static (string BaseSchema, string Overlay, string GeneratedSchema) GetPaths(string repositoryRoot)
+    private static (string BaseSchema, SchemaVersion[] Versions) GetPaths(string repositoryRoot)
     {
         var root = Path.GetFullPath(repositoryRoot);
         var contracts = PathUtils.PathUnder(root, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts");
         return (
             PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.1.schema.json"),
-            PathUtils.PathUnder(contracts, "schema-generation", "evidence-contracts-1.2.overlay.json"),
-            PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.2.schema.json"));
+            [
+                new("1.2",
+                    PathUtils.PathUnder(contracts, "schema-generation", "evidence-contracts-1.2.overlay.json"),
+                    PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.2.schema.json")),
+                new("1.3",
+                    PathUtils.PathUnder(contracts, "schema-generation", "evidence-contracts-1.3.overlay.json"),
+                    PathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.3.schema.json")),
+            ]);
     }
+
+    private readonly record struct SchemaVersion(string Version, string OverlayPath, string GeneratedPath);
+
+    private readonly record struct GeneratedSchema(string Path, byte[] Contents);
 
     private static void WriteAtomically(string destination, byte[] contents)
     {

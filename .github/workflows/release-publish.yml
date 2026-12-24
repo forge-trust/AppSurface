@@ -9,6 +9,10 @@ on:
       tag:
         description: Annotated tag to publish, for example v0.1.0-preview.1.
         required: true
+      recover-prerelease-run:
+        description: Optional protected prerelease run ID for a failed post-publish smoke check. Replays verification only.
+        required: false
+        type: string
       base-ref:
         description: Branch or ref that must contain the tag commit.
         required: false
@@ -33,7 +37,7 @@ jobs:
   validate-release:
     if: ${{ github.repository == 'forge-trust/AppSurface' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.recover-prerelease-run && 65 || 20 }}
     permissions:
       actions: read # Required so release validation can verify the protected NuGet workflow run for the tag.
       contents: read # Required to checkout the repository and inspect tag-bound release artifacts.
@@ -92,14 +96,33 @@ jobs:
           TAG: ${{ inputs.tag }}
           BASE_REF: ${{ steps.base.outputs.base_ref }}
           GH_TOKEN: ${{ github.token }}
+          RECOVER_RUN: ${{ inputs.recover-prerelease-run }}
         run: |
           set -euo pipefail
+          recovery=()
+          if [[ -n "$RECOVER_RUN" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$BASE_REF" == main && "$RECOVER_RUN" =~ ^[1-9][0-9]*$ ]]
+            recovery=(--recover-prerelease-run "$RECOVER_RUN")
+          fi
           ./eng/release publish \
             --version "${VERSION}" \
             --tag "${TAG}" \
             --base-ref "${BASE_REF}" \
+            "${recovery[@]}" \
             --dry-run \
             --github-output "${GITHUB_OUTPUT}"
+
+      - name: Retain public-feed recovery evidence
+        if: ${{ !cancelled() && inputs.recover-prerelease-run != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: prerelease-smoke-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/prerelease-recovery/smoke/package-smoke-report.md
+            ${{ runner.temp }}/prerelease-recovery/smoke/durable-template-public-replay.json
+            ${{ runner.temp }}/prerelease-recovery/smoke/preflight-published.receipt.json
+            ${{ runner.temp }}/prerelease-recovery/smoke/preflight-published.receipt.json.carrier.json
+          if-no-files-found: error
 
   publish-docs-archive:
     if: ${{ github.repository == 'forge-trust/AppSurface' }}

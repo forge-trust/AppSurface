@@ -24,7 +24,7 @@ public sealed class EvidencePlanner
     /// <summary>Resolves one declared policy profile without examining changed paths.</summary>
     /// <param name="policy">Consumer policy. All profiles and rules are validated before selecting the named profile.</param>
     /// <param name="profileId">Exact, case-sensitive ID of a profile in the policy.</param>
-    /// <returns>A version 1.2 plan bound to the requested ID and the policy.</returns>
+    /// <returns>A plan bound to the requested ID and the policy, using 1.3 for structured scoped coverage and 1.2 otherwise.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="policy"/> is <see langword="null"/>.</exception>
     /// <exception cref="EvidencePlanningException">
     /// The policy or ID is invalid, the profile is unknown, a built-in coverage producer lacks a coverage gate or scope,
@@ -159,10 +159,10 @@ public sealed class EvidencePlanner
             .Distinct(StringComparer.Ordinal)
             .OrderBy(static id => id, StringComparer.Ordinal)
             .ToArray());
-        var contractVersion = requestedProfileId is not null
-            || EvidenceContractVersions.RequiresVersion12(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V12
-            : EvidenceContractVersions.RequiresVersion11(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V11
-            : EvidencePlan.CurrentContractVersion;
+        var contractVersion = EvidenceContractVersions.RequiredSelectionVersion(policySnapshot, profileSnapshot, requestedProfileId)
+            ?? (EvidenceContractVersions.RequiresVersion11(policySnapshot, profileSnapshot)
+                ? EvidenceContractVersions.V11
+                : EvidencePlan.CurrentContractVersion);
 
         var draft = new EvidencePlan(
             ContractVersion: contractVersion,
@@ -450,6 +450,16 @@ public sealed class EvidencePlanner
     /// <remarks>Named planning follows runtime dispatch. Changed-path planning and replay preserve exact kind matching.</remarks>
     private static void ValidateBuiltInCoverageOptions(EvidenceProducerDeclaration producer, bool namedSelection)
     {
+        // Unlike legacy scalar settings, explicit isolation must never be ignored by another producer.
+        if (producer.CoverageExecution?.ExclusiveTestProjects is not null
+            && (producer.CoverageScope is null || producer.Kind != EvidenceScopedCoverageContract.Kind))
+        {
+            throw new EvidencePlanningException(
+                "ASEVD168",
+                $"Producer '{producer.Id}' declares structured parallelism without scoped coverage.",
+                "Use integer parallelism, or declare coverageScope on a producer of kind 'coverage'.");
+        }
+
         var isCoverageProducer = namedSelection
             ? producer.IsCoverageProducer()
             : string.Equals(producer.Kind, "coverage", StringComparison.Ordinal);
@@ -716,11 +726,11 @@ public sealed class EvidencePlanner
     }
 
     /// <summary>
-    /// Applies the scoped patch coverage rules (ASEVD150 through ASEVD161).
+    /// Applies the scoped patch coverage rules (ASEVD150 through ASEVD161 and ASEVD168).
     /// </summary>
     /// <remarks>
     /// Check order, first failure wins: block on another kind (150), the scoped assertion on a producer without a block
-    /// (157), then for a scoped producer: id (151), coverage gate (152), projects (153), sources (154), thresholds (155),
+    /// (157), then for a scoped producer: id (151), coverage gate (152), projects (153), exclusive subset (168), sources (154), thresholds (155),
     /// assertion id (156), receipt slot shape and size (158, 159), profile scope (160), overlapping sources (161).
     /// </remarks>
     private static void ValidateScopedCoverageProducer(EvidenceProfile profile, EvidenceProducerDeclaration producer)
@@ -775,6 +785,17 @@ public sealed class EvidencePlanner
                 "ASEVD153",
                 $"Scoped coverage producer '{producer.Id}' has invalid coverageScope.projects.",
                 $"Declare 1 to {EvidenceScopedCoverageContract.MaximumProjects} unique repository-relative forward-slash test project paths of at most {EvidenceScopedCoverageContract.MaximumPathLength} characters ending in .csproj, .fsproj or .vbproj, each in a subdirectory rather than at the repository root.");
+        }
+
+        if (producer.CoverageExecution?.ExclusiveTestProjects is { } exclusive
+            && (exclusive.Count == 0 || exclusive.Count > projects.Count
+                || exclusive.Any(project => !projects.Contains(project, StringComparer.Ordinal))
+                || exclusive.Distinct(StringComparer.OrdinalIgnoreCase).Count() != exclusive.Count))
+        {
+            throw new EvidencePlanningException(
+                "ASEVD168",
+                $"Scoped coverage producer '{producer.Id}' has invalid coverageExecution.parallelism.exclusiveTestProjects.",
+                "List one or more unique paths exactly as declared in coverageScope.projects, or use integer parallelism for no explicit isolation.");
         }
 
         var sources = scope.Sources;

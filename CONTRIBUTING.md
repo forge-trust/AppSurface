@@ -199,7 +199,13 @@ The C# repository evidence tool uses the shared [evidence policy](https://github
 The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
 exports and validates docs on pull requests. Pushes to `main` and manual runs selecting `main` also
 hydrate release archives, upload the `github-pages` artifact, and publish it. Manual runs on other
-branches validate the export without publishing. Both the build workflow and the
+branches validate the export without publishing. Deployment requires a successful export, build,
+and coverage evidence gate, and stops on cancellation. The gate accounts for intentional skips
+such as the pull-request-only path check. Keep the explicit job results and `!cancelled()` on
+deployment so [GitHub's default status check](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions)
+doesn't skip the entire deployment when an earlier optional check is skipped.
+
+Both the build workflow and the
 [release publisher](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/release-publish.yml)
 share a `github-pages` deployment concurrency group across runs. The release deployment holds this
 lock through verification of the public version catalog, docs root, exact tree, and release-manifest

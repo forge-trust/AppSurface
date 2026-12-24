@@ -146,7 +146,7 @@
         "type": "Project",
         "dependencies": {
           "ForgeTrust.AppSurface.Web.OpenApi": "[0.1.0, )",
-          "Scalar.AspNetCore": "[2.14.14, )"
+          "Scalar.AspNetCore": "[2.21.0, )"
         }
       },
       "CliWrap": {
@@ -172,9 +172,9 @@
       },
       "Scalar.AspNetCore": {
         "type": "CentralTransitive",
-        "requested": "[2.14.14, )",
-        "resolved": "2.14.14",
-        "contentHash": "xNa3MadDudKk7y+0gQPBQihVL+JxGP3KNZHB4Zl2W42ATFIffHHHBjsuyKJ4YPUnnA7NUiHR/diqV/FTZC9dkg=="
+        "requested": "[2.21.0, )",
+        "resolved": "2.21.0",
+        "contentHash": "pDaxW7B1HqQIU5T64Jn1Txn2JKyVqoOvskCAqTb/lffZyUS8hBxhxmOkJum4wbzFmhc2LsKULVQ/4GDHLb7yjQ=="
       }
     }
   }

@@ -146,6 +146,19 @@ class PublisherControls(unittest.TestCase):
         read.assert_not_called()
         self.assertEqual(self.processes, [])
 
+    def test_cli_accepts_each_fixed_selector_and_forwards_it(self):
+        args = self.arguments()
+        for selector in publisher.binding.SELECTORS:
+            with self.subTest(selector=selector):
+                argv = ["publish.py", "--source-root", str(args.source_root),
+                        "--source-capture", str(args.source_capture), "--source", args.source,
+                        "--selector", selector, "--runtime", str(args.runtime),
+                        "--build-sdk", str(args.build_sdk), "--tool", str(args.tool),
+                        "--output", str(args.output)]
+                with patch.object(sys, "argv", argv), patch.object(publisher, "publish") as publish:
+                    self.assertEqual(0, publisher.main())
+                self.assertEqual(selector, publish.call_args.args[0].selector)
+
     def test_nonprivate_input_parent_rejects_before_capture_or_command(self):
         args = self.arguments()
         parent = self.root / "public-input-parent"

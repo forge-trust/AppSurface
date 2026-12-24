@@ -447,7 +447,7 @@
       "forgetrust.appsurface.console": {
         "type": "Project",
         "dependencies": {
-          "CliFx": "[3.0.0, )",
+          "CliFx": "[3.0.1, )",
           "ForgeTrust.AppSurface.Core": "[0.1.0, )"
         }
       },
@@ -462,7 +462,7 @@
       "forgetrust.appsurface.docs": {
         "type": "Project",
         "dependencies": {
-          "Acornima": "[1.6.2, )",
+          "Acornima": "[1.9.6, )",
           "AngleSharp": "[1.11.3, 1.11.3]",
           "AngleSharp.Css": "[1.6.1, 1.6.1]",
           "ForgeTrust.AppSurface.Auth": "[0.1.0, )",
@@ -475,7 +475,7 @@
           "ForgeTrust.AppSurface.Web.Tailwind": "[0.1.0, )",
           "ForgeTrust.RazorWire": "[0.1.0, )",
           "HtmlSanitizer": "[11.0.103, 11.0.103]",
-          "Markdig": "[1.2.0, )",
+          "Markdig": "[1.8.0, )",
           "Microsoft.CodeAnalysis.CSharp": "[5.0.0, )",
           "TextMateSharp": "[2.0.5, )",
           "TextMateSharp.Grammars": "[2.0.5, )",
@@ -506,7 +506,7 @@
       "forgetrust.appsurface.releasecontracts": {
         "type": "Project",
         "dependencies": {
-          "Markdig": "[1.2.0, )"
+          "Markdig": "[1.8.0, )"
         }
       },
       "forgetrust.appsurface.testing": {
@@ -546,7 +546,7 @@
         "type": "Project",
         "dependencies": {
           "AngleSharp": "[1.11.3, 1.11.3]",
-          "CliFx": "[3.0.0, )",
+          "CliFx": "[3.0.1, )",
           "CliWrap": "[3.12.0, )",
           "ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth": "[0.1.0, )",
           "ForgeTrust.AppSurface.Console": "[0.1.0, )",
@@ -557,9 +557,9 @@
       },
       "Acornima": {
         "type": "CentralTransitive",
-        "requested": "[1.6.2, )",
-        "resolved": "1.6.2",
-        "contentHash": "laakpDHzMwHr5C8+q5RlRf0XJJshUvghNeo4xDerICrYR3iEuGvwfpauCmXuU3RE437XDaQO5ZxieWDpADuD+w=="
+        "requested": "[1.9.6, )",
+        "resolved": "1.9.6",
+        "contentHash": "drXiNGY35YBc3hKR/ajaFgU7pS/ZjM0vgr4nzady8Zjte7Rrv2GlX5Dg5/Jy3VmTQ0UHxKl4aghzI82zlnSgtg=="
       },
       "AngleSharp.Css": {
         "type": "CentralTransitive",
@@ -572,9 +572,9 @@
       },
       "CliFx": {
         "type": "CentralTransitive",
-        "requested": "[3.0.0, )",
-        "resolved": "3.0.0",
-        "contentHash": "pdwqGjsOnD/aHgbFGJJOk1U5JOEsFwVhVMb2LqHUQmPEVSZf2YgyGeZvCtP2SHndBEHxgUVNlNXX37o9uz62bw=="
+        "requested": "[3.0.1, )",
+        "resolved": "3.0.1",
+        "contentHash": "wYdIZOMl+qnmRlaqiuATHzcRthzjO1XKOSC89M45aVa6+ZBQ4H508KcBQlpGJqLfbnxz3w+r8fBuXYJcsIe1FA=="
       },
       "HtmlSanitizer": {
         "type": "CentralTransitive",
@@ -588,9 +588,9 @@
       },
       "Markdig": {
         "type": "CentralTransitive",
-        "requested": "[1.2.0, )",
-        "resolved": "1.2.0",
-        "contentHash": "LoBVOgeDWfHthWTPzQJkjDkxImqBXRA5XpuTyjdM4SAURyWQGG1CbEEbfPbmvAavggnAZPaTYpbhIPUurWvIXA=="
+        "requested": "[1.8.0, )",
+        "resolved": "1.8.0",
+        "contentHash": "FSbvOVANd1gIM1kPUaMnAQra4kxmvy/OVj3tS7ZpijDH5rk8Hs253y7aMpmQwGy8myOXM/a6VMcACu45hzP/OQ=="
       },
       "Microsoft.AspNetCore.Mvc.Razor.Extensions": {
         "type": "CentralTransitive",
