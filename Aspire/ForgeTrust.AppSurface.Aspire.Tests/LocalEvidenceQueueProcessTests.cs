@@ -496,12 +496,13 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
             if (File.Exists(ChildReady))
             {
                 var pid = int.Parse(await File.ReadAllTextAsync(ChildReady), System.Globalization.CultureInfo.InvariantCulture);
-                try
+                Process? child = null;
+                try { child = Process.GetProcessById(pid); }
+                catch (ArgumentException) { output.WriteLine($"Child {pid} had already exited at teardown."); }
+                if (child is not null)
                 {
-                    using var child = Process.GetProcessById(pid);
-                    await WaitForChildExitAsync(child);
+                    using (child) await WaitForChildExitAsync(child);
                 }
-                catch (ArgumentException) { } // The child has already exited.
             }
 
             foreach (var worker in _workers)

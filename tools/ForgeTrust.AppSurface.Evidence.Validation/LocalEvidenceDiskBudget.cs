@@ -97,11 +97,8 @@ internal sealed record LocalEvidenceDiskBudget(IReadOnlyList<string> Volumes, lo
     {
         RequireAvailableSpace(output, readAvailableBytes, ReservedBytes);
         RequireAvailableSpace(scratchParent, readAvailableBytes, ReservedBytes);
-        foreach (var path in Volumes)
-        {
-            if (path != output && path != scratchParent)
-                RequireAvailableSpace(path, readAvailableBytes, ReservedBytes);
-        }
+        foreach (var path in Volumes.Where(path => path != output && path != scratchParent))
+            RequireAvailableSpace(path, readAvailableBytes, ReservedBytes);
     }
 
     /// <summary>Checks one volume for this run and shared headroom just before host launch. An active run never waits.</summary>

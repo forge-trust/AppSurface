@@ -210,17 +210,12 @@ public sealed class LocalEvidenceOutputClaimTests : IDisposable
         })).ToArray();
         start.SetResult();
         var claims = await Task.WhenAll(attempts);
-        try
-        {
-            Assert.Single(claims, claim => claim is not null);
-            Assert.Single(claims, claim => claim is null);
-            Assert.Empty(Directory.GetFileSystemEntries(output));
-            Assert.Equal(output, Assert.Single(Directory.GetFileSystemEntries(_root)));
-        }
-        finally
-        {
-            foreach (var claim in claims) claim?.Dispose();
-        }
+        using var first = claims[0];
+        using var second = claims[1];
+        Assert.Single(claims, claim => claim is not null);
+        Assert.Single(claims, claim => claim is null);
+        Assert.Empty(Directory.GetFileSystemEntries(output));
+        Assert.Equal(output, Assert.Single(Directory.GetFileSystemEntries(_root)));
     }
 
     [Theory]

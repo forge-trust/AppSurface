@@ -2558,10 +2558,13 @@ public sealed class LocalEvidenceWorkflowTests(
         await waiting;
     }
 
-    private static async Task ObserveCancelledRunAsync(Task pending, CancellationToken token)
+    private async Task ObserveCancelledRunAsync(Task pending, CancellationToken token)
     {
         try { await pending.WaitAsync(TimeSpan.FromSeconds(30)); }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            testOutput.WriteLine("The queued run observed cancellation during test cleanup.");
+        }
     }
 
     private async Task VerifyInitialReuseAsync(LocalEvidenceWorkflow workflow, LocalEvidenceRequest options)
