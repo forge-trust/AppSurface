@@ -91,6 +91,11 @@ MSBuild can drop the explicit framework when it builds a dependency. For a singl
 
 Both [inventory paths](./PathPolicyInventoryTask.cs) retain the per-framework `PathPolicyStagedSource` declarations used by the [Keycloak replay fixtures](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/README.md). The [compiler](./PathPolicyCompilation.cs) schedules the declaring project before nested builds and binds each staged directory separately. A staged program shares the owner's references and source context. Specify one `AssemblyName` per directory when a program needs a different assembly identity. Keep staged files outside the project's ordinary `Compile` items.
 
+The [installed Coverage library proof](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Coverage.Dogfood/README.md#installed-library-proof)
+creates its consumer project outside the checkout. The [path-policy compiler](./PathPolicyCompilation.cs)
+maps the headless fixture's `Program.cs` to the Coverage dogfood project in both snapshots.
+Keep the fixture out of that project's normal compile items so its entry point stays separate.
+
 The [project graph](./PathPolicyProjectGraph.cs) indexes dependencies and consumers once per evaluated inventory. Dependency searches follow at least one reference, so an owner reached through a cycle cannot start a batch. Consumer searches retain their starting projects and add every direct and transitive caller. Both searches include references through unchanged projects.
 
 The [capture plan](./PathPolicyCapturePlan.cs) orders all pending owners, including fallbacks, before grouping eligible selections. [Compiler capture](./PathPolicyCompilerBatch.cs) recomputes the plan when restore or the batch filter changes the graph. The validator groups compatible SDK projects by target framework, lockfile and consumer import settings. Within a group, it batches owners that do not depend on one another. Independent consumers can share a dependency build. Each batch restores its dependency graph and builds with up to four MSBuild nodes.

@@ -4,9 +4,6 @@ using ForgeTrust.AppSurface.Evidence.Supervision;
 
 namespace ForgeTrust.AppSurface.Evidence.Observation.Qualification;
 
-/// <summary>Closed phases of the allocation/activation callback; None means it was not entered.</summary>
-internal enum EvidenceAllocationPhase { None, BeforeAllocation, Allocation, BeforeActivation, Activation, Completed }
-
 /// <summary>Closed exception categories; no exception text or runtime type names are retained.</summary>
 internal enum EvidenceAllocationErrorClass { None, Unknown, OutOfMemory, Io, AccessDenied, Unsupported, Argument, Cancelled, Timeout, Admission, InvalidOperation }
 
@@ -67,20 +64,36 @@ internal static partial class EvidenceObservationWorkerExecution
             var phase = EvidenceAllocationPhase.None;
             var operation = EvidenceLinuxArtifactAllocationOperation.None;
             var allocated = await execution.ExecuteAsync(EvidenceRunStage.Admission, budget.CurrentStageRemaining,
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+                async token =>
+#else
                 token =>
+#endif
                 {
                     phase = EvidenceAllocationPhase.BeforeAllocation;
+#if EVIDENCE_PRIVATE_N08
+                    await WaitForPrivateCancellationAsync(LinuxRunWorkspace.SlotCase, phase, token)
+                        .ConfigureAwait(false);
+#endif
                     token.ThrowIfCancellationRequested();
                     phase = EvidenceAllocationPhase.Allocation;
                     var allocatedRoot = EvidenceLinuxArtifactRoot.Allocate(descriptor.OutputParent, descriptor.OutputParentIdentity,
                         descriptor.OutputSlot, descriptor.WorkerUid, descriptor.WorkerGid, out operation);
                     root = allocatedRoot; // Retain ownership even if cancellation wins before the callback returns.
                     phase = EvidenceAllocationPhase.BeforeActivation;
+#if EVIDENCE_PRIVATE_N09
+                    await WaitForPrivateCancellationAsync(LinuxRunWorkspace.SlotCase, phase, token)
+                        .ConfigureAwait(false);
+#endif
                     token.ThrowIfCancellationRequested();
                     phase = EvidenceAllocationPhase.Activation;
                     admission.Activate(allocatedRoot.Identity.ToString());
                     phase = EvidenceAllocationPhase.Completed;
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+                    return allocatedRoot;
+#else
                     return ValueTask.FromResult(allocatedRoot);
+#endif
                 }, callerCancellation).ConfigureAwait(false);
             if (!budget.CompleteCurrentStage(stage) || allocated.Outcome != EvidenceWorkerStageOutcome.Passed)
             {
@@ -135,8 +148,55 @@ internal static partial class EvidenceObservationWorkerExecution
         finally
         {
             await DisposeSettledWorkerOutputAsync(execution, root).ConfigureAwait(false);
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+            await ReportPrivateCancellationClosedAsync(execution, root, callerCancellation).ConfigureAwait(false);
+#endif
         }
     }
+
+    /// <summary>Writes the private N08/N09 phase frame and waits on the original callback token.</summary>
+    /// <param name="caseName">The single compile-time cancellation case.</param>
+    /// <param name="phase">The exact phase where the caller must cancel.</param>
+    /// <param name="callbackCancellation">The callback token linked to the original caller cancellation.</param>
+    /// <param name="output">Optional test output; production uses the worker's original stderr stream.</param>
+    /// <remarks>The frame is emitted before waiting, and cancellation is never synthesized by the worker.</remarks>
+    /// <exception cref="ArgumentException">The case and phase do not identify one supported cancellation checkpoint.</exception>
+    internal static async ValueTask WaitForPrivateCancellationAsync(string caseName, EvidenceAllocationPhase phase,
+        CancellationToken callbackCancellation, TextWriter? output = null)
+    {
+        if (LinuxAllocationCancellation.Checkpoint(caseName)?.Phase != phase)
+            throw new ArgumentException("The cancellation case and phase are not supported.", nameof(phase));
+        var writer = output ?? Console.Error;
+        await writer.WriteAsync(LinuxAllocationCancellation.PhaseFrameText(caseName)).ConfigureAwait(false);
+        await writer.FlushAsync().ConfigureAwait(false);
+        await Task.Delay(Timeout.InfiniteTimeSpan, callbackCancellation).ConfigureAwait(false);
+    }
+
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+    /// <summary>Confirms joined cancellation only after the original allocation state has settled.</summary>
+    /// <param name="execution">The worker execution that owns the original cancellation and join.</param>
+    /// <param name="root">The root retained by the original callback, if allocation completed.</param>
+    /// <param name="callerCancellation">The original process cancellation passed into worker execution.</param>
+    /// <remarks>For N09 the preceding disposal must succeed before the closed marker is written.</remarks>
+    private static async ValueTask ReportPrivateCancellationClosedAsync(EvidenceWorkerExecution execution,
+        EvidenceLinuxArtifactRoot? root, CancellationToken callerCancellation)
+    {
+        if (!callerCancellation.IsCancellationRequested
+            || execution.TerminalCode != EvidenceWorkerTerminalCode.CallerCancelled || !execution.OwnWorkStopped) return;
+#if EVIDENCE_PRIVATE_N08
+        if (root is not null) return;
+#else
+        if (root is null) return;
+#endif
+        try
+        {
+            await Console.Error.WriteLineAsync(LinuxAllocationCancellation.ClosedMarker(LinuxRunWorkspace.SlotCase))
+                .ConfigureAwait(false);
+            await Console.Error.FlushAsync().ConfigureAwait(false);
+        }
+        catch (Exception) { } // A private confirmation cannot replace the joined worker failure.
+    }
+#endif
 
     /// <summary>Caps final worker completion to the remaining job and declared stopping allowances.</summary>
     /// <param name="jobRemaining">The time remaining in the original worker job.</param>

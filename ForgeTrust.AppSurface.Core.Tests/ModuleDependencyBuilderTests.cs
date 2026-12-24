@@ -1,6 +1,8 @@
 using ForgeTrust.AppSurface.Core;
 using Microsoft.Extensions.DependencyInjection;
 
+namespace ForgeTrust.AppSurface.Core.Tests;
+
 public class ModuleDependencyBuilderTests
 {
     [Fact]

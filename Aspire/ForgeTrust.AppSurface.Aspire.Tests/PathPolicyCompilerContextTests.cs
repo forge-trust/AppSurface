@@ -2400,6 +2400,28 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public async Task LoadAsync_AssignsHeadlessPackageProofToTheCoverageDogfoodProject()
+    {
+        using var scratch = new ScratchDirectory();
+        const string project = "tools/ForgeTrust.AppSurface.Coverage.Dogfood/ForgeTrust.AppSurface.Coverage.Dogfood.csproj";
+        const string fixture = "tools/ForgeTrust.AppSurface.Coverage.Dogfood/fixtures/headless/Program.cs";
+        WriteFile(scratch.Snapshot, project, """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><Compile Remove="fixtures/**/*.cs" /></ItemGroup>
+            </Project>
+            """);
+        WriteFile(scratch.Snapshot, fixture, "internal static class Program { }");
+
+        var context = Assert.Single(await scratch.LoadAsync([fixture]));
+
+        Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release",
+            "tools/ForgeTrust.AppSurface.Coverage.Dogfood/fixtures/headless"), context.Owner);
+        Assert.False(context.IsTest);
+        Assert.Equal("Program", GetDeclaredTypeName(context));
+    }
+
+    [Fact]
     public async Task LoadAsync_AssignsExplicitlyExcludedIssue164FixturesToTheirTestProjectOwners()
     {
         using var scratch = new ScratchDirectory();

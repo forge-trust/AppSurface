@@ -119,7 +119,10 @@ internal static partial class LinuxEmptyObservationExecution
             if (failed && !resourceCloser.HasFatalServerFault && worker is not null && owner is not null)
                 workerFailureMarker = CaptureWorkerFailureMarker(owner.RequireControlIdentity,
                     () => worker.Output, cleanupToken);
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_SLOT
+#if EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+            var slotSetup = server?.AllocationCheckpoint;
+#endif
             // Observe the retained objects only after the original joins, before custody can change them.
             // The existing bounded writer publishes the records after cleanup. No proof changes the run failure.
             if (failed && !resourceCloser.HasFatalServerFault && slotSetup is not null && workerFailureMarker is not null
@@ -129,9 +132,13 @@ internal static partial class LinuxEmptyObservationExecution
                 resourceCloser.Close(EvidenceNativeObservationPhase.WorkerJoin, () =>
                 {
                     var kernel = worker.CaptureNegativeObservation(input, owner, accounts, workspace, server, cleanupToken);
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
                     var inspection = workspace.CloseAndCaptureSlotNegativeFixture(cleanupToken);
+#else
+                    var inspection = workspace.CloseAllocationCheckpoint(server.AllocationSignal, cleanupToken);
+#endif
                     var streams = LinuxSlotNegativeObservation.EncodeJoinedOutput(
-                        LinuxRunWorkspace.SlotCollisionCase, worker.Output ?? throw Rejected());
+                        LinuxRunWorkspace.SlotCase, worker.Output ?? throw Rejected());
                     owner.RequireControlIdentity(cleanupToken);
                     workerFailureMarker = string.Join('\n', System.Text.Encoding.UTF8.GetString(slotSetup),
                         System.Text.Encoding.UTF8.GetString(inspection), System.Text.Encoding.UTF8.GetString(kernel.Bytes),
@@ -155,8 +162,17 @@ internal static partial class LinuxEmptyObservationExecution
                     return owner.SampleCleanupBudget();
                 }, serverLifetime, job, owner, input, backend);
             }
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+            // A cancellation receipt additionally requires ordinary root custody, account
+            // deletion and actual owner closes. The supervisor still returns failure.
+            var budget = await CloseResourcesAsync().ConfigureAwait(false);
+            if (custody is not null && !resourceCloser.Failed)
+                await ReportWorkerFailureAsync(workerFailureMarker,
+                    static (text, ct) => Console.Error.WriteLineAsync(text, ct), clock, budget).ConfigureAwait(false);
+#else
             await ReportAfterCleanupAsync(CloseResourcesAsync(), workerFailureMarker,
                 static (text, ct) => Console.Error.WriteLineAsync(text, ct), clock).ConfigureAwait(false);
+#endif
         }
         return RequireResult(manifest, failed, resourceCloser.Failed, failures, token);
     }

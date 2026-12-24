@@ -462,6 +462,15 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
         }
     }
 
+#if EVIDENCE_PRIVATE_SLOT
+    private static IReadOnlyList<string> ReadSlotNames(SafeFileHandle directory)
+    {
+        using var inventory = OpenAt2(Fd(directory), ".", DirectoryFlags, 0, 0);
+        return LinuxDirectoryData.ReadNames(new byte[4096], 1,
+            buffer => ReadDirectory(inventory, buffer), LinuxWorkspaceLayout.Invalid);
+    }
+#endif
+
     private bool CloseOriginalHandles()
     {
         var handles = _nodes.Select(static node => node.Handle).ToList();
@@ -473,6 +482,9 @@ internal sealed partial class LinuxRunWorkspace : IDisposable
             handles.Add(fixture.Occupied);
             handles.Add(fixture.Sentinel);
         }
+#endif
+#if EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N09
+        if (_allocationDirectory is not null) handles.Add(_allocationDirectory);
 #endif
         var closed = CloseRetainedWorkspaceHandles(handles, _descriptor);
 #if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
