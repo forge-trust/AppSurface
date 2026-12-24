@@ -1091,6 +1091,9 @@ jobs:
       - name: Verify tagged release docs installer
         run: python3 -B .github/tests/release_workflow_transport_tests.py
 
+      - name: Verify prerelease smoke recovery
+        run: python3 -B .github/tests/prerelease_smoke_recovery_tests.py
+
       - name: Build validation tool
         shell: pwsh
         run: ./.github/scripts/build-locked-validator.ps1
@@ -1732,7 +1735,13 @@ jobs:
           retention-days: 7
 
   deploy-appsurface-docs:
-    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    # The gate accepts intentional skips such as the PR-only path check on main.
+    # Override implicit success() on ancestors and require every direct dependency.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.export-appsurface-docs.result == 'success' && needs.build.result == 'success' &&
+      needs.coverage-manifest-gate.result == 'success' }}
     needs: [export-appsurface-docs, build, coverage-manifest-gate]
     runs-on: ubuntu-latest
     # Share the Pages deployment lock across runs without interrupting file synchronization.
